@@ -306,11 +306,12 @@ def test_rows_cut_does_not_open_a_tile_for_a_remainder():
     keep = relion._BATCH, relion._BATCH_ROWS
     try:
         relion._BATCH, relion._BATCH_ROWS = 32, 1024
-        assert relion._take(q(14, 37)) == (13, True)        # 518 rows: 13 fill one tile (481), one particle waits
+        assert relion._take(q(14, 37)) == (13, False)       # 518 rows: trims to 1 tile if cut now, still collecting to 1024
         assert relion._take(q(13, 37)) == (13, False)       # 481 rows: one tile, still collecting
         assert relion._take(q(23, 37)) == (23, False)       # 851 of 1024: full enough to keep
         assert relion._take(q(40, 37)) == (27, True)        # the rows cut itself: 999 of 1024
-        assert relion._take(q(17, 37)) == (13, True)        # 629 rows of 1024 would be 61 %
+        assert relion._take(q(17, 37)) == (13, False)       # 629 rows of 1024: trims if cut now, still collecting to 1024
+        assert relion._take(q(32, 21)) == (24, True)        # 672 rows at _BATCH cap: full and trimmed to 1 clean tile (504)
         assert relion._take(q(1, 600)) == (1, False)        # one particle over a tile is taken as it is
         assert relion._take(q(5, 9)) == (5, False)
         relion._BATCH_ROWS = 0
