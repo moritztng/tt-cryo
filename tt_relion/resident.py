@@ -45,6 +45,10 @@ SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
 # the wall. Narrower units give every core several (with TT_RELION_OZ_ZIG balanced), at more B fetches per product.
 OWN_NB = int(os.environ.get("TT_RELION_OWN_NB", "0"))
+# TT_RELION_CHIP_SHIFT=1: d2 uploads each particle's weighted image once and the chip makes the translated rows
+# (Resident._shift). The host form builds every row in float64 and uploads all of them: 84 MB for a fine batch of
+# 21 particles, 250 ms of a busy host per batch against 18 ms on the chip.
+SHIFT = os.environ.get("TT_RELION_CHIP_SHIFT", "0") not in ("", "0")
 
 
 def _nb(tiles, most):
@@ -132,6 +136,7 @@ class Resident:
         self.dev, self.n, self.n2 = dev, digits, norm_digits or digits
         self.tab = None
         self.pixsets = {}       # key -> (pixel coordinates on the chip, P, NC)
+        self.phase = {}         # key -> the same coordinates in the chip's K order, for _shift
         self.model_key = self.ref_key = None
         self.refs = []          # per orientation chunk: dict(O, B, B2) before the first batch, digits after
         self.bal = None         # the K-diagonal balance of the held reference set, image side, per product
@@ -178,7 +183,10 @@ class Resident:
         self._drop_refs()
         for pix, _, _ in self.pixsets.values():
             ttnn.deallocate(pix)
-        self.pixsets = {}
+        for v in self.phase.values():
+            for t in (v or ())[:2]:
+                ttnn.deallocate(t)
+        self.pixsets, self.phase = {}, {}
         if self.tab is not None:
             ttnn.deallocate(self.tab)
         with _turn() if len(mdl) * 64 > 1 << 30 else contextlib.nullcontext():
@@ -208,6 +216,7 @@ class Resident:
             pix = self._put(pxy.reshape(2, NC, 1024).transpose(1, 0, 2).reshape(2 * NC, 1024), ttnn.ROW_MAJOR_LAYOUT)
             self.pixsets[key] = (pix, P, NC)
         self.pix, self.P, self.NC = self.pixsets[key]
+        self.pkey = key
         self.K = self.NC * 2048
         self.Kp = -(-self.K // KC) * KC
 
@@ -395,6 +404,59 @@ class Resident:
         nx = (w * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
         return A.reshape(n, self.K), self._kchip(w, w)[sel], nx[sel]
 
+    def _shift_operands(self, xr, xi, w, x, y):
+        """The particle side when the chip makes the rows: (U, V, M) float32 [N, K] in the chip's K order with
+        w S_t X = cos(th) U + sin(th) V, th = x tx + y ty, and M = |w X| on both parts, which bounds every row the
+        chip will make of that particle; then A2 and nx as _operands. None when the pixel coordinates are not
+        integers (the exact phase of _shift needs them)."""
+        if self.pkey not in self.phase:
+            ok = bool((np.rint(x) == x).all() and (np.rint(y) == y).all())
+            self.phase[self.pkey] = (self._put(self._kchip(x[None], x[None])), self._put(self._kchip(y[None], y[None])),
+                                     float(np.abs(x).max()), float(np.abs(y).max())) if ok else None
+        if self.phase[self.pkey] is None:
+            return None
+        w64 = w.astype(np.float64)
+        wr, wi = (w64 * xr).astype(np.float32), (w64 * xi).astype(np.float32)
+        m = np.hypot(wr, wi)
+        nx = (w64 * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
+        return self._kchip(wr, wi), self._kchip(-wi, wr), self._kchip(m, m), self._kchip(w, w), nx
+
+    def _shift(self, U, V, tx, ty, dr, nb, rows):
+        """A [rows, K] = cos(th) U + sin(th) V on the chip, th = x tx + y ty: the rows of _operands without the
+        upload. U, V [N, K]; device row slot * nb + particle (_layout), so the images are copied by whole tiles.
+
+        fp32 holds th ~ 20 rad to 2e-6, and that would be the error of the row. In turns it is exact: tx / 2 pi =
+        a + da with a on a grid coarse enough that u = a x + b y is exact in fp32 (x, y are integers), u - round(u)
+        is exact too, and th = 2 pi (u - round(u)) + (da x + db y) is rounded at |th| <= pi. Measured against
+        float64 on [1024, 26880]: rms 9e-8 of the row (rounding the float64 row once: 3e-8), 17.5 ms."""
+        t_x, t_y, xm, ym = self.phase[self.pkey]
+        tp, tx, ty = 2 * np.pi, tx.astype(np.float64), ty.astype(np.float64)
+        q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(tx).max() * xm + np.abs(ty).max() * ym) / tp + 1))))
+        a, b = np.rint(tx / tp * q) / q, np.rint(ty / tp * q) / q
+        free = lambda *ts: [ttnn.deallocate(t) for t in ts]  # noqa: E731
+
+        def lin(ca, cb):                        # ca x + cb y, [rows, K]
+            cols = np.zeros((2, rows, 1), np.float32)
+            cols[0, dr, 0], cols[1, dr, 0] = ca, cb
+            ta, tb = self._put(cols[0]), self._put(cols[1])
+            px, py = ttnn.multiply(ta, t_x), ttnn.multiply(tb, t_y)
+            r = ttnn.add(px, py)
+            free(ta, tb, px, py)
+            return r
+        u = lin(a, b)
+        n = ttnn.round(u)
+        f = ttnn.subtract(u, n)
+        th0, dl = ttnn.multiply(f, tp), lin(tx - tp * a, ty - tp * b)
+        th = ttnn.add(th0, dl)
+        free(u, n, f, th0, dl)
+        tU, tV = (_rep(self._put(np.pad(v, ((0, nb - len(v)), (0, 0)))), rows // nb) for v in (U, V))
+        c, s = ttnn.cos(th), ttnn.sin(th)
+        cu, sv = ttnn.multiply(c, tU), ttnn.multiply(s, tV)
+        free(th, c, s, tU, tV)
+        A = ttnn.add(cu, sv)
+        free(cu, sv)
+        return A
+
     def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None):
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
         (tx[r], ty[r]) (phase = x tx + y ty, RELION's units), so particles may bring different numbers of translations.
@@ -411,8 +473,13 @@ class Resident:
         R = len(tx)
         t0 = time.time()
         dr, sel, nb, rows = self._layout(pn, len(xr))
-        up = min(-(-(int(dr.max()) + 1) // RUP) * RUP, rows)
-        A0, A20, nx = self._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, up)
+        # the chip makes the rows itself where a row's place is slot * nb + particle (every global and most fine batches)
+        ops = self._shift_operands(xr, xi, w, x, y) if SHIFT and len(sel) == len(xr) and np.array_equal(dr % nb, pn) else None
+        if ops is None:
+            up = min(-(-(int(dr.max()) + 1) // RUP) * RUP, rows)
+            A0, A20, nx = self._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, up)
+        else:
+            U0, V0, M0, A20, nx = ops
         nxh = (nx / 2).astype(np.float32)
         nxl = (nx / 2 - nxh).astype(np.float32)
         pad = lambda v: np.pad(v, (0, nb - len(v)))[:, None]    # noqa: E731
@@ -438,7 +505,7 @@ class Resident:
         if len(eul) > omax:
             ref_key = None
         held = ref_key is not None and ref_key == self.ref_key
-        ma, ma2 = (None, None) if held else (_amax(A0, 0), _amax(A20, 0))
+        ma, ma2 = (None, None) if held else (_amax(A0 if ops is None else M0, 0), _amax(A20, 0))
         for o0 in range(0, len(eul), omax):
             if held:
                 refs, (s, s2) = self.refs, self.bal
@@ -452,9 +519,16 @@ class Resident:
                     self._drop_refs()
                     self.refs, self.bal, self.ref_key = refs, (s, s2), ref_key
             last = o0 + omax >= len(eul)
-            A, A2 = np.multiply(A0, s, out=A0 if last else None), A20 * s2      # powers of two: exact in fp32
-            ea, ea2 = _exp(_amax(A, 1)), _exp(_amax(A2, 1))
-            tA, tA2 = self._put(A), self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))))
+            A2 = A20 * s2                       # powers of two: exact in fp32
+            if ops is None:
+                A = np.multiply(A0, s, out=A0 if last else None)
+                ea, tA = _exp(_amax(A, 1)), self._put(A)
+            else:                               # a row's exponent from its particle's bound: cos^2 + sin^2 = 1 to 1e-6 there
+                ea = np.zeros((rows // nb, nb), np.int32)
+                ea[:, :len(M0)] = _exp((M0 * s).max(1) * (1 + 1e-5))
+                ea, tA = ea.reshape(-1), self._shift(U0 * s, V0 * s, tx, ty, dr, nb, rows)
+            ea2 = _exp(_amax(A2, 1))
+            tA2 = self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))))
             Ad, A2d = self._digits(tA, ea, rows), self._digits(tA2, ea2, nb, self.n2)
             t0 = self._mark("imgdig_s", t0, (rows, nb, self.Kp))
             oo = o0

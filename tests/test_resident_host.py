@@ -317,3 +317,50 @@ def test_operand_runs_and_threads_give_the_same_bits(monkeypatch):
     A = got[4][0].reshape(N * T, 2, 2, 1024)
     assert np.allclose(A[:, 0, 0], z.real[:, :1024], rtol=1e-6, atol=1e-6)      # the direct form, phase not separated
     assert np.allclose(A[:, 1, 1, :P - 1024], z.imag[:, 1024:], rtol=1e-6, atol=1e-6)
+
+
+def test_chip_shift_makes_the_rows_of_the_host_form(monkeypatch):
+    """Resident._shift with fp32 numpy standing in for the chip's eltwise ops: the rows it makes are _operands'
+    rows at the device rows of _layout, every row stays under its particle's bound, and the turn count is exact."""
+    import tt_relion.resident as rs
+    f32 = lambda f: (lambda *a: f(*(np.float32(v) if np.isscalar(v) else v for v in a)).astype(np.float32))  # noqa: E731
+    seen = {}
+
+    def rnd(u):
+        seen["u"] = u
+        return np.rint(u)
+    fake = types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object, deallocate=lambda t: None,
+                                 multiply=f32(np.multiply), add=f32(np.add), subtract=f32(np.subtract), round=rnd,
+                                 cos=f32(np.cos), sin=f32(np.sin), concat=lambda ts, dim: np.concatenate(ts, dim))
+    monkeypatch.setattr(rs, "ttnn", fake)
+    rng = np.random.default_rng(1)
+    N, P = 21, 3000
+    nt = rng.integers(20, 40, N)
+    pn = np.repeat(np.arange(N), nt)
+    xr, xi = (rng.normal(size=(2, N, P)) * 50).astype(np.float32)
+    w = rng.uniform(0, 1, (N, P)).astype(np.float32)
+    tx, ty = rng.uniform(-0.17, 0.17, (2, len(pn))).astype(np.float32)
+    x, y = rng.integers(0, 91, P).astype(np.float32), rng.integers(-90, 91, P).astype(np.float32)
+    r = Resident(None)
+    r._put = lambda v, layout=None: np.ascontiguousarray(v, np.float32)
+    r.P, r.NC, r.pkey = P, -(-P // 1024), "k"
+    r.K = r.NC * 2048
+    dr, sel, nb, rows = r._layout(pn, N)
+    assert np.array_equal(dr % nb, pn) and len(sel) == N
+    U, V, M, A2, nx = r._shift_operands(xr, xi, w, x, y)
+    A = r._shift(U, V, tx, ty, dr, nb, rows)
+    A0, A20, nx0 = r._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, rows)
+    assert A.shape == A0.shape == (rows, r.K)
+    assert np.array_equal(A2, A20) and np.array_equal(nx, nx0)
+    assert np.abs(A[dr].astype(np.float64) - A0[dr]).max() < 1e-6 * np.abs(A0).max()
+    assert np.sqrt(((A[dr].astype(np.float64) - A0[dr]) ** 2).mean() / (A0[dr].astype(np.float64) ** 2).mean()) < 2e-7
+    assert (np.abs(A).reshape(rows // nb, nb, -1)[:, :N].max(2) <= M.max(1) * (1 + 1e-5)).all()
+    # the turn count of every row and pixel is exact in fp32: its float64 recomputation has the same bits
+    tp = 2 * np.pi
+    q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(tx).max() * 90.0 + np.abs(ty).max() * 90.0) / tp + 1))))
+    a, b = np.rint(tx.astype(np.float64) / tp * q) / q, np.rint(ty.astype(np.float64) / tp * q) / q
+    u64 = a[:, None] * r._kchip(x[None], x[None]).astype(np.float64) + b[:, None] * r._kchip(y[None], y[None])
+    assert np.array_equal(seen["u"][dr].astype(np.float64), u64)
+    # a pixel set with a fractional coordinate keeps the host form
+    r.pkey = "frac"
+    assert r._shift_operands(xr, xi, w, x + 0.5, y) is None
