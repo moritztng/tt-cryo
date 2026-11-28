@@ -7,6 +7,7 @@ fp32 on the SFPU in RELION's order (x, y, z), so the result is fp32-exact agains
 """
 from __future__ import annotations
 
+import os
 
 import ttnn
 from tt_bio import core_split
@@ -64,19 +65,30 @@ def proj_lerp(table, idx, frc):
 
 
 ROT_DIR = kernel_dir("proj_rot")
-CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG = 6, 7, 8, 9, 10, 11, 12
+# 1: the SFPU makes the next chunk's coordinates before this chunk's lerps, so the reader's gather and the lerps overlap
+AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
+CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17
 
 
-def proj_rot(table, pix, rot, geom):
+def proj_rot(table, pix, rot, geom, img=None, On=1, T=0):
     """Full on-chip projection: rot fp32 RM [O, 8] = PF * (e0, e1, e3, e4, e6, e7, 0, 0) per orientation; pix fp32 RM
     [2 NC, 1024] = pixel x, y per 1024-pixel chunk (pad pixels far outside the radius); table as proj_lerp, laid out on the
-    padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows."""
+    padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows.
+
+    With img, the direct squared difference of T translations: orientations o come in runs of On per particle, and
+    img fp32 RM [(O / On) NC (2 T + 1), 1024] holds per (particle, chunk) the tile g = sqrt(w) and then per
+    translation t the tiles g re(S_t X), g im(S_t X). Out fp32 RM [O T, 1024]: row (o, t) = 1,024 lane sums whose
+    total is sum w |ref_o - S_t X|^2 over the pixels; the projection itself stays on the core."""
     import struct
     dev = pix.device()
     O, NC = int(rot.shape[0]), int(pix.shape[0]) // 2
     assert int(rot.shape[1]) == 8 and int(pix.shape[1]) == 1024 and int(table.shape[1]) == 16
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([2 * O * NC, 1024]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
-                                         ttnn.DRAM_MEMORY_CONFIG)
+    NA = 2 * T + 1 if T else 0
+    assert (img is None) == (T == 0) and (T == 0 or (O % On == 0 and tuple(img.shape) == (O // On * NC * NA, 1024)))
+    assert T <= 16, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([O * T if T else 2 * O * NC, 1024]), ttnn.float32,
+                                         ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    img = rot if img is None else img           # the kernels take four tensors; without T the fourth is never read
     g = dev.compute_with_storage_grid_size()
     _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, O, 0)
 
@@ -89,6 +101,9 @@ def proj_rot(table, pix, rot, geom):
            cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4), cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4),
            cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 32, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 3),
            cb(CB_FLAG, ttnn.uint32, 1024, 1)]
+    if T:
+        cbs += [cb(CB_A, f32, _PAGE, 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, 2 * T), cb(CB_B, f32, _PAGE, 4)]
+        cbs[5] = cb(CB_OUT, f32, _PAGE, 2 * T)
     rt = ttnn.RuntimeArgs()
     first = 0
     for group, per in ((cg1, w1), (cg2, w2)):
@@ -102,20 +117,22 @@ def proj_rot(table, pix, rot, geom):
     src = lambda n: str(ROT_DIR / n)  # noqa: E731
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     lim = struct.unpack("<I", struct.pack("<f", float(geom["maxR2"] + 1)))[0]
-    rct = acc(table) + acc(pix) + acc(rot) + [NC, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"]]
+    rct = acc(table) + acc(pix) + acc(rot) + acc(img) + [NC, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"],
+                                                         -geom["initZ"], On, NA]
     reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rt,
-                                   common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address()],
+                                   common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address(),
+                                                        img.buffer_address()],
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(out) + [NC], runtime_args=rt,
+                                   compile_time_args=acc(out) + [NC, T], runtime_args=rt,
                                    common_runtime_args=[out.buffer_address()], config=ttnn.WriterConfigDescriptor())
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for i in (CB_V, CB_F, CB_X, CB_Y, CB_C, CB_XY, CB_P, CB_Q):
+    for i in (CB_V, CB_F, CB_X, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_A, CB_GB, CB_ACC, CB_B):
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
-                                    compile_time_args=[NC], runtime_args=rt, config=cfg)
-    ttnn.generic_op([table, pix, rot, out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
+                                    compile_time_args=[NC, AHEAD, T], runtime_args=rt, config=cfg)
+    ttnn.generic_op([table, pix, rot, img, out] if T else [table, pix, rot, out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return out
