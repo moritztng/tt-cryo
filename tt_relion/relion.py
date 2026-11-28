@@ -328,11 +328,10 @@ class _Server:
             elif int(ans[1]) < 0:
                 out = None
             elif len(ans) >= 3:
-                from multiprocessing import resource_tracker, shared_memory
+                from multiprocessing import shared_memory
                 n = int(ans[1])
                 best_off = (3 * n + 1) & ~1
                 ovf = shared_memory.SharedMemory(name=ans[2])
-                resource_tracker.unregister(ovf._name, "shared_memory")
                 try:
                     ovf.unlink()
                     obuf = np.ndarray((best_off + 2 * N,), np.float32, ovf.buf)
