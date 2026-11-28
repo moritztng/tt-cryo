@@ -1,0 +1,370 @@
+RELION 5 (7f45a711): back-projection with one splat per shared orientation (TT_RELION_SUMS_SHARED, on by default).
+
+Applies on top of relion5-sums-defer.patch. In a search without orientation priors every particle draws its
+orientations from one grid of rotation matrices, and the 8-voxel splat is linear in the image it spreads. So
+backprojectRef3D adds a (particle, orientation)'s weighted image and weight to a row kept per matrix, and each row
+is splatted once, when the volume is read at the end of the E-step. A wide iteration (thousands of significant
+samples per particle) then pays the splat per orientation of the grid, not per particle and orientation. The splat
+itself is RELION's, moved into a function both callers use. A particle's pixels without positive weight are left
+out of the row, as RELION skips them. The sums are the same products added in another order; float64 form and
+test: tt_relion/sums.py backproject_shared, tests/test_sums.py.
+TT_RELION_SUMS_SHARED=0 turns it off. TT_RELION_SUMS_SHARED_MB (default 3072) caps the rows of one volume; past
+the cap, with orientation priors (local searches), multi-body or tomo data, the splat is direct as before.
+
+--- a/src/acc/acc_backprojector.h
++++ b/src/acc/acc_backprojector.h
+@@ -54,6 +54,62 @@
+ };
+ #endif
+ 
++#ifdef ALTCPU
++#include <atomic>
++// Shared-orientation back-projection. In a search without orientation priors every particle draws its orientations
++// from one grid, and the splat is linear in the image. So a (particle, orientation) adds its weighted image and
++// weight to a row kept per rotation matrix (the six entries the splat uses, by bit pattern), and each row is
++// splatted once when the volume is read. The sums are the same products added in another order.
++// TT_RELION_SUMS_SHARED=0 turns it off; TT_RELION_SUMS_SHARED_MB caps the rows of one volume (default 3072): past
++// the cap a new matrix is splatted directly as before.
++class AccBackprojector;
++struct AccOrientRows
++{
++	struct Row { XFLOAT e[6]; std::mutex m; XFLOAT *v; Row *next; };   // v: real, imag, weight, each [img_x * img_y]
++	enum { BUCKETS = 1 << 16, STRIPES = 1 << 10 };
++	Row *bucket[BUCKETS];
++	std::mutex stripe[STRIPES];
++	std::atomic<size_t> rows, uses;
++	size_t max_bytes;
++	int img_x, img_y;                                   // of the rows held; another size is splatted directly
++	void (*splat)(AccBackprojector &, AccOrientRows &); // set by the kernel's caller, which sees the kernel
++	AccOrientRows(size_t cap): rows(0), uses(0), max_bytes(cap), img_x(0), img_y(0), splat(NULL)
++	{ for (int i = 0; i < BUCKETS; i++) bucket[i] = NULL; }
++	// The row of this matrix, made empty if new; NULL when it has to be splatted directly.
++	Row *row(const XFLOAT *eulers, int x, int y)
++	{
++		XFLOAT e[6] = {eulers[0], eulers[1], eulers[3], eulers[4], eulers[6], eulers[7]};
++		unsigned k[6], h = 2166136261u;
++		memcpy(k, e, sizeof(k));
++		for (int i = 0; i < 6; i++) h = (h ^ k[i]) * 16777619u;
++		h ^= h >> 15;
++		std::lock_guard<std::mutex> l(stripe[h % STRIPES]);
++		if (!img_x) { img_x = x; img_y = y; }
++		if (img_x != x || img_y != y) return NULL;
++		Row **b = &bucket[h % BUCKETS];
++		for (Row *r = *b; r; r = r->next)
++			if (!memcmp(r->e, e, sizeof(e))) { uses++; return r; }
++		const size_t n = 3 * (size_t)x * (size_t)y;
++		if ((rows + 1) * n * sizeof(XFLOAT) > max_bytes) return NULL;
++		Row *r = new Row;
++		memcpy(r->e, e, sizeof(e));
++		r->v = (XFLOAT *)calloc(n, sizeof(XFLOAT));
++		if (!r->v) { delete r; return NULL; }
++		r->next = *b; *b = r;
++		rows++; uses++;
++		return r;
++	}
++	void clear()
++	{
++		for (int i = 0; i < BUCKETS; i++)
++			for (Row *r = bucket[i]; r; ) { Row *n = r->next; free(r->v); delete r; r = n; }
++		for (int i = 0; i < BUCKETS; i++) bucket[i] = NULL;
++		rows = 0; uses = 0; img_x = img_y = 0;
++	}
++	~AccOrientRows() { clear(); }
++};
++#endif
++
+ class AccBackprojector
+ {
+ 
+@@ -70,6 +126,8 @@
+ 	void splatTake(std::vector<AccSplatPixel> &log);    // an empty log for one kernel call
+ 	void splatGive(std::vector<AccSplatPixel> &log);    // hand it back filled; applies a batch when one is full
+ 	void splatFlush(bool wait, bool tail = false);      // apply what is waiting; tail: called outside a kernel call
++	AccOrientRows *shared;                              // NULL: every (particle, orientation) is splatted as it comes
++	void sharedFlush();                                 // splat the rows; called outside a kernel call, before a read
+ #endif
+ 
+ 	size_t allocaton_size;
+@@ -92,7 +150,7 @@
+ 				d_mdlReal(NULL), d_mdlImag(NULL), d_mdlWeight(NULL),
+ 				stream(0)
+ #ifdef ALTCPU
+-				, mutexes(0), splat(0)
++				, mutexes(0), splat(0), shared(0)
+ #endif
+ 	{}
+ 
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -68,6 +68,8 @@
+ 			// hit L3 directly in parallel instead of serialising --j threads behind one flusher.
+ 			splat = (mdlZ > 1 && !force_off && (force_on || vol_bytes > (80u << 20))) ? new AccSplatLog : NULL;
+ 			if (splat && b && atol(b) > 0) splat->batch_pixels = atol(b);
++			const char *s = getenv("TT_RELION_SUMS_SHARED"), *m = getenv("TT_RELION_SUMS_SHARED_MB");
++			shared = (mdlZ > 1 && !(s && s[0] == '0')) ? new AccOrientRows((size_t)(m && atol(m) > 0 ? atol(m) : 3072) << 20) : NULL;
+ 		}
+ #endif
+ 
+@@ -111,6 +113,16 @@
+ 	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 2 * splat->batch_pixels);
+ }
+ 
++void AccBackprojector::sharedFlush()
++{
++	if (!shared || !shared->rows) return;
++	static const char *region = "shared_splat";
++	TTProf::tic(region);
++	shared->splat(*this, *shared);
++	shared->clear();
++	TTProf::toc(region);
++}
++
+ void AccBackprojector::splatFlush(bool wait, bool tail)
+ {
+ 	if (!splat) return;
+@@ -252,6 +264,7 @@
+ void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
+ {
+ #ifdef ALTCPU
++	sharedFlush();
+ 	splatFlush(true, true);
+ #endif
+ #ifdef _CUDA_ENABLED
+@@ -289,6 +302,7 @@
+ void AccBackprojector::getMdlDataPtrs(XFLOAT *& r, XFLOAT *& i, XFLOAT *& w)
+ {
+ #ifdef ALTCPU
++	sharedFlush();
+ 	splatFlush(true, true);
+ 	r = d_mdlReal;
+ 	i = d_mdlImag;
+@@ -328,6 +342,8 @@
+ 		free(d_mdlReal);
+ 		delete [] mutexes;
+ 		delete splat;
++		delete shared;
++		shared = NULL;
+ 		splat = NULL;
+ #endif
+ 
+--- a/src/acc/acc_helper_functions.h
++++ b/src/acc/acc_helper_functions.h
+@@ -123,7 +123,8 @@
+ 		bool data_is_3D,
+ 		bool do_grad,
+ 		bool ctf_premultiplied,
+-		deviceStream_t optStream);
++		deviceStream_t optStream,
++		bool shared_grid = false);
+ 
+ template< typename T>
+ void deviceInitComplexValue(AccPtr<T> &data, XFLOAT value)
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -592,7 +592,8 @@
+ 		bool data_is_3D,
+ 		bool do_grad,
+ 		bool ctf_premultiplied,
+-		deviceStream_t optStream)
++		deviceStream_t optStream,
++		bool shared_grid)
+ {
+ 
+ 	if(BP.mdlZ==1)
+@@ -1129,6 +1130,8 @@
+ #else
+ 			{
+ 			std::vector<AccSplatPixel> splat_log, *defer = NULL;
++			AccOrientRows *rows = shared_grid ? BP.shared : NULL;
++			if (rows) rows->splat = &CpuKernels::splatShared;
+ 			if (BP.splat) { BP.splatTake(splat_log); defer = &splat_log; }
+ 			if(ctf_premultiplied)
+ 				CpuKernels::backprojectRef3D<true>(imageCount,
+@@ -1139,7 +1142,7 @@
+ 					BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
+-					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL);
++					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL, rows);
+ 			else
+ 				CpuKernels::backprojectRef3D<false>(imageCount,
+ 					d_img_real, d_img_imag,
+@@ -1149,7 +1152,7 @@
+ 					BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
+-					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL);
++					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL, rows);
+ 			if (defer) BP.splatGive(splat_log);
+ 			}
+ #endif
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -3876,7 +3876,9 @@
+ 					accMLO->dataIs3D,
+ 					(baseMLO->do_grad),
+ 					ctf_premultiplied,
+-					accMLO->classStreams[iclass]);
++					accMLO->classStreams[iclass],
++					// without orientation priors every particle draws from one grid of rotation matrices
++					baseMLO->mymodel.orientational_prior_mode == NOPRIOR && baseMLO->mymodel.nr_bodies == 1 && !op.is_tomo);
+ 
+ 				CTOC(accMLO->timer,"backproject");
+ 
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -1,3 +1,6 @@
++#include <thread>
++#include <mutex>
++#include <atomic>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <signal.h>
+@@ -494,6 +497,17 @@
+ // translation index. Since sin(a+B) = sin(A) * cos(B) + cos(A) * sin(B), and
+ // cos(A+B) = cos(A) * cos(B) - sin(A) * sin(B), we can use lookup table to
+ // compute sin(x*tx + y*ty) and cos(x*tx + y*ty).
++// One image row of one orientation into the volume: where its pixels land, then RELION's 8-voxel splat (or the
++// deferred log). real, imag and Fweight hold the row's weighted sums for x < xmax and are overwritten.
++inline void splatRow(
++		const XFLOAT *s_eulers, int y, int xmax,
++		XFLOAT *real, XFLOAT *imag, XFLOAT *Fweight,
++		XFLOAT *g_model_real, XFLOAT *g_model_imag, XFLOAT *g_model_weight,
++		int max_r2_vol, XFLOAT padding_factor,
++		unsigned mdl_x, unsigned mdl_y, int mdl_inity, int mdl_initz,
++		tbb::spin_mutex *mutexes,
++		std::vector<AccSplatPixel> *defer, AccBackprojector *bp_defer);
++
+ template < bool CTF_PREMULTIPLIED >
+ inline
+ void backprojectRef3D(
+@@ -525,7 +539,8 @@
+ 		int      mdl_initz,
+ 		tbb::spin_mutex *mutexes,
+ 		std::vector<AccSplatPixel> *defer = NULL,
+-		AccBackprojector *bp_defer = NULL)
++		AccBackprojector *bp_defer = NULL,
++		AccOrientRows *shared = NULL)
+ {
+ 	int img_y_half = img_y / 2;
+ 	int img_y_half_2 = img_y_half * img_y_half;
+@@ -550,10 +565,10 @@
+ 	
+ 	XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
+ 
+-	alignas(MEM_ALIGN) XFLOAT xp[img_x], yp[img_x], zp[img_x];
+ 	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
++	const size_t img_xy = (size_t)img_x * (size_t)img_y;
++	std::vector<XFLOAT> acc;
+ 
+-		
+ 	for (unsigned long img=0; img<imageCount; img++) {
+ 		if (!live_image[img])
+ 			continue;
+@@ -561,7 +576,8 @@
+ 		for(int i = 0; i < 9; i++)
+ 			s_eulers[i] = g_eulers[img*9+i];
+ 
+-		size_t mdl_x_mdl_y = (size_t)mdl_x * (size_t)mdl_y;
++		AccOrientRows::Row *row = shared ? shared->row(s_eulers, img_x, img_y) : NULL;
++		if (row) acc.assign(3 * img_xy, (XFLOAT) 0.0);
+ 		size_t pixel = 0;
+ 		for(int iy = 0; iy < img_y; iy++) {
+ 			int y = iy;
+@@ -634,6 +650,47 @@
+ 				}
+ 			}
+ 
++			if (row)
++			{
++				// the row's sums go to the orientation's shared row; a pixel RELION would skip adds nothing
++				XFLOAT *a = &acc[pixel];
++				for(int x=0; x<xmax; x++) {
++					bool live = Fweight[x] > (XFLOAT) 0.0;
++					a[x]                = live ? real[x]    : (XFLOAT) 0.0;
++					a[img_xy + x]       = live ? imag[x]    : (XFLOAT) 0.0;
++					a[2 * img_xy + x]   = live ? Fweight[x] : (XFLOAT) 0.0;
++				}
++			}
++			else
++				splatRow(s_eulers, y, xmax, real, imag, Fweight, g_model_real, g_model_imag, g_model_weight,
++						max_r2_vol, padding_factor, mdl_x, mdl_y, mdl_inity, mdl_initz, mutexes, defer, bp_defer);
++
++			pixel += (size_t)img_x;
++		} // for y direction
++		if (row)
++		{
++			std::lock_guard<std::mutex> l(row->m);
++			XFLOAT *v = row->v;
++#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++			#pragma omp simd
++#endif
++			for (size_t i = 0; i < 3 * img_xy; i++)
++				v[i] += acc[i];
++		}
++	} // for img
++}
++
++inline void splatRow(
++		const XFLOAT *s_eulers, int y, int xmax,
++		XFLOAT *real, XFLOAT *imag, XFLOAT *Fweight,
++		XFLOAT *g_model_real, XFLOAT *g_model_imag, XFLOAT *g_model_weight,
++		int max_r2_vol, XFLOAT padding_factor,
++		unsigned mdl_x, unsigned mdl_y, int mdl_inity, int mdl_initz,
++		tbb::spin_mutex *mutexes,
++		std::vector<AccSplatPixel> *defer, AccBackprojector *bp_defer)
++{
++			alignas(MEM_ALIGN) XFLOAT xp[xmax + 1], yp[xmax + 1], zp[xmax + 1];
++			size_t mdl_x_mdl_y = (size_t)mdl_x * (size_t)mdl_y;
+ #if _OPENMP >= 201307	// For OpenMP 4.0 and later
+ 			#pragma omp simd simdlen(SIMD_LEN)
+ #endif
+@@ -766,10 +823,45 @@
+ 					g_model_weight[3UL * idx_tmp]+=dd111 * Fweight[x];
+ 				}
+ 			}  // for x direction
++}
+ 
+-			pixel += (size_t)img_x;
+-		} // for y direction
+-	} // for img
++// Splat every row of the table: for each matrix what the kernel above does after its translation loop.
++inline void splatShared(AccBackprojector &BP, AccOrientRows &t)
++{
++	const int img_x = t.img_x, img_y = t.img_y, img_y_half = img_y / 2, img_y_half_2 = img_y_half * img_y_half;
++	const size_t img_xy = (size_t)img_x * (size_t)img_y;
++	const int max_r2_vol = BP.maxR2 * BP.padding_factor * BP.padding_factor;
++	std::atomic<int> next(0);
++	auto work = [&]()
++	{
++		alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
++		XFLOAT s_eulers[9];
++		std::vector<AccSplatPixel> splat_log, *defer = NULL;
++		if (BP.splat) { BP.splatTake(splat_log); defer = &splat_log; }
++		for (int b; (b = next++) < AccOrientRows::BUCKETS; )
++			for (AccOrientRows::Row *r = t.bucket[b]; r; r = r->next)
++			{
++				s_eulers[0] = r->e[0]; s_eulers[1] = r->e[1]; s_eulers[3] = r->e[2];
++				s_eulers[4] = r->e[3]; s_eulers[6] = r->e[4]; s_eulers[7] = r->e[5];
++				for (int iy = 0; iy < img_y; iy++)
++				{
++					int y = iy > img_y_half ? iy - img_y : iy;
++					int xmax = sqrt((XFLOAT)(img_y_half_2 - y * y));
++					const XFLOAT *a = r->v + (size_t)iy * img_x;
++					memcpy(real, a, sizeof(XFLOAT) * xmax);
++					memcpy(imag, a + img_xy, sizeof(XFLOAT) * xmax);
++					memcpy(Fweight, a + 2 * img_xy, sizeof(XFLOAT) * xmax);
++					splatRow(s_eulers, y, xmax, real, imag, Fweight, BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
++							max_r2_vol, (XFLOAT)BP.padding_factor, (unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, BP.mdlInitZ,
++							BP.mutexes, defer, BP.splat ? &BP : NULL);
++				}
++			}
++		if (defer) BP.splatGive(splat_log);
++	};
++	std::vector<std::thread> pool;
++	for (unsigned i = 1; i < std::min(8u, std::max(1u, std::thread::hardware_concurrency())); i++) pool.emplace_back(work);
++	work();
++	for (size_t i = 0; i < pool.size(); i++) pool[i].join();
+ }
+ 
+ template < bool DATA3D, bool CTF_PREMULTIPLIED >
