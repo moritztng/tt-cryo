@@ -523,3 +523,24 @@ def test_threads_stand_back_while_a_leader_sends_its_batch(monkeypatch):
     relion._stand_back()
     assert 0.08 < time.time() - t2 < 0.5
     relion._stage(-1)
+
+
+def test_own_form_auto_gate(monkeypatch):
+    """TT_RELION_OWN_FORM=<n> keeps small-union fine passes on d2 and routes large balanced local/final sets to d2_own."""
+    from tt_relion import relion
+    mk = lambda ons, t=9: [{"eul": np.zeros((o, 9), np.float32), "tx": np.zeros(t, np.float32)} for o in ons]  # noqa: E731
+    monkeypatch.setattr(relion, "_RESIDENT", True)
+    monkeypatch.setattr(relion, "_BACKEND", "ttnn")
+    monkeypatch.setattr(relion, "_OWN_FORM", 0)
+    assert not relion._use_own(mk([180] * 30), same=False)
+    monkeypatch.setattr(relion, "_OWN_FORM", 1)
+    assert relion._use_own(mk([10] * 30), same=False)
+    assert not relion._use_own(mk([180] * 30), same=True)
+    monkeypatch.setattr(relion, "_OWN_FORM", 1500)
+    assert relion._use_own(mk([180] * 30), same=False)          # local/final coarse: O_union=5400, On=192
+    assert not relion._use_own(mk([10] * 30), same=False)       # global/local fine: O_union=300 < 1500
+    assert not relion._use_own(mk([180]), same=False)           # single particle: no union waste
+    assert not relion._use_own(mk([900] + [10] * 29), same=False)  # skewed fine batch: On=1024 >> mean
+    assert not relion._use_own(mk([1200] * 4), same=False)      # On > 1024 stays on d2
+    assert not relion._use_own(mk([180] * 30, t=600), same=False)  # > 512 translations stays on d2
+
