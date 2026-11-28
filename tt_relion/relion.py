@@ -912,8 +912,30 @@ _TILE_ROWS = 512
 
 
 # TT_RELION_OWN_FORM=1: a batch of particles with their own orientation sets goes to the chip as one small product
-# per particle instead (Resident.d2_own), each particle against its own set alone. Off by default.
-_OWN_FORM = os.environ.get("TT_RELION_OWN_FORM", "") not in ("", "0")
+# per particle instead (Resident.d2_own), each particle against its own set alone.
+# TT_RELION_OWN_FORM=<n> (n >= 2): auto-gate d2_own when the union has >= n orientations, >= 2 particles, padded
+# per-particle width On <= 1024 (well inside OCH=4096), and len(batch) * On <= 2 * sum(on) (keeps small-union fine
+# passes on d2 and moves large-union local/final coarse passes to d2_own). Off (0) by default.
+_OWN_FORM = int(os.environ.get("TT_RELION_OWN_FORM", "0") or "0")
+
+
+def _use_own(batch, same):
+    if not _OWN_FORM or same or not _RESIDENT or _BACKEND != "ttnn":
+        return False
+    if max(b["tx"].size for b in batch) > 512:
+        return False
+    if _OWN_FORM == 1:
+        return True
+    if len(batch) < 2:
+        return False
+    ons = [len(b["eul"]) for b in batch]
+    o_sum = sum(ons)
+    if o_sum < _OWN_FORM:
+        return False
+    o_max = max(ons)
+    on_pad = -(-o_max // 32) * 32
+    on_pad = on_pad if on_pad <= 256 else -(-on_pad // 256) * 256
+    return on_pad <= 1024 and len(batch) * on_pad <= 2 * o_sum
 
 
 # TT_RELION_NICE=<n>: a RELION --j thread lowers its own priority by n once it has been through a batch. The device
@@ -1107,8 +1129,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                     st = lambda k: np.stack([b[k] for b in batch])  # noqa: E731
                     cat = lambda k: np.concatenate([b[k] for b in batch])  # noqa: E731
                     cand = prior is not None and same        # own orientation sets: the window is cut per block here
-                    own = (_OWN_FORM and not same and _RESIDENT and _BACKEND == "ttnn"
-                           and max(b["tx"].size for b in batch) <= 512)
+                    own = _use_own(batch, same)
                     res = diff2_coarse_batch(mdl_mv, batch[0]["eul"] if same else cat("eul"), cat("tx"), cat("ty"),
                                              np.repeat(np.arange(len(batch)), [b["tx"].size for b in batch]),
                                              st("ir"), st("ii"), st("w"), *geom, shared=same,
