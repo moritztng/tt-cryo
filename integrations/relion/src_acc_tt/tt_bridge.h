@@ -1,6 +1,8 @@
 #ifndef ACC_TT_BRIDGE_H_
 #define ACC_TT_BRIDGE_H_
 
+#include <algorithm>
+
 // Tenstorrent backend bridge. The ONLY file in RELION that knows about Python.
 //
 // The interface is deliberately plain C++ over plain arrays so that replacing the embedded-CPython

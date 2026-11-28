@@ -54,19 +54,24 @@ diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
 index 67e78850..f25c2ede 100644
 --- a/src/acc/acc_backprojector_impl.h
 +++ b/src/acc/acc_backprojector_impl.h
-@@ -59,6 +59,11 @@ size_t AccBackprojector::setMdlDim(
+@@ -59,6 +59,16 @@ size_t AccBackprojector::setMdlDim(
  		d_mdlWeight = d_mdlReal + 2;
  
          mutexes = new tbb::spin_mutex[mdlZ*mdlY];
 +		{
 +			const char *e = getenv("TT_RELION_SPLAT_DEFER"), *b = getenv("TT_RELION_SPLAT_BATCH");
-+			splat = (mdlZ > 1 && !(e && e[0] == '0')) ? new AccSplatLog : NULL;
++			const size_t vol_bytes = (size_t)mdlXYZ * sizeof(XFLOAT) * 3;
++			const bool force_on = (e && e[0] == '1');
++			const bool force_off = (e && e[0] == '0');
++			// Defer only when the volume exceeds L3 (> 80 MB): small early-iteration volumes (e.g. it002 at 58 MB)
++			// hit L3 directly in parallel instead of serialising --j threads behind one flusher.
++			splat = (mdlZ > 1 && !force_off && (force_on || vol_bytes > (80u << 20))) ? new AccSplatLog : NULL;
 +			if (splat && b && atol(b) > 0) splat->batch_pixels = atol(b);
 +		}
  #endif
  
  		allocaton_size = mdlXYZ * sizeof(XFLOAT) * 3;
-@@ -67,6 +72,116 @@ size_t AccBackprojector::setMdlDim(
+@@ -67,6 +77,141 @@ size_t AccBackprojector::setMdlDim(
  	return allocaton_size;
  }
  
@@ -81,6 +86,16 @@ index 67e78850..f25c2ede 100644
 +
 +void AccBackprojector::splatGive(std::vector<AccSplatPixel> &log)
 +{
++	if (log.empty())
++	{
++		std::lock_guard<std::mutex> l(splat->lists);
++		if (splat->spare.size() < 64 && log.capacity() <= (1u << 17))
++		{
++			splat->spare.emplace_back();
++			splat->spare.back().swap(log);
++		}
++		return;
++	}
 +	size_t waiting;
 +	{
 +		std::lock_guard<std::mutex> l(splat->lists);
@@ -102,16 +117,25 @@ index 67e78850..f25c2ede 100644
 +	// a flush inside a kernel call is counted in RELION's "backproject" region; the one before a read is not
 +	static const char *region = "splat_flush_tail";
 +	if (tail) TTProf::tic(region);
-+	std::vector<std::vector<AccSplatPixel> > batch;
++	for (;;)
 +	{
-+		std::lock_guard<std::mutex> l(splat->lists);
-+		batch.swap(splat->pending);
-+		splat->pending_pixels = 0;
-+	}
-+	size_t n = 0;
-+	for (size_t i = 0; i < batch.size(); i++) n += batch[i].size();
-+	if (n)
-+	{
++		std::vector<std::vector<AccSplatPixel> > batch;
++		size_t n = 0;
++		{
++			std::lock_guard<std::mutex> l(splat->lists);
++			if (!tail && splat->pending_pixels < splat->batch_pixels) break;
++			// Pop at most one batch (~batch_pixels) per pass so splat->sorted stays bounded (~100 MB).
++			while (!splat->pending.empty() && (n == 0 || n + splat->pending.back().size() <= splat->batch_pixels))
++			{
++				size_t sz = splat->pending.back().size();
++				n += sz;
++				splat->pending_pixels -= sz;
++				batch.emplace_back();
++				batch.back().swap(splat->pending.back());
++				splat->pending.pop_back();
++			}
++		}
++		if (n == 0) break;
 +		// stable counting sort by tile = (lower z plane, band of 32 rows of the lower y)
 +		const int BAND = 32, bands = (mdlY + BAND - 1) / BAND;
 +		std::vector<unsigned> &start = splat->start;
@@ -168,13 +192,19 @@ index 67e78850..f25c2ede 100644
 +			q[0] += dd110 * p.real; q[1] += dd110 * p.imag; q[2] += dd110 * p.weight;
 +			q[3] += dd111 * p.real; q[4] += dd111 * p.imag; q[5] += dd111 * p.weight;
 +		}
-+	}
-+	std::lock_guard<std::mutex> l(splat->lists);
-+	for (size_t i = 0; i < batch.size(); i++)
-+	{
-+		batch[i].clear();
-+		splat->spare.emplace_back();
-+		splat->spare.back().swap(batch[i]);
++		{
++			std::lock_guard<std::mutex> l(splat->lists);
++			for (size_t i = 0; i < batch.size(); i++)
++			{
++				if (splat->spare.size() < 64 && batch[i].capacity() <= (1u << 17))
++				{
++					batch[i].clear();
++					splat->spare.emplace_back();
++					splat->spare.back().swap(batch[i]);
++				}
++			}
++		}
++		if (!tail) break;
 +	}
 +	if (tail) TTProf::toc(region);
 +}
@@ -183,7 +213,7 @@ index 67e78850..f25c2ede 100644
  void AccBackprojector::initMdl()
  {
  #if defined DEBUG_CUDA || defined DEBUG_HIP
-@@ -106,6 +221,9 @@ void AccBackprojector::initMdl()
+@@ -106,6 +252,9 @@ void AccBackprojector::initMdl()
  
  void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
  {
@@ -193,7 +223,7 @@ index 67e78850..f25c2ede 100644
  #ifdef _CUDA_ENABLED
  	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream)); //Make sure to wait for remaining kernel executions
  
-@@ -141,6 +259,7 @@ void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
+@@ -141,6 +290,7 @@ void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
  void AccBackprojector::getMdlDataPtrs(XFLOAT *& r, XFLOAT *& i, XFLOAT *& w)
  {
  #ifdef ALTCPU
@@ -201,7 +231,7 @@ index 67e78850..f25c2ede 100644
  	r = d_mdlReal;
  	i = d_mdlImag;
  	w = d_mdlWeight;
-@@ -178,6 +297,8 @@ void AccBackprojector::clear()
+@@ -178,6 +328,8 @@ void AccBackprojector::clear()
  #else
  		free(d_mdlReal);
  		delete [] mutexes;
@@ -229,7 +259,7 @@ index f26bc6b9..006b8b0f 100644
  					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
  					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
 -					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
-+					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer);
++					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL);
  			else
  				CpuKernels::backprojectRef3D<false>(imageCount,
  					d_img_real, d_img_imag,
@@ -238,7 +268,7 @@ index f26bc6b9..006b8b0f 100644
  					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
  					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
 -					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
-+					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer);
++					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL);
 +			if (defer) BP.splatGive(splat_log);
 +			}
  #endif
@@ -248,17 +278,18 @@ diff --git a/src/acc/cpu/cpu_kernels/BP.h b/src/acc/cpu/cpu_kernels/BP.h
 index 0dfd39e1..212b3727 100644
 --- a/src/acc/cpu/cpu_kernels/BP.h
 +++ b/src/acc/cpu/cpu_kernels/BP.h
-@@ -523,7 +523,8 @@ void backprojectRef3D(
+@@ -523,7 +523,9 @@ void backprojectRef3D(
  		unsigned mdl_y,
  		int      mdl_inity,
  		int      mdl_initz,
 -		tbb::spin_mutex *mutexes)
 +		tbb::spin_mutex *mutexes,
-+		std::vector<AccSplatPixel> *defer = NULL)
++		std::vector<AccSplatPixel> *defer = NULL,
++		AccBackprojector *bp_defer = NULL)
  {
  	int img_y_half = img_y / 2;
  	int img_y_half_2 = img_y_half * img_y_half;
-@@ -663,6 +664,13 @@ void backprojectRef3D(
+@@ -663,6 +665,18 @@ void backprojectRef3D(
  				if (Fweight[x] <= (XFLOAT) 0.0)
  					continue;
  
@@ -266,6 +297,11 @@ index 0dfd39e1..212b3727 100644
 +				{
 +					AccSplatPixel sp = {xp[x], yp[x], zp[x], real[x], imag[x], Fweight[x]};
 +					defer->push_back(sp);
++					if (bp_defer && defer->size() >= (1u << 16))
++					{
++						bp_defer->splatGive(*defer);
++						bp_defer->splatTake(*defer);
++					}
 +					continue;
 +				}
 +
