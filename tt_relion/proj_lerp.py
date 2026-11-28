@@ -68,9 +68,10 @@ ROT_DIR = kernel_dir("proj_rot")
 # 1: the SFPU makes the next chunk's coordinates before this chunk's lerps, so the reader's gather and the lerps overlap
 AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
 CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17
+CB_FOLD = 18
 
 
-def proj_rot(table, pix, rot, geom, img=None, On=1, T=0):
+def proj_rot(table, pix, rot, geom, img=None, On=1, T=0, fold=False):
     """Full on-chip projection: rot fp32 RM [O, 8] = PF * (e0, e1, e3, e4, e6, e7, 0, 0) per orientation; pix fp32 RM
     [2 NC, 1024] = pixel x, y per 1024-pixel chunk (pad pixels far outside the radius); table as proj_lerp, laid out on the
     padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows.
@@ -78,7 +79,9 @@ def proj_rot(table, pix, rot, geom, img=None, On=1, T=0):
     With img, the direct squared difference of T translations: orientations o come in runs of On per particle, and
     img fp32 RM [(O / On) NC (2 T + 1), 1024] holds per (particle, chunk) the tile g = sqrt(w) and then per
     translation t the tiles g re(S_t X), g im(S_t X). Out fp32 RM [O T, 1024]: row (o, t) = 1,024 lane sums whose
-    total is sum w |ref_o - S_t X|^2 over the pixels; the projection itself stays on the core."""
+    total is sum w |ref_o - S_t X|^2 over the pixels; the projection itself stays on the core. fold: the writer adds
+    the 1,024 lane sums exactly and the output is uint32 RM [O, 64]: words 2 t, 2 t + 1 = low, high half of the total
+    in units of 2^-40, word 63 non-zero if a lane sum was outside the fold's range (negative, not finite, >= 8,192)."""
     import struct
     dev = pix.device()
     O, NC = int(rot.shape[0]), int(pix.shape[0]) // 2
@@ -86,8 +89,10 @@ def proj_rot(table, pix, rot, geom, img=None, On=1, T=0):
     NA = 2 * T + 1 if T else 0
     assert (img is None) == (T == 0) and (T == 0 or (O % On == 0 and tuple(img.shape) == (O // On * NC * NA, 1024)))
     assert T <= 16, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([O * T if T else 2 * O * NC, 1024]), ttnn.float32,
-                                         ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    assert T or not fold
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64] if fold else [O * T if T else 2 * O * NC, 1024]),
+                                         ttnn.uint32 if fold else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
+                                         ttnn.DRAM_MEMORY_CONFIG)
     img = rot if img is None else img           # the kernels take four tensors; without T the fourth is never read
     g = dev.compute_with_storage_grid_size()
     _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, O, 0)
@@ -104,6 +109,7 @@ def proj_rot(table, pix, rot, geom, img=None, On=1, T=0):
     if T:
         cbs += [cb(CB_A, f32, _PAGE, 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, 2 * T), cb(CB_B, f32, _PAGE, 4)]
         cbs[5] = cb(CB_OUT, f32, _PAGE, 2 * T)
+        cbs += [cb(CB_FOLD, ttnn.uint32, 256, 1)] if fold else []
     rt = ttnn.RuntimeArgs()
     first = 0
     for group, per in ((cg1, w1), (cg2, w2)):
@@ -125,7 +131,7 @@ def proj_rot(table, pix, rot, geom, img=None, On=1, T=0):
                                                         img.buffer_address()],
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(out) + [NC, T], runtime_args=rt,
+                                   compile_time_args=acc(out) + [NC, T, int(fold)], runtime_args=rt,
                                    common_runtime_args=[out.buffer_address()], config=ttnn.WriterConfigDescriptor())
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64

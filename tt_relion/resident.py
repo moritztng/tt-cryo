@@ -48,6 +48,9 @@ OWN_NB = int(os.environ.get("TT_RELION_OWN_NB", "0"))
 # 1: d2_own forms sum w |ref - img|^2 directly in float32 on the core that projects (proj_rot with img), with no digit
 # product. Up to 16 translations per particle; more take the digit path.
 OWN_DIRECT = int(os.environ.get("TT_RELION_OWN_DIRECT", "0"))
+# 1: the chip adds the direct form's 1,024 lane sums itself (exactly, in the writer) and 256 B per orientation come
+# back. 0: the lane sums come back, 4 KB per (orientation, translation), and are added here.
+OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
 
 
 def _nb(tiles, most):
@@ -568,9 +571,14 @@ class Resident:
             t_rot = self._put(rot.reshape(q * On, 8), ttnn.ROW_MAJOR_LAYOUT)
             t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
             t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
-            D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, On=On, T=T)
+            D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, On=On, T=T, fold=bool(OWN_FOLD))
             t0 = self._mark("proj_s", t0, ("own_direct", q, On, T, self.NC))
-            v = ttnn.to_torch(D).double().numpy().reshape(q, On, T, 1024).sum(-1)
+            if OWN_FOLD:
+                u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(q * On, 64) & 0xffffffff
+                assert not u[:, 63].any(), "a lane sum outside the range of the chip's fold"
+                v = ((u[:, 1:2 * T:2] * 4294967296.0 + u[:, 0:2 * T:2]) * 2.0 ** -40).reshape(q, On, T)
+            else:
+                v = ttnn.to_torch(D).double().numpy().reshape(q, On, T, 1024).sum(-1)
             for t in (D, t_img, t_rot):
                 ttnn.deallocate(t)
             t0 = self._mark("read_s", t0)
