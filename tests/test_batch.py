@@ -379,6 +379,8 @@ def test_unweighted_pixels_are_not_handed_over(monkeypatch):
     seen = []
 
     class Stub:
+        inflight = 1
+
         def d2(self, mdl_mv, model, eul, x, y, xr, xi, w, tx, ty, pn, key, prior, own):
             seen.append((x.size, key))
             ref = np.exp(1j * (np.outer(eul[:, 0], x) + np.outer(eul[:, 1], y)).astype(np.float64))      # [O, P]

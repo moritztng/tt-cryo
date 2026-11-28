@@ -177,6 +177,7 @@ class _Server:
         self.sent = self.got = 0            # staged requests written / replies read: replies come in that order
         self.turn = threading.Condition(threading.Lock())
         self.inflight = 0                   # batches reserved on, sent to or running on this chip (under _glock)
+        self.t_sent = 0.0                   # timestamp when the last request was written (oldest-running tie-break)
 
     def _segment(self, need, k=None):
         """float32 view of this server's shared segment, at least need bytes (k: of its staged slot k). A segment
@@ -258,10 +259,19 @@ class _Server:
         k, held = None, True
         self.lock.acquire()
         try:
-            if _STAGE:
-                k = self.busy.index(False)
-                self.busy[k] = True
             send = model[0] != self.model_key
+            if _STAGE:
+                if send:
+                    # Keep large one-time model uploads on slot 0 so slot 1 never grows to hold a 1.4 GB volume.
+                    with self.turn:
+                        while self.got != self.sent or self.busy[0]:
+                            self.turn.wait()
+                        k = 0
+                        self.busy[0] = True
+                else:
+                    with self.turn:
+                        k = self.busy.index(False)
+                        self.busy[k] = True
             parts = ([np.frombuffer(mdl_mv, dtype=np.float32)] if send else []) + [eul, x, y, xr, xi, w, tx, ty, pn]
             if prior is not None:
                 cap = int(prior[3])
@@ -293,6 +303,7 @@ class _Server:
             self.p.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
             self.p.stdin.flush()
             self.model_key = model[0]
+            self.t_sent = t1
             _staged()
             if k is not None:
                 my, self.sent = self.sent, self.sent + 1
@@ -316,6 +327,20 @@ class _Server:
                 out = buf[o:o + R * O].reshape(R, O).copy()
             elif int(ans[1]) < 0:
                 out = None
+            elif len(ans) >= 3:
+                from multiprocessing import resource_tracker, shared_memory
+                n = int(ans[1])
+                best_off = (3 * n + 1) & ~1
+                ovf = shared_memory.SharedMemory(name=ans[2])
+                resource_tracker.unregister(ovf._name, "shared_memory")
+                try:
+                    ovf.unlink()
+                    obuf = np.ndarray((best_off + 2 * N,), np.float32, ovf.buf)
+                    out = (obuf[:n].view(np.int32).copy(), obuf[n:2 * n].view(np.int32).copy(),
+                           obuf[2 * n:3 * n].copy(), obuf[best_off:].view(np.float64).copy())
+                    del obuf
+                finally:
+                    ovf.close()
             else:
                 n = int(ans[1])
                 out = (buf[o:o + n].view(np.int32).copy(), buf[o + cap:o + cap + n].view(np.int32).copy(),
@@ -331,7 +356,9 @@ class _Server:
             if held:
                 self.lock.release()
             if k is not None:
-                self.busy[k] = False
+                with self.turn:
+                    self.busy[k] = False
+                    self.turn.notify_all()
         return out
 
 
@@ -364,8 +391,9 @@ def _server():
 
 def _idle(full=False):
     """Staged hand-over, under _glock: a chip with nothing on it, or, for a full batch, one that runs a batch and has
-    none waiting behind it (that batch is then with the server before the chip is free)."""
-    s = min(_srv, key=lambda v: v.inflight)
+    none waiting behind it (that batch is then with the server before the chip is free). Ties go to the chip whose
+    running batch started earliest (finishes soonest)."""
+    s = min(_srv, key=lambda v: (v.inflight, getattr(v, "t_sent", 0.0)))
     return s if s.inflight == 0 or (full and s.inflight == 1) else None
 
 
@@ -944,11 +972,11 @@ def _use_own(batch, same):
 # 0 (the default): off.
 _NICE = int(os.environ.get("TT_RELION_NICE", "0"))
 _YIELD = float(os.environ.get("TT_RELION_YIELD_MS", "250")) / 1e3       # 0 = off
-# TT_RELION_STAGE=1: staged hand-over. A full batch does not wait for an idle chip: its leader writes it to a chip
-# that still runs the batch before it (a second shared segment, the request in the server's pipe), so the server
-# starts it the moment it has answered that one and no thread has to be woken in between. A batch that is not
-# full still waits for an idle chip, so batches are no smaller than without it. Off by default.
-_STAGE = os.environ.get("TT_RELION_STAGE", "") not in ("", "0")
+# TT_RELION_STAGE=1 (default): staged hand-over. A full batch does not wait for an idle chip: its leader writes it to
+# a chip that still runs the batch before it (a second shared segment, the request in the server's pipe), so the
+# server starts it the moment it has answered that one and no thread has to be woken in between. A batch that is not
+# full still waits for an idle chip, so batches are no smaller than without it. Set 0 to turn off.
+_STAGE = os.environ.get("TT_RELION_STAGE", "1") not in ("", "0")
 _staging = [0]                      # leaders between a chip reserved and their batch sent to it
 _calm = threading.Condition(threading.Lock())
 
@@ -1096,9 +1124,18 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                         finally:
                             _gcv.acquire()
                     s = _idle(_take(g["q"])[1])
+                    waited, graces = False, 0
                     while s is None:
+                        waited = True
                         _gcv.wait(0.05)
                         s = _idle(_take(g["q"])[1])
+                        if (s is not None and waited and graces < 3 and not _take(g["q"])[1]
+                                and len(g["q"]) < max(2, _BATCH // 4)):
+                            graces += 1
+                            grace = time.time() + min(_BATCH_WAIT, 0.025)
+                            while not _take(g["q"])[1] and time.time() < grace:
+                                _gcv.wait(grace - time.time())
+                            s = _idle(_take(g["q"])[1])
                     s.inflight += 1
                     _tl.reserved = s
                     if _YIELD > 0:

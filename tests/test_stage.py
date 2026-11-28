@@ -139,3 +139,74 @@ def test_threads_stage_full_batches_only(monkeypatch):
         [t.join() for t in th]
         assert not bad and len(good) == n * rounds and most[0] == want and srv.inflight == 0 and time.time() - t0 < 1.5, (n, most, srv.inflight)
         assert not relion._groups
+
+
+def test_idle_breaks_ties_by_earliest_sent(monkeypatch):
+    from tt_relion import relion
+
+    class S:
+        def __init__(self, n, t):
+            self.inflight, self.t_sent = n, t
+
+    srv = [S(1, 20.0), S(1, 10.0), S(1, 15.0)]
+    monkeypatch.setattr(relion, "_srv", srv)
+    assert relion._idle(True) is srv[1]
+    srv[1].inflight = 2
+    assert relion._idle(True) is srv[2]
+    assert relion._idle(False) is None
+
+
+OVF_SERVER = """
+import json, sys
+from multiprocessing import resource_tracker, shared_memory
+import numpy as np
+segs = {}
+for line in sys.stdin:
+    req = json.loads(line)
+    name = req["shm"].lstrip("/")
+    if name not in segs:
+        segs[name] = shared_memory.SharedMemory(name=req["shm"])
+        segs[name].unlink()
+    N, R, O, P = req["dims"]
+    n = int(req["prior"][1]) + 7
+    best_off = (3 * n + 1) & ~1
+    ovf = shared_memory.SharedMemory(create=True, size=4 * (best_off + 2 * N))
+    resource_tracker.unregister(ovf._name, "shared_memory")
+    obuf = np.ndarray((best_off + 2 * N,), np.float32, ovf.buf)
+    obuf[:n].view(np.int32)[:] = np.arange(n, dtype=np.int32)
+    obuf[n:2 * n].view(np.int32)[:] = np.arange(n, dtype=np.int32) + 100
+    obuf[2 * n:3 * n] = np.arange(n, dtype=np.float32) * 0.25
+    obuf[best_off:].view(np.float64)[:] = np.arange(N, dtype=np.float64) + 1.5
+    del obuf
+    oname = ovf.name
+    ovf.close()
+    print(f"ok {n} {oname}", flush=True)
+"""
+
+
+def test_candidate_overflow_returns_via_oneshot_segment_and_unlinks(monkeypatch):
+    import os
+    from tt_relion import relion
+    monkeypatch.setattr(relion, "_STAGE", True)
+    s = object.__new__(relion._Server)
+    s.p = subprocess.Popen([sys.executable, "-c", OVF_SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    s.lock, s.shm, s.model_key, s.t_sent = threading.Lock(), None, None, 0.0
+    s.c = {"calls": 0, "bytes": 0, "rt_s": 0.0, "copy_s": 0.0}
+    s.segs, s.busy, s.drop, s.sent, s.got = {}, [False, False], [], 0, 0
+    s.turn = threading.Condition(threading.Lock())
+    mdl = np.zeros(4, np.float32)
+    N, R, O, P, cap = 3, 6, 5, 16, 4
+    before = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
+    a = lambda *sh: np.zeros(sh, np.float32)  # noqa: E731
+    rr, oo, dl, best = s.d2(mdl, ["k", 4], a(O, 9), a(P), a(P), a(N, P), a(N, P), a(N, P),
+                            a(R), a(R), a(R), None, prior=(a(O), a(R), 40.0, cap))
+    n = cap + 7
+    assert np.array_equal(rr, np.arange(n, dtype=np.int32))
+    assert np.array_equal(oo, np.arange(n, dtype=np.int32) + 100)
+    assert np.array_equal(dl, np.arange(n, dtype=np.float32) * 0.25)
+    assert np.array_equal(best, np.arange(N, dtype=np.float64) + 1.5)
+    assert s.segs[0] is not None and 1 not in s.segs
+    if os.path.isdir("/dev/shm"):
+        assert not (set(os.listdir("/dev/shm")) - before)
+    s.p.stdin.close()
+    assert s.p.wait(10) == 0
