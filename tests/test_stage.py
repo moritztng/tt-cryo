@@ -210,3 +210,26 @@ def test_candidate_overflow_returns_via_oneshot_segment_and_unlinks(monkeypatch)
         assert not (set(os.listdir("/dev/shm")) - before)
     s.p.stdin.close()
     assert s.p.wait(10) == 0
+
+
+def test_server_wait_ready_retries_transient_open_failure(monkeypatch, tmp_path):
+    """If a device server exits before printing 'ready' (e.g. FW-init timeout), wait_ready respawns it."""
+    from tt_relion import relion
+    cnt = tmp_path / "attempts"
+    script = (
+        f"import pathlib, sys; p = pathlib.Path({str(cnt)!r}); "
+        "n = int(p.read_text()) if p.exists() else 0; p.write_text(str(n + 1)); "
+        "sys.exit(1) if n == 0 else print('ready', flush=True); sys.stdin.readline()"
+    )
+    monkeypatch.setattr(relion.time, "sleep", lambda _s: None)
+    s = object.__new__(relion._Server)
+    s.chip, s._env = "27", {}
+    s._start = lambda: setattr(
+        s, "p", subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    )
+    s._start()
+    s.wait_ready(retries=2)
+    assert int(cnt.read_text()) == 2
+    s.p.stdin.close()
+    assert s.p.wait(10) == 0
+

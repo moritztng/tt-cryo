@@ -39,7 +39,21 @@ def main():
     import torch
     import ttnn
 
-    dev = ttnn.open_device(device_id=0)
+    slots = int(os.environ.get("TT_RELION_OPEN_SLOTS", "4"))
+    if slots > 0:
+        import fcntl
+        cid = os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0]
+        slot = (int(cid) if cid.isdigit() else os.getpid()) % slots
+        with open("/tmp/tt_relion_open_%d_%d.lock" % (os.getuid(), slot), "a+") as lfd:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            try:
+                dev = ttnn.open_device(device_id=0)
+            finally:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+    else:
+        dev = ttnn.open_device(device_id=0)
+    reply.write("ready\n")
+    reply.flush()
     cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=getattr(ttnn.MathFidelity, sys.argv[1]),
                                           math_approx_mode=False, fp32_dest_acc_en=True,
                                           packer_l1_acc=True)

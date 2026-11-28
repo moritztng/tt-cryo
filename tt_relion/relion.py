@@ -160,13 +160,15 @@ _MPI_ENV = ("OMPI_", "PMIX_", "OPAL_", "ORTE_", "PRTE_")
 class _Server:
     """One chip's device server (tt_relion/device_server.py) and the shared memory it reads."""
 
-    def __init__(self, chip=None):
-        import subprocess
-        env = {k: v for k, v in os.environ.items() if not k.startswith(_MPI_ENV)}
+    def __init__(self, chip=None, wait_ready=True):
+        self.chip = chip
+        self._env = {k: v for k, v in os.environ.items() if not k.startswith(_MPI_ENV)}
         if chip is not None:
-            env["TT_VISIBLE_DEVICES"] = chip
-        self.p = subprocess.Popen([_PYTHON, "-m", "tt_relion.device_server", _FIDELITY],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True)
+            self._env["TT_VISIBLE_DEVICES"] = chip
+        self.p = None
+        self._start()
+        if wait_ready:
+            self.wait_ready()
         self.lock = threading.Lock()
         self.shm = None
         self.lhs_key = None                 # key of the lhs this server's chip holds
@@ -178,6 +180,25 @@ class _Server:
         self.turn = threading.Condition(threading.Lock())
         self.inflight = 0                   # batches reserved on, sent to or running on this chip (under _glock)
         self.t_sent = 0.0                   # timestamp when the last request was written (oldest-running tie-break)
+
+    def _start(self):
+        import subprocess
+        self.p = subprocess.Popen([_PYTHON, "-m", "tt_relion.device_server", _FIDELITY],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self._env, text=True)
+
+    def wait_ready(self, retries=3):
+        """Wait for the server's 'ready' handshake after open_device; respawn on transient FW-init timeout."""
+        for attempt in range(retries + 1):
+            line = self.p.stdout.readline().strip()
+            if line == "ready":
+                return
+            rc = self.p.wait()
+            if attempt == retries:
+                raise RuntimeError("device server chip=%s failed to open (rc=%s, got=%r)" % (self.chip, rc, line))
+            print("tt_relion.relion: device server chip=%s failed to open (rc=%s), retrying (%d/%d)"
+                  % (self.chip, rc, attempt + 1, retries), file=sys.stderr, flush=True)
+            time.sleep(1.0)
+            self._start()
 
     def _segment(self, need, k=None):
         """float32 view of this server's shared segment, at least need bytes (k: of its staged slot k). A segment
@@ -369,7 +390,23 @@ def _server():
         with _lock:
             if _free is None:
                 chips = [c for c in os.environ.get("RLX_RANK_CHIPS", "").split(",") if c] or [None]
-                _srv.extend(_Server(c) for c in chips)
+                srvs = [_Server(c, wait_ready=False) for c in chips]
+                try:
+                    for s in srvs:
+                        s.wait_ready()
+                except Exception:
+                    for s in srvs:
+                        try:
+                            s.p.stdin.close()
+                        except Exception:
+                            pass
+                    for s in srvs:
+                        try:
+                            s.p.wait(timeout=5)
+                        except Exception:
+                            pass
+                    raise
+                _srv.extend(srvs)
                 q = queue.Queue()
                 for s in _srv:
                     q.put(s)
