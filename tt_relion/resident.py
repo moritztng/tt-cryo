@@ -37,9 +37,9 @@ SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
 # TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
 # that phase has taken at the same shapes. A wait on the device keeps one host thread busy for as long as it lasts;
-# a sleep does not, and the cores go to RELION's threads. 0 (the default): off. Below 1 the sleep ends before the chip
-# does unless a phase got faster than it has ever been.
-SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0"))
+# a sleep does not, and the cores go to RELION's threads. Default 0.85 (0 turns it off). Below 1 the sleep ends before
+# the chip does unless a phase got faster than it has ever been.
+SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
@@ -307,6 +307,8 @@ class Resident:
         row_of = np.full(rows, -1, np.int64)
         row_of[dr] = np.arange(len(dr))
         rr, oo, vv = [], [], []
+        total_O = sum(O for _, _, O in kept)
+        all_dense = True
         for D, o0, O in kept:
             res = cand_compact(D, t_thr, rows, O)
             if res is None:                     # more candidates than the kernel's buffers: this chunk comes back whole
@@ -315,6 +317,7 @@ class Resident:
                 v_ = d[r_, c_]
                 self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
             else:
+                all_dense = False
                 r_, c_ = np.divmod(res[0], O)
                 r_, v_ = row_of[r_], res[1]
             ttnn.deallocate(D)
@@ -327,7 +330,8 @@ class Resident:
         assert np.isfinite(best).all(), "a particle's window missed its own best sample"
         dl = vv - best[pn[rr]]
         k = np.flatnonzero(dl < window)
-        k = k[np.lexsort((oo[k], rr[k]))]
+        if not (all_dense and len(kept) == 1):
+            k = k[np.argsort(rr[k].astype(np.int64) * total_O + oo[k], kind="quicksort")]
         self.c["cand"] = self.c.get("cand", 0) + len(k)
         return rr[k].astype(np.int32), oo[k].astype(np.int32), dl[k].astype(np.float32), best
 

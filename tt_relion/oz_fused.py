@@ -15,10 +15,10 @@ from .kdir import kernel_dir
 
 KDIR = kernel_dir("oz_fused")
 RB, NB, KR = 16, 8, 15
-# TT_RELION_OZ_ZIG=1: balanced unit order. A unit is (digit k, row block, column block) and costs k + 1 digit pairs;
-# cores take consecutive units, so in the plain k-major order the cores holding the last digits do about twice the
-# mean work (2n / (n + 1)) and set the wall. The zigzag order pairs digit k with n - 1 - k. Same sums, same output.
-ZIG = int(os.environ.get("TT_RELION_OZ_ZIG", "") not in ("", "0"))
+# TT_RELION_OZ_ZIG=1 (default): balanced unit order. A unit is (digit k, row block, column block) and costs k + 1 digit
+# pairs; cores take consecutive units, so in the plain k-major order the cores holding the last digits do about twice
+# the mean work (2n / (n + 1)) and set the wall. The zigzag order pairs digit k with n - 1 - k. Same sums, same output.
+ZIG = int(os.environ.get("TT_RELION_OZ_ZIG", "1") not in ("", "0"))
 
 
 def oz_fused(A, B, n, rb=RB, nb=NB, bt=False, q=1, adm=False, bdm=False):
@@ -226,9 +226,15 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17):
     ttnn.generic_op([D, thr, OUT, CNT], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
     cnt = ttnn.to_torch(CNT).numpy().astype(np.int64)[:, 0]
     if cnt.max() > cap:
-        need = int(-(-cnt.max() // 256) * 256)
+        need = int(cap)
+        while need < int(cnt.max()):
+            need <<= 1
         ttnn.deallocate(OUT); ttnn.deallocate(CNT)
-        return None if need > max_cap else cand_compact(D, thr, rows, cols, need, max_cap)
+        # Power-of-2 bucket caps kernel compiles to a handful; if the padded compaction buffer
+        # would move at least as many bytes as reading D whole, return None to read D directly.
+        if need > max_cap or 2 * ncores * need >= rows * cols:
+            return None
+        return cand_compact(D, thr, rows, cols, need, max_cap)
     o = np.ascontiguousarray(ttnn.to_torch(OUT).numpy()).astype(np.int64) & 0xffffffff
     idx = np.concatenate([o[j, 0:2 * cnt[j]:2] for j in range(ncores)])
     val = np.concatenate([o[j, 1:2 * cnt[j]:2] for j in range(ncores)]).astype(np.uint32).view(np.float32)

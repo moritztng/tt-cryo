@@ -96,18 +96,32 @@ def main():
             res.set_radius(maxR2)       # the pass's, not the model's: coarse and fine cut one model at two radii
             res.set_pixels((P, x.tobytes(), y.tobytes()), x, y)
             t1 = time.time()
-            ncand = None
+            ncand, ovf_name = None, None
             if pr:
                 cap = int(pr[1])
                 rr, oo, dl, best = res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                           pn.astype(np.int64), x, y, req.get("ref_key"),
                                           prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])))
-                ncand = len(rr) if len(rr) <= cap else -1
-                if ncand >= 0:
+                ncand = len(rr)
+                if ncand <= cap:
                     out[:ncand].view(np.int32)[:] = rr
                     out[cap:cap + ncand].view(np.int32)[:] = oo
                     out[2 * cap:2 * cap + ncand] = dl
                     out[3 * cap:].view(np.float64)[:] = best
+                else:
+                    # Overflow: return candidates in a one-shot shared segment instead of re-running d2 on chip.
+                    from multiprocessing import resource_tracker
+                    best_off = (3 * ncand + 1) & ~1
+                    ovf = shared_memory.SharedMemory(create=True, size=4 * (best_off + 2 * N))
+                    resource_tracker.unregister(ovf._name, "shared_memory")
+                    obuf = np.ndarray((best_off + 2 * N,), np.float32, ovf.buf)
+                    obuf[:ncand].view(np.int32)[:] = rr
+                    obuf[ncand:2 * ncand].view(np.int32)[:] = oo
+                    obuf[2 * ncand:3 * ncand] = dl
+                    obuf[best_off:].view(np.float64)[:] = best
+                    del obuf
+                    ovf_name = ovf.name
+                    ovf.close()
             elif own:
                 out[:] = np.concatenate([b.ravel() for b in res.d2_own(
                     eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty, pn.astype(np.int64), x, y)])
@@ -129,7 +143,12 @@ def main():
                 seen = ph
             client = req.get("client", client)
             calls += 1
-            reply.write("ok\n" if ncand is None else "ok %d\n" % ncand)
+            if ncand is None:
+                reply.write("ok\n")
+            elif ovf_name is not None:
+                reply.write("ok %d %s\n" % (ncand, ovf_name))
+            else:
+                reply.write("ok %d\n" % ncand)
             continue
         nc, m, kc, n = req["shape"]
         buf = np.ndarray((nc * m * kc + nc * kc * n + nc * m * n,), np.float32, shm.buf)
