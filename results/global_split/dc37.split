@@ -1,0 +1,35 @@
+estep 1: wall_s 14.9 particles 3840 chip_ms/p 31.14 busy 29.14 idle 2.00 busy_share 0.936
+  P 4493 fine: batches 298 p/b 12.9 rows/b 956 O/b 1653 ms/b 302 | chip_ms/p 23.47: read_req 0.01 host 2.12 proj 2.81 refdig 2.56 imgdig 5.45 prod 9.99 read 0.45 wait 0.08 | slept 5.29 cpu 25.23 dense_chunks 0 reproj_batches 298
+  P 285 coarse: batches 170 p/b 22.6 rows/b 474 O/b 4608 ms/b 128 | chip_ms/p 5.67: read_req 1.03 host 0.20 proj 0.12 refdig 0.19 imgdig 0.31 prod 2.50 read 1.27 wait 0.05 | slept 1.79 cpu 5.11 dense_chunks 334 reproj_batches 8
+estep 2: wall_s 102.8 particles 7668 chip_ms/p 107.25 busy 86.83 idle 20.42 busy_share 0.810
+  P 4493 fine: batches 778 p/b 9.9 rows/b 799 O/b 5575 ms/b 752 | chip_ms/p 76.31: read_req 0.12 host 6.20 proj 9.59 refdig 9.65 imgdig 10.16 prod 36.29 read 4.18 wait 0.12 | slept 28.26 cpu 30.39 dense_chunks 0 reproj_batches 778
+  P 285 coarse: batches 564 p/b 13.6 rows/b 285 O/b 4608 ms/b 143 | chip_ms/p 10.52: read_req 0.01 host 0.44 proj 0.17 refdig 0.25 imgdig 0.73 prod 3.69 read 4.56 wait 0.68 | slept 2.27 cpu 3.80 dense_chunks 1120 reproj_batches 28
+estep 3: wall_s 41.5 particles 3840 chip_ms/p 86.37 busy 73.25 idle 13.12 busy_share 0.848
+  P 4493 fine: batches 350 p/b 11.0 rows/b 896 O/b 4953 ms/b 713 | chip_ms/p 64.99: read_req 0.03 host 6.34 proj 7.98 refdig 7.30 imgdig 9.15 prod 31.11 read 2.97 wait 0.12 | slept 25.73 cpu 27.25 dense_chunks 0 reproj_batches 350
+  P 285 coarse: batches 219 p/b 17.4 rows/b 366 O/b 4608 ms/b 145 | chip_ms/p 8.26: read_req 0.01 host 0.37 proj 0.07 refdig 0.09 imgdig 0.59 prod 2.82 read 3.63 wait 0.70 | slept 1.73 cpu 3.49 dense_chunks 428 reproj_batches 7
+estep 4: wall_s 19.4 particles 3840 chip_ms/p 40.40 busy 38.18 idle 2.22 busy_share 0.945
+  P 4493 fine: batches 319 p/b 12.0 rows/b 950 O/b 2563 ms/b 405 | chip_ms/p 33.65: read_req 0.01 host 3.79 proj 4.09 refdig 3.38 imgdig 6.45 prod 15.01 read 0.80 wait 0.12 | slept 13.16 cpu 21.90 dense_chunks 0 reproj_batches 319
+  P 285 coarse: batches 179 p/b 21.3 rows/b 448 O/b 4608 ms/b 97 | chip_ms/p 4.53: read_req 0.01 host 0.27 proj 0.03 refdig 0.03 imgdig 0.36 prod 2.12 read 1.67 wait 0.05 | slept 1.47 cpu 2.62 dense_chunks 354 reproj_batches 3
+estep 5: wall_s 42.8 particles 7680 chip_ms/p 44.57 busy 39.59 idle 4.98 busy_share 0.888
+  P 4493 fine: batches 641 p/b 12.0 rows/b 949 O/b 2800 ms/b 419 | chip_ms/p 34.98: read_req 0.01 host 3.37 proj 4.30 refdig 3.59 imgdig 6.28 prod 16.45 read 0.86 wait 0.11 | slept 14.41 cpu 22.57 dense_chunks 0 reproj_batches 641
+  P 285 coarse: batches 359 p/b 21.3 rows/b 446 O/b 4608 ms/b 99 | chip_ms/p 4.61: read_req 0.01 host 0.25 proj 0.01 refdig 0.02 imgdig 0.36 prod 2.13 read 1.72 wait 0.12 | slept 1.45 cpu 2.77 dense_chunks 704 reproj_batches 3
+estep 6: wall_s 28.1 particles 3840 chip_ms/p 58.58 busy 52.59 idle 5.98 busy_share 0.898
+  P 4493 fine: batches 334 p/b 11.5 rows/b 938 O/b 3747 ms/b 537 | chip_ms/p 46.72: read_req 0.01 host 4.81 proj 5.75 refdig 4.88 imgdig 6.86 prod 22.70 read 1.59 wait 0.11 | slept 19.55 cpu 25.78 dense_chunks 0 reproj_batches 334
+  P 285 coarse: batches 186 p/b 20.5 rows/b 431 O/b 4608 ms/b 121 | chip_ms/p 5.87: read_req 0.01 host 0.32 proj 0.04 refdig 0.06 imgdig 0.41 prod 2.26 read 2.31 wait 0.46 | slept 1.51 cpu 3.34 dense_chunks 362 reproj_batches 6
+estep 7: wall_s 214.7 particles 19170 chip_ms/p 89.61 busy 72.16 idle 17.44 busy_share 0.805
+  P 4493 fine: batches 1767 p/b 10.8 rows/b 876 O/b 4940 ms/b 693 | chip_ms/p 63.92: read_req 0.03 host 6.30 proj 7.98 refdig 7.48 imgdig 8.97 prod 30.09 read 2.95 wait 0.11 | slept 25.62 cpu 25.72 dense_chunks 0 reproj_batches 1767
+  P 285 coarse: batches 1131 p/b 16.9 rows/b 356 O/b 4608 ms/b 140 | chip_ms/p 8.24: read_req 0.01 host 0.39 proj 0.05 refdig 0.08 imgdig 0.61 prod 2.89 read 3.60 wait 0.62 | slept 1.68 cpu 3.46 dense_chunks 2242 reproj_batches 44
+estep 8: wall_s 234.3 particles 22965 chip_ms/p 81.62 busy 59.90 idle 21.72 busy_share 0.734
+  P 4493 fine: batches 2308 p/b 10.0 rows/b 778 O/b 3693 ms/b 510 | chip_ms/p 51.29: read_req 0.03 host 4.54 proj 6.80 refdig 7.02 imgdig 8.34 prod 22.06 read 2.37 wait 0.11 | slept 19.34 cpu 22.66 dense_chunks 0 reproj_batches 2308
+  P 285 coarse: batches 1616 p/b 14.2 rows/b 298 O/b 4608 ms/b 122 | chip_ms/p 8.61: read_req 0.01 host 0.42 proj 0.08 refdig 0.19 imgdig 0.67 prod 3.63 read 3.41 wait 0.22 | slept 1.94 cpu 3.29 dense_chunks 3182 reproj_batches 111
+estep 9: wall_s 64.9 particles 3840 chip_ms/p 135.18 busy 108.69 idle 26.49 busy_share 0.804
+  P 4493 fine: batches 419 p/b 9.2 rows/b 755 O/b 6272 ms/b 874 | chip_ms/p 95.41: read_req 0.08 host 8.03 proj 12.02 refdig 12.62 imgdig 14.06 prod 42.54 read 5.92 wait 0.13 | slept 36.06 cpu 27.02 dense_chunks 0 reproj_batches 419
+  P 285 coarse: batches 318 p/b 12.0 rows/b 252 O/b 4608 ms/b 160 | chip_ms/p 13.28: read_req 0.01 host 0.56 proj 0.04 refdig 0.11 imgdig 0.97 prod 4.36 read 6.25 wait 0.98 | slept 2.13 cpu 4.10 dense_chunks 630 reproj_batches 14
+estep 10: wall_s 138.7 particles 22967 chip_ms/p 48.31 busy 40.48 idle 7.84 busy_share 0.838
+  P 4493 fine: batches 1914 p/b 12.0 rows/b 937 O/b 2730 ms/b 427 | chip_ms/p 35.55: read_req 0.01 host 3.33 proj 4.40 refdig 3.79 imgdig 6.85 prod 15.99 read 1.09 wait 0.10 | slept 14.71 cpu 20.18 dense_chunks 0 reproj_batches 1914
+  P 285 coarse: batches 1094 p/b 20.9 rows/b 440 O/b 4608 ms/b 103 | chip_ms/p 4.93: read_req 0.01 host 0.26 proj 0.01 refdig 0.03 imgdig 0.38 prod 2.19 read 1.87 wait 0.18 | slept 1.45 cpu 2.75 dense_chunks 2138 reproj_batches 25
+estep 11: wall_s 71.5 particles 5392 chip_ms/p 106.12 busy 80.99 idle 25.13 busy_share 0.763
+  P 4493 fine: batches 506 p/b 10.7 rows/b 876 O/b 5839 ms/b 773 | chip_ms/p 72.49: read_req 0.05 host 5.58 proj 9.22 refdig 8.83 imgdig 9.28 prod 36.05 read 3.37 wait 0.12 | slept 31.65 cpu 29.09 dense_chunks 0 reproj_batches 506
+  P 285 coarse: batches 330 p/b 16.3 rows/b 342 O/b 4608 ms/b 139 | chip_ms/p 8.49: read_req 0.01 host 0.35 proj 0.03 refdig 0.06 imgdig 0.57 prod 3.07 read 3.72 wait 0.69 | slept 1.77 cpu 3.69 dense_chunks 646 reproj_batches 15
+estep 13: wall_s 0.5 particles 296 chip_ms/p 13.85 busy 10.67 idle 3.19 busy_share 0.770
+  P 285 coarse: batches 13 p/b 22.8 rows/b 478 O/b 4608 ms/b 243 | chip_ms/p 10.67: read_req 6.94 host 0.16 proj 0.45 refdig 0.41 imgdig 0.27 prod 1.96 read 0.46 wait 0.01 | slept 1.34 cpu 9.47 dense_chunks 0 reproj_batches 7
