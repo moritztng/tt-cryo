@@ -140,11 +140,19 @@ def test_candidates_are_the_window_of_each_particle():
         assert np.array_equal(rr, want_r) and np.array_equal(oo, want_o) and np.array_equal(best, b)
         assert np.abs(dl - (E - b[pn][:, None])[want_r, want_o]).max() < 1e-4
 
-    # Dense fallback (cand_compact returns None): both single-chunk (already sorted) and multi-chunk match exactly.
+    # Dense fallback (all-dense single/multi-chunk and mixed compact-then-dense) matches exact sorted float64 window.
     import torch
     rs.ttnn.to_torch = lambda x: torch.from_numpy(x)
-    rs.cand_compact = lambda D, thr, rows, cols: None
-    for shape_list in (((512, 512),), ((512, 512), (300, 512))):
+    calls = [0]
+
+    def mixed_compact(D, thr, rows, cols):
+        calls[0] += 1
+        return compact(D, thr, rows, cols) if calls[0] == 1 else None
+
+    for mode, shape_list in (("dense", ((512, 512),)), ("dense", ((512, 512), (300, 512))),
+                             ("mixed", ((200, 256), (300, 512), (100, 256)))):
+        calls[0] = 0
+        rs.cand_compact = mixed_compact if mode == "mixed" else (lambda D, thr, rows, cols: None)
         N = 12
         pn = np.repeat(np.arange(N), 21)
         dr, sel, nb, rows = r._layout(pn, N)

@@ -308,30 +308,44 @@ class Resident:
         row_of[dr] = np.arange(len(dr))
         rr, oo, vv = [], [], []
         total_O = sum(O for _, _, O in kept)
-        all_dense = True
+        d_full = None
         for D, o0, O in kept:
-            res = cand_compact(D, t_thr, rows, O)
-            if res is None:                     # more candidates than the kernel's buffers: this chunk comes back whole
-                d = ttnn.to_torch(D).numpy()[dr, :O]
-                r_, c_ = np.nonzero(d < thr[dr].astype(np.float32)[:, None])
-                v_ = d[r_, c_]
+            res = None if d_full is not None else cand_compact(D, t_thr, rows, O)
+            if res is None:                     # dense fallback: read all remaining chunks into [R, total_O] (already sorted)
+                if d_full is None:
+                    d_full = np.full((len(dr), total_O), np.inf, np.float32)
+                    for r_p, o_p, v_p in zip(rr, oo, vv):
+                        d_full[r_p, o_p] = v_p
+                    rr.clear(); oo.clear(); vv.clear()
+                d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
                 self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
             else:
-                all_dense = False
                 r_, c_ = np.divmod(res[0], O)
-                r_, v_ = row_of[r_], res[1]
+                rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
             ttnn.deallocate(D)
-            rr.append(r_), oo.append(c_ + o0), vv.append(2.0 * v_.astype(np.float64) + plt[r_])
         ttnn.deallocate(t_thr)
-        rr, oo, vv = np.concatenate(rr), np.concatenate(oo), np.concatenate(vv)
+        if d_full is not None:
+            best = np.full(N, np.inf)
+            np.minimum.at(best, pn, 2.0 * d_full.min(axis=1).astype(np.float64) + plt)
+            assert np.isfinite(best).all(), "a particle's window missed its own best sample"
+            cut = (best[pn] + window - plt) * 0.5
+            cut_f = cut.astype(np.float32)
+            pre = cut_f + np.maximum(np.abs(cut_f) * np.float32(1e-5), np.float32(1e-3))
+            r_, c_ = np.nonzero(d_full < pre[:, None])
+            dl = 2.0 * d_full[r_, c_].astype(np.float64) + plt[r_] - best[pn[r_]]
+            k = np.flatnonzero(dl < window)
+            self.c["cand"] = self.c.get("cand", 0) + len(k)
+            return r_[k].astype(np.int32), c_[k].astype(np.int32), dl[k].astype(np.float32), best
+        rr = np.concatenate(rr)
+        oo = np.concatenate(oo)
+        vv = 2.0 * np.concatenate(vv).astype(np.float64) + plt[rr]
         assert (rr >= 0).all()
         best = np.full(N, np.inf)
         np.minimum.at(best, pn[rr], vv)
         assert np.isfinite(best).all(), "a particle's window missed its own best sample"
         dl = vv - best[pn[rr]]
         k = np.flatnonzero(dl < window)
-        if not (all_dense and len(kept) == 1):
-            k = k[np.argsort(rr[k].astype(np.int64) * total_O + oo[k], kind="quicksort")]
+        k = k[np.argsort(rr[k].astype(np.int64) * total_O + oo[k], kind="quicksort")]
         self.c["cand"] = self.c.get("cand", 0) + len(k)
         return rr[k].astype(np.int32), oo[k].astype(np.int32), dl[k].astype(np.float32), best
 
