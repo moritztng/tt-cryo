@@ -126,3 +126,41 @@ _rlnLogLikeliContribution differ 6 max 0.1
 _rlnNrOfSignificantSamples differ 2 max 1
 lf4                                      res 10.263830  dOri 0.151554 dOff 0.157245  corr h1 1.000000 (1-c 1.00e-11)  h2 1.000000 (1-c 2.95e-13)
 2026-11-28T23:15:58Z chain2 done
+2026-11-28T23:17:30Z lf5 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 src-x relion-f splat_defer default extra [] rem 420s MemAvailable 234 GB load1 43.73
+2026-11-28T23:19:56Z lf5 rc=1 wall 2:26.37 it026=yes aiclk samples 1056 under1200 0 min 1343 psm 0 load1 47.07
+P 26341 coarse: batches 431 particles/batch 30.5 rows/batch 275 tile_fill 0.54 O 5419 s/batch 1.669 total_s 719.3 particles/s/chip-busy 18.3
+P 26341 fine: batches 426 particles/batch 30.8 rows/batch 257 tile_fill 0.50 O 890 s/batch 0.606 total_s 258.0 particles/s/chip-busy 50.9
+span_s 126.1 chips 8 busy_s 977.3 busy_share 0.969
+estep 1: wall_s 126.1 batches 857 busy_s 977.3 busy_share 0.969 idle_ms_per_batch 22 tail_idle_s 13.8 slow_batches 8 slow_excess_s 84.7
+26 all: span_s 126.1 batches 857 chip_s 977 busy_share 0.969 particles 13156 chip_ms/particle 74.3 (busy) 76.7 (wall)
+TTPROF oneParticle                                    34262.0897       511.4706         6400   100.00%
+TTPROF storeWeightedSums                                503.2335       454.9544         6400    88.95%
+TTPROF wavg                                             284.4987       248.1944         6400    48.53%
+TTPROF backproject                                      204.2678       194.0666         6400    37.94%
+TTPROF oneParticle                                    35763.0528       519.9012         6400   100.00%
+TTPROF storeWeightedSums                                488.7794       443.1323         6400    85.23%
+TTPROF wavg                                             273.7217       240.5274         6406    46.26%
+TTPROF backproject                                      200.8262       190.1277         6401    36.57%
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 7672 max 0.003384
+_rlnLogLikeliContribution differ 6 max 0.1
+_rlnNrOfSignificantSamples differ 3 max 1
+lf1                                      res 10.263830  dOri 0.151548 dOff 0.157245  corr h1 1.000000 (1-c 3.82e-12)  h2 1.000000 (1-c 2.24e-12)
+2026-11-28T23:19:59Z lf done load1 47.07
+cmp lf4 lf5
+rows 13156 vs 13156
+_rlnAngleRot differ 2 max 0.175766
+_rlnAngleTilt differ 2 max 0.153191
+_rlnAnglePsi differ 2 max 0.234285
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 7674 max 0.000859
+_rlnLogLikeliContribution differ 3 max 0.1
+_rlnNrOfSignificantSamples differ 1 max 1
+lf5                                      res 10.263830  dOri 0.151547 dOff 0.157245  corr h1 1.000000 (1-c 4.02e-13)  h2 1.000000 (1-c 2.18e-12)
+2026-11-28T23:20:03Z chain3 done
