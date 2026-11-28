@@ -87,7 +87,8 @@ def proj_rot(table, pix, rot, geom, img=None, On=1, T=0, fold=False):
     O, NC = int(rot.shape[0]), int(pix.shape[0]) // 2
     assert int(rot.shape[1]) == 8 and int(pix.shape[1]) == 1024 and int(table.shape[1]) == 16
     NA = 2 * T + 1 if T else 0
-    assert (img is None) == (T == 0) and (T == 0 or (O % On == 0 and tuple(img.shape) == (O // On * NC * NA, 1024)))
+    assert (img is None) == (T == 0)
+    assert T == 0 or (O % On == 0 and int(img.shape[0]) == O // On * NC * NA and int(img.shape[1]) == 1024)
     assert T <= 16, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not fold
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64] if fold else [O * T if T else 2 * O * NC, 1024]),
