@@ -9,11 +9,11 @@ printf '{"host":"%s","card":"%s","holder":"worker:rlx-global","pid":%d,"acquired
 export PYTHONPATH=$HOME/fleet/env/lib/python3.10/site-packages TT_RELION_PYTHON=$HOME/fleet/env/bin/python
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 GLIBC_TUNABLES=glibc.malloc.hugetlb=1
 mkdir -p $G/runs
-( while :; do echo "$(date +%s) $(cat /sys/class/tenstorrent/tenstorrent\!$node/tt_aiclk) $(cut -d' ' -f1 /proc/loadavg)"; sleep 1; done > $G/runs/aiclk_$tag.tsv ) & S=$!
+( exec {fd}>&-; while :; do echo "$(date +%s) $(cat /sys/class/tenstorrent/tenstorrent\!$node/tt_aiclk) $(cut -d' ' -f1 /proc/loadavg)"; sleep 1; done > $G/runs/aiclk_$tag.tsv ) & S=$!
 for r in ${RECS:-g16h.rec.3268128 l24h}; do
   rt=${r%%.*}; rec=$(ls $B/rec/$rt/rec.*.pkl | head -1); [ "$r" != "$rt" ] && rec=$B/rec/$rt/${r#*.}.pkl
   ref=$B/runs/ref/$rt.$(basename $rec .pkl).npz
-  echo "$tag $rt $(date -u +%T) $(taskset -c $((c*4))-$((c*4+7)) bash $G/src/perf/rlx/bridge/replay_gate.sh $rec $ref $G/runs/${tag}_$rt CHIP=$c TT_RELION_BATCH=32 TO=${TO:-240} $kv 2>&1 | tail -1)" >> $G/gate.status
+  echo "$tag $rt $(date -u +%T) $(taskset -c $((c%8*8))-$((c%8*8+7)) bash $G/src/perf/rlx/bridge/replay_gate.sh $rec $ref $G/runs/${tag}_$rt CHIP=$c TT_RELION_BATCH=32 TO=${TO:-240} $kv 2>&1 | tail -1)" >> $G/gate.status
 done
 kill $S
 echo "$tag end $(date -u +%T) aiclk $(awk '{n++; if($2<1200) lo++; if(m==""||$2<m) m=$2} END{print "samples " n " under1200 " lo+0 " min " m}' $G/runs/aiclk_$tag.tsv)" >> $G/gate.status
