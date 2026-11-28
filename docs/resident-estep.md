@@ -207,12 +207,19 @@ batch that is not full waits for an idle chip as before. With staging on, `rt_s`
 request's wait behind the batch before it; the chip's idle time is read from the server's batch lines
 (`perf/rlx/ttb.py`, `idle_ms_per_batch`).
 
-Measured through RELION once (the same iteration, two chips, `--j 192`, the first run from its tree): the chip's
-wait fell from 30 ms to 9 ms a batch and the chips were busy 97 % of the E-step, with the same orientations in
-every row. No gain in the E-step is shown: it ran 482 batches where the gate alone ran 447 (54 particles a batch
-against 57.5), its chip seconds without the slow batches were 278 against 263, and its wall without them about 144 s
-against 140 s. The 21 ms a batch it saves is 5 s of that E-step on two chips, less than the difference between two
-runs of one tree. It stays off by default until a pair of second runs, back to back, shows which way it goes.
+Measured through RELION on warm runs of the same iteration (two chips, `--j 192`, batch 96, AICLK 1,350, `0/13,156`
+Rot/Tilt/Psi diffs): staging cut chip idle from 30 ms to 7 ms a batch, raised chip busy from 94.8 % to 97.4-97.6 %,
+and brought E-step wall from 144.1 s (146.1 s on a fresh second tree sharing the kernel cache) down to 131.6 s and
+135.4 s across two runs. It stays off by default until checked on smaller batches (32 particles, `--j 160`) where fewer
+threads are held in flight.
+
+### Sharing kernel builds across trees
+
+tt-metal keys compiled kernel binaries by source path, so the first run from every fresh checkout or copy of the tree
+rebuilds all kernels (31 to 83 chip seconds of slow batches on two chips). By default (`TT_RELION_KERNEL_CACHE=1`, set
+`0` to disable), `tt_relion/kdir.py` copies kernel sources once to a content-hashed path under
+`~/.cache/tt-relion/kernels`. On a fresh second tree on two chips, the first run dropped from 31.4 s of slow batches
+(151.2 s E-step) to 7.2 s (146.1 s E-step, matching the 5.9 s warm second run of the first tree), with identical poses.
 
 ### Leaving small orientation sets to RELION
 

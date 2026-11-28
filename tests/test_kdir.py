@@ -1,15 +1,19 @@
-"""The kernels' sources are read from a directory named by their content when TT_RELION_KERNEL_CACHE is set, so two
-trees with the same kernels share one set of builds; in place otherwise."""
+"""The kernels' sources are read from a directory named by their content by default, so two trees with the same
+kernels share one set of builds; in place when TT_RELION_KERNEL_CACHE is 0 or empty."""
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 
 from tt_relion import kdir
 
 
-def test_in_place_by_default(monkeypatch):
+def test_default_uses_cache_and_zero_reads_in_place(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("TT_RELION_KERNEL_CACHE", raising=False)
-    assert kdir.kernel_dir("oz_fused") == kdir._SRC / "oz_fused"
+    d = kdir.kernel_dir("oz_fused")
+    assert d.is_relative_to(tmp_path / ".cache" / "tt-relion" / "kernels") and d.name == "oz_fused"
     monkeypatch.setenv("TT_RELION_KERNEL_CACHE", "0")
+    assert kdir.kernel_dir("oz_fused") == kdir._SRC / "oz_fused"
+    monkeypatch.setenv("TT_RELION_KERNEL_CACHE", "")
     assert kdir.kernel_dir("oz_fused") == kdir._SRC / "oz_fused"
 
 
