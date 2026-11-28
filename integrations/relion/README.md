@@ -152,6 +152,11 @@ cut it without changing what is summed:
   and applies the log in batches sorted by region of the volume. The adds reach a voxel in another order, so half
   maps agree to rounding (relative L2 3e-8, the same as two runs of unpatched RELION with more than one thread)
   and poses are identical. It takes about 200 MB per rank.
+- `relion5-sums-shared.patch` (opt-in, `SUMS_SHARED=1` at build; needs the whole default series): in a search
+  without orientation priors all particles share one grid of rotation matrices and the splat is linear, so the
+  back-projection adds each (particle, orientation) image to a row per matrix and splats each row once when the
+  volume is read. Same products in another order; float64 form in `tt_relion/sums.py` (`backproject_shared`).
+  Not yet graded through RELION. `TT_RELION_SUMS_SHARED=0` turns it off, `TT_RELION_SUMS_SHARED_MB` caps the rows.
 - `relion5-sums-prefetch.patch`: the projection asks for the reference lines of an image row before it
   interpolates the row. Same bits.
 
