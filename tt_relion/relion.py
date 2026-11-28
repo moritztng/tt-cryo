@@ -1037,7 +1037,7 @@ def _take(q):
         if rows < 0.75 * (whole + _TILE_ROWS):
             m = sum(1 for c in cum if c <= whole)
             if m:
-                return m, True
+                return m, full
     return n, full
 _groups = {}
 # Who wakes whom. A waiting particle sleeps on a condition of its own and is woken only for its result or to take the
