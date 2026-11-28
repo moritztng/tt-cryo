@@ -113,11 +113,11 @@ cd relion && git apply /path/to/relion5-coarse-blocking.patch /path/to/relion5-n
 
 `relion5-mpi-block.patch` changes two constants in `src/mpi.cpp`. A CPU build (`-DALTCPU=ON`) sends large MPI
 messages in blocks of 4 GiB and passes the block's byte count to `MPI_Send` as an `int`, which makes it 0. In the
-last iteration of an auto-refine the second half's sums go to the first in one such message, so once they pass
-4 GiB (box 360 at `--pad 2` is 4.23 GiB) `run_class001.mrc` is reconstructed from half 1 alone. The half maps,
-the resolution and `relion_postprocess` are not affected. The patch caps the block at 1 GiB;
-`MAX_MPI_P2P_BLOCK=1073741824` in the environment does the same for an unpatched binary. `perf/rlx/build_relion.sh`
-always applies it.
+last iteration of an auto-refine run with `--dont_combine_weights_via_disc` the second half's sums go to the
+first in one such message, so once they pass 4 GiB (box 360 at `--pad 2` is 4.23 GiB) `run_class001.mrc` is
+reconstructed from half 1 alone. The half maps, the resolution and `relion_postprocess` are not affected. The patch
+caps the block at 1 GiB; `MAX_MPI_P2P_BLOCK=1073741824` in the environment does the same for an unpatched binary.
+`perf/rlx/build_relion.sh` always applies it.
 
 ## Particle preparation
 
