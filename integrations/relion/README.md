@@ -119,6 +119,11 @@ reconstructed from half 1 alone. The half maps, the resolution and `relion_postp
 caps the block at 1 GiB; `MAX_MPI_P2P_BLOCK=1073741824` in the environment does the same for an unpatched binary.
 `perf/rlx/build_relion.sh` always applies it.
 
+The check is a 300-particle auto-refine on the CPU (`results/e2e_full/join_repro.sh`, 10 minutes an arm, graded by
+`gate4.py` beside it). At the 30th shell the final map correlates 0.64 with half 1 and 0.02 with half 2 on an
+unpatched binary at 3 and at 5 ranks, and 0.46 and 0.42 with the block capped; the half maps are the same in all
+three (`join_repro.out`).
+
 ## Particle preparation
 
 Before RELION scores a particle it shifts and normalises the image, applies the soft mask, takes the Fourier
