@@ -36,7 +36,9 @@ candidate form: RELION passes the log priors of its orientations and translation
 gets back only the samples whose `diff2 - log(pdf_orientation) - log(pdf_offset)` lies within
 `TT_RELION_CAND_WINDOW` of the particle's best (40 is the tested value; unset or 0 keeps the dense block).
 RELION's own significance rule (exponent, sort, cumulative sum, `adaptive_fraction` threshold) then runs
-on that list instead of on the dense orientation x translation block. It applies to a single-image
+on that list instead of on the dense orientation x translation block, and the fine projection setup and
+job builder read the sparse significant indices directly without allocating or scanning the dense coarse
+weight and significance arrays. It applies to a single-image
 particle with a fine pass to follow (`--oversampling` above 0) and no first-iteration cross-correlation;
 every other case, and any call the bridge declines, takes the dense path unchanged.
 

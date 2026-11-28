@@ -1,8 +1,83 @@
+diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_impl.h
+index 7437eedb..011945d2 100644
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -13,6 +13,7 @@
+ #include "src/error.h"
+ */
+ #ifdef _TT_ENABLED
++#include <algorithm>
+ #include "src/acc/tt/tt_bridge.h"
+ #endif
+ 
+@@ -59,7 +60,14 @@ long int makeJobsForDiff2Fine(
+ 			long int iover_trans = iover_transes[j];
+ 			long int ihidden = FineProjectionData.iorientclasses[i] * sp.nr_trans + ihiddens[j];
+ 
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++			const bool tt_is_sig = op.tt_cand
++				? std::binary_search(op.tt_sig_idx.begin(), op.tt_sig_idx.end(), ihidden)
++				: (DIRECT_A1D_ELEM(op.Mcoarse_significant, ihidden) == 1);
++			if (tt_is_sig)
++#else
+ 			if(DIRECT_A1D_ELEM(op.Mcoarse_significant, ihidden)==1)
++#endif
+ 			{
+ 				FPW.rot_id[w_base+w] = FineProjectionData.iorientclasses[i] % (sp.nr_dir*sp.nr_psi); 	// where to look for priors etc
+ 				FPW.rot_idx[w_base+w] = i;					// which rot for this significant task
+@@ -286,6 +294,47 @@ long unsigned generateProjectionSetupFine(
+ 	std::vector< RFLOAT > oversampled_rot, oversampled_tilt, oversampled_psi;
+ 	long int orientation_num = 0;
+ 
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++	if (op.tt_cand && sp.idir_min == 0 && sp.ipsi_min == 0)
++	{
++		const long int orient_base = (long int)iclass * sp.nr_dir * sp.nr_psi;
++		const long int orient_end = orient_base + sp.nr_dir * sp.nr_psi;
++		long int prev_iorientclass = -1;
++		for (size_t k = 0; k < op.tt_sig_idx.size(); k++)
++		{
++			long int ihidden = op.tt_sig_idx[k];
++			long int iorientclass = ihidden / sp.nr_trans;
++			if (iorientclass < orient_base || iorientclass >= orient_end)
++				continue;
++			long int itrans = ihidden - iorientclass * sp.nr_trans;
++			if (itrans < sp.itrans_min || itrans > sp.itrans_max)
++				continue;
++			if (iorientclass == prev_iorientclass)
++				continue;
++			long int iorient = iorientclass - orient_base;
++			long int idir = iorient / sp.nr_psi;
++			long int ipsi = iorient % sp.nr_psi;
++			if (idir > sp.idir_max || ipsi > sp.ipsi_max)
++				continue;
++			prev_iorientclass = iorientclass;
++			baseMLO->sampling.getOrientations(idir, ipsi, sp.current_oversampling, oversampled_rot, oversampled_tilt, oversampled_psi,
++					op.pointer_dir_nonzeroprior, op.directions_prior, op.pointer_psi_nonzeroprior, op.psi_prior);
++			for (long int iover_rot = 0; iover_rot < sp.nr_oversampled_rot; iover_rot++)
++			{
++				ProjectionData.pushBackAll((long unsigned)iclass,
++						oversampled_rot[iover_rot],
++						oversampled_tilt[iover_rot],
++						oversampled_psi[iover_rot],
++						iorientclass,
++						iover_rot);
++				orientation_num++;
++			}
++		}
++		ProjectionData.orientation_num[iclass] = orientation_num;
++		return orientation_num;
++	}
++#endif
++
+ 	for (long int idir = sp.idir_min, iorient = 0; idir <= sp.idir_max; idir++)
+ 	{
+ 		for (long int ipsi = sp.ipsi_min; ipsi <= sp.ipsi_max; ipsi++, iorient++)
 diff --git a/src/acc/acc_ml_optimiser.h b/src/acc/acc_ml_optimiser.h
-index 94888eee..1dab3c77 100644
+index 94888eee..0f140afc 100644
 --- a/src/acc/acc_ml_optimiser.h
 +++ b/src/acc/acc_ml_optimiser.h
-@@ -156,6 +156,16 @@ public:
+@@ -156,6 +156,17 @@ public:
  	std::vector<MultidimArray<RFLOAT> > power_img;
  	MultidimArray<XFLOAT> Mweight;
  	Indices max_index;
@@ -14,12 +89,13 @@ index 94888eee..1dab3c77 100644
 +	bool tt_cand;
 +	std::vector<size_t> tt_cand_idx;
 +	std::vector<double> tt_cand_e;
++	std::vector<long int> tt_sig_idx;
 +	RFLOAT tt_min_diff2;
 +#endif
  
  	OptimisationParamters (unsigned nr_images, unsigned long part_id, bool is_tomo):
  		metadata_offset(0),
-@@ -167,6 +177,10 @@ public:
+@@ -167,6 +178,10 @@ public:
  		Fimg.resize(nr_images);
  		Fimg_nomask.resize(nr_images);
  		Fctf.resize(nr_images);
@@ -31,7 +107,7 @@ index 94888eee..1dab3c77 100644
  };
  
 diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
-index c29c2401..07ffc17b 100644
+index c29c2401..915b6274 100644
 --- a/src/acc/acc_ml_optimiser_impl.h
 +++ b/src/acc/acc_ml_optimiser_impl.h
 @@ -1,5 +1,13 @@
@@ -48,7 +124,7 @@ index c29c2401..07ffc17b 100644
  #ifdef _SYCL_ENABLED
  #include "src/acc/sycl/sycl_virtual_dev.h"
  using deviceStream_t = virtualSYCL*;
-@@ -1009,6 +1017,199 @@ void getFourierTransformsAndCtfs(long int part_id,
+@@ -1009,6 +1017,234 @@ void getFourierTransformsAndCtfs(long int part_id,
  	GATHERGPUTIMINGS(accMLO->timer);
  }
  
@@ -62,6 +138,21 @@ index c29c2401..07ffc17b 100644
 +// diff2 - log(pdf_orientation) - log(pdf_offset) lies within a window of the particle's best. A
 +// sample outside a window of 40 weighs under exp(-40) of the best one: it cannot be significant
 +// and cannot move the fp32 sum. ttCandidatesToSignificant then runs RELION's own rule on the list.
++
++template <class MlClass>
++inline bool ttCanUseCand(
++		const OptimisationParamters &op,
++		const SamplingParameters &sp,
++		const MlOptimiser *baseMLO,
++		const MlClass *accMLO,
++		bool do_CC,
++		long unsigned translation_num)
++{
++	return !do_CC && sp.nr_images == 1 && baseMLO->adaptive_oversampling > 0 && baseMLO->mymodel.nr_bodies == 1
++			&& !accMLO->dataIs3D && !accMLO->shiftsIs3D && !baseMLO->do_helical_refine && !op.is_tomo
++			&& sp.itrans_min == 0 && sp.idir_min == 0 && sp.ipsi_min == 0
++			&& translation_num == (long unsigned)sp.nr_trans && TTBridge::candOn();
++}
 +
 +// Returns false with op.tt_cand unset when the bridge declines any class; the caller then runs
 +// the dense kernels as before.
@@ -127,18 +218,37 @@ index c29c2401..07ffc17b 100644
 +
 +		// the orientation prior, as AccProjectorPlan::setup and the weight conversion read it
 +		lo.resize(plan.orientation_num);
-+		for (size_t i = 0; i < plan.orientation_num; i++)
++		if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
 +		{
-+			size_t iorient = plan.iorientclasses[i] - iclass * nr_orient;
-+			size_t idir = iorient / sp.nr_psi, ipsi = iorient % sp.nr_psi;
-+			RFLOAT pdf;
-+			if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
-+				pdf = baseMLO->mymodel.pdf_class[iclass];
-+			else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
-+				pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[iclass], idir);
-+			else
-+				pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
-+			lo[i] = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++			RFLOAT pdf = baseMLO->mymodel.pdf_class[iclass];
++			float v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++			std::fill(lo.begin(), lo.end(), v);
++		}
++		else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
++		{
++			size_t last_idir = (size_t)-1;
++			float last_v = 0.f;
++			for (size_t i = 0; i < plan.orientation_num; i++)
++			{
++				size_t idir = (plan.iorientclasses[i] - iclass * nr_orient) / sp.nr_psi;
++				if (idir != last_idir)
++				{
++					last_idir = idir;
++					RFLOAT pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[iclass], idir);
++					last_v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++				}
++				lo[i] = last_v;
++			}
++		}
++		else
++		{
++			for (size_t i = 0; i < plan.orientation_num; i++)
++			{
++				size_t iorient = plan.iorientclasses[i] - iclass * nr_orient;
++				size_t idir = iorient / sp.nr_psi, ipsi = iorient % sp.nr_psi;
++				RFLOAT pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
++				lo[i] = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++			}
 +		}
 +
 +		AccProjectorKernel projKernel = AccProjectorKernel::makeKernel(
@@ -193,8 +303,7 @@ index c29c2401..07ffc17b 100644
 +	op.sum_weight = 1.;
 +	op.max_weight = (RFLOAT)-1.;
 +	op.significant_weight = 0.;
-+	op.Mcoarse_significant.resizeNoCp(1,1,1, XSIZE(op.Mweight));
-+	memset(op.Mcoarse_significant.data, 0, XSIZE(op.Mweight) * sizeof(bool));
++	op.tt_sig_idx.clear();
 +
 +	size_t kbest = 0;
 +	for (size_t k = 1; k < n; k++)
@@ -239,16 +348,77 @@ index c29c2401..07ffc17b 100644
 +	op.max_index.coarseIdx = op.tt_cand_idx[kbest] - sp.nr_dir * sp.nr_psi * sp.nr_trans * sp.iclass_min;
 +	op.max_weight = w[kbest];
 +	DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_NR_SIGN) = (RFLOAT) my_nr_significant_coarse_samples;
++	op.tt_sig_idx.reserve(my_nr_significant_coarse_samples);
 +	for (size_t k = 0; k < n; k++)
 +		if (w[k] >= significant_weight)
-+			op.Mcoarse_significant.data[op.tt_cand_idx[k]] = true;
++			op.tt_sig_idx.push_back((long int)op.tt_cand_idx[k]);
++	std::sort(op.tt_sig_idx.begin(), op.tt_sig_idx.end());
 +}
 +#endif
 +
  // ----------------------------------------------------------------------------
  // ------------------ getAllSquaredDifferencesCoarse --------------------------
  // ----------------------------------------------------------------------------
-@@ -1311,6 +1512,20 @@ void getAllSquaredDifferencesCoarse(
+@@ -1142,27 +1378,36 @@ void getAllSquaredDifferencesCoarse(
+ 	else
+         projectorPlans = accMLO->bundle->coarseProjectionPlans;
+ 
++    bool do_CC = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
++    long unsigned translation_num((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
++
+ 	// Loop only from sp.iclass_min to sp.iclass_max to deal with seed generation in first iteration
+ 	size_t allWeights_size(0);
+ 	for (int exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
+ 		allWeights_size += projectorPlans[exp_iclass*sp.nr_images + 0].orientation_num * sp.nr_trans*sp.nr_oversampled_trans;
+ 
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++	const bool tt_try_cand = ttCanUseCand(op, sp, baseMLO, accMLO, do_CC, translation_num);
++	op.tt_cand = false;
++	op.tt_sig_idx.clear();
++	AccPtr<XFLOAT> allWeights = ptrFactory.make<XFLOAT>(tt_try_cand ? (size_t)0 : allWeights_size);
++	if (!tt_try_cand)
++#else
+ 	AccPtr<XFLOAT> allWeights = ptrFactory.make<XFLOAT>(allWeights_size);
+-
++#endif
++	{
+ #ifdef _SYCL_ENABLED
+-	allWeights.setStreamAccType(devAcc);
++		allWeights.setStreamAccType(devAcc);
+  #ifdef USE_ONEDPL
+-	allWeights.accAlloc();
++		allWeights.accAlloc();
+  #else
+-	allWeights.allAlloc();
++		allWeights.allAlloc();
+  #endif
+ #else
+-	allWeights.accAlloc();
++		allWeights.accAlloc();
+ #endif
+-	deviceInitValue<XFLOAT>(allWeights, 0);  // Make sure entire array initialized
+-
+-    bool do_CC = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
+-    long unsigned translation_num((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
++		deviceInitValue<XFLOAT>(allWeights, 0);  // Make sure entire array initialized
++	}
+ 
+     unsigned long image_size = op.local_Minvsigma2.nzyxdim;
+ 
+@@ -1285,7 +1530,11 @@ void getAllSquaredDifferencesCoarse(
+ 		corr_img.cpToDevice();
+ 
+         // do_CC does not seem Xi2 in the input allWeights!
+-        if (!do_CC)
++        if (!do_CC
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++                && !tt_try_cand
++#endif
++           )
+         {
+             AccUtilities::add<XFLOAT>(
+                 BLOCK_SIZE,
+@@ -1311,6 +1560,44 @@ void getAllSquaredDifferencesCoarse(
  		devAcc->waitAll();
      #endif
  
@@ -256,31 +426,56 @@ index c29c2401..07ffc17b 100644
 +		// Candidate form: the device applies the priors and returns the samples that can carry weight.
 +		// Only where the dense block has no other reader: one image, a fine pass to follow, no CC.
 +		op.tt_cand = false;
-+		if (!do_CC && sp.nr_images == 1 && baseMLO->adaptive_oversampling > 0 && baseMLO->mymodel.nr_bodies == 1
-+				&& !accMLO->dataIs3D && !accMLO->shiftsIs3D && !baseMLO->do_helical_refine && !op.is_tomo
-+				&& sp.itrans_min == 0 && sp.idir_min == 0 && sp.ipsi_min == 0
-+				&& translation_num == (long unsigned)sp.nr_trans && TTBridge::candOn())
++		if (tt_try_cand)
 +			ttCoarseCandidates<MlClass>(op, sp, baseMLO, accMLO, projectorPlans,
 +					&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset],
 +					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset], ~corr_img,
 +					translation_num, image_size, img_id);
++		if (!op.tt_cand && tt_try_cand)
++		{
++			if (Mweight.getSize() == 0)
++			{
++				unsigned long weightsPerPart(baseMLO->mymodel.nr_classes * sp.nr_dir * sp.nr_psi * sp.nr_trans * sp.nr_oversampled_rot * sp.nr_oversampled_trans);
++				op.Mweight.resizeNoCp(1,1,1, weightsPerPart);
++				Mweight.setSize(weightsPerPart);
++				Mweight.setHostPtr(op.Mweight.data);
++				Mweight.deviceAlloc();
++				deviceInitValue<XFLOAT>(Mweight, std::numeric_limits<XFLOAT>::lowest());
++				Mweight.streamSync();
++			}
++			if (allWeights.getSize() == 0)
++			{
++				allWeights.setSize(allWeights_size);
++				allWeights.accAlloc();
++				deviceInitValue<XFLOAT>(allWeights, 0);
++				if (!do_CC)
++					AccUtilities::add<XFLOAT>(
++						BLOCK_SIZE,
++						allWeights.getStream(),
++						(XFLOAT*)~allWeights,
++						(XFLOAT) (op.highres_Xi2_img[img_id] / 2.),
++						allWeights.getSize()
++					);
++			}
++		}
 +		if (!op.tt_cand)
 +#endif
  		for (unsigned long iclass = sp.iclass_min, allWeights_pos=0; iclass <= sp.iclass_max; iclass++)
  		{
  			int iproj;
-@@ -1405,6 +1620,10 @@ void getAllSquaredDifferencesCoarse(
+@@ -1403,6 +1690,11 @@ void getAllSquaredDifferencesCoarse(
+ 
+ #if defined(_SYCL_ENABLED) && ! defined(USE_ONEDPL)
  	allWeights.setAccType(accCPU);
- #endif
-     op.min_diff2 = AccUtilities::getMinOnDevice<XFLOAT>(allWeights);
++#endif
 +#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 +    if (op.tt_cand)
 +        op.min_diff2 = op.tt_min_diff2;
-+#endif
++    else
+ #endif
+     op.min_diff2 = AccUtilities::getMinOnDevice<XFLOAT>(allWeights);
      //std::cerr << " min_diff2 coarse= " << op.min_diff2 << std::endl;
- 
- #ifdef TIMING
-@@ -1904,6 +2123,13 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
+@@ -1904,6 +2196,13 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
  											AccPtrFactory ptrFactory,
  											int ibody)
  {
@@ -294,3 +489,40 @@ index c29c2401..07ffc17b 100644
  #ifdef TIMING
  	if (op.part_id == baseMLO->exp_my_first_part_id)
  	{
+@@ -3836,20 +4135,26 @@ baseMLO->timer.toc(baseMLO->TIMING_ESP_DIFF2_B);
+ 			{
+ 				unsigned long weightsPerPart(baseMLO->mymodel.nr_classes * sp.nr_dir * sp.nr_psi * sp.nr_trans * sp.nr_oversampled_rot * sp.nr_oversampled_trans);
+ 
+-				op.Mweight.resizeNoCp(1,1,1, weightsPerPart);
+-
+ 				AccPtr<XFLOAT> Mweight = ptrFactory.make<XFLOAT>();
+ 
+-				Mweight.setSize(weightsPerPart);
+-				Mweight.setHostPtr(op.Mweight.data);
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++				bool tt_do_CC = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
++				long unsigned tt_trans_num((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
++				if (!ttCanUseCand(op, sp, baseMLO, myInstance, tt_do_CC, tt_trans_num))
++#endif
++				{
++					op.Mweight.resizeNoCp(1,1,1, weightsPerPart);
++					Mweight.setSize(weightsPerPart);
++					Mweight.setHostPtr(op.Mweight.data);
+ #if defined(_SYCL_ENABLED) && defined(USE_ONEDPL)
+-				Mweight.setStreamAccType(myInstance->getSyclDevice());
++					Mweight.setStreamAccType(myInstance->getSyclDevice());
+ #endif
+-				Mweight.deviceAlloc();
+-				deviceInitValue<XFLOAT>(Mweight, std::numeric_limits<XFLOAT>::lowest());
+-                // SHWS 7July2022: not entirely sure about how this works, but as I'm adding to the diff2 for loop over all img_id, this can no longer be a large negative value...
+-                //deviceInitValue<XFLOAT>(Mweight, 0.);
+-				Mweight.streamSync();
++					Mweight.deviceAlloc();
++					deviceInitValue<XFLOAT>(Mweight, std::numeric_limits<XFLOAT>::lowest());
++					// SHWS 7July2022: not entirely sure about how this works, but as I'm adding to the diff2 for loop over all img_id, this can no longer be a large negative value...
++					//deviceInitValue<XFLOAT>(Mweight, 0.);
++					Mweight.streamSync();
++				}
+ 
+ 				CTIC(timer,"getAllSquaredDifferencesCoarse");
+ 				getAllSquaredDifferencesCoarse<MlClass>(ipass, op, sp, baseMLO, myInstance, Mweight, ptrFactory, ibody);
