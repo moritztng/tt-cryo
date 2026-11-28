@@ -152,6 +152,13 @@ inline void tic(const char *label)
 	open_stack().push_back(o);
 }
 
+// A plain counter in the same table: no time, the calls column holds the sum (label "n_...").
+inline void count(const char *label, unsigned long long n)
+{
+	if (enabled())
+		cached_rec(label)->n.fetch_add(n, std::memory_order_relaxed);
+}
+
 // Rewrite <TT_RELION_PROFILE_FILE>.<pid> with the table so far.
 inline void dump_file()
 {
