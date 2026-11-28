@@ -11,8 +11,9 @@ clk() { awk -F"\t" -v L="$2" 'BEGIN{n0=split(L,q,","); for(i=1;i<=n0;i++) want[q
 avail() { awk "/MemAvailable/{print int(\$2/1048576)}" /proc/meminfo; }
 closed() { for n in "$@"; do [ "$(fuser /dev/tenstorrent/$n 2>/dev/null | wc -w)" = 0 ] || return 1; done; }
 W0=$(date -d 2026-11-28T23:50:00Z +%s); W1=$(date -d 2026-11-29T00:20:30Z +%s); END=$(date -d 2026-11-29T01:20:00Z +%s)
-inwin() { local t=$(date +%s); [ $t -ge $((W0 - 600)) ] && [ $t -lt $W1 ] && ! grep "^flx-galaxy 2026-11-28T23:50Z" $HOME/fleet/HOLDER.windows | grep -q "CLOSED EARLY"; }
-stop() { [ -e $HOME/fleet/HANDBACK ] || [ -e $G/STOP ] || [ $(date +%s) -gt $END ]; }
+# the window and the 20 minutes before it (an arm is at most 8 min and the nodes close 10 min ahead)
+inwin() { local t=$(date +%s); [ $t -ge $((W0 - 1200)) ] && [ $t -lt $W1 ] && ! grep "^flx-galaxy 2026-11-28T23:50Z" $HOME/fleet/HOLDER.windows | grep -q "CLOSED EARLY"; }
+stop() { [ -e $HOME/fleet/HANDBACK ] || [ -e $G/STOP ] || [ $(date +%s) -gt $END ] || inwin; }
 
 # before the window: the float64 replay gate of the lever on chip 20, if rlx-fill's arms end in time
 while ! closed 28 && [ $(date +%s) -lt $((W0 - 840)) ]; do sleep 5; done
@@ -20,7 +21,7 @@ if closed 28 && [ $(date +%s) -lt $((W0 - 840)) ]; then
   NOT_AFTER=$((W0 - 840)) RECS=g16h.rec.3268128 TO=150 bash $G/gate.sh s1pre 20 TT_RELION_CHIP_SHIFT=1; say "pre-window gate: $(tail -2 $G/gate.status | tr '\n' ' ')"
 fi
 while inwin; do sleep 10; done
-say "window over"
+say "outside the window"
 w=0; while ! closed 24 25 26 27 28 29 30 31 && [ $w -lt 120 ]; do sleep 10; w=$((w + 1)); done
 stop && { say "wg1: stop"; exit 0; }
 for a in "s1 1" "s0 0"; do set -- $a
