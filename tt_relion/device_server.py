@@ -117,6 +117,7 @@ def main():
             del mdl, eul, x, y, xr, xi, w, tx, ty, pn, pri, out, buf
             up, mm = up + t1 - t0, mm + time.time() - t1
             if batchlog:                # one line per batch: start, wall, the op's host and chip seconds so far, N R O P
+                res.c["cpu_s"] = time.process_time() - cpu0
                 print("TTB %.4f %.4f %.4f %.4f %d %d %d %d" % (t0, time.time() - t0, res.c["host_s"], res.c["dev_s"],
                                                              N, R, O, P), file=sys.stderr, flush=True)
                 # and this batch's own seconds: reading the request, then each phase of the op
@@ -176,9 +177,9 @@ def main():
         reply.write("ok\n")
     for s_ in segs.values():
         s_.close()
-    ttnn.close_device(dev)
     # The WALLMAP reads this (perf/rlx/wallmap.py). busy_s = up + mm + down; mm_s is the matmul alone,
     # synchronised; the client fields are the bridge's (round trip incl. the server, shm copies, bytes).
+    # Print before close_device so teardown time is excluded from cpu_s and totals flush even if teardown hangs.
     print("TTDEV chip=%s calls=%d busy_s=%.3f up_s=%.3f mm_s=%.3f down_s=%.3f life_s=%.3f client=%s"
           % (os.environ.get("TT_VISIBLE_DEVICES", "?"), calls, up + mm + down, up, mm, down,
              time.time() - t_open, json.dumps(client, separators=(",", ":"))), file=sys.stderr, flush=True)
@@ -188,6 +189,7 @@ def main():
         res.c["cpu_s"] = round(time.process_time() - (cpu0 or 0.0), 2)
         print("TTRES chip=%s %s" % (os.environ.get("TT_VISIBLE_DEVICES", "?"),
                                     json.dumps(res.c, separators=(",", ":"))), file=sys.stderr, flush=True)
+    ttnn.close_device(dev)
 
 
 if __name__ == "__main__":
