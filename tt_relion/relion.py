@@ -263,6 +263,7 @@ class _Server:
                 req["own"], req["own_out"] = [int(v) for v in own], nout
             self.p.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
             self.p.stdin.flush()
+            _staged()
             ans = self.p.stdout.readline().split()
             if ans[:1] != ["ok"]:
                 raise RuntimeError("device server died, rc=%s" % self.p.poll())
@@ -411,6 +412,19 @@ def _support(x, y, corr):
     return None if keep.all() or not keep.any() else np.flatnonzero(keep)
 
 
+_eul_seen = [None, None]
+
+
+def _eul_hex(eul):
+    """sha256 of a shared orientation set; the array the last batch brought is not hashed again."""
+    import hashlib
+    last, hx = _eul_seen
+    if last is not eul:
+        hx = hashlib.sha256(eul.tobytes()).hexdigest()
+        _eul_seen[:] = [eul, hx]
+    return hx
+
+
 def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared, prior=None, own=None):
     """diff2 [R, O] from the resident chip op, row r = particle pn[r] at (tx[r], ty[r]). shared: the orientation set
     is the iteration's (a global coarse pass), so the chip keeps its projections; otherwise it is this call's own and
@@ -426,7 +440,7 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
     s = _server()
     try:
         return s.d2(mdl_mv, model, eul, x, y, f32(img_r), f32(img_i), f32(corr) * 0.5, f32(tx), f32(ty), f32(pn),
-                    "%s.%s.%d.%s.%d" % (model[0], hashlib.sha256(eul.tobytes()).hexdigest(), x.size,
+                    "%s.%s.%d.%s.%d" % (model[0], _eul_hex(eul), x.size,
                                         hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16], geom[5]) if shared else None,
                     None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP), own)
     finally:
@@ -835,6 +849,39 @@ _OWN_FORM = os.environ.get("TT_RELION_OWN_FORM", "") not in ("", "0")
 # when they ask: the chip waits on the server's host work, RELION's threads lose only the slices the server takes.
 # 0 (the default): off.
 _NICE = int(os.environ.get("TT_RELION_NICE", "0"))
+_YIELD = float(os.environ.get("TT_RELION_YIELD_MS", "250")) / 1e3       # 0 = off
+_staging = [0]                      # leaders between a chip reserved and their batch sent to it
+_calm = threading.Condition(threading.Lock())
+
+
+def _stage(d):
+    with _calm:
+        _staging[0] += d
+        if d < 0:
+            _calm.notify_all()
+
+
+def _staged():
+    """This leader's batch is with the server, or failed: the threads that stood back go on."""
+    if _tl.__dict__.pop("staging", None):
+        _stage(-1)
+
+
+def _stand_back():
+    """A thread whose Python work can wait (its result is in, or it brings a new particle) lets a leader that has a
+    chip reserved send its batch first, for at most TT_RELION_YIELD_MS. The chip idles until that batch is out, and
+    the leader needs the interpreter lock ~30 times for it: behind the ~57 threads of the batch that just came back
+    it took ~150 ms for 15 ms of work (arm ch5)."""
+    if _YIELD > 0 and _staging[0]:
+        end = time.time() + _YIELD
+        with _calm:
+            while _staging[0] > 0 and time.time() < end:
+                _calm.wait(end - time.time())
+
+
+_SWITCH_MS = float(os.environ.get("TT_RELION_SWITCH_MS", "0"))
+if _SWITCH_MS > 0:          # how long a thread may keep the interpreter lock while another asks (CPython: 5 ms)
+    sys.setswitchinterval(_SWITCH_MS / 1e3)
 
 
 def _be_nice():
@@ -882,18 +929,47 @@ def _book_cpu(k, c0):
         _cpu[k] += time.thread_time() - c0
 
 
+_sets = {"kept": [], "new": []}     # orientation sets (eul, lo, digest): the ones seen again, the ones seen once
+
+
+def _bits(a, b):
+    return a.shape == b.shape and np.array_equal(a.view(np.uint32), b.view(np.uint32))
+
+
+def _orient(eul_mv, orientation_num, lo):
+    """-> (eul [O, 9], lo [O] or None, digest of both), never written to after. Every particle of a global pass
+    brings the same set and priors (723 KB at 20,091 orientations): a set equal bit for bit to one seen before gives
+    that one's arrays and digest back instead of being copied and hashed again."""
+    import hashlib
+    eul = np.frombuffer(eul_mv, dtype=np.float32).reshape(orientation_num, 9)
+    lo = None if lo is None else np.ascontiguousarray(lo, np.float32)
+    for tier in ("kept", "new"):
+        for ent in list(_sets[tier]):
+            if _bits(ent[0], eul) and (ent[1] is None) == (lo is None) and (lo is None or _bits(ent[1], lo)):
+                if tier == "new":           # seen twice: sets that come once (a fine pass's) cannot push it out
+                    with _lock:
+                        _sets["new"] = [e for e in _sets["new"] if e is not ent]
+                        _sets["kept"] = ([ent] + [e for e in _sets["kept"] if e is not ent])[:4]
+                return ent
+    eul = eul.copy()
+    lo = None if lo is None else np.array(lo, np.float32)
+    ent = (eul, lo, hashlib.sha256(eul.tobytes() + (b"" if lo is None else lo.tobytes())).digest())
+    with _lock:
+        _sets["new"] = ([ent] + _sets["new"])[:8]
+    return ent
+
+
 def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientation_num, prior=None):
     """Queue this particle with its group. One waiter at a time collects a batch; it hands the lead on when it
     cuts the batch, so batches run side by side on a rank's chips and the queue fills behind a busy chip.
 
     prior = (lo [O], lt [T], window): the candidate form. The particle then gets (orientation int32, translation
     int32, delta float32, best) for its samples within window of its best instead of its [T, O] rows."""
-    import hashlib
-    eul = np.frombuffer(eul_mv, dtype=np.float32).reshape(orientation_num, 9).copy()
+    _stand_back()
+    eul, lo, eh = _orient(eul_mv, orientation_num, None if prior is None else prior[0])
     key = (_model_key(mdl_mv), geom, None if prior is None else float(prior[2]))
-    lo, lt = (None, None) if prior is None else (np.array(prior[0], np.float32), np.array(prior[1], np.float32))
-    item = {"eul": eul, "eh": hashlib.sha256(eul.tobytes() + (b"" if lo is None else lo.tobytes())).digest(),
-            "lo": lo, "lt": lt,
+    lt = None if prior is None else np.array(prior[1], np.float32)
+    item = {"eul": eul, "eh": eh, "lo": lo, "lt": lt,
             "tx": np.frombuffer(tx_mv, dtype=np.float32).copy(),
             "ty": np.frombuffer(ty_mv, dtype=np.float32).copy(),
             "ir": np.frombuffer(re_mv, dtype=np.float32).copy(),
@@ -917,6 +993,9 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                     _gcv.release()
                     try:
                         _tl.reserved = _server()
+                        if _YIELD > 0 and _RESIDENT:
+                            _tl.staging = True
+                            _stage(1)
                     finally:
                         _gcv.acquire()
                 n = _take(g["q"])[0]
@@ -930,7 +1009,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                     nxt["cv"].notify()
                 _gcv.release()
                 try:
-                    t_lead = time.time()
+                    t_lead, c_lead = time.time(), time.thread_time()
                     same = all(b["eh"] == batch[0]["eh"] for b in batch)
                     st = lambda k: np.stack([b[k] for b in batch])  # noqa: E731
                     cat = lambda k: np.concatenate([b[k] for b in batch])  # noqa: E731
@@ -964,25 +1043,30 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                     _stats["batched"] = _stats.get("batched", 0) + len(batch)
                     _stats["lead_s"] = _stats.get("lead_s", 0.0) + t_back - t_lead
                     _stats["share_s"] = _stats.get("share_s", 0.0) + time.time() - t_back
+                    _stats["lead_cpu_s"] = _stats.get("lead_cpu_s", 0.0) + time.thread_time() - c_lead
                     n = _stats["batches"]
                     if n % 50 == 0 or n & (n - 1) == 0:     # 1, 2, 4, ... then every 50
                         # rank_cpu_s is the whole rank process (RELION's own per-particle work + the bridge),
                         # bridge_cpu_s the part spent in here; calls counts coarse and fine calls done so far.
                         # A chip waits for its next batch through lead_s - rt_s (the leader stacking the batch and
                         # copying it to the server, copy_s of it) and share_s (handing the results out); rt_s is
-                        # the server's own time.
+                        # the server's own time. lead_cpu_s is the leader thread's own CPU from the cut to the hand-out:
+                        # what is left of lead_s - rt_s + share_s after it is the leader waiting for the interpreter
+                        # lock or for a core, not working.
                         print(f"tt_relion: batches={_stats['batches']} particles="
                               f"{_stats['batched']} mean={_stats['batched'] / _stats['batches']:.2f} "
                               f"calls={_stats['handled']}+{_stats['fine_handled']} "
                               f"rank_cpu_s={time.process_time():.1f} bridge_cpu_s={_cpu['C']:.1f}+{_cpu['F']:.1f} "
                               f"lead_s={_stats['lead_s']:.1f} share_s={_stats['share_s']:.1f} "
                               f"copy_s={sum(s_.c.get('copy_s', 0) for s_ in _srv):.1f} "
-                              f"rt_s={sum(s_.c.get('rt_s', 0) for s_ in _srv):.1f}",
+                              f"rt_s={sum(s_.c.get('rt_s', 0) for s_ in _srv):.1f} "
+                              f"lead_cpu_s={_stats['lead_cpu_s']:.1f}",
                               file=sys.stderr, flush=True)
                 except Exception as exc:            # every particle of the batch declines
                     for b in batch:
                         b["err"] = exc
                 finally:
+                    _staged()                       # a net: the batch failed before it was sent
                     s = _tl.__dict__.pop("reserved", None)
                     if s is not None:               # the batch failed before it reached the chip
                         _free.put(s)
@@ -995,6 +1079,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                         del _groups[key]
             else:
                 item["cv"].wait(1.0)                # woken for its result or to lead; the timeout is a net only
+    _stand_back()
     _be_nice()
     if item["err"] is not None:
         raise item["err"]

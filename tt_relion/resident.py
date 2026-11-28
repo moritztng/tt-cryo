@@ -35,6 +35,11 @@ TBLK = 1 << 14  # voxels per block of the table build (1 MB of table)
 TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host that upload a large table at once
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
+# TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
+# that phase has taken at the same shapes. A wait on the device keeps one host thread busy for as long as it lasts;
+# a sleep does not, and the cores go to RELION's threads. 0 (the default): off. Below 1 the sleep ends before the chip
+# does unless a phase got faster than it has ever been.
+SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0"))
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
@@ -134,12 +139,23 @@ class Resident:
         # the device synchronised at each mark), and how full the row tile was (rows used of rows computed)
         self.c = dict(host_s=0.0, dev_s=0.0, proj_s=0.0, refdig_s=0.0, imgdig_s=0.0, prod_s=0.0, read_s=0.0,
                       px_oz_s=0.0, px_comb_s=0.0, pn_oz_s=0.0, pn_comb_s=0.0, p_asm_s=0.0,
-                      batches=0, rows=0, rows_padded=0)
+                      batches=0, rows=0, rows_padded=0, slept_s=0.0)
+        self.pred = {}          # (phase, shapes) -> its shortest wall so far (TT_RELION_SYNC_SLEEP)
 
-    def _mark(self, name, t0):
+    def _mark(self, name, t0, key=None):
+        """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
+        device time, for TT_RELION_SYNC_SLEEP."""
+        if SYNC_SLEEP > 0 and key is not None:
+            key = (name,) + tuple(key)
+            d = t0 + SYNC_SLEEP * self.pred.get(key, 0.0) - time.time()
+            if d > 0.003:
+                time.sleep(d)
+                self.c["slept_s"] += d
         ttnn.synchronize_device(self.dev)
         t1 = time.time()
         self.c[name] += t1 - t0
+        if SYNC_SLEEP > 0 and key is not None:
+            self.pred[key] = min(self.pred.get(key, 1e9), t1 - t0)
         return t1
 
     def _sub(self, name, t0):
@@ -352,10 +368,11 @@ class Resident:
                 p = slice(c * 1024, min(c * 1024 + 1024, self.P))
                 z = ex[:, xj[p]] * ey[:, yj[p]] * xw[pn[a:b], p]
                 A[dr[a:b], c, 0, :p.stop - p.start], A[dr[a:b], c, 1, :p.stop - p.start] = z.real, z.imag
-        # The server is one thread and the chip waits while it builds this. Runs of 128 rows keep a run's complex
-        # temporaries (2 MB each) in cache, and OPT threads take the runs side by side.
+        # The server is one thread and the chip waits while it builds this. Runs of 32 rows keep a run's complex
+        # temporaries (0.5 MB each) in cache, and OPT threads take the runs side by side. A fine batch brings ~500
+        # rows: runs of 128 gave four threads five runs to share (45 ms for 537 rows x 9,922 pixels, 24 ms with 32).
         R = len(pn)
-        cuts = list(range(0, R, 128)) + [R]
+        cuts = list(range(0, R, 32)) + [R]
         list(_pool().map(rows, cuts[:-1], cuts[1:])) if OPT > 1 and len(cuts) > 2 else [rows(a, b) for a, b in zip(cuts[:-1], cuts[1:])]
         nx = (w * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
         return A.reshape(n, self.K), self._kchip(w, w)[sel], nx[sel]
@@ -420,7 +437,7 @@ class Resident:
             ea, ea2 = _exp(_amax(A, 1)), _exp(_amax(A2, 1))
             tA, tA2 = self._put(A), self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))))
             Ad, A2d = self._digits(tA, ea, rows), self._digits(tA2, ea2, nb, self.n2)
-            t0 = self._mark("imgdig_s", t0)
+            t0 = self._mark("imgdig_s", t0, (rows, nb, self.Kp))
             oo = o0
             for r in refs:
                 Ch, Cl = self._product(Ad, ea, rows, r, "B")
@@ -447,7 +464,7 @@ class Resident:
                 dh, de = tsum(sh, ttnn.neg(Ch))
                 D = ttnn.add(dh, ttnn.subtract(ttnn.add(de, lo), Cl))
                 self._sub("p_asm_s", ts)
-                t0 = self._mark("prod_s", t0)
+                t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, -(-r["O"] // OBLK), prior is not None))
                 if prior is None:
                     np.multiply(ttnn.to_torch(D).numpy()[dr, :r["O"]], 2.0, out=out[:, oo:oo + r["O"]])     # the chip holds d2 / 2
                 else:                           # the row minima come back; the matrix waits for its window
@@ -475,6 +492,24 @@ class Resident:
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"], c["rows_padded"] = c["batches"] + 1, c["rows"] + R, c["rows_padded"] + rows
         return out
+
+    @staticmethod
+    def _own_block(src, take, at, rows, mbx):
+        """A program's image operand in the own form, balanced against its references: (A [rows, K] fp32, the
+        balance exponents e [K], the row exponents ea [rows]). Rows `take` of src go to device rows `at`, the rest
+        of the block is zero. A particle brings 9 translations to a block of 32 rows, so the maxima and the scaling
+        run on the rows in use only: a zero row adds nothing to a column's maximum and its own exponent is 0."""
+        U = src[take]
+        ma = _amax(U, 0)
+        ok = (ma > 0) & (mbx > 0)
+        e = np.where(ok, np.round(0.5 * (np.log2(np.where(ok, mbx, 1)) - np.log2(np.where(ok, ma, 1)))), 0).astype(int)
+        # a pixel no reference of the program reaches adds nothing, but would set its row's exponent: zero it
+        U *= (np.ldexp(1.0, e) * (mbx > 0)).astype(np.float32)
+        ea = np.zeros(rows, np.int32)
+        ea[at] = _exp(_amax(U, 1))
+        A = np.zeros((rows, src.shape[1]), np.float32)
+        A[at] = U
+        return A, e, ea
 
     def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y):
         """Every particle against its own orientations: a list of float32 [T_i, on_i]. eul [sum(on), 9] in particle
@@ -526,19 +561,12 @@ class Resident:
             # program (the product d2 runs), and a particle reads its row at its own columns.
             for X, mbx, norm, n in ((B, mb, False, self.n), (B2, mb * mb, True, self.n2)):
                 rr, nq = (32, 1) if norm else (R1, q)
-                A = np.zeros((nq, rr, self.K), np.float32)
-                for j, i in enumerate(idx):     # a particle's rows lead its block
-                    if norm:
-                        A[0, j] = A20[i]
-                    else:
-                        A[j, :nt[i]] = A0[r0[i]:r0[i + 1]]
-                A = A.reshape(nq * rr, self.K)
-                ma = _amax(A, 0)
-                ok = (ma > 0) & (mbx > 0)
-                e = np.where(ok, np.round(0.5 * (np.log2(np.where(ok, mbx, 1)) - np.log2(np.where(ok, ma, 1)))), 0).astype(int)
-                # a pixel no reference of the program reaches adds nothing, but would set its row's exponent: zero it
-                A *= (np.ldexp(1.0, e) * (mbx > 0)).astype(np.float32)
-                ea = _exp(_amax(A, 1))
+                if norm:
+                    take, at = idx, np.arange(q)
+                else:                           # a particle's rows lead its block
+                    take = np.concatenate([np.arange(r0[i], r0[i + 1]) for i in idx])
+                    at = np.concatenate([j * rr + np.arange(nt[i]) for j, i in enumerate(idx)])
+                A, e, ea = self._own_block(A20 if norm else A0, take, at, nq * rr, mbx)
                 t0 = self._mark("host_s", t0)
                 ts = self._put(np.ldexp(1.0, -e).reshape(1, -1))
                 Xb = ttnn.multiply(X, ts)
@@ -563,7 +591,7 @@ class Resident:
                 for t in (S, Ad, Bd):
                     if t.is_allocated():
                         ttnn.deallocate(t)
-                t0 = self._mark("prod_s", t0)
+                t0 = self._mark("prod_s", t0, (norm, q, rr, On, self.Kp))
                 keep = q if norm else int(nt[idx].max())            # only the rows in use come back
                 got = 0.0
                 for v in (hi, lo):
