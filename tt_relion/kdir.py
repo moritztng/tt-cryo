@@ -2,10 +2,10 @@
 
 The kernel build cache of tt-metal keys a build on the source file's path, so the same kernels placed in a second
 directory (a new checkout, a second copy of the tree) are all built again: 60 to 130 chip seconds of slow first
-batches in one RELION iteration on two chips, 5 in a second run from the same place. With TT_RELION_KERNEL_CACHE set
-the sources are copied once to a directory named by their content and read from there, so every tree with the same
-kernels shares one set of builds. `1` = ~/.cache/tt-relion/kernels, anything else = that directory, unset or `0` =
-read them in place. If the copy cannot be made the sources are read in place."""
+batches in one RELION iteration on two chips, 5 in a second run from the same place. By default the sources are copied
+once to a content-named directory under ~/.cache/tt-relion/kernels and read from there, so every tree with the same
+kernels shares one set of builds. TT_RELION_KERNEL_CACHE=<dir> overrides the cache root; `0` or empty reads the sources
+in place. If the copy cannot be made the sources are read in place."""
 import hashlib
 import os
 import shutil
@@ -17,7 +17,7 @@ _SRC = Path(__file__).resolve().parent / "kernels"
 
 def kernel_dir(name):
     src = _SRC / name
-    root = os.environ.get("TT_RELION_KERNEL_CACHE", "")
+    root = os.environ.get("TT_RELION_KERNEL_CACHE", "1")
     if root in ("", "0"):
         return src
     root = Path("~/.cache/tt-relion/kernels" if root == "1" else root).expanduser()
