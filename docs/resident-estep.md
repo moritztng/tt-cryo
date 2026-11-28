@@ -195,10 +195,38 @@ whose result is in, or that brings a new particle, waits at most that long while
 chip (default 250, 0 turns it off).
 
 Measured through RELION on one global iteration (two chips, `--j 192`, a host at load 70 to 130): the chip waits
-for the leader 141 ms a batch before either change, 86 ms with the set reuse alone and 30 ms with the gate, and the
-chips are busy 81 %, 86 % and 91 % of the E-step, with the same orientations in every row. Between these runs the
-E-step's wall moved with the host's load (the chip-busy time of a batch varied by 15 %), so the gain is read from the
-wait: 110 ms a batch on two chips is a tenth of that E-step.
+for the leader 141 ms a batch before either change, 86 ms with the set reuse alone and 30 ms with the gate, with the
+same orientations in every row. In the gate's second run from its source tree the chips are busy 94 % of the E-step
+(142.7 s, 447 batches, 5 s of slow batches). The gain is read from the wait, not from the walls of these runs: the
+first run from a newly placed source tree builds its programs again and paid 53 to 83 chip seconds of slow batches
+in that E-step, a second run 5 (`perf/rlx/ttb.py` prints them as `slow_batches` and `slow_excess_s`), and those
+seconds count as busy. With them taken off, the E-step read about 188 s before either change, 160 s with the set
+reuse and 140 to 164 s with the gate; the spread of the last is the host's load.
+
+### Handing a batch to a chip that is still busy
+
+With the gate a chip still waits 30 to 50 ms between two batches: a thread is woken, cuts the next batch, stacks it
+and copies it into the server's shared memory. `TT_RELION_STAGE=1` takes that out of the chip's time for a full
+batch. Its leader does not wait for an idle chip; it takes a chip that runs one batch and has none queued, copies
+the batch into a second shared segment of that chip and writes the request into the server's pipe. The server reads
+it the moment it has answered the batch before, and the replies are read in the order the requests were written. A
+batch that is not full waits for an idle chip as before. With staging on, `rt_s` on the client's line includes a
+request's wait behind the batch before it; the chip's idle time is read from the server's batch lines
+(`perf/rlx/ttb.py`, `idle_ms_per_batch`).
+
+Measured through RELION on warm runs of the same iteration (two chips, `--j 192`, batch 96, AICLK 1,350, `0/13,156`
+Rot/Tilt/Psi diffs): staging cut chip idle from 30 ms to 7 ms a batch, raised chip busy from 94.8 % to 97.4-97.6 %,
+and brought E-step wall from 144.1 s (146.1 s on a fresh second tree sharing the kernel cache) down to 131.6 s and
+135.4 s across two runs. It stays off by default until checked on smaller batches (32 particles, `--j 160`) where fewer
+threads are held in flight.
+
+### Sharing kernel builds across trees
+
+tt-metal keys compiled kernel binaries by source path, so the first run from every fresh checkout or copy of the tree
+rebuilds all kernels (31 to 83 chip seconds of slow batches on two chips). By default (`TT_RELION_KERNEL_CACHE=1`, set
+`0` to disable), `tt_relion/kdir.py` copies kernel sources once to a content-hashed path under
+`~/.cache/tt-relion/kernels`. On a fresh second tree on two chips, the first run dropped from 31.4 s of slow batches
+(151.2 s E-step) to 7.2 s (146.1 s E-step, matching the 5.9 s warm second run of the first tree), with identical poses.
 
 ### Leaving small orientation sets to RELION
 

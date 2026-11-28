@@ -425,10 +425,11 @@ class Resident:
             if held:
                 refs, (s, s2) = self.refs, self.bal
             else:
+                ne = len(eul[o0:o0 + omax])
                 refs = self._project(eul[o0:o0 + omax])
-                t0 = self._mark("proj_s", t0)
+                t0 = self._mark("proj_s", t0, (ne, self.NC))
                 s, s2 = self._balance(refs, ma, ma2)
-                t0 = self._mark("refdig_s", t0)
+                t0 = self._mark("refdig_s", t0, (ne, self.Kp))
                 if ref_key is not None:
                     self._drop_refs()
                     self.refs, self.bal, self.ref_key = refs, (s, s2), ref_key
@@ -552,9 +553,9 @@ class Resident:
             B = ttnn.to_layout(ttnn.reshape(proj_rot(self.tab, self.pix, t_rot, self.geom), (q * On, self.K)), ttnn.TILE_LAYOUT)
             ttnn.deallocate(t_rot)
             B2 = ttnn.multiply(B, B)
-            t0 = self._mark("proj_s", t0)
+            t0 = self._mark("proj_s", t0, ("own", q, On, self.NC))
             mb = self._colmax(B)                # the K-diagonal balance of d2, per program
-            t0 = self._mark("refdig_s", t0)     # the read waits for the projection: not host time
+            t0 = self._mark("refdig_s", t0, ("own_m", q, On, self.Kp))     # the read waits for the projection: not host time
             res = []
             # the cross term: a block of R1 rows per particle against its own columns, q blocks to one program.
             # The norm term has one row per particle: all q rows share one 32-row block against every column of the
@@ -574,11 +575,11 @@ class Resident:
                 Bd = self._digits(Xb, eb, q * On, n)                # [n, q On, Kp]
                 for t in (ts, Xb, X):
                     ttnn.deallocate(t)
-                t0 = self._mark("refdig_s", t0)
+                t0 = self._mark("refdig_s", t0, ("own_d", norm, q, On, self.Kp))
                 tA = self._put(A)
                 Ad = self._digits(tA, ea, nq * rr, n)               # [n, nq rr, Kp]
                 ttnn.deallocate(tA)
-                t0 = self._mark("imgdig_s", t0)
+                t0 = self._mark("imgdig_s", t0, ("own", norm, nq, rr, self.Kp))
                 assert int(ea.min()) + int(eb.min()) - 2 * n > -126 and int(ea.max()) + int(eb.max()) < 127
                 t_ea, t_eb = self._ti(ea, nq * rr), self._ti(eb, q * On)
                 if norm:
