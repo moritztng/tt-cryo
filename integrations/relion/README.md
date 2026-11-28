@@ -150,7 +150,8 @@ cut it without changing what is summed:
 - `relion5-sums-defer.patch` (needs `relion5-sums-memory.patch`): the back-projection appends its pixels to a log
   and applies the log in batches sorted by region of the volume. The adds reach a voxel in another order, so half
   maps agree to rounding (relative L2 3e-8, the same as two runs of unpatched RELION with more than one thread)
-  and poses are identical. It takes about 200 MB per rank.
+  and poses are identical. Up to eight threads apply a batch each at the same time, each holding the slab of z
+  planes it writes, so one rank's splat is not limited to one core. It takes about 100 MB per rank and applying thread.
 - `relion5-sums-prefetch.patch`: the projection asks for the reference lines of an image row before it
   interpolates the row. Same bits.
 
@@ -170,6 +171,7 @@ step costs 0.16 ms of CPU per particle on the dev cell where it cost 2.0 ms.
 |---|---|
 | `TT_RELION_SPLAT_DEFER=0` | RELION's direct splat instead of the log |
 | `TT_RELION_SPLAT_BATCH=<pixels>` | pixels that wait in the log before a batch is applied (default 4,194,304) |
+| `TT_RELION_SPLAT_FLUSHERS=<n>` | threads that may apply a batch at the same time (default 8; 1 = one after another) |
 | `TT_RELION_PLAN_CACHE=0` | build the orientation list for every particle, as RELION does |
 | `TT_RELION_PLAN_CACHE=2` | build every reused list again and stop if it is not the same bits |
 
