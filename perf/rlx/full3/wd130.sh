@@ -18,6 +18,8 @@ while [ $(date +%s) -lt $START ]; do stop && { say "called off before the window
 # relion-x (wide + lsum's splat levers) only if its it026 arm fx1 read 0 changed pose rows against fa5; else the job's build
 B=relion-w
 [ "$(grep -A4 '^cmp fa5 fx1' $R/runs/full2.status | grep -c 'Angle.* differ 0 ')" = 3 ] && B=relion-x
+# relion-xc = relion-x + lsum's sums-chip (batched chip wavg behind TT_RELION_WAVG, off unless an arm sets it; lc0 read 0 pose rows)
+[ $B = relion-x ] && [ -x $R/relion-xc/build/bin/relion_refine_mpi ] && B=relion-xc
 [ -x $R/$B/build/bin/relion_refine_mpi ] && [ -d $R/$T/tt_relion ] || { say "no build $B or tree $T"; close "no build"; exit 2; }
 t=0; while [ -n "$(opened)" ]; do t=$((t + 10)); [ $t -gt 600 ] && { say "REFUSED, still taken 10 min into the window: $(opened)"; close "refused, chips taken"; exit 3; }; sleep 10; done
 timeout 600 tt-smi -glx_reset > $R/runs/d130_reset.log 2>&1; say "tt-smi -glx_reset rc $? tree $T $(cat $R/$T/SHA) build $B"
@@ -29,7 +31,7 @@ export TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_CHIP_TABLE=1
 export TT_RELION_BACKEND=ttnn TT_METAL_INSPECTOR=0 RLX_CHIPS_PER_RANK=$K RLX_LEASE_DIR=$LD RLX_LEASE_HOST=$H
 export TT_RELION_BATCH=32 TT_RELION_BATCH_WAIT_MS=50 TT_RELION_RESIDENT=1 TT_RELION_BATCHLOG=1 TT_RELION_PROFILE=1
 export RLX_CHIP_LIST=$(seq -s, 0 31) GLIBC_TUNABLES=glibc.malloc.hugetlb=1
-[ $B = relion-x ] && export TT_RELION_SPLAT_AHEAD=32
+[ $B != relion-w ] && export TT_RELION_SPLAT_AHEAD=32
 unset TT_RELION_MIN_ORI TT_RELION_SPLAT_DEFER TT_RELION_PROJ_AHEAD      # fill ln1c: no gain from PROJ_AHEAD, 0 pose rows either way
 cd $E/full || exit 2
 arm() {     # arm <tag> <iteration before> <--j> <cap s> [K=V ...]
@@ -73,10 +75,12 @@ else
   arm a04_pin  003 288 300 $PIN
   arm a04_288b 003 288 300
   arm a26_288  025 288 540
+  [ $B = relion-xc ] && arm a26_wavg 025 288 540 TT_RELION_WAVG=1      # D133: batched chip wavg against this window's base
   arm a26_144  025 144 540
   arm a26_n19  025 288 540 TT_RELION_NICE=19
   arm a26_pin  025 288 540 $PIN
   arm a26_288b 025 288 540
+  [ $B = relion-xc ] && arm a26_wavgb 025 288 540 TT_RELION_WAVG=1
 fi
 close "D130 arms ended"
 say "wd130 done"
