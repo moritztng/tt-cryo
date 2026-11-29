@@ -60,3 +60,19 @@ for r in rows:
     tot += host
     print(f"{r['it']:3d} " + " ".join(f"{x:7.1f}" for x in v) + f" {host:6.1f}")
 print(f"host-only total {tot:.1f} s over {len(rows)} iterations")
+
+# TTIT lines (relion5-iter-clock, TT_RELION_ITER_CLOCK=1): seconds each rank spent reaching a phase end from the one before.
+# Per iteration and phase: the leader's seconds and the slowest follower's. x_* are inside expectation().
+tt = {}
+for line in open(os.path.join(run, "refine.log"), errors="replace"):
+    for rank, i, ph, t in re.findall(r"TTIT (\d+) (\d+) (\w+) (\d+\.\d+)", line):  # a progress bar may share the line
+        tt.setdefault(int(i), {}).setdefault(int(rank), []).append((ph, float(t)))
+for i in sorted(tt):
+    order, d = [], {}
+    for rank, ev in tt[i].items():
+        for (_, t0), (ph, t1) in zip(ev, ev[1:]):
+            if ph not in order:
+                order.append(ph)
+            d.setdefault(ph, {})[rank] = t1 - t0
+    print(f"it{i:03d} leader / slowest follower: " + "  ".join(
+        f"{ph} {d[ph].get(0, 0):.1f}/{max([v for r, v in d[ph].items() if r] or [0]):.1f}" for ph in order))
