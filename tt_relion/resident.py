@@ -666,7 +666,6 @@ class Resident:
         for s0 in range(0, int(nt.max()), T_MAX):
             sel = np.flatnonzero(nt > s0)
             T = min(int(nt[sel].max()) - s0, T_MAX)
-            T = next(b for b in (4, 8, T_MAX) if b >= T)        # T is the program's compile-time argument: three programs, not sixteen
             qmax = max(1, min(self.free // 2, 1 << 28) // (NC * (2 * T + 1) * 4096))
             for p0 in range(0, len(sel), qmax):
                 ids = sel[p0:p0 + qmax]
