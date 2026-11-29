@@ -3,7 +3,8 @@
 # Pairs base (relion-xc) / lever (relion-xd), same environment: ld0 / ld1 at it026 (size 258, lsum's lg0 settings),
 # le0 / le1 at it004 (size 152, the smallest shape at which the deferred splat is on). Compared arm against arm
 # (pose rows, half maps) and timed by TTPROF. Each arm waits for closed nodes, never inside or within 15 min of a
-# window. ls0 / ls1 (both relion-xd, it026): TT_RELION_SYNC_RECENT 0 / 8. touch ~/rlx-late/STOP ends it.
+# window. ls0 / ls1 (both relion-xd, it026): TT_RELION_SYNC_RECENT 0 / 8. lv0 / lv1 (it026) and lw0 / lw1 (it004):
+# relion-xd against relion-xf (relion5-splat-sse). touch ~/rlx-late/STOP ends it.
 L=$HOME/rlx-late; cd $L; S=$L/runs/late.status; PY=$HOME/fleet/env/bin/python; R=$L/src/perf/rlx
 say() { echo "$(date -u +%FT%TZ) la1 $*" >> $S; }
 END=$(date -d ${GIVE_UP:?} +%s)
@@ -15,8 +16,9 @@ wait_free() { until { ! inwin && nodes_closed "$@"; }; do
     [ $(date +%s) -ge $END ] && { say "gave up: chips never free"; exit 3; }; sleep 10; done; }
 say "armed arms [${ARMS:=ld0 ld1 le0 le1}] src $(cat src/SHA 2>/dev/null) xd $(md5sum relion-xd/build/bin/relion_refine_mpi | cut -c1-8)"
 for a in $ARMS; do
-  case $a in le*) it=3;; *) it=25;; esac; it1=$(printf %03d $((it + 1)))
+  case $a in le*|lw*) it=3;; *) it=25;; esac; it1=$(printf %03d $((it + 1)))
   case $a in *0) bin=$HOME/rlx-lsum/relion-xc;; *1) bin=$L/relion-xd;; esac
+  case $a in lv0|lw0) bin=$L/relion-xd;; lv1|lw1) bin=$L/relion-xf;; esac                                       # lv (it026) / lw (it004): slab splat scalar / SSE2 rows
   x=""; case $a in ls*) bin=$L/relion-xd; x=" TT_RELION_SYNC_RECENT=$(( ${a#ls} * 8 ))";; esac     # ls0 / ls1: the sleep predicted from the shortest ever / of the last 8
   echo "# RLX-LATE CHIPS 16-23 (rlx-late $(date -u +%FT%H:%MZ)): anx ~/rlx-late/la1.sh, RELION arm $a (K=4, it$it1, <= 7 min) under the lease flock, waits for closed nodes and the end of any window; touch ~/rlx-late/STOP ends it." >> $HOME/fleet/HOLDER
   ran=0

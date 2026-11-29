@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include <sys/mman.h>
+#include <emmintrin.h>
 
 typedef std::map<std::string, std::vector<char>> Rec;
 static Rec load(const std::string &path)
@@ -145,6 +146,7 @@ static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
 }
 
 static int AHEAD = 32;
+static bool VEC;   // VEC=1: the eight voxel updates of a pixel as four SSE2 rows
 
 static inline void apply(const Vol &m, const Pixel *sorted, size_t run0, size_t run1)
 {
@@ -170,6 +172,22 @@ static inline void apply(const Vol &m, const Pixel *sorted, size_t run0, size_t 
 		float dd000 = mfz_mfy * mfx, dd001 = mfz_mfy - dd000, dd010 = (mfz - mfz_mfy) * mfx, dd011 = (mfz - mfz_mfy) - dd010;
 		float dd100 = (mfy - mfz_mfy) * mfx, dd101 = (mfy - mfz_mfy) - dd100, dd110 = (1 - mfz - mfy + mfz_mfy) * mfx, dd111 = (1 - mfz - mfy + mfz_mfy) - dd110;
 		float *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
+		if (VEC)
+		{
+			// the two voxels of a row are six floats in a line: four in one register, two in the low half of another.
+			// Every voxel gets the product the scalar code adds (one multiply, one add, no fused form), so the
+			// volume is the same bit for bit.
+			const __m128 lo = _mm_setr_ps(p.real, p.imag, p.weight, p.real), hi = _mm_setr_ps(p.imag, p.weight, 0.f, 0.f);
+			#define ROW(d0, d1) { \
+				_mm_storeu_ps(q, _mm_add_ps(_mm_loadu_ps(q), _mm_mul_ps(_mm_setr_ps(d0, d0, d0, d1), lo))); \
+				_mm_storel_pi((__m64 *)(q + 4), _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)(q + 4)), _mm_mul_ps(_mm_set1_ps(d1), hi))); }
+			ROW(dd000, dd001) q += 3UL * mdl_x;
+			ROW(dd010, dd011) q += 3UL * (mdl_x_mdl_y - mdl_x);
+			ROW(dd100, dd101) q += 3UL * mdl_x;
+			ROW(dd110, dd111)
+			#undef ROW
+			continue;
+		}
 		q[0] += dd000 * p.real; q[1] += dd000 * p.imag; q[2] += dd000 * p.weight;
 		q[3] += dd001 * p.real; q[4] += dd001 * p.imag; q[5] += dd001 * p.weight;
 		q += 3UL * mdl_x;
@@ -289,6 +307,7 @@ int main(int argc, char **argv)
 	const char mode = argv[1][0];
 	const size_t batch = std::atol(argv[2]);
 	if (std::getenv("AHEAD")) AHEAD = std::atoi(std::getenv("AHEAD"));
+	VEC = std::getenv("VEC") != NULL;
 	if (std::getenv("SLAB")) SLAB = std::atoi(std::getenv("SLAB"));
 	if (std::getenv("SLABBUF")) SLABBUF = std::atoi(std::getenv("SLABBUF"));
 	if (std::getenv("RUNS")) RUNS = std::atoi(std::getenv("RUNS"));
