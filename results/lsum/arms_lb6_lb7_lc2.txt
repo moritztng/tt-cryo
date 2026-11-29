@@ -26,3 +26,8 @@ the wavg (coarse 0.552 s per batch, fine 0.197). The rank's CPU per particle rea
 by memory, not by instructions (lc0, wavg on the host, reads 23.8 / 24.1 ms of backproject at a 46.8 s E-step). Three
 ranks on eight chips stay chip-bound, so the wall is still 1.33x the base: the chips carry 25.5 + 8.4 = 33.9 ms per
 particle against 26.6. The host side went from 94 cpu-ms per particle (rank) to 42 + 9 (rank + server).
+
+Control, lc3 (10:42Z): relion-xc with the wavg on the host, on the tree with the one-thread server. E-step 48.1 s
+(lc0 46.8), chip d2 25.7 ms busy (25.9), rank 82.9 / 77.6 ms (80.1 / 82.0), AICLK min 1350, 0 of 440 under 1200,
+0 differing pose rows against la0 and lc0. The squared-difference requests did not spin: the fix moves only arms
+with the chip wavg.
