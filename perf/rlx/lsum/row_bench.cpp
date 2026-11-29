@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include <immintrin.h>
 #include <sys/mman.h>
 
 typedef std::map<std::string, std::vector<char>> Rec;
@@ -58,6 +59,7 @@ static double cpu_ms()
 
 static void evict()
 {
+	if (std::getenv("WARM")) return;
 	static std::vector<char> junk(512u << 20);
 	for (size_t i = 0; i < junk.size(); i += 64) junk[i]++;
 }
@@ -70,6 +72,9 @@ static float *floats(size_t n)
 	std::memset(p, 0, bytes);
 	return (float *)p;
 }
+
+static const bool VEC = std::getenv("VEC");
+static const int DIAG = std::getenv("DIAG") ? std::atoi(std::getenv("DIAG")) : 0;
 
 struct Model { const float *v; long X, Y, Z, initY, initZ, maxR2; float pf; };
 
@@ -85,6 +90,21 @@ static inline void project(const Model &m, int x, int y, const float *e, float &
 	const float *c = m.v + 2 * ((z0 - m.initZ) * m.X * m.Y + (y0 - m.initY) * m.X + x0);
 	const long dy = 2 * m.X, dz = 2 * m.X * m.Y;
 	float o[2];
+	if (DIAG == 1) { re = fx + fy + fz; im = (float)(c - m.v); return; }      // coordinates alone
+	if (DIAG == 2) { re = c[0] + c[dy] + c[dz] + c[dz + dy]; im = fx; return; }   // + the four lines
+	if (VEC)
+	{
+		// the same seven interpolations on (re, im) pairs: one 16-byte load per corner pair, no gather
+		const __m128 vx = _mm_set1_ps(fx), vy = _mm_set1_ps(fy), vz = _mm_set1_ps(fz);
+		auto along_x = [&](const float *q) { const __m128 v = _mm_loadu_ps(q); return _mm_add_ps(v, _mm_mul_ps(_mm_sub_ps(_mm_movehl_ps(v, v), v), vx)); };
+		const __m128 a00 = along_x(c), a10 = along_x(c + dy), a01 = along_x(c + dz), a11 = along_x(c + dz + dy);
+		const __m128 b0 = _mm_add_ps(a00, _mm_mul_ps(_mm_sub_ps(a10, a00), vy)), b1 = _mm_add_ps(a01, _mm_mul_ps(_mm_sub_ps(a11, a01), vy));
+		const __m128 r = _mm_add_ps(b0, _mm_mul_ps(_mm_sub_ps(b1, b0), vz));
+		re = _mm_cvtss_f32(r);
+		im = _mm_cvtss_f32(_mm_shuffle_ps(r, r, 1));
+		if (inv) im = -im;
+		return;
+	}
 	for (int k = 0; k < 2; k++)
 	{
 		const float a00 = c[k] + (c[k + 2] - c[k]) * fx, a10 = c[dy + k] + (c[dy + k + 2] - c[dy + k]) * fx;
@@ -131,6 +151,7 @@ static double rel(const float *a, const float *b, size_t n)
 
 int main(int argc, char **argv)
 {
+	const int TILE = std::getenv("TILE") ? std::atoi(std::getenv("TILE")) : 1 << 20;   // pixels of a row per turn through the orientations
 	std::printf("# particle O_sig pairs P kept | wavg by orientation: project, all | by row: project, all | splat by orientation: sums, all | "
 	            "by row: sums, all | wavg orders equal to the bit, worst rel err vs record, splat orders rel L2\n");
 	double tot[8] = {0}, units_w = 0, units_s = 0, worst_rec = 0, worst_splat = 0;
@@ -184,10 +205,12 @@ int main(int argc, char **argv)
 		float sink = 0;
 		bool sums;
 		float *parts, *XA, *AA;
-		auto wavg_row = [&](long o, int iy)
+		auto wavg_row = [&](long o, int iy, int x0, int x1)
 		{
 			int y = iy, xs = 0, xe = nx;
 			if (iy > maxR) { if (iy >= ny - maxR) y = iy - ny; else { xs = maxR; xe = xs + 1; } }
+			xs = std::max(xs, x0); xe = std::min(xe, x1);
+			if (xs >= xe) return;
 			const long px = iy * nx;
 			for (int x = xs; x < xe; x++)
 			{
@@ -222,8 +245,8 @@ int main(int argc, char **argv)
 				sums = pass;
 				evict();
 				const double t0 = cpu_ms();
-				if (by_row) { for (int iy = 0; iy < ny; iy++) for (long o : sig_o) wavg_row(o, iy); }
-				else { for (long o : sig_o) for (int iy = 0; iy < ny; iy++) wavg_row(o, iy); }
+				if (by_row) { for (int iy = 0; iy < ny; iy++) for (int x0 = 0; x0 < nx; x0 += TILE) for (long o : sig_o) wavg_row(o, iy, x0, x0 + TILE); }
+				else { for (long o : sig_o) for (int iy = 0; iy < ny; iy++) wavg_row(o, iy, 0, nx); }
 				tw[by_row][pass] = cpu_ms() - t0;
 			}
 		bool same = true;
