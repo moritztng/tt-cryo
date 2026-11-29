@@ -101,7 +101,8 @@ def corner_table(pages, table, X, Y):
 ROT_DIR = kernel_dir("proj_rot")
 # 1: the SFPU makes the next chunk's coordinates before this chunk's lerps, so the reader's gather and the lerps overlap
 AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
-T_MAX = 16      # translations per particle in one squared-difference program
+T_MAX = 16      # translations per particle in one group of image pages
+G_MAX = 3       # page groups one program takes: an orientation is projected once for G_MAX T_MAX translations
 CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17
 CB_FOLD = 18
 
@@ -117,23 +118,33 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     total is sum w |ref_o - S_t X|^2 over the pixels; the projection itself stays on the core. fold: the writer adds
     the 1,024 lane sums exactly and the output is uint32 RM [O, 64]: words 2 t, 2 t + 1 = low, high half of the total
     in units of 2^-40, word 63 non-zero if a lane sum was outside the fold's range (negative, not finite, >= 8,192).
-    T reaches the kernels as a runtime argument: one build serves every translation count."""
+    T reaches the kernels as a runtime argument: one build serves every translation count.
+
+    img may be a list of up to G_MAX such tensors of one shape, each T more translations of the same particles. The
+    projection is 90 % of a program at T = 16 (perf/rlx/global/proj_time.py), and this way an orientation is
+    projected once for all of them. Out is then [O G T, 1024], row (o, g, t), or with fold [O, 64 G], 64 words per
+    group as above."""
     import struct
     dev = pix.device()
     O, NC = int(rot.shape[0]), int(pix.shape[0]) // 2
     assert int(rot.shape[1]) == 8 and int(pix.shape[1]) == 1024 and int(table.shape[1]) == 16
     NA = 2 * T + 1 if T else 0
     assert (img is None) == (T == 0)
+    imgs = list(img) if isinstance(img, (list, tuple)) else [img] * (T > 0)
+    NG = max(len(imgs), 1)
+    assert NG <= G_MAX and len({tuple(t.shape) for t in imgs}) <= 1
+    img = imgs[0] if imgs else None
     # img: row-major pages, or the same pages as tiles [particles, NC, 32, 32 S] (a tile is 1,024 fp32 too) with
     # S >= NA pages per chunk, of which the kernel reads the first NA
     S = int(img.shape[3]) // 32 if T and len(img.shape) == 4 else NA
     assert T == 0 or (tuple(img.shape)[1:3] == (NC, 32) and S >= NA) or (int(img.shape[0]) % (NC * NA) == 0 and int(img.shape[1]) == 1024)
     assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not fold
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64] if fold else [O * T if T else 2 * O * NC, 1024]),
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64 * NG] if fold else [O * NG * T if T else 2 * O * NC, 1024]),
                                          ttnn.uint32 if fold else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
-    img = rot if img is None else img           # the kernels take four tensors; without T the fourth is never read
+    imgs = imgs or [rot]                        # the kernels take four tensors; without T the fourth is never read
+    img = imgs[0]
     g = dev.compute_with_storage_grid_size()
     _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, O, 0)
 
@@ -147,16 +158,17 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
            cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 32, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 3),
            cb(CB_FLAG, ttnn.uint32, 1024, 1)]
     if T:
-        cbs += [cb(CB_A, f32, _PAGE, 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, 2 * T), cb(CB_B, f32, _PAGE, 4)]
+        cbs += [cb(CB_A, f32, _PAGE, 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T),
+                cb(CB_B, f32, _PAGE, 4)]    # CB_ACC: every group's sums of the last chunk and the one being added to
         cbs[5] = cb(CB_OUT, f32, _PAGE, 2 * T)
-        cbs += [cb(CB_FOLD, ttnn.uint32, 256, 1)] if fold else []
+        cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold else []
     rt = ttnn.RuntimeArgs()
     first = 0
     for group, per in ((cg1, w1), (cg2, w2)):
         for cr in group.ranges():
             for cx in range(cr.start.x, cr.end.x + 1):
                 for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [first, per, T, S]
+                    rt[cx][cy] = [first, per, T, S, NG]
                     first += per
     assert first == O
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -167,8 +179,8 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
                                                          -geom["initZ"], int(T > 0)]
     reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rt,
-                                   common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address(),
-                                                        img.buffer_address()],
+                                   common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address()]
+                                   + [t.buffer_address() for t in imgs],
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=acc(out) + [NC, int(T > 0), int(fold)], runtime_args=rt,
@@ -180,5 +192,5 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
                                     compile_time_args=[NC, AHEAD, int(T > 0)], runtime_args=rt, config=cfg)
-    ttnn.generic_op([table, pix, rot, img, out] if T else [table, pix, rot, out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
+    ttnn.generic_op([table, pix, rot] + imgs * (T > 0) + [out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return out

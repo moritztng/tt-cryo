@@ -7,6 +7,8 @@
 // and per translation t its image tiles a_t = g (S_t X) (re, im). d = g ref - a_t, and d_re^2 + d_im^2 is added to
 // translation t's accumulator tile, lane by lane, over the orientation's chunks; the last chunk's sums go to the
 // writer. Every term is positive, so the float32 lane sums carry the result to the rounding of their own adds.
+// NG groups of T translations: cb_a brings each group's tiles in turn (g first in each), the chunk's g ref is made
+// once, and cb_acc holds the groups' accumulators in order.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -153,7 +155,7 @@ inline void lerps(uint32_t cb_o) {
     cb_pop_front(cb_f, 3);
 }
 
-inline void d2(uint32_t T, bool first, bool last) {
+inline void d2(uint32_t T, uint32_t NG, bool first, bool last) {
     cb_wait_front(cb_b, 2);
     cb_wait_front(cb_a, 2 * T + 1);
     cb_reserve_back(cb_gb, 2);
@@ -172,37 +174,40 @@ inline void d2(uint32_t T, bool first, bool last) {
     cb_push_back(cb_gb, 2);
     cb_pop_front(cb_b, 2);
     cb_wait_front(cb_gb, 2);
-    if (!first) cb_wait_front(cb_acc, T);
     const uint32_t cb_o = last ? cb_out : cb_acc;
-    cb_reserve_back(cb_o, T);
-    for (uint32_t t = 0; t < T; ++t) {
-        tile_regs_acquire();
-        cp(cb_gb, 0, 0);
-        cp(cb_gb, 1, 1);
-        cp(cb_a, 1 + 2 * t, 2);
-        cp(cb_a, 2 + 2 * t, 3);
-        sub_binary_tile_init();
-        sub_binary_tile(0, 2, 0);
-        sub_binary_tile(1, 3, 1);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 0, 0);
-        mul_binary_tile(1, 1, 1);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
-        if (!first) {
-            cp(cb_acc, t, 1);
+    for (uint32_t g = 0; g < NG; ++g) {
+        cb_wait_front(cb_a, 2 * T + 1);
+        if (!first) cb_wait_front(cb_acc, T);
+        cb_reserve_back(cb_o, T);
+        for (uint32_t t = 0; t < T; ++t) {
+            tile_regs_acquire();
+            cp(cb_gb, 0, 0);
+            cp(cb_gb, 1, 1);
+            cp(cb_a, 1 + 2 * t, 2);
+            cp(cb_a, 2 + 2 * t, 3);
+            sub_binary_tile_init();
+            sub_binary_tile(0, 2, 0);
+            sub_binary_tile(1, 3, 1);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 0, 0);
+            mul_binary_tile(1, 1, 1);
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
+            if (!first) {
+                cp(cb_acc, t, 1);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_o);
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_o);
-        tile_regs_release();
+        cb_push_back(cb_o, T);
+        if (!first) cb_pop_front(cb_acc, T);
+        cb_pop_front(cb_a, 2 * T + 1);
     }
-    cb_push_back(cb_o, T);
-    if (!first) cb_pop_front(cb_acc, T);
     cb_pop_front(cb_gb, 2);
-    cb_pop_front(cb_a, 2 * T + 1);
 }
 }  // namespace
 
@@ -215,6 +220,7 @@ void kernel_main() {
     constexpr uint32_t DIRECT = get_compile_time_arg_val(2);
     const uint32_t no = get_arg_val<uint32_t>(1);
     const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
+    const uint32_t NG = DIRECT ? get_arg_val<uint32_t>(4) : 0;
     binary_op_init_common(cb_xy, cb_c, cb_out);
     for (uint32_t o = 0; o < no; ++o) {
         cb_wait_front(cb_c, 6);
@@ -222,7 +228,7 @@ void kernel_main() {
         for (uint32_t ch = 0; ch < NC; ++ch) {
             if (!AHEAD || ch + 1 < NC) coords();
             lerps(T ? cb_b : cb_out);
-            if (T) d2(T, ch == 0, ch + 1 == NC);
+            if (T) d2(T, NG, ch == 0, ch + 1 == NC);
         }
         cb_pop_front(cb_c, 6);
     }

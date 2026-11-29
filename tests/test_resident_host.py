@@ -9,7 +9,7 @@ import pytest
 sys.modules.setdefault("ttnn", types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object))
 for m in ("tt_relion.oz_fused", "tt_relion.proj_lerp"):
     sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None,
-                                                    corner_table=None, T_MAX=16, VP=512))
+                                                    corner_table=None, T_MAX=16, G_MAX=3, VP=512))
 from tt_relion.resident import Resident  # noqa: E402
 
 
@@ -329,22 +329,22 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
         ref = np.zeros((2, len(e), NC * 1024))
         ref[0, :, :P], ref[1, :, :P] = proj(e, np.arange(P))
-        im = img.a
-        assert (im.ndim == 4) == shift
-        if shift:               # tiles [n, NC, 32, 32 NA]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
-            S = im.shape[3] // 32   # pages per chunk in the tensor, the kernel reads the first 2 T + 1
-            im = im.reshape(-1, NC, 2, 16, S, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, NC, S, 1024)[:, :, :2 * T + 1]
-        im = im.reshape(-1, NC, 2 * T + 1, 1024)
+        u = np.zeros((len(e), len(img), 64), np.int64)
         part = rot.a[:, 6].astype(int)
-        assert fold and (part.max() == len(im) - 1 or shift and part.max() < len(im)) and (np.diff(part) >= 0).all()
-        programs.append(part.max() + 1)
-        gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
-        a = im[part, :, 1:].reshape(len(e), NC, T, 2, 1024)
-        d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
-        u = np.zeros((len(e), 64), np.int64)
-        units = np.round(d2 * 2.0 ** 40).astype(np.int64)
-        u[:, 0:2 * T:2], u[:, 1:2 * T:2] = units & 0xffffffff, units >> 32
-        return T_(u)
+        for g, im in enumerate(t.a for t in img):   # one tensor of pages per group of T translations
+            assert (im.ndim == 4) == shift
+            if shift:           # tiles [n, NC, 32, 32 NA]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
+                S = im.shape[3] // 32   # pages per chunk in the tensor, the kernel reads the first 2 T + 1
+                im = im.reshape(-1, NC, 2, 16, S, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, NC, S, 1024)[:, :, :2 * T + 1]
+            im = im.reshape(-1, NC, 2 * T + 1, 1024)
+            assert fold and (part.max() == len(im) - 1 or shift and part.max() < len(im)) and (np.diff(part) >= 0).all()
+            gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
+            a = im[part, :, 1:].reshape(len(e), NC, T, 2, 1024)
+            d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
+            units = np.round(d2 * 2.0 ** 40).astype(np.int64)
+            u[:, g, 0:2 * T:2], u[:, g, 1:2 * T:2] = units & 0xffffffff, units >> 32
+        programs.append((part.max() + 1, len(img)))
+        return T_(u.reshape(len(e), -1))
     T_ = T
     monkeypatch.setattr(rs, "proj_rot", proj_rot)
     rng = np.random.default_rng(9)
@@ -362,7 +362,11 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         tx, ty = (rng.uniform(-0.2, 0.2, (2, len(pn)))).astype(np.float32)
         programs.clear()
         got = r.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y)
-        assert programs == ([1] if N == 1 else [6, 2, 1] if free == 1 << 40 else [2, 2, 2, 2, 1])
+        # (particles, page groups) per program. On the chip most orientations need 2 groups (nt 21 and 40 carry 249
+        # of 452), so one program projects all six particles for 32 translations and the last 8 go alone.
+        big = free == 1 << 40
+        assert programs == ([(1, 1)] if N == 1 else ([(6, 2), (1, 1)] if big else [(1, 2)] * 6 + [(1, 1)]) if shift
+                            else [(k, 1) for k in ([6, 2, 1] if big else [2, 2, 2, 2, 1])])
         e0, r0 = np.concatenate([[0], np.cumsum(on)]), np.concatenate([[0], np.cumsum(nt)])
         for i in range(N):
             pr, pi = proj(eul[e0[i]:e0[i + 1]].astype(np.float64), np.arange(P))

@@ -22,7 +22,7 @@ import torch
 import ttnn
 
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
-from .proj_lerp import T_MAX, VP, corner_table, proj_rot
+from .proj_lerp import G_MAX, T_MAX, VP, corner_table, proj_rot
 
 KC = 480        # K run of the digit product (oz_fused KR = 15 tiles)
 RBLK = 512      # oz_fused row block
@@ -546,7 +546,7 @@ class Resident:
         t_x, t_y = self.pages[self.pkey]
         cx, cy = np.zeros((2, n, T))
         for j, i in enumerate(ids):
-            k = min(int(r0[i + 1] - r0[i]) - s0, T)
+            k = max(min(int(r0[i + 1] - r0[i]) - s0, T), 0)
             cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
 
         def lin(ca, cb):                        # per page: a = 0 none, then each translation's twice; [n, 1, 1, 32 NA]
@@ -741,10 +741,16 @@ class Resident:
         t0 = t1 = self._mark("host_s", t0)
         out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
         c = self.c
-        for s0 in range(0, int(nt.max()), T_MAX):       # translations s0 .. s0 + T of the particles that have them
+        s0 = 0
+        while s0 < nt.max():                            # translations s0 .. s0 + NG T of the particles that have them
             sel = np.flatnonzero(nt > s0)
             T = min(int(nt[sel].max()) - s0, T_MAX)
-            page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096                  # a particle's image tiles
+            # chip pages: one program takes the page groups that at least half of its orientations still need, so
+            # an orientation is projected once for them; a few particles with many more translations go on alone
+            need = -(-(nt[sel] - s0) // T_MAX)
+            NG = max(g for g in range(1, G_MAX + 1) if 2 * on[sel][need >= g].sum() >= on[sel].sum()) if chip else 1
+            T = T_MAX if NG > 1 else T
+            page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096 * NG             # a particle's image tiles
             qmax = max(1, min(self.free // (16 if chip else 2), 1 << 28) // page)     # on the chip: 7 tensors of it at once
             for p0 in range(0, len(sel), qmax):
                 ids = sel[p0:p0 + qmax]
@@ -760,24 +766,26 @@ class Resident:
                         img[j, :, 1:1 + 2 * len(a)] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), 1024)
                 t0 = self._mark("host_s", t0)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
-                t_img = (self._direct_pages(G, min(-(-len(ids) // 8) * 8, qmax), ids, r0, s0, tx, ty, x, y) if chip
-                         else self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT))
+                n = min(-(-len(ids) // 8) * 8, qmax)
+                t_img = ([self._direct_pages(G, n, ids, r0, s0 + g * T_MAX, tx, ty, x, y) for g in range(NG)] if chip
+                         else [self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)])
                 t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD))
-                t0 = self._mark("proj_s", t0, ("own_direct", T, self.NC), len(oi))
+                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC), len(oi))
                 if OWN_FOLD:
-                    u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), 64) & 0xffffffff
-                    assert not u[:, 63].any(), "a lane sum outside the range of the chip's fold"
-                    v = (u[:, 1:2 * T:2] * 4294967296.0 + u[:, 0:2 * T:2]) * 2.0 ** -40
+                    u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), NG, 64) & 0xffffffff
+                    assert not u[:, :, 63].any(), "a lane sum outside the range of the chip's fold"
+                    v = ((u[:, :, 1:2 * T:2] * 4294967296.0 + u[:, :, 0:2 * T:2]) * 2.0 ** -40).reshape(len(oi), NG * T)
                 else:
-                    v = ttnn.to_torch(D).double().numpy().reshape(len(oi), T, 1024).sum(-1)
-                for t in (D, t_img, t_rot):
+                    v = ttnn.to_torch(D).double().numpy().reshape(len(oi), NG * T, 1024).sum(-1)
+                for t in (D, t_rot, *t_img):
                     ttnn.deallocate(t)
                 t0 = self._mark("read_s", t0)
-                for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):          # [on_i, T] each
-                    k = min(int(nt[i]) - s0, T)
+                for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):          # [on_i, NG T] each
+                    k = min(int(nt[i]) - s0, NG * T)
                     out[i][s0:s0 + k] = vi[:, :k].T
-            c["rows_padded"] += len(sel) * T
+            c["rows_padded"] += len(sel) * NG * T
+            s0 += NG * T_MAX
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
         return out
