@@ -181,6 +181,36 @@ static inline void project_row(const Model &m, const Row &c, int xs, int xe, flo
 }
 
 static std::vector<double> DRE, DIM, DFW;    // with VOLD the weighted image and its weight are doubles too
+// VOLD=2: the thread-owned packed volume. A direct-mapped table of double accumulators, one 64-byte entry per pair
+// of x-neighbouring voxels (key = the voxel index of the first). A splat adds to four entries in double; an entry is
+// added to the float volume once, when another pair takes its place or at the end of the particle. A particle's
+// orientations lie within a degree, so the splats of one image row land on the same few thousand voxels again and
+// again: the table stays in L2 and the volume sees one add per (voxel pair, visit) instead of one per splat.
+struct PairAcc { int64_t key; double v[6]; long pad; };
+static PairAcc *PA = NULL;
+static bool VFLOAT = false;
+static int PA_BITS = 13;
+static long pa_evict = 0, pa_adds = 0;
+static inline void pa_flush_one(float *vol, PairAcc &e)
+{
+	if (e.key < 0) return;
+	float *q = vol + 3 * e.key;
+	for (int k = 0; k < 6; k++) q[k] += (float)e.v[k];
+	e.key = -1;
+}
+static inline void pa_add(float *vol, long i, __m512d add)
+{
+	PairAcc &e = PA[((uint64_t)i * 0x9E3779B97F4A7C15ull) >> (64 - PA_BITS)];
+	pa_adds++;
+	if (e.key != i)
+	{
+		if (e.key >= 0) { pa_evict++; pa_flush_one(vol, e); }
+		e.key = i;
+		_mm512_mask_storeu_pd(e.v, 0x3f, add);
+		return;
+	}
+	_mm512_mask_storeu_pd(e.v, 0x3f, _mm512_add_pd(_mm512_maskz_loadu_pd(0x3f, e.v), add));
+}
 static double *VD = NULL;       // VOLD=1: the fused splat adds into doubles (the particle's private volume), rounded to float once at the end
 
 static inline void splat_row(Vol3 &V, const Row &c, int xmax, const float *re, const float *im, const float *fw)
@@ -193,6 +223,21 @@ static inline void splat_row(Vol3 &V, const Row &c, int xmax, const float *re, c
 		{
 			const double fx = c.fx[x], fy = c.fy[x], fz = c.fz[x], r = DRE[x], mi = c.sign[x] * DIM[x], f = DFW[x];
 			const __m512d val = _mm512_setr_pd(r, mi, f, r, mi, f, 0, 0), wx = _mm512_setr_pd(1 - fx, 1 - fx, 1 - fx, fx, fx, fx, 0, 0);
+			if (VFLOAT)       // VOLD=3: the terms in double, each rounded once and added to the float volume itself
+			{
+				float *q = V.v + 3 * (long)c.idx[x];
+				auto addf = [&](float *p, double a) { _mm256_mask_storeu_ps(p, 0x3f, _mm256_add_ps(_mm256_maskz_loadu_ps(0x3f, p), _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(a), wx), val)))); };
+				addf(q, (1 - fz) * (1 - fy)); addf(q + 3 * X, (1 - fz) * fy); addf(q + 3 * XY, fz * (1 - fy)); addf(q + 3 * (XY + X), fz * fy);
+				continue;
+			}
+			if (PA)
+			{
+				const long i = c.idx[x];
+				auto term = [&](double a) { return _mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(a), wx), val); };
+				pa_add(V.v, i, term((1 - fz) * (1 - fy))); pa_add(V.v, i + X, term((1 - fz) * fy));
+				pa_add(V.v, i + XY, term(fz * (1 - fy))); pa_add(V.v, i + XY + X, term(fz * fy));
+				continue;
+			}
 			double *q = VD + 3 * (long)c.idx[x];
 			auto add = [&](double *p, double a) { _mm512_mask_storeu_pd(p, 0x3f, _mm512_add_pd(_mm512_maskz_loadu_pd(0x3f, p), _mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(a), wx), val))); };
 			add(q, (1 - fz) * (1 - fy)); add(q + 3 * X, (1 - fz) * fy); add(q + 3 * XY, fz * (1 - fy)); add(q + 3 * (XY + X), fz * fy);
@@ -376,7 +421,15 @@ int main(int argc, char **argv)
 		// ---- fused: both kernels in one pass by row
 		std::vector<float> fXA(P, 0), fAA(P, 0), fparts(P), zr(nx), zi(nx);
 		std::memset(vol[1].v, 0, 3 * vol[1].n * 4);
-		if (std::getenv("VOLD"))
+		if (std::getenv("VOLD") && std::atoi(std::getenv("VOLD")) == 2)
+		{
+			if (std::getenv("PA_BITS")) PA_BITS = std::atoi(std::getenv("PA_BITS"));
+			if (!PA) PA = (PairAcc *)std::aligned_alloc(64, sizeof(PairAcc) << PA_BITS);
+			for (long k = 0; k < (1L << PA_BITS); k++) PA[k].key = -1;
+			VD = (double *)1;               // the double weighted image, not the dense double volume
+		}
+		else if (std::getenv("VOLD") && std::atoi(std::getenv("VOLD")) == 3) { VFLOAT = true; VD = (double *)1; }
+		else if (std::getenv("VOLD"))
 		{
 			if (!VD) VD = (double *)std::aligned_alloc(4096, (3 * vol[1].n * 8 + 4095) / 4096 * 4096);
 			std::memset(VD, 0, 3 * vol[1].n * 8);
@@ -445,10 +498,11 @@ int main(int argc, char **argv)
 				}
 			}
 			for (long i = 0; i < P; i++) fparts[i] = fAA[i] - 2 * fXA[i] + sw_all * (xr[i] * xr[i] + xi[i] * xi[i]);
+			if (PA && pass) for (long k = 0; k < (1L << PA_BITS); k++) pa_flush_one(vol[1].v, PA[k]);
 			tf[pass] = cpu_ms() - t0;
 		}
 		const double ef = std::max(rel(fparts.data(), F(r, "wdiff2s_parts"), P), std::max(rel(fXA.data(), F(r, "wdiff2s_XA"), P), rel(fAA.data(), F(r, "wdiff2s_AA"), P)));
-		if (VD) for (size_t i = 0; i < 3 * vol[1].n; i++) vol[1].v[i] = (float)VD[i];
+		if (VD && !PA && !VFLOAT) for (size_t i = 0; i < 3 * vol[1].n; i++) vol[1].v[i] = (float)VD[i];
 		const double efs = rel(vol[1].v, vol[0].v, 3 * vol[0].n);
 		if (const char *dump = std::getenv("DUMP"))       // the fused pass's three sums, for the float64 grade (fused_check.py)
 		{
@@ -490,6 +544,7 @@ int main(int argc, char **argv)
 		std::printf("ns per (orientation, pixel): wavg %.1f -> %.1f, backproject %.1f -> %.1f | wavg equal to the bit in %d of %d, worst rel err vs record %.1e, "
 		            "splat orders differ by rel L2 %.1e at worst\n", tot[1] * 1e6 / units_w, tot[3] * 1e6 / units_w, tot[5] * 1e6 / units_s, tot[7] * 1e6 / units_s,
 		            equal, count, worst_rec, worst_splat);
+		if (PA) std::printf("pair table 2^%d entries: %.0f adds per particle, %.1f %% of them replaced a pair (one add to the volume each)\n", PA_BITS, (double)pa_adds / count, 100.0 * pa_evict / pa_adds);
 		std::printf("fused by row, vector projection and splat: wavg %.2f ms per particle, with backprojection %.2f = %.1f ns per (orientation, pixel) for both | "
 		            "worst rel L2: sums vs record %.1e, volume vs RELION's order %.1e\n", tot_f[0] / count, tot_f[1] / count, tot_f[1] * 1e6 / units_w, worst_f, worst_fs);
 	}
