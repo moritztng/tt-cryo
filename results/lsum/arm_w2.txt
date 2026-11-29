@@ -1,0 +1,84 @@
+rlx-lsum w02.sh, 2026-11-29: the full job's it002 cell (105,247 particles, current image size 106, 192 summed orientations and 6,045 pairs per particle) on chips 16-23, K=4, 3 ranks, --j 160, relion-xc, tree 36ca3889, TT_RELION_SPLAT_AHEAD=32 in both. w2a: wavg on the host. w2b: TT_RELION_WAVG=1 (every iteration). w2b did not finish in its 1200 s: 78,247 of 105,247 particles. A second w2b try (12:
+
+2026-11-29T12:19:30Z w2a start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 bin ~/rlx-lsum/relion-xc/build/bin/relion_refine_mpi cpus all max 1200s MemAvailable 329 GB load1 13.23
+2026-11-29T12:28:28Z w2a rc=1 wall 8:57.63 it002=yes peak_relion_rss=15.24GB min_avail=317GB aiclk samples 4056 under1200 0 min 1343 open nodes now: SOME load1 17.29
+it002 E     512 s  M      0 s
+iterations 1  E 512 s  M 0 s
+P 285 coarse: batches 4562 particles/batch 23.1 rows/batch 484 tile_fill 0.95 O 4608 s/batch 0.111 total_s 505.0 particles/s/chip-busy 208.3
+P 3104 fine: batches 13 particles/batch 13.8 rows/batch 523 tile_fill 0.78 O 264 s/batch 0.051 total_s 0.7 particles/s/chip-busy 273.6
+P 4493 coarse: batches 7830 particles/batch 12.2 rows/batch 972 tile_fill 0.96 O 4849 s/batch 0.421 total_s 3296.3 particles/s/chip-busy 28.9
+P 4493 fine: batches 747 particles/batch 13.1 rows/batch 965 tile_fill 0.95 O 637 s/batch 0.116 total_s 86.7 particles/s/chip-busy 112.9
+span_s 529.1 chips 8 busy_s 3888.6 busy_share 0.919
+estep 1: wall_s 520.5 batches 13115 busy_s 3885.0 busy_share 0.933 idle_ms_per_batch 19 tail_idle_s 56.4 slow_batches 40 slow_excess_s 90.3
+estep 2: wall_s 1.8 batches 37 busy_s 3.6 busy_share 0.249 idle_ms_per_batch 352 tail_idle_s 1.1 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 520.5 particles 104920 chip_ms/p 39.69 busy 37.03 idle 2.66 busy_share 0.933
+  P 4493 fine: batches 8577 p/b 12.2 rows/b 972 O/b 4482 ms/b 394 | chip_ms/p 32.24: read_req 0.01 host 3.50 proj 26.49 refdig 0.01 imgdig 1.33 prod 0.02 read 0.82 wait 0.06 | slept 21.26 cpu 16.64 dense_chunks 0 reproj_batches 8577
+  P 285 coarse: batches 4538 p/b 23.1 rows/b 485 O/b 4608 ms/b 111 | chip_ms/p 4.78: read_req 0.03 host 0.23 proj 0.01 refdig 0.02 imgdig 0.37 prod 1.92 read 1.94 wait 0.28 | slept 1.18 cpu 3.86 dense_chunks 8684 reproj_batches 41
+estep 2: wall_s 1.8 particles 428 chip_ms/p 34.25 busy 8.52 idle 25.73 busy_share 0.249
+  P 285 coarse: batches 24 p/b 17.8 rows/b 374 O/b 4608 ms/b 124 | chip_ms/p 6.98: read_req 3.00 host 0.17 proj 0.29 refdig 0.31 imgdig 0.38 prod 2.08 read 0.74 wait 0.02 | slept 1.18 cpu 5.93 dense_chunks 0 reproj_batches 7
+  P 3104 fine: batches 13 p/b 13.8 rows/b 523 O/b 264 ms/b 51 | chip_ms/p 1.54: read_req 0.01 host 0.61 proj 0.60 refdig 0.00 imgdig 0.26 prod 0.00 read 0.05 wait 0.00 | slept 0.08 cpu 2.43 dense_chunks 0 reproj_batches 13
+rows 105247 vs 105247
+_rlnAngleRot differ 2 max 124.134
+_rlnAngleTilt differ 2 max 17.3969
+_rlnAnglePsi differ 2 max 110.043
+_rlnOriginXAngst differ 5 max 2.68
+_rlnOriginYAngst differ 7 max 2.68
+_rlnMaxValueProbDistribution differ 54342 max 0.000251
+_rlnLogLikeliContribution differ 102049 max 0.007479
+_rlnNrOfSignificantSamples differ 57 max 1
+w2a                                      res 17.866667  dOri 22.871211 dOff 3.173355  corr h1 1.000000 (1-c 5.11e-08)  h2 1.000000 (1-c 5.11e-08)
+TTPROF rank_pid=353374 stages=50 denominator=oneParticle
+TTPROF oneParticle                                    75830.0107      1838.1514        52992   100.00%
+TTPROF storeWeightedSums                                905.5169       903.7104        52992    49.16%
+TTPROF wavg                                             501.4482       500.4845        52993    27.23%
+TTPROF n_sum_orientations                                 0.0000         0.0000     10169868     0.00%
+TTPROF n_sum_pairs                                        0.0000         0.0000    320365292     0.00%
+TTPROF n_ref_cache_reads                                  0.0000         0.0000     10132547     0.00%
+TTPROF backproject                                      368.5912       367.9440        52993    20.02%
+TTPROF shared_splat                                       2.3669         2.3654            1     0.13%
+TTPROF rank_pid=353375 stages=49 denominator=oneParticle
+TTPROF oneParticle                                    74865.8906      1818.0749        52224   100.00%
+TTPROF storeWeightedSums                                897.2919       895.9986        52224    49.28%
+TTPROF wavg                                             496.8050       496.1434        52226    27.29%
+TTPROF n_sum_orientations                                 0.0000         0.0000     10107573     0.00%
+TTPROF n_sum_pairs                                        0.0000         0.0000    319104160     0.00%
+TTPROF n_ref_cache_reads                                  0.0000         0.0000     10070559     0.00%
+TTPROF backproject                                      365.3459       364.9040        52225    20.07%
+2026-11-29T12:28:31Z w2a done load1 16.23
+TTW w2a 
+2026-11-29T12:28:32Z w2b start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 bin ~/rlx-lsum/relion-xc/build/bin/relion_refine_mpi cpus all max 1200s MemAvailable 417 GB load1 16.23
+2026-11-29T12:48:34Z w2b rc=124 wall 20:01.01 it002=no peak_relion_rss=13.59GB min_avail=363GB aiclk samples 9144 under1200 0 min 1343 open nodes now: none load1 19.69
+iterations 0  E 0 s  M 0 s
+P 285 coarse: batches 4115 particles/batch 19.0 rows/batch 399 tile_fill 0.78 O 4608 s/batch 0.102 total_s 417.8 particles/s/chip-busy 187.3
+P 4493 coarse: batches 6283 particles/batch 11.2 rows/batch 902 tile_fill 0.94 O 4782 s/batch 0.414 total_s 2600.0 particles/s/chip-busy 27.1
+P 4493 fine: batches 633 particles/batch 12.1 rows/batch 877 tile_fill 0.93 O 569 s/batch 0.106 total_s 67.0 particles/s/chip-busy 114.1
+span_s 1192.7 chips 8 busy_s 3084.7 busy_share 0.323
+estep 1: wall_s 961.9 batches 9907 busy_s 2554.5 busy_share 0.332 idle_ms_per_batch 539 tail_idle_s 508.4 slow_batches 13 slow_excess_s 31.3
+estep 2: wall_s 228.2 batches 1124 busy_s 530.2 busy_share 0.290 idle_ms_per_batch 1345 tail_idle_s 121.9 slow_batches 21 slow_excess_s 43.6
+estep 1: wall_s 961.9 particles 70000 chip_ms/p 109.93 busy 36.49 idle 73.44 busy_share 0.332
+  P 4493 fine: batches 6198 p/b 11.3 rows/b 895 O/b 3929 ms/b 352 | chip_ms/p 31.17: read_req 0.02 host 3.45 proj 25.22 refdig 0.08 imgdig 1.36 prod 0.09 read 0.89 wait 0.06 | slept 20.10 cpu 58.09 dense_chunks 0 reproj_batches 6198
+  P 285 coarse: batches 3709 p/b 18.9 rows/b 396 O/b 4608 ms/b 101 | chip_ms/p 5.33: read_req 0.04 host 0.20 proj 0.02 refdig 0.05 imgdig 0.36 prod 2.06 read 2.36 wait 0.24 | slept 1.28 cpu 29.63 dense_chunks 5732 reproj_batches 121
+estep 2: wall_s 228.2 particles 8247 chip_ms/p 221.39 busy 64.30 idle 157.09 busy_share 0.290
+  P 4493 fine: batches 718 p/b 11.4 rows/b 941 O/b 8433 ms/b 676 | chip_ms/p 58.85: read_req 0.02 host 3.49 proj 52.14 refdig 0.05 imgdig 1.39 prod 0.09 read 1.59 wait 0.08 | slept 43.03 cpu 120.77 dense_chunks 0 reproj_batches 718
+  P 285 coarse: batches 406 p/b 20.3 rows/b 427 O/b 4608 ms/b 111 | chip_ms/p 5.45: read_req 0.01 host 0.20 proj 0.01 refdig 0.02 imgdig 0.33 prod 1.96 read 2.43 wait 0.50 | slept 1.28 cpu 60.74 dense_chunks 746 reproj_batches 9
+TTPROF rank_pid=379927 stages=46 denominator=oneParticle
+TTPROF oneParticle                                   177073.4549      1150.5384        37888   100.00%
+TTPROF storeWeightedSums                              82692.6799       442.9053        37888    38.50%
+TTPROF wavg                                           82349.0261        58.1339        37895     5.05%
+TTPROF backproject                                      361.4352       360.4281        37888    31.33%
+TTPROF rank_pid=379928 stages=46 denominator=oneParticle
+TTPROF oneParticle                                   179701.3024      1202.4714        39937   100.00%
+TTPROF storeWeightedSums                              82027.0527       460.9997        39937    38.34%
+TTPROF wavg                                           81627.1396        60.1457        39940     5.00%
+TTPROF backproject                                      376.2869       375.4788        39937    31.23%
+2026-11-29T12:48:34Z w2b done load1 19.69
+2026-11-29T12:50:34Z w2b start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 bin ~/rlx-lsum/relion-xc/build/bin/relion_refine_mpi cpus all max 1200s MemAvailable 411 GB load1 6.90
+
+Reading: w2a E wall 512 s, wavg 500 cpu-s per rank = 9.4 ms per particle on the host (wide's shared rows and Z sums).
+w2b: 961.9 s for the first 70,000 particles and 228 s for the next 8,247, chips busy 0.33 by the fold counters while
+the ranks wait 2.2 thread-s per particle inside wavg for their requests. The requests of the second try (2,705 of them,
+3,048 s on the servers, 7,336,224 orientations, taken before 13:00Z; another row's CPU arms ran beside it from
+12:54Z to 12:56Z) cost 0.415 ms per orientation, against 0.526 at it026 (arm_lc4.txt). At 192 orientations per particle
+that is 80 ms of a chip per particle for sums the host does in 9.4 cpu-ms. The chip wavg is a loss at this shape,
+which is why TT_RELION_WAVG takes the smallest current image size it applies to.
+w2a against rlx-wide's reference dc37_T (the cmp above): 2 pose rows of 105,247 differ, with no chip wavg in either.

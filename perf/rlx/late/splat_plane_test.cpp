@@ -1,0 +1,97 @@
+// rlx-late: the whole per-cube body on the host. Every cube rasterises every plane with the kernel's row(), places
+// the pixels with place() and adds them with pixel() (96-bit sums, halo on the upper faces); the cubes laid back
+// into one volume must equal, word for word, a direct splat of every pixel in 128-bit integers.
+//   g++ -O2 -std=c++17 splat_plane_test.cpp -o splat_plane_test && ./splat_plane_test [orientations=6] [size=64] [C=16]
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+#define SPLAT_CUBE_HOST
+#include "../../../tt_relion/kernels/splat_cube/reader.cpp"
+typedef int64_t i64;
+typedef __int128 i128;
+
+struct Plane { i64 a0[3], a1[3]; uint32_t m[3], e[3]; bool strict; };
+static uint64_t mix(uint64_t z) { z += 0x9e3779b97f4a7c15ull; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z = (z ^ (z >> 27)) * 0x94d049bb133111ebull; return z ^ (z >> 31); }
+// a pixel's real, imag, weight: 46-bit signed values (weight positive), the mirror half conjugated
+static void value(int o, int x, int y, bool mirror, i64 *v) {
+    for (int k = 0; k < 3; k++) v[k] = (i64)(mix(((uint64_t)o << 40) ^ ((uint64_t)(y + 4096) << 20) ^ ((uint64_t)x << 2) ^ k) >> 18) - (k < 2 ? (i64)1 << 45 : 0);
+    if (mirror) v[1] = -v[1];
+}
+
+int main(int argc, char **argv) {
+    int NO = argc > 1 ? atoi(argv[1]) : 6, size = argc > 2 ? atoi(argv[2]) : 64, C = argc > 3 ? atoi(argv[3]) : 16;
+    int r = size / 2, pad = 2, R = pad * r, nx = R / C + 1, nyz = 2 * (R / C + 1), S = C + 1, off = nyz * C / 2;
+    int VX = nx * C + 1, VY = nyz * C + 1;
+    std::vector<int> xmax(2 * r + 1);
+    for (int y = -r; y <= r; y++) xmax[y + r] = (int)std::floor(std::sqrt((double)r * r - (double)y * y));
+    std::mt19937_64 g(11);
+    std::normal_distribution<double> n(0, 1);
+    std::vector<Plane> planes;
+    for (int o = 0; o < NO; o++) {
+        double u[3], v[3], d = 0, e = 0, f = 0;
+        for (int i = 0; i < 3; i++) { u[i] = n(g); v[i] = n(g); }
+        if (o == 0) { u[0] = 1; u[1] = u[2] = 0; v[0] = 0; v[1] = 1; v[2] = 0; }
+        for (int i = 0; i < 3; i++) d += u[i] * u[i];
+        for (int i = 0; i < 3; i++) { u[i] /= std::sqrt(d); e += u[i] * v[i]; }
+        for (int i = 0; i < 3; i++) { v[i] -= e * u[i]; f += v[i] * v[i]; }
+        Plane a, b;
+        for (int i = 0; i < 3; i++) {
+            a.a0[i] = (i64)std::llround(pad * u[i] * std::ldexp(1.0, 40)); a.a1[i] = (i64)std::llround(pad * v[i] / std::sqrt(f) * std::ldexp(1.0, 40));
+            b.a0[i] = -a.a0[i]; b.a1[i] = -a.a1[i];
+            int ex; double fr = std::frexp(1.0 / (double)std::max<i64>(1, std::llabs(a.a0[i])), &ex);
+            a.m[i] = b.m[i] = (uint32_t)std::min(4294967295.0, std::floor(fr * 4294967296.0)); a.e[i] = b.e[i] = (uint32_t)(32 - ex);
+        }
+        a.strict = false; b.strict = true; planes.push_back(a); planes.push_back(b);
+    }
+    // the reference: every pixel of every half image, 128-bit sums
+    std::vector<i128> ref((size_t)VX * VY * VY * 3, 0);
+    long npix = 0;
+    for (int p = 0; p < (int)planes.size(); p++) for (int y = -r; y <= r; y++) for (int x = 0; x <= xmax[y + r]; x++) {
+        const Plane &P = planes[p];
+        i64 X[3], c[3], fr[3], v[3];
+        for (int i = 0; i < 3; i++) { X[i] = P.a0[i] * x + P.a1[i] * y; c[i] = X[i] >> 40; fr[i] = ((X[i] & (((i64)1 << 40) - 1)) + (1 << 15)) >> 16; }
+        if (P.strict ? X[0] <= 0 : X[0] < 0) continue;
+        value(p / 2, x, y, P.strict, v); npix++;
+        const i64 one = 1 << 24;
+        for (int dz = 0; dz < 2; dz++) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) {
+            i64 zy = ((dz ? fr[2] : one - fr[2]) * (dy ? fr[1] : one - fr[1]) + (1 << 16)) >> 17;
+            i64 w = (zy * (dx ? fr[0] : one - fr[0]) + (1 << 23)) >> 24;
+            size_t at = (((size_t)(c[2] + off + dz) * VY + (c[1] + off + dy)) * VX + (c[0] + dx)) * 3;
+            for (int k = 0; k < 3; k++) ref[at + k] += (i128)w * v[k];
+        }
+    }
+    // the cubes
+    std::vector<i128> vol(ref.size(), 0);
+    std::vector<uint32_t> cube((size_t)S * S * S * 9);
+    long kpix = 0;
+    for (int cx = 0; cx < nx; cx++) for (int cy = 0; cy < nyz; cy++) for (int cz = 0; cz < nyz; cz++) {
+        std::fill(cube.begin(), cube.end(), 0u);
+        int32_t lo[3] = {cx * C, cy * C - off, cz * C - off};
+        for (int p = 0; p < (int)planes.size(); p++) for (int y = -r; y <= r; y++) {
+            const Plane &P = planes[p];
+            int32_t x0, x1;
+            if (!splat_cube::row(P.a0, P.a1, P.m, P.e, P.strict, lo, C, y, xmax[y + r], x0, x1)) continue;
+            for (int32_t x = x0; x <= x1; x++) {
+                uint32_t px[10]; i64 v[3];
+                splat_cube::place(P.a0, P.a1, lo, S, x, y, px);
+                value(p / 2, x, y, P.strict, v);
+                for (int k = 0; k < 3; k++) { px[4 + 2 * k] = (uint32_t)v[k]; px[5 + 2 * k] = (uint32_t)(v[k] >> 32); }
+                splat_cube::pixel(cube.data(), px, S); kpix++;
+            }
+        }
+        for (int z = 0; z < S; z++) for (int y = 0; y < S; y++) for (int x = 0; x < S; x++) for (int k = 0; k < 3; k++) {
+            const uint32_t *w = &cube[(((size_t)z * S + y) * S + x) * 9 + 3 * k];
+            i128 t = (i128)(((unsigned __int128)w[2] << 64) | ((unsigned __int128)w[1] << 32) | w[0]);
+            t = (t << 32) >> 32;                                    // sign of the 96-bit sum
+            vol[(((size_t)(lo[2] + off + z) * VY + (lo[1] + off + y)) * VX + (lo[0] + x)) * 3 + k] += t;
+        }
+    }
+    long differ = 0, nonzero = 0;
+    for (size_t i = 0; i < ref.size(); i++) { differ += ref[i] != vol[i]; nonzero += ref[i] != 0; }
+    printf("size %d C %d: %zu half planes, %ld pixels direct, %ld through %d cubes; %zu sums (%ld nonzero), %ld differ from the 128-bit direct splat\n",
+           size, C, planes.size(), npix, kpix, nx * nyz * nyz, ref.size(), nonzero, differ);
+    return !(differ == 0 && npix == kpix);
+}
