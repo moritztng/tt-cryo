@@ -35,7 +35,7 @@ run_cell() {    # tag, optimiser to continue from, star that ends the arm, max s
   export PYTHONPATH=$T:$HOME/fleet/env/lib/python3.10/site-packages
   while inwin || ! closed 24 25 26 27 28 29 30 31; do stop && break; sleep 3; done
   stop && { say "$tag skipped: stop"; return 1; }
-  rm -rf $o; mkdir -p $o; cd $HOME/rlx/data || return 2
+  rm -rf $o; mkdir -p $o; cd ${DATA:-$HOME/rlx/data} || return 2     # DATA: where the STATE's particle paths resolve
   export TT_RELION_PROFILE_FILE=$o/prof TT_RELION_CHIP_SHIFT=$5
   CS=$(cores); say "$tag start chips $LIST x$K ranks 3 --j $J --pool 12 shift $5 cores ${6:-all} MemAvailable $(avail) GB"
   setsid ${6:+taskset -c $6} timeout -k 30 -s INT $max_s $T/perf/rlx/run.sh $o 3 $J --continue $from --dont_combine_weights_via_disc --pool 12 --o $o/run &
