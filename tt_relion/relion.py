@@ -1313,6 +1313,10 @@ _YIELD = float(os.environ.get("TT_RELION_YIELD_MS", "250")) / 1e3       # 0 = of
 # full still waits for an idle chip, so batches are no smaller than without it. Set 0 to turn off.
 _STAGE = os.environ.get("TT_RELION_STAGE", "1") not in ("", "0")
 _staging = [0]                      # leaders between a chip reserved and their batch sent to it
+# Thread-seconds this rank's threads waited in the bridge, by where: stand (stood back for a leader), queue (queued
+# until its batch was cut), chip (a leader with its batch collected, until a chip took it), wake (result in, thread
+# not yet running). Printed with the batch line: what the threads did while a chip was idle.
+_waits = {"stand": 0.0, "queue": 0.0, "chip": 0.0, "wake": 0.0}
 _calm = threading.Condition(threading.Lock())
 
 
@@ -1335,10 +1339,12 @@ def _stand_back():
     the leader needs the interpreter lock ~30 times for it: behind the ~57 threads of the batch that just came back
     it took ~150 ms for 15 ms of work (arm ch5)."""
     if _YIELD > 0 and _staging[0]:
-        end = time.time() + _YIELD
+        t0 = time.time()
+        end = t0 + _YIELD
         with _calm:
             while _staging[0] > 0 and time.time() < end:
                 _calm.wait(end - time.time())
+            _waits["stand"] += time.time() - t0
 
 
 _SWITCH_MS = float(os.environ.get("TT_RELION_SWITCH_MS", "0"))
@@ -1437,7 +1443,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
             "ir": np.frombuffer(re_mv, dtype=np.float32).copy(),
             "ii": np.frombuffer(im_mv, dtype=np.float32).copy(),
             "w": np.frombuffer(corr_mv, dtype=np.float32).copy(), "out": None, "err": None, "cut": False,
-            "cv": threading.Condition(_glock), "leads": False}
+            "cv": threading.Condition(_glock), "leads": False, "t_in": time.time()}
     with _glock:
         g = _groups.setdefault(key, {"q": [], "led": False})
         g["q"].append(item)
@@ -1445,12 +1451,15 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
             _gcv.notify_all()                       # its leader may have a full batch now
         while True:
             if item["out"] is not None or item["err"] is not None:
+                if "t_out" in item:
+                    _waits["wake"] += time.time() - item["t_out"]
                 break
             if not g["led"] and not item["cut"]:
                 g["led"] = item["leads"] = True
                 deadline = time.time() + _BATCH_WAIT
                 while not _take(g["q"])[1] and time.time() < deadline:
                     _gcv.wait(deadline - time.time())
+                t_col = time.time()
                 if _BACKEND == "ttnn" and _STAGE:   # until a chip is idle, or the batch is full and a chip can queue it
                     if _free is None:
                         _gcv.release()
@@ -1488,8 +1497,11 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                 n = _take(g["q"])[0]
                 batch = g["q"][:n]
                 del g["q"][:n]
+                t_cut = time.time()
+                _waits["chip"] += t_cut - t_col
                 for b in batch:
                     b["cut"] = True
+                    _waits["queue"] += t_cut - b["t_in"]
                 g["led"] = False                    # the next batch collects while this one runs:
                 nxt = next((it for it in g["q"] if not it["leads"]), None)      # the first waiter takes the lead
                 if nxt is not None:
@@ -1538,7 +1550,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                         # copying it to the server, copy_s of it) and share_s (handing the results out); rt_s is
                         # the server's own time. lead_cpu_s is the leader thread's own CPU from the cut to the hand-out:
                         # what is left of lead_s - rt_s + share_s after it is the leader waiting for the interpreter
-                        # lock or for a core, not working.
+                        # lock or for a core, not working. wait_s = stand + queue + chip + wake (_waits).
                         print(f"tt_relion: batches={_stats['batches']} particles="
                               f"{_stats['batched']} mean={_stats['batched'] / _stats['batches']:.2f} "
                               f"calls={_stats['handled']}+{_stats['fine_handled']} "
@@ -1546,7 +1558,8 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                               f"lead_s={_stats['lead_s']:.1f} share_s={_stats['share_s']:.1f} "
                               f"copy_s={sum(s_.c.get('copy_s', 0) for s_ in _srv):.1f} "
                               f"rt_s={sum(s_.c.get('rt_s', 0) for s_ in _srv):.1f} "
-                              f"lead_cpu_s={_stats['lead_cpu_s']:.1f}",
+                              f"lead_cpu_s={_stats['lead_cpu_s']:.1f} "
+                              f"wait_s={_waits['stand']:.1f}+{_waits['queue']:.1f}+{_waits['chip']:.1f}+{_waits['wake']:.1f}",
                               file=sys.stderr, flush=True)
                 except Exception as exc:            # every particle of the batch declines
                     for b in batch:
@@ -1558,8 +1571,10 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                         _done(s)
                     _gcv.acquire()
                     item["leads"] = False
+                    t_out = time.time()
                     for b in batch:
                         if b is not item:
+                            b["t_out"] = t_out
                             b["cv"].notify()
                     if not g["q"] and not g["led"] and _groups.get(key) is g:
                         del _groups[key]
