@@ -13,7 +13,8 @@ mkdir -p $G/runs
 for r in ${RECS:-g16h.rec.3268128 l24h}; do
   rt=${r%%.*}; rec=$(ls $B/rec/$rt/rec.*.pkl | head -1); [ "$r" != "$rt" ] && rec=$B/rec/$rt/${r#*.}.pkl
   ref=$B/runs/ref/$rt.$(basename $rec .pkl).npz
-  echo "$tag $rt $(date -u +%T) $(taskset -c $((c%8*8))-$((c%8*8+7)) bash $G/src/perf/rlx/bridge/replay_gate.sh $rec $ref $G/runs/${tag}_$rt CHIP=$c TT_RELION_BATCH=32 TO=${TO:-240} $kv 2>&1 | tail -1)" >> $G/gate.status
+  [ -n "${REC:-}" ] && rec=$REC ref=$REF          # a record of one's own (RECS names its tag)
+  echo "$tag $rt $(date -u +%T) $(taskset -c $((c%8*8))-$((c%8*8+7)) bash $G/${SRC:-src}/perf/rlx/bridge/replay_gate.sh $rec $ref $G/runs/${tag}_$rt CHIP=$c TT_RELION_BATCH=32 TO=${TO:-240} $kv 2>&1 | tail -1)" >> $G/gate.status
 done
 kill $S
 echo "$tag end $(date -u +%T) aiclk $(awk '{n++; if($2<1200) lo++; if(m==""||$2<m) m=$2} END{print "samples " n " under1200 " lo+0 " min " m}' $G/runs/aiclk_$tag.tsv)" >> $G/gate.status

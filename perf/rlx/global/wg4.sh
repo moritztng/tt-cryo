@@ -14,10 +14,7 @@ clk() { awk -F"\t" -v L="$2" 'BEGIN{n0=split(L,q,","); for(i=1;i<=n0;i++) want[q
 avail() { awk "/MemAvailable/{print int(\$2/1048576)}" /proc/meminfo; }
 closed() { for n in "$@"; do [ "$(fuser /dev/tenstorrent/$n 2>/dev/null | wc -w)" = 0 ] || return 1; done; }
 END=$(date -d ${END_AT:-2026-11-29T03:30:00Z} +%s)
-inwin() { local now=$(date +%s) n a b rest
-  while read -r n a b rest; do case "$a" in 20*T*Z) ;; *) continue;; esac; case "$rest" in *"CLOSED EARLY"*) continue;; esac
-    [ $now -ge $(($(date -d $a +%s) - 900)) ] && [ $now -lt $(date -d $b +%s) ] && return 0
-  done < $HOME/fleet/HOLDER.windows; return 1; }
+. $G/win.sh
 stop() { [ -e $HOME/fleet/HANDBACK ] || [ -e $G/STOP ] || [ $(date +%s) -gt $END ]; }
 # busy share of CORES since the last call (everything that ran there, not only this arm)
 cores() { awk -v r=$CORES 'BEGIN{split(r,q,"-")} /^cpu[0-9]/{c=substr($1,4)+0; if(c>=q[1]&&c<=q[2]){t+=$2+$3+$4+$5+$6+$7+$8+$9; i+=$5+$6}} END{print t, i}' /proc/stat; }
