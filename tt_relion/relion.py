@@ -500,7 +500,7 @@ def _guest():
     if _guests is None:
         own, e = {s.chip for s in _srv}, os.environ
         job = [c for c in e.get("RLX_CHIP_LIST", "").split(",") if c] or [
-            str(int(e.get("RLX_CHIP_BASE", "0")) + i) for i in range(int(e.get("RLX_CHIPS", "0")))]
+            str(int(e.get("RLX_CHIP_BASE", "0")) + i) for i in range(int(e.get("RLX_CHIPS", "32")))]     # rank.sh's defaults
         _guests = [_Guest(c) for c in job if c not in own]
     for g in _guests:
         if g.claimed and not g.inflight:
