@@ -1,0 +1,17 @@
+lc4: it026 through RELION with the translated images built in lane order (e128e5ac), 2026-11-29 10:51-10:52Z
+
+lc2 again (relion-xc = the joined series, the job's it025 state, chips 16-23, K=4, 3 ranks, --j 288,
+TT_RELION_WAVG=1, TT_RELION_SPLAT_AHEAD=32, device server OpenBLAS at one thread) on the tree e128e5ac.
+AICLK min 1350 MHz, 0 of 544 samples under 1200. load1 19.9 (lc2 ran at ~50, so the E wall is not a clean A/B;
+the request phases are the servers' own clocks).
+
+arm  rank CPU ms   backproject   wavg cpu  E wall s  chip d2 ms  requests x s (ms per particle)  server cpu ms per particle
+lc2  42.3 / 41.5   -             -         64.6      25.4        450 x 0.248 (8.4)               8.9 (lb7, same tree)
+lc4  40.2 / 41.9   25.7 / 25.3   1.3       61.4      25.6        442 x 0.231 (7.8)               8.2
+
+Request phases, ms per particle (13,156 particles): image build 2.34 (lb7 3.4), upload 0.51, kernel + readback 3.48,
+fold 0.16.
+
+Against la0 and lc0: 0 of 13,156 rows differ in Rot, Tilt, Psi, both origins, the log-likelihood and the number of
+significant samples; half maps 1-c 0 / 1.6e-14 (la0) and 0 / 8.0e-14 (lc0).
+On pc the uploaded images are bit-equal before and after (crc32 over 2 x 28 recorded particles).
