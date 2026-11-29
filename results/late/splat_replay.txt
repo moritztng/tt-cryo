@@ -1,0 +1,5 @@
+Float64 gate of the chip back-projection on recorded it026 particles (perf/rlx/late/splat_replay.py, size 258).
+The kernel's host build against a float64 splat straight from the matrices; beside it RELION's fp32 arithmetic.
+Relative L2 (real / imag / weight), gate < 1e-8:
+   2 records,  93 orientations: chip 4.48e-10 / 4.47e-10 / 4.16e-10   RELION fp32 6.66e-06 / 6.67e-06 / 7.06e-06
+  48 records, 838 orientations: chip 5.78e-10 / 5.78e-10 / 5.57e-10   RELION fp32 9.49e-06 / 9.50e-06 / 9.64e-06
