@@ -2,9 +2,11 @@
 
   python fsc.py A.mrc B.mrc                 resolution at FSC 0.5 and 0.143, correlation, lowest shell
   python fsc.py A.mrc B.mrc --curve         the same, then one line per shell: index, resolution in A, FSC
-  python fsc.py REF.mrc X.mrc --floor S.mrc X against REF, shell by shell beside the seed pair REF against S:
-                                            passes when FSC(REF, X) >= FSC(REF, S) - 0.02 on every shell up to the
-                                            shell where FSC(REF, S) drops under 0.143
+  python fsc.py REF.mrc X.mrc --floor S.mrc [S2.mrc ...] [--res=3.24]
+                                            X against REF, shell by shell beside the seed maps: passes when
+                                            FSC(REF, X) >= the lowest FSC of any pair of REF, S, S2, ... minus 0.02
+                                            on every shell up to the reported resolution --res (in A), or without
+                                            --res up to the shell where the seed pairs drop under 0.143
 """
 import sys
 
@@ -50,12 +52,15 @@ def main():
         for i in range(1, len(c)):
             print("%4d %8.2f %.4f" % (i, n * px / i, c[i]))
     if "--floor" in sys.argv:
-        f = fsc(a, read(args[2])[0])
-        top = cut(f, 0.143)
+        seeds = [a] + [read(x)[0] for x in args[2:]]
+        f = np.minimum.reduce([fsc(seeds[i], seeds[j]) for i in range(len(seeds)) for j in range(i)])
+        r = [float(x[6:]) for x in sys.argv if x.startswith("--res=")]
+        top = int(n * px / r[0]) + 1 if r else cut(f, 0.143)
         d = c[1:top] - f[1:top]
         w = int(np.argmin(d)) + 1
-        print("seed pair: FSC=0.143 at %.2f A (shell %d). Worst shell %d (%.2f A): %.4f against the pair's %.4f. %s" % (
-            res(top), top, w, n * px / w, c[w], f[w], "PASS" if d.min() >= -0.02 else "FAIL"))
+        print("gate to %.2f A (shell %d, %s): worst shell %d (%.2f A): %.4f against the seeds' %.4f, margin %+.4f. %s" % (
+            n * px / (top - 1), top - 1, "reported resolution" if r else "seeds' FSC=0.143", w, n * px / w, c[w], f[w],
+            d.min(), "PASS" if d.min() >= -0.02 else "FAIL"))
 
 
 if __name__ == "__main__":
