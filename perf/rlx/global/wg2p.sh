@@ -1,6 +1,6 @@
 #!/bin/bash
 # wg2p.sh: relion5-pool-even through RELION at the job's it004 state, chips 16-23 as 5 ranks x K=2 (two followers per
-# half set, so a half's last job can leave one of them alone), one binary (BIN), the lever off (TT_RELION_POOL_EVEN=0)
+# half set, which end up to a whole job apart), one binary (BIN), the lever off (TT_RELION_POOL_EVEN=0)
 # and on in ABBA order, job switches, tree T. wg4.sh waits for closed nodes and for no window; cmp against p04_0.
 G=$HOME/rlx-global2; T=${T:?tree}; P=${P:-p}; BIN=${BIN:-$G/relion-xp/relion_refine_mpi_xp}
 kv=TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=$BIN

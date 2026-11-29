@@ -5,14 +5,14 @@
  			// SHWS10052021: reduce frequency of abort check 10-fold
  			long int icheck= 0;
 +			// relion5-pool-even: a job is nr_pool = pool x threads particles, a quarter minute of one follower at --j 288, and
-+			// the half set's last job leaves one follower working while the others wait. Every follower of a half set gets
-+			// the same number of equal jobs instead, none larger than nr_pool. TT_RELION_POOL_EVEN=0: RELION's jobs.
++			// followers take jobs first come, so a half set ends with some followers a whole job behind the others. A job is
++			// at most what is left divided by the followers of the half set (never under one particle a thread): the last
++			// jobs shrink and the followers end together. TT_RELION_POOL_EVEN=0: RELION's jobs.
 +			const bool tt_even = !(getenv("TT_RELION_POOL_EVEN") && atoi(getenv("TT_RELION_POOL_EVEN")) == 0);
-+			auto tt_job = [&](long int todo, long int followers) -> long int
++			auto tt_job = [&](long int left, long int followers) -> long int
 +			{
-+				if (!tt_even || todo <= 0 || followers <= 1) return nr_pool;
-+				long int jobs = ((todo + followers * nr_pool - 1) / (followers * nr_pool)) * followers;
-+				return (todo + jobs - 1) / jobs;
++				if (!tt_even || followers <= 1) return nr_pool;
++				return XMIPP_MAX((long int)nr_threads, XMIPP_MIN((long int)nr_pool, (left + followers - 1) / followers));
 +			};
  			while (nr_followers_done < node->size - 1)
  			{
@@ -22,7 +22,7 @@
  						nr_particles_todo = my_last_particle_halfset1 - my_first_particle_halfset1 + 1;
  						JOB_FIRST = nr_particles_done_halfset1;
 -						JOB_LAST  = XMIPP_MIN(my_last_particle_halfset1, JOB_FIRST + nr_pool - 1);
-+						JOB_LAST  = XMIPP_MIN(my_last_particle_halfset1, JOB_FIRST + tt_job(nr_particles_todo, node->size / 2) - 1);
++						JOB_LAST  = XMIPP_MIN(my_last_particle_halfset1, JOB_FIRST + tt_job(nr_particles_todo - nr_particles_done_halfset1, node->size / 2) - 1);
  					}
  					else
  					{
@@ -30,7 +30,7 @@
  						nr_particles_todo = my_last_particle_halfset2 - my_first_particle_halfset2 + 1;
  						JOB_FIRST = mydata.numberOfParticles(1) + nr_particles_done_halfset2;
 -						JOB_LAST  = XMIPP_MIN(my_last_particle_halfset2, JOB_FIRST + nr_pool - 1);
-+						JOB_LAST  = XMIPP_MIN(my_last_particle_halfset2, JOB_FIRST + tt_job(nr_particles_todo, (node->size - 1) / 2) - 1);
++						JOB_LAST  = XMIPP_MIN(my_last_particle_halfset2, JOB_FIRST + tt_job(nr_particles_todo - nr_particles_done_halfset2, (node->size - 1) / 2) - 1);
  					}
  				}
  				else
@@ -39,7 +39,7 @@
  					nr_particles_todo =  my_last_particle - my_first_particle + 1;
  					JOB_FIRST = nr_particles_done;
 -					JOB_LAST  = XMIPP_MIN(my_last_particle, JOB_FIRST + nr_pool - 1);
-+					JOB_LAST  = XMIPP_MIN(my_last_particle, JOB_FIRST + tt_job(nr_particles_todo, node->size - 1) - 1);
++					JOB_LAST  = XMIPP_MIN(my_last_particle, JOB_FIRST + tt_job(nr_particles_todo - nr_particles_done, node->size - 1) - 1);
  				}
  
  				// Now send out a new job
