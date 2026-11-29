@@ -742,7 +742,8 @@ class Resident:
         e0 = np.r_[0, np.cumsum(on)]
         nt = np.array([len(t) + 1 for t in tx])             # the particle's translations and the zero image
         Xr, Xi = np.asarray(xr, np.float64)[:, pix], np.asarray(xi, np.float64)[:, pix]
-        xs, ys = x[pix].astype(np.float64), y[pix].astype(np.float64)
+        (xu, xj), (yu, yj) = (np.unique(a[pix].astype(np.float64), return_inverse=True) for a in (x, y))
+        Xc = Xr + 1j * Xi
         # per particle two lane vectors, weighted on the host in float64: sum_ot w lanes(o, t) and sum_o sw_o lanes(o, zero)
         Lp, La = np.zeros((N, 1024)), np.zeros((N, 1024))
         for s0 in range(0, int(nt.max()), T_MAX):
@@ -759,11 +760,11 @@ class Resident:
                 for j, i in enumerate(ids):
                     flat[j, 0, slot] = g[i][pix]
                     n = min(s0 + T, nt[i] - 1) - s0                                  # the zero image stays zero
-                    if n > 0:
-                        ph = np.asarray(tx[i][s0:s0 + n])[:, None] * xs + np.asarray(ty[i][s0:s0 + n])[:, None] * ys
-                        c, sn = np.cos(ph), np.sin(ph)
-                        flat[j, 1:1 + 2 * n:2][:, slot] = c * Xr[i] - sn * Xi[i]
-                        flat[j, 2:2 + 2 * n:2][:, slot] = c * Xi[i] + sn * Xr[i]
+                    if n > 0:                    # S_t X = e^{i (tx x + ty y)} X, the sines per distinct coordinate as in _operands
+                        z = (np.exp(1j * np.asarray(tx[i][s0:s0 + n], np.float64)[:, None] * xu)[:, xj]
+                             * np.exp(1j * np.asarray(ty[i][s0:s0 + n], np.float64)[:, None] * yu)[:, yj] * Xc[i])
+                        flat[j, 1:1 + 2 * n:2][:, slot] = z.real
+                        flat[j, 2:2 + 2 * n:2][:, slot] = z.imag
                 img = flat.reshape(len(ids), 2 * T + 1, NC, 1024).transpose(0, 2, 1, 3)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
                 t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)

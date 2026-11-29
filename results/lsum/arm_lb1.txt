@@ -1,0 +1,37 @@
+lb1: it026 through RELION with the chip wavg sent many particles per request (2026-11-29 09:51:45-09:53:33Z)
+
+Arm: the job's it025 state, chips 16-23, K=4, 3 ranks, --j 288, --pool 12, binary relion-r (floor + prefetch + AVX2 sums
+kernels + sums-chip), tree wk/rlx-lsum 1c84cf54, TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_PROJ_AHEAD=1
+TT_RELION_SPLAT_AHEAD=32 TT_RELION_WAVG=1 (TT_RELION_WAVG_BATCH 32, TT_RELION_WAVG_WAIT_MS 100).
+AICLK: min 1350 MHz over 752 samples during the run, 0 under 1200. load1 56.6 at start, 92.7 at end.
+
+                              la0 (base)     lh1 (host levers)   lw1 (1 particle/request)   lb1 (batched)
+rank CPU ms per particle      93.9 / 93.8    78.7 / 81.6         45.2 / 47.9                33.6 / 32.8
+  wavg                        46.8 / 47.1    45.7 / 45.5         8.5                        1.74 / 1.74
+  backproject                 35.5 / 34.7    21.7 / 21.7         -                          20.6 / 20.3
+E-step wall s                 46.9           46.3                208.0                      90.7
+chip ms per particle, d2      26.6 busy      25.3 busy           39.7 busy (wavg inside)    27.9 busy
+wavg server s (TTW)           -              -                   inside busy                248.2 = 18.9 ms per particle
+chip busy share               0.931          0.897               0.314                      0.505 (d2 only)
+
+TTPROF, per follower (wall s, cpu s, calls):
+  oneParticle        25592.4  215.08  6400      24047.8  209.78  6400
+  storeWeightedSums   8842.6  155.64  6400       8309.6  153.87  6400
+  wavg                8606.7   11.16  6412       8083.2   11.16  6409
+  backproject          223.3  132.00  6401        209.5  129.93  6401
+Requests: 466, 28.2 particles and 415.9 orientations each, 0.533 s each (max 1.13 s). handled 4097 + 4097, declined 0.
+Chip log: coarse 475 batches 264.2 s, fine 458 batches 102.5 s, span 90.7 s, tail idle 50.4 s.
+
+Accuracy: against la0 0 differing rows of 13,156 in Rot, Tilt, Psi, OriginX, OriginY, LogLikeliContribution and
+NrOfSignificantSamples; MaxValueProbDistribution 3 rows, max 8.2e-5; half maps 1-c 5.3e-14 / 9.1e-14. Against lh2
+(the same sums, one particle per request): 0 rows in every column, half maps 1-c 0 / 2.1e-12.
+
+Reading. Batching took the E-step from 208 s to 90.7 s and the rank to 33 ms per particle, but the wall is still
+1.93x the base: the eight chips now carry 367 s of squared differences plus 248 s of wavg requests (615 s, 46.7 ms
+per particle against 26.6), and the last 50 s of the E-step are wavg requests draining. The rank CPU does not count
+the device servers' CPU, and the request time is mostly theirs: Resident.wavg_shells with the kernel replaced by
+zeros costs 6.1-10.7 ms wall per particle on a quiet pc core (two batches of 8 recorded particles, 4.6 and 7.6 live
+translations; perf/rlx/lsum/host_share.py), of which cos and sin of the phases in float64 are ~5.6 ms at 8
+translations. So the wavg is off the rank but not free: three ranks on eight chips are chip-bound and lose wall; nine
+ranks on 32 chips are host-bound (9,900 cpu-s per iteration on 64 threads), where 33 + <= 19 ms per particle should
+win. That arm has not run.
