@@ -389,3 +389,58 @@ def test_operand_runs_and_threads_give_the_same_bits(monkeypatch):
     A = got[4][0].reshape(N * T, 2, 2, 1024)
     assert np.allclose(A[:, 0, 0], z.real[:, :1024], rtol=1e-6, atol=1e-6)      # the direct form, phase not separated
     assert np.allclose(A[:, 1, 1, :P - 1024], z.imag[:, 1024:], rtol=1e-6, atol=1e-6)
+
+
+def test_wavg_shells_folds_lanes_into_the_pixel_sums(monkeypatch):
+    """wavg_shells against the per-pixel sums in float64, with the kernel's contract done in numpy: row (o, t) of
+    the output = per lane, sum over the chunks of |g ref_o - A_t|^2."""
+    import torch
+    import ttnn
+    import tt_relion.resident as res
+    rng = np.random.default_rng(2)
+    P, shells, N = 2600, 12, 3
+    x, y = rng.integers(0, 30, P).astype(np.float32), rng.integers(-30, 30, P).astype(np.float32)
+    ires = rng.integers(-1, shells, P)
+    ires[rng.random(P) < 0.6] = shells - 1            # one shell wider than a lane has chunks
+    on = np.array([4, 1, 6])
+    nts = [3, 17, 1]                                  # 17: more than one program holds
+    eul = rng.normal(size=(on.sum(), 9)).astype(np.float32) * 0.1
+    w = [rng.uniform(0, 1, (on[i], nts[i])) * (rng.random((on[i], nts[i])) < 0.6) for i in range(N)]
+    tx, ty = [rng.normal(size=t) * 0.05 for t in nts], [rng.normal(size=t) * 0.05 for t in nts]
+    xr, xi = rng.normal(size=(2, N, P)).astype(np.float32)
+    g = rng.uniform(0.2, 1, (N, P)).astype(np.float32)
+    ref = lambda rot, px, py: np.cos(np.outer(rot[:, 0], px) + np.outer(rot[:, 1], py)) + 1j * np.sin(np.outer(rot[:, 2], px) + np.outer(rot[:, 4], py))  # noqa: E731
+
+    def kernel(tab, pix, rot, geom, img=None, T=0, fold=False):
+        NC = len(pix) // 2
+        img = img.reshape(-1, NC, 2 * T + 1, 1024).astype(np.float64)
+        out = np.zeros((len(rot), T, 1024))
+        for o in range(len(rot)):
+            for c in range(NC):
+                pad = pix[2 * c] > 1000
+                p = np.where(pad, 0, ref(rot[o:o + 1], pix[2 * c], pix[2 * c + 1])[0])
+                tiles = img[int(rot[o, 6]), c]
+                for t in range(T):
+                    out[o, t] += np.abs(tiles[0] * p - (tiles[1 + 2 * t] + 1j * tiles[2 + 2 * t])) ** 2
+        return out.reshape(-1, 1024)
+
+    monkeypatch.setattr(res, "proj_rot", kernel)
+    monkeypatch.setattr(ttnn, "to_torch", torch.from_numpy, raising=False)
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: None, raising=False)
+    r = Resident(None)
+    r._put = lambda a, layout=None: np.ascontiguousarray(a, np.float32)
+    r.tab, r.geom, r.pf, r.free = None, {}, 1.0, 1 << 30
+    got = r.wavg_shells("k", x, y, ires, shells, eul, on, w, xr, xi, g, tx, ty)
+    e0 = np.r_[0, np.cumsum(on)]
+    rot = np.zeros((on.sum(), 8), np.float32)
+    rot[:, :6] = eul[:, [0, 1, 3, 4, 6, 7]]
+    keep = ires > -1
+    for i in range(N):
+        R = ref(rot[e0[i]:e0[i + 1]], x, y) * g[i]                                                # [on, P]
+        SX = np.exp(1j * (np.outer(tx[i], x) + np.outer(ty[i], y))) * (xr[i] + 1j * xi[i])        # [T, P]
+        parts = np.einsum("ot,otp->p", w[i], np.abs(R[:, None] - SX[None]) ** 2)
+        XA = np.einsum("ot,otp->p", w[i], (R[:, None] * np.conj(SX[None])).real)
+        AA = w[i].sum(1) @ np.abs(R) ** 2
+        for name, a, b in zip(("parts", "XA", "AA"), got[i], (parts, XA, AA)):
+            b = np.bincount(ires[keep], b[keep], shells)
+            assert np.abs(a - b).max() < 1e-5 * np.abs(b).max(), (i, name)
