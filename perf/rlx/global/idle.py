@@ -1,6 +1,6 @@
 """Idle chip time of one E-step by where it sits: per tenth of the span, busy share and request rate; per chip
 gaps between batches split into short (< 20 ms, the reply / next-request turnaround), mid and long (> 200 ms).
-usage: idle.py refine.log chips"""
+usage: idle.py refine.log chips [estep]   (estep: the n-th E-step of the log as ttsplit.py counts them; default the longest)"""
 import sys
 from collections import defaultdict
 chips = int(sys.argv[2])
@@ -18,7 +18,8 @@ for r in rows:
         segs.append(cur); cur = []
     cur.append(r); end = max(end or 0, r[0] + r[1])
 segs.append(cur)
-seg = max(segs, key=len)
+segs = [g for g in segs if len(g) >= 100]
+seg = segs[int(sys.argv[3]) - 1] if len(sys.argv) > 3 else max(segs, key=len)
 a, b = seg[0][0], max(r[0] + r[1] for r in seg)
 parts = max(sum(r[2] for r in seg if r[3] == P) for P in {r[3] for r in seg})
 ms = lambda s: 1e3 * s / parts
