@@ -332,11 +332,12 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         im = img.a
         assert (im.ndim == 4) == shift
         if shift:               # tiles [n, NC, 32, 32 NA]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
-            im = im.reshape(-1, NC, 2, 16, 2 * T + 1, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6)
+            S = im.shape[3] // 32   # pages per chunk in the tensor, the kernel reads the first 2 T + 1
+            im = im.reshape(-1, NC, 2, 16, S, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, NC, S, 1024)[:, :, :2 * T + 1]
         im = im.reshape(-1, NC, 2 * T + 1, 1024)
         part = rot.a[:, 6].astype(int)
-        assert fold and part.max() == len(im) - 1 and (np.diff(part) >= 0).all()
-        programs.append(len(im))
+        assert fold and (part.max() == len(im) - 1 or shift and part.max() < len(im)) and (np.diff(part) >= 0).all()
+        programs.append(part.max() + 1)
         gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
         a = im[part, :, 1:].reshape(len(e), NC, T, 2, 1024)
         d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]

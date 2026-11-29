@@ -124,8 +124,10 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     assert int(rot.shape[1]) == 8 and int(pix.shape[1]) == 1024 and int(table.shape[1]) == 16
     NA = 2 * T + 1 if T else 0
     assert (img is None) == (T == 0)
-    # img: row-major pages, or the same pages as tiles [particles, NC, 32, 32 NA] (a tile is 1,024 fp32 too)
-    assert T == 0 or tuple(img.shape)[1:] == (NC, 32, 32 * NA) or (int(img.shape[0]) % (NC * NA) == 0 and int(img.shape[1]) == 1024)
+    # img: row-major pages, or the same pages as tiles [particles, NC, 32, 32 S] (a tile is 1,024 fp32 too) with
+    # S >= NA pages per chunk, of which the kernel reads the first NA
+    S = int(img.shape[3]) // 32 if T and len(img.shape) == 4 else NA
+    assert T == 0 or (tuple(img.shape)[1:3] == (NC, 32) and S >= NA) or (int(img.shape[0]) % (NC * NA) == 0 and int(img.shape[1]) == 1024)
     assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not fold
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64] if fold else [O * T if T else 2 * O * NC, 1024]),
@@ -154,7 +156,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
         for cr in group.ranges():
             for cx in range(cr.start.x, cr.end.x + 1):
                 for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [first, per, T]
+                    rt[cx][cy] = [first, per, T, S]
                     first += per
     assert first == O
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
