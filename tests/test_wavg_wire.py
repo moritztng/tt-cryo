@@ -93,3 +93,41 @@ def test_join_error_reaches_every_waiter(monkeypatch):
     for t in th:
         t.join(10)
     assert err == ["no chip"] * 4
+
+
+def test_shell_sums_come_back_through_the_pixel_arrays(monkeypatch):
+    """relion.wavg_shells hands a shell's float64 sum to RELION as float32 on the shell's first two pixels; RELION's
+    fold over the pixels of a shell has to read the sum again. Two particles on one grid: the second takes the
+    cached grid arrays."""
+    from tt_relion import relion
+    rng = np.random.default_rng(3)
+    imgX, imgY, maxR, shells = 6, 10, 4, 5
+    P = imgX * imgY
+    ires = rng.integers(-1, shells, P).astype(np.int32)
+    seen = []
+
+    def join(group, x, y, iresf, sh, item):
+        seen.append((group, x, y, iresf))
+        return want
+
+    monkeypatch.setattr(relion, "_WAVG", True)
+    monkeypatch.setattr(relion, "_wavg_join", join)
+    monkeypatch.setattr(relion, "_wavg_grid", {})
+    f = lambda *s: rng.standard_normal(s).astype(np.float32)   # noqa: E731
+    for _ in range(2):
+        O, T = 3, 4
+        want = rng.standard_normal((3, shells)) * 1e3
+        want[:, np.bincount(ires[ires > -1], minlength=shells) == 0] = 0
+        outs = [np.ones(P, np.float32) for _ in range(3)]
+        w = np.abs(f(O, T)) + 1
+        assert relion.wavg_shells(f(8, 8, 8).data, f(O, 9).data, f(T).data, f(T).data, f(P).data, f(P).data, w.data,
+                                  f(P).data, ires.data, *[a.data for a in outs], 8, 8, 8, 0, 0, maxR, 16, 1, imgX,
+                                  imgY, 0.5, 2.0, 1.0, True, O, T, P, shells)
+        for a, v in zip(outs, want):
+            back = np.bincount(ires[ires > -1], a[ires > -1].astype(np.float64), minlength=shells)
+            assert np.allclose(back, v, rtol=1e-12, atol=0) and not a[ires < 0].any()
+    assert seen[0][0][1:] == seen[1][0][1:] and all(seen[0][k] is seen[1][k] for k in (1, 2, 3))
+    p = np.arange(P)
+    assert np.array_equal(seen[0][1], p % imgX) and np.array_equal(seen[0][3], ires)
+    iy = p // imgX
+    assert np.array_equal(seen[0][2], np.where((iy > maxR) & (iy >= imgY - maxR), iy - imgY, iy))
