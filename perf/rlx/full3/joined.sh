@@ -1,15 +1,17 @@
 #!/bin/bash
 # rlx-full3, before the fourth job: the joined build (relion-xj: slab-list splat + ref-pruned in one binary) against the
 # third job's build (relion-xi), same tree, on rlx-iter's chip arm (it026 + it027 from full5's it025 state, every 8th
-# particle, chips 16-23, K=1, 9 ranks x --j 288, chip wavg from 252). Waits for prejob.sh, retries while the chips are
+# particle, K=1, one rank per chip of LIST + the leader, --j 288, chip wavg from 252; default LIST is 17-23, chip 16 hung
+# 2026-11-29 20:18Z until the next glx_reset). Waits for prejob.sh, retries while the chips are
 # taken. Pose rows xj against xi per iteration go to runs/full3.status.
-# usage: T=src.<sha> ./joined.sh
+# usage: T=src.<sha> [LIST=17,...,23] ./joined.sh
 F=$HOME/rlx-full2; S=$F/runs/full3.status; PY=$HOME/fleet/env/bin/python; T=${T:?}; I=$F/xj
+LIST=${LIST:-17,18,19,20,21,22,23}; NR=$(( $(echo $LIST | tr , '\n' | wc -l) + 1 ))
 say() { echo "$(date -u +%FT%TZ) joined $* load1 $(cut -d' ' -f1 /proc/loadavg)" >> $S; }
 for i in $(seq 120); do tail -n 40 $S | grep -q "prejob done" && break; sleep 30; done
 for b in xi xj; do
   for try in $(seq 150); do
-    I=$I T=$F/$T TAG=j_$b EVERY=8 LIST=16,17,18,19,20,21,22,23 K=1 MAX_S=900 RBIN=$F/relion-$b/build/bin/relion_refine_mpi \
+    I=$I T=$F/$T TAG=j_$b EVERY=8 LIST=$LIST NR=$NR K=1 MAX_S=900 RBIN=$F/relion-$b/build/bin/relion_refine_mpi \
       EXTRA="TT_RELION_WAVG=252 TT_RELION_SPLAT_AHEAD=32 TT_RELION_ITER_CLOCK=1" $F/$T/perf/rlx/iter/arm.sh; rc=$?
     [ $rc = 3 ] || break; sleep 120
   done
