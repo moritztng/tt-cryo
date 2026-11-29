@@ -113,6 +113,11 @@ because the chips now wait longer for the ranks. AICLK min 1343 MHz, 0 samples u
 q04_g1, of 105,247 rows: q04_g3 0 in Rot, Tilt, Psi and both origins; q04_g3b 0 in Rot, Tilt, Psi, 1 OriginY row
 (one 1.34 A step); q04_g1b (the same setting again) 0 pose rows, 4 Pmax rows.
 
+At it014 (22:13Z-22:19Z, same layout): one group 34.20 (25.52 busy + 8.67 idle, span 112.7 s), three groups 28.55 and
+29.28 (22.4-22.7 busy, 93.9 and 96.2 s). AICLK min 1331-1343 MHz, 0 samples under 1200, load1 median 28-44. Both
+three-group arms against the one-group arm: 0 of 105,247 rows in Rot, Tilt, Psi and both origins. One off arm, so
+this is off / on / on. The coarse product is 13.1 of what is left at it014.
+
 Files: `wg2g.status`, `proj_time_groups.txt`.
 
 `probe6_coarse_subphase.txt`: the coarse product at a late-global shape, split by sub-phase on one chip
