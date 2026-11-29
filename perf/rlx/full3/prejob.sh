@@ -1,21 +1,17 @@
 #!/bin/bash
-# rlx-full3, before the third job: grade the final-shape pair's maps (f27_288 against f27_wavg) and drop them, build
-# RELION with rlx-iter's first-iteration patches on top of relion-xc's series (relion-xi), run the host tests, then
-# it001 on all particles on the CPU with that build against full5's it001 (rlx-iter's arm.sh, no chip opened).
-# usage: T=src.<sha> ./prejob.sh        lines: runs/full3.status
-F=$HOME/rlx-full2; S=$F/runs/full3.status; PY=$HOME/fleet/env/bin/python; T=${T:?}; R=$F/runs
+# rlx-full3, before a full job: build RELION with the job's patch series (relion-$B: relion-xc's series, rlx-iter's
+# first-iteration and reference-transform patches, rlx-late's slab-list splat), run the host tests, then it001 on all
+# particles on the CPU with that build against full5's it001 (rlx-iter's arm.sh, no chip opened).
+# usage: T=src.<sha> [B=xj] ./prejob.sh        lines: runs/full3.status
+F=$HOME/rlx-full2; S=$F/runs/full3.status; PY=$HOME/fleet/env/bin/python; T=${T:?}; B=${B:-xj}; R=$F/runs
 say() { echo "$(date -u +%FT%TZ) prejob $*" >> $S; }
-for m in run_class001.mrc run_half1_class001_unfil.mrc run_half2_class001_unfil.mrc; do
-  [ -e $R/f27_288/$m ] && say "fsc f27_288 f27_wavg $m: $($PY $F/$T/perf/rlx/fsc.py $R/f27_288/$m $R/f27_wavg/$m 2>&1 | tr '\n' ' ')"
-done
-rm -f $R/f27_288/*.mrc $R/f27_wavg/*.mrc
-say "build xi start tree $T SUMS_SHARED REF_CACHE SUMS_Z + sums-chip + cc-coarse + cc-ref + iter-clock"
-SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1 JOBS=6 nice -n 19 $F/$T/perf/rlx/build_relion.sh $HOME/rlx/relion 7f45a711105bc6c15976c2e47d087233d643f568 $F/relion-xi /usr/bin/cmake > $R/build_xi.log 2>&1
-say "build xi rc=$? $(ls -la $F/relion-xi/build/bin/relion_refine_mpi 2>&1 | cut -c1-90)"
-[ -x $F/relion-xi/build/bin/relion_refine_mpi ] || exit 2
+say "build $B start tree $T SUMS_SHARED REF_CACHE SUMS_Z SPLAT_SLAB + sums-chip + cc-coarse + cc-ref + ref-pruned + iter-clock"
+SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1 SPLAT_SLAB=1 JOBS=6 nice -n 19 $F/$T/perf/rlx/build_relion.sh $HOME/rlx/relion 7f45a711105bc6c15976c2e47d087233d643f568 $F/relion-$B /usr/bin/cmake > $R/build_$B.log 2>&1
+say "build $B rc=$? $(ls -la $F/relion-$B/build/bin/relion_refine_mpi 2>&1 | cut -c1-90)"
+[ -x $F/relion-$B/build/bin/relion_refine_mpi ] || exit 2
 say "host tests $T: $(cd $F/$T && PYTHONPATH=$F/$T nice -n 19 $PY -m pytest -q tests 2>&1 | tail -1)"
-I=$F/xi T=$F/$T TAG=xi1 EVERY=1 IT=000 RBIN=$F/relion-xi/build/bin/relion_refine_mpi MAX_S=900 $F/$T/perf/rlx/iter/arm.sh
-tail -25 $F/xi/runs/status >> $S
-say "cmp full5 xi1 it001: $($PY $F/$T/perf/rlx/star_cmp.py $R/full5/run_it001_data.star $F/xi/runs/xi1/run_it001_data.star 2>&1 | tr '\n' ' ')"
-rm -f $F/xi/runs/xi1/*.mrc
+I=$F/$B T=$F/$T TAG=${B}1 EVERY=1 IT=000 RBIN=$F/relion-$B/build/bin/relion_refine_mpi MAX_S=900 $F/$T/perf/rlx/iter/arm.sh
+tail -25 $F/$B/runs/status >> $S
+say "cmp full5 ${B}1 it001: $($PY $F/$T/perf/rlx/star_cmp.py $R/full5/run_it001_data.star $F/$B/runs/${B}1/run_it001_data.star 2>&1 | tr '\n' ' ')"
+rm -f $F/$B/runs/${B}1/*.mrc
 say "done $(df -h $HOME | awk 'END{print $4}') free"
