@@ -1,0 +1,27 @@
+diff --git a/src/acc/acc_projectorkernel_impl.h b/src/acc/acc_projectorkernel_impl.h
+index 89a1b958..81bb2ff4 100644
+--- a/src/acc/acc_projectorkernel_impl.h
++++ b/src/acc/acc_projectorkernel_impl.h
+@@ -12,6 +12,12 @@
+ 	#define PROJECTOR_PTR_TYPE XFLOAT *
+ #endif
+ 
++// relion5-proj-avx2 (rlx-lsum): the projection kernels of this class compiled for AVX2, so that the AVX2 sums kernels
++// (relion5-sums-avx2) can take them inline. Same operations per pixel.
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC push_options
++#pragma GCC target("avx2")
++#endif
+ class AccProjectorKernel
+ {
+ 
+@@ -349,6 +355,9 @@ __device__ __forceinline__
+ 		return k;
+ 	}
+ };  // class AccProjectorKernel
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC pop_options
++#endif
+ 
+ 
+ #endif
