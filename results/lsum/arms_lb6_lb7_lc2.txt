@@ -1,0 +1,28 @@
+lb6, lb7, lc2: it026 through RELION with the device server's OpenBLAS at one thread (2026-11-29 10:37-10:42Z)
+
+Arms as in arms_lb2_lb5_lc.txt (the job's it025 state, chips 16-23, K=4, 3 ranks, --j 288, chip wavg at 32
+particles or 100 ms per request, TT_RELION_SPLAT_AHEAD=32). lb6: lb5's tree with OMP_NUM_THREADS=1
+OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 in the arm's environment (RELION and servers). lb7 and lc2: no such
+variables; the rank starts its device server with OPENBLAS_NUM_THREADS=1 (36ca3889). lb7 relion-r, lc2 relion-xc
+(the joined series). AICLK min 1350 MHz, 0 samples under 1200, in all three.
+
+arm  rank CPU ms   backproject   wavg cpu  E wall s  chip d2 ms  requests x s (ms per particle)  server cpu-s  tail idle s  load1
+la0  93.9 / 93.8   35.5 / 34.7   46.9      46.9      26.6        -                               -             -            54-82
+lb5  32.5 / 32.4   20.8 / 20.4   1.0       110.6     33.0        480 x 0.726 (26.5)              5,197         51.6         170
+lb6  43.4 / 39.4   24.2 / 24.1   1.3       65.4      25.4        454 x 0.244 (8.4)               116           36.6         71
+lb7  42.5 / 42.2   24.2 / 24.0   1.3       62.5      25.5        450 x 0.247 (8.4)               117           26.9         50
+lc2  42.3 / 41.5   25.3 / 25.0   1.3       64.6      25.4        450 x 0.248 (8.5)               116           35.2         51
+
+A request in lb7, per particle: image build 3.4 ms, upload 0.5, kernel and readback 3.5, fold 0.15, outside the
+loop 0.9; 8.9 cpu-ms.
+
+Accuracy against la0: 0 differing rows of 13,156 in Rot, Tilt, Psi, OriginX, OriginY, LogLikeliContribution and
+NrOfSignificantSamples in each arm; MaxValueProbDistribution 4-6 rows, max 2.5e-4; half maps 1-c <= 2.1e-12. lc2 against lc0 (the same build,
+wavg on the host): the same columns at 0 rows.
+
+Reading. The E-step with the chip wavg goes from 110.6 s to 62.5 s and every chip op is back at its speed without
+the wavg (coarse 0.552 s per batch, fine 0.197). The rank's CPU per particle reads higher than in lb1-lb5 (42 against
+33 ms) although the rank does the same work: the same splats run in 62 s instead of 91-114 s, and the splat is bound
+by memory, not by instructions (lc0, wavg on the host, reads 23.8 / 24.1 ms of backproject at a 46.8 s E-step). Three
+ranks on eight chips stay chip-bound, so the wall is still 1.33x the base: the chips carry 25.5 + 8.4 = 33.9 ms per
+particle against 26.6. The host side went from 94 cpu-ms per particle (rank) to 42 + 9 (rank + server).
