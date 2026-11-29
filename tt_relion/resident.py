@@ -56,6 +56,7 @@ OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
 # form (TT_RELION_CHIP_SHIFT=0) builds every row in float64 and uploads all of them: 84 MB for a fine batch of
 # 21 particles, 250 ms of a busy host per batch against 18 ms on the chip.
 SHIFT = os.environ.get("TT_RELION_CHIP_SHIFT", "1") not in ("", "0")
+GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # page groups a direct program takes; 1 = one program per 16 translations
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
@@ -748,7 +749,7 @@ class Resident:
             # chip pages: one program takes the page groups that at least half of its orientations still need, so
             # an orientation is projected once for them; a few particles with many more translations go on alone
             need = -(-(nt[sel] - s0) // T_MAX)
-            NG = max(g for g in range(1, G_MAX + 1) if 2 * on[sel][need >= g].sum() >= on[sel].sum()) if chip else 1
+            NG = max(g for g in range(1, GROUPS + 1) if 2 * on[sel][need >= g].sum() >= on[sel].sum()) if chip else 1
             T = T_MAX if NG > 1 else T
             page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096 * NG             # a particle's image tiles
             qmax = max(1, min(self.free // (16 if chip else 2), 1 << 28) // page)     # on the chip: 7 tensors of it at once
