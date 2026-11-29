@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 #define SPLAT_CUBE_HOST
@@ -16,8 +17,17 @@ typedef __int128 i128;
 struct Plane { i64 a0[3], a1[3]; uint32_t m[3], e[3]; bool strict; };
 static uint64_t mix(uint64_t z) { z += 0x9e3779b97f4a7c15ull; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z = (z ^ (z >> 27)) * 0x94d049bb133111ebull; return z ^ (z >> 31); }
 // a pixel's real, imag, weight: 46-bit signed values (weight positive), the mirror half conjugated
+// the image value as the host sends it: fp32 over 2^-30 .. 2^21 (plus zeros, subnormals and ties), either sign
+static float fvalue(int o, int x, int y, int k) {
+    const uint64_t h = mix(((uint64_t)o << 40) ^ ((uint64_t)(y + 4096) << 20) ^ ((uint64_t)x << 2) ^ k);
+    if (h % 61 == 0) return 0.0f;
+    if (h % 67 == 0) return std::ldexp(1.0f, -140);
+    float f = std::ldexp(h % 53 == 0 ? 1.5f : 1.0f + (float)((h >> 8) & 0xffffff) / 16777216.0f, (int)((h >> 40) % 52) - 30);
+    return k < 2 && (h >> 33 & 1) ? -f : f;
+}
+// ... and in units of 2^-24, as the reference takes it
 static void value(int o, int x, int y, bool mirror, i64 *v) {
-    for (int k = 0; k < 3; k++) v[k] = (i64)(mix(((uint64_t)o << 40) ^ ((uint64_t)(y + 4096) << 20) ^ ((uint64_t)x << 2) ^ k) >> 18) - (k < 2 ? (i64)1 << 45 : 0);
+    for (int k = 0; k < 3; k++) v[k] = (i64)std::llround(std::ldexp((double)fvalue(o, x, y, k), 24));
     if (mirror) v[1] = -v[1];
 }
 
@@ -27,6 +37,13 @@ int main(int argc, char **argv) {
     int VX = nx * C + 1, VY = nyz * C + 1;
     std::vector<int> xmax(2 * r + 1);
     for (int y = -r; y <= r; y++) xmax[y + r] = (int)std::floor(std::sqrt((double)r * r - (double)y * y));
+    // fix() against llround on 2^24 bit patterns below 2^39 (every exponent, subnormals, both signs) and the exact ties
+    for (uint64_t i = 0; i < (1u << 24) + 400; i++) {
+        uint32_t b = i < (1u << 24) ? (uint32_t)mix(i) : ((uint32_t)(127 - 25 - (i & 31)) << 23) | (i & 32 ? 0x400000u : 0) | (i & 64 ? 0x80000000u : 0);
+        if ((b >> 23 & 0xff) >= 127 + 39) b &= 0xbfffffffu;
+        float f; std::memcpy(&f, &b, 4);
+        if (splat_cube::fix(b) != (i64)std::llround(std::ldexp((double)f, 24))) { printf("fix differs at %08x\n", b); return 1; }
+    }
     std::mt19937_64 g(11);
     std::normal_distribution<double> n(0, 1);
     std::vector<Plane> planes;
@@ -63,9 +80,9 @@ int main(int argc, char **argv) {
             for (int k = 0; k < 3; k++) ref[at + k] += (i128)w * v[k];
         }
     }
-    // what the kernel is given: 20 words a half plane and its unit normal, and the image rows of every orientation (6 words a pixel)
+    // what the kernel is given: 20 words a half plane and its unit normal, and the image rows of every orientation (3 fp32 a pixel)
     int W = r + 1, rows = 2 * r + 1;
-    std::vector<uint32_t> hdr(planes.size() * 20), nrm(planes.size() / 2 * 3), pix((size_t)NO * rows * W * 6, 0u);
+    std::vector<uint32_t> hdr(planes.size() * 20), nrm(planes.size() / 2 * 3), pix((size_t)NO * rows * W * 3, 0u);
     for (int p = 0; p < (int)planes.size(); p++) {
         uint32_t *h = &hdr[p * 20];
         for (int i = 0; i < 3; i++) {
@@ -80,9 +97,10 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 3; i++) nrm[p / 2 * 3 + i] = (uint32_t)(int32_t)std::llround(nn[i] / len * 1073741824.0);
     }
     for (int o = 0; o < NO; o++) for (int y = -r; y <= r; y++) for (int x = 0; x <= xmax[y + r]; x++) {
-        i64 v[3]; value(o, x, y, false, v);
-        uint32_t *q = &pix[(((size_t)o * rows + (y + r)) * W + x) * 6];
-        for (int k = 0; k < 3; k++) { q[2 * k] = (uint32_t)v[k]; q[2 * k + 1] = (uint32_t)(v[k] >> 32); }
+        for (int k = 0; k < 3; k++) {
+            const float f = fvalue(o, x, y, k);
+            std::memcpy(&pix[(((size_t)o * rows + (y + r)) * W + x) * 3 + k], &f, 4);
+        }
     }
     std::vector<int32_t> xm(r + 1);
     splat_cube::circle(r, xm.data());
@@ -96,7 +114,7 @@ int main(int argc, char **argv) {
         int32_t lo[3] = {cx * C, cy * C - off, cz * C - off};
         for (int p = 0; p < (int)planes.size(); p++)
             if (splat_cube::near((const int32_t*)&nrm[p / 2 * 3], lo, C)) kpix += splat_cube::plane(cube.data(), &hdr[p * 20], lo, S, r, xm.data(),
-                                      [&](uint32_t page, uint32_t x0, uint32_t) { return &pix[((size_t)page * W + x0) * 6]; });
+                                      [&](uint32_t page, uint32_t x0, uint32_t) { return &pix[((size_t)page * W + x0) * 3]; });
         for (int z = 0; z < S; z++) for (int y = 0; y < S; y++) for (int x = 0; x < S; x++) for (int k = 0; k < 3; k++) {
             const uint32_t *w = &cube[(((size_t)z * S + y) * S + x) * 9 + 3 * k];
             i128 t = (i128)(((unsigned __int128)w[2] << 64) | ((unsigned __int128)w[1] << 32) | w[0]);

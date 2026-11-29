@@ -89,6 +89,15 @@ inline void place(const int64_t* a0, const int64_t* a1, const int32_t* lo, uint3
     p[0] = (c[2] * S + c[1]) * S + c[0];
 }
 
+// An fp32 value (its bits) as an integer in units of 2^-24, rounded to nearest, ties away from zero; |v| < 2^39.
+// The splat's sums are exact in these units, and the weighted images come from the host as fp32.
+inline int64_t fix(uint32_t b) {
+    const int32_t e = (int32_t)((b >> 23) & 0xff), s = (e ? e : 1) - 126;      // v = m 2^(s - 24)
+    const int64_t m = (b & 0x7fffff) | (e ? 0x800000 : 0);
+    const int64_t q = s >= 0 ? m << s : s < -25 ? 0 : (m + ((int64_t)1 << (-s - 1))) >> -s;
+    return b >> 31 ? -q : q;
+}
+
 // xm[|y|] = floor(sqrt(r^2 - y^2)): the last pixel of image row y inside the circle of radius r
 inline void circle(int32_t r, int32_t* xm) {
     int32_t x = r;
@@ -110,7 +119,7 @@ inline bool near(const int32_t* n, const int32_t* lo, int32_t C) {
 // One half plane into the cube at lo; returns the pixels added. h is 20 words: a0[3], a1[3] (int64 as lo, hi),
 // m[3], e[3], flags (bit 0: the mirror half, x' > 0 only and the values conjugated), the page of image row -r.
 // Padding 2 (|a0| = |a1| = 2): only the image rows within the cube's half diagonal of its centre's own row are cut.
-// run(page, x0, n) gives n pixels of that row from x0, 6 words each: real, imag, weight as int64 (lo, hi).
+// run(page, x0, n) gives n pixels of that row from x0, 3 words each: real, imag, weight as fp32.
 template <class Run>
 inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_t S, int32_t r, const int32_t* xm, Run&& run) {
     int64_t a0[3], a1[3];
@@ -128,11 +137,11 @@ inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_
         int32_t x0, x1;
         if (!row(a0, a1, h + 12, h + 15, strict, lo, C, y, xm[y < 0 ? -y : y], x0, x1)) continue;
         const uint32_t* s = run(h[19] + (uint32_t)(y + r), (uint32_t)x0, (uint32_t)(x1 - x0 + 1));
-        for (int32_t x = x0; x <= x1; ++x, s += 6, ++n) {
+        for (int32_t x = x0; x <= x1; ++x, s += 3, ++n) {
             uint32_t p[10];
             place(a0, a1, lo, S, x, y, p);
-            p[4] = s[0]; p[5] = s[1]; p[6] = s[2]; p[7] = s[3]; p[8] = s[4]; p[9] = s[5];
-            if (strict) { p[6] = 0u - s[2]; p[7] = ~s[3] + (s[2] == 0); }
+            const int64_t f[3] = {fix(s[0]), fix(strict ? s[1] ^ 0x80000000u : s[1]), fix(s[2])};
+            for (uint32_t k = 0; k < 3; ++k) { p[4 + 2 * k] = (uint32_t)f[k]; p[5 + 2 * k] = (uint32_t)(f[k] >> 32); }
             pixel(v, p, S);
         }
     }
@@ -153,7 +162,7 @@ void kernel_main() {
     constexpr uint32_t MODE = get_compile_time_arg_val(base + 2);
     constexpr int32_t R = get_compile_time_arg_val(base + 3);                           // MODE 2: the image is 2 R + 1 rows of R + 1 pixels
     constexpr uint32_t NB = get_compile_time_arg_val(base + 4);                         // MODE 2: bytes of the normals, 12 an orientation
-    constexpr uint32_t CB = S * S * S * 36, PB = MODE == 2 ? (R + 1) * 24 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2, cb_n = 3;
+    constexpr uint32_t CB = S * S * S * 36, PB = MODE == 2 ? (R + 1) * 12 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2, cb_n = 3;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
     const uint32_t core = get_arg_val<uint32_t>(0), page0 = get_arg_val<uint32_t>(1), nr = get_arg_val<uint32_t>(2);
@@ -179,8 +188,8 @@ void kernel_main() {
             noc_async_read_page(page0 + r, sh, lh);
             noc_async_read_barrier();
             splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t n) {
-                const uint32_t off = x0 * 24, al = off & ~63u;              // DRAM reads start on a 64-byte boundary
-                noc_async_read(sp.get_noc_addr(page, al), lp, off - al + n * 24);
+                const uint32_t off = x0 * 12, al = off & ~63u;              // DRAM reads start on a 64-byte boundary
+                noc_async_read(sp.get_noc_addr(page, al), lp, off - al + n * 12);
                 noc_async_read_barrier();
                 return px + (off - al) / 4;
             });
