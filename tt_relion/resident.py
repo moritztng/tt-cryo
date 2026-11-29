@@ -130,10 +130,15 @@ def _free(*ts):
         ttnn.deallocate(t)
 
 
+_r, _c = np.divmod(np.arange(1024).reshape(32, 32), 32)
+_FACE = ((_r // 16) * 2 + _c // 16) * 256 + (_r % 16) * 16 + _c % 16     # tile element (r, c) -> its place in the 4 KB
+
+
 def _wide(a):
-    """[n, NC, k, 1024] pages -> [n, NC, 32, 32 k]: page (n, chunk, j) as the tile at columns 32 j."""
+    """[n, NC, k, 1024] pages -> [n, NC, 32, 32 k]: page (n, chunk, j) as the tile at columns 32 j. A tile sits on
+    the chip as four 16 x 16 faces, so element (r, c) takes the page's entry _FACE[r, c]."""
     n, NC, k, _ = a.shape
-    return a.reshape(n, NC, k, 32, 32).transpose(0, 1, 3, 2, 4).reshape(n, NC, 32, 32 * k)
+    return a[..., _FACE].transpose(0, 1, 3, 2, 4).reshape(n, NC, 32, 32 * k)
 
 
 @contextlib.contextmanager
