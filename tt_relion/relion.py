@@ -449,7 +449,7 @@ class _Server:
         """A batch of the back-projection into this chip's resident volume (device_server "splat", splat.serve):
         eul [n, 9], rows [n, 2 r + 1, r + 1, 3] (real, imag, weight), n <= cap."""
         from tt_relion import splat
-        n = len(eul)
+        n = np.size(eul) // 9
 
         def fill(mem):
             buf = np.ndarray((splat.words(n, r),), np.float32, mem)
@@ -524,6 +524,32 @@ def _done(s):
             _gcv.notify_all()
     else:
         _free.put(s)
+
+
+_SPLAT_BATCH = int(os.environ.get("TT_RELION_SPLAT_BATCH", "2048"))         # orientations a chip takes in one batch
+
+
+def splat_batch(eul_mv, rows_mv, n, r, pf):
+    """The back-projection of n <= TT_RELION_SPLAT_BATCH orientations on a chip of this rank (whichever is free; every
+    chip keeps a volume of its own): eul float32 [n, 9] RELION's matrices, rows float32 [n, 2 r + 1, r + 1, 3] the
+    weighted image of each (row y + r, pixel x; real, imag, weight; zero where RELION splats nothing)."""
+    from tt_relion import splat
+    s = _server()
+    try:
+        s.splat(np.frombuffer(eul_mv, np.float32, 9 * n), np.frombuffer(rows_mv, np.float32, splat.words(n, r) - 9 * n), r, int(pf), _SPLAT_BATCH)
+        s.splats = True
+    finally:
+        _done(s)
+
+
+def splat_volume(out_mv, Z, Y, X, init_z, init_y):
+    """Adds the volumes of this rank's chips to out, float64 [Z, Y, X, 3] (voxel (x, y, z) at [z - init_z, y - init_y,
+    x]; real, imag, weight). The chips start again from zero."""
+    out = np.frombuffer(out_mv, np.float64, Z * Y * X * 3).reshape(Z, Y, X, 3)
+    for s in _srv:
+        if getattr(s, "splats", False):
+            out += s.splat_read((Z, Y, X), (init_z, init_y))
+            s.splats = False
 
 
 def _matmul(lhs, rhs, lhs_key=None, sum0=False):
