@@ -1,0 +1,3 @@
+mode a (batch 4194304): float32 volume against float64, relative L2: real 1.140e-07 imag 1.142e-07 weight 1.105e-07
+mode d (batch 4194304): float32 volume against float64, relative L2: real 1.142e-07 imag 1.143e-07 weight 1.107e-07
+arrival order (RELION direct splat order, one list, one flush): float32 volume against float64, relative L2: real 1.143e-07 imag 1.143e-07 weight 1.108e-07
