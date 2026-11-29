@@ -40,9 +40,9 @@ def main():
     import ttnn
 
     slots = int(os.environ.get("TT_RELION_OPEN_SLOTS", "4"))
+    cid = os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0]
     if slots > 0:
         import fcntl
-        cid = os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0]
         slot = (int(cid) if cid.isdigit() else os.getpid()) % slots
         with open("/tmp/tt_relion_open_%d_%d.lock" % (os.getuid(), slot), "a+") as lfd:
             fcntl.flock(lfd, fcntl.LOCK_EX)
@@ -186,6 +186,8 @@ def main():
                     "%s=%.4f" % (k[:-2] if k.endswith("_s") else k, v - seen.get(k, 0.0))
                     for k, v in ph.items() if v > seen.get(k, 0.0)), file=sys.stderr, flush=True)
                 seen = ph
+                # whose batch it was (chip, start, wall, N): 32 servers write one log and a TTB line names no chip
+                print("TTC %s %.4f %.4f %d" % (cid, t0, time.time() - t0, N), file=sys.stderr, flush=True)
             client = req.get("client", client)
             calls += 1
             if ncand is None:
