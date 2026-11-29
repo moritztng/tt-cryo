@@ -5,7 +5,7 @@
 # arms pin RELION and its chip servers to 16 cores (CORES), lever on and off in ABBA order, then one unpinned arm records
 # it004 for replay (TT_RELION_RECORD). Opens nothing inside or 15 min ahead of any open line of HOLDER.windows. Hard stop END.
 set -u
-G=$HOME/rlx-global; E=$HOME/rlx-e2e; N=${NAME:-wg4}; S=$G/$N.status; PY=$HOME/fleet/env/bin/python; T=${TREE:-$G/src}; P=${P:-c}
+G=${G:-$HOME/rlx-global}; E=$HOME/rlx-e2e; N=${NAME:-wg4}; S=$G/$N.status; PY=$HOME/fleet/env/bin/python; T=${TREE:-$G/src}; P=${P:-c}
 CORES=${CORES:-48-63}
 say() { echo "$(date -u +%FT%TZ) $* load1 $(cut -d" " -f1 /proc/loadavg)" >> $S; }
 clk() { awk -F"\t" -v L="$2" 'BEGIN{n0=split(L,q,","); for(i=1;i<=n0;i++) want[q[i]+8]=1} NR==1{for(i=2;i<=NF;i++) if($i in want) c[i]=1; next} NF<33{next}
