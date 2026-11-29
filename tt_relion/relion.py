@@ -163,6 +163,9 @@ class _Server:
     def __init__(self, chip=None, wait_ready=True):
         self.chip = chip
         self._env = {k: v for k, v in os.environ.items() if not k.startswith(_MPI_ENV)}
+        # the server's numpy products are small (a request's weights by its lane sums): OpenBLAS would wake a thread per
+        # core for each and leave them spinning, 14 cpu-s per wall-s on a 64-thread host with no wall gained
+        self._env.setdefault("OPENBLAS_NUM_THREADS", "1")
         if chip is not None:
             self._env["TT_VISIBLE_DEVICES"] = chip
         self.p = None

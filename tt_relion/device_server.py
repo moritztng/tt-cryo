@@ -101,7 +101,7 @@ def main():
             import zlib
             ir = ires.astype(np.int64)
             key = (P, shells, zlib.crc32(ires.tobytes()), zlib.crc32(x.tobytes() + y.tobytes()))
-            t1 = time.time()
+            t1, c1 = time.time(), time.process_time()
             got = res.wavg_shells(key, x, y, ir, shells, eul, np.array(on), w, xr, xi, g, tx, ty)
             d[:] = np.concatenate([np.concatenate(v) for v in got])
             O, T = sum(on), len(on)       # logged below: orientations and particles of the request
@@ -109,7 +109,9 @@ def main():
             wavg_n, wavg_s = wavg_n + 1, wavg_s + time.time() - t1
             mm += time.time() - t1        # the chip is busy with it: counted in busy_s
             if batchlog:
-                print("TTW %.4f %.4f %d %d %d" % (t0, time.time() - t0, O, T, P), file=sys.stderr, flush=True)
+                # then the call's process cpu-s and its seconds in image build, upload, kernel + read, fold
+                print("TTW %.4f %.4f %d %d %d %.4f %s" % (t0, time.time() - t0, O, T, P, time.process_time() - c1,
+                                                          " ".join("%.4f" % v for v in res.wavg_phase)), file=sys.stderr, flush=True)
             reply.write("ok\n")
             continue
         if req.get("op") == "d2":
