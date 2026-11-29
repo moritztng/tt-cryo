@@ -1,0 +1,11 @@
+2026-11-29T04:19:17Z build o start
+2026-11-29T04:20:41Z build o rc=0
+sa_a ahead 8 load1 27.81 wavg 9.46(512) backproject 11.20(512) splat_sort 2.73(58) splat_apply 6.11(58) wavg 10.08(512) backproject 11.54(512) splat_sort 2.68(60) splat_apply 6.31(60) 
+sa_b ahead 0 load1 29.14 wavg 9.38(512) backproject 12.75(512) splat_sort 2.61(58) splat_apply 7.86(58) wavg 10.26(512) backproject 13.59(512) splat_sort 2.79(60) splat_apply 8.30(60) 
+sa_c ahead 32 load1 38.32 wavg 9.16(512) backproject 10.73(512) splat_sort 2.56(58) splat_apply 5.86(58) wavg 9.46(512) backproject 11.36(512) splat_sort 2.70(60) splat_apply 6.16(60) 
+sa_d ahead 0 load1 24.10 wavg 8.75(512) backproject 12.13(512) splat_sort 2.45(58) splat_apply 7.45(58) wavg 9.58(512) backproject 12.62(512) splat_sort 2.52(60) splat_apply 7.64(60) 
+sa_e ahead 8 load1 22.72 wavg 8.76(512) backproject 10.59(512) splat_sort 2.43(58) splat_apply 5.91(58) wavg 9.21(512) backproject 10.91(512) splat_sort 2.48(60) splat_apply 6.01(60) 
+sa_f ahead 32 load1 20.63 wavg 8.81(512) backproject 10.41(512) splat_sort 2.48(58) splat_apply 5.66(58) wavg 9.30(513) backproject 10.85(512) splat_sort 2.52(60) splat_apply 5.83(60) 
+sa_g ahead 16 load1 22.49 wavg 8.85(512) backproject 10.43(512) splat_sort 2.46(58) splat_apply 5.70(58) wavg 9.38(512) backproject 10.82(512) splat_sort 2.56(60) splat_apply 5.84(60) 
+sa_h ahead 64 load1 29.70 wavg 8.80(513) backproject 10.23(512) splat_sort 2.43(58) splat_apply 5.57(58) wavg 9.23(513) backproject 10.56(512) splat_sort 2.47(60) splat_apply 5.73(60) 
+2026-11-29T04:28:28Z aheadab done
