@@ -1,0 +1,20 @@
+  + apply b-factor of:             -129.77
+  + FINAL RESOLUTION:              3.23758
+2026-11-29T00:25:00Z wwin4 open: full4_L3 tree src-y build relion-y, final iteration from full4_L2 it033, MemAvailable 335 GB load1 8.10
+2026-11-29T00:25:33Z full job full4_L3: src-y relion-y, 32 chips x4 per rank, ranks 9 --j 160, pool 12 batch 32 rows 1024 cand 40 digits 13 table turns 4, prep 1 oz_zig 1 sync_sleep 0.85 kcache 1 stage 1 own_form 1500, no preread, hugetlb, profile on, from runs/full4_L2/run_it033_optimiser.star, MemAvailable 335 GB, psm 0 load1 8.63
+2026-11-29T00:55:40Z wfull done (full4_L3) load1 57.68
+2026-11-29T00:55:40Z wwin4 done (full4_L3 rc=0) load1 57.68
+2026-11-29T00:56:20Z wwin4 gates written load1 45.09
+2026-11-29T00:55:27Z full job rc=0 wall 29:53.19 last run_it034_data.star;  Auto-refine: + Final resolution (without masking) is: 3.9541 load1 71.27
+2026-11-29T00:55:27Z peak rss GB by comm: relion_refine_m 26.1 python 24.7 ; sum of rss peak 333 GB; min MemAvailable 74 GB; load1 8.63-149.59; psm 0 load1 71.27
+2026-11-29T00:55:27Z aiclk all 32 nodes, from the first sample with all up: samples 52288 under1200 32 min 800 load1 66.52
+it034 E     487 s  M      0 s
+it035 E    1116 s  M     11 s
+iterations 2  E 1603 s  M 11 s
+P 26341 coarse: batches 10677 particles/batch 9.8 rows/batch 88 tile_fill 0.17 O 1749 s/batch 0.938 total_s 10020.2 particles/s/chip-busy 10.5
+P 26341 fine: batches 8485 particles/batch 12.4 rows/batch 99 tile_fill 0.19 O 326 s/batch 0.494 total_s 4187.4 particles/s/chip-busy 25.1
+P 51177 coarse: batches 16395 particles/batch 6.4 rows/batch 58 tile_fill 0.11 O 1139 s/batch 1.485 total_s 24353.5 particles/s/chip-busy 4.3
+P 51177 fine: batches 11953 particles/batch 8.8 rows/batch 71 tile_fill 0.14 O 236 s/batch 0.799 total_s 9545.2 particles/s/chip-busy 11.0
+span_s 1752.1 chips 32 busy_s 48106.4 busy_share 0.858
+estep 1: wall_s 525.7 batches 19162 busy_s 14207.6 busy_share 0.845 idle_ms_per_batch 103 tail_idle_s 636.7 slow_batches 35 slow_excess_s 1632.7
+estep 2: wall_s 1205.3 batches 28348 busy_s 33898.8 busy_share 0.879 idle_ms_per_batch 125 tail_idle_s 1171.7 slow_batches 376 slow_excess_s 6438.0

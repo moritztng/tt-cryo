@@ -3,6 +3,10 @@
 //   l = (p_x < 0); q_a = p_a - 2 l p_a     (Friedel flip, exact)
 //   floor(q_a) -> cb_i, q_a - floor(q_a) -> cb_f;  raw p_x and r2 = p_x^2 + p_y^2 + p_z^2 -> cb_i (reader masks, flips im)
 // then the same 14 fp32 SFPU lerps as proj_lerp on the reader's corner tiles. All arithmetic fp32 on the SFPU.
+// T > 0, the direct squared difference: the chunk does not leave the core. cb_a brings the particle's sqrt(w) tile g
+// and per translation t its image tiles a_t = g (S_t X) (re, im). d = g ref - a_t, and d_re^2 + d_im^2 is added to
+// translation t's accumulator tile, lane by lane, over the orientation's chunks; the last chunk's sums go to the
+// writer. Every term is positive, so the float32 lane sums carry the result to the rounding of their own adds.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -15,7 +19,7 @@
 
 namespace {
 constexpr uint32_t cb_v = 0, cb_f = 1, cb_x = 4, cb_y = 5, cb_c = 6, cb_xy = 7, cb_i = 8, cb_p = 10, cb_q = 11,
-                   cb_out = 16;
+                   cb_a = 13, cb_gb = 14, cb_acc = 15, cb_out = 16, cb_b = 17;
 
 inline void cp(uint32_t cb, uint32_t t, uint32_t d) {
     copy_tile_to_dst_init_short(cb);
@@ -127,7 +131,7 @@ inline void coords() {
     cb_push_back(cb_i, 5);
 }
 
-inline void lerps() {
+inline void lerps(uint32_t cb_o) {
     cb_wait_front(cb_v, 16);
     cb_wait_front(cb_f, 3);
     cb_reserve_back(cb_x, 8);
@@ -142,23 +146,82 @@ inline void lerps() {
     cb_push_back(cb_y, 4);
     cb_pop_front(cb_x, 8);
     cb_wait_front(cb_y, 4);
-    cb_reserve_back(cb_out, 2);
-    for (uint32_t p = 0; p < 2; ++p) lerp(cb_y, p, 2 + p, 2, cb_out);
-    cb_push_back(cb_out, 2);
+    cb_reserve_back(cb_o, 2);
+    for (uint32_t p = 0; p < 2; ++p) lerp(cb_y, p, 2 + p, 2, cb_o);
+    cb_push_back(cb_o, 2);
     cb_pop_front(cb_y, 4);
     cb_pop_front(cb_f, 3);
+}
+
+inline void d2(uint32_t T, bool first, bool last) {
+    cb_wait_front(cb_b, 2);
+    cb_wait_front(cb_a, 2 * T + 1);
+    cb_reserve_back(cb_gb, 2);
+    tile_regs_acquire();
+    cp(cb_b, 0, 0);
+    cp(cb_b, 1, 1);
+    cp(cb_a, 0, 2);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 2, 0);
+    mul_binary_tile(1, 2, 1);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_gb);
+    pack_tile(1, cb_gb);
+    tile_regs_release();
+    cb_push_back(cb_gb, 2);
+    cb_pop_front(cb_b, 2);
+    cb_wait_front(cb_gb, 2);
+    if (!first) cb_wait_front(cb_acc, T);
+    const uint32_t cb_o = last ? cb_out : cb_acc;
+    cb_reserve_back(cb_o, T);
+    for (uint32_t t = 0; t < T; ++t) {
+        tile_regs_acquire();
+        cp(cb_gb, 0, 0);
+        cp(cb_gb, 1, 1);
+        cp(cb_a, 1 + 2 * t, 2);
+        cp(cb_a, 2 + 2 * t, 3);
+        sub_binary_tile_init();
+        sub_binary_tile(0, 2, 0);
+        sub_binary_tile(1, 3, 1);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 0, 0);
+        mul_binary_tile(1, 1, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        if (!first) {
+            cp(cb_acc, t, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_o);
+        tile_regs_release();
+    }
+    cb_push_back(cb_o, T);
+    if (!first) cb_pop_front(cb_acc, T);
+    cb_pop_front(cb_gb, 2);
+    cb_pop_front(cb_a, 2 * T + 1);
 }
 }  // namespace
 
 void kernel_main() {
     constexpr uint32_t NC = get_compile_time_arg_val(0);
+    // AHEAD: the coordinates of chunk ch + 1 are made before the lerps of chunk ch, so the reader gathers the next
+    // chunk's corners while the SFPU lerps this one (the CBs hold two chunks). The same operations on the same
+    // values in another order. 0: one chunk at a time, reader and SFPU taking turns.
+    constexpr uint32_t AHEAD = get_compile_time_arg_val(1);
+    constexpr uint32_t T = get_compile_time_arg_val(2);
     const uint32_t no = get_arg_val<uint32_t>(1);
     binary_op_init_common(cb_xy, cb_c, cb_out);
     for (uint32_t o = 0; o < no; ++o) {
         cb_wait_front(cb_c, 6);
+        if (AHEAD) coords();
         for (uint32_t ch = 0; ch < NC; ++ch) {
-            coords();
-            lerps();
+            if (!AHEAD || ch + 1 < NC) coords();
+            lerps(T ? cb_b : cb_out);
+            if (T) d2(T, ch == 0, ch + 1 == NC);
         }
         cb_pop_front(cb_c, 6);
     }
