@@ -10,3 +10,14 @@ integer volume (weights Q31, values 2^-10: 31.0 bits a value, 62.1 bits a voxel 
 integer volume (weights Q31, values 2^-4: 25.0 bits a value, 56.1 bits a voxel sum) against float64, relative L2: real 1.386e-04 imag 1.371e-04 weight 2.213e-07
 integer volume (weights Q24, values 2^-10: 31.0 bits a value, 55.1 bits a voxel sum) against float64, relative L2: real 2.145e-06 imag 2.118e-06 weight 6.663e-08
 Reading: a value needs two words (one 32-bit word loses to float32 by 27x), weights Q31, sums 96 bits.
+192 particles, 94,894,828 pixels (pc, memcap 8 GB):
+float32 volume against float64, relative L2: real 1.142e-07 imag 1.143e-07 weight 1.107e-07
+integer volume (weights Q31, values 2^-24: 46.0 bits a value, 77.3 bits a voxel sum) against float64, relative L2: real 6.260e-10 imag 6.249e-10 weight 5.279e-10
+
+Tile-owner read pattern (RUNS=<C>, 56 recorded particles, 439,807 pixels and 17.0 planes per particle):
+z plane x band of 16 / 32 rows: 1.15 / 1.16 pixels a run (at padding 2 neighbouring pixels land two voxels apart), 13,330 / 6,904 tiles
+tile owner, cubes of 16: 84547 runs per particle (5.20 pixels a run), 76140 pixels straddle a face, 9064 cubes touched by 56 particles
+tile owner, cubes of 24: 58893 runs per particle (7.47 pixels a run), 51410 pixels straddle a face, 2980 cubes touched by 56 particles
+tile owner, cubes of 32: 45591 runs per particle (9.65 pixels a run), 38421 pixels straddle a face, 1343 cubes touched by 56 particles
+Reading: the owner's tile is a cube, not a plane. Cubes of 24 at 36 B a voxel are 500 KB; every cube is touched by
+a batch of 56 particles, so tile traffic is ~3.3 GB a batch whatever its size and the batch must be hundreds of particles.

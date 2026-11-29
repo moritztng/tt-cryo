@@ -64,6 +64,14 @@ static std::vector<double> ref;   // REF=1: the float64 volume
 static void ref_add(const Pixel &p);
 static void fix_add(const Pixel &p);
 static bool FIX;
+// RUNS=<C>: what a tile-owner splat would read. A tile is a cube of C^3 voxels held by one core; its owner adds the
+// corners of every pixel that land in it. Counted per image row: the runs of consecutive pixels whose lower corner
+// stays in one cube (a run is one read of pixel values by the owner), and the pixels whose eight corners straddle a
+// cube face (visited again by a neighbour). A z plane x band of rows was counted first: 1.15 pixels a run, because
+// at padding 2 neighbouring pixels land two voxels apart.
+static int RUNS;
+static size_t run_pixels, run_count, run_edge, run_planes;
+static std::vector<bool> run_tiles;
 struct VolFwd; static void apply_fwd(std::vector<Pixel> &s);
 static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
 {
@@ -85,6 +93,7 @@ static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
 		for (long t = 0; t < nt; t++) live |= w[o * nt + t] >= sig;
 		if (!live) continue;
 		const float *s = e + 9 * o;
+		run_planes++;
 		for (int iy = 0; iy < ny; iy++)
 		{
 			const int y = iy > half ? iy - ny : iy, xmax = std::sqrt((float)(half * half - y * y));
@@ -104,6 +113,7 @@ static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
 					imag[x] += (cc * ii[pixel + x] + ss * ir[pixel + x]) * mw;
 				}
 			}
+			long run_last = -1;
 			for (int x = 0; x < xmax; x++)
 			{
 				float xp = (s[0] * x + s[1] * y) * pf, yp = (s[3] * x + s[4] * y) * pf, zp = (s[6] * x + s[7] * y) * pf;
@@ -111,6 +121,15 @@ static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
 				float im = imag[x];
 				if (xp < 0) { xp = -xp; yp = -yp; zp = -zp; im = -im; }
 				if (fw[x] <= 0) continue;
+				if (RUNS)
+				{
+					const int z0 = tt_floor(zp) - initZ, y0 = tt_floor(yp) + 4096, x0 = tt_floor(xp), C = RUNS;
+					const long tile = ((long)(z0 / C) * 1024 + y0 / C) * 1024 + x0 / C;
+					if (tile != run_last) { run_count++; run_last = tile; }
+					run_edge += ((z0 + 1) / C != z0 / C) || ((y0 + 1) / C != y0 / C) || ((x0 + 1) / C != x0 / C); run_pixels++;
+					if ((size_t)tile >= run_tiles.size()) run_tiles.resize(tile + 1);
+					run_tiles[tile] = true;
+				}
 				if (!ref.empty()) ref_add(Pixel{xp, yp, zp, real[x], im, fw[x]});
 				if (FIX) fix_add(Pixel{xp, yp, zp, real[x], im, fw[x]});
 				if (!slabs.empty())
@@ -272,6 +291,7 @@ int main(int argc, char **argv)
 	if (std::getenv("AHEAD")) AHEAD = std::atoi(std::getenv("AHEAD"));
 	if (std::getenv("SLAB")) SLAB = std::atoi(std::getenv("SLAB"));
 	if (std::getenv("SLABBUF")) SLABBUF = std::atoi(std::getenv("SLABBUF"));
+	if (std::getenv("RUNS")) RUNS = std::atoi(std::getenv("RUNS"));
 	const int reps = std::getenv("REPS") ? std::atoi(std::getenv("REPS")) : 1;
 	std::vector<Pixel> log;
 	Vol m{};
@@ -334,6 +354,12 @@ int main(int argc, char **argv)
 		double num[3] = {0, 0, 0}, den[3] = {0, 0, 0};
 		for (size_t i = 0; i < ref.size(); i++) { const double d = (double)m.v[i] - ref[i]; num[i % 3] += d * d; den[i % 3] += ref[i] * ref[i]; }
 		std::printf("float32 volume against float64, relative L2: real %.3e imag %.3e weight %.3e\n", std::sqrt(num[0] / den[0]), std::sqrt(num[1] / den[1]), std::sqrt(num[2] / den[2]));
+	}
+	if (RUNS)
+	{
+		size_t tiles = 0; for (size_t i = 0; i < run_tiles.size(); i++) tiles += run_tiles[i];
+		std::printf("tile owner, cubes of %d: %.0f pixels and %.1f planes per particle, %.0f runs per particle (%.2f pixels a run), %.0f pixels straddle a face, %zu cubes touched by %ld particles\n",
+			RUNS, (double)run_pixels / particles, (double)run_planes / particles, (double)run_count / particles, (double)run_pixels / run_count, (double)run_edge / particles, tiles, particles);
 	}
 	if (FIX && !ref.empty())
 	{
