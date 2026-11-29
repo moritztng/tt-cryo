@@ -1,0 +1,30 @@
+diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
+index f3e0b9c1..fd614b7e 100644
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -147,6 +147,8 @@ void AccBackprojector::splatFlush(bool wait, bool tail)
+ 			}
+ 		}
+ 		if (n == 0) break;
++		static const char *r_sort = "splat_sort", *r_apply = "splat_apply";   // inside "backproject" unless tail
++		TTProf::tic(r_sort);
+ 		// stable counting sort by tile = (lower z plane, band of 32 rows of the lower y)
+ 		const int BAND = 32, bands = (mdlY + BAND - 1) / BAND;
+ 		std::vector<unsigned> &start = w->start;
+@@ -160,6 +162,8 @@ void AccBackprojector::splatFlush(bool wait, bool tail)
+ 		for (size_t i = 0; i < batch.size(); i++)
+ 			for (size_t k = 0; k < batch[i].size(); k++) sorted[start[TT_SPLAT_TILE(batch[i][k])]++] = batch[i][k];
+ 		#undef TT_SPLAT_TILE
++		TTProf::toc(r_sort);
++		TTProf::tic(r_apply);
+ 
+ 		// the splat of CpuKernels::backprojectRef3D, same weights and products. After the sort start[t] is the end of
+ 		// tile t, so a slab of z planes is one run of the sorted log.
+@@ -211,6 +215,7 @@ void AccBackprojector::splatFlush(bool wait, bool tail)
+ 				q[3] += dd111 * p.real; q[4] += dd111 * p.imag; q[5] += dd111 * p.weight;
+ 			}
+ 		}
++		TTProf::toc(r_apply);
+ 		{
+ 			std::lock_guard<std::mutex> l(splat->lists);
+ 			for (size_t i = 0; i < batch.size(); i++)
