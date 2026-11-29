@@ -80,6 +80,27 @@ With two followers per half set (the 8-chip arms above) equal jobs cannot split 
 The patch now shrinks the last jobs instead: a job is at most what is left of the half set divided by its
 followers, never under one particle per thread. Arms pending.
 
+## One fine program for up to three translation groups (`TT_RELION_PAGE_GROUPS`, default 3)
+
+The fine pass scores each particle on 16 translations per program and projected the reference once per program. One
+program now projects an orientation once and scores up to three groups of 16 translations against it. Off / on in
+ABBA order at it004 of the job (every 8th particle), 6 chips as 3 ranks x K=3 on 16 cores, 2026-11-29 21:35Z-21:39Z.
+
+| arm | groups | it004 | it005 | fine proj it004 | load1 |
+|---|---|---|---|---|---|
+| n04_g3 | 3 | 8.05 | 8.68 | 1.79 | 12.7 |
+| n04_g1 | 1 | 10.87 | 8.54 | 3.78 | 19.1 |
+| n04_g1b | 1 | 10.21 | 8.13 | | 15.2 |
+| n04_g3b | 3 | 8.20 | 6.96 | | 12.6 |
+
+Chip-ms per particle, busy + idle. n04_g3 built the three-group program for it005's pixel set on its first use
+(6 batches over 1 s); n04_g3b is the warm reading. AICLK min 1343 MHz, 0 samples under 1200 in all four. Against
+n04_g1 at it004, both three-group arms: 0 of 13,156 rows differ in any pose column, Pmax, log-likelihood or
+significant samples; half maps 1 - corr <= 2.5e-12. The float64 replay of the job's it004 fine calls reads the same
+with the lever as without (160 / 160 argmin, 160 / 160 sets, err 1.06e-3). Not measured on 32 chips yet.
+
+Files: `wg2g.status`, `proj_time_groups.txt`.
+
 `probe6_coarse_subphase.txt`: the coarse product at a late-global shape, split by sub-phase on one chip
 (22 batches, AICLK min 1337 inside the calls): 58 % is the image-side product, 22 % the norm-side product.
 
