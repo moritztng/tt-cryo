@@ -1,0 +1,64 @@
+"""Open one Blackhole chip, and read its clock.
+
+    from tt_relion.device import open_device, aiclk
+    dev = open_device(0)
+
+A p300 board carries two chips. ttnn opens one of them alone only when it is the single visible
+chip and a 1x1 mesh descriptor is set; without both it either brings up every chip in the host or
+stops with "Custom fabric mesh graph descriptor path must be specified". `open_device` sets both
+for the chip you name. A p150 opens the same way and needs neither.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+
+P300_SUBSYSTEMS = {"0x0044", "0x0045", "0x0046"}
+SYSFS = Path("/sys/class/tenstorrent")
+
+
+def _sysfs(chip: int, attr: str) -> str:
+    return (SYSFS / f"tenstorrent!{chip}" / attr).read_text().strip()
+
+
+def aiclk(chip: int = 0) -> int:
+    """The chip's AI clock in MHz, as the kernel driver reports it right now."""
+    return int(_sysfs(chip, "tt_aiclk"))
+
+
+def _mesh_descriptor() -> str | None:
+    """The 1x1 Blackhole descriptor shipped with ttnn (wheel or source checkout)."""
+    spec = importlib.util.find_spec("ttnn")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    root = Path(next(iter(spec.submodule_search_locations)))
+    roots = [root, *root.parents[:2]]
+    if os.environ.get("TT_METAL_HOME"):
+        roots.append(Path(os.environ["TT_METAL_HOME"]))
+    for r in roots:
+        p = r / "tt_metal" / "fabric" / "mesh_graph_descriptors" / "p150_mesh_graph_descriptor.textproto"
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def pin(chip: int, env=None) -> None:
+    """Make `chip` the only chip the next device open sees. Explicit environment settings win."""
+    env = os.environ if env is None else env
+    env.setdefault("TT_VISIBLE_DEVICES", str(chip))
+    try:
+        p300 = _sysfs(chip, "device/subsystem_device").lower() in P300_SUBSYSTEMS
+    except OSError:
+        p300 = False
+    if p300 and not env.get("TT_MESH_GRAPH_DESC_PATH"):
+        mgd = _mesh_descriptor()
+        if mgd:
+            env["TT_MESH_GRAPH_DESC_PATH"] = mgd
+
+
+def open_device(chip: int = 0):
+    """Open chip number `chip` (its /dev/tenstorrent index) on its own."""
+    pin(chip)
+    import ttnn
+    return ttnn.open_device(device_id=0)
