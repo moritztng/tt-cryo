@@ -62,3 +62,35 @@ Pose rows, arm against arm:
 
 - The chip wavg wins only at the last image sizes: the it026 state on (sizes 258 and up) and the final iteration, E 374 to 317 s. At sizes 84, 180 to 206 and 228 to 246 it loses 5 to 18 s of E. The job keeps `TT_RELION_WAVG=252`.
 - Chip-made pages cut the it004 E-step span from 69.8 to 47.1 s (0.675x) and the chip time per particle from 21.2 to 14.3 ms. It is the largest single lever read on 32 chips so far, and the 4 origin rows are near-ties, not a different answer. The job carries it; `TT_RELION_CHIP_SHIFT=0` turns it off.
+
+## Third full job, full6 (15:10Z to 15:53Z, 29 Nov)
+
+One `mpirun`, unbroken, rc 0, no fallback or declined request: 2,546 s against full5's 3,787 s (0.67x). 105,247 particles, 32 Blackhole chips, 9 MPI ranks with 4 chips per worker rank, `--j 288`, tree `295946f7`, `TT_RELION_WAVG=252`. Raw lines: `full6_status.txt`.
+
+New since full5: fine-pass image pages made on the chip, weighted averages on the chip from image size 252, the first-iteration cross-correlation patches, the lone-particle gate, the splat levers and the one-thread device server.
+
+Walls are differences of the times RELION wrote each iteration's optimiser file, so they include the time between E-steps.
+
+| phase | full5 s | full6 s |
+|---|---|---|
+| it001 (cross-correlation, host) | 236 | 53 |
+| it002 | 180 | 175 |
+| it003 | 56 | 50 |
+| it004 to it013 (7.5 deg) | 768 | 508 |
+| it014 to it017 (3.75 deg) | 420 | 377 |
+| 1.875 deg, 2 iterations | 161 | 120 |
+| 0.9375 deg | 359 (3 iterations) | 167 (2 iterations) |
+| 0.469 deg, 2 iterations | 253 | 210 |
+| 0.234 deg, 3 iterations | 789 | 545 |
+| final iteration | 565 | 344 |
+| whole job | 3,787 | 2,546 |
+| E-steps (leader's bar) | 2,832 | 1,789 |
+| outside E and M | 938 | 744 |
+
+full6 converged in 27 iterations, full5 in 28: RELION's own rule moved to 0.469 deg after two iterations at 0.9375 deg instead of three. The command line and every convergence setting are the same; the trajectories differ in the last digits, as two runs of RELION do. One 0.9375 deg iteration costs about 84 s at full6's rate, so with full5's count the job would read about 2,630 s.
+
+Accuracy (same gate as full5): masked resolution 3.23758 A (band 3.2266 to 3.2704), B -137.8. FSC against the GPU seed-0 map up to the masked resolution: full map worst shell 0.9973 against the seed pairs' 0.9978 (allowed 0.02 below), both half maps 1.0000. Join fit 0.495 / 0.491, the same as full5. PASS.
+
+AICLK: 1337 MHz minimum over all 32 chips from the moment they were up (66 s in, after the host-only first iteration) to the end; the only rows under 1200 are the last second, when the devices close. load1 2 to 329, peak resident memory 349 GB. Chips were busy 0.582 of the 2,458 s span between the first and last request.
+
+Where the time still is: the three 0.234 deg iterations and the final one are 889 s, a third of the job; it002 did not move (175 s); 744 s pass outside the E and M steps.
