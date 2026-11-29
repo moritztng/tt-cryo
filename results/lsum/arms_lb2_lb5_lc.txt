@@ -1,0 +1,37 @@
+lb2-lb5, lc0, lc1: it026 through RELION, chip wavg batched, host-side request changes and the joined series
+(2026-11-29 10:19-10:37Z)
+
+Arms: the job's it025 state, chips 16-23, K=4, 3 ranks, --j 288, --pool 12, TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1
+TT_RELION_PROJ_AHEAD=1 TT_RELION_SPLAT_AHEAD=32. AICLK min 1350 MHz in every arm, 0 samples under 1200 (696-1008
+samples per arm, taken during the run). Rank CPU = TTPROF oneParticle cpu-s / particles, per follower.
+
+arm  binary     tree       wavg            rank CPU ms   backproject   E wall s  chip d2 ms  requests x s (ms per particle)  load1
+la0  relion-m   -          host            93.9 / 93.8   35.5 / 34.7    46.9     26.6        -                               54-82
+lb1  relion-r   1c84cf54   chip, 32/100ms  33.6 / 32.8   20.6 / 20.3    90.7     27.9        466 x 0.533 (18.9)              57-93
+lb3  relion-r   21ea2748   chip, 32/100ms  33.5 / 33.4   20.5 / 20.3   100.8     30.0        469 x 0.642 (22.9)              38-102
+lb2  relion-r   21ea2748   chip, 64/250ms  34.1 / 35.3   21.0 / 20.8    82.1     28.1        293 x 0.612 (13.6)              53-77
+lc0  relion-xc  7c672747   host            80.1 / 82.0   23.8 / 24.1    46.8     25.9        -                               56-40
+lc1  relion-xc  7c672747   chip, 32/100ms  33.2 / 35.5   21.8 / 21.7    84.5     27.6        448 x 0.460 (15.7)              34-62
+lb4  relion-r   b6b140e0   chip, 32/100ms  35.0 / 33.8   20.6 / 20.6   114.0     32.5        492 x 0.715 (26.8)              42-149
+lb5  relion-r   b6b140e0+t chip, 32/100ms  32.5 / 32.4   20.8 / 20.4   110.6     33.0        480 x 0.726 (26.5)              ->170
+
+relion-xc = the joined series (rlx-wide's SUMS_SHARED / REF_CACHE / SUMS_Z, the splat levers) + relion5-sums-chip.
+21ea2748 = separable phases in the request's image build; b6b140e0 = particles of a request grouped by their own
+image count; +t = the request timed by phase (this commit).
+
+Accuracy, every arm against la0: 0 differing rows of 13,156 in Rot, Tilt, Psi, OriginX, OriginY,
+LogLikeliContribution and NrOfSignificantSamples; MaxValueProbDistribution 3-11 rows, max 8.2e-5 to 2.6e-4; half
+maps 1-c <= 2.1e-12. lc1 against lc0: half maps 1-c 0 / 4.7e-14.
+
+Reading.
+- The joined series carries the chip wavg unchanged (lc1: 0 pose rows, rank 33-35 ms).
+- Neither host change shows in the request time (0.46-0.73 s per request, ordered by host load, not by tree).
+- lb5 times a request inside the device server: 480 requests, 348.4 s wall, 5,197 cpu-s. Per request 0.726 s wall =
+  image build 0.153 + upload 0.027 + kernel and readback 0.269 + fold 0.099 + 0.178 outside the loop, and 10.8 cpu-s:
+  the server process burns 14.9 cpu-s per wall-s, 395 cpu-ms per particle, against 33 in the rank. That is the load
+  (load1 150-170 against 54-82 in la0) and why every chip op slows with the wavg on (coarse 0.556 -> 0.633 s per
+  batch, fine 0.224 -> 0.307).
+- Cause: numpy's OpenBLAS (pthreads, 64 threads on this host) wakes every thread for each small product of the
+  request (weights by lane sums, lane sums by the shell fold) and they spin. Reproduced without a chip on a 12-thread
+  host (perf/rlx/lsum/host_share.py, 28 recorded it026 particles, kernel = zeros, under a 10 GB cap): 4.4 ms wall
+  and 42.1 cpu-ms per particle as shipped, 3.7 and 3.7 with OPENBLAS_NUM_THREADS=1.

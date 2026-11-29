@@ -467,12 +467,12 @@ def test_wavg_shells_folds_lanes_into_the_pixel_sums(monkeypatch):
     import ttnn
     import tt_relion.resident as res
     rng = np.random.default_rng(2)
-    P, shells, N = 2600, 12, 3
+    P, shells, N = 2600, 12, 4
     x, y = rng.integers(0, 30, P).astype(np.float32), rng.integers(-30, 30, P).astype(np.float32)
     ires = rng.integers(-1, shells, P)
     ires[rng.random(P) < 0.6] = shells - 1            # one shell wider than a lane has chunks
-    on = np.array([4, 1, 6])
-    nts = [3, 17, 1]                                  # 17: more than one program holds
+    on = np.array([4, 1, 6, 5])
+    nts = [3, 17, 1, 9]                               # 17: more than one program holds
     eul = rng.normal(size=(on.sum(), 9)).astype(np.float32) * 0.1
     w = [rng.uniform(0, 1, (on[i], nts[i])) * (rng.random((on[i], nts[i])) < 0.6) for i in range(N)]
     tx, ty = [rng.normal(size=t) * 0.05 for t in nts], [rng.normal(size=t) * 0.05 for t in nts]
@@ -480,10 +480,13 @@ def test_wavg_shells_folds_lanes_into_the_pixel_sums(monkeypatch):
     g = rng.uniform(0.2, 1, (N, P)).astype(np.float32)
     ref = lambda rot, px, py: np.cos(np.outer(rot[:, 0], px) + np.outer(rot[:, 1], py)) + 1j * np.sin(np.outer(rot[:, 2], px) + np.outer(rot[:, 4], py))  # noqa: E731
 
+    rows = []
+
     def kernel(tab, pix, rot, geom, img=None, T=0, fold=False):
         NC = len(pix) // 2
         img = img.reshape(-1, NC, 2 * T + 1, 1024).astype(np.float64)
         out = np.zeros((len(rot), T, 1024))
+        rows.append(len(rot) * T)
         for o in range(len(rot)):
             for c in range(NC):
                 pad = pix[2 * c] > 1000
@@ -500,6 +503,7 @@ def test_wavg_shells_folds_lanes_into_the_pixel_sums(monkeypatch):
     r._put = lambda a, layout=None: np.ascontiguousarray(a, np.float32)
     r.tab, r.geom, r.pf, r.free = None, {}, 1.0, 1 << 30
     got = r.wavg_shells("k", x, y, ires, shells, eul, on, w, xr, xi, g, tx, ty)
+    assert sum(rows) == sum(o * (t + 1) for o, t in zip(on, nts))        # each particle against its own images only
     e0 = np.r_[0, np.cumsum(on)]
     rot = np.zeros((on.sum(), 8), np.float32)
     rot[:, :6] = eul[:, [0, 1, 3, 4, 6, 7]]
