@@ -18,3 +18,17 @@ Device-server sleep from recent runs (TT_RELION_SYNC_RECENT=8, 1ad2e458) at it02
   E-step 60.3 -> 60.4 s, 0 of 13,156 rows in every column, half maps 1-c 0 / 7.16e-14, AICLK min 1350,
   0 of 528 under 1200, load1 28 / 15. On 8 chips a phase runs near its shortest time, so there is little
   spin to remove; the lever is aimed at the 32-chip load and is not measured there.
+
+SSE2 splat rows and the device-server sleep on 32 chips (rlx-full3's window, 22:19Z-22:28Z, tree a1948361, 9 ranks,
+K=4, --j 288, TT_RELION_WAVG=252, it026, all 105,247 particles; anx ~/rlx-full2/runs/full3.status "d130 q26_*"):
+  q26_xj (relion-xj: the joined job binary, slab splat in)      E 128 s, E-step span 151.0 s, chips 22.99 ms wall a
+    particle-pass (busy 11.35, share 0.494), server cpu 10.06 ms a particle-pass, slept 6.37;
+    AICLK min 1343, 0 of 4,736 under 1200, load1 median 84.
+  q26_xk (relion-xk = xj + SPLAT_SSE=1, 85849c96)               E 128 s, span 149.9 s, chips 22.82 (busy 11.30,
+    share 0.495), server cpu 10.15, slept 6.35; AICLK min 1343, 0 of 4,768, load1 median 69.
+  q26_r8 (relion-xk, TT_RELION_SYNC_RECENT=8, 1ad2e458)         E 128 s, span 150.9 s, chips 22.98 (busy 11.32,
+    share 0.493), server cpu 10.17, slept 6.40; AICLK min 1343, 0 of 4,736, load1 median 59.
+  Both neutral on 32 chips: the SSE rows' -1.9 cpu-ms a particle seen on 6 chips is 1.1 s of span here and nothing
+  of E at whole seconds, and the sleep changed neither the servers' cpu nor their slept time. The joined binary
+  reads 128 s in this window where relion-xd (xc + slab only) read 120 s at 16:39Z: the arms' own lines do not say
+  why (rlx-full3's joined levers or the window).
