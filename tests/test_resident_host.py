@@ -4,6 +4,7 @@ import sys
 import types
 
 import numpy as np
+import pytest
 
 sys.modules.setdefault("ttnn", types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object))
 for m in ("tt_relion.oz_fused", "tt_relion.proj_lerp"):
@@ -287,10 +288,12 @@ def test_own_form_scores_each_particle_on_its_own_set():
             assert np.abs(got[i] - d).max() < 2e-6 * np.abs(d).max(), (N, i, np.abs(got[i] - d).max())
 
 
-def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(monkeypatch):
+@pytest.mark.parametrize("shift", [False, True])
+def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(monkeypatch, shift):
     """The direct d2_own on a stand-in kernel (float64, the fold's output words): every particle's block is the sum
     w |P - S X|^2 over its own orientations and translations, with set sizes that differ by 30x, more translations
-    than a program takes, and a memory budget that cuts the batch into several programs."""
+    than a program takes, and a memory budget that cuts the batch into several programs. shift: the image pages
+    are made by stand-in chip ops from the unshifted particle (tiles in the kernel's page order), not uploaded."""
     import torch
 
     import tt_relion.resident as rs
@@ -306,6 +309,13 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
     monkeypatch.setattr(tt, "synchronize_device", lambda d: None, raising=False)
     monkeypatch.setattr(rs, "OWN_DIRECT", 1)
     monkeypatch.setattr(rs, "OWN_FOLD", 1)
+    monkeypatch.setattr(rs, "SHIFT", shift)
+    val = lambda v: v.a if isinstance(v, T) else v  # noqa: E731
+    for name, f in (("multiply", np.multiply), ("add", np.add), ("subtract", np.subtract), ("round", np.rint),
+                    ("cos", np.cos), ("sin", np.sin)):
+        monkeypatch.setattr(tt, name, lambda *v, f=f: T(f(*map(val, v))), raising=False)
+    monkeypatch.setattr(tt, "concat", lambda ts, dim: T(np.concatenate([t.a for t in ts], dim)), raising=False)
+    monkeypatch.setattr(tt, "to_layout", lambda t, layout: t, raising=False)
     P, programs = 1500, []
 
     def proj(e, pix):
@@ -319,7 +329,11 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
         ref = np.zeros((2, len(e), NC * 1024))
         ref[0, :, :P], ref[1, :, :P] = proj(e, np.arange(P))
-        im = img.a.reshape(-1, NC, 2 * T + 1, 1024)
+        im = img.a
+        assert (im.ndim == 4) == shift
+        if shift:               # tiles [n, NC, 32, 32 NA] in memory order: tile (n, chunk, a) is page a of the chunk
+            im = im.reshape(-1, NC, 32, 2 * T + 1, 32).transpose(0, 1, 3, 2, 4)
+        im = im.reshape(-1, NC, 2 * T + 1, 1024)
         part = rot.a[:, 6].astype(int)
         assert fold and part.max() == len(im) - 1 and (np.diff(part) >= 0).all()
         programs.append(len(im))
@@ -336,7 +350,7 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
     x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
     for N, free in ((6, 1 << 40), (6, 2 * 2 * 33 * 4096 * 2), (1, 1 << 40)):
         r = Resident(None)
-        r.free, r.pf, r.geom, r.tab = free, 2, None, None
+        r.free, r.pf, r.geom, r.tab = free * (8 if shift else 1), 2, None, None     # the chip pages take 8x the budget
         r.set_pixels("k", x, y)
         on = np.array([8, 240, 31, 64, 9, 100])[:N]
         nt = np.array([4, 21, 16, 1, 40, 8])[:N]
