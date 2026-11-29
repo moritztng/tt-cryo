@@ -1,0 +1,277 @@
+// splat_bench <mode> <batch pixels> <sums.*.bin> ...: the deferred splat of a late-local iteration replayed from sums
+// records. The log is built as backprojectRef3D builds it (one entry per kept pixel of a significant orientation),
+// then flushed in batches into the interleaved half volume. Thread CPU ns per logged pixel, by phase.
+//   mode a  the shipped flush: counting sort of the whole batch by tile (z plane, band of 32 rows), then apply
+//   mode b  the batch split by slab of 8 z planes first (65 streams), each slab sorted by tile on its own, then apply
+//   mode c  split by slab, applied without the tile sort
+//   mode d  each pixel logged straight into the list of its slab, the lists applied one after the other: no sort
+// a and b add the same terms to every voxel in the same order; the volume checksum printed at the end must match.
+// Build: g++ -O3 -std=c++17 splat_bench.cpp -o splat_bench   (no -march: RELION is built without one)
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <cmath>
+#include <map>
+#include <string>
+#include <vector>
+#include <sys/mman.h>
+
+typedef std::map<std::string, std::vector<char>> Rec;
+static Rec load(const std::string &path)
+{
+	Rec r;
+	std::FILE *f = std::fopen(path.c_str(), "rb");
+	char magic[8];
+	if (!f || std::fread(magic, 1, 8, f) != 8 || std::memcmp(magic, "TTSUMS1\n", 8)) { std::fprintf(stderr, "%s: not a sums record\n", path.c_str()); std::exit(1); }
+	uint16_t n;
+	while (std::fread(&n, 2, 1, f) == 1)
+	{
+		std::string name(n, ' ');
+		char type;
+		uint64_t count;
+		if (std::fread(&name[0], 1, n, f) != n || std::fread(&type, 1, 1, f) != 1 || std::fread(&count, 8, 1, f) != 1) std::exit(1);
+		std::vector<char> &v = r[name];
+		v.resize(count * ((type == 'f' || type == 'i') ? 4 : 8));
+		if (std::fread(v.data(), 1, v.size(), f) != v.size()) std::exit(1);
+	}
+	std::fclose(f);
+	return r;
+}
+static long I(const Rec &r, const char *k) { return (long)*(const int64_t *)r.at(k).data(); }
+static double D(const Rec &r, const char *k) { return *(const double *)r.at(k).data(); }
+static const float *F(const Rec &r, const char *k) { return (const float *)r.at(k).data(); }
+static double cpu_ns()
+{
+	timespec t;
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+	return t.tv_sec * 1e9 + t.tv_nsec;
+}
+
+struct Pixel { float xp, yp, zp, real, imag, weight; };
+static inline int tt_floor(float v) { const int t = (int)v; return t - ((float)t > v); }
+
+// backprojectRef3D's image sums and splatRow's geometry for one particle, appended to the log
+struct Vol { long X, Y, Z, initY, initZ; float *v; };
+static int SLAB = 8;   // z planes per slab (env SLAB)
+static std::vector<std::vector<Pixel> > slabs;   // mode d: the log by slab
+static int SLABBUF = 0;  // mode d: a slab's list is applied as soon as it holds this many pixels (0: at the batch)
+static double t_inline;
+struct VolFwd; static void apply_fwd(std::vector<Pixel> &s);
+static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
+{
+	const long nx = I(r, "imgX"), ny = I(r, "imgY"), no = I(r, "orientation_num"), nt = I(r, "translation_num");
+	const float *e = F(r, "eulers"), *w = F(r, "weights"), *tx = F(r, "trans_x"), *ty = F(r, "trans_y");
+	const float *ir = F(r, "Fimg_nomask_real"), *ii = F(r, "Fimg_nomask_imag"), *ctfs = F(r, "ctfs"), *ms = F(r, "Minvsigma2s");
+	const float sig = (float)D(r, "significant_weight"), wni = 1.0f / (float)D(r, "weight_norm"), pf = (float)D(r, "bp_padding_factor");
+	const bool pre = I(r, "ctf_premultiplied");
+	const int half = ny / 2, max_r2_vol = I(r, "bp_maxR2") * pf * pf;
+	std::vector<float> cx(nt * nx), sx(nt * nx), cy(nt * ny), sy(nt * ny), real(nx), imag(nx), fw(nx);
+	for (long t = 0; t < nt; t++)
+	{
+		for (long x = 0; x < nx; x++) { cx[t * nx + x] = std::cos(x * tx[t]); sx[t * nx + x] = std::sin(x * tx[t]); }
+		for (long y = 0; y < ny; y++) { cy[t * ny + y] = std::cos(y * ty[t]); sy[t * ny + y] = std::sin(y * ty[t]); }
+	}
+	for (long o = 0; o < no; o++)
+	{
+		bool live = false;
+		for (long t = 0; t < nt; t++) live |= w[o * nt + t] >= sig;
+		if (!live) continue;
+		const float *s = e + 9 * o;
+		for (int iy = 0; iy < ny; iy++)
+		{
+			const int y = iy > half ? iy - ny : iy, xmax = std::sqrt((float)(half * half - y * y));
+			const size_t pixel = (size_t)iy * nx;
+			std::fill(real.begin(), real.end(), 0.f); std::fill(imag.begin(), imag.end(), 0.f); std::fill(fw.begin(), fw.end(), 0.f);
+			for (long t = 0; t < nt; t++)
+			{
+				const float weight = w[o * nt + t];
+				if (weight < sig) continue;
+				const float tcy = y < 0 ? cy[t * ny - y] : cy[t * ny + y], tsy = y < 0 ? -sy[t * ny - y] : sy[t * ny + y];
+				for (int x = 0; x < xmax; x++)
+				{
+					const float ctf = ctfs[pixel + x], g = pre ? wni * ms[pixel + x] : wni * ctf * ms[pixel + x], mw = weight * g;
+					fw[x] += mw * ctf;
+					const float ss = sx[t * nx + x] * tcy + cx[t * nx + x] * tsy, cc = cx[t * nx + x] * tcy - sx[t * nx + x] * tsy;
+					real[x] += (cc * ir[pixel + x] - ss * ii[pixel + x]) * mw;
+					imag[x] += (cc * ii[pixel + x] + ss * ir[pixel + x]) * mw;
+				}
+			}
+			for (int x = 0; x < xmax; x++)
+			{
+				float xp = (s[0] * x + s[1] * y) * pf, yp = (s[3] * x + s[4] * y) * pf, zp = (s[6] * x + s[7] * y) * pf;
+				if (xp * xp + yp * yp + zp * zp > max_r2_vol) continue;
+				float im = imag[x];
+				if (xp < 0) { xp = -xp; yp = -yp; zp = -zp; im = -im; }
+				if (fw[x] <= 0) continue;
+				if (!slabs.empty())
+				{
+					std::vector<Pixel> &s = slabs[(tt_floor(zp) - initZ) / SLAB];
+					s.push_back(Pixel{xp, yp, zp, real[x], im, fw[x]});
+					if (SLABBUF && (int)s.size() >= SLABBUF) apply_fwd(s);
+				}
+				else log.push_back(Pixel{xp, yp, zp, real[x], im, fw[x]});
+			}
+		}
+	}
+}
+
+static int AHEAD = 32;
+
+static inline void apply(const Vol &m, const Pixel *sorted, size_t run0, size_t run1)
+{
+	const size_t mdl_x = m.X, mdl_x_mdl_y = (size_t)m.X * m.Y;
+	float *v = m.v;
+	for (size_t i = run0; i < run1; i++)
+	{
+		if (AHEAD > 0 && i + AHEAD < run1)
+		{
+			const Pixel &a = sorted[i + AHEAD];
+			const char *c = (const char *)(v + 3UL * ((size_t)(tt_floor(a.zp) - m.initZ) * mdl_x_mdl_y + (size_t)(tt_floor(a.yp) - m.initY) * mdl_x + (size_t)tt_floor(a.xp)));
+			const size_t row = 3UL * mdl_x * sizeof(float), plane = 3UL * mdl_x_mdl_y * sizeof(float);
+			__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1);
+			__builtin_prefetch(c + row, 1); __builtin_prefetch(c + row + 20, 1);
+			__builtin_prefetch(c + plane, 1); __builtin_prefetch(c + plane + 20, 1);
+			__builtin_prefetch(c + plane + row, 1); __builtin_prefetch(c + plane + row + 20, 1);
+		}
+		const Pixel &p = sorted[i];
+		int x0 = tt_floor(p.xp); float fx = p.xp - x0;
+		int y0 = tt_floor(p.yp); float fy = p.yp - y0; y0 -= m.initY;
+		int z0 = tt_floor(p.zp); float fz = p.zp - z0; z0 -= m.initZ;
+		float mfx = 1.0f - fx, mfy = 1.0f - fy, mfz = 1.0f - fz, mfz_mfy = mfz * mfy;
+		float dd000 = mfz_mfy * mfx, dd001 = mfz_mfy - dd000, dd010 = (mfz - mfz_mfy) * mfx, dd011 = (mfz - mfz_mfy) - dd010;
+		float dd100 = (mfy - mfz_mfy) * mfx, dd101 = (mfy - mfz_mfy) - dd100, dd110 = (1 - mfz - mfy + mfz_mfy) * mfx, dd111 = (1 - mfz - mfy + mfz_mfy) - dd110;
+		float *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
+		q[0] += dd000 * p.real; q[1] += dd000 * p.imag; q[2] += dd000 * p.weight;
+		q[3] += dd001 * p.real; q[4] += dd001 * p.imag; q[5] += dd001 * p.weight;
+		q += 3UL * mdl_x;
+		q[0] += dd010 * p.real; q[1] += dd010 * p.imag; q[2] += dd010 * p.weight;
+		q[3] += dd011 * p.real; q[4] += dd011 * p.imag; q[5] += dd011 * p.weight;
+		q += 3UL * (mdl_x_mdl_y - mdl_x);
+		q[0] += dd100 * p.real; q[1] += dd100 * p.imag; q[2] += dd100 * p.weight;
+		q[3] += dd101 * p.real; q[4] += dd101 * p.imag; q[5] += dd101 * p.weight;
+		q += 3UL * mdl_x;
+		q[0] += dd110 * p.real; q[1] += dd110 * p.imag; q[2] += dd110 * p.weight;
+		q[3] += dd111 * p.real; q[4] += dd111 * p.imag; q[5] += dd111 * p.weight;
+	}
+}
+
+static const Vol *g_vol;
+static void apply_fwd(std::vector<Pixel> &s) { const double t = cpu_ns(); apply(*g_vol, s.data(), 0, s.size()); s.clear(); t_inline += cpu_ns() - t; }
+enum { BAND = 32 };
+static double t_sort, t_apply;
+static std::vector<Pixel> sorted, part;
+static std::vector<unsigned> start;
+
+static void flush(char mode, const Vol &m, const Pixel *b, size_t n)
+{
+	const int bands = (m.Y + BAND - 1) / BAND;
+	const double t0 = cpu_ns();
+	if (sorted.size() < n) sorted.resize(n);
+	#define TILE(p) ((size_t)(tt_floor((p).zp) - m.initZ) * bands + (tt_floor((p).yp) - m.initY) / BAND)
+	if (mode == 'a')
+	{
+		start.assign((size_t)m.Z * bands + 1, 0);
+		for (size_t i = 0; i < n; i++) start[TILE(b[i]) + 1]++;
+		for (size_t t = 0; t + 1 < start.size(); t++) start[t + 1] += start[t];
+		for (size_t i = 0; i < n; i++) sorted[start[TILE(b[i])]++] = b[i];
+		const double t1 = cpu_ns();
+		apply(m, sorted.data(), 0, n);
+		t_sort += t1 - t0; t_apply += cpu_ns() - t1;
+		return;
+	}
+	// by slab: one pass counts, one pass moves, into at most Z / SLAB + 1 streams
+	const int slabs = m.Z / SLAB + 1;
+	if (part.size() < n) part.resize(n);
+	std::vector<size_t> s0(slabs + 1, 0);
+	#define SLABOF(p) ((tt_floor((p).zp) - m.initZ) / SLAB)
+	for (size_t i = 0; i < n; i++) s0[SLABOF(b[i]) + 1]++;
+	for (int s = 0; s < slabs; s++) s0[s + 1] += s0[s];
+	{
+		std::vector<size_t> at(s0.begin(), s0.end() - 1);
+		for (size_t i = 0; i < n; i++) part[at[SLABOF(b[i])]++] = b[i];
+	}
+	double ts = cpu_ns() - t0, ta = 0;
+	for (int s = 0; s < slabs; s++)
+	{
+		const size_t a0 = s0[s], a1 = s0[s + 1];
+		if (a0 == a1) continue;
+		const double t1 = cpu_ns();
+		const Pixel *run = &part[a0];
+		if (mode == 'b')
+		{
+			const size_t tile0 = (size_t)s * SLAB * bands, tiles = (size_t)SLAB * bands;
+			static std::vector<unsigned> cv; cv.resize(tiles + 1); unsigned *cnt = cv.data();
+			std::memset(cnt, 0, sizeof(unsigned) * (tiles + 1));
+			for (size_t i = a0; i < a1; i++) cnt[TILE(part[i]) - tile0 + 1]++;
+			for (size_t t = 0; t < tiles; t++) cnt[t + 1] += cnt[t];
+			for (size_t i = a0; i < a1; i++) sorted[a0 + cnt[TILE(part[i]) - tile0]++] = part[i];
+			run = &sorted[a0];
+		}
+		const double t2 = cpu_ns();
+		apply(m, run, 0, a1 - a0);
+		ts += t2 - t1; ta += cpu_ns() - t2;
+	}
+	t_sort += ts; t_apply += ta;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc < 4) { std::fprintf(stderr, "usage: splat_bench a|b|c <batch pixels> <sums.*.bin> ...\n"); return 2; }
+	const char mode = argv[1][0];
+	const size_t batch = std::atol(argv[2]);
+	if (std::getenv("AHEAD")) AHEAD = std::atoi(std::getenv("AHEAD"));
+	if (std::getenv("SLAB")) SLAB = std::atoi(std::getenv("SLAB"));
+	if (std::getenv("SLABBUF")) SLABBUF = std::atoi(std::getenv("SLABBUF"));
+	const int reps = std::getenv("REPS") ? std::atoi(std::getenv("REPS")) : 1;
+	std::vector<Pixel> log;
+	Vol m{};
+	double t_log = 0;
+	long particles = 0;
+	size_t pixels = 0, flushes = 0;
+	for (int rep = 0; rep < reps; rep++)
+	for (int a = 3; a < argc; a++)
+	{
+		const Rec r = load(argv[a]);
+		if (!m.v)
+		{
+			m = Vol{I(r, "bp_mdlX"), I(r, "bp_mdlY"), I(r, "bp_mdlZ"), I(r, "bp_mdlInitY"), I(r, "bp_mdlInitZ"), NULL};
+			const size_t two = 2u << 20, bytes = ((size_t)m.X * m.Y * m.Z * 12 + two - 1) / two * two;
+			m.v = (float *)std::aligned_alloc(two, bytes);
+			madvise(m.v, bytes, MADV_HUGEPAGE);
+			std::memset(m.v, 0, bytes);
+		}
+		const double t0 = cpu_ns();
+		if (mode == 'd' && slabs.empty()) { slabs.resize(m.Z / SLAB + 1); g_vol = &m; if (SLABBUF) for (auto &s : slabs) s.reserve(SLABBUF); }
+		log_particle(r, log, m.initZ);
+		t_log += cpu_ns() - t0 - t_inline; t_apply += t_inline; t_inline = 0;
+		particles++;
+		if (mode == 'd')
+		{
+			size_t n = 0;
+			for (auto &s : slabs) n += s.size();
+			if (n >= batch || (a == argc - 1 && rep == reps - 1))
+			{
+				const double t1 = cpu_ns();
+				for (auto &s : slabs) { apply(m, s.data(), 0, s.size()); s.clear(); }
+				t_apply += cpu_ns() - t1;
+				pixels += n; flushes++;
+			}
+			continue;
+		}
+		if (log.size() >= batch || (a == argc - 1 && rep == reps - 1))
+		{
+			flush(mode, m, log.data(), log.size());
+			pixels += log.size(); flushes++;
+			log.clear();
+		}
+	}
+	uint64_t h = 1469598103934665603ull;
+	const uint32_t *u = (const uint32_t *)m.v;
+	for (size_t i = 0; i < (size_t)m.X * m.Y * m.Z * 3; i++) h = (h ^ u[i]) * 1099511628211ull;
+	std::printf("mode %c batch %zu ahead %d particles %ld pixels %zu (%.0f per particle) flushes %zu | ns per pixel: image+log %.1f sort %.1f apply %.1f | ms per particle: %.2f %.2f %.2f | volume %016llx\n",
+		mode, batch, AHEAD, particles, pixels, (double)pixels / particles, flushes, t_log / pixels, t_sort / pixels, t_apply / pixels,
+		t_log / particles * 1e-6, t_sort / particles * 1e-6, t_apply / particles * 1e-6, (unsigned long long)h);
+	return 0;
+}
