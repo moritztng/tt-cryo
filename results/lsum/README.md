@@ -30,7 +30,7 @@ differences under ~5 ms are not resolved. The reference cache was read 0 times: 
 ## The wavg sums on the chip (`TT_RELION_WAVG=<smallest image size>`, off by default)
 
 The chip already projects a particle's significant orientations. A second request per ~28 particles returns RELION's
-three weighted sums as shell sums, so the rank no longer runs the wavg loops. Measured at it026 on eight chips and
+three weighted sums as shell sums, so the rank no longer runs the wavg loops. Measured at it026 (image size 258) on eight chips and
 three ranks (`arm_lb1.txt`, `arms_lb2_lb5_lc.txt`, `arms_lb6_lb7_lc2.txt`), all with 0 differing pose rows against
 the host wavg:
 
@@ -48,9 +48,12 @@ Eight chips under three ranks are chip-bound, so the wall is longer there. On th
 It does not pay in the global search. A request costs a chip about 0.4 to 0.5 ms per significant orientation at any
 image size, and RELION's loops cost the host by the pixel. At it002 (image size 106, 192 orientations per particle)
 that is 80 ms of a chip for sums the host does in 9.4 cpu-ms, and the E-step went from 512 s to over 1,190 s for
-three quarters of the particles (`arm_w2.txt`). So the switch takes a number: `TT_RELION_WAVG=252` sends the wavg
-of iterations whose current image size is at least 252 to the chips and leaves the smaller ones on the host; `1`
-means every iteration. 252 and 258 are the sizes measured to win; the sizes between 106 and 252 have not been run.
+three quarters of the particles (`arm_w2.txt`). So the switch takes a number: `TT_RELION_WAVG=248` sends the wavg
+of iterations whose current image size is at least 248 to the chips and leaves the smaller ones on the host; `1`
+means every iteration. Through RELION at it026, which runs at size 258: 252 and 254 put every particle's wavg on
+the chip, 260 none, 0 differing pose rows in all three (`arm_lg.txt`). Measured to win: size 258. Measured to
+lose: 106. 248 is the size of the job's it025, the first iteration at the final angular sampling; the sizes
+between 106 and 258 have not been run.
 
 The device server runs numpy's OpenBLAS at one thread. Before that a request spun 15 cpu-s per wall-s on a 64-thread
 host and the same arm took 110.6 s.
