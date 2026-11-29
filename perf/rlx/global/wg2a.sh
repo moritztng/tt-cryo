@@ -20,7 +20,7 @@ for leg in ${LEGS:-s1 s0 s1b}; do
   kv=; [ $leg = s0 ] && kv=TT_RELION_CHIP_SHIFT=0
   for try in $(seq 600); do
     wait_free
-    o=$G/runs/g04_$leg
+    o=$G/runs/g04_$leg; rm -f $o/log $o/replay.jsonl   # a refused try must not read the last tree's leg
     ( while :; do echo "$(date +%s) $(cat /sys/class/tenstorrent/tenstorrent\!$node/tt_aiclk) $(cut -d' ' -f1 /proc/loadavg)"; sleep 1; done > $G/runs/aiclk_$leg.tsv ) & A=$!
     out=$( exec {fd}>/tmp/tt-bio-device-leases/$(hostname)-card$C.json; flock -n $fd || exit 3
       printf '{"host":"%s","card":"%s","holder":"worker:rlx-global2","pid":%d,"acquired":%d,"released":null}\n' "$(hostname)" $C $$ "$(date +%s)" >&$fd
