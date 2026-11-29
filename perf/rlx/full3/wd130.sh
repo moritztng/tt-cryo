@@ -5,7 +5,9 @@
 # TT_RELION_NICE=19, servers pinned to 16 cores with the ranks on the other 48. The first arm of a shape also pays the
 # programs a new source tree builds (slow_excess_s). Per arm: E wall, busy share, chip-ms per particle by term,
 # AICLK min over the 32 nodes, load1, pose rows against full5's own iteration.
-# usage: START=<epoch> END=<epoch> [T=src.<sha>] [ARMS="tag ..."] ./wd130.sh     Lines: runs/full3.status.
+# D136: a tag that starts with f is a final-iteration arm (--continue from the last optimiser before convergence): it runs
+# to RELION's own exit and keeps its maps.
+# usage: START=<epoch> END=<epoch> T=src.<sha> [ARMS="tag:it:j:cap[:K=V...] ..."] ./wd130.sh     Lines: runs/full3.status.
 R=$HOME/rlx-full2; E=$HOME/rlx-e2e; S=$R/runs/full3.status; PY=$HOME/fleet/env/bin/python
 : ${START:?} ${END:?}; T=${T:?tree dir under ~/rlx-full2}; K=4
 LD=/tmp/tt-bio-device-leases; H=$(hostname)
@@ -47,7 +49,7 @@ arm() {     # arm <tag> <iteration before> <--j> <cap s> [K=V ...]
     --continue $R/runs/full5/run_it${it}_optimiser.star --dont_combine_weights_via_disc --pool 12 --o $o/run &
   local p=$!
   ( while kill -0 $p 2>/dev/null; do
-      if [ -e $o/run_it${n}_data.star ]; then sleep 4; kill -INT -- -$p 2>/dev/null; break; fi
+      if [ ${tag:0:1} != f ] && [ -e $o/run_it${n}_data.star ]; then sleep 4; kill -INT -- -$p 2>/dev/null; break; fi
       if stop || [ $(avail) -lt 40 ]; then say "$tag stopped early: STOP, handback or memory"; kill -INT -- -$p 2>/dev/null; break; fi
       echo "$(date +%s) $(cut -d' ' -f1 /proc/loadavg)" >> $o/load.txt; sleep 2
     done ) &
@@ -63,11 +65,11 @@ arm() {     # arm <tag> <iteration before> <--j> <cap s> [K=V ...]
   if [ -e $o/run_it${n}_data.star ]; then
     echo "cmp full5 $tag it$n" >> $S; $PY $R/$T/perf/rlx/star_cmp.py $R/runs/full5/run_it${n}_data.star $o/run_it${n}_data.star 2>&1 | grep "rows\|Angle\|Origin\|Significant" >> $S
   fi
-  rm -f $o/run_it*_half?_class001*.mrc $o/run_it*_class001*.mrc      # the maps are not graded here; the data.star stays
+  [ ${tag:0:1} = f ] || rm -f $o/run_it*_half?_class001*.mrc $o/run_it*_class001*.mrc      # the maps are not graded here; the data.star stays
 }
 PIN="TT_RELION_SERVER_CPUS=0-15 RLX_RANK_CPUS=16-63"
 say "armed $(basename $R/$T) $B window to $(date -u -d @$END +%H:%MZ)"
-if [ -n "${ARMS:-}" ]; then for a in $ARMS; do eval "arm $a"; done
+if [ -n "${ARMS:-}" ]; then for a in $ARMS; do arm ${a//:/ }; done
 else
   arm a04_288  003 288 300
   arm a04_144  003 144 300
