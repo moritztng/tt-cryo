@@ -27,7 +27,7 @@ export TT_RELION_BATCH=32 TT_RELION_BATCH_ROWS=1024 TT_RELION_BATCH_WAIT_MS=50
 export TT_RELION_OZ_ZIG=1 TT_RELION_SYNC_SLEEP=0.85 TT_RELION_KERNEL_CACHE=1 TT_RELION_PREP=1 TT_RELION_CAND_WINDOW=40
 export TT_RELION_STAGE=1 TT_RELION_OWN_FORM=1500 TT_RELION_TABLE_TURNS=4
 unset TT_RELION_MIN_ORI TT_RELION_SPLAT_DEFER
-LIST=16,17,18,19,20,21,22,23; K=4; J=${J:-160}; NC=8
+LIST=16,17,18,19,20,21,22,23; K=${K:-4}; RANKS=${RANKS:-3}; J=${J:-160}; NC=8     # RANKS = 8 / K + 1
 export RLX_CHIPS_PER_RANK=$K RLX_CHIP_LIST=$LIST
 
 run_cell() {    # tag, optimiser to continue from, star that ends the arm, max seconds, lever, cores ("" = all), tree, K=V,K=V for this arm
@@ -37,8 +37,8 @@ run_cell() {    # tag, optimiser to continue from, star that ends the arm, max s
   stop && { say "$tag skipped: stop"; return 1; }
   rm -rf $o; mkdir -p $o; cd ${DATA:-$HOME/rlx/data} || return 2     # DATA: where the STATE's particle paths resolve
   export TT_RELION_PROFILE_FILE=$o/prof TT_RELION_CHIP_SHIFT=$5
-  CS=$(cores); say "$tag start chips $LIST x$K ranks 3 --j $J --pool 12 shift $5 cores ${6:-all} ${8:-} MemAvailable $(avail) GB"
-  setsid env ${8:+${8//,/ }} ${6:+taskset -c $6} timeout -k 30 -s INT $max_s $T/perf/rlx/run.sh $o 3 $J --continue $from --dont_combine_weights_via_disc --pool 12 --o $o/run &
+  CS=$(cores); say "$tag start chips $LIST x$K ranks $RANKS --j $J --pool 12 shift $5 cores ${6:-all} ${8:-} MemAvailable $(avail) GB"
+  setsid env ${8:+${8//,/ }} ${6:+taskset -c $6} timeout -k 30 -s INT $max_s $T/perf/rlx/run.sh $o $RANKS $J --continue $from --dont_combine_weights_via_disc --pool 12 --o $o/run &
   local p=$!
   while kill -0 $p 2>/dev/null; do
     if [ -e $o/$stop_star ]; then sleep 4; kill -INT -- -$p 2>/dev/null; break; fi
