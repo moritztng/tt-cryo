@@ -250,7 +250,7 @@ The table passes through host memory on its way to the chip: measured at box 360
 drops back to 2.14 GB steady RSS afterwards, leaving 20.7 GB free on the chip beside the 11.2 GB table. Every chip
 wants its table at the start of that iteration, so `TT_RELION_TABLE_TURNS=<n>` (default 4) limits how many chips of a
 host upload a full-size table at once while the others wait their turn. A smaller table gets proportionally more
-places (40 chips at once for the 1.2 GB tables of the 7.5 degree iterations), so the limit holds the bytes in flight
+places (24 or more chips at once for the 1 to 2 GB tables of the 7.5 degree iterations), so the limit holds the bytes in flight
 at about 100 GB and costs nothing until the tables are large. `--preread_images` also counts here: RELION keeps the whole
 particle set in every MPI rank, so with one rank per chip the host holds as many copies as it has chips. Without it
 RELION reads each particle from its stack when it needs it, which costs nothing here if the stacks are in the page

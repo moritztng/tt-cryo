@@ -111,7 +111,7 @@ def _turn(nbytes=FULL):
     """A place on this host for a table of nbytes, waited for. The table of a full-size model is 12 GB and passes
     through host memory twice on its way to the chip, and every chip of the host wants it in the same second of an
     iteration: TURNS of those go at once. The places bound the bytes on their way, not the chips: with 4 places for
-    every table over 1 GB, the 1.2 GB tables of the 7.5 degree iterations went 4 at a time on a 32-chip host, 2 s
+    every table over 1 GB, the 1 to 2 GB tables of the 7.5 degree iterations went 4 at a time on a 32-chip host, 2 s
     each, and the median chip waited 9 to 12 s of a 125 s iteration for 100 GB of free memory."""
     d = os.path.join(tempfile.gettempdir(), "tt-relion-turn")
     os.makedirs(d, exist_ok=True)
