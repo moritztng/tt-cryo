@@ -16,3 +16,15 @@ size 64 C 16: 12 half planes, 9822 pixels direct, 9822 through 500 cubes; 629880
 size 106 C 24: 12 half planes, 26748 pixels direct, 26748 through 500 cubes; 21083403 sums (427468 nonzero), 0 differ from the 128-bit direct splat; as float64 against the float64 splat rel L2 real 8.8e-10 imag 9.14e-10 weight 8.64e-10
 size 258 C 24: 8 half planes, 105032 pixels direct, 105032 through 5324 cubes; 222473595 sums (1567872 nonzero), 0 differ from the 128-bit direct splat; as float64 against the float64 splat rel L2 real 7.81e-10 imag 7.77e-10 weight 7.75e-10
 {"test": "flt", "values": 20003792, "bits_differ": 0}
+
+## 2026-11-29 pass 8 (pc, CPU, memcap 6 GB): tests/test_splat.py, the host side (tt_relion/splat.py: planes, cubes, deal, volume) around the kernel's own code (kernels/splat_cube/host.cpp)
+Two batches of 12 orientations (fp32 matrices incl. two axis-aligned, fp32 values over 2^-20..2^12, RELION's pixel set x < sqrt(r^2 - y^2)) into the cubes, read as float64, laid into RELION's padded array; against RELION's splat formula in float64 (numpy, written apart from the kernel).
+size 32 C 8 real: rel L2 6.97e-10
+size 32 C 8 imag: rel L2 7.34e-10
+size 32 C 8 weight: rel L2 6.85e-10
+.size 64 C 16 real: rel L2 7.2e-10
+size 64 C 16 imag: rel L2 7.07e-10
+size 64 C 16 weight: rel L2 7.11e-10
+.size 106 C 24 real: rel L2 7.13e-10
+size 106 C 24 imag: rel L2 7.03e-10
+size 106 C 24 weight: rel L2 6.95e-10
