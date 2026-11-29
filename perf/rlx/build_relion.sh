@@ -25,7 +25,7 @@ git checkout -q "$REV"
 # relion5-tt-candidates (rlx-bridge): the coarse pass may hand back candidates instead of the dense matrix (used only
 # with TT_RELION_CAND_WINDOW). relion5-particle-arena: --j may exceed the core count. CANDIDATES=0 / ARENA=0 leave them out.
 # relion5-sums-chip (rlx-lsum): storeWeightedSums asks the bridge for wavg's sums as shell sums from a chip
-# (TT_RELION_WAVG=1 at run time, off by default); SUMS_CHIP=0 leaves it out.
+# (TT_RELION_WAVG=<smallest current image size> at run time, 1 = every iteration, off by default); SUMS_CHIP=0 leaves it out.
 # relion5-sums-row (rlx-lsum): the back-projection image row by image row with its terms in double, added straight
 # to the volume (TT_RELION_SPLAT_ROW=1 at run time, off by default; the deferred log is then not used); SUMS_ROW=0
 # leaves it out.
