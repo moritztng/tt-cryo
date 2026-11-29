@@ -5,6 +5,8 @@
 // Corner weights are rounded to Q31 as perf/rlx/late/splat_bench.cpp fix_add does; products and sums are exact.
 // This is the timing and parity screen: core j loads row j of CUBE, adds NR pages of PP pixels from PIX and stores
 // the cube. MODE 1 reads only the first page and adds it NR times (the adds without the NoC reads).
+// MODE 2 is the splat itself: the core gets its cube's origin and a list of half planes, finds the pixels of every
+// plane that fall in its cube (row), reads those runs of the image rows from PIX and adds them (place + pixel).
 #include <cstdint>
 
 namespace splat_cube {
@@ -39,7 +41,7 @@ inline void pixel(uint32_t* v, const uint32_t* p, uint32_t S) {
     }
 }
 
-// ---- the core finds its own pixels (perf/rlx/late/splat_raster_test.cpp; not yet called by kernel_main) ----
+// ---- the core finds its own pixels (perf/rlx/late/splat_raster_test.cpp, splat_plane_test.cpp) ----
 // An orientation is a plane p' = a0 x + a1 y (x, y the image pixel, a the first two matrix columns times the
 // padding, Q40) and its mirror -a (RELION negates a point with x' < 0). The cores have no 64-bit divide, so the
 // host sends 1 / |a0[i]| ~ m 2^-e with m in [2^31, 2^32).
@@ -86,6 +88,42 @@ inline void place(const int64_t* a0, const int64_t* a1, const int32_t* lo, uint3
     }
     p[0] = (c[2] * S + c[1]) * S + c[0];
 }
+
+// xm[|y|] = floor(sqrt(r^2 - y^2)): the last pixel of image row y inside the circle of radius r
+inline void circle(int32_t r, int32_t* xm) {
+    int32_t x = r;
+    for (int32_t y = 0; y <= r; ++y) {
+        while (x * x + y * y > r * r) --x;
+        xm[y] = x;
+    }
+}
+
+// One half plane into the cube at lo; returns the pixels added. h is 20 words: a0[3], a1[3] (int64 as lo, hi),
+// m[3], e[3], flags (bit 0: the mirror half, x' > 0 only and the values conjugated), the page of image row -r.
+// run(page, x0, n) gives n pixels of that row from x0, 6 words each: real, imag, weight as int64 (lo, hi).
+template <class Run>
+inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_t S, int32_t r, const int32_t* xm, Run&& run) {
+    int64_t a0[3], a1[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        a0[i] = (int64_t)(((uint64_t)h[2 * i + 1] << 32) | h[2 * i]);
+        a1[i] = (int64_t)(((uint64_t)h[2 * i + 7] << 32) | h[2 * i + 6]);
+    }
+    const bool strict = h[18] & 1;
+    uint32_t n = 0;
+    for (int32_t y = -r; y <= r; ++y) {
+        int32_t x0, x1;
+        if (!row(a0, a1, h + 12, h + 15, strict, lo, (int32_t)S - 1, y, xm[y < 0 ? -y : y], x0, x1)) continue;
+        const uint32_t* s = run(h[19] + (uint32_t)(y + r), (uint32_t)x0, (uint32_t)(x1 - x0 + 1));
+        for (int32_t x = x0; x <= x1; ++x, s += 6, ++n) {
+            uint32_t p[10];
+            place(a0, a1, lo, S, x, y, p);
+            p[4] = s[0]; p[5] = s[1]; p[6] = s[2]; p[7] = s[3]; p[8] = s[4]; p[9] = s[5];
+            if (strict) { p[6] = 0u - s[2]; p[7] = ~s[3] + (s[2] == 0); }
+            pixel(v, p, S);
+        }
+    }
+    return n;
+}
 }  // namespace splat_cube
 
 #ifndef SPLAT_CUBE_HOST
@@ -94,10 +132,12 @@ inline void place(const int64_t* a0, const int64_t* a1, const int32_t* lo, uint3
 void kernel_main() {
     constexpr auto c_args = TensorAccessorArgs<0>();
     constexpr auto p_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
-    constexpr uint32_t base = p_args.next_compile_time_args_offset();
+    constexpr auto h_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
+    constexpr uint32_t base = h_args.next_compile_time_args_offset();
     constexpr uint32_t S = get_compile_time_arg_val(base + 0), PP = get_compile_time_arg_val(base + 1);
     constexpr uint32_t MODE = get_compile_time_arg_val(base + 2);
-    constexpr uint32_t CB = S * S * S * 36, PB = PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1;
+    constexpr int32_t R = get_compile_time_arg_val(base + 3);                           // MODE 2: the image is 2 R + 1 rows of R + 1 pixels
+    constexpr uint32_t CB = S * S * S * 36, PB = MODE == 2 ? (R + 1) * 24 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
     const uint32_t core = get_arg_val<uint32_t>(0), page0 = get_arg_val<uint32_t>(1), nr = get_arg_val<uint32_t>(2);
@@ -107,7 +147,24 @@ void kernel_main() {
     noc_async_read_barrier();
     uint32_t* v = reinterpret_cast<uint32_t*>(lc);
     const uint32_t* px = reinterpret_cast<const uint32_t*>(lp);
-    for (uint32_t r = 0; r < nr; ++r) {
+    if (MODE == 2) {                                                                    // page0 = the first plane header, nr = how many
+        const auto sh = TensorAccessor(h_args, get_common_arg_val<uint32_t>(2), 80);
+        const int32_t lo[3] = {(int32_t)get_arg_val<uint32_t>(3), (int32_t)get_arg_val<uint32_t>(4), (int32_t)get_arg_val<uint32_t>(5)};
+        cb_reserve_back(cb_h, 1);
+        const uint32_t lh = get_write_ptr(cb_h);
+        int32_t xm[R + 1];
+        splat_cube::circle(R, xm);
+        for (uint32_t r = 0; r < nr; ++r) {
+            noc_async_read_page(page0 + r, sh, lh);
+            noc_async_read_barrier();
+            splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t n) {
+                noc_async_read(sp.get_noc_addr(page, x0 * 24), lp, n * 24);
+                noc_async_read_barrier();
+                return px;
+            });
+        }
+    }
+    for (uint32_t r = 0; MODE != 2 && r < nr; ++r) {
         if (r == 0 || MODE == 0) {
             noc_async_read_page(page0 + r, sp, lp);
             noc_async_read_barrier();
