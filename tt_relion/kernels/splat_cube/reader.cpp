@@ -5,8 +5,9 @@
 // Corner weights are rounded to Q31 as perf/rlx/late/splat_bench.cpp fix_add does; products and sums are exact.
 // This is the timing and parity screen: core j loads row j of CUBE, adds NR pages of PP pixels from PIX and stores
 // the cube. MODE 1 reads only the first page and adds it NR times (the adds without the NoC reads).
-// MODE 2 is the splat itself: the core gets its cube's origin and a list of half planes, finds the pixels of every
-// plane that fall in its cube (row), reads those runs of the image rows from PIX and adds them (place + pixel).
+// MODE 2 is the splat itself: the volume is the cube tensor, a core walks its share of the cubes and for each one
+// takes the batch's half planes that pass it (near), finds their pixels in the cube (row), reads those runs of the
+// image rows from PIX and adds them (place + pixel).
 #include <cstdint>
 
 namespace splat_cube {
@@ -157,52 +158,72 @@ void kernel_main() {
     constexpr auto p_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
     constexpr auto h_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
     constexpr auto n_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
-    constexpr uint32_t base = n_args.next_compile_time_args_offset();
+    constexpr auto o_args = TensorAccessorArgs<n_args.next_compile_time_args_offset()>();
+    constexpr uint32_t base = o_args.next_compile_time_args_offset();
     constexpr uint32_t S = get_compile_time_arg_val(base + 0), PP = get_compile_time_arg_val(base + 1);
     constexpr uint32_t MODE = get_compile_time_arg_val(base + 2);
     constexpr int32_t R = get_compile_time_arg_val(base + 3);                           // MODE 2: the image is 2 R + 1 rows of R + 1 pixels
-    constexpr uint32_t NB = get_compile_time_arg_val(base + 4);                         // MODE 2: bytes of the normals, 12 an orientation
-    constexpr uint32_t CB = S * S * S * 36, PB = MODE == 2 ? (R + 1) * 12 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2, cb_n = 3;
+    constexpr uint32_t NB = get_compile_time_arg_val(base + 4), OB = get_compile_time_arg_val(base + 5);   // MODE 2: bytes of normals, of the deal
+    constexpr uint32_t CB = S * S * S * 36, PB = MODE == 2 ? (R + 1) * 12 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2, cb_n = 3, cb_o = 4;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
-    const uint32_t core = get_arg_val<uint32_t>(0), page0 = get_arg_val<uint32_t>(1), nr = get_arg_val<uint32_t>(2);
     cb_reserve_back(cb_c, 1); cb_reserve_back(cb_p, 1);
     const uint32_t lc = get_write_ptr(cb_c), lp = get_write_ptr(cb_p);
-    for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_read(sc.get_noc_addr(core, o), lc + o, CB - o < CHUNK ? CB - o : CHUNK);
-    noc_async_read_barrier();
     uint32_t* v = reinterpret_cast<uint32_t*>(lc);
     const uint32_t* px = reinterpret_cast<const uint32_t*>(lp);
-    if (MODE == 2) {                                                                    // page0 = the first plane header, nr = how many
+    const auto load = [&](uint32_t c) {
+        for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_read(sc.get_noc_addr(c, o), lc + o, CB - o < CHUNK ? CB - o : CHUNK);
+        noc_async_read_barrier();
+    };
+    const auto store = [&](uint32_t c) {
+        for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_write(lc + o, sc.get_noc_addr(c, o), CB - o < CHUNK ? CB - o : CHUNK);
+        noc_async_write_barrier();
+    };
+    if (MODE == 2) {
+        // The job's form. The volume is the cube tensor, a page a cube. The host deals the cubes (four words each:
+        // page, origin) so that the cores get alike; this core takes n of them from `first` and adds the batch's nh
+        // half planes to each (half planes 2 o, 2 o + 1 are orientation o).
         const auto sh = TensorAccessor(h_args, get_common_arg_val<uint32_t>(2), 80);
         const auto sn = TensorAccessor(n_args, get_common_arg_val<uint32_t>(3), NB);
-        const int32_t lo[3] = {(int32_t)get_arg_val<uint32_t>(3), (int32_t)get_arg_val<uint32_t>(4), (int32_t)get_arg_val<uint32_t>(5)};
-        cb_reserve_back(cb_h, 1); cb_reserve_back(cb_n, 1);
-        const uint32_t lh = get_write_ptr(cb_h), ln = get_write_ptr(cb_n);
+        const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(4), OB);
+        const uint32_t first = get_arg_val<uint32_t>(0), n = get_arg_val<uint32_t>(1), nh = get_arg_val<uint32_t>(2);
+        cb_reserve_back(cb_h, 1); cb_reserve_back(cb_n, 1); cb_reserve_back(cb_o, 1);
+        const uint32_t lh = get_write_ptr(cb_h), ln = get_write_ptr(cb_n), lo_ = get_write_ptr(cb_o);
         for (uint32_t o = 0; o < NB; o += CHUNK) noc_async_read(sn.get_noc_addr(0, o), ln + o, NB - o < CHUNK ? NB - o : CHUNK);
+        for (uint32_t o = 0; o < OB; o += CHUNK) noc_async_read(so.get_noc_addr(0, o), lo_ + o, OB - o < CHUNK ? OB - o : CHUNK);
         noc_async_read_barrier();
         const int32_t* nrm = reinterpret_cast<const int32_t*>(ln);
+        const int32_t* deal = reinterpret_cast<const int32_t*>(lo_) + 4 * first;
         int32_t xm[R + 1];
         splat_cube::circle(R, xm);
-        for (uint32_t r = 0; r < nr; ++r) {                                             // half planes 2 o, 2 o + 1 are orientation o
-            if (!splat_cube::near(nrm + 3 * ((page0 + r) / 2), lo, S - 1)) continue;
-            noc_async_read_page(page0 + r, sh, lh);
-            noc_async_read_barrier();
-            splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t n) {
-                const uint32_t off = x0 * 12, al = off & ~63u;              // DRAM reads start on a 64-byte boundary
-                noc_async_read(sp.get_noc_addr(page, al), lp, off - al + n * 12);
+        for (uint32_t i = 0; i < n; ++i, deal += 4) {
+            const uint32_t c = (uint32_t)deal[0];
+            const int32_t* lo = deal + 1;
+            load(c);
+            for (uint32_t r = 0; r < nh; ++r) {
+                if (!splat_cube::near(nrm + 3 * (r / 2), lo, S - 1)) continue;
+                noc_async_read_page(r, sh, lh);
                 noc_async_read_barrier();
-                return px + (off - al) / 4;
-            });
+                splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t len) {
+                    const uint32_t off = x0 * 12, al = off & ~63u;          // DRAM reads start on a 64-byte boundary
+                    noc_async_read(sp.get_noc_addr(page, al), lp, off - al + len * 12);
+                    noc_async_read_barrier();
+                    return px + (off - al) / 4;
+                });
+            }
+            store(c);
         }
+        return;
     }
-    for (uint32_t r = 0; MODE != 2 && r < nr; ++r) {
+    const uint32_t core = get_arg_val<uint32_t>(0), page0 = get_arg_val<uint32_t>(1), nr = get_arg_val<uint32_t>(2);
+    load(core);
+    for (uint32_t r = 0; r < nr; ++r) {
         if (r == 0 || MODE == 0) {
             noc_async_read_page(page0 + r, sp, lp);
             noc_async_read_barrier();
         }
         for (uint32_t i = 0; i < PP; ++i) splat_cube::pixel(v, px + 10 * i, S);
     }
-    for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_write(lc + o, sc.get_noc_addr(core, o), CB - o < CHUNK ? CB - o : CHUNK);
-    noc_async_write_barrier();
+    store(core);
 }
 #endif
