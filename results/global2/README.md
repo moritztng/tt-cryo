@@ -97,7 +97,21 @@ Chip-ms per particle, busy + idle. n04_g3 built the three-group program for it00
 (6 batches over 1 s); n04_g3b is the warm reading. AICLK min 1343 MHz, 0 samples under 1200 in all four. Against
 n04_g1 at it004, both three-group arms: 0 of 13,156 rows differ in any pose column, Pmax, log-likelihood or
 significant samples; half maps 1 - corr <= 2.5e-12. The float64 replay of the job's it004 fine calls reads the same
-with the lever as without (160 / 160 argmin, 160 / 160 sets, err 1.06e-3). Not measured on 32 chips yet.
+with the lever as without (160 / 160 argmin, 160 / 160 sets, err 1.06e-3).
+
+On 32 chips at it004 (four arms in a row, 22:08Z-22:13Z, 9 ranks, K=4, --j 288, chip-ms per particle of span):
+
+| arm | groups | total | busy | idle | span s | load1 median |
+|---|---|---|---|---|---|---|
+| q04_g1 | 1 | 14.11 | 9.24 | 4.87 | 46.3 | 17 |
+| q04_g3 | 3 | 13.24 | 7.19 | 6.05 | 43.5 | 21 |
+| q04_g3b | 3 | 12.34 | 7.24 | 5.11 | 40.5 | 32 |
+| q04_g1b | 1 | 15.25 | 9.50 | 5.75 | 50.0 | 58 |
+
+Mean 14.68 -> 12.79. The fine projection falls from 3.86 to 1.89 as on 6 chips; a third of that returns as idle,
+because the chips now wait longer for the ranks. AICLK min 1343 MHz, 0 samples under 1200 in all four. Against
+q04_g1, of 105,247 rows: q04_g3 0 in Rot, Tilt, Psi and both origins; q04_g3b 0 in Rot, Tilt, Psi, 1 OriginY row
+(one 1.34 A step); q04_g1b (the same setting again) 0 pose rows, 4 Pmax rows.
 
 Files: `wg2g.status`, `proj_time_groups.txt`.
 
