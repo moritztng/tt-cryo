@@ -16,7 +16,7 @@ while inwin; do [ -e $HOME/fleet/HANDBACK ] && { say "HANDBACK"; exit 0; }; slee
 [ -e $HOME/fleet/HANDBACK ] && { say "HANDBACK"; exit 0; }
 D=$I/st/e$EVERY; mkdir -p $D
 if [ $IT = 000 ]; then      # from the start: it001 only (the job's own arguments, wfull2.sh)
-  [ -e $D/full.star ] || awk -v N=$EVERY '/mrcs/{n++; if(n%N!=1) next} {print}' $E/full/full.star > $D/full.star
+  [ -e $D/full.star ] || awk -v N=$EVERY '/mrcs/{n++; if(N>1 && n%N!=1) next} {print}' $E/full/full.star > $D/full.star
   args="--i $D/full.star --ref emd_2660.map --ini_high 60 --firstiter_cc --auto_refine --split_random_halves --particle_diameter 360 --ctf --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --norm --scale --pad 2 --sym C1 --low_resol_join_halves 40 --random_seed 0"
   n=$(grep -c mrcs $D/full.star); nx=001
 elif [ ! -e $D/run_it${IT}_optimiser.star ]; then
@@ -41,6 +41,9 @@ if [ -n "${LIST:-}" ]; then
     [ -n "$(cat /proc/driver/tenstorrent/$((c + 8))/pids 2>/dev/null)" ] && { say "REFUSED: node $((c + 8)) is open"; exit 3; }
   done
 fi
+# A CPU arm runs 2,304 threads: it waits (up to 40 min) while a timed arm of another row holds chips 16-23
+busy() { for c in 16 17 18 19 20 21 22 23; do [ -n "$(cat /proc/driver/tenstorrent/$((c + 8))/pids 2>/dev/null)" ] && return 0; done; return 1; }
+if [ -z "${LIST:-}" ]; then for i in $(seq 240); do busy || break; sleep 10; done; fi
 for kv in ${EXTRA:-}; do export "$kv"; done
 o=$I/runs/$TAG; rm -rf $o; mkdir -p $o
 say "start particles $n ranks $NR --j $J chips [${LIST:-cpu}] bin $RELION_BIN extra [${EXTRA:-}] MemAvailable $(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo) GB"
