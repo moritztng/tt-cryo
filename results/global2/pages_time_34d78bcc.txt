@@ -1,0 +1,13 @@
+shape (24, 9, 32, 1056) builds 12 ms per build: call 10.83, then wait for the chip + max 4.85
+  from_torch     1.03 ms per build in  8.0 calls
+  multiply       0.21 ms per build in  7.0 calls
+  concat         0.15 ms per build in  4.0 calls
+  add            0.11 ms per build in  4.0 calls
+  to_layout      0.10 ms per build in  4.0 calls
+  deallocate     0.05 ms per build in 27.0 calls
+  subtract       0.03 ms per build in  1.0 calls
+  cos            0.03 ms per build in  1.0 calls
+  sin            0.02 ms per build in  1.0 calls
+  round          0.02 ms per build in  1.0 calls
+  numpy + rest   9.09 ms per build
+rc=0 13:20:21 aiclk 800 load1 9.09
