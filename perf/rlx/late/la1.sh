@@ -23,6 +23,7 @@ for a in $ARMS; do
   echo "# RLX-LATE CHIPS 16-23 (rlx-late $(date -u +%FT%H:%MZ)): anx ~/rlx-late/la1.sh, RELION arm $a (K=4, it$it1, <= 7 min) under the lease flock, waits for closed nodes and the end of any window; touch ~/rlx-late/STOP ends it." >> $HOME/fleet/HOLDER
   ran=0
   for try in $(seq 2000); do
+    [ -e $L/STOP ] && { say STOP; exit 3; }
     [ -e runs/$a/run_it${it1}_data.star ] && break
     wait_free 24 25 26 27 28 29 30 31; t0=$(date +%s)
     env END=$END IT=$it LIST=16,17,18,19,20,21,22,23 K=4 J=288 B=$(basename $bin) RBIN=$bin/build/bin/relion_refine_mpi ARMS=$a "ENV_$a=$OWN$x" MAX_S=420 ./lf.sh
