@@ -365,19 +365,25 @@ class Resident:
     def _layout(pn, N):
         """Where the rows go on the chip: (device row of each row, particle of each norm row, norm rows, rows).
 
-        sum w |P_o|^2 depends on the particle alone, so its product runs on one row per particle and whole-tile
-        copies spread the result over the translations: device row = slot * nb + particle, with nb particle rows
-        (whole tiles) and one slot per translation of the longest list. A few particles with many translations
-        would pay more rows that way than with a norm row of their own per row; those keep their order."""
+        sum w |P_o|^2 depends on the particle alone, so its product runs on a few norm rows and whole-tile copies
+        spread the result over the translations: device row = slot * nb + norm row, with nb norm rows (a row block
+        oz_fused has). Particles bring lists of different lengths, and one slot per translation of the longest would
+        pad the short ones. A particle takes a norm row per S of its translations instead, with the S that needs
+        the fewest rows, then the fewest norm rows, then the fewest copies of a particle: never more rows than the
+        translations fill, and a fine batch of 21 particles and 800 rows has 64 norm rows, not 1024."""
         R = len(pn)
         assert (np.diff(pn) >= 0).all()
         blk = lambda v: -(-v // RBLK) * RBLK  # noqa: E731
         slot = np.arange(R) - np.searchsorted(pn, pn)       # a row's place among the rows of its particle
-        nb = blk(N) if N > RBLK else 32 << int(np.ceil(np.log2(max(N, 32) / 32)))    # a row block oz_fused has
-        rows = blk((int(slot.max()) + 1) * nb)
-        if rows < 2 * blk(R):                   # both sides whole 512-row blocks; the norm block is a fraction of one
-            return slot * nb + pn, np.arange(N), nb, rows
-        return np.arange(R), pn, blk(R), blk(R)
+        nt, best = np.bincount(pn, minlength=N), None
+        for S in range(int(nt.max()), 0, -1):
+            m = int((-(-nt // S)).sum())
+            nb = blk(m) if m > RBLK else 32 << int(np.ceil(np.log2(max(m, 32) / 32)))    # a row block oz_fused has
+            if best is None or (blk(S * nb), nb) < best[:2]:
+                best = blk(S * nb), nb, S
+        rows, nb, S = best
+        per = -(-nt // S)                       # norm rows of each particle
+        return (slot % S) * nb + (np.cumsum(per) - per)[pn] + slot // S, np.repeat(np.arange(N), per), nb, rows
 
     def _operands(self, xr, xi, w, tx, ty, pn, x, y, dr=None, sel=None, n=None):
         """Particle side, fp32 in the chip's K order. Row r is particle pn[r] at translation (tx[r], ty[r]) and sits
@@ -407,11 +413,11 @@ class Resident:
         nx = (w * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
         return A.reshape(n, self.K), self._kchip(w, w)[sel], nx[sel]
 
-    def _shift_operands(self, xr, xi, w, x, y):
-        """The particle side when the chip makes the rows: (U, V, M) float32 [N, K] in the chip's K order with
-        w S_t X = cos(th) U + sin(th) V, th = x tx + y ty, and M = |w X| on both parts, which bounds every row the
-        chip will make of that particle; then A2 and nx as _operands. None when the pixel coordinates are not
-        integers (the exact phase of _shift needs them)."""
+    def _shift_operands(self, xr, xi, w, x, y, sel):
+        """The particle side when the chip makes the rows, one row per norm row in sel: (U, V, M) float32 in the
+        chip's K order with w S_t X = cos(th) U + sin(th) V, th = x tx + y ty, and M = |w X| on both parts, which
+        bounds every row the chip will make of that particle; then A2 and nx as _operands. None when the pixel
+        coordinates are not integers (the exact phase of _shift needs them)."""
         if self.pkey not in self.phase:
             ok = bool((np.rint(x) == x).all() and (np.rint(y) == y).all())
             self.phase[self.pkey] = (self._put(self._kchip(x[None], x[None])), self._put(self._kchip(y[None], y[None])),
@@ -422,11 +428,12 @@ class Resident:
         wr, wi = (w64 * xr).astype(np.float32), (w64 * xi).astype(np.float32)
         m = np.hypot(wr, wi)
         nx = (w64 * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
-        return self._kchip(wr, wi), self._kchip(-wi, wr), self._kchip(m, m), self._kchip(w, w), nx
+        k = lambda a, b: self._kchip(a, b)[sel]  # noqa: E731
+        return k(wr, wi), k(-wi, wr), k(m, m), k(w, w), nx[sel]
 
     def _shift(self, U, V, tx, ty, dr, nb, rows):
         """A [rows, K] = cos(th) U + sin(th) V on the chip, th = x tx + y ty: the rows of _operands without the
-        upload. U, V [N, K]; device row slot * nb + particle (_layout), so the images are copied by whole tiles.
+        upload. U, V [norm rows, K]; device row slot * nb + norm row (_layout), so the images are copied by whole tiles.
 
         fp32 holds th ~ 20 rad to 2e-6, and that would be the error of the row. In turns it is exact: tx / 2 pi =
         a + da with a on a grid coarse enough that u = a x + b y is exact in fp32 (x, y are integers), u - round(u)
@@ -476,8 +483,8 @@ class Resident:
         R = len(tx)
         t0 = time.time()
         dr, sel, nb, rows = self._layout(pn, len(xr))
-        # the chip makes the rows itself where a row's place is slot * nb + particle (every global and most fine batches)
-        ops = self._shift_operands(xr, xi, w, x, y) if SHIFT and len(sel) == len(xr) and np.array_equal(dr % nb, pn) else None
+        # the chip makes the rows itself where its two images per norm row are a small upload beside the rows
+        ops = self._shift_operands(xr, xi, w, x, y, sel) if SHIFT and 4 * nb <= rows else None
         if ops is None:
             up = min(-(-(int(dr.max()) + 1) // RUP) * RUP, rows)
             A0, A20, nx = self._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, up)
