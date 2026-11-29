@@ -34,5 +34,3 @@ estep 11: wall_s 69.1 particles 105050 chip_ms/p 21.04 busy 15.82 idle 5.22 busy
 estep 12: wall_s 69.9 particles 105107 chip_ms/p 21.28 busy 15.87 idle 5.41 busy_share 0.746
   P 12861 fine: batches 4022 p/b 26.1 rows/b 845 O/b 376 ms/b 307 | chip_ms/p 11.74: read_req 0.01 host 6.09 proj 2.48 refdig 0.00 imgdig 2.88 prod 0.01 read 0.20 wait 0.06 | slept 1.00 cpu 14.40 dense_chunks 0 reproj_batches 4022
   P 285 coarse: batches 4535 p/b 23.1 rows/b 486 O/b 4608 ms/b 96 | chip_ms/p 4.13: read_req 0.10 host 0.33 proj 0.20 refdig 0.01 imgdig 0.57 prod 1.93 read 0.98 wait 0.01 | slept 1.18 cpu 2.53 dense_chunks 334 reproj_batches 43
-  P 285 coarse: batches 552 p/b 23.9 rows/b 502 O/b 36864 ms/b 489 | chip_ms/p 20.47: read_req 0.56 host 0.27 proj 2.79 refdig 0.30 imgdig 0.41 prod 13.09 read 3.03 wait 0.02 | slept 11.89 cpu 8.35 dense_chunks 168 reproj_batches 31
-  P 12291 fine: batches 597 p/b 20.5 rows/b 998 O/b 539 ms/b 277 | chip_ms/p 12.53: read_req 0.01 host 5.19 proj 4.17 refdig 0.00 imgdig 2.87 prod 0.00 read 0.23 wait 0.06 | slept 2.59 cpu 15.83 dense_chunks 0 reproj_batches 597
