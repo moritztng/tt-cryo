@@ -1,0 +1,120 @@
+// splat_cube: RELION's trilinear back-projection splat on a core, in integers (the RISC-V cores have no FPU).
+// A core owns one cube of C^3 voxels (+1 halo on the upper faces) in L1, three sums per voxel, 96 bits each
+// (uint32 lo, mid, hi; two's complement). A pixel is 10 words: the voxel of its lower corner inside the cube
+// ((z * S + y) * S + x, S = C + 1), the fractions fx, fy, fz in Q24, and real, imag, weight as int64 (lo, hi).
+// Corner weights are rounded to Q31 as perf/rlx/late/splat_bench.cpp fix_add does; products and sums are exact.
+// This is the timing and parity screen: core j loads row j of CUBE, adds NR pages of PP pixels from PIX and stores
+// the cube. MODE 1 reads only the first page and adds it NR times (the adds without the NoC reads).
+#include <cstdint>
+
+namespace splat_cube {
+// acc[0..2] += g * (int64)(vhi:vlo), g <= 2^31
+inline void add96(uint32_t* acc, uint32_t g, uint32_t vlo, uint32_t vhi) {
+    const uint64_t lo = (uint64_t)g * vlo;
+    const int64_t mid = (int64_t)(uint64_t)g * (int32_t)vhi + (int64_t)(lo >> 32);
+    const uint32_t t0 = (uint32_t)lo, t1 = (uint32_t)mid, t2 = (uint32_t)(mid >> 32);
+    const uint32_t a0 = acc[0] + t0;
+    const uint32_t c0 = a0 < t0;
+    const uint32_t s1 = acc[1] + t1;
+    const uint32_t a1 = s1 + c0;
+    const uint32_t c1 = (s1 < t1) | (a1 < c0);
+    acc[0] = a0; acc[1] = a1; acc[2] += t2 + c1;
+}
+
+// one pixel into the cube at `v` (9 words a voxel), S voxels a side
+inline void pixel(uint32_t* v, const uint32_t* p, uint32_t S) {
+    const uint32_t one = 1u << 24, fx = p[1], fy = p[2], fz = p[3];
+    uint32_t* q = v + 9 * p[0];
+    for (uint32_t dz = 0; dz < 2; ++dz) {
+        for (uint32_t dy = 0; dy < 2; ++dy) {
+            const uint64_t zy = ((uint64_t)(dz ? fz : one - fz) * (dy ? fy : one - fy) + (1u << 16)) >> 17;   // Q31
+            uint32_t* c = q + 9 * ((dz * S + dy) * S);
+            for (uint32_t dx = 0; dx < 2; ++dx, c += 9) {
+                const uint32_t g = (uint32_t)((zy * (dx ? fx : one - fx) + (1u << 23)) >> 24);                 // Q31
+                add96(c, g, p[4], p[5]);
+                add96(c + 3, g, p[6], p[7]);
+                add96(c + 6, g, p[8], p[9]);
+            }
+        }
+    }
+}
+
+// ---- the core finds its own pixels (perf/rlx/late/splat_raster_test.cpp; not yet called by kernel_main) ----
+// An orientation is a plane p' = a0 x + a1 y (x, y the image pixel, a the first two matrix columns times the
+// padding, Q40) and its mirror -a (RELION negates a point with x' < 0). The cores have no 64-bit divide, so the
+// host sends 1 / |a0[i]| ~ m 2^-e with m in [2^31, 2^32).
+// ceil(N / a) clamped to [0, M + 1], for a > 0 and N < 2^50: one 32 x 32 product, then exact by multiplying back.
+inline int32_t cut(int64_t N, int64_t a, uint32_t m, uint32_t e, int32_t M) {
+    if (N <= 0) return 0;
+    if (N > a * M) return M + 1;
+    int64_t q = (int64_t)(((uint64_t)(uint32_t)(N >> 18) * m) >> (e - 18));
+    while (a * q < N) ++q;
+    while (q > 0 && a * (q - 1) >= N) --q;
+    return (int32_t)q;
+}
+
+// The pixels x0..x1 of image row y (x in [0, M]) whose lower corner voxel lies in the cube [lo, lo + C)^3; false
+// if none. a0, a1, m, e: the plane as above. strict: the mirror half, which takes x' > 0 only.
+inline bool row(const int64_t* a0, const int64_t* a1, const uint32_t* m, const uint32_t* e, bool strict,
+                const int32_t* lo, int32_t C, int32_t y, int32_t M, int32_t& x0, int32_t& x1) {
+    x0 = 0; x1 = M;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const int64_t b = a1[i] * y;
+        int64_t L = ((int64_t)lo[i] << 40) - b, H = ((int64_t)(lo[i] + C) << 40) - 1 - b, a = a0[i];     // a x in [L, H]
+        if (i == 0 && strict && lo[0] == 0) L = 1 - b;
+        if (a == 0) {
+            if (L > 0 || H < 0) return false;
+            continue;
+        }
+        if (a < 0) { const int64_t t = L; L = -H; H = -t; a = -a; }
+        const int32_t c0 = cut(L, a, m[i], e[i], M), c1 = cut(H + 1, a, m[i], e[i], M) - 1;
+        if (c0 > x0) x0 = c0;
+        if (c1 < x1) x1 = c1;
+        if (x0 > x1) return false;
+    }
+    return true;
+}
+
+// Pixel x of row y as pixel() wants it: p[0] its lower corner voxel inside the cube at lo (S = C + 1 a side),
+// p[1..3] the fractions, Q40 rounded to Q24 (a fraction of 2^24 puts the whole pixel on the upper voxel, in the halo).
+inline void place(const int64_t* a0, const int64_t* a1, const int32_t* lo, uint32_t S, int32_t x, int32_t y, uint32_t* p) {
+    uint32_t c[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        const int64_t X = a0[i] * x + a1[i] * y;
+        c[i] = (uint32_t)((int32_t)(X >> 40) - lo[i]);
+        p[1 + i] = (uint32_t)(((X & ((1ll << 40) - 1)) + (1 << 15)) >> 16);
+    }
+    p[0] = (c[2] * S + c[1]) * S + c[0];
+}
+}  // namespace splat_cube
+
+#ifndef SPLAT_CUBE_HOST
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr auto c_args = TensorAccessorArgs<0>();
+    constexpr auto p_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
+    constexpr uint32_t base = p_args.next_compile_time_args_offset();
+    constexpr uint32_t S = get_compile_time_arg_val(base + 0), PP = get_compile_time_arg_val(base + 1);
+    constexpr uint32_t MODE = get_compile_time_arg_val(base + 2);
+    constexpr uint32_t CB = S * S * S * 36, PB = PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1;
+    const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
+    const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
+    const uint32_t core = get_arg_val<uint32_t>(0), page0 = get_arg_val<uint32_t>(1), nr = get_arg_val<uint32_t>(2);
+    cb_reserve_back(cb_c, 1); cb_reserve_back(cb_p, 1);
+    const uint32_t lc = get_write_ptr(cb_c), lp = get_write_ptr(cb_p);
+    for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_read(sc.get_noc_addr(core, o), lc + o, CB - o < CHUNK ? CB - o : CHUNK);
+    noc_async_read_barrier();
+    uint32_t* v = reinterpret_cast<uint32_t*>(lc);
+    const uint32_t* px = reinterpret_cast<const uint32_t*>(lp);
+    for (uint32_t r = 0; r < nr; ++r) {
+        if (r == 0 || MODE == 0) {
+            noc_async_read_page(page0 + r, sp, lp);
+            noc_async_read_barrier();
+        }
+        for (uint32_t i = 0; i < PP; ++i) splat_cube::pixel(v, px + 10 * i, S);
+    }
+    for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_write(lc + o, sc.get_noc_addr(core, o), CB - o < CHUNK ? CB - o : CHUNK);
+    noc_async_write_barrier();
+}
+#endif

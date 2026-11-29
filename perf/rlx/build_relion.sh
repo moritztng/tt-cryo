@@ -25,7 +25,7 @@ git checkout -q "$REV"
 # relion5-tt-candidates (rlx-bridge): the coarse pass may hand back candidates instead of the dense matrix (used only
 # with TT_RELION_CAND_WINDOW). relion5-particle-arena: --j may exceed the core count. CANDIDATES=0 / ARENA=0 leave them out.
 # relion5-sums-chip (rlx-lsum): storeWeightedSums asks the bridge for wavg's sums as shell sums from a chip
-# (TT_RELION_WAVG=1 at run time, off by default); SUMS_CHIP=0 leaves it out.
+# (TT_RELION_WAVG=<smallest current image size> at run time, 1 = every iteration, off by default); SUMS_CHIP=0 leaves it out.
 # relion5-sums-row (rlx-lsum): the back-projection image row by image row with its terms in double, added straight
 # to the volume (TT_RELION_SPLAT_ROW=1 at run time, off by default; the deferred log is then not used); SUMS_ROW=0
 # leaves it out.
@@ -54,13 +54,30 @@ git checkout -q "$REV"
 # relion5-sums-row, relion5-sums-avx2 and relion5-proj-avx2 are written against the sums code without rlx-wide's
 # three patches and do not apply after them: SUMS_SHARED=1 leaves all three out. relion5-sums-chip and the splat
 # patches (prof, ahead, floor) apply either way.
+# relion5-splat-slab (rlx-late, needs relion5-splat-floor): the deferred splat logs each pixel into the list of its
+# slab of 8 z planes and applies the lists slab by slab; the sort by volume tile is gone (it cost as much as the
+# adds). SPLAT_SLAB=1 puts it in (off by default until graded); it leaves relion5-splat-avx2 out.
+# relion5-cc-coarse (rlx-iter): the coarse cross-correlation kernel of --firstiter_cc shifts the image once per call and
+# takes the norm of a projection once per orientation (the stock loop does both per orientation and translation);
+# CC_COARSE=0 leaves it out, TT_RELION_CC_COARSE=0 at run time takes the stock loop.
+# relion5-cc-ref (rlx-iter, needs relion5-cc-coarse and REF_CACHE=1): that kernel reads the projection of a rotation matrix
+# from relion5-ref-cache's rows, so a rank projects each matrix of the first iteration once, not once per particle;
+# TT_RELION_REF_CACHE=0 at run time turns the rows off.
+# relion5-ref-pruned (rlx-iter, needs relion5-host-threads): the reference transform before each E-step computes only the
+# coefficients RELION keeps, by 1D transforms over the lines that carry data, instead of transforming the zero-padded
+# volume (6 GB of buffers per rank and iteration at box 360); REF_PRUNED=0 leaves it out, TT_RELION_REF_PRUNED=0 at run
+# time takes the padded transform. perf/rlx/iter/ref_transform.cpp compares the two.
+# relion5-iter-clock (rlx-iter): TT_RELION_ITER_CLOCK=1 at run time prints the time each phase of an iteration ends on
+# each rank (perf/rlx/iter/phases.py); always applied, last, silent without the variable.
+# relion5-splat-sse (rlx-late, needs relion5-splat-slab): the eight voxel updates of a splatted pixel as four SSE2
+# rows, the same products added in the same order (bit-equal volume). SPLAT_SSE=1 puts it in (off until graded).
 # relion5-pool-even (rlx-global2): the leader hands out at most what is left of a half set divided by its followers
 # (never under one particle a thread, never over pool x threads), so the last jobs shrink and the followers end
 # together instead of a whole job apart. Left out unless POOL_EVEN=1;
 # TT_RELION_POOL_EVEN=0 at run time gives RELION's jobs. Applies after any of the series.
 # relion5-mpi-block: RELION's own bug, always applied. Without it the final map of a job whose packed sums pass
 # 4 GiB (box 360 at --pad 2) is built from half 1 alone.
-for p in relion5-mpi-block relion5-tt $([ "${CANDIDATES:-1}" = 1 ] && echo relion5-tt-candidates) relion5-coarse-blocking relion5-nonzeroprob relion5-estep-profile relion5-prep relion5-sums-record $([ "${SUMS_SPARSE:-1}" = 1 ] && echo relion5-sums-sparse) $([ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-memory) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-defer) $([ "${SUMS_PREFETCH:-1}" = 1 ] && echo relion5-sums-prefetch) $([ "${PLAN_CACHE:-1}" = 1 ] && echo relion5-plan-cache) $([ "${HOST_THREADS:-1}" = 1 ] && echo relion5-host-threads) $([ "${ARENA:-1}" = 1 ] && echo relion5-particle-arena) $([ "${SUMS_SHARED:-0}" = 1 ] && echo relion5-sums-shared) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && echo relion5-ref-cache) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && [ "${SUMS_Z:-0}" = 1 ] && echo relion5-sums-z) $([ "${SUMS_CHIP:-1}" = 1 ] && echo relion5-sums-chip) $([ "${SUMS_ROW:-1}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && echo relion5-sums-row) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && echo relion5-splat-prof) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && [ "${SPLAT_AHEAD:-1}" = 1 ] && echo relion5-splat-ahead) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && [ "${SPLAT_AHEAD:-1}" = 1 ] && [ "${SPLAT_FLOOR:-1}" = 1 ] && echo relion5-splat-floor) $([ "${SUMS_AVX2:-0}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && echo relion5-sums-avx2) $([ "${SUMS_AVX2:-0}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && [ "${PROJ_AVX2:-0}" = 1 ] && echo relion5-proj-avx2) $([ "${SPLAT_AVX2:-0}" = 1 ] && echo relion5-splat-avx2) $([ "${POOL_EVEN:-0}" = 1 ] && echo relion5-pool-even); do
+for p in relion5-mpi-block relion5-tt $([ "${CANDIDATES:-1}" = 1 ] && echo relion5-tt-candidates) relion5-coarse-blocking relion5-nonzeroprob relion5-estep-profile relion5-prep relion5-sums-record $([ "${SUMS_SPARSE:-1}" = 1 ] && echo relion5-sums-sparse) $([ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-memory) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-defer) $([ "${SUMS_PREFETCH:-1}" = 1 ] && echo relion5-sums-prefetch) $([ "${PLAN_CACHE:-1}" = 1 ] && echo relion5-plan-cache) $([ "${HOST_THREADS:-1}" = 1 ] && echo relion5-host-threads) $([ "${ARENA:-1}" = 1 ] && echo relion5-particle-arena) $([ "${SUMS_SHARED:-0}" = 1 ] && echo relion5-sums-shared) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && echo relion5-ref-cache) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && [ "${SUMS_Z:-0}" = 1 ] && echo relion5-sums-z) $([ "${SUMS_CHIP:-1}" = 1 ] && echo relion5-sums-chip) $([ "${SUMS_ROW:-1}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && echo relion5-sums-row) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && echo relion5-splat-prof) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && [ "${SPLAT_AHEAD:-1}" = 1 ] && echo relion5-splat-ahead) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && [ "${SPLAT_AHEAD:-1}" = 1 ] && [ "${SPLAT_FLOOR:-1}" = 1 ] && echo relion5-splat-floor) $([ "${SUMS_AVX2:-0}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && echo relion5-sums-avx2) $([ "${SUMS_AVX2:-0}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && [ "${PROJ_AVX2:-0}" = 1 ] && echo relion5-proj-avx2) $([ "${SPLAT_AVX2:-0}" = 1 ] && [ "${SPLAT_SLAB:-0}" != 1 ] && echo relion5-splat-avx2) $([ "${SPLAT_SLAB:-0}" = 1 ] && echo relion5-splat-slab) $([ "${SPLAT_SLAB:-0}" = 1 ] && [ "${SPLAT_SSE:-0}" = 1 ] && echo relion5-splat-sse) $([ "${CC_COARSE:-1}" = 1 ] && echo relion5-cc-coarse) $([ "${CC_COARSE:-1}" = 1 ] && [ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && echo relion5-cc-ref) $([ "${REF_PRUNED:-1}" = 1 ] && [ "${HOST_THREADS:-1}" = 1 ] && echo relion5-ref-pruned) relion5-iter-clock $([ "${POOL_EVEN:-0}" = 1 ] && echo relion5-pool-even); do
   git apply "$HERE/$p.patch"
 done
 mkdir -p src/acc/tt build

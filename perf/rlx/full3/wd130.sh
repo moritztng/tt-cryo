@@ -7,6 +7,7 @@
 # AICLK min over the 32 nodes, load1, pose rows against full5's own iteration.
 # D136: a tag that starts with f is a final-iteration arm (--continue from the last optimiser before convergence): it runs
 # to RELION's own exit and keeps its maps.
+# An arm's K=V list may hold TREE=src.<sha>: the arm then runs that tree's tt_relion and run.sh (same RELION build).
 # usage: START=<epoch> END=<epoch> T=src.<sha> [ARMS="tag:it:j:cap[:K=V...] ..."] ./wd130.sh     Lines: runs/full3.status.
 R=$HOME/rlx-full2; E=$HOME/rlx-e2e; S=$R/runs/full3.status; PY=$HOME/fleet/env/bin/python
 : ${START:?} ${END:?}; T=${T:?tree dir under ~/rlx-full2}; K=4
@@ -39,13 +40,14 @@ cd $E/full || exit 2
 arm() {     # arm <tag> <iteration before> <--j> <cap s> [K=V ...]
   local tag=$1 it=$2 j=$3 cap=$4; shift 4
   local o=$R/runs/$tag n=$(printf %03d $((10#$it + 1))) rem=$(( END - 90 - $(date +%s) ))
+  local tr=$T kv; for kv in "$@"; do [ "${kv%%=*}" = TREE ] && tr=${kv#TREE=}; done      # TREE=src.<sha>: this arm runs another tree's code
   stop && { say "$tag: STOP or HANDBACK"; return 1; }
   [ -e $o ] && { say "$tag: exists, skipped"; return 0; }
   [ $rem -lt $cap ] && { say "$tag skipped: ${rem}s left, needs $cap"; return 0; }
   t=0; while [ -n "$(opened)" ]; do t=$((t + 2)); [ $t -gt 90 ] && { say "$tag: chips not closed: $(opened)"; return 1; }; sleep 2; done
   mkdir -p $o
   say "$tag start it$n --j $j [$*] MemAvailable $(avail) GB"
-  env "$@" TT_RELION_PROFILE_FILE=$o/prof setsid timeout -k 30 -s INT $cap $R/$T/perf/rlx/run.sh $o 9 $j \
+  env "$@" PYTHONPATH=$R/$tr:$HOME/fleet/env/lib/python3.10/site-packages TT_RELION_PROFILE_FILE=$o/prof setsid timeout -k 30 -s INT $cap $R/$tr/perf/rlx/run.sh $o 9 $j \
     --continue $R/runs/full5/run_it${it}_optimiser.star --dont_combine_weights_via_disc --pool 12 --o $o/run &
   local p=$!
   ( while kill -0 $p 2>/dev/null; do
