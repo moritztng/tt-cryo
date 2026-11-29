@@ -1,0 +1,2 @@
+{"rows": 832, "K": 26624, "n": 13, "MB": 84, "same_bits": true, "min_ms": {"put_tile": 72.6, "put_rm": 68.3, "tilize_chip": 0.6, "pad_cut": 12.0}, "median_ms": {"put_tile": 73.2, "put_rm": 68.9, "tilize_chip": 0.6, "pad_cut": 12.0}, "load1": "16.38"}
+{"ms_by_threads": {"1": [73.2, 74.2], "2": [85.1], "4": [54.9], "8": [37.6]}, "load1": "9.51"}
