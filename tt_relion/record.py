@@ -6,6 +6,8 @@ perf/rlx/bridge/replay.py feeds a file back into the bridge from the same number
 RELION-called path (batch fill, chip busy share) can be measured in minutes without RELION.
 
 The model volume and the orientation sets recur, so they are written once per process and referenced by key.
+TT_RELION_RECORD_FROM=<n> starts the record at the n-th model a process meets, which is its n-th iteration: a job
+continued into its last iteration runs one ordinary iteration first, and 2 records the last one alone.
 Under a declining backend (nullbase) the gap between a thread's calls includes RELION's own kernel; under a
 handling backend it is RELION's host work alone.
 """
@@ -20,6 +22,8 @@ import numpy as np
 _lock = threading.Lock()
 _files = {}             # directory -> [file, keys already written, calls written]
 _MAX = int(os.environ.get("TT_RELION_RECORD_N", "0"))      # calls per process, 0 = all
+_FROM = int(os.environ.get("TT_RELION_RECORD_FROM", "1"))  # the first model (in the order a process meets them) to record
+_seen = []              # model keys in that order
 
 
 def _key(b):
@@ -42,6 +46,12 @@ def wrap(kind, fn, directory):
 def _write(directory, kind, a, n_mv, t0, t1):
     from .relion import _model_key
     mk = _key(repr(_model_key(a[0])).encode())
+    if _FROM > 1:           # a model is one iteration of one half set: 2 skips the iteration a --continue starts with
+        with _lock:
+            if mk not in _seen:
+                _seen.append(mk)
+            if len(_seen) < _FROM:
+                return
     eul = bytes(a[1])
     ek = _key(eul)
     rec = {"k": kind, "tid": threading.get_ident(), "t0": t0, "t1": t1, "mdl": mk, "eul": ek,
