@@ -980,7 +980,10 @@ _TILE_ROWS = 512
 # TT_RELION_OWN_FORM=<n> (n >= 2): auto-gate d2_own when the union has >= n orientations, >= 2 particles, padded
 # per-particle width On <= 1024 (well inside OCH=4096), and len(batch) * On <= 2 * sum(on) (keeps small-union fine
 # passes on d2 and moves large-union local/final coarse passes to d2_own). Off (0) by default.
+# With TT_RELION_OWN_DIRECT=1 d2_own is one program over the batch's orientations with nothing padded per particle,
+# so any non-zero TT_RELION_OWN_FORM sends every batch of own sets there.
 _OWN_FORM = int(os.environ.get("TT_RELION_OWN_FORM", "0") or "0")
+_OWN_DIRECT = os.environ.get("TT_RELION_OWN_DIRECT", "") not in ("", "0")
 
 
 def _use_own(batch, same):
@@ -988,7 +991,7 @@ def _use_own(batch, same):
         return False
     if max(b["tx"].size for b in batch) > 512:
         return False
-    if _OWN_FORM == 1:
+    if _OWN_FORM == 1 or _OWN_DIRECT:
         return True
     if len(batch) < 2:
         return False

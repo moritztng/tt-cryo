@@ -173,3 +173,30 @@ steady 10 batches: direct dev 11.48 s, digit path 11.53 s. The direct form is co
   proj 13.96 / 13.97 vs 13.52 / 13.51   dev 43.69 / 43.72 vs 43.06 / 43.07   refdig 12.46  prod 10.9  imgdig 4.7
 fine union (18 batches, N 560): dev 20.3-22.8, proj 4.06, refdig 3.65, prod 8.9-11.3, imgdig 3.7
 ahead vs base digests: 1,200 / 1,200 argmin, 1,199 sets, 1,153-1,176 identical minima; base vs base 1,200, 1,198, 1,164
+
+chain10 / chain12, 2026-11-29 01:40-01:57Z, replay of l26 on chips 16 / 17 (replay_fold.jsonl), TT_RELION_OWN_DIRECT=1 TT_RELION_PROJ_AHEAD=1
+CORRECTION of the line above: "not faster" compared 10 batches that held the direct kernel's compiles. Steady, per batch of
+32 particles (On 192, T 9): direct + fold dev 0.445-0.49 s (proj 0.404-0.415), digit path 1.38-1.49 s.
+h26_fold_c   TT_RELION_OWN_FOLD=1, 320 calls vs float64: 320 argmin, 316 sets, coarse max err 0.0011, sig_err 0.0013, AICLK min 1350, load1 9-11
+1,200 calls, steady, ms per particle (split.py; leg a holds compiles of new shapes, leg b is warm), AICLK min 1343-1350, load1 12-15:
+h26_fold_b: batches 33 particles 1040 dev 22.50 s = 21.63 ms/particle
+  fine       b= 18 n=  560 host=1.43 dev=20.90 proj=4.07 refdig=3.85 imgdig=3.58 prod=9.32 read=0.08
+  own-digit  b=  4 n=  128 host=2.99 dev=44.10 proj=13.56 refdig=12.70 imgdig=4.62 prod=11.07 read=0.59
+  own-direct b= 11 n=  352 host=1.76 dev=14.63 proj=12.82 imgdig=1.29 read=0.08
+h26_hostsum_b: batches 33 particles 1040 dev 25.11 s = 24.14 ms/particle
+  fine       b= 18 n=  560 host=1.41 dev=20.48 proj=4.00 refdig=3.77 imgdig=3.55 prod=9.07 read=0.07
+  own-digit  b=  4 n=  128 host=2.93 dev=44.33 proj=13.54 refdig=12.62 imgdig=4.66 prod=11.12 read=0.83
+  own-direct b= 11 n=  352 host=1.69 dev=22.63 proj=12.77 imgdig=1.34 read=8.08
+g26_g4_a: batches 34 particles 1072 dev 25.82 s = 24.09 ms/particle
+  fine       b= 18 n=  560 host=1.76 dev=20.45 proj=4.03 refdig=3.70 imgdig=3.71 prod=8.92 read=0.09
+  own-digit  b=  4 n=  128 host=3.26 dev=45.02 proj=13.73 refdig=13.21 imgdig=4.63 prod=11.10 read=0.55
+  own-direct b= 12 n=  384 host=1.87 dev=22.41 proj=12.91 imgdig=1.29 read=7.74
+g26_g4_b: batches 33 particles 1040 dev 25.28 s = 24.31 ms/particle
+  fine       b= 18 n=  560 host=1.65 dev=20.45 proj=4.04 refdig=3.72 imgdig=3.49 prod=9.11 read=0.09
+  own-digit  b=  4 n=  128 host=2.91 dev=44.57 proj=13.74 refdig=12.62 imgdig=4.95 prod=11.06 read=0.53
+  own-direct b= 11 n=  352 host=1.89 dev=23.08 proj=12.92 imgdig=1.35 read=8.36
+own form per particle: digit path 44.1, direct with the host adding the lanes 22.6 (read 8.1), direct + fold 14.6 (3.0x).
+The 4 "own-digit" batches of 15 in a direct run held a particle with more than 16 translations and fell back as a whole.
+g26_g4 (image pages read once per 4 orientations, host sum): proj 12.91 / 12.92 against 12.77 ungrouped. The image reads
+are not the cost; the grouped read is dropped. G = 8 kills the device server at program build (L1).
+chain11 (probes without the image reads / the arithmetic) got no chip (lease held) and is not needed after g26_g4.

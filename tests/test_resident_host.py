@@ -7,7 +7,8 @@ import numpy as np
 
 sys.modules.setdefault("ttnn", types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object))
 for m in ("tt_relion.oz_fused", "tt_relion.proj_lerp"):
-    sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None))
+    sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None,
+                                                    T_MAX=16))
 from tt_relion.resident import Resident  # noqa: E402
 
 
@@ -259,6 +260,77 @@ def test_own_form_scores_each_particle_on_its_own_set():
             pr, pi = proj(eul[e0[i]:e0[i + 1]].astype(np.float64), np.arange(P))
             ph = tx[r0[i]:r0[i + 1], None].astype(np.float64) * x + ty[r0[i]:r0[i + 1], None].astype(np.float64) * y
             sx = (xr[i] + 1j * xi[i]) * np.exp(1j * ph)                                 # [T, P]
+            d = (w[i] * np.abs(sx[:, None] - (pr + 1j * pi)[None]) ** 2).sum(-1)        # [T, on]
+            assert got[i].shape == d.shape
+            assert np.abs(got[i] - d).max() < 2e-6 * np.abs(d).max(), (N, i, np.abs(got[i] - d).max())
+
+
+def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(monkeypatch):
+    """The direct d2_own on a stand-in kernel (float64, the fold's output words): every particle's block is the sum
+    w |P - S X|^2 over its own orientations and translations, with set sizes that differ by 30x, more translations
+    than a program takes, and a memory budget that cuts the batch into several programs."""
+    import torch
+
+    import tt_relion.resident as rs
+
+    class T:
+        def __init__(self, a):
+            self.a, self.shape = a, a.shape
+    tt = rs.ttnn
+    monkeypatch.setattr(tt, "float32", "f", raising=False)
+    monkeypatch.setattr(tt, "from_torch", lambda t, **k: T(t.numpy().astype(np.float64)), raising=False)
+    monkeypatch.setattr(tt, "to_torch", lambda x: torch.from_numpy(np.ascontiguousarray(x.a)), raising=False)
+    monkeypatch.setattr(tt, "deallocate", lambda x: None, raising=False)
+    monkeypatch.setattr(tt, "synchronize_device", lambda d: None, raising=False)
+    monkeypatch.setattr(rs, "OWN_DIRECT", 1)
+    monkeypatch.setattr(rs, "OWN_FOLD", 1)
+    P, programs = 1500, []
+
+    def proj(e, pix):
+        ph = e[:, 0:1] * (pix + 1) * 0.37 + e[:, 4:5] * 1.3
+        amp = 1.0 / (1.0 + 0.05 * pix)
+        return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
+
+    def proj_rot(tab, pix, rot, geom, img, T, fold):
+        NC = pix.a.shape[0] // 2
+        e = np.zeros((len(rot.a), 9))
+        e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
+        ref = np.zeros((2, len(e), NC * 1024))
+        ref[0, :, :P], ref[1, :, :P] = proj(e, np.arange(P))
+        im = img.a.reshape(-1, NC, 2 * T + 1, 1024)
+        part = rot.a[:, 6].astype(int)
+        assert fold and part.max() == len(im) - 1 and (np.diff(part) >= 0).all()
+        programs.append(len(im))
+        gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
+        a = im[part, :, 1:].reshape(len(e), NC, T, 2, 1024)
+        d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
+        u = np.zeros((len(e), 64), np.int64)
+        units = np.round(d2 * 2.0 ** 40).astype(np.int64)
+        u[:, 0:2 * T:2], u[:, 1:2 * T:2] = units & 0xffffffff, units >> 32
+        return T_(u)
+    T_ = T
+    monkeypatch.setattr(rs, "proj_rot", proj_rot)
+    rng = np.random.default_rng(9)
+    x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
+    for N, free in ((6, 1 << 40), (6, 2 * 2 * 33 * 4096 * 2), (1, 1 << 40)):
+        r = Resident(None)
+        r.free, r.pf, r.geom, r.tab = free, 2, None, None
+        r.set_pixels("k", x, y)
+        on = np.array([8, 240, 31, 64, 9, 100])[:N]
+        nt = np.array([4, 21, 16, 1, 40, 8])[:N]
+        eul = rng.uniform(-1, 1, (int(on.sum()), 9)).astype(np.float32)
+        xr, xi = rng.standard_normal((2, N, P)).astype(np.float32)
+        w = rng.uniform(0.5, 2, (N, P)).astype(np.float32)
+        pn = np.repeat(np.arange(N), nt)
+        tx, ty = (rng.uniform(-0.2, 0.2, (2, len(pn)))).astype(np.float32)
+        programs.clear()
+        got = r.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y)
+        assert programs == ([1] if N == 1 else [6, 2, 1] if free == 1 << 40 else [2, 2, 2, 2, 1])
+        e0, r0 = np.concatenate([[0], np.cumsum(on)]), np.concatenate([[0], np.cumsum(nt)])
+        for i in range(N):
+            pr, pi = proj(eul[e0[i]:e0[i + 1]].astype(np.float64), np.arange(P))
+            ph = tx[r0[i]:r0[i + 1], None].astype(np.float64) * x + ty[r0[i]:r0[i + 1], None].astype(np.float64) * y
+            sx = (xr[i] + 1j * xi[i]) * np.exp(1j * ph)
             d = (w[i] * np.abs(sx[:, None] - (pr + 1j * pi)[None]) ** 2).sum(-1)        # [T, on]
             assert got[i].shape == d.shape
             assert np.abs(got[i] - d).max() < 2e-6 * np.abs(d).max(), (N, i, np.abs(got[i] - d).max())

@@ -1,0 +1,5 @@
+it P pass form batches N/b R/b O/b rows_fill wall_s/b chip_ms/particle host proj refdig imgdig prod read other slept share_of_chip_s fixed_ms/b ms/more_particle
+26 26341 coarse own 411 31.8 286 5652 0.28 0.707 22.2 2.5 12.8 0.0 0.9 0.0 0.1 6.0 10.5 0.526 4421 -116.7
+26 26341 coarse union 14 2.9 26 519 0.05 0.155 53.0 4.4 18.7 5.1 9.4 12.2 2.5 0.6 2.2 0.004 264 -37.0
+26 26341 fine union 423 31.1 259 899 0.51 0.615 19.8 1.9 3.2 3.0 3.8 7.7 0.1 0.1 6.8 0.470 251 11.7
+26 all: span_s 74.5 batches 848 chip_s 553 busy_share 0.927 particles 13124 chip_ms/particle 42.1 (busy) 45.4 (wall)

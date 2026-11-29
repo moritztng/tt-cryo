@@ -36,9 +36,9 @@ TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host th
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
 # TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
-# that phase has taken at the same shapes. A wait on the device keeps one host thread busy for as long as it lasts;
-# a sleep does not, and the cores go to RELION's threads. Default 0.85 (0 turns it off). Below 1 the sleep ends before
-# the chip does unless a phase got faster than it has ever been.
+# that phase has taken at the same shapes (the first run aside: it holds the program build). A wait on the device
+# keeps one host thread busy for as long as it lasts; a sleep does not, and the cores go to RELION's threads. Default
+# 0.85 (0 turns it off). Below 1 the sleep ends before the chip does unless a phase got faster than it has ever been.
 SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
@@ -46,7 +46,8 @@ SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # the wall. Narrower units give every core several (with TT_RELION_OZ_ZIG balanced), at more B fetches per product.
 OWN_NB = int(os.environ.get("TT_RELION_OWN_NB", "0"))
 # 1: d2_own forms sum w |ref - img|^2 directly in float32 on the core that projects (proj_rot with img), with no digit
-# product. A program takes T_MAX translations per particle; a particle with more takes another pass.
+# product: one program for all orientations of a batch. It takes T_MAX translations per particle; a particle with more
+# takes another pass.
 OWN_DIRECT = int(os.environ.get("TT_RELION_OWN_DIRECT", "0"))
 # 1: the chip adds the direct form's 1,024 lane sums itself (exactly, in the writer) and 256 B per orientation come
 # back. 0: the lane sums come back, 4 KB per (orientation, translation), and are added here.
@@ -146,14 +147,15 @@ class Resident:
         self.c = dict(host_s=0.0, dev_s=0.0, proj_s=0.0, refdig_s=0.0, imgdig_s=0.0, prod_s=0.0, read_s=0.0,
                       px_oz_s=0.0, px_comb_s=0.0, pn_oz_s=0.0, pn_comb_s=0.0, p_asm_s=0.0,
                       batches=0, rows=0, rows_padded=0, slept_s=0.0)
-        self.pred = {}          # (phase, shapes) -> its shortest wall so far (TT_RELION_SYNC_SLEEP)
+        self.pred = {}          # (phase, shapes) -> its shortest wall after the first run (TT_RELION_SYNC_SLEEP)
 
-    def _mark(self, name, t0, key=None):
+    def _mark(self, name, t0, key=None, per=1):
         """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
-        device time, for TT_RELION_SYNC_SLEEP."""
+        device time, for TT_RELION_SYNC_SLEEP. per: a size the phase's time grows with and the key leaves out (the
+        orientations of a batch, a new number every time); the prediction is then the shortest time per unit."""
         if SYNC_SLEEP > 0 and key is not None:
             key = (name,) + tuple(key)
-            d = t0 + SYNC_SLEEP * self.pred.get(key, 0.0) - time.time()
+            d = t0 + SYNC_SLEEP * (self.pred.get(key) or 0.0) * per - time.time()
             if d > 0.003:
                 time.sleep(d)
                 self.c["slept_s"] += d
@@ -161,7 +163,9 @@ class Resident:
         t1 = time.time()
         self.c[name] += t1 - t0
         if SYNC_SLEEP > 0 and key is not None:
-            self.pred[key] = min(self.pred.get(key, 1e9), t1 - t0)
+            # A shape's first run holds its program build, so it predicts nothing: seeded with the build's seconds,
+            # the sleeps after it would overshoot and come down by only 1 - SYNC_SLEEP a batch.
+            self.pred[key] = min(self.pred[key] or 1e9, (t1 - t0) / per) if key in self.pred else None
         return t1
 
     def _sub(self, name, t0):
@@ -537,17 +541,16 @@ class Resident:
         return A, e, ea
 
     def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0):
-        """d2_own as one pass per program: the core that projects an orientation also takes its squared differences.
+        """d2_own as one program for the whole batch: the core that projects an orientation also takes its squared
+        differences.
 
         The expanded form needs two exact products because the norm and the cross term cancel to a part in 1e7.
         sum w |ref - S_t X|^2 itself is a sum of positive float32 terms: with g = sqrt(w) the core forms
         d = g ref - (g S_t X) per chunk and adds d_re^2 + d_im^2 into 1,024 lane sums per (orientation, translation).
-        The lane sums come back and are added in float64 here. No projection, digit plane or product reaches DRAM.
+        No projection, digit plane or product reaches DRAM. The program takes the particles' orientations as one
+        list, each naming its particle, so a particle costs its own set and no padding to the largest of the batch.
         """
         N = len(xr)
-        On = -(-int(on.max()) // 32) * 32
-        qmax = max(1, OCH // On)
-        qmax = min(32, 1 << (qmax.bit_length() - 1))
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
         g = np.sqrt(w.astype(np.float64))
         A, G, _ = self._operands(xr, xi, g, tx, ty, pn, x, y, sel=np.arange(N))       # g S_t X [R, K], g [N, K]
@@ -558,36 +561,37 @@ class Resident:
         for s0 in range(0, int(nt.max()), T_MAX):       # translations s0 .. s0 + T of the particles that have them
             sel = np.flatnonzero(nt > s0)
             T = min(int(nt[sel].max()) - s0, T_MAX)
+            page = self.NC * (2 * T + 1) * 4096         # a particle's image tiles
+            qmax = max(1, min(self.free // 2, 1 << 28) // page)
             for p0 in range(0, len(sel), qmax):
                 ids = sel[p0:p0 + qmax]
-                q = 1 << (len(ids) - 1).bit_length()    # the last program of a pass is padded with its first particle
-                rot = np.zeros((q, On, 8), np.float32)
-                img = np.zeros((q, self.NC, 2 * T + 1, 1024), np.float32)
-                for j, i in enumerate(np.concatenate([ids, np.full(q - len(ids), ids[0])])):
-                    e = eul[e0[i]:e0[i + 1]]
-                    rot[j, :len(e), :6] = e[:, [0, 1, 3, 4, 6, 7]] * self.pf
-                    rot[j, len(e):] = rot[j, 0]
+                oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
+                rot = np.zeros((len(oi), 8), np.float32)
+                rot[:, :6] = eul[oi][:, [0, 1, 3, 4, 6, 7]] * self.pf
+                rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
+                img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
+                for j, i in enumerate(ids):
                     img[j, :, 0] = G[i, :, 0]
                     a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]                  # [<= T, NC, 2, 1024]
                     img[j, :, 1:1 + 2 * len(a)] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), 1024)
                 t0 = self._mark("host_s", t0)
-                t_rot = self._put(rot.reshape(q * On, 8), ttnn.ROW_MAJOR_LAYOUT)
+                t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
                 t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
                 t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
-                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, On=On, T=T, fold=bool(OWN_FOLD))
-                t0 = self._mark("proj_s", t0, ("own_direct", q, On, T, self.NC))
+                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD))
+                t0 = self._mark("proj_s", t0, ("own_direct", T, self.NC), len(oi))
                 if OWN_FOLD:
-                    u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(q * On, 64) & 0xffffffff
+                    u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), 64) & 0xffffffff
                     assert not u[:, 63].any(), "a lane sum outside the range of the chip's fold"
-                    v = ((u[:, 1:2 * T:2] * 4294967296.0 + u[:, 0:2 * T:2]) * 2.0 ** -40).reshape(q, On, T)
+                    v = (u[:, 1:2 * T:2] * 4294967296.0 + u[:, 0:2 * T:2]) * 2.0 ** -40
                 else:
-                    v = ttnn.to_torch(D).double().numpy().reshape(q, On, T, 1024).sum(-1)
+                    v = ttnn.to_torch(D).double().numpy().reshape(len(oi), T, 1024).sum(-1)
                 for t in (D, t_img, t_rot):
                     ttnn.deallocate(t)
                 t0 = self._mark("read_s", t0)
-                for j, i in enumerate(ids):
+                for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):          # [on_i, T] each
                     k = min(int(nt[i]) - s0, T)
-                    out[i][s0:s0 + k] = v[j, :on[i], :k].T
+                    out[i][s0:s0 + k] = vi[:, :k].T
             c["rows_padded"] += len(sel) * T
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
