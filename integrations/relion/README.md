@@ -110,6 +110,21 @@ the final map is the same to the last digit (4.033896 Å post-processed).
 cd relion && git apply /path/to/relion5-coarse-blocking.patch /path/to/relion5-nonzeroprob.patch
 ```
 
+## A RELION bug that halves the final map of a large CPU job
+
+`relion5-mpi-block.patch` changes two constants in `src/mpi.cpp`. A CPU build (`-DALTCPU=ON`) sends large MPI
+messages in blocks of 4 GiB and passes the block's byte count to `MPI_Send` as an `int`, which makes it 0. In the
+last iteration of an auto-refine run with `--dont_combine_weights_via_disc` the second half's sums go to the
+first in one such message, so once they pass 4 GiB (box 360 at `--pad 2` is 4.23 GiB) `run_class001.mrc` is
+reconstructed from half 1 alone. The half maps, the resolution and `relion_postprocess` are not affected. The patch
+caps the block at 1 GiB; `MAX_MPI_P2P_BLOCK=1073741824` in the environment does the same for an unpatched binary.
+`perf/rlx/build_relion.sh` always applies it.
+
+The check is a 300-particle auto-refine on the CPU (`results/e2e_full/join_repro.sh`, 10 minutes an arm, graded by
+`gate4.py` beside it). At the 30th shell the final map correlates 0.64 with half 1 and 0.02 with half 2 on an
+unpatched binary at 3 and at 5 ranks, and 0.46 and 0.42 with the block capped; the half maps are the same in all
+three (`join_repro.out`).
+
 ## Particle preparation
 
 Before RELION scores a particle it shifts and normalises the image, applies the soft mask, takes the Fourier
@@ -151,7 +166,8 @@ cut it without changing what is summed:
 - `relion5-sums-defer.patch` (needs `relion5-sums-memory.patch`): the back-projection appends its pixels to a log
   and applies the log in batches sorted by region of the volume. The adds reach a voxel in another order, so half
   maps agree to rounding (relative L2 3e-8, the same as two runs of unpatched RELION with more than one thread)
-  and poses are identical. It takes about 200 MB per rank.
+  and poses are identical. Up to eight threads apply a batch each at the same time, each holding the slab of z
+  planes it writes, so one rank's splat is not limited to one core. It takes about 100 MB per rank and applying thread.
 - `relion5-sums-shared.patch` (opt-in, `SUMS_SHARED=1` at build; needs the whole default series): in a search
   without orientation priors all particles share one grid of rotation matrices and the splat is linear, so the
   back-projection adds each (particle, orientation) image to a row per matrix and splats each row once when the
@@ -192,6 +208,7 @@ step costs 0.16 ms of CPU per particle on the dev cell where it cost 2.0 ms.
 |---|---|
 | `TT_RELION_SPLAT_DEFER=0` | RELION's direct splat instead of the log |
 | `TT_RELION_SPLAT_BATCH=<pixels>` | pixels that wait in the log before a batch is applied (default 4,194,304) |
+| `TT_RELION_SPLAT_FLUSHERS=<n>` | threads that may apply a batch at the same time (default 8; 1 = one after another) |
 | `TT_RELION_PLAN_CACHE=0` | build the orientation list for every particle, as RELION does |
 | `TT_RELION_PLAN_CACHE=2` | build every reused list again and stop if it is not the same bits |
 

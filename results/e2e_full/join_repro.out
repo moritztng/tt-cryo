@@ -1,0 +1,24 @@
+n5 rc=0 2026-11-28T23:23:07Z
+n3 rc=0 2026-11-28T23:31:51Z
+done 2026-11-28T23:32:20Z
+fix3 rc=0 2026-11-28T23:39:43Z
+done fix 2026-11-28T23:39:56Z
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 9:33.47
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 8:44.12
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 7:06.20
+Using Point-to-Point MPI Blocksize = 4294967296 bytes
+Using Collective MPI Blocksize     = 67108864 bytes
+Using Point-to-Point MPI Blocksize = 1073741824 bytes
+Using Collective MPI Blocksize     = 67108864 bytes
+joinrepro/n5 s30: c1 0.6427 c2 0.0198 h12 0.0096 cs 0.4363 ideal_c1 0.7105 | s60: c1 0.4924 c2 -0.0015 h12 -0.0086 cs 0.3403 ideal_c1 0.7041 | s120: c1 0.4984 c2 -0.0038 h12 -0.0034 cs 0.3570 ideal_c1 0.7059 | s179: c1 0.4249 c2 0.0000 h12 0.0013 cs 0.3117 ideal_c1 0.7075 |
+   fit c = a*h1 + b*h2: s30 a 0.076 b 0.001 s60 a 0.018 b 0.000 s120 a 0.021 b -0.000 s179 a 0.017 b -0.000
+   residual rms / map rms by radius (px): r10 nan/32.764 r40 nan/23.157 r80 nan/17.744 r120 nan/5.579 r134 nan/4.288 r150 nan/3.261 r170 nan/2.813 r200 nan/0.184 r250 nan/0.214
+   residual energy fraction total nan, inside r<134 nan of residual
+joinrepro/n3 s30: c1 0.6427 c2 0.0198 h12 0.0096 cs 0.4363 ideal_c1 0.7105 | s60: c1 0.4924 c2 -0.0015 h12 -0.0086 cs 0.3403 ideal_c1 0.7041 | s120: c1 0.4984 c2 -0.0038 h12 -0.0034 cs 0.3570 ideal_c1 0.7059 | s179: c1 0.4249 c2 0.0000 h12 0.0013 cs 0.3117 ideal_c1 0.7075 |
+   fit c = a*h1 + b*h2: s30 a 0.076 b 0.001 s60 a 0.018 b 0.000 s120 a 0.021 b -0.000 s179 a 0.017 b -0.000
+   residual rms / map rms by radius (px): r10 nan/32.764 r40 nan/23.157 r80 nan/17.744 r120 nan/5.579 r134 nan/4.288 r150 nan/3.261 r170 nan/2.813 r200 nan/0.184 r250 nan/0.214
+   residual energy fraction total nan, inside r<134 nan of residual
+joinrepro/fix3 s30: c1 0.4608 c2 0.4232 h12 0.0096 cs 0.6190 ideal_c1 0.7105 | s60: c1 0.3446 c2 0.3265 h12 -0.0086 cs 0.4761 ideal_c1 0.7041 | s120: c1 0.3520 c2 0.3397 h12 -0.0034 cs 0.4900 ideal_c1 0.7059 | s179: c1 0.3092 c2 0.2680 h12 0.0013 cs 0.4087 ideal_c1 0.7075 |
+   fit c = a*h1 + b*h2: s30 a 0.044 b 0.036 s60 a 0.010 b 0.009 s120 a 0.011 b 0.011 s179 a 0.010 b 0.009
+   residual rms / map rms by radius (px): r10 1.366/31.808 r40 1.641/23.091 r80 1.485/17.649 r120 1.245/5.273 r134 1.203/4.008 r150 1.184/2.885 r170 1.178/2.462 r200 0.235/0.183 r250 0.142/0.213
+   residual energy fraction total 0.0258, inside r<134 0.4422 of residual

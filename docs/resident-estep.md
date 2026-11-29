@@ -149,9 +149,10 @@ One iteration of the 13,156-particle dev cell through RELION on 8 chips, against
 Two CPU runs of the same iteration that differ only in the random seed read 1.2e-3 to 1.4e-3 on the same scale, so
 the chip path sits five to seven orders of magnitude inside the variation RELION has by itself.
 
-The gate for a whole refinement is `perf/rlx/fsc.py REF.mrc X.mrc --floor SEED.mrc`: the map against the CPU
-reference, shell by shell, beside the reference against a second CPU run with another seed. It passes when no shell
-up to the seed pair's own resolution is more than 0.02 under the pair.
+The gate for a whole refinement is `perf/rlx/fsc.py REF.mrc X.mrc --floor SEED.mrc [SEED2.mrc ...] --res=<A>`: the
+map against the reference, shell by shell, beside the reference and the same job run with other seeds. It passes when
+no shell up to the reported resolution is more than 0.02 under the lowest seed pair. Without `--res` it grades up to
+the shell where the seed pairs drop under 0.143.
 
 ### Pixels RELION weights with zero
 
@@ -272,3 +273,48 @@ more), and the same eight chips as four ranks with two chips and `--j 80` each t
 
 `TT_RELION_NORM_DIGITS=<n>` gives the norm product alone more digits than the cross product. Off by default: with
 the balance fix the norm term needs none.
+
+## The full job, measured
+
+EMPIAR-10028, 105,247 particles, box 360, auto-refine with split halves on one Galaxy: 32 Blackhole chips as 9 MPI
+ranks (8 followers with 4 chips and `--j 160` each), `--pool 12`, settings as in `results/e2e_full/full4.status`.
+The reference is the same job on one A100 with RELION's CUDA build, seeds 0, 1 and 2.
+
+| | Galaxy, 32 chips | one A100, seed 0 |
+|---|---|---|
+| iterations to convergence | 34 | 28 |
+| wall | 10,831 s | 8,180 s |
+| E-steps | 9,633 s | |
+| resolution, unmasked | 3.9541 A | 3.9541 A |
+| resolution, masked postprocess | 3.2376 A | 3.2376 A (seeds 1, 2: 3.2595 A) |
+
+The Galaxy is slower than one A100 today: 0.76x. This is unfinished work, not a ceiling of the chips. 42 % of the
+E-step time is the nine local-search iterations at 0.23 degrees (435 to 492 s each, where the A100 takes about 400 s
+and needs two of them), the last iteration at full image size takes 1,180 s against 711 s, and the second iteration
+takes 815 s against 312 s because RELION's host threads cannot feed 32 chips fast enough there (chips busy 58 % of
+that E-step). The job ran in two legs with a restart at iteration 25; the 10,831 s is the sum of both. AICLK was
+1337 MHz or more in all 314,560 samples across the 32 chips during both legs, host load up to 170, no batch declined
+and none fell back to the CPU.
+
+Accuracy against the three GPU seeds (same mask, made once from the seed-0 map, B-factor automatic):
+
+- Masked resolution 3.2376 A, inside the band the seeds allow (3.2266 to 3.2704 A).
+- Map against GPU seed 0, every shell to 3.24 A, beside the lowest of the three GPU seed pairs
+  (`results/e2e_full/tt_full4_L3_fscgate.out`): the combined map is never more than 0.0004 under the seeds (lowest
+  FSC 0.8095), and both half maps are at or above the seeds on every shell.
+
+The combined map in that grade comes from a rerun of the end of the job (`full4_L3`, from iteration 33) with the MPI
+block fix in `integrations/relion/README.md`. Without it a CPU build of RELION, stock included, writes a final map
+made of half 1 alone at this box size, which failed the same gate by 0.09 at 4.23 A while the half maps and the
+resolution passed. RELION does not test convergence in the first iteration after a restart, so the rerun did one more
+local iteration before its last one: 1,793 s for the two (526 s and 1,205 s E-steps, AICLK 1343 MHz or more from the
+first batch to the last). Counting the legs that produced the graded map, the job took 11,413 s.
+
+The same fix checked against CPU RELION on the 13,156-particle dev cell (`results/e2e_full/dr2fix.status`): both
+arms continue from the same iteration 33, CPU RELION with the block fix and the Galaxy path on 8 chips. Both end at
+6.7 A and both combined maps are 0.432 x half 1 + 0.432 x half 2. The Galaxy map against the CPU map correlates at
+0.999981 (half maps 0.99596 and 0.99594), lowest FSC on any shell to 6.7 A 0.9996. AICLK was 1343 MHz or more from
+the first batch to the last, host load 22 to 36. The CPU seed pair recorded earlier for this cell was written by the
+unfixed binary, so its combined maps are half 1 alone and only its half maps serve as a floor: both arms' half maps
+pass it, and both combined maps sit 0.09 under it at 6.99 A, the CPU arm and the Galaxy arm within 0.0002 of each
+other.

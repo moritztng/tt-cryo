@@ -2,11 +2,12 @@ diff --git a/src/acc/acc_backprojector.h b/src/acc/acc_backprojector.h
 index f96a5273..4de140e8 100644
 --- a/src/acc/acc_backprojector.h
 +++ b/src/acc/acc_backprojector.h
-@@ -33,6 +33,27 @@ static inline void *allocHugePages(size_t bytes)
+@@ -33,6 +33,37 @@
  #  include <tbb/spin_mutex.h>
  #endif
  
 +#ifdef ALTCPU
++#include <condition_variable>
 +#include <mutex>
 +#include <vector>
 +// Deferred splat. A slice pixel lands in 8 voxels of a volume far larger than the caches, so splatting a
@@ -14,23 +15,32 @@ index f96a5273..4de140e8 100644
 +// folded to xp >= 0) to a log, and once enough pixels are waiting the log is sorted by the volume tile it lands
 +// in (z plane, band of 32 rows) and applied tile by tile: the adds then hit a tile that sits in L2 and the
 +// volume is streamed once per batch. The sums are the same adds in another order per voxel.
-+// TT_RELION_SPLAT_DEFER=0 keeps RELION's direct splat; TT_RELION_SPLAT_BATCH is the batch in pixels.
++// TT_RELION_SPLAT_DEFER=0 keeps RELION's direct splat; TT_RELION_SPLAT_BATCH is the batch in pixels,
++// TT_RELION_SPLAT_FLUSHERS how many threads may apply a batch at once (8).
 +struct AccSplatPixel { XFLOAT xp, yp, zp, real, imag, weight; };
 +struct AccSplatLog
 +{
-+	std::mutex lists, flushing;
++	// Up to `flushers` threads apply a batch each at the same time. A pixel adds to z planes z and z + 1, so the
++	// volume is locked in slabs of SLAB planes: a flusher holds the slab it applies and the next one, walks up
++	// through the volume, and the flushers follow each other two slabs apart.
++	enum { SLAB = 8 };
++	struct Work { std::vector<AccSplatPixel> sorted; std::vector<unsigned> start; };
++	std::mutex lists, *slabs;
++	std::condition_variable slot;                       // a flusher is done
 +	std::vector<std::vector<AccSplatPixel> > pending, spare;
++	std::vector<Work *> work;                           // sort buffers no flusher holds
 +	size_t pending_pixels, batch_pixels;
-+	std::vector<AccSplatPixel> sorted;
-+	std::vector<unsigned> start;
-+	AccSplatLog(): pending_pixels(0), batch_pixels(4u << 20) {}
++	int flushing, flushers;
++	AccSplatLog(int mdl_z): slabs(new std::mutex[mdl_z / SLAB + 2]), pending_pixels(0), batch_pixels(4u << 20),
++		flushing(0), flushers(8) {}
++	~AccSplatLog() { delete [] slabs; for (size_t i = 0; i < work.size(); i++) delete work[i]; }
 +};
 +#endif
 +
  class AccBackprojector
  {
  
-@@ -45,6 +66,10 @@ public:
+@@ -45,6 +76,10 @@
  
  #ifdef ALTCPU
  	tbb::spin_mutex *mutexes;
@@ -41,7 +51,7 @@ index f96a5273..4de140e8 100644
  #endif
  
  	size_t allocaton_size;
-@@ -67,7 +92,7 @@ public:
+@@ -67,7 +102,7 @@
  				d_mdlReal(NULL), d_mdlImag(NULL), d_mdlWeight(NULL),
  				stream(0)
  #ifdef ALTCPU
@@ -54,24 +64,26 @@ diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
 index 67e78850..f25c2ede 100644
 --- a/src/acc/acc_backprojector_impl.h
 +++ b/src/acc/acc_backprojector_impl.h
-@@ -59,6 +59,16 @@ size_t AccBackprojector::setMdlDim(
+@@ -59,6 +59,18 @@
  		d_mdlWeight = d_mdlReal + 2;
  
          mutexes = new tbb::spin_mutex[mdlZ*mdlY];
 +		{
 +			const char *e = getenv("TT_RELION_SPLAT_DEFER"), *b = getenv("TT_RELION_SPLAT_BATCH");
++			const char *nf = getenv("TT_RELION_SPLAT_FLUSHERS");
 +			const size_t vol_bytes = (size_t)mdlXYZ * sizeof(XFLOAT) * 3;
 +			const bool force_on = (e && e[0] == '1');
 +			const bool force_off = (e && e[0] == '0');
 +			// Defer only when the volume exceeds L3 (> 80 MB): small early-iteration volumes (e.g. it002 at 58 MB)
 +			// hit L3 directly in parallel instead of serialising --j threads behind one flusher.
-+			splat = (mdlZ > 1 && !force_off && (force_on || vol_bytes > (80u << 20))) ? new AccSplatLog : NULL;
++			splat = (mdlZ > 1 && !force_off && (force_on || vol_bytes > (80u << 20))) ? new AccSplatLog(mdlZ) : NULL;
 +			if (splat && b && atol(b) > 0) splat->batch_pixels = atol(b);
++			if (splat && nf && atoi(nf) > 0) splat->flushers = atoi(nf);
 +		}
  #endif
  
  		allocaton_size = mdlXYZ * sizeof(XFLOAT) * 3;
-@@ -67,6 +77,141 @@ size_t AccBackprojector::setMdlDim(
+@@ -67,6 +79,161 @@
  	return allocaton_size;
  }
  
@@ -104,16 +116,23 @@ index 67e78850..f25c2ede 100644
 +		splat->pending.back().swap(log);
 +		waiting = splat->pending_pixels;
 +	}
-+	// One thread applies at a time and the others keep appending. If they outrun it, a thread that finds two
-+	// batches waiting queues behind the one applying, so the log stays bounded.
++	// A thread that fills a batch applies one if a flusher slot is free, and the others keep appending. If they
++	// outrun the flushers, a thread that finds two batches waiting queues for a slot, so the log stays bounded.
 +	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 2 * splat->batch_pixels);
 +}
 +
 +void AccBackprojector::splatFlush(bool wait, bool tail)
 +{
 +	if (!splat) return;
-+	std::unique_lock<std::mutex> f(splat->flushing, std::defer_lock);
-+	if (wait) f.lock(); else if (!f.try_lock()) return;      // another thread is applying: it or the next batch takes these
++	AccSplatLog::Work *w = NULL;
++	{
++		std::unique_lock<std::mutex> l(splat->lists);
++		if (!wait && splat->flushing >= splat->flushers) return;     // every slot is applying: the next batch takes these
++		while (splat->flushing >= splat->flushers) splat->slot.wait(l);
++		splat->flushing++;
++		if (!splat->work.empty()) { w = splat->work.back(); splat->work.pop_back(); }
++	}
++	if (!w) w = new AccSplatLog::Work;
 +	// a flush inside a kernel call is counted in RELION's "backproject" region; the one before a read is not
 +	static const char *region = "splat_flush_tail";
 +	if (tail) TTProf::tic(region);
@@ -124,7 +143,7 @@ index 67e78850..f25c2ede 100644
 +		{
 +			std::lock_guard<std::mutex> l(splat->lists);
 +			if (!tail && splat->pending_pixels < splat->batch_pixels) break;
-+			// Pop at most one batch (~batch_pixels) per pass so splat->sorted stays bounded (~100 MB).
++			// Pop at most one batch (~batch_pixels) per pass so a flusher's sorted copy stays bounded (~100 MB).
 +			while (!splat->pending.empty() && (n == 0 || n + splat->pending.back().size() <= splat->batch_pixels))
 +			{
 +				size_t sz = splat->pending.back().size();
@@ -138,59 +157,67 @@ index 67e78850..f25c2ede 100644
 +		if (n == 0) break;
 +		// stable counting sort by tile = (lower z plane, band of 32 rows of the lower y)
 +		const int BAND = 32, bands = (mdlY + BAND - 1) / BAND;
-+		std::vector<unsigned> &start = splat->start;
++		std::vector<unsigned> &start = w->start;
 +		start.assign((size_t)mdlZ * bands + 1, 0);
 +		#define TT_SPLAT_TILE(p) ((size_t)((int)floorf((p).zp) - mdlInitZ) * bands + ((int)floorf((p).yp) - mdlInitY) / BAND)
 +		for (size_t i = 0; i < batch.size(); i++)
 +			for (size_t k = 0; k < batch[i].size(); k++) start[TT_SPLAT_TILE(batch[i][k]) + 1]++;
 +		for (size_t t = 0; t + 1 < start.size(); t++) start[t + 1] += start[t];
-+		if (splat->sorted.size() < n) splat->sorted.resize(n);
-+		AccSplatPixel *sorted = &splat->sorted[0];
++		if (w->sorted.size() < n) w->sorted.resize(n);
++		AccSplatPixel *sorted = &w->sorted[0];
 +		for (size_t i = 0; i < batch.size(); i++)
 +			for (size_t k = 0; k < batch[i].size(); k++) sorted[start[TT_SPLAT_TILE(batch[i][k])]++] = batch[i][k];
 +		#undef TT_SPLAT_TILE
 +
-+		// the splat of CpuKernels::backprojectRef3D, same weights and products; only this thread writes the volume
++		// the splat of CpuKernels::backprojectRef3D, same weights and products. After the sort start[t] is the end of
++		// tile t, so a slab of z planes is one run of the sorted log.
 +		const size_t mdl_x = mdlX, mdl_x_mdl_y = (size_t)mdlX * (size_t)mdlY;
 +		XFLOAT *v = d_mdlReal;
-+		for (size_t i = 0; i < n; i++)
++		for (int z = 0; z < mdlZ; z += AccSplatLog::SLAB)
 +		{
-+			const AccSplatPixel &p = sorted[i];
-+			int x0 = floorf(p.xp);
-+			XFLOAT fx = p.xp - x0;
-+			int y0 = floorf(p.yp);
-+			XFLOAT fy = p.yp - y0;
-+			y0 -= mdlInitY;
-+			int z0 = floorf(p.zp);
-+			XFLOAT fz = p.zp - z0;
-+			z0 -= mdlInitZ;
++			const size_t run0 = z ? start[(size_t)z * bands - 1] : 0;
++			const size_t run1 = start[(size_t)(z + AccSplatLog::SLAB < mdlZ ? z + AccSplatLog::SLAB : mdlZ) * bands - 1];
++			if (run0 == run1) continue;
++			std::lock_guard<std::mutex> l0(splat->slabs[z / AccSplatLog::SLAB]), l1(splat->slabs[z / AccSplatLog::SLAB + 1]);
++			for (size_t i = run0; i < run1; i++)
++			{
++				const AccSplatPixel &p = sorted[i];
++				int x0 = floorf(p.xp);
++				XFLOAT fx = p.xp - x0;
++				int y0 = floorf(p.yp);
++				XFLOAT fy = p.yp - y0;
++				y0 -= mdlInitY;
++				int z0 = floorf(p.zp);
++				XFLOAT fz = p.zp - z0;
++				z0 -= mdlInitZ;
 +
-+			XFLOAT mfx = (XFLOAT)1.0 - fx;
-+			XFLOAT mfy = (XFLOAT)1.0 - fy;
-+			XFLOAT mfz = (XFLOAT)1.0 - fz;
-+			XFLOAT mfz_mfy = mfz * mfy;
++				XFLOAT mfx = (XFLOAT)1.0 - fx;
++				XFLOAT mfy = (XFLOAT)1.0 - fy;
++				XFLOAT mfz = (XFLOAT)1.0 - fz;
++				XFLOAT mfz_mfy = mfz * mfy;
 +
-+			XFLOAT dd000 = mfz_mfy * mfx;
-+			XFLOAT dd001 = mfz_mfy - dd000;
-+			XFLOAT dd010 = (mfz - mfz_mfy) * mfx;
-+			XFLOAT dd011 = (mfz - mfz_mfy) - dd010;
-+			XFLOAT dd100 = (mfy - mfz_mfy) * mfx;
-+			XFLOAT dd101 = (mfy - mfz_mfy) - dd100;
-+			XFLOAT dd110 = (1 - mfz - mfy + mfz_mfy) * mfx;
-+			XFLOAT dd111 = (1 - mfz - mfy + mfz_mfy) - dd110;
++				XFLOAT dd000 = mfz_mfy * mfx;
++				XFLOAT dd001 = mfz_mfy - dd000;
++				XFLOAT dd010 = (mfz - mfz_mfy) * mfx;
++				XFLOAT dd011 = (mfz - mfz_mfy) - dd010;
++				XFLOAT dd100 = (mfy - mfz_mfy) * mfx;
++				XFLOAT dd101 = (mfy - mfz_mfy) - dd100;
++				XFLOAT dd110 = (1 - mfz - mfy + mfz_mfy) * mfx;
++				XFLOAT dd111 = (1 - mfz - mfy + mfz_mfy) - dd110;
 +
-+			XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
-+			q[0] += dd000 * p.real; q[1] += dd000 * p.imag; q[2] += dd000 * p.weight;
-+			q[3] += dd001 * p.real; q[4] += dd001 * p.imag; q[5] += dd001 * p.weight;
-+			q += 3UL * mdl_x;
-+			q[0] += dd010 * p.real; q[1] += dd010 * p.imag; q[2] += dd010 * p.weight;
-+			q[3] += dd011 * p.real; q[4] += dd011 * p.imag; q[5] += dd011 * p.weight;
-+			q += 3UL * (mdl_x_mdl_y - mdl_x);
-+			q[0] += dd100 * p.real; q[1] += dd100 * p.imag; q[2] += dd100 * p.weight;
-+			q[3] += dd101 * p.real; q[4] += dd101 * p.imag; q[5] += dd101 * p.weight;
-+			q += 3UL * mdl_x;
-+			q[0] += dd110 * p.real; q[1] += dd110 * p.imag; q[2] += dd110 * p.weight;
-+			q[3] += dd111 * p.real; q[4] += dd111 * p.imag; q[5] += dd111 * p.weight;
++				XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
++				q[0] += dd000 * p.real; q[1] += dd000 * p.imag; q[2] += dd000 * p.weight;
++				q[3] += dd001 * p.real; q[4] += dd001 * p.imag; q[5] += dd001 * p.weight;
++				q += 3UL * mdl_x;
++				q[0] += dd010 * p.real; q[1] += dd010 * p.imag; q[2] += dd010 * p.weight;
++				q[3] += dd011 * p.real; q[4] += dd011 * p.imag; q[5] += dd011 * p.weight;
++				q += 3UL * (mdl_x_mdl_y - mdl_x);
++				q[0] += dd100 * p.real; q[1] += dd100 * p.imag; q[2] += dd100 * p.weight;
++				q[3] += dd101 * p.real; q[4] += dd101 * p.imag; q[5] += dd101 * p.weight;
++				q += 3UL * mdl_x;
++				q[0] += dd110 * p.real; q[1] += dd110 * p.imag; q[2] += dd110 * p.weight;
++				q[3] += dd111 * p.real; q[4] += dd111 * p.imag; q[5] += dd111 * p.weight;
++			}
 +		}
 +		{
 +			std::lock_guard<std::mutex> l(splat->lists);
@@ -207,13 +234,18 @@ index 67e78850..f25c2ede 100644
 +		if (!tail) break;
 +	}
 +	if (tail) TTProf::toc(region);
++	std::unique_lock<std::mutex> l(splat->lists);
++	splat->work.push_back(w);
++	splat->flushing--;
++	splat->slot.notify_all();
++	while (tail && splat->flushing) splat->slot.wait(l);         // a read sees every batch applied
 +}
 +#endif
 +
  void AccBackprojector::initMdl()
  {
  #if defined DEBUG_CUDA || defined DEBUG_HIP
-@@ -106,6 +252,9 @@ void AccBackprojector::initMdl()
+@@ -106,6 +273,9 @@
  
  void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
  {
@@ -223,7 +255,7 @@ index 67e78850..f25c2ede 100644
  #ifdef _CUDA_ENABLED
  	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream)); //Make sure to wait for remaining kernel executions
  
-@@ -141,6 +290,7 @@ void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
+@@ -141,6 +311,7 @@
  void AccBackprojector::getMdlDataPtrs(XFLOAT *& r, XFLOAT *& i, XFLOAT *& w)
  {
  #ifdef ALTCPU
@@ -231,7 +263,7 @@ index 67e78850..f25c2ede 100644
  	r = d_mdlReal;
  	i = d_mdlImag;
  	w = d_mdlWeight;
-@@ -178,6 +328,8 @@ void AccBackprojector::clear()
+@@ -178,6 +349,8 @@
  #else
  		free(d_mdlReal);
  		delete [] mutexes;
