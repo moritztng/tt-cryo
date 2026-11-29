@@ -1,0 +1,9 @@
+2026-11-29T04:28:28Z build q start
+2026-11-29T04:29:50Z build q rc=0
+sf_a build q load1 24.65 wavg 8.75(512) backproject 9.36(512) splat_sort 2.20(58) splat_apply 4.92(58) wavg 9.27(512) backproject 9.62(512) splat_sort 2.16(60) splat_apply 5.05(60) 
+sf_b build o load1 46.47 wavg 9.37(512) backproject 10.54(512) splat_sort 2.60(58) splat_apply 5.67(58) wavg 9.16(512) backproject 10.77(512) splat_sort 2.60(60) splat_apply 5.79(60) 
+sf_c build o load1 32.67 wavg 9.68(513) backproject 10.76(512) splat_sort 2.69(58) splat_apply 5.80(57) wavg 9.06(512) backproject 10.81(512) splat_sort 2.67(60) splat_apply 5.74(60) 
+sf_d build q load1 47.44 wavg 8.80(512) backproject 9.46(512) splat_sort 2.17(58) splat_apply 4.93(58) wavg 9.35(512) backproject 10.32(512) splat_sort 2.28(60) splat_apply 5.23(60) 
+sf_e build q load1 61.32 wavg 12.49(512) backproject 11.22(512) splat_sort 2.60(58) splat_apply 5.92(58) wavg 13.20(512) backproject 11.57(512) splat_sort 2.60(60) splat_apply 5.93(60) 
+sf_f build o load1 39.05 wavg 9.05(512) backproject 12.24(512) splat_sort 3.78(58) splat_apply 6.05(58) wavg 10.42(512) backproject 11.42(512) splat_sort 2.60(60) splat_apply 6.03(60) 
+2026-11-29T04:35:58Z floorab done

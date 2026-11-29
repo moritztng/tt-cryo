@@ -1,0 +1,7 @@
+sb_a batch 16777216 load1 31.00 wavg 8.96(512) backproject 11.71(512) splat_sort 2.59(14) splat_apply 6.57(14) wavg 9.39(512) backproject 11.88(512) splat_sort 2.54(14) splat_apply 6.53(14) 
+sb_b batch 4194304 load1 28.94 wavg 8.78(512) backproject 12.21(512) splat_sort 2.43(58) splat_apply 7.55(58) wavg 8.97(512) backproject 12.59(512) splat_sort 2.53(60) splat_apply 7.65(60) 
+sb_c batch 67108864 load1 24.91 wavg 8.96(513) backproject 10.26(512) splat_sort 2.50(3) splat_apply 4.82(3) wavg 9.56(513) backproject 10.58(512) splat_sort 2.53(3) splat_apply 4.85(3) 
+sb_d batch 4194304 load1 24.16 wavg 8.64(512) backproject 12.19(512) splat_sort 2.44(58) splat_apply 7.50(58) wavg 9.16(512) backproject 12.66(512) splat_sort 2.59(60) splat_apply 7.69(60) 
+sb_e batch 16777216 load1 30.08 wavg 9.14(513) backproject 12.02(512) splat_sort 2.59(14) splat_apply 6.76(14) wavg 9.42(513) backproject 12.32(512) splat_sort 2.78(14) splat_apply 6.66(14) 
+sb_f batch 67108864 load1 45.57 wavg 11.16(512) backproject 11.07(512) splat_sort 2.82(3) splat_apply 5.01(3) wavg 11.04(512) backproject 11.33(512) splat_sort 2.64(3) splat_apply 5.18(3) 
+2026-11-29T04:18:13Z batchab done

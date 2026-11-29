@@ -1,0 +1,3 @@
+HUGE mean of 48, ms per particle: wavg by orientation 35.34 (projection alone 26.88), by row 22.51 (15.57) | backproject by orientation 29.41 (weighted image alone 3.92), by row 21.95 (3.85)
+ns per (orientation, pixel): wavg 60.4 -> 38.4, backproject 64.8 -> 48.4 | wavg equal to the bit in 48 of 48, worst rel err vs record 0.0e+00, splat orders differ by rel L2 6.3e-08 at worst
+fused by row, vector projection and splat: wavg 12.06 ms per particle, with backprojection 29.44 = 50.3 ns per (orientation, pixel) for both | worst rel L2: sums vs record 4.7e-07, volume vs RELION's order 1.1e-07

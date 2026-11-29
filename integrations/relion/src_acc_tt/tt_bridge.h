@@ -86,6 +86,25 @@ namespace TTBridge
 			long *sig_off, unsigned long *sig_idx, float *sig_d2, long sig_cap,
 			float *min_d2, unsigned char *covered);
 
+	// The wavg kernel of storeWeightedSums, 3D reference and 2D data, for one particle (TT_RELION_WAVG=1). RELION
+	// folds the three per-pixel outputs into resolution shells and keeps nothing else of them, so the chip returns
+	// shell sums; they come back in the per-pixel arrays (a shell's sum on its first pixel, the rounding of that
+	// float on its second, zero elsewhere), so the caller's fold over ires is unchanged. weights is
+	// [orientation_num][translation_num] with the samples that were never scored at the lowest float; ires is the
+	// shell of each pixel (-1: none). All three outputs are OVERWRITTEN (the caller's are zero before the kernel).
+	bool wavgShells(
+			const float *mdlComplex,
+			int mdlX, int mdlY, int mdlZ, int mdlInitY, int mdlInitZ,
+			int maxR, int maxR2_padded, float padding_factor,
+			int imgX, int imgY,
+			const float *eulers,
+			const float *trans_x, const float *trans_y,
+			const float *Fimg_real, const float *Fimg_imag,
+			const float *weights, const float *ctfs, const int *ires,
+			float *wdiff2s_parts, float *wdiff2s_XA, float *wdiff2s_AA,
+			double significant_weight, double weight_norm, double part_scale, bool refs_are_ctf_corrected,
+			long orientation_num, long translation_num, long image_size, long shells);
+
 	// Diagnostics: how many calls were handled on device and how many declined.
 	void report();
 }

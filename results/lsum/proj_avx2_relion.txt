@@ -1,0 +1,37 @@
+2026-11-29T04:56:17Z build s rc=0
+2026-11-29T04:56:54Z s26s records 194
+particles 48
+eulers                 bit-equal on 48 of 48
+Fimg_real              bit-equal on 48 of 48
+Fimg_imag              bit-equal on 48 of 48
+trans_x                bit-equal on 48 of 48
+trans_y                bit-equal on 48 of 48
+weights                bit-equal on 48 of 48
+ctfs                   bit-equal on 48 of 48
+wdiff2s_parts          bit-equal on 48 of 48
+wdiff2s_AA             bit-equal on 48 of 48
+wdiff2s_XA             bit-equal on 48 of 48
+Fimg_nomask_real       bit-equal on 48 of 48
+Fimg_nomask_imag       bit-equal on 48 of 48
+Minvsigma2s            bit-equal on 48 of 48
+bp_index               bit-equal on 48 of 48
+bp_real                bit-equal on 48 of 48
+bp_imag                bit-equal on 48 of 48
+bp_weight              bit-equal on 48 of 48
+Mresol_fine            bit-equal on 48 of 48
+data_vs_prior          bit-equal on 48 of 48
+fine_weights           bit-equal on 48 of 48
+fine_rot_id            bit-equal on 48 of 48
+fine_rot_idx           bit-equal on 48 of 48
+fine_trans_idx         bit-equal on 48 of 48
+fine_ihidden_overs     bit-equal on 48 of 48
+wsum_sigma2_noise      bit-equal on 48 of 48
+wsum_pdf_direction     bit-equal on 48 of 48
+mdl                    bit-equal on 48 of 48
+sy_a build s load1 23.56 oneParticle 140.79(512) weightPass 123.86(1024) storeWeightedSums 15.93(512) wavg 6.99(512) backproject 8.45(512) oneParticle 143.76(512) weightPass 126.11(1024) storeWeightedSums 16.64(512) wavg 7.31(512) backproject 8.84(512) 
+sy_b build r load1 15.72 oneParticle 273.62(1024) weightPass 241.57(2050) storeWeightedSums 30.41(1024) wavg 13.47(1025) backproject 15.92(1024) oneParticle 271.53(1024) weightPass 240.02(2050) storeWeightedSums 29.87(1024) wavg 13.15(1025) backproject 15.71(1024) 
+sy_c build q load1 14.69 oneParticle 142.59(512) weightPass 123.59(1024) storeWeightedSums 18.02(512) wavg 8.45(512) backproject 9.04(512) oneParticle 145.59(512) weightPass 125.62(1024) storeWeightedSums 18.99(512) wavg 8.94(512) backproject 9.51(512) 
+sy_d build r load1 14.30 oneParticle 140.61(512) weightPass 123.57(1024) storeWeightedSums 16.05(512) wavg 7.07(512) backproject 8.44(512) oneParticle 144.76(512) weightPass 126.96(1024) storeWeightedSums 16.82(512) wavg 7.42(512) backproject 8.86(512) 
+sy_e build s load1 63.65 oneParticle 269.19(512) weightPass 240.21(1026) storeWeightedSums 28.31(512) wavg 15.88(512) backproject 11.74(512) oneParticle 276.78(512) weightPass 246.12(1027) storeWeightedSums 30.30(512) wavg 17.13(512) backproject 12.47(512) 
+sy_f build q load1 74.05 oneParticle 218.83(512) weightPass 192.31(1024) storeWeightedSums 25.22(512) wavg 13.28(512) backproject 11.28(512) oneParticle 225.87(512) weightPass 199.07(1026) storeWeightedSums 25.74(512) wavg 13.38(513) backproject 11.71(512) 
+2026-11-29T05:04:48Z avxab2 done

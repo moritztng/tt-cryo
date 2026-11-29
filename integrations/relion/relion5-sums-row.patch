@@ -1,0 +1,100 @@
+diff --git a/src/acc/cpu/cpu_kernels/BP.h b/src/acc/cpu/cpu_kernels/BP.h
+index 9d00b1d0..d9a060dd 100644
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -554,6 +554,95 @@ void backprojectRef3D(
+ 	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
+ 
+ 		
++	// TT_RELION_SPLAT_ROW=1 (rlx-lsum): the same sums image row by image row. A particle's significant orientations
++	// lie within a degree of each other, so the same row of every orientation lands on the same lines of the volume:
++	// taken row by row those lines stay in the near caches, where orientation by orientation each is fetched again.
++	// Per (orientation, row) the phase sum Z = sum_t w S_t is formed once (float, from RELION's tables), the weighted
++	// image, its weight and the eight trilinear terms in double, and every term is rounded once and added to the
++	// volume under RELION's own line mutexes. Graded against float64 it is closer than the loop below on every
++	// particle (results/lsum). The deferred log is not used on this path.
++	static const bool by_row = []{ const char *e = getenv("TT_RELION_SPLAT_ROW"); return e != NULL && e[0] != 0 && !(e[0] == 48 && e[1] == 0); }();
++	if (by_row)
++	{
++		std::vector<unsigned long> live;
++		std::vector<double> dsw;
++		for (unsigned long img = 0; img < imageCount; img++)
++		{
++			if (!live_image[img]) continue;
++			double sw = 0;
++			for (unsigned long itrans = 0; itrans < trans_num; itrans++)
++			{
++				const XFLOAT weight = g_weights[img * trans_num + itrans];
++				if (weight >= significant_weight) sw += (double)weight * (double)weight_norm_inverse;
++			}
++			live.push_back(img);
++			dsw.push_back(sw);
++		}
++		alignas(MEM_ALIGN) XFLOAT zr[img_x], zi[img_x];
++		double dre[img_x], dim[img_x], dfw[img_x];
++		const size_t mdl_xy = (size_t)mdl_x * (size_t)mdl_y;
++		for (int iy = 0; iy < (int)img_y; iy++)
++		{
++			const int y = iy > img_y_half ? iy - (int)img_y : iy;
++			const int xmax = sqrt((XFLOAT)(img_y_half_2 - y * y));
++			const size_t pixel = (size_t)iy * (size_t)img_x;
++			for (size_t k = 0; k < live.size(); k++)
++			{
++				const unsigned long img = live[k];
++				memset(zr, 0, sizeof(XFLOAT) * img_x);
++				memset(zi, 0, sizeof(XFLOAT) * img_x);
++				for (unsigned long itrans = 0; itrans < trans_num; itrans++)
++				{
++					const XFLOAT weight = g_weights[img * trans_num + itrans];
++					if (weight < significant_weight) continue;
++					const XFLOAT wt = weight * weight_norm_inverse;
++					const XFLOAT cy = y < 0 ? cos_y[itrans][-y] : cos_y[itrans][y];
++					const XFLOAT sy = y < 0 ? -sin_y[itrans][-y] : sin_y[itrans][y];
++					const XFLOAT *cx = &cos_x[itrans][0], *sx = &sin_x[itrans][0];
++					for (int x = 0; x < xmax; x++)
++					{
++						zr[x] += wt * (cx[x] * cy - sx[x] * sy);
++						zi[x] += wt * (sx[x] * cy + cx[x] * sy);
++					}
++				}
++				for (int x = 0; x < xmax; x++)
++				{
++					const double ctf = g_ctfs[pixel + x];
++					const double g = (double)g_Minvsigma2s[pixel + x] * (CTF_PREMULTIPLIED ? 1.0 : ctf);
++					const double nr = g_img_real[pixel + x], ni = g_img_imag[pixel + x];
++					dfw[x] = dsw[k] * g * ctf;
++					dre[x] = g * ((double)zr[x] * nr - (double)zi[x] * ni);
++					dim[x] = g * ((double)zr[x] * ni + (double)zi[x] * nr);
++				}
++				const XFLOAT *e = g_eulers + img * 9;
++				for (int x = 0; x < xmax; x++)
++				{
++					XFLOAT px = (e[0] * x + e[1] * y) * padding_factor;
++					XFLOAT py = (e[3] * x + e[4] * y) * padding_factor;
++					XFLOAT pz = (e[6] * x + e[7] * y) * padding_factor;
++					if (px * px + py * py + pz * pz > max_r2_vol || dfw[x] <= 0.) continue;
++					double mi = dim[x];
++					if (px < (XFLOAT)0.0) { px = -px; py = -py; pz = -pz; mi = -mi; }
++					const int x0 = floorf(px), yy = floorf(py), zz = floorf(pz);
++					const double fx = (XFLOAT)(px - x0), fy = (XFLOAT)(py - yy), fz = (XFLOAT)(pz - zz);
++					const int y0 = yy - mdl_inity, z0 = zz - mdl_initz;
++					const double r = dre[x], f = dfw[x], w0 = 1. - fx;
++					XFLOAT *q = g_model_real + 3UL * ((size_t)z0 * mdl_xy + (size_t)y0 * (size_t)mdl_x + (size_t)x0);
++					#define TT_ROW_ADD(Q, LOCK, A) { const double a0 = (A) * w0, a1 = (A) * fx; \
++						tbb::spin_mutex::scoped_lock lock(mutexes[LOCK]); \
++						(Q)[0] += (XFLOAT)(a0 * r); (Q)[1] += (XFLOAT)(a0 * mi); (Q)[2] += (XFLOAT)(a0 * f); \
++						(Q)[3] += (XFLOAT)(a1 * r); (Q)[4] += (XFLOAT)(a1 * mi); (Q)[5] += (XFLOAT)(a1 * f); }
++					TT_ROW_ADD(q, z0 * mdl_y + y0, (1. - fz) * (1. - fy))
++					TT_ROW_ADD(q + 3UL * mdl_x, z0 * mdl_y + y0 + 1, (1. - fz) * fy)
++					TT_ROW_ADD(q + 3UL * mdl_xy, (z0 + 1) * mdl_y + y0, fz * (1. - fy))
++					TT_ROW_ADD(q + 3UL * (mdl_xy + mdl_x), (z0 + 1) * mdl_y + y0 + 1, fz * fy)
++					#undef TT_ROW_ADD
++				}
++			}
++		}
++		return;
++	}
++
+ 	for (unsigned long img=0; img<imageCount; img++) {
+ 		if (!live_image[img])
+ 			continue;
