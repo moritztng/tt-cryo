@@ -986,18 +986,6 @@ _OWN_FORM = int(os.environ.get("TT_RELION_OWN_FORM", "0") or "0")
 _OWN_DIRECT = os.environ.get("TT_RELION_OWN_DIRECT", "") not in ("", "0")
 
 
-def _shared(batch):
-    """True when the batch's particles brought one orientation set: the iteration's, whose projections the chip keeps.
-    A lone particle shows that only once a second particle has brought its set, which no local search does. With the
-    direct form such a particle is scored on its own set like the rest of its pass and not through the digit product
-    of a shared set (0.38 to 0.65 s a batch in the 32-chip job against ~0.05 s). Sets above 1,024 orientations stay
-    shared: one direct program has not run wider than a full batch of local sets."""
-    eh = batch[0]["eh"]
-    if len(batch) > 1 or not (_OWN_FORM and _OWN_DIRECT) or len(batch[0]["eul"]) > 1024:
-        return all(b["eh"] == eh for b in batch)
-    return any(e[2] == eh for e in _sets["kept"])
-
-
 def _use_own(batch, same):
     if not _OWN_FORM or same or not _RESIDENT or _BACKEND != "ttnn":
         return False
@@ -1015,6 +1003,18 @@ def _use_own(batch, same):
     on_pad = -(-o_max // 32) * 32
     on_pad = on_pad if on_pad <= 256 else -(-on_pad // 256) * 256
     return on_pad <= 1024 and len(batch) * on_pad <= 2 * o_sum
+
+
+def _shared(batch):
+    """True when the batch's particles brought one orientation set: the iteration's, whose projections the chip keeps.
+    A lone particle shows that only once a second particle has brought its set, which no local search does. Where the
+    direct form takes own sets, such a particle is scored on its own set like the rest of its pass and not through
+    the digit product of a shared set (0.38 to 0.65 s a batch in the 32-chip job against ~0.05 s). Sets above 1,024
+    orientations stay shared: one direct program has not run wider than a full batch of local sets."""
+    eh = batch[0]["eh"]
+    if len(batch) > 1 or len(batch[0]["eul"]) > 1024 or not (_OWN_DIRECT and _use_own(batch, False)):
+        return all(b["eh"] == eh for b in batch)
+    return any(e[2] == eh for e in _sets["kept"])
 
 
 # TT_RELION_NICE=<n>: a RELION --j thread lowers its own priority by n once it has been through a batch. The device
