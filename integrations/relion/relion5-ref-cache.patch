@@ -1,0 +1,239 @@
+RELION 5 (7f45a711): reference projections kept per orientation in the weighted sums (TT_RELION_REF_CACHE, on by default).
+
+Applies on top of relion5-sums-shared.patch. In a search without orientation priors every particle draws its
+orientations from one grid of rotation matrices, and the projection of the reference along a matrix, before the
+particle's CTF or scale is applied, is the same for every particle of the rank. wavg_ref3D keeps that row per
+matrix: the first particle that needs it projects and stores it, every later one reads it. The row is made by the
+same kernel code, so the values are the ones each particle would have computed.
+TT_RELION_REF_CACHE=0 turns it off. TT_RELION_REF_CACHE_MB (default 3072) caps the rows of one reference; past the
+cap, with orientation priors (local searches), multi-body or tomo data, the projection is made as before.
+With TT_RELION_PROFILE the kernel also counts what the sums walk: n_sum_orientations, n_sum_pairs,
+n_ref_cache_reads (calls column of the stage table).
+
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -3750,6 +3750,11 @@
+ 						op.local_Minvsigma2.ydim,
+ 						op.local_Minvsigma2.zdim,
+ 						op.local_Minvsigma2.xdim-1);
++#ifdef ALTCPU
++				// without orientation priors every particle draws from one grid of rotation matrices
++				if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR && baseMLO->mymodel.nr_bodies == 1 && !op.is_tomo)
++					projKernel.refs = accMLO->bundle->projectors[iproj].refs;
++#endif
+ 
+ 				CTIC(accMLO->timer,"wavg");
+ 				runWavgKernel(
+--- a/src/acc/acc_projector.h
++++ b/src/acc/acc_projector.h
+@@ -14,6 +14,67 @@
+ using deviceStream_t = virtualSYCL*;
+ #endif
+ 
++#ifdef ALTCPU
++#include <atomic>
++#include <mutex>
++#include <cstring>
++#include <cstdlib>
++// Reference projections kept per rotation matrix. In a search without orientation priors every particle draws its
++// orientations from one grid, and the projected reference of a matrix (before the particle's CTF or scale is
++// applied) depends on the reference, the matrix and the image size only. So the weighted sums project a matrix
++// once per iteration and every later particle reads the row. The same kernel code makes the row, so the values
++// are the ones each particle would have computed. TT_RELION_REF_CACHE=0 turns it off; TT_RELION_REF_CACHE_MB caps
++// the rows of one reference (default 3072): past the cap a new matrix is projected as before.
++struct AccRefCache
++{
++	enum { EMPTY = 0, FILLING = 1, READY = 2 };
++	struct Row { XFLOAT e[6]; std::atomic<int> state; XFLOAT *v; Row *next; };   // v: real, imag, each [img_x * img_y]
++	enum { BUCKETS = 1 << 16, STRIPES = 1 << 10 };
++	Row *bucket[BUCKETS];
++	std::mutex stripe[STRIPES];
++	std::atomic<size_t> rows;
++	size_t max_bytes;
++	int img_x, img_y, max_r;                            // of the rows held; another size is projected directly
++	AccRefCache(size_t cap): rows(0), max_bytes(cap), img_x(0), img_y(0), max_r(0)
++	{ for (int i = 0; i < BUCKETS; i++) bucket[i] = NULL; }
++	// The row of this matrix. fill: the caller projects and writes it, then calls ready(). Otherwise the row is
++	// read. NULL: no row (cap, another image size, or another thread is writing it): project as before.
++	Row *row(const XFLOAT *eulers, int x, int y, int r, bool &fill)
++	{
++		XFLOAT e[6] = {eulers[0], eulers[1], eulers[3], eulers[4], eulers[6], eulers[7]};
++		unsigned k[6], h = 2166136261u;
++		memcpy(k, e, sizeof(k));
++		for (int i = 0; i < 6; i++) h = (h ^ k[i]) * 16777619u;
++		h ^= h >> 15;
++		std::lock_guard<std::mutex> l(stripe[h % STRIPES]);
++		if (!img_x) { img_x = x; img_y = y; max_r = r; }
++		if (img_x != x || img_y != y || max_r != r) return NULL;
++		fill = false;
++		Row **b = &bucket[h % BUCKETS];
++		for (Row *q = *b; q; q = q->next)
++			if (!memcmp(q->e, e, sizeof(e)))
++				return q->state.load() == READY ? q : NULL;
++		const size_t n = 2 * (size_t)x * (size_t)y;
++		if ((rows + 1) * n * sizeof(XFLOAT) > max_bytes) return NULL;
++		Row *q = new Row;
++		memcpy(q->e, e, sizeof(e));
++		q->v = (XFLOAT *)malloc(n * sizeof(XFLOAT));
++		if (!q->v) { delete q; return NULL; }
++		q->state = FILLING;
++		q->next = *b; *b = q;
++		rows++;
++		fill = true;
++		return q;
++	}
++	static void ready(Row *q) { q->state.store(READY); }
++	~AccRefCache()
++	{
++		for (int i = 0; i < BUCKETS; i++)
++			for (Row *q = bucket[i]; q; ) { Row *n = q->next; free(q->v); delete q; q = n; }
++	}
++};
++#endif
++
+ class AccProjector
+ {
+ 	friend class AccProjectorKernel;
+@@ -50,6 +111,9 @@
+ #endif  // PROJECTOR_NO_TEXTURES
+ 
+ public:
++#ifdef ALTCPU
++	AccRefCache *refs;                                  // NULL: off
++#endif
+ 	AccProjector():
+ 			mdlX(0), mdlY(0), mdlZ(0),
+ 			mdlXYZ(0), mdlMaxR(0),
+@@ -73,6 +137,7 @@
+ 		mdlComplex = 0;
+ #ifdef ALTCPU
+ 		externalFree = 0;
++		refs = NULL;
+ #endif
+ #endif
+ 	}
+--- a/src/acc/acc_projector_impl.h
++++ b/src/acc/acc_projector_impl.h
+@@ -270,6 +270,9 @@
+ void AccProjector::initMdl(std::complex<XFLOAT> *data)
+ {
+ 	mdlComplex = data;  // No copy needed - everyone shares the complex reference arrays
++	delete refs;        // rows of the reference before this one
++	const char *s = getenv("TT_RELION_REF_CACHE"), *m = getenv("TT_RELION_REF_CACHE_MB");
++	refs = (mdlZ > 1 && !(s && s[0] == '0')) ? new AccRefCache((size_t)(m && atol(m) > 0 ? atol(m) : 3072) << 20) : NULL;
+ 	externalFree = 1;   // This is shared memory freed outside the projector
+ }
+ #else
+@@ -314,6 +317,10 @@
+ 
+ void AccProjector::clear()
+ {
++#ifdef ALTCPU
++	delete refs;
++	refs = NULL;
++#endif
+ #if defined(_CUDA_ENABLED) || defined(_HIP_ENABLED)
+ 	if (mdlReal != 0)
+ 	{
+--- a/src/acc/acc_projectorkernel_impl.h
++++ b/src/acc/acc_projectorkernel_impl.h
+@@ -29,6 +29,7 @@
+ 	PROJECTOR_PTR_TYPE mdlComplex;
+ #else
+ 	std::complex<XFLOAT> *mdlComplex;
++	struct AccRefCache *refs = NULL;                    // set by the caller when the orientations are a shared grid
+ #endif
+ 
+ #if defined _CUDA_ENABLED || defined _HIP_ENABLED
+--- a/src/acc/cpu/cpu_kernels/wavg.h
++++ b/src/acc/cpu/cpu_kernels/wavg.h
+@@ -9,6 +9,7 @@
+ #include "src/acc/acc_projector.h"
+ #include "src/acc/cpu/cpu_kernels/cpu_utils.h"
+ #include "src/acc/cpu/cpu_kernels/helper.h"
++#include "src/acc/tt/tt_profile.h"
+ 
+ namespace CpuKernels
+ {
+@@ -61,7 +62,19 @@
+ 	alignas(MEM_ALIGN) XFLOAT wdiff2s_parts[xSize];
+ 	alignas(MEM_ALIGN) XFLOAT wdiff2s_XA   [xSize];
+ 	alignas(MEM_ALIGN) XFLOAT wdiff2s_AA   [xSize];
+-	
++
++	if (TTProf::enabled()) {   // what this particle's sums walk: orientations and (orientation, translation) pairs
++		unsigned long long no = 0, np = 0;
++		for (unsigned long o = 0; o < orientation_num; o++) {
++			no += live_orientation[o];
++			for (unsigned long t = 0; t < trans_num; t++)
++				np += g_weights[o * trans_num + t] >= significant_weight;
++		}
++		TTProf::count("n_sum_orientations", no);
++		TTProf::count("n_sum_pairs", np);
++	}
++	unsigned long long ref_reads = 0;
++
+ 	for(unsigned long bid=0; bid<orientation_num; bid++) {
+ 		if (!live_orientation[bid])
+ 			continue;
+@@ -72,6 +85,12 @@
+ 		XFLOAT e3 = g_eulers[offset+3], e4 = g_eulers[offset+4];
+ 		XFLOAT e6 = g_eulers[offset+6], e7 = g_eulers[offset+7];
+ 
++		// the reference projected along this matrix, before ctf or scale: read if an earlier particle left it
++		bool ref_fill = false;
++		AccRefCache::Row *ref_row = (REF3D && projector.refs) ?
++				projector.refs->row(g_eulers + offset, xSize, ySize, projector.maxR, ref_fill) : NULL;
++		const bool ref_read = ref_row && !ref_fill;
++
+ 		XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
+ 		unsigned long pixel = 0;
+ 		for(int iy = 0; iy < ySize; iy++) {
+@@ -112,6 +131,14 @@
+ 				wdiff2s_AA[x] = g_wdiff2s_AA[pixel + x];
+ 			}
+ 
++			if (ref_read) {
++				const XFLOAT *cr = ref_row->v + pixel, *ci = ref_row->v + (size_t)xSize * ySize + pixel;
++				for(int x = xstart; x < xend; x++) {
++					ref_real[x] = cr[x];
++					ref_imag[x] = ci[x];
++				}
++			}
++			else {
+ 			if (REF3D)
+ 				projector.prefetch3Dmodel(xstart, xend, y, e0, e1, e3, e4, e6, e7);
+ 
+@@ -128,6 +155,20 @@
+ 				else
+ 					projector.project2Dmodel(x, y, e0, e1, e3, e4,
+ 											ref_real[x], ref_imag[x]);
++			}
++			if (ref_fill) {
++				XFLOAT *cr = ref_row->v + pixel, *ci = ref_row->v + (size_t)xSize * ySize + pixel;
++				for(int x = xstart; x < xend; x++) {
++					cr[x] = ref_real[x];
++					ci[x] = ref_imag[x];
++				}
++			}
++			}
++
++#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++			#pragma omp simd simdlen(SIMD_LEN)
++#endif
++			for(int x = xstart; x < xend; x++) {
+ 				if (REFCTF)
+ 				{
+ 					ref_real[x] *= ctfs[x];
+@@ -204,7 +245,11 @@
+ 			
+ 			pixel += (unsigned long)xSize;
+ 		} // y direction
++		if (ref_fill)
++			AccRefCache::ready(ref_row);
++		ref_reads += ref_read;
+ 	} // bid
++	TTProf::count("n_ref_cache_reads", ref_reads);
+ }
+ 
+ template<bool REFCTF>

@@ -156,7 +156,15 @@ cut it without changing what is summed:
   without orientation priors all particles share one grid of rotation matrices and the splat is linear, so the
   back-projection adds each (particle, orientation) image to a row per matrix and splats each row once when the
   volume is read. Same products in another order; float64 form in `tt_relion/sums.py` (`backproject_shared`).
-  Not yet graded through RELION. `TT_RELION_SUMS_SHARED=0` turns it off, `TT_RELION_SUMS_SHARED_MB` caps the rows.
+  One iteration over 2,709 particles against the default series: poses identical, half maps 1 - correlation
+  6e-11, and 2.6e-5 smaller overall. The check against a double-precision build that says which side that
+  scale belongs to is not in yet, so the patch stays opt-in. `TT_RELION_SUMS_SHARED=0` turns it off,
+  `TT_RELION_SUMS_SHARED_MB` caps the rows.
+- `relion5-ref-cache.patch` (opt-in, `REF_CACHE=1` at build; needs `relion5-sums-shared.patch`): on the same
+  shared grid the weighted sums keep the reference projection of each rotation matrix, so a matrix is projected
+  once per iteration and rank instead of once per particle that uses it. The stored row comes from the same
+  kernel code. Half maps agree with the shared-orientation build to rounding (relative L2 2e-8), poses are
+  identical. `TT_RELION_REF_CACHE=0` turns it off, `TT_RELION_REF_CACHE_MB` caps the rows.
 - `relion5-sums-prefetch.patch`: the projection asks for the reference lines of an image row before it
   interpolates the row. Same bits.
 

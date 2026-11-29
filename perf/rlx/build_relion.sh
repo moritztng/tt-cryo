@@ -25,10 +25,11 @@ git checkout -q "$REV"
 # relion5-tt-candidates (rlx-bridge): the coarse pass may hand back candidates instead of the dense matrix (used only
 # with TT_RELION_CAND_WINDOW). relion5-particle-arena: --j may exceed the core count. CANDIDATES=0 / ARENA=0 leave them out.
 # relion5-sums-shared (rlx-wide): in a search without orientation priors the back-projection adds each (particle,
-# orientation) to a row per rotation matrix and splats every row once at the end of the E-step. Not graded through
-# RELION yet, so it is left out unless SUMS_SHARED=1 (needs the full default series before it);
-# TT_RELION_SUMS_SHARED=0 turns it off at run time.
-for p in relion5-tt $([ "${CANDIDATES:-1}" = 1 ] && echo relion5-tt-candidates) relion5-coarse-blocking relion5-nonzeroprob relion5-estep-profile relion5-prep relion5-sums-record $([ "${SUMS_SPARSE:-1}" = 1 ] && echo relion5-sums-sparse) $([ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-memory) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-defer) $([ "${SUMS_PREFETCH:-1}" = 1 ] && echo relion5-sums-prefetch) $([ "${PLAN_CACHE:-1}" = 1 ] && echo relion5-plan-cache) $([ "${HOST_THREADS:-1}" = 1 ] && echo relion5-host-threads) $([ "${ARENA:-1}" = 1 ] && echo relion5-particle-arena) $([ "${SUMS_SHARED:-0}" = 1 ] && echo relion5-sums-shared); do
+# orientation) to a row per rotation matrix and splats every row once at the end of the E-step. Left out unless
+# SUMS_SHARED=1 (needs the full default series before it); TT_RELION_SUMS_SHARED=0 turns it off at run time.
+# relion5-ref-cache (rlx-wide): the weighted sums keep the reference projection of each rotation matrix of that grid
+# and every later particle reads it. Left out unless REF_CACHE=1 (needs SUMS_SHARED=1); TT_RELION_REF_CACHE=0 at run time.
+for p in relion5-tt $([ "${CANDIDATES:-1}" = 1 ] && echo relion5-tt-candidates) relion5-coarse-blocking relion5-nonzeroprob relion5-estep-profile relion5-prep relion5-sums-record $([ "${SUMS_SPARSE:-1}" = 1 ] && echo relion5-sums-sparse) $([ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-memory) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-defer) $([ "${SUMS_PREFETCH:-1}" = 1 ] && echo relion5-sums-prefetch) $([ "${PLAN_CACHE:-1}" = 1 ] && echo relion5-plan-cache) $([ "${HOST_THREADS:-1}" = 1 ] && echo relion5-host-threads) $([ "${ARENA:-1}" = 1 ] && echo relion5-particle-arena) $([ "${SUMS_SHARED:-0}" = 1 ] && echo relion5-sums-shared) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && echo relion5-ref-cache); do
   git apply "$HERE/$p.patch"
 done
 mkdir -p src/acc/tt build
