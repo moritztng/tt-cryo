@@ -68,7 +68,7 @@ ARMS=${ARMS:-"${P}04_1 1;${P}04_0 0;${P}04_0b 0;${P}04_1b 1"}
 IFS=";" read -ra AR <<< "$ARMS"
 for a in "${AR[@]}"; do set -- $a
   for try in $(seq 60); do      # a refused lease (another row is loading with the nodes still closed) ends in under a second: again
-    run_cell $1 $D/run_it0${FROM}_optimiser.star run_it0$((10#$FROM + 2))_data.star 900 $2 "$CORES" ${3:+$G/$3} ${4:-}
+    run_cell $1 $D/run_it0${FROM}_optimiser.star run_it$(printf %03d $((10#$FROM + 2)))_data.star ${MAX_S:-900} $2 "$CORES" ${3:+$G/$3} ${4:-}
     grep -q "^TTB" $G/runs/$1/refine.log 2>/dev/null && break; stop && break; sleep 2; done; done
 R=${REF:-${P}04_0}; case $R in /*) ;; *) R=$G/runs/$R;; esac      # REF: an arm's tag or a run directory
 for a in "${AR[@]}"; do set -- $a; [ $G/runs/$1 = $R ] || cmp $(printf %02d $((10#$FROM + 1))) $R $G/runs/$1; done
