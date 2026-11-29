@@ -86,14 +86,14 @@ def _exp(m):
     return np.where(m > 0, np.floor(np.log2(np.maximum(m, 1e-300))) + 1, 0).astype(np.int32)
 
 
-def _rep(x, k):
-    """x [m, O] (whole tiles) k times along the rows, by tile copies; x is consumed. ttnn.repeat_interleave rounds
-    fp32 through bf16, and one concat takes at most 50 tensors."""
+def _rep(x, k, dim=0):
+    """x [m, O] (whole tiles) k times along the rows (or dim), by tile copies; x is consumed. ttnn.repeat_interleave
+    rounds fp32 through bf16, and one concat takes at most 50 tensors."""
     if k == 1:
         return x
-    y = ttnn.concat([x] * min(k, 16), dim=0)
+    y = ttnn.concat([x] * min(k, 16), dim=dim)
     if k > 16:
-        y, y16 = ttnn.concat([y] * (k // 16) + [x] * (k % 16), dim=0), y
+        y, y16 = ttnn.concat([y] * (k // 16) + [x] * (k % 16), dim=dim), y
         ttnn.deallocate(y16)
     ttnn.deallocate(x)
     return y
@@ -123,6 +123,22 @@ def _model_pages(mdl, X, Y):
     m = np.zeros(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
     m.reshape(-1)[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
     return m
+
+
+def _free(*ts):
+    for t in ts:
+        ttnn.deallocate(t)
+
+
+_r, _c = np.divmod(np.arange(1024).reshape(32, 32), 32)
+_FACE = ((_r // 16) * 2 + _c // 16) * 256 + (_r % 16) * 16 + _c % 16     # tile element (r, c) -> its place in the 4 KB
+
+
+def _wide(a):
+    """[n, NC, k, 1024] pages -> [n, NC, 32, 32 k]: page (n, chunk, j) as the tile at columns 32 j. A tile sits on
+    the chip as four 16 x 16 faces, so element (r, c) takes the page's entry _FACE[r, c]."""
+    n, NC, k, _ = a.shape
+    return a[..., _FACE].transpose(0, 1, 3, 2, 4).reshape(n, NC, 32, 32 * k)
 
 
 @contextlib.contextmanager
@@ -158,6 +174,7 @@ class Resident:
         self.tab = None
         self.pixsets = {}       # key -> (pixel coordinates on the chip, P, NC)
         self.phase = {}         # key -> the same coordinates in the chip's K order, for _shift
+        self.pages = {}         # key -> the coordinates once per image page, for _direct_pages
         self.lanes = {}         # key -> wavg_shells' pixel layout (host side)
         self.model_key = self.ref_key = None
         self.refs = []          # per orientation chunk: dict(O, B, B2) before the first batch, digits after
@@ -210,9 +227,10 @@ class Resident:
         for pix, _, _ in self.pixsets.values():
             ttnn.deallocate(pix)
         for v in self.phase.values():
-            for t in (v or ())[:2]:
-                ttnn.deallocate(t)
-        self.pixsets, self.phase = {}, {}
+            _free(*(v or ())[:2])
+        for v in self.pages.values():
+            _free(*v)
+        self.pixsets, self.phase, self.pages = {}, {}, {}
         if self.tab is not None:
             ttnn.deallocate(self.tab)
         with _turn() if len(mdl) * (8 if CHIP_TABLE else 64) > 1 << 30 else contextlib.nullcontext():
@@ -451,11 +469,7 @@ class Resident:
         chip's K order with w S_t X = cos(th) U + sin(th) V, th = x tx + y ty, and M = |w X| on both parts, which
         bounds every row the chip will make of that particle; then A2 and nx as _operands. None when the pixel
         coordinates are not integers (the exact phase of _shift needs them)."""
-        if self.pkey not in self.phase:
-            ok = bool((np.rint(x) == x).all() and (np.rint(y) == y).all())
-            self.phase[self.pkey] = (self._put(self._kchip(x[None], x[None])), self._put(self._kchip(y[None], y[None])),
-                                     float(np.abs(x).max()), float(np.abs(y).max())) if ok else None
-        if self.phase[self.pkey] is None:
+        if not self._turns_ok(x, y):
             return None
         w64 = w.astype(np.float64)
         wr, wi = (w64 * xr).astype(np.float32), (w64 * xi).astype(np.float32)
@@ -463,6 +477,15 @@ class Resident:
         nx = (w64 * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
         k = lambda a, b: self._kchip(a, b)[sel]  # noqa: E731
         return k(wr, wi), k(-wi, wr), k(m, m), k(w, w), nx[sel]
+
+    def _turns_ok(self, x, y):
+        """True when the chip can make this pixel set's translated rows (integer coordinates); its x, y in the
+        chip's K order and their bounds are then in self.phase."""
+        if self.pkey not in self.phase:
+            ok = bool((np.rint(x) == x).all() and (np.rint(y) == y).all())
+            self.phase[self.pkey] = (self._put(self._kchip(x[None], x[None])), self._put(self._kchip(y[None], y[None])),
+                                     float(np.abs(x).max()), float(np.abs(y).max())) if ok else None
+        return self.phase[self.pkey] is not None
 
     def _shift(self, U, V, tx, ty, dr, nb, rows):
         """A [rows, K] = cos(th) U + sin(th) V on the chip, th = x tx + y ty: the rows of _operands without the
@@ -472,11 +495,7 @@ class Resident:
         a + da with a on a grid coarse enough that u = a x + b y is exact in fp32 (x, y are integers), u - round(u)
         is exact too, and th = 2 pi (u - round(u)) + (da x + db y) is rounded at |th| <= pi. Measured against
         float64 on [1024, 26880]: rms 9e-8 of the row (rounding the float64 row once: 3e-8), 17.5 ms."""
-        t_x, t_y, xm, ym = self.phase[self.pkey]
-        tp, tx, ty = 2 * np.pi, tx.astype(np.float64), ty.astype(np.float64)
-        q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(tx).max() * xm + np.abs(ty).max() * ym) / tp + 1))))
-        a, b = np.rint(tx / tp * q) / q, np.rint(ty / tp * q) / q
-        free = lambda *ts: [ttnn.deallocate(t) for t in ts]  # noqa: E731
+        t_x, t_y = self.phase[self.pkey][:2]
 
         def lin(ca, cb):                        # ca x + cb y, [rows, K]
             cols = np.zeros((2, rows, 1), np.float32)
@@ -484,21 +503,71 @@ class Resident:
             ta, tb = self._put(cols[0]), self._put(cols[1])
             px, py = ttnn.multiply(ta, t_x), ttnn.multiply(tb, t_y)
             r = ttnn.add(px, py)
-            free(ta, tb, px, py)
+            _free(ta, tb, px, py)
             return r
+        tU, tV = (_rep(self._put(np.pad(v, ((0, nb - len(v)), (0, 0)))), rows // nb) for v in (U, V))
+        return self._turn_rows(tx, ty, lin, tU, tV)
+
+    def _turn_rows(self, tx, ty, lin, tU, tV):
+        """cos(th) tU + sin(th) tV with th = x tx + y ty exact in turns (_shift); lin(ca, cb) = ca x + cb y in the
+        layout of tU and tV, which are consumed."""
+        xm, ym = self.phase[self.pkey][2:]
+        tp, tx, ty = 2 * np.pi, tx.astype(np.float64), ty.astype(np.float64)
+        q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(tx).max() * xm + np.abs(ty).max() * ym) / tp + 1))))
+        a, b = np.rint(tx / tp * q) / q, np.rint(ty / tp * q) / q
         u = lin(a, b)
         n = ttnn.round(u)
         f = ttnn.subtract(u, n)
         th0, dl = ttnn.multiply(f, tp), lin(tx - tp * a, ty - tp * b)
         th = ttnn.add(th0, dl)
-        free(u, n, f, th0, dl)
-        tU, tV = (_rep(self._put(np.pad(v, ((0, nb - len(v)), (0, 0)))), rows // nb) for v in (U, V))
+        _free(u, n, f, th0, dl)
         c, s = ttnn.cos(th), ttnn.sin(th)
         cu, sv = ttnn.multiply(c, tU), ttnn.multiply(s, tV)
-        free(th, c, s, tU, tV)
+        _free(th, c, s, tU, tV)
         A = ttnn.add(cu, sv)
-        free(cu, sv)
+        _free(cu, sv)
         return A
+
+    def _direct_pages(self, G, n, ids, r0, s0, tx, ty, x, y):
+        """proj_rot's image pages of particles ids at translations s0 .. s0 + T_MAX, made on the chip: no translated
+        row passes through the host. G [N, NC, 32, 96] = g, g re X, g im X per chunk as three tiles (_wide).
+
+        A page is 1,024 fp32 and so is a tile: the tensor is [n, NC, 32, 32 NA] in tiles, NA = 2 T_MAX + 1, whose tile
+        (particle, chunk, a) is the kernel's page (particle NC + chunk) NA + a. Page a = 0 is g (th = 0 there), then
+        re, im of each translation: cos(th) (g re X, g im X) + sin(th) (-g im X, g re X) as in _shift. The shape is
+        the same for every program of a pixel set and n (the caller rounds the particles up): a new shape costs
+        every op here a program, 0.8 s together. Translations and particles past the real ones get th = 0 and
+        g = 0, pages nobody reads."""
+        T, NA, NC = T_MAX, 2 * T_MAX + 1, self.NC
+        if self.pkey not in self.pages:
+            xy = np.zeros((2, NC * 1024), np.float32)
+            xy[0, :self.P], xy[1, :self.P] = x, y
+            self.pages[self.pkey] = [self._put(_wide(np.repeat(v.reshape(1, NC, 1, 1024), NA, 2))) for v in xy]
+        t_x, t_y = self.pages[self.pkey]
+        cx, cy = np.zeros((2, n, T))
+        for j, i in enumerate(ids):
+            k = min(int(r0[i + 1] - r0[i]) - s0, T)
+            cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
+
+        def lin(ca, cb):                        # per page: a = 0 none, then each translation's twice; [n, 1, 1, 32 NA]
+            cols = np.zeros((2, n, 1, 1, NA, 32), np.float32)
+            cols[0, :, 0, 0, 1:], cols[1, :, 0, 0, 1:] = (np.repeat(v.reshape(n, T), 2, 1)[:, :, None] for v in (ca, cb))
+            ta, tb = (ttnn.to_layout(self._put(v.reshape(n, 1, 1, NA * 32), ttnn.ROW_MAJOR_LAYOUT), ttnn.TILE_LAYOUT)
+                      for v in cols)
+            px, py = ttnn.multiply(ta, t_x), ttnn.multiply(tb, t_y)
+            r = ttnn.add(px, py)
+            _free(ta, tb, px, py)
+            return r
+        Gn = np.zeros((n,) + G.shape[1:], np.float32)
+        Gn[:len(ids)] = G[ids]
+        g, re, im = (Gn[..., 32 * k:32 * k + 32] for k in range(3))
+
+        def pages(head, pair):                  # head, then the pair T times
+            parts = self._put(head), _rep(self._put(np.concatenate(pair, 3)), T, 3)
+            t = ttnn.concat(list(parts), dim=3)
+            _free(*parts)
+            return t
+        return self._turn_rows(cx.ravel(), cy.ravel(), lin, pages(g, (re, im)), pages(np.zeros_like(g), (-im, re)))
 
     def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None):
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
@@ -661,30 +730,38 @@ class Resident:
         N = len(xr)
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
         g = np.sqrt(w.astype(np.float64))
-        A, G, _ = self._operands(xr, xi, g, tx, ty, pn, x, y, sel=np.arange(N))       # g S_t X [R, K], g [N, K]
-        A, G = A.reshape(-1, self.NC, 2, 1024), G.reshape(N, self.NC, 2, 1024)
+        chip = SHIFT and self._turns_ok(x, y)   # the chip makes the translated pages (_direct_pages)
+        if chip:
+            z = np.zeros((3, N, self.NC * 1024), np.float32)
+            z[:, :, :self.P] = g, g * xr, g * xi
+            G = _wide(z.reshape(3, N, self.NC, 1024).transpose(1, 2, 0, 3))             # g, g re X, g im X as tiles [N, NC, 32, 96]
+        else:
+            A, G, _ = self._operands(xr, xi, g, tx, ty, pn, x, y, sel=np.arange(N))   # g S_t X [R, K], g [N, K]
+            A, G = A.reshape(-1, self.NC, 2, 1024), G.reshape(N, self.NC, 2, 1024)
         t0 = t1 = self._mark("host_s", t0)
         out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
         c = self.c
         for s0 in range(0, int(nt.max()), T_MAX):       # translations s0 .. s0 + T of the particles that have them
             sel = np.flatnonzero(nt > s0)
             T = min(int(nt[sel].max()) - s0, T_MAX)
-            page = self.NC * (2 * T + 1) * 4096         # a particle's image tiles
-            qmax = max(1, min(self.free // 2, 1 << 28) // page)
+            page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096                  # a particle's image tiles
+            qmax = max(1, min(self.free // (16 if chip else 2), 1 << 28) // page)     # on the chip: 7 tensors of it at once
             for p0 in range(0, len(sel), qmax):
                 ids = sel[p0:p0 + qmax]
                 oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
                 rot = np.zeros((len(oi), 8), np.float32)
                 rot[:, :6] = eul[oi][:, [0, 1, 3, 4, 6, 7]] * self.pf
                 rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
-                img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
-                for j, i in enumerate(ids):
-                    img[j, :, 0] = G[i, :, 0]
-                    a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]                  # [<= T, NC, 2, 1024]
-                    img[j, :, 1:1 + 2 * len(a)] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), 1024)
+                if not chip:
+                    img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
+                    for j, i in enumerate(ids):
+                        img[j, :, 0] = G[i, :, 0]
+                        a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]              # [<= T, NC, 2, 1024]
+                        img[j, :, 1:1 + 2 * len(a)] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), 1024)
                 t0 = self._mark("host_s", t0)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
-                t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
+                t_img = (self._direct_pages(G, min(-(-len(ids) // 8) * 8, qmax), ids, r0, s0, tx, ty, x, y) if chip
+                         else self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT))
                 t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD))
                 t0 = self._mark("proj_s", t0, ("own_direct", T, self.NC), len(oi))
