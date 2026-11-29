@@ -250,7 +250,13 @@ The table passes through host memory on its way to the chip: measured at box 360
 `results/e2e_tp`, AICLK 1350 MHz), one server peaks at 24.5 GB during the 10.1 s build and 26.6 s first upload and
 drops back to 2.14 GB steady RSS afterwards, leaving 20.7 GB free on the chip beside the 11.2 GB table. Every chip
 wants its table at the start of that iteration, so `TT_RELION_TABLE_TURNS=<n>` (default 4) limits how many chips of a
-host upload at once while the others wait their turn. `--preread_images` also counts here: RELION keeps the whole
+host upload at once while the others wait their turn. With 32 chips that wait is the largest single cost of the last
+iteration: in the 105,247-particle job a chip's first batch ended 111 to 250 s after the iteration began (172 s on
+average, a sixth of the iteration), and 34 s on average in a 0.234 degree iteration, where the table is 4.5 GB.
+`TT_RELION_CHIP_TABLE=1` sends the model instead, 8 bytes a voxel, and one program on the chip copies every voxel's
+eight corners into its row (`proj_lerp.corner_table`). The table is the same bit for bit, and a turn then covers only
+the model's pass through the host. On one chip with the 0.234 degree model: 1.40 s against 9.15 s, the digests of 320
+replayed calls equal (`results/fill/`, AICLK 1350 MHz, host load 40). `--preread_images` also counts here: RELION keeps the whole
 particle set in every MPI rank, so with one rank per chip the host holds as many copies as it has chips. Without it
 RELION reads each particle from its stack when it needs it, which costs nothing here if the stacks are in the page
 cache or on tmpfs: the same dev-cell iteration without `--preread_images` gave 0 of 13,156 differing poses and an

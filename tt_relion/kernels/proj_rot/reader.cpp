@@ -30,7 +30,7 @@ void kernel_main() {
     constexpr int32_t ZS = get_compile_time_arg_val(base + 4);
     constexpr int32_t IY = get_compile_time_arg_val(base + 5);     // -initY
     constexpr int32_t IZ = get_compile_time_arg_val(base + 6);
-    constexpr uint32_t NA = get_compile_time_arg_val(base + 7);
+    constexpr uint32_t DIRECT = get_compile_time_arg_val(base + 7);
     constexpr uint32_t cb_v = 0, cb_c = 6, cb_xy = 7, cb_i = 8, cb_stage = 3, cb_rot = 9, cb_flag = 12, cb_a = 13;
     constexpr uint32_t PAGE = 4096, BRICK = 64;
 
@@ -40,6 +40,7 @@ void kernel_main() {
     const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3), PAGE);
     const uint32_t o0 = get_arg_val<uint32_t>(0);
     const uint32_t no = get_arg_val<uint32_t>(1);
+    const uint32_t NA = DIRECT ? 2 * get_arg_val<uint32_t>(2) + 1 : 0;     // T translations, a runtime argument
 
     const uint32_t stg_l1 = get_write_ptr(cb_stage);
     volatile tt_l1_ptr uint32_t* stg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg_l1);

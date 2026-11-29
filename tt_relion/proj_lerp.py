@@ -64,6 +64,40 @@ def proj_lerp(table, idx, frc):
     return out
 
 
+TAB_DIR = kernel_dir("table")
+VP = 512        # voxels per page of the model that corner_table reads
+
+
+def corner_table(pages, table, X, Y):
+    """The table of proj_lerp built on the chip. pages: fp32 RM [M, 1024] = the model, VP voxels (re, im) a page and
+    zeros past the last voxel as far as a corner reaches (resident._model_pages). table: fp32 RM [nvox, 16], filled
+    here: row v = voxels v + dx + X dy + X Y dz. The cores copy, so the table is the one the host would build, at an
+    eighth of the bytes through the host."""
+    dev = pages.device()
+    nvox = int(table.shape[0])
+    assert int(pages.shape[1]) == 2 * VP and int(table.shape[1]) == 16
+    assert int(pages.shape[0]) >= (nvox + X * Y + X) // VP + 2
+    g = dev.compute_with_storage_grid_size()
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, -(-nvox // VP), 0)
+    cbs = [ttnn.CBDescriptor(total_size=8 * _PAGE, core_ranges=grid, format_descriptors=[
+        ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.float32, page_size=_PAGE)]) for i in (0, 1)]
+    rt = ttnn.RuntimeArgs()
+    first = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx in range(cr.start.x, cr.end.x + 1):
+                for cy in range(cr.start.y, cr.end.y + 1):
+                    rt[cx][cy] = [first, per]
+                    first += per
+    assert first == -(-nvox // VP)
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    k = ttnn.KernelDescriptor(kernel_source=str(TAB_DIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                              core_ranges=grid, compile_time_args=acc(pages) + acc(table), runtime_args=rt,
+                              common_runtime_args=[pages.buffer_address(), table.buffer_address(), X, X * Y, nvox],
+                              config=ttnn.ReaderConfigDescriptor())
+    ttnn.generic_op([pages, table], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
+
+
 ROT_DIR = kernel_dir("proj_rot")
 # 1: the SFPU makes the next chunk's coordinates before this chunk's lerps, so the reader's gather and the lerps overlap
 AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
@@ -82,7 +116,8 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     translation t the tiles g re(S_t X), g im(S_t X). Out fp32 RM [O T, 1024]: row (o, t) = 1,024 lane sums whose
     total is sum w |ref_o - S_t X|^2 over the pixels; the projection itself stays on the core. fold: the writer adds
     the 1,024 lane sums exactly and the output is uint32 RM [O, 64]: words 2 t, 2 t + 1 = low, high half of the total
-    in units of 2^-40, word 63 non-zero if a lane sum was outside the fold's range (negative, not finite, >= 8,192)."""
+    in units of 2^-40, word 63 non-zero if a lane sum was outside the fold's range (negative, not finite, >= 8,192).
+    T reaches the kernels as a runtime argument: one build serves every translation count."""
     import struct
     dev = pix.device()
     O, NC = int(rot.shape[0]), int(pix.shape[0]) // 2
@@ -118,7 +153,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
         for cr in group.ranges():
             for cx in range(cr.start.x, cr.end.x + 1):
                 for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [first, per]
+                    rt[cx][cy] = [first, per, T]
                     first += per
     assert first == O
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -126,14 +161,14 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     lim = struct.unpack("<I", struct.pack("<f", float(geom["maxR2"] + 1)))[0]
     rct = acc(table) + acc(pix) + acc(rot) + acc(img) + [NC, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"],
-                                                         -geom["initZ"], NA]
+                                                         -geom["initZ"], int(T > 0)]
     reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rt,
                                    common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address(),
                                                         img.buffer_address()],
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(out) + [NC, T, int(fold)], runtime_args=rt,
+                                   compile_time_args=acc(out) + [NC, int(T > 0), int(fold)], runtime_args=rt,
                                    common_runtime_args=[out.buffer_address()], config=ttnn.WriterConfigDescriptor())
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
@@ -141,6 +176,6 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
-                                    compile_time_args=[NC, AHEAD, T], runtime_args=rt, config=cfg)
+                                    compile_time_args=[NC, AHEAD, int(T > 0)], runtime_args=rt, config=cfg)
     ttnn.generic_op([table, pix, rot, img, out] if T else [table, pix, rot, out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return out

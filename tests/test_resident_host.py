@@ -8,7 +8,7 @@ import numpy as np
 sys.modules.setdefault("ttnn", types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object))
 for m in ("tt_relion.oz_fused", "tt_relion.proj_lerp"):
     sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None,
-                                                    T_MAX=16))
+                                                    corner_table=None, T_MAX=16, VP=512))
 from tt_relion.resident import Resident  # noqa: E402
 
 
@@ -80,6 +80,26 @@ def test_corner_table_matches_the_direct_form():
                 o, c = dx + dy * X + dz * X * Y, 4 * dz + 2 * dy + dx
                 ref[:, 2 * c:2 * c + 2] = mp[o:o + nvox]
     assert np.array_equal(_corner_table(mdl, X, Y), ref)
+
+
+def test_model_pages_give_the_chip_every_corner():
+    """What kernels/table/reader.cpp copies from _model_pages is _corner_table: four words from each of four streams."""
+    from tt_relion.resident import VP, _corner_table, _model_pages
+    X, Y, Z = 20, 37, 37
+    nvox = X * Y * Z
+    mdl = np.random.default_rng(4).standard_normal((nvox, 2)).astype(np.float32)
+    pages = _model_pages(mdl, X, Y)
+    assert pages.shape[1] == 1024 and nvox % VP
+    tab = np.zeros((nvox, 16), np.float32)
+    for v0 in range(0, nvox, VP):
+        n = min(VP, nvox - v0)
+        for s, o in enumerate((0, X, X * Y, X * Y + X)):
+            a = v0 + o
+            two = pages[a // VP:a // VP + 2].reshape(-1)                # the two pages a core reads for this stream
+            assert len(two) == 2048
+            i = 2 * (a % VP) + 2 * np.arange(n)[:, None] + np.arange(4)
+            tab[v0:v0 + n, 4 * s:4 * s + 4] = two[i]
+    assert np.array_equal(tab, _corner_table(mdl, X, Y))
 
 
 def test_table_turns_are_host_wide_and_counted(monkeypatch, tmp_path):

@@ -212,8 +212,9 @@ void kernel_main() {
     // chunk's corners while the SFPU lerps this one (the CBs hold two chunks). The same operations on the same
     // values in another order. 0: one chunk at a time, reader and SFPU taking turns.
     constexpr uint32_t AHEAD = get_compile_time_arg_val(1);
-    constexpr uint32_t T = get_compile_time_arg_val(2);
+    constexpr uint32_t DIRECT = get_compile_time_arg_val(2);
     const uint32_t no = get_arg_val<uint32_t>(1);
+    const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
     binary_op_init_common(cb_xy, cb_c, cb_out);
     for (uint32_t o = 0; o < no; ++o) {
         cb_wait_front(cb_c, 6);
