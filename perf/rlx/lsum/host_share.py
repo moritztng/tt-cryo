@@ -1,5 +1,5 @@
 """Host share of Resident.wavg_shells: the same call as chip_wavg.py with the kernel replaced by zeros."""
-import sys, time, types
+import sys, time, types, zlib
 import numpy as np
 sys.path.insert(0, __file__.rsplit("/perf/", 1)[0])
 import torch
@@ -11,9 +11,9 @@ import tt_relion.resident as res
 from tt_relion import sums
 res.ttnn.to_torch = torch.from_numpy
 res.ttnn.deallocate = lambda t: None
-kt = [0.0, 0, 0]
+kt = [0.0, 0, 0, 0]                  # -, rows, upload bytes, crc32 of the uploaded images
 def kernel(tab, pix, rot, geom, img=None, T=0, fold=False):
-    kt[1] += len(rot) * T; kt[2] += img.nbytes
+    kt[1] += len(rot) * T; kt[2] += img.nbytes; kt[3] = zlib.crc32(img, kt[3])
     return np.zeros((len(rot) * T, 1024), np.float32)
 res.proj_rot = kernel
 paths = sums.records(sys.argv[1])[:int(sys.argv[2])]
@@ -42,5 +42,5 @@ for b0 in range(0, len(paths), batch):
     r0.wavg_shells("k", x.astype(np.float32), y.astype(np.float32), ires, shells, eul, on, w, xr, xi, g, tx, ty)
     dt, dc = time.time() - t0, time.process_time() - c0
     pairs = sum(int((a > 0).sum()) for a in w)
-    print("batch %d particles %d orientations %d live translations %.1f pairs %d rows(o x t) %d upload MB %.0f readback MB %.1f host wall %.1f ms/particle cpu %.1f" % (
-        b0 // batch, len(rs), on.sum(), np.mean([len(c) for c in cols]), pairs, kt[1], kt[2] / 1e6, kt[1] * 4096 / 1e6, 1e3 * dt / len(rs), 1e3 * dc / len(rs)))
+    print("batch %d particles %d orientations %d live translations %.1f pairs %d rows(o x t) %d upload MB %.0f readback MB %.1f host wall %.1f ms/particle cpu %.1f crc %08x" % (
+        b0 // batch, len(rs), on.sum(), np.mean([len(c) for c in cols]), pairs, kt[1], kt[2] / 1e6, kt[1] * 4096 / 1e6, 1e3 * dt / len(rs), 1e3 * dc / len(rs), kt[3]))
