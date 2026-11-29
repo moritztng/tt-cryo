@@ -36,7 +36,8 @@ TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host th
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
 # TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
-# that phase has taken at the same shapes. A wait on the device keeps one host thread busy for as long as it lasts;
+# that phase has taken at the same shapes (per orientation block where the count changes with every batch, as in the
+# fine pass). A wait on the device keeps one host thread busy for as long as it lasts;
 # a sleep does not, and the cores go to RELION's threads. Default 0.85 (0 turns it off). Below 1 the sleep ends before
 # the chip does unless a phase got faster than it has ever been.
 SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
@@ -147,12 +148,14 @@ class Resident:
                       batches=0, rows=0, rows_padded=0, slept_s=0.0)
         self.pred = {}          # (phase, shapes) -> its shortest wall so far (TT_RELION_SYNC_SLEEP)
 
-    def _mark(self, name, t0, key=None):
+    def _mark(self, name, t0, key=None, per=1):
         """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
-        device time, for TT_RELION_SYNC_SLEEP."""
+        device time, for TT_RELION_SYNC_SLEEP. per: a size the phase's time grows with and the key leaves out (the
+        orientations of a fine batch's union, a new number every batch); the prediction is then the shortest time
+        per unit, which a fixed cost keeps below the next batch's own unless it is larger than any before."""
         if SYNC_SLEEP > 0 and key is not None:
             key = (name,) + tuple(key)
-            d = t0 + SYNC_SLEEP * self.pred.get(key, 0.0) - time.time()
+            d = t0 + SYNC_SLEEP * self.pred.get(key, 0.0) * per - time.time()
             if d > 0.003:
                 time.sleep(d)
                 self.c["slept_s"] += d
@@ -160,7 +163,7 @@ class Resident:
         t1 = time.time()
         self.c[name] += t1 - t0
         if SYNC_SLEEP > 0 and key is not None:
-            self.pred[key] = min(self.pred.get(key, 1e9), t1 - t0)
+            self.pred[key] = min(self.pred.get(key, 1e9), (t1 - t0) / per)
         return t1
 
     def _sub(self, name, t0):
@@ -512,9 +515,10 @@ class Resident:
             else:
                 ne = len(eul[o0:o0 + omax])
                 refs = self._project(eul[o0:o0 + omax])
-                t0 = self._mark("proj_s", t0, (ne, self.NC))
+                nblk = -(-ne // OBLK)
+                t0 = self._mark("proj_s", t0, (self.NC,), nblk)
                 s, s2 = self._balance(refs, ma, ma2)
-                t0 = self._mark("refdig_s", t0, (ne, self.Kp))
+                t0 = self._mark("refdig_s", t0, (self.Kp,), nblk)
                 if ref_key is not None:
                     self._drop_refs()
                     self.refs, self.bal, self.ref_key = refs, (s, s2), ref_key
