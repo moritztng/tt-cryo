@@ -207,7 +207,7 @@ AICLK min 1350 MHz in every leg, load1 24-46 (replay_flat.jsonl). Against float6
 Steady, 1,200 calls, ms of chip per call (a particle is one coarse and one fine call):
   m26_flat_a  ef4100f1  flat form                                   25.51  (proj 24.13)
   m26_rt_a    2c42e78a  + translation count as a runtime argument     9.83  (proj 8.48)
-  m26_sl_a    next      + sleep prediction without the first run      8.48  (proj 6.84, imgdig 0.98)
+  m26_sl_a    43d4cc0e    + sleep prediction without the first run      8.48  (proj 6.84, imgdig 0.98)
 The first number held a kernel build per distinct translation count (up to 16 in a fine pass) and the sleeps those
 builds seeded. Warm batches of 32 particles in m26_sl_a: coarse 0.40-0.52 s (~5,200 orientations), fine 0.19-0.33 s
 (~1,500 orientations, up to three programs of 16 translations). m26_mix_a (padded form, fine pass on the union
