@@ -1,0 +1,73 @@
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -1767,6 +1767,11 @@
+ 						op.local_Minvsigma2.ydim,
+ 						op.local_Minvsigma2.zdim,
+ 						op.local_Minvsigma2.xdim-1);
++#ifdef ALTCPU
++				// relion5-cc-ref: the coarse cross-correlation reads the reference rows of a search without orientation priors
++				if (do_CC && baseMLO->mymodel.orientational_prior_mode == NOPRIOR && baseMLO->mymodel.nr_bodies == 1 && !op.is_tomo)
++					projKernel.refs = accMLO->bundle->projectors[iproj].refs;
++#endif
+ 
+                 runDiff2KernelCoarse(
+ 						projKernel,
+diff --git a/src/acc/cpu/cpu_kernels/diff2.h b/src/acc/cpu/cpu_kernels/diff2.h
+--- a/src/acc/cpu/cpu_kernels/diff2.h
++++ b/src/acc/cpu/cpu_kernels/diff2.h
+@@ -825,20 +825,42 @@
+ 		e6 = g_eulers[iorient*9+6];
+ 		e7 = g_eulers[iorient*9+7];
+ 
++		// relion5-cc-ref: without orientation priors every particle projects the same matrices, so the projection of a
++		// matrix is made once and read by every later particle (the row cache of relion5-ref-cache, same layout)
++		bool ref_fill = false;
++		AccRefCache::Row *ref_row = (REF3D && projector.refs) ?
++				projector.refs->row(g_eulers + iorient*9, xSize, ySize, projector.maxR, ref_fill) : NULL;
++		if (ref_row && !ref_fill) {
++			const XFLOAT *cr = ref_row->v, *ci = ref_row->v + (size_t)xSize * ySize;
++			for(long k = 0; k < n; k++) {
++				ref_real[k] = cr[at[k]];
++				ref_imag[k] = ci[at[k]];
++			}
++		}
++		else {
+ #if _OPENMP >= 201307	// For OpenMP 4.0 and later
+-		#pragma omp simd simdlen(SIMD_LEN)
++			#pragma omp simd simdlen(SIMD_LEN)
+ #endif
+-		for(long k = 0; k < n; k++) {
+-			if(REF3D)
+-				projector.project3Dmodel(
+-					px[k], py[k],
+-					e0, e1, e3, e4, e6, e7,
+-					ref_real[k], ref_imag[k]);
+-			else
+-				projector.project2Dmodel(
+-					px[k], py[k],
+-					e0, e1, e3, e4,
+-					ref_real[k], ref_imag[k]);
++			for(long k = 0; k < n; k++) {
++				if(REF3D)
++					projector.project3Dmodel(
++						px[k], py[k],
++						e0, e1, e3, e4, e6, e7,
++						ref_real[k], ref_imag[k]);
++				else
++					projector.project2Dmodel(
++						px[k], py[k],
++						e0, e1, e3, e4,
++						ref_real[k], ref_imag[k]);
++			}
++			if (ref_fill) {
++				XFLOAT *cr = ref_row->v, *ci = ref_row->v + (size_t)xSize * ySize;
++				for(long k = 0; k < n; k++) {
++					cr[at[k]] = ref_real[k];
++					ci[at[k]] = ref_imag[k];
++				}
++				AccRefCache::ready(ref_row);
++			}
+ 		}
+ 
+ 		XFLOAT sum_norm = (XFLOAT)0.0;
