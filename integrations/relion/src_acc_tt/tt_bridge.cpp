@@ -479,6 +479,80 @@ void diff2FineCheck(const float *diff2s, long significant_num)
 	}
 }
 
+namespace
+{
+	// tt_relion.relion.<name>, looked up once; NULL (and a line on stderr) when it is missing. GIL held.
+	PyObject *relionFn(std::atomic<PyObject*> &slot, const char *name)
+	{
+		PyObject *f = slot.load(std::memory_order_acquire);
+		if (f != nullptr)
+			return f;
+		PyObject *mod = PyImport_ImportModule("tt_relion.relion");
+		f = mod ? PyObject_GetAttrString(mod, name) : nullptr;
+		Py_XDECREF(mod);
+		if (f == nullptr || !PyCallable_Check(f))
+		{
+			PyErr_Clear();
+			std::fprintf(stderr, "TTBridge: tt_relion.relion.%s missing\n", name);
+			return nullptr;
+		}
+		slot.store(f, std::memory_order_release);
+		return f;
+	}
+}
+
+bool splatBatch(const float *eulers, const float *rows, long n, int r, float padding_factor)
+{
+	static std::atomic<bool> usable{true};
+	static std::atomic<PyObject*> fn{nullptr};
+	if (n <= 0 || !usable.load(std::memory_order_acquire) || !ensureReady())
+		return false;
+	PyGILState_STATE gil = PyGILState_Ensure();
+	PyObject *f = relionFn(fn, "splat_batch"), *res = nullptr;
+	if (f != nullptr)
+	{
+		const Py_ssize_t w = (Py_ssize_t)sizeof(float);
+		PyObject *e = PyMemoryView_FromMemory((char*)eulers, n * 9 * w, PyBUF_READ);
+		PyObject *v = PyMemoryView_FromMemory((char*)rows, n * (2 * r + 1) * (Py_ssize_t)(r + 1) * 3 * w, PyBUF_READ);
+		if (e != nullptr && v != nullptr)
+			res = PyObject_CallFunction(f, "OOlid", e, v, n, r, (double)padding_factor);
+		Py_XDECREF(e);
+		Py_XDECREF(v);
+		if (res == nullptr)
+		{
+			PyErr_Print();
+			std::fprintf(stderr, "TTBridge: splat_batch raised, the back-projection stays on the host\n");
+		}
+	}
+	if (res == nullptr)
+		usable.store(false, std::memory_order_release);
+	Py_XDECREF(res);
+	PyGILState_Release(gil);
+	return res != nullptr;
+}
+
+bool splatVolume(double *out, int Z, int Y, int X, int initZ, int initY)
+{
+	static std::atomic<PyObject*> fn{nullptr};
+	if (!ensureReady())
+		return false;
+	PyGILState_STATE gil = PyGILState_Ensure();
+	PyObject *f = relionFn(fn, "splat_volume"), *res = nullptr;
+	if (f != nullptr)
+	{
+		PyObject *o = PyMemoryView_FromMemory((char*)out, (Py_ssize_t)Z * Y * X * 3 * (Py_ssize_t)sizeof(double), PyBUF_WRITE);
+		if (o != nullptr)
+			res = PyObject_CallFunction(f, "Oiiiii", o, Z, Y, X, initZ, initY);
+		Py_XDECREF(o);
+		if (res == nullptr)
+			PyErr_Print();
+	}
+	const bool ok = res != nullptr;
+	Py_XDECREF(res);
+	PyGILState_Release(gil);
+	return ok;
+}
+
 void report()
 {
 	std::fprintf(stderr, "TTBridge: diff2Coarse handled=%ld declined=%ld\n",

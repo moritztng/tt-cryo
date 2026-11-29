@@ -105,6 +105,15 @@ namespace TTBridge
 			double significant_weight, double weight_norm, double part_scale, bool refs_are_ctf_corrected,
 			long orientation_num, long translation_num, long image_size, long shells);
 
+	// The back-projection on the chips (TT_RELION_SPLAT_CHIP, tt_relion/splat.py). splatBatch: n orientations into
+	// the volume a chip of this rank keeps; eulers [n][9] RELION's matrices, rows [n][2 r + 1][r + 1][3] the weighted
+	// image of each (row y + r, pixel x; real, imag, weight; zero where RELION splats nothing). False: nothing was
+	// taken and the caller splats on the host. splatVolume: adds the chips' volumes to out, double [Z][Y][X][3]
+	// (voxel (x, y, z) at [z - initZ][y - initY][x]); the chips start again from zero. False on failure: the run
+	// must stop, the batches are on the chips only.
+	bool splatBatch(const float *eulers, const float *rows, long n, int r, float padding_factor);
+	bool splatVolume(double *out, int Z, int Y, int X, int initZ, int initY);
+
 	// Diagnostics: how many calls were handled on device and how many declined.
 	void report();
 }
