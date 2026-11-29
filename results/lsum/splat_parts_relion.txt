@@ -1,0 +1,16 @@
+2026-11-29T04:09:25Z build n start
+2026-11-29T04:10:49Z build n rc=0
+sp_p4 j 4 done rc=1 2026-11-29T04:11:46Z load1 38.37 tables: 2
+TTPROF oneParticle                                      156.2183       154.0810          512   100.00%
+TTPROF storeWeightedSums                                 22.3669        21.6382          512    14.04%
+TTPROF wavg                                               8.9846         8.8733          512     5.76%
+TTPROF backproject                                       12.8500        12.2332          512     7.94%
+TTPROF splat_sort                                         2.8156         2.5079           58     1.63%
+TTPROF splat_apply                                        7.4521         7.4518           58     4.84%
+TTPROF oneParticle                                      161.8079       159.4695          512   100.00%
+TTPROF storeWeightedSums                                 22.7740        22.4871          512    14.10%
+TTPROF wavg                                               9.3489         9.3275          512     5.85%
+TTPROF backproject                                       12.7028        12.6245          512     7.92%
+TTPROF splat_sort                                         2.5360         2.5356           60     1.59%
+TTPROF splat_apply                                        7.6390         7.6378           60     4.79%
+2026-11-29T04:11:46Z splatprof done

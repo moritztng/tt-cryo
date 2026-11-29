@@ -24,6 +24,25 @@ git checkout -q "$REV"
 # relion5-prep (rlx-prep): particle prep on tables and its own FFT plans; TT_RELION_PREP=0 at run time takes RELION's code.
 # relion5-tt-candidates (rlx-bridge): the coarse pass may hand back candidates instead of the dense matrix (used only
 # with TT_RELION_CAND_WINDOW). relion5-particle-arena: --j may exceed the core count. CANDIDATES=0 / ARENA=0 leave them out.
+# relion5-sums-chip (rlx-lsum): storeWeightedSums asks the bridge for wavg's sums as shell sums from a chip
+# (TT_RELION_WAVG=1 at run time, off by default); SUMS_CHIP=0 leaves it out.
+# relion5-sums-row (rlx-lsum): the back-projection image row by image row with its terms in double, added straight
+# to the volume (TT_RELION_SPLAT_ROW=1 at run time, off by default; the deferred log is then not used); SUMS_ROW=0
+# leaves it out.
+# relion5-splat-prof (rlx-lsum): TTPROF regions splat_sort and splat_apply inside the deferred splat (two timer calls
+# per batch of the log); SPLAT_PROF=0 leaves it out.
+# relion5-splat-ahead (rlx-lsum, needs relion5-splat-prof): the deferred splat asks for the voxels of the pixel n places
+# ahead in its sorted log (TT_RELION_SPLAT_AHEAD=<n> at run time, 0 = off is the default); SPLAT_AHEAD=0 leaves it out.
+# relion5-splat-floor (rlx-lsum, needs relion5-splat-ahead): the deferred splat takes floor() by truncation instead of
+# seven libm calls per pixel (the build has no SSE4.1); the same integers (perf/rlx/lsum/floor_check.cpp, every float
+# below 1e9). SPLAT_FLOOR=0 leaves it out.
+# CXXFLAGS_EXTRA="...": extra compiler flags for all of RELION (rlx-lsum: stock builds with plain -O3, i.e. SSE2).
+# relion5-sums-avx2 (rlx-lsum): the wavg and back-projection kernels compiled for AVX2 (the rest of RELION stays as
+# built); SUMS_AVX2=1 puts it in (off by default until graded; needs an AVX2 host).
+# relion5-proj-avx2 (rlx-lsum, needs relion5-sums-avx2): the projector kernel class compiled for AVX2 as well, so the
+# sums kernels take it inline (the SSE2 diff2 kernels then call it out of line); PROJ_AVX2=1 puts it in.
+# relion5-splat-avx2 (rlx-lsum, needs relion5-splat-floor): the deferred splat's flush compiled for AVX2; SPLAT_AVX2=1
+# puts it in.
 # relion5-sums-shared (rlx-wide): in a search without orientation priors the back-projection adds each (particle,
 # orientation) to a row per rotation matrix and splats every row once at the end of the E-step. Left out unless
 # SUMS_SHARED=1 (needs the full default series before it); TT_RELION_SUMS_SHARED=0 turns it off at run time.
@@ -32,14 +51,17 @@ git checkout -q "$REV"
 # relion5-sums-z (rlx-wide): both sums kernels make Z = sum over a particle's significant translations of weight x
 # phase once per orientation and apply image, reference and CTF to it once. Left out unless SUMS_Z=1 (needs
 # REF_CACHE=1); TT_RELION_SUMS_Z=0 at run time.
+# relion5-sums-chip, relion5-sums-row, relion5-sums-avx2 and relion5-proj-avx2 are written against the sums code
+# without rlx-wide's three patches and do not apply after them: SUMS_SHARED=1 leaves all four out. The splat patches
+# (prof, ahead, floor) apply either way.
 # relion5-mpi-block: RELION's own bug, always applied. Without it the final map of a job whose packed sums pass
 # 4 GiB (box 360 at --pad 2) is built from half 1 alone.
-for p in relion5-mpi-block relion5-tt $([ "${CANDIDATES:-1}" = 1 ] && echo relion5-tt-candidates) relion5-coarse-blocking relion5-nonzeroprob relion5-estep-profile relion5-prep relion5-sums-record $([ "${SUMS_SPARSE:-1}" = 1 ] && echo relion5-sums-sparse) $([ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-memory) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-defer) $([ "${SUMS_PREFETCH:-1}" = 1 ] && echo relion5-sums-prefetch) $([ "${PLAN_CACHE:-1}" = 1 ] && echo relion5-plan-cache) $([ "${HOST_THREADS:-1}" = 1 ] && echo relion5-host-threads) $([ "${ARENA:-1}" = 1 ] && echo relion5-particle-arena) $([ "${SUMS_SHARED:-0}" = 1 ] && echo relion5-sums-shared) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && echo relion5-ref-cache) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && [ "${SUMS_Z:-0}" = 1 ] && echo relion5-sums-z); do
+for p in relion5-mpi-block relion5-tt $([ "${CANDIDATES:-1}" = 1 ] && echo relion5-tt-candidates) relion5-coarse-blocking relion5-nonzeroprob relion5-estep-profile relion5-prep relion5-sums-record $([ "${SUMS_SPARSE:-1}" = 1 ] && echo relion5-sums-sparse) $([ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-memory) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-defer) $([ "${SUMS_PREFETCH:-1}" = 1 ] && echo relion5-sums-prefetch) $([ "${PLAN_CACHE:-1}" = 1 ] && echo relion5-plan-cache) $([ "${HOST_THREADS:-1}" = 1 ] && echo relion5-host-threads) $([ "${ARENA:-1}" = 1 ] && echo relion5-particle-arena) $([ "${SUMS_SHARED:-0}" = 1 ] && echo relion5-sums-shared) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && echo relion5-ref-cache) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && [ "${SUMS_Z:-0}" = 1 ] && echo relion5-sums-z) $([ "${SUMS_CHIP:-1}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && echo relion5-sums-chip) $([ "${SUMS_ROW:-1}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && echo relion5-sums-row) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && echo relion5-splat-prof) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && [ "${SPLAT_AHEAD:-1}" = 1 ] && echo relion5-splat-ahead) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && [ "${SPLAT_AHEAD:-1}" = 1 ] && [ "${SPLAT_FLOOR:-1}" = 1 ] && echo relion5-splat-floor) $([ "${SUMS_AVX2:-0}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && echo relion5-sums-avx2) $([ "${SUMS_AVX2:-0}" = 1 ] && [ "${SUMS_SHARED:-0}" != 1 ] && [ "${PROJ_AVX2:-0}" = 1 ] && echo relion5-proj-avx2) $([ "${SPLAT_AVX2:-0}" = 1 ] && echo relion5-splat-avx2); do
   git apply "$HERE/$p.patch"
 done
 mkdir -p src/acc/tt build
 cp "$HERE"/src_acc_tt/* src/acc/tt/
 cd build
 "$CMAKE" .. -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DALTCPU=ON -DCUDA=OFF \
-  -DTT=ON -DGUI=OFF -DFETCH_WEIGHTS=OFF
+  -DTT=ON -DGUI=OFF -DFETCH_WEIGHTS=OFF ${CXXFLAGS_EXTRA:+"-DCMAKE_CXX_FLAGS=$CXXFLAGS_EXTRA"}
 make -j"${JOBS:-$(( $(nproc) / 4 ))}" refine_mpi

@@ -1,0 +1,15 @@
+2026-11-29T04:37:51Z build v2 rc=0
+2026-11-29T04:39:13Z build v5 rc=0
+sv_a build v2 load1 16.59 oneParticle 114.74(512) getFourierTransformsAndCtfs 0.99(515) weightPass 99.51(1026) storeWeightedSums 14.50(512) wavg 5.66(513) backproject 8.34(512) splat_sort 2.05(58) splat_apply 4.72(57) oneParticle 115.75(512) getFourierTransformsAndCtfs 1.01(515) weightPass 99.61(1025) storeWeightedSums 15.27(512) wavg 5.93(512) backproject 8.82(512) splat_sort 2.11(60) splat_apply 4.97(60) 
+sv_b build q load1 16.91 oneParticle 141.05(512) getFourierTransformsAndCtfs 0.97(515) weightPass 122.28(1026) storeWeightedSums 18.02(512) wavg 8.46(512) backproject 9.03(512) splat_sort 2.03(58) splat_apply 4.86(58) oneParticle 144.25(512) getFourierTransformsAndCtfs 0.98(515) weightPass 124.46(1024) storeWeightedSums 18.81(512) wavg 8.86(512) backproject 9.42(512) splat_sort 2.07(60) splat_apply 5.02(60) 
+sv_c build v5 load1 13.63 oneParticle 109.28(512) getFourierTransformsAndCtfs 0.93(515) weightPass 94.08(1024) storeWeightedSums 14.26(512) wavg 5.43(512) backproject 8.38(512) splat_sort 1.96(58) splat_apply 4.79(58) oneParticle 112.79(512) getFourierTransformsAndCtfs 0.95(515) weightPass 96.73(1024) storeWeightedSums 15.10(512) wavg 5.94(512) backproject 8.71(512) splat_sort 2.08(60) splat_apply 4.96(60) 
+sv_d build q load1 12.06 oneParticle 139.74(512) getFourierTransformsAndCtfs 0.97(515) weightPass 120.80(1024) storeWeightedSums 17.97(512) wavg 8.42(512) backproject 9.02(512) splat_sort 1.99(58) splat_apply 4.84(58) oneParticle 144.26(512) getFourierTransformsAndCtfs 0.96(515) weightPass 124.59(1025) storeWeightedSums 18.86(512) wavg 8.86(512) backproject 9.46(512) splat_sort 2.10(60) splat_apply 5.01(60) 
+sv_e build v5 load1 14.17 oneParticle 109.60(512) getFourierTransformsAndCtfs 0.94(515) weightPass 94.35(1024) storeWeightedSums 14.30(512) wavg 5.51(512) backproject 8.34(512) splat_sort 2.01(58) splat_apply 4.79(58) oneParticle 111.43(512) getFourierTransformsAndCtfs 0.94(515) weightPass 95.85(1025) storeWeightedSums 14.81(512) wavg 5.66(512) backproject 8.70(512) splat_sort 2.09(60) splat_apply 4.95(60) 
+sv_f build v2 load1 13.59 oneParticle 112.56(512) getFourierTransformsAndCtfs 0.98(515) weightPass 97.10(1024) storeWeightedSums 14.48(512) wavg 5.58(512) backproject 8.39(512) splat_sort 2.01(58) splat_apply 4.78(58) oneParticle 114.99(512) getFourierTransformsAndCtfs 0.99(515) weightPass 98.96(1024) storeWeightedSums 15.04(512) wavg 5.82(512) backproject 8.71(512) splat_sort 2.07(60) splat_apply 4.93(60) 
+2026-11-29T04:45:30Z check v2 rc=0 records 48
+particles 48 48 shared 48
+bp_data closer on 23 equal on 6 of 48 worst new 1.23e-07 worst old 1.27e-07 worst ratio new/old 1.119
+bp_weight closer on 27 equal on 2 of 48 worst new 1.13e-07 worst old 1.18e-07 worst ratio new/old 1.150
+parts closer on 26 equal on 1 of 48 worst new 3.1e-07 worst old 2.93e-07 worst ratio new/old 1.164
+XA closer on 26 equal on 0 of 48 worst new 3.09e-07 worst old 2.55e-07 worst ratio new/old 1.475
+AA closer on 27 equal on 0 of 48 worst new 3.32e-07 worst old 3.36e-07 worst ratio new/old 1.395

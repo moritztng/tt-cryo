@@ -63,6 +63,7 @@ def main():
     batchlog = os.environ.get("TT_RELION_BATCHLOG", "") not in ("", "0")
     seen = {}                           # the op's phase seconds at the last batch line
     t_open, calls, client = time.time(), 0, {}
+    wavg_n, wavg_s = 0, 0.0             # wavg requests and the seconds in them
     up = mm = down = 0.0
     cpu0 = None
     for line in sys.stdin:
@@ -83,6 +84,34 @@ def main():
             if s_ is not None:
                 s_.close()
         shm = segs[name]
+        if req.get("op") == "wavg":
+            # RELION's wavg sums of N particles as shell sums (Resident.wavg_shells). The segment (wavg_wire): float64 w [O, T]
+            # (normalised, 0 where not significant) and out [3, shells] (parts, XA, AA), then float32 eul [O, 9],
+            # x, y, shell of each pixel, image re, im, g (what multiplies the projection) [P] each, tx, ty [T].
+            # "no" when this chip does not hold the model: the caller runs RELION's kernel.
+            from tt_relion import wavg_wire
+            P, shells = req["dims"]
+            on, nt = req["on"], req["nt"]
+            if res is None or res.model_key != req["model_key"]:
+                reply.write("no\n")
+                continue
+            buf = np.ndarray((wavg_wire.words(P, shells, on, nt)[2],), np.float32, shm.buf)
+            x, y, ires, eul, w, xr, xi, g, tx, ty, d = wavg_wire.unpack(buf, P, shells, on, nt)
+            res.set_radius(req["maxR2"])
+            import zlib
+            ir = ires.astype(np.int64)
+            key = (P, shells, zlib.crc32(ires.tobytes()), zlib.crc32(x.tobytes() + y.tobytes()))
+            t1 = time.time()
+            got = res.wavg_shells(key, x, y, ir, shells, eul, np.array(on), w, xr, xi, g, tx, ty)
+            d[:] = np.concatenate([np.concatenate(v) for v in got])
+            O, T = sum(on), len(on)       # logged below: orientations and particles of the request
+            del d, eul, x, y, ires, xr, xi, g, tx, ty, buf
+            wavg_n, wavg_s = wavg_n + 1, wavg_s + time.time() - t1
+            mm += time.time() - t1        # the chip is busy with it: counted in busy_s
+            if batchlog:
+                print("TTW %.4f %.4f %d %d %d" % (t0, time.time() - t0, O, T, P), file=sys.stderr, flush=True)
+            reply.write("ok\n")
+            continue
         if req.get("op") == "d2":
             if res is None:
                 from tt_relion.resident import Resident
@@ -213,6 +242,8 @@ def main():
     # The WALLMAP reads this (perf/rlx/wallmap.py). busy_s = up + mm + down; mm_s is the matmul alone,
     # synchronised; the client fields are the bridge's (round trip incl. the server, shm copies, bytes).
     # Print before close_device so teardown time is excluded from cpu_s and totals flush even if teardown hangs.
+    if wavg_n:
+        print("TTWAVG chip=%s calls=%d s=%.3f" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), wavg_n, wavg_s), file=sys.stderr, flush=True)
     print("TTDEV chip=%s calls=%d busy_s=%.3f up_s=%.3f mm_s=%.3f down_s=%.3f life_s=%.3f client=%s"
           % (os.environ.get("TT_VISIBLE_DEVICES", "?"), calls, up + mm + down, up, mm, down,
              time.time() - t_open, json.dumps(client, separators=(",", ":"))), file=sys.stderr, flush=True)

@@ -1,0 +1,32 @@
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+index 7d8445b4..90ae13c5 100644
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -3752,6 +3752,27 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+ 						op.local_Minvsigma2.xdim-1);
+ 
+ 				CTIC(accMLO->timer,"wavg");
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++				// TT_RELION_WAVG=1: the three sums come from a chip as shell sums, laid into the per-pixel arrays so
++				// that the fold over Mresol_fine below reads them unchanged. One class only (the parts array is shared
++				// by the classes and the bridge overwrites it); declined (false) runs the kernel.
++				if (!(sp.iclass_min == sp.iclass_max && projKernel.mdlZ != 0 && !accMLO->dataIs3D &&
++				      TTBridge::wavgShells(
++						(const float*)projKernel.mdlComplex,
++						projKernel.mdlX, projKernel.mdlXY / projKernel.mdlX, projKernel.mdlZ,
++						projKernel.mdlInitY, projKernel.mdlInitZ,
++						projKernel.maxR, projKernel.maxR2_padded, projKernel.padding_factor,
++						projKernel.imgX, projKernel.imgY,
++						~eulers[iclass],
++						&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset],
++						&(~Fimgs)[re_offset], &(~Fimgs)[im_offset],
++						&(~sorted_weights)[classPos], ~ctfs, baseMLO->Mresol_fine[optics_group].data,
++						&(~wdiff2s)[sum_offset], &(~wdiff2s)[XA_offset+AAXA_pos], &(~wdiff2s)[AA_offset+AAXA_pos],
++						(double)(XFLOAT) op.significant_weight, (double)(XFLOAT) op.sum_weight, (double) part_scale,
++						baseMLO->refs_are_ctf_corrected,
++						(long)orientation_num, (long)translation_num, (long)image_size,
++						(long)(baseMLO->image_current_size[optics_group] / 2 + 1))))
++#endif
+ 				runWavgKernel(
+ 						projKernel,
+ 						~eulers[iclass],

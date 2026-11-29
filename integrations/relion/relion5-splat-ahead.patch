@@ -1,0 +1,27 @@
+diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
+index fd614b7e..c3a66a6d 100644
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -177,6 +177,22 @@ void AccBackprojector::splatFlush(bool wait, bool tail)
+ 			std::lock_guard<std::mutex> l0(splat->slabs[z / AccSplatLog::SLAB]), l1(splat->slabs[z / AccSplatLog::SLAB + 1]);
+ 			for (size_t i = run0; i < run1; i++)
+ 			{
++				// TT_RELION_SPLAT_AHEAD=<n> (rlx-lsum): fetch the eight voxel pairs of the pixel n places ahead in the sorted
++				// log for writing. The log is sorted by tile, not by voxel, so inside a tile every pixel still lands on
++				// lines the caches have not seen; the addresses are known, so they can be asked for early. Nothing about
++				// the sums changes: same terms, same order.
++				static const int ahead = []{ const char *e = getenv("TT_RELION_SPLAT_AHEAD"); return e ? atoi(e) : 0; }();
++				if (ahead > 0 && i + ahead < run1)
++				{
++					const AccSplatPixel &a = sorted[i + ahead];
++					const char *c = (const char *)(v + 3UL * ((size_t)((int)floorf(a.zp) - mdlInitZ) * mdl_x_mdl_y
++						+ (size_t)((int)floorf(a.yp) - mdlInitY) * mdl_x + (size_t)(int)floorf(a.xp)));
++					const size_t row = 3UL * mdl_x * sizeof(XFLOAT), plane = 3UL * mdl_x_mdl_y * sizeof(XFLOAT);
++					__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1);
++					__builtin_prefetch(c + row, 1); __builtin_prefetch(c + row + 20, 1);
++					__builtin_prefetch(c + plane, 1); __builtin_prefetch(c + plane + 20, 1);
++					__builtin_prefetch(c + plane + row, 1); __builtin_prefetch(c + plane + row + 20, 1);
++				}
+ 				const AccSplatPixel &p = sorted[i];
+ 				int x0 = floorf(p.xp);
+ 				XFLOAT fx = p.xp - x0;

@@ -1,0 +1,35 @@
+2026-11-29T04:49:06Z build r rc=0
+2026-11-29T04:49:43Z s26r records 194
+particles 48
+eulers                 bit-equal on 48 of 48
+Fimg_real              bit-equal on 48 of 48
+Fimg_imag              bit-equal on 48 of 48
+trans_x                bit-equal on 48 of 48
+trans_y                bit-equal on 48 of 48
+weights                bit-equal on 48 of 48
+ctfs                   bit-equal on 48 of 48
+wdiff2s_parts          bit-equal on 48 of 48
+wdiff2s_AA             bit-equal on 48 of 48
+wdiff2s_XA             bit-equal on 48 of 48
+Fimg_nomask_real       bit-equal on 48 of 48
+Fimg_nomask_imag       bit-equal on 48 of 48
+Minvsigma2s            bit-equal on 48 of 48
+bp_index               bit-equal on 48 of 48
+bp_real                bit-equal on 48 of 48
+bp_imag                bit-equal on 48 of 48
+bp_weight              bit-equal on 48 of 48
+Mresol_fine            bit-equal on 48 of 48
+data_vs_prior          bit-equal on 48 of 48
+fine_weights           bit-equal on 48 of 48
+fine_rot_id            bit-equal on 48 of 48
+fine_rot_idx           bit-equal on 48 of 48
+fine_trans_idx         bit-equal on 48 of 48
+fine_ihidden_overs     bit-equal on 48 of 48
+wsum_sigma2_noise      bit-equal on 48 of 48
+wsum_pdf_direction     bit-equal on 48 of 48
+mdl                    bit-equal on 48 of 48
+sx_a build r load1 8.85 oneParticle 136.26(512) storeWeightedSums 15.86(512) wavg 6.94(512) backproject 8.40(512) oneParticle 139.56(512) storeWeightedSums 16.53(512) wavg 7.30(512) backproject 8.71(512) 
+sx_b build q load1 9.96 oneParticle 137.90(512) storeWeightedSums 17.88(512) wavg 8.38(512) backproject 8.98(512) oneParticle 142.04(512) storeWeightedSums 18.77(512) wavg 8.84(512) backproject 9.41(512) 
+sx_c build q load1 10.95 oneParticle 139.18(512) storeWeightedSums 17.95(512) wavg 8.43(512) backproject 8.99(512) oneParticle 141.53(512) storeWeightedSums 18.68(512) wavg 8.80(512) backproject 9.37(512) 
+sx_d build r load1 25.03 oneParticle 153.41(512) storeWeightedSums 17.19(512) wavg 7.70(512) backproject 8.92(512) oneParticle 159.63(512) storeWeightedSums 18.06(512) wavg 8.04(512) backproject 9.45(512) 
+2026-11-29T04:53:53Z avxab done

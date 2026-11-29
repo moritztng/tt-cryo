@@ -1,0 +1,5 @@
+row_b1 switch 1 load1 start load: 42.66 end 37.52 wavg 9.76 backproject 12.90 wavg 9.88 backproject 13.28 
+row_b0 switch 0 load1 start load: 37.52 end 36.56 wavg 9.73 backproject 12.93 wavg 10.83 backproject 13.47 
+row_c0 switch 0 load1 start load: 36.56 end 32.52 wavg 9.45 backproject 12.86 wavg 10.04 backproject 13.36 
+row_c1 switch 1 load1 start load: 32.52 end 32.76 wavg 9.80 backproject 13.10 wavg 9.81 backproject 13.42 
+row_d1 switch 1 load1 start load: 32.76 end 35.99 wavg 8.92 backproject 12.74 wavg 10.44 backproject 13.23 
