@@ -1,0 +1,268 @@
+rlx-late: slab-list splat through RELION on chips 16-23 (K=4, 3 ranks, --j 288, every 8th particle), 2026-11-29.
+Base relion-xc = arms *0, lever relion-xd (SPLAT_SLAB=1) = arms *1. TTPROF columns: wall s, cpu s, calls, per follower rank.
+First cut (binary b23e4cfc, the walk took each slab's lists on arrival), lines up to the first "la1 done":
+  it026 backproject cpu 164.1 / 163.8 -> 180.2 / 178.5 s (worse: 1,681 walks against 590 batches), 0 pose rows,
+  half maps 1-c <= 5.4e-14.
+Second cut (binary 4e8c0230, the flusher takes everything waiting at once), lines after "xe built":
+  it026 (size 258): backproject cpu 164.1 / 163.8 -> 153.3 / 152.5 s per 6,400 particles (25.6 -> 23.9 ms per
+    particle; sort 36.2 + apply 56.7 -> apply 72.1), E wall 59.2 -> 59.8 s (8 chips are chip-bound), 0 of 13,156
+    rows differ in every column, half maps 1-c 0 / 2.05e-12, AICLK min 1350, 0 of 528 under 1200, load1 29 / 19.
+  it004 (size 152): backproject cpu 2.37 / 2.37 -> 2.13 / 2.22 s per 6,657-6,912 particles, E wall 22.1 -> 22.6 s,
+    0 pose rows (1 row in MaxValueProb / LogLikeli at 1e-6, the rerun noise of this shape), half maps
+    1-c 1.75e-14 / 2.54e-12, AICLK min 1343, 0 of 232 under 1200, load1 17 / 54.
+Raw status follows.
+
+2026-11-29T13:39:53Z la1 armed arms [ld0 ld1 le0 le1] src  xd b23e4cfc
+2026-11-29T14:41:18Z ld0 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 ../rlx-late/src relion-xc it026 extra [TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_PROJ_AHEAD=1 TT_RELION_SPLAT_AHEAD=32 TT_RELION_BATCHLOG=1 TT_RELION_WAVG=252] rem 420s MemAvailable 423 GB load1 3.83
+2026-11-29T14:42:36Z ld0 rc=1 wall 1:18.21 done=yes aiclk samples 528 under1200 0 min 1350 psm 45 load1 29.02
+P 13433 coarse: batches 7 particles/batch 32.0 rows/batch 288 tile_fill 0.56 O 5674 s/batch 0.882 total_s 6.2 particles/s/chip-busy 36.3
+P 26341 coarse: batches 454 particles/batch 29.0 rows/batch 261 tile_fill 0.51 O 5140 s/batch 0.543 total_s 246.3 particles/s/chip-busy 53.4
+P 26341 fine: batches 446 particles/batch 29.5 rows/batch 246 tile_fill 0.48 O 852 s/batch 0.193 total_s 86.2 particles/s/chip-busy 152.6
+span_s 67.4 chips 8 busy_s 338.7 busy_share 0.628
+estep 1: wall_s 59.2 batches 900 busy_s 332.5 busy_share 0.702 idle_ms_per_batch 156 tail_idle_s 17.9 slow_batches 8 slow_excess_s 47.7
+estep 2: wall_s 2.0 batches 7 busy_s 6.2 busy_share 0.388 idle_ms_per_batch 265 tail_idle_s 0.2 slow_batches 0 slow_excess_s 0.0
+26 all: span_s 59.2 batches 900 chip_s 333 busy_share 0.702 particles 13143 chip_ms/particle 25.3 (busy) 36.0 (wall)
+27 all: span_s 2.0 batches 7 chip_s 6 busy_share 0.388 particles 224 chip_ms/particle 27.6 (busy) 71.0 (wall)
+TTPROF oneParticle                                    17012.4425       259.8155         6401   100.00%
+TTPROF storeWeightedSums                               5324.8974       189.4913         6401    72.94%
+TTPROF wavg                                            5143.1967         8.3298         6421     3.21%
+TTPROF backproject                                      172.7247       164.0673         6403    63.15%
+TTPROF oneParticle                                    17380.6930       274.1591         6400   100.00%
+TTPROF storeWeightedSums                               4935.4941       189.2532         6400    69.03%
+TTPROF wavg                                            4751.5049         8.2520         6422     3.01%
+TTPROF backproject                                      171.9853       163.8462         6401    59.76%
+2026-11-29T14:42:36Z lf done load1 29.02
+TTPROF rank_pid=890400 stages=48 denominator=oneParticle
+TTPROF oneParticle                                    17012.4425       259.8155         6401   100.00%
+TTPROF storeWeightedSums                               5324.8974       189.4913         6401    72.94%
+TTPROF wavg                                            5143.1967         8.3298         6421     3.21%
+TTPROF backproject                                      172.7247       164.0673         6403    63.15%
+TTPROF splat_sort                                        36.2021        36.1776          590    13.92%
+TTPROF splat_apply                                       58.0617        56.7461          590    21.84%
+TTPROF rank_pid=890401 stages=48 denominator=oneParticle
+TTPROF oneParticle                                    17380.6930       274.1591         6400   100.00%
+TTPROF storeWeightedSums                               4935.4941       189.2532         6400    69.03%
+TTPROF wavg                                            4751.5049         8.2520         6422     3.01%
+TTPROF backproject                                      171.9853       163.8462         6401    59.76%
+TTPROF splat_sort                                        36.8083        36.7622          587    13.41%
+TTPROF splat_apply                                       58.2775        56.8465          587    20.73%
+2026-11-29T14:42:46Z ld1 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 ../rlx-late/src relion-xd it026 extra [TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_PROJ_AHEAD=1 TT_RELION_SPLAT_AHEAD=32 TT_RELION_BATCHLOG=1 TT_RELION_WAVG=252] rem 420s MemAvailable 424 GB load1 25.91
+2026-11-29T14:44:06Z ld1 rc=1 wall 1:20.24 done=yes aiclk samples 552 under1200 0 min 1350 psm 45 load1 17.56
+P 13433 coarse: batches 1 particles/batch 7.0 rows/batch 63 tile_fill 0.12 O 1206 s/batch 1.497 total_s 1.5 particles/s/chip-busy 4.7
+P 26341 coarse: batches 468 particles/batch 28.0 rows/batch 252 tile_fill 0.49 O 4979 s/batch 0.531 total_s 248.3 particles/s/chip-busy 52.9
+P 26341 fine: batches 453 particles/batch 29.0 rows/batch 242 tile_fill 0.47 O 839 s/batch 0.194 total_s 87.9 particles/s/chip-busy 149.7
+span_s 70.0 chips 8 busy_s 337.7 busy_share 0.603
+estep 1: wall_s 62.3 batches 921 busy_s 336.2 busy_share 0.675 idle_ms_per_batch 153 tail_idle_s 32.6 slow_batches 8 slow_excess_s 48.5
+estep 2: wall_s 1.5 batches 1 busy_s 1.5 busy_share 0.125 idle_ms_per_batch 0 tail_idle_s 0.0 slow_batches 0 slow_excess_s 0.0
+26 all: span_s 62.3 batches 921 chip_s 336 busy_share 0.675 particles 13124 chip_ms/particle 25.6 (busy) 38.0 (wall)
+27 all: span_s 1.5 batches 1 chip_s 1 busy_share 0.125 particles 7 chip_ms/particle 213.9 (busy) 1711.3 (wall)
+TTPROF oneParticle                                    17809.4529       274.8677         6400   100.00%
+TTPROF storeWeightedSums                               5600.5774       204.1544         6400    74.27%
+TTPROF wavg                                            4674.4873         8.6097         6425     3.13%
+TTPROF backproject                                      934.3137       180.1564         6407    65.54%
+TTPROF oneParticle                                    16860.9410       272.9304         6400   100.00%
+TTPROF storeWeightedSums                               5415.9689       202.7540         6401    74.29%
+TTPROF wavg                                            4307.7254         8.5597         6414     3.14%
+TTPROF backproject                                     1089.1259       178.5120         6405    65.41%
+2026-11-29T14:44:06Z lf done load1 17.56
+cmp ld0 ld1
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 0 max 0
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+ld1                                      res 10.263830  dOri 0.151549 dOff 0.157247  corr h1 1.000000 (1-c 5.36e-14)  h2 1.000000 (1-c 0.00e+00)
+TTPROF rank_pid=896147 stages=47 denominator=oneParticle
+TTPROF oneParticle                                    17809.4529       274.8677         6400   100.00%
+TTPROF storeWeightedSums                               5600.5774       204.1544         6400    74.27%
+TTPROF wavg                                            4674.4873         8.6097         6425     3.13%
+TTPROF backproject                                      934.3137       180.1564         6407    65.54%
+TTPROF splat_apply                                      193.2471        98.9484         1681    36.00%
+TTPROF rank_pid=896148 stages=47 denominator=oneParticle
+TTPROF oneParticle                                    16860.9410       272.9304         6400   100.00%
+TTPROF storeWeightedSums                               5415.9689       202.7540         6401    74.29%
+TTPROF wavg                                            4307.7254         8.5597         6414     3.14%
+TTPROF backproject                                     1089.1259       178.5120         6405    65.41%
+TTPROF splat_apply                                      194.7559        97.5349         1600    35.74%
+2026-11-29T14:44:10Z le0 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 ../rlx-late/src relion-xc it004 extra [TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_PROJ_AHEAD=1 TT_RELION_SPLAT_AHEAD=32 TT_RELION_BATCHLOG=1 TT_RELION_WAVG=252] rem 420s MemAvailable 420 GB load1 17.19
+2026-11-29T14:44:48Z le0 rc=1 wall 0:38.12 done=yes aiclk samples 232 under1200 0 min 1343 psm 45 load1 17.27
+P 285 coarse: batches 599 particles/batch 23.7 rows/batch 497 tile_fill 0.97 O 4607 s/batch 0.105 total_s 62.8 particles/s/chip-busy 225.9
+P 7364 fine: batches 25 particles/batch 26.3 rows/batch 994 tile_fill 0.97 O 507 s/batch 0.164 total_s 4.1 particles/s/chip-busy 160.2
+P 9188 coarse: batches 26 particles/batch 19.2 rows/batch 837 tile_fill 0.90 O 2818 s/batch 0.495 total_s 12.9 particles/s/chip-busy 38.7
+P 9188 fine: batches 508 particles/batch 24.9 rows/batch 988 tile_fill 0.97 O 555 s/batch 0.182 total_s 92.6 particles/s/chip-busy 136.6
+span_s 28.8 chips 8 busy_s 172.4 busy_share 0.749
+estep 1: wall_s 22.1 batches 1090 busy_s 160.0 busy_share 0.906 idle_ms_per_batch 10 tail_idle_s 5.5 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 1.8 batches 68 busy_s 12.4 busy_share 0.868 idle_ms_per_batch 1 tail_idle_s 0.7 slow_batches 0 slow_excess_s 0.0
+4 all: span_s 22.1 batches 1090 chip_s 160 busy_share 0.906 particles 13156 chip_ms/particle 12.2 (busy) 13.4 (wall)
+5 all: span_s 1.8 batches 68 chip_s 12 busy_share 0.868 particles 1032 chip_ms/particle 12.0 (busy) 13.8 (wall)
+TTPROF oneParticle                                     7151.3575        71.0421         6912   100.00%
+TTPROF storeWeightedSums                                 33.2867        19.1116         6912    26.90%
+TTPROF wavg                                              26.8087        12.6880         6912    17.86%
+TTPROF backproject                                        2.3874         2.3732         6912     3.34%
+TTPROF oneParticle                                     6835.5938        67.4691         6656   100.00%
+TTPROF storeWeightedSums                                 31.8697        18.8876         6657    27.99%
+TTPROF wavg                                              25.6212        12.6757         6659    18.79%
+TTPROF backproject                                        2.3855         2.3680         6659     3.51%
+2026-11-29T14:44:48Z lf done load1 17.27
+TTPROF rank_pid=902065 stages=53 denominator=oneParticle
+TTPROF oneParticle                                     7151.3575        71.0421         6912   100.00%
+TTPROF storeWeightedSums                                 33.2867        19.1116         6912    26.90%
+TTPROF wavg                                              26.8087        12.6880         6912    17.86%
+TTPROF backproject                                        2.3874         2.3732         6912     3.34%
+TTPROF shared_splat                                       0.5008         0.4984            1     0.70%
+TTPROF splat_sort                                         0.8456         0.8185           19     1.15%
+TTPROF splat_apply                                        1.7942         1.6257           19     2.29%
+TTPROF splat_flush_tail                                   0.0685         0.0685            1     0.10%
+TTPROF rank_pid=902066 stages=53 denominator=oneParticle
+TTPROF oneParticle                                     6835.5938        67.4691         6656   100.00%
+TTPROF storeWeightedSums                                 31.8697        18.8876         6657    27.99%
+TTPROF wavg                                              25.6212        12.6757         6659    18.79%
+TTPROF backproject                                        2.3855         2.3680         6659     3.51%
+TTPROF shared_splat                                       0.4954         0.4707            1     0.70%
+TTPROF splat_sort                                         0.7738         0.7738           20     1.15%
+TTPROF splat_apply                                        1.6564         1.6564           20     2.45%
+TTPROF splat_flush_tail                                   0.0387         0.0387            1     0.06%
+2026-11-29T14:44:58Z le1 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 ../rlx-late/src relion-xd it004 extra [TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_PROJ_AHEAD=1 TT_RELION_SPLAT_AHEAD=32 TT_RELION_BATCHLOG=1 TT_RELION_WAVG=252] rem 420s MemAvailable 418 GB load1 15.16
+2026-11-29T14:45:37Z le1 rc=1 wall 0:38.08 done=yes aiclk samples 232 under1200 0 min 1343 psm 45 load1 22.18
+P 285 coarse: batches 597 particles/batch 23.7 rows/batch 498 tile_fill 0.97 O 4607 s/batch 0.109 total_s 64.9 particles/s/chip-busy 218.3
+P 7364 fine: batches 22 particles/batch 27.2 rows/batch 996 tile_fill 0.97 O 473 s/batch 0.172 total_s 3.8 particles/s/chip-busy 158.7
+P 9188 coarse: batches 26 particles/batch 21.5 rows/batch 981 tile_fill 0.98 O 2985 s/batch 0.529 total_s 13.8 particles/s/chip-busy 40.6
+P 9188 fine: batches 506 particles/batch 24.9 rows/batch 983 tile_fill 0.97 O 551 s/batch 0.183 total_s 92.7 particles/s/chip-busy 135.6
+span_s 29.5 chips 8 busy_s 175.1 busy_share 0.741
+estep 1: wall_s 22.8 batches 1087 busy_s 163.3 busy_share 0.897 idle_ms_per_batch 9 tail_idle_s 6.5 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 1.7 batches 64 busy_s 11.8 busy_share 0.893 idle_ms_per_batch 0 tail_idle_s 0.6 slow_batches 0 slow_excess_s 0.0
+4 all: span_s 22.8 batches 1087 chip_s 163 busy_share 0.897 particles 13156 chip_ms/particle 12.4 (busy) 13.8 (wall)
+5 all: span_s 1.7 batches 64 chip_s 12 busy_share 0.893 particles 1004 chip_ms/particle 11.8 (busy) 13.2 (wall)
+TTPROF oneParticle                                     7135.1121        74.3650         6912   100.00%
+TTPROF storeWeightedSums                                 33.7058        19.1330         6913    25.73%
+TTPROF wavg                                              27.1242        12.6322         6913    16.99%
+TTPROF backproject                                        2.4358         2.4082         6913     3.24%
+TTPROF oneParticle                                     6917.2318        74.0334         6656   100.00%
+TTPROF storeWeightedSums                                 32.2810        18.9675         6656    25.62%
+TTPROF wavg                                              25.7885        12.5409         6658    16.94%
+TTPROF backproject                                        2.4322         2.4007         6657     3.24%
+2026-11-29T14:45:37Z lf done load1 26.65
+cmp le0 le1
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 1 max 1e-06
+_rlnLogLikeliContribution differ 1 max 2e-06
+_rlnNrOfSignificantSamples differ 0 max 0
+le1                                      res 20.973913  dOri 11.104727 dOff 3.132439  corr h1 1.000000 (1-c 0.00e+00)  h2 1.000000 (1-c 2.44e-12)
+TTPROF rank_pid=906328 stages=52 denominator=oneParticle
+TTPROF oneParticle                                     7135.1121        74.3650         6912   100.00%
+TTPROF storeWeightedSums                                 33.7058        19.1330         6913    25.73%
+TTPROF wavg                                              27.1242        12.6322         6913    16.99%
+TTPROF backproject                                        2.4358         2.4082         6913     3.24%
+TTPROF shared_splat                                       0.5453         0.4030            1     0.54%
+TTPROF splat_apply                                        2.9913         1.7487          128     2.35%
+TTPROF splat_flush_tail                                   0.0435         0.0435            1     0.06%
+TTPROF rank_pid=906329 stages=52 denominator=oneParticle
+TTPROF oneParticle                                     6917.2318        74.0334         6656   100.00%
+TTPROF storeWeightedSums                                 32.2810        18.9675         6656    25.62%
+TTPROF wavg                                              25.7885        12.5409         6658    16.94%
+TTPROF backproject                                        2.4322         2.4007         6657     3.24%
+TTPROF shared_splat                                       0.5964         0.4249            1     0.57%
+TTPROF splat_apply                                        3.1622         1.8458          136     2.49%
+TTPROF splat_flush_tail                                   0.0230         0.0230            1     0.03%
+2026-11-29T14:45:40Z la1 done
+2026-11-29T14:46:16Z xe built 4e8c0230: take-all flush; ld1 / le1 of 14:42Z-14:46Z kept as *_arrival
+2026-11-29T14:46:16Z la1 armed arms [ld1 le1] src  xd 4e8c0230
+2026-11-29T14:46:16Z ld1 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 ../rlx-late/src relion-xd it026 extra [TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_PROJ_AHEAD=1 TT_RELION_SPLAT_AHEAD=32 TT_RELION_BATCHLOG=1 TT_RELION_WAVG=252] rem 420s MemAvailable 423 GB load1 16.30
+2026-11-29T14:47:34Z ld1 rc=1 wall 1:18.18 done=yes aiclk samples 528 under1200 0 min 1350 psm 45 load1 19.37
+P 13433 coarse: batches 2 particles/batch 32.0 rows/batch 288 tile_fill 0.56 O 5670 s/batch 1.791 total_s 3.6 particles/s/chip-busy 17.9
+P 26341 coarse: batches 455 particles/batch 28.9 rows/batch 260 tile_fill 0.51 O 5133 s/batch 0.535 total_s 243.3 particles/s/chip-busy 54.1
+P 26341 fine: batches 447 particles/batch 29.4 rows/batch 245 tile_fill 0.48 O 850 s/batch 0.192 total_s 85.9 particles/s/chip-busy 153.1
+span_s 68.5 chips 8 busy_s 332.8 busy_share 0.608
+estep 1: wall_s 59.8 batches 902 busy_s 329.2 busy_share 0.688 idle_ms_per_batch 155 tail_idle_s 21.3 slow_batches 8 slow_excess_s 45.6
+estep 2: wall_s 1.8 batches 2 busy_s 3.6 busy_share 0.248 idle_ms_per_batch 0 tail_idle_s 0.2 slow_batches 0 slow_excess_s 0.0
+26 all: span_s 59.8 batches 902 chip_s 329 busy_share 0.688 particles 13156 chip_ms/particle 25.0 (busy) 36.4 (wall)
+27 all: span_s 1.8 batches 2 chip_s 4 busy_share 0.248 particles 64 chip_ms/particle 56.0 (busy) 225.8 (wall)
+TTPROF oneParticle                                    16525.4850       244.8918         6400   100.00%
+TTPROF storeWeightedSums                               5093.9797       176.2600         6401    71.97%
+TTPROF wavg                                            4925.5260         8.1633         6418     3.33%
+TTPROF backproject                                      163.6248       153.2596         6403    62.58%
+TTPROF oneParticle                                    17439.1392       243.9717         6400   100.00%
+TTPROF storeWeightedSums                               5312.0046       175.4145         6400    71.90%
+TTPROF wavg                                            5144.3971         8.0537         6425     3.30%
+TTPROF backproject                                      159.1091       152.4944         6402    62.50%
+2026-11-29T14:47:34Z lf done load1 19.37
+cmp ld0 ld1
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 0 max 0
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+ld1                                      res 10.263830  dOri 0.151549 dOff 0.157247  corr h1 1.000000 (1-c 0.00e+00)  h2 1.000000 (1-c 2.05e-12)
+TTPROF rank_pid=911344 stages=47 denominator=oneParticle
+TTPROF oneParticle                                    16525.4850       244.8918         6400   100.00%
+TTPROF storeWeightedSums                               5093.9797       176.2600         6401    71.97%
+TTPROF wavg                                            4925.5260         8.1633         6418     3.33%
+TTPROF backproject                                      163.6248       153.2596         6403    62.58%
+TTPROF splat_apply                                       76.8557        72.0827          592    29.43%
+TTPROF rank_pid=911347 stages=47 denominator=oneParticle
+TTPROF oneParticle                                    17439.1392       243.9717         6400   100.00%
+TTPROF storeWeightedSums                               5312.0046       175.4145         6400    71.90%
+TTPROF wavg                                            5144.3971         8.0537         6425     3.30%
+TTPROF backproject                                      159.1091       152.4944         6402    62.50%
+TTPROF splat_apply                                       76.0133        71.9213          599    29.48%
+2026-11-29T14:47:37Z le1 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 ../rlx-late/src relion-xd it004 extra [TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_PROJ_AHEAD=1 TT_RELION_SPLAT_AHEAD=32 TT_RELION_BATCHLOG=1 TT_RELION_WAVG=252] rem 420s MemAvailable 417 GB load1 18.62
+2026-11-29T14:48:15Z le1 rc=1 wall 0:38.05 done=yes aiclk samples 232 under1200 0 min 1343 psm 45 load1 53.91
+P 285 coarse: batches 587 particles/batch 23.6 rows/batch 496 tile_fill 0.97 O 4607 s/batch 0.106 total_s 62.2 particles/s/chip-busy 222.6
+P 7364 fine: batches 17 particles/batch 27.1 rows/batch 1002 tile_fill 0.98 O 541 s/batch 0.156 total_s 2.6 particles/s/chip-busy 173.7
+P 9188 coarse: batches 28 particles/batch 22.3 rows/batch 972 tile_fill 0.97 O 2707 s/batch 0.479 total_s 13.4 particles/s/chip-busy 46.5
+P 9188 fine: batches 509 particles/batch 24.6 rows/batch 976 tile_fill 0.97 O 553 s/batch 0.174 total_s 88.8 particles/s/chip-busy 141.2
+span_s 28.9 chips 8 busy_s 167.1 busy_share 0.722
+estep 1: wall_s 22.6 batches 1095 busy_s 157.3 busy_share 0.872 idle_ms_per_batch 9 tail_idle_s 13.4 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 1.4 batches 46 busy_s 9.8 busy_share 0.901 idle_ms_per_batch 0 tail_idle_s 0.2 slow_batches 0 slow_excess_s 0.0
+4 all: span_s 22.6 batches 1095 chip_s 157 busy_share 0.872 particles 13156 chip_ms/particle 12.0 (busy) 13.7 (wall)
+5 all: span_s 1.4 batches 46 chip_s 10 busy_share 0.901 particles 696 chip_ms/particle 14.1 (busy) 15.6 (wall)
+TTPROF oneParticle                                     6668.2169        69.8890         6657   100.00%
+TTPROF storeWeightedSums                                 28.6729        17.7611         6657    25.41%
+TTPROF wavg                                              22.8393        11.9738         6657    17.13%
+TTPROF backproject                                        2.1453         2.1253         6657     3.04%
+TTPROF oneParticle                                     6812.7017        65.0284         6657   100.00%
+TTPROF storeWeightedSums                                 30.2270        18.2929         6658    28.13%
+TTPROF wavg                                              24.2610        12.3774         6659    19.03%
+TTPROF backproject                                        2.2493         2.2228         6658     3.42%
+2026-11-29T14:48:16Z lf done load1 53.91
+cmp le0 le1
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 1 max 1e-06
+_rlnLogLikeliContribution differ 1 max 2e-06
+_rlnNrOfSignificantSamples differ 0 max 0
+le1                                      res 20.973913  dOri 11.104727 dOff 3.132439  corr h1 1.000000 (1-c 1.75e-14)  h2 1.000000 (1-c 2.54e-12)
+TTPROF rank_pid=918372 stages=52 denominator=oneParticle
+TTPROF oneParticle                                     6668.2169        69.8890         6657   100.00%
+TTPROF storeWeightedSums                                 28.6729        17.7611         6657    25.41%
+TTPROF wavg                                              22.8393        11.9738         6657    17.13%
+TTPROF backproject                                        2.1453         2.1253         6657     3.04%
+TTPROF shared_splat                                       0.5479         0.4700            1     0.67%
+TTPROF splat_apply                                        1.6785         1.6638           19     2.38%
+TTPROF splat_flush_tail                                   0.0395         0.0395            1     0.06%
+TTPROF rank_pid=918373 stages=52 denominator=oneParticle
+TTPROF oneParticle                                     6812.7017        65.0284         6657   100.00%
+TTPROF storeWeightedSums                                 30.2270        18.2929         6658    28.13%
+TTPROF wavg                                              24.2610        12.3774         6659    19.03%
+TTPROF backproject                                        2.2493         2.2228         6658     3.42%
+TTPROF shared_splat                                       0.5426         0.4572            1     0.70%
+TTPROF splat_apply                                        1.7049         1.7048           19     2.62%
+TTPROF splat_flush_tail                                   0.0307         0.0307            1     0.05%
+2026-11-29T14:48:19Z la1 done
