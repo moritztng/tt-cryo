@@ -41,6 +41,7 @@ void kernel_main() {
     const uint32_t o0 = get_arg_val<uint32_t>(0);
     const uint32_t no = get_arg_val<uint32_t>(1);
     const uint32_t NA = DIRECT ? 2 * get_arg_val<uint32_t>(2) + 1 : 0;     // T translations, a runtime argument
+    const uint32_t S = get_arg_val<uint32_t>(3);                           // image pages per chunk in the tensor, >= NA
 
     const uint32_t stg_l1 = get_write_ptr(cb_stage);
     volatile tt_l1_ptr uint32_t* stg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg_l1);
@@ -70,7 +71,7 @@ void kernel_main() {
             if (NA) {
                 cb_reserve_back(cb_a, NA);
                 const uint32_t ap = get_write_ptr(cb_a);
-                const uint32_t a0 = (part * NC + ch) * NA;
+                const uint32_t a0 = (part * NC + ch) * S;
                 for (uint32_t j = 0; j < NA; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
                 noc_async_read_barrier();
                 cb_push_back(cb_a, NA);
