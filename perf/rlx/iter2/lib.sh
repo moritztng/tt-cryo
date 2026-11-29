@@ -8,6 +8,7 @@ cmp() { say "cmp $1 $2 it$3: $($PY $T/perf/rlx/star_cmp.py $I/runs/$1/run_it$3_d
   say "map $1 $2 it$3: $($PY $T/perf/rlx/wide/mapcmp.py $((10#$3)) $I/runs/$1 $I/runs/$2 2>&1 | tr '\n' ' ')"; }
 arm() { local tag=$1 every=$2 max=$3 extra=$4 chips=$5 it=$6
   for try in $(seq 150); do
+    while [ $(df --output=avail -BG / | tail -1 | tr -dc 0-9) -lt 80 ]; do say "$tag waits: / under 80 GB free"; sleep 600; done
     env I=$I T=$T TAG=$tag EVERY=$every ${it:+IT=$it} ${chips:+LIST=$LIST K=1} NR=$NR MAX_S=$max RBIN=$B EXTRA="$extra" $T/perf/rlx/iter/arm.sh; rc=$?
     grep -q "^rc=3" $I/runs/$tag/rc 2>/dev/null && rc=3   # run.sh lost a chip lease to another row's arm: arm.sh still exits 0
     [ $rc = 3 ] || break; sleep 120
