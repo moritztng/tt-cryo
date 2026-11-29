@@ -58,4 +58,29 @@ p04_0 had one slow batch (2.2 s) and a slower fine pass; p04_0b is the cleaner b
 6.82-6.88), the gain is idle. AICLK min 1343 MHz, 0 samples under 1200, load1 19-45. Every arm against p04_0 at
 it004: 0 of 13,156 rows differ in any pose column, Pmax or log-likelihood; half maps 1 - corr <= 2.6e-12.
 
-Files: `a04_32chip.status`, `wg2p.status`.
+## Equal jobs on 32 chips: no win, and why
+
+Same pair at it004 on 32 chips (8 followers x K=4, --j 288, full-job row's window, 2026-11-29 16:33Z-16:36Z).
+
+| arm | jobs | span s | total | busy | idle | AICLK min | load1 median |
+|---|---|---|---|---|---|---|---|
+| a04_p0 (`TT_RELION_POOL_EVEN=0`) | RELION's | 45.4 | 13.83 | 9.22 | 4.61 | 1343 | 16 |
+| a04_p1 | equal | 48.6 | 14.81 | 9.19 | 5.63 | 1343 | 54 |
+
+0 AICLK samples under 1200 MHz. a04_p0 was the first arm after the chip reset on a quiet host. Busy is level;
+idle is worse with equal jobs. p0 against p1, 105,247 rows: 0 differ in Rot, Tilt, Psi, OriginX; one particle
+moved one 1.34 A step in OriginY.
+
+Followers take jobs first come. With 16 equal jobs per half set the four followers of a half took 5 / 3 / 5 / 3
+and 4 / 4 / 3 / 5, and five of eight ranks ended 7 to 14 s before the span did (`perf/rlx/global/rankgaps.py`).
+Per rank, in chip-ms per particle: time after the last batch 1.5 with RELION's jobs and 2.5 with equal jobs, the
+24 job boundaries 1.2 (1.2 to 1.7 s each where a rank's four chips wait), time before the first batch 0.7 to 1.1.
+With two followers per half set (the 8-chip arms above) equal jobs cannot split 3 / 1, which is why they won there.
+
+The patch now shrinks the last jobs instead: a job is at most what is left of the half set divided by its
+followers, never under one particle per thread. Arms pending.
+
+`probe6_coarse_subphase.txt`: the coarse product at a late-global shape, split by sub-phase on one chip
+(22 batches, AICLK min 1337 inside the calls): 58 % is the image-side product, 22 % the norm-side product.
+
+Files: `a04_32chip.status`, `a04_pool_32chip.status`, `wg2p.status`.
