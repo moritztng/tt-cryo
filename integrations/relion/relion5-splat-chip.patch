@@ -1,0 +1,299 @@
+diff --git a/src/acc/acc_backprojector.h b/src/acc/acc_backprojector.h
+--- a/src/acc/acc_backprojector.h
++++ b/src/acc/acc_backprojector.h
+@@ -87,6 +87,31 @@ struct AccSplatLog
+ // TT_RELION_SUMS_SHARED=0 turns it off; TT_RELION_SUMS_SHARED_MB caps the rows of one volume (default 3072): past
+ // the cap a new matrix is splatted directly as before.
+ class AccBackprojector;
++// The back-projection on the chips (tt_relion/splat.py). TT_RELION_SPLAT_CHIP=<n> turns it on from image size n: a
++// kernel call then hands every orientation's weighted image to a batch instead of splatting it, a full batch
++// (TT_RELION_SPLAT_CHIP_BATCH orientations, default 2048) goes to a chip of this rank, which keeps the volume as
++// exact integer sums in its memory, and the volume comes back once, when it is read. Padding 2, 3D references and
++// single precision only; one image size and one volume per rank at a time, anything else is splatted on the host.
++struct AccSplatChip
++{
++	std::mutex m;
++	XFLOAT *eul, *rows;                                 // the batch being filled: [n][9] and [n][2 r + 1][r + 1][3]
++	std::vector<std::pair<XFLOAT *, XFLOAT *> > spare;  // batch buffers that came back from a send
++	long n, cap;
++	int r, min_size;                                    // r = img_y / 2 of the images held, 0: none yet
++	std::atomic<bool> sent;                             // the chips hold part of the volume
++	void (*host)(AccBackprojector &, const XFLOAT *, const XFLOAT *, long, int);   // the same batch on the host
++	AccSplatChip(int min_size_, long cap_): eul(NULL), rows(NULL), n(0), cap(cap_), r(0), min_size(min_size_), sent(false), host(NULL) {}
++	~AccSplatChip() { release(); }
++	size_t image() const { return (size_t)(2 * r + 1) * (size_t)(r + 1) * 3; }
++	void release()
++	{
++		free(eul); free(rows); eul = rows = NULL;
++		for (size_t i = 0; i < spare.size(); i++) { free(spare[i].first); free(spare[i].second); }
++		spare.clear();
++		n = 0; r = 0;
++	}
++};
+ struct AccOrientRows
+ {
+ 	struct Row { XFLOAT e[6]; std::mutex m; XFLOAT *v; Row *next; };   // v: real, imag, weight, each [img_x * img_y]
+@@ -152,6 +177,11 @@ public:
+ 	void splatFlush(bool wait, bool tail = false);      // apply what is waiting; tail: called outside a kernel call
+ 	AccOrientRows *shared;                              // NULL: every (particle, orientation) is splatted as it comes
+ 	void sharedFlush();                                 // splat the rows; called outside a kernel call, before a read
++	AccSplatChip *chip;                                 // NULL: the splat stays on the host
++	bool chipTakes(int img_x, int img_y);               // whether a kernel call of this image size batches for the chips
++	void chipAdd(const XFLOAT *eulers, const XFLOAT *image);   // one orientation: its nine entries, its image()
++	void chipSend(XFLOAT *eul, XFLOAT *rows, long n);   // a batch to a chip (or, if that fails, onto the host volume)
++	void chipRead();                                    // the chips' volume into ours; outside a kernel call, before a read
+ #endif
+ 
+ 	size_t allocaton_size;
+@@ -174,7 +204,7 @@ public:
+ 				d_mdlReal(NULL), d_mdlImag(NULL), d_mdlWeight(NULL),
+ 				stream(0)
+ #ifdef ALTCPU
+-				, mutexes(0), splat(0), shared(0)
++				, mutexes(0), splat(0), shared(0), chip(0)
+ #endif
+ 	{}
+ 
+diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -72,6 +72,10 @@ size_t AccBackprojector::setMdlDim(
+ 			if (splat && nf && atoi(nf) > 0) splat->flushers = atoi(nf);
+ 			const char *s = getenv("TT_RELION_SUMS_SHARED"), *m = getenv("TT_RELION_SUMS_SHARED_MB");
+ 			shared = (mdlZ > 1 && !(s && s[0] == '0')) ? new AccOrientRows((size_t)(m && atol(m) > 0 ? atol(m) : 3072) << 20) : NULL;
++#ifndef ACC_DOUBLE_PRECISION
++			const char *c = getenv("TT_RELION_SPLAT_CHIP"), *cb = getenv("TT_RELION_SPLAT_CHIP_BATCH");
++			chip = (mdlZ > 1 && padding_factor == 2 && c && atoi(c) > 0) ? new AccSplatChip(atoi(c), cb && atol(cb) > 0 ? atol(cb) : 2048) : NULL;
++#endif
+ 		}
+ #endif
+ 
+@@ -83,6 +87,7 @@ size_t AccBackprojector::setMdlDim(
+ 
+ #ifdef ALTCPU
+ #include "src/acc/tt/tt_profile.h"
++#include "src/acc/tt/tt_bridge.h"
+ #if defined(__SSE2__) && !defined(ACC_DOUBLE_PRECISION)
+ #include <emmintrin.h>
+ #define TT_SPLAT_SSE
+@@ -117,6 +122,82 @@ void AccBackprojector::splatGive(AccSplatLog::Lists &log)
+ 	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 2 * splat->batch_pixels);
+ }
+ 
++// The chips keep one volume a rank: the first back-projector that batches owns them until it is cleared.
++static std::atomic<AccBackprojector *> tt_chip_owner(NULL);
++
++bool AccBackprojector::chipTakes(int img_x, int img_y)
++{
++	if (!chip || img_y < chip->min_size || (img_y & 1) || img_x != img_y / 2 + 1) return false;
++	AccBackprojector *none = NULL;
++	if (!tt_chip_owner.compare_exchange_strong(none, this) && none != this) return false;
++	std::lock_guard<std::mutex> l(chip->m);
++	if (!chip->r) chip->r = img_y / 2;
++	return chip->r == img_y / 2;
++}
++
++void AccBackprojector::chipAdd(const XFLOAT *eulers, const XFLOAT *image)
++{
++	XFLOAT *e, *v;
++	long n;
++	{
++		std::lock_guard<std::mutex> l(chip->m);
++		const size_t words = chip->image();
++		if (!chip->eul)
++		{
++			if (!chip->spare.empty()) { chip->eul = chip->spare.back().first; chip->rows = chip->spare.back().second; chip->spare.pop_back(); }
++			else
++			{
++				chip->eul = (XFLOAT *)malloc((size_t)chip->cap * 9 * sizeof(XFLOAT));
++				chip->rows = (XFLOAT *)malloc((size_t)chip->cap * words * sizeof(XFLOAT));
++				if (!chip->eul || !chip->rows) CRITICAL(RAMERR);
++			}
++		}
++		memcpy(chip->eul + chip->n * 9, eulers, 9 * sizeof(XFLOAT));
++		memcpy(chip->rows + (size_t)chip->n * words, image, words * sizeof(XFLOAT));
++		if (++chip->n < chip->cap) return;
++		e = chip->eul; v = chip->rows; n = chip->n;
++		chip->eul = chip->rows = NULL; chip->n = 0;
++	}
++	chipSend(e, v, n);
++}
++
++void AccBackprojector::chipSend(XFLOAT *e, XFLOAT *v, long n)
++{
++	static const char *region = "chip_splat";
++	TTProf::tic(region);
++	if (TTBridge::splatBatch(e, v, n, chip->r, (float)padding_factor)) chip->sent = true;
++	else chip->host(*this, e, v, n, chip->r);
++	TTProf::toc(region);
++	std::lock_guard<std::mutex> l(chip->m);
++	chip->spare.push_back(std::make_pair(e, v));
++}
++
++void AccBackprojector::chipRead()
++{
++	if (!chip || !chip->r) return;
++	XFLOAT *e = NULL, *v = NULL;
++	long n = 0;
++	{
++		std::lock_guard<std::mutex> l(chip->m);
++		if (chip->n) { e = chip->eul; v = chip->rows; n = chip->n; chip->eul = chip->rows = NULL; chip->n = 0; }
++	}
++	if (n) chipSend(e, v, n);
++	if (chip->sent)
++	{
++		static const char *region = "chip_read";
++		TTProf::tic(region);
++		// real, imag and weight of a voxel lie together in our volume as in the chips' answer
++		std::vector<double> vol((size_t)mdlXYZ * 3, 0.0);
++		if (!TTBridge::splatVolume(vol.data(), mdlZ, mdlY, mdlX, mdlInitZ, mdlInitY))
++			REPORT_ERROR("TT_RELION_SPLAT_CHIP: the back-projection held by the chips could not be read");
++		for (size_t i = 0; i < (size_t)mdlXYZ * 3; i++) d_mdlReal[i] += (XFLOAT)vol[i];
++		chip->sent = false;
++		TTProf::toc(region);
++	}
++	std::lock_guard<std::mutex> l(chip->m);
++	chip->release();                                    // the next iteration may come with another image size
++}
++
+ void AccBackprojector::sharedFlush()
+ {
+ 	if (!shared || !shared->rows) return;
+@@ -292,6 +373,7 @@ void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
+ #ifdef ALTCPU
+ 	sharedFlush();
+ 	splatFlush(true, true);
++	chipRead();
+ #endif
+ #ifdef _CUDA_ENABLED
+ 	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream)); //Make sure to wait for remaining kernel executions
+@@ -330,6 +412,7 @@ void AccBackprojector::getMdlDataPtrs(XFLOAT *& r, XFLOAT *& i, XFLOAT *& w)
+ #ifdef ALTCPU
+ 	sharedFlush();
+ 	splatFlush(true, true);
++	chipRead();
+ 	r = d_mdlReal;
+ 	i = d_mdlImag;
+ 	w = d_mdlWeight;
+@@ -369,6 +452,10 @@ void AccBackprojector::clear()
+ 		delete [] mutexes;
+ 		delete splat;
+ 		delete shared;
++		delete chip;
++		chip = NULL;
++		AccBackprojector *me = this;
++		tt_chip_owner.compare_exchange_strong(me, NULL);
+ 		shared = NULL;
+ 		splat = NULL;
+ #endif
+diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_impl.h
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -1132,6 +1132,8 @@ void runBackProjectKernel(
+ 			AccSplatLog::Lists splat_log, *defer = NULL;
+ 			AccOrientRows *rows = shared_grid ? BP.shared : NULL;
+ 			if (rows) rows->splat = &CpuKernels::splatShared;
++			AccBackprojector *chips = (imgZ == 1 && BP.chipTakes(imgX, imgY)) ? &BP : NULL;
++			if (chips) { BP.chip->host = &CpuKernels::splatChipHost; rows = NULL; }
+ 			if (BP.splat) { BP.splatTake(splat_log); defer = &splat_log; }
+ 			if(ctf_premultiplied)
+ 				CpuKernels::backprojectRef3D<true>(imageCount,
+@@ -1142,7 +1144,7 @@ void runBackProjectKernel(
+ 					BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
+-					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL, rows);
++					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL, rows, chips);
+ 			else
+ 				CpuKernels::backprojectRef3D<false>(imageCount,
+ 					d_img_real, d_img_imag,
+@@ -1152,7 +1154,7 @@ void runBackProjectKernel(
+ 					BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
+-					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL, rows);
++					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL, rows, chips);
+ 			if (defer) BP.splatGive(splat_log);
+ 			}
+ #endif
+diff --git a/src/acc/cpu/cpu_kernels/BP.h b/src/acc/cpu/cpu_kernels/BP.h
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -540,7 +540,8 @@ void backprojectRef3D(
+ 		tbb::spin_mutex *mutexes,
+ 		AccSplatLog::Lists *defer = NULL,
+ 		AccBackprojector *bp_defer = NULL,
+-		AccOrientRows *shared = NULL)
++		AccOrientRows *shared = NULL,
++		AccBackprojector *bp_chip = NULL)
+ {
+ 	int img_y_half = img_y / 2;
+ 	int img_y_half_2 = img_y_half * img_y_half;
+@@ -577,8 +578,10 @@ void backprojectRef3D(
+ 		for(int i = 0; i < 9; i++)
+ 			s_eulers[i] = g_eulers[img*9+i];
+ 
+-		AccOrientRows::Row *row = shared ? shared->row(s_eulers, img_x, img_y) : NULL;
++		AccOrientRows::Row *row = (shared && !bp_chip) ? shared->row(s_eulers, img_x, img_y) : NULL;
+ 		if (row) acc.assign(3 * img_xy, (XFLOAT) 0.0);
++		// for the chips: rows y = -r..r of r + 1 pixels, real, imag and weight of a pixel together
++		if (bp_chip) acc.assign((size_t)(2 * img_y_half + 1) * (size_t)img_x * 3, (XFLOAT) 0.0);
+ 		if (CpuKernels::sumsThroughZ()) zrows.orientation(g_weights + img * trans_num, significant_weight, (XFLOAT) 1.0);
+ 		size_t pixel = 0;
+ 		for(int iy = 0; iy < img_y; iy++) {
+@@ -672,7 +675,21 @@ void backprojectRef3D(
+ 				}
+ 			}
+ 
+-			if (row)
++			if (bp_chip)
++			{
++				// the chips splat the row; a pixel RELION would skip (no weight, or outside the sphere by
++				// splatRow's own test) is sent as zeros and adds nothing to their sums
++				XFLOAT *a = &acc[(size_t)(y + img_y_half) * (size_t)img_x * 3];
++				for(int x=0; x<xmax; x++) {
++					XFLOAT xp = (s_eulers[0] * x + s_eulers[1] * y ) * padding_factor;
++					XFLOAT yp = (s_eulers[3] * x + s_eulers[4] * y ) * padding_factor;
++					XFLOAT zp = (s_eulers[6] * x + s_eulers[7] * y ) * padding_factor;
++					if (Fweight[x] > (XFLOAT) 0.0 && !(xp*xp + yp*yp + zp*zp > max_r2_vol)) {
++						a[3 * x] = real[x]; a[3 * x + 1] = imag[x]; a[3 * x + 2] = Fweight[x];
++					}
++				}
++			}
++			else if (row)
+ 			{
+ 				// the row's sums go to the orientation's shared row; a pixel RELION would skip adds nothing
+ 				XFLOAT *a = &acc[pixel];
+@@ -689,6 +706,7 @@ void backprojectRef3D(
+ 
+ 			pixel += (size_t)img_x;
+ 		} // for y direction
++		if (bp_chip) bp_chip->chipAdd(s_eulers, acc.data());
+ 		if (row)
+ 		{
+ 			std::lock_guard<std::mutex> l(row->m);
+@@ -848,6 +866,24 @@ inline void splatRow(
+ }
+ 
+ // Splat every row of the table: for each matrix what the kernel above does after its translation loop.
++// A batch made for the chips, splatted here instead (no chip, or the send failed): n orientations of
++// [2 r + 1][r + 1][3], as backprojectRef3D filled them.
++inline void splatChipHost(AccBackprojector &BP, const XFLOAT *eul, const XFLOAT *rows, long n, int r)
++{
++	const int img_x = r + 1, max_r2_vol = BP.maxR2 * BP.padding_factor * BP.padding_factor;
++	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
++	for (long o = 0; o < n; o++)
++		for (int y = -r + 1; y <= r; y++)
++		{
++			const int xmax = sqrt((XFLOAT)(r * r - y * y));
++			const XFLOAT *a = rows + ((size_t)o * (2 * r + 1) + (y + r)) * (size_t)img_x * 3;
++			for (int x = 0; x < xmax; x++) { real[x] = a[3 * x]; imag[x] = a[3 * x + 1]; Fweight[x] = a[3 * x + 2]; }
++			splatRow(eul + o * 9, y, xmax, real, imag, Fweight, BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
++					max_r2_vol, (XFLOAT)BP.padding_factor, (unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, BP.mdlInitZ,
++					BP.mutexes, NULL, NULL);
++		}
++}
++
+ inline void splatShared(AccBackprojector &BP, AccOrientRows &t)
+ {
+ 	const int img_x = t.img_x, img_y = t.img_y, img_y_half = img_y / 2, img_y_half_2 = img_y_half * img_y_half;
