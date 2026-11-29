@@ -1,7 +1,7 @@
 """FFT kernel tests against numpy.fft.
 
 The host-side tests run anywhere. The device test needs ttnn and a Blackhole card:
-    pytest tests/test_fft2d.py
+    pytest tests/test_fft2d.py [--chip 1]
 """
 import numpy as np
 import pytest
@@ -41,11 +41,12 @@ def test_blocked_transform_is_fft2():
     np.testing.assert_allclose(got, np.fft.fft2(x), rtol=0, atol=1e-9)
 
 
-def test_device_matches_numpy():
+def test_device_matches_numpy(chip):
     ttnn = pytest.importorskip("ttnn")
+    from tt_relion.device import open_device
     from tt_relion.fft2d import FFT2D
     try:
-        dev = ttnn.open_device(device_id=0)
+        dev = open_device(chip)
     except Exception as e:  # no card visible
         pytest.skip(f"no Tenstorrent device: {e}")
     try:

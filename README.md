@@ -23,9 +23,10 @@ blocked matrix products, so every image is read from DRAM once and written once.
 ```python
 import numpy as np
 import ttnn
+from tt_relion.device import open_device
 from tt_relion.fft2d import FFT2D
 
-dev = ttnn.open_device(device_id=0)
+dev = open_device(0)         # one chip by its /dev/tenstorrent index; also handles a p300 board
 fft = FFT2D(dev, box=256)
 spectra = fft(images)        # complex [n, 256, 256] -> complex128, same as np.fft.fft2(images)
 ttnn.close_device(dev)
@@ -56,11 +57,13 @@ Build and run instructions are in that directory's README.
 
 ```sh
 pip install numpy torch pytest     # plus ttnn for the device test
-pytest tests/
+pytest tests/ -k "not device"      # host only
+pytest tests/ --chip 0             # also runs the transform on that chip
 ```
 
 The host-side tests check the tile layout and the blocked transform against `numpy.fft` in float64
-and run anywhere. The device test needs ttnn and a Blackhole card and is skipped otherwise.
+and run anywhere. The device test opens the chip named by `--chip` and is skipped when ttnn or the
+card is missing.
 
 ## Measurements
 
