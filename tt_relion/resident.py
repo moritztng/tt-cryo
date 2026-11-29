@@ -746,40 +746,43 @@ class Resident:
         Xc = Xr + 1j * Xi
         # per particle two lane vectors, weighted on the host in float64: sum_ot w lanes(o, t) and sum_o sw_o lanes(o, zero)
         Lp, La = np.zeros((N, 1024)), np.zeros((N, 1024))
+        # a program runs every orientation it is given against T images, so the particles go by their own image
+        # count: none is padded to the longest of the request
         for s0 in range(0, int(nt.max()), T_MAX):
-            sel = np.flatnonzero(nt > s0)
-            T = min(int(nt[sel].max()) - s0, T_MAX)
-            qmax = max(1, min(self.free // 2, 1 << 28) // (NC * (2 * T + 1) * 4096))
-            for p0 in range(0, len(sel), qmax):
-                ids = sel[p0:p0 + qmax]
-                oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
-                rot = np.zeros((len(oi), 8), np.float32)
-                rot[:, :6] = eul[oi][:, [0, 1, 3, 4, 6, 7]] * self.pf
-                rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
-                flat = np.zeros((len(ids), 2 * T + 1, NC * 1024), np.float32)       # per particle: g, then re, im per image
-                for j, i in enumerate(ids):
-                    flat[j, 0, slot] = g[i][pix]
-                    n = min(s0 + T, nt[i] - 1) - s0                                  # the zero image stays zero
-                    if n > 0:                    # S_t X = e^{i (tx x + ty y)} X, the sines per distinct coordinate as in _operands
-                        z = (np.exp(1j * np.asarray(tx[i][s0:s0 + n], np.float64)[:, None] * xu)[:, xj]
-                             * np.exp(1j * np.asarray(ty[i][s0:s0 + n], np.float64)[:, None] * yu)[:, yj] * Xc[i])
-                        flat[j, 1:1 + 2 * n:2][:, slot] = z.real
-                        flat[j, 2:2 + 2 * n:2][:, slot] = z.imag
-                img = flat.reshape(len(ids), 2 * T + 1, NC, 1024).transpose(0, 2, 1, 3)
-                t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
-                t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
-                D = proj_rot(self.tab, t_pix, t_rot, self.geom, img=t_img, T=T)
-                v = ttnn.to_torch(D).numpy().reshape(len(oi), T, 1024)
-                for t in (D, t_img, t_rot):
-                    ttnn.deallocate(t)
-                for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):
-                    n = min(int(nt[i]) - s0, T)                                      # this group's images of the particle
-                    last = s0 + n == nt[i]                                           # its last one is the zero image
-                    k = n - 1 if last else n
-                    if k > 0:
-                        Lp[i] += np.einsum("ot,otl->l", w[i][:, s0:s0 + k], vi[:, :k].astype(np.float64))
-                    if last:
-                        La[i] += w[i].sum(1) @ vi[:, n - 1].astype(np.float64)
+            left = np.minimum(nt - s0, T_MAX)
+            for T in np.unique(left[left > 0]):
+                sel = np.flatnonzero(left == T)
+                qmax = max(1, min(self.free // 2, 1 << 28) // (NC * (2 * T + 1) * 4096))
+                for p0 in range(0, len(sel), qmax):
+                    ids = sel[p0:p0 + qmax]
+                    oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
+                    rot = np.zeros((len(oi), 8), np.float32)
+                    rot[:, :6] = eul[oi][:, [0, 1, 3, 4, 6, 7]] * self.pf
+                    rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
+                    flat = np.zeros((len(ids), 2 * T + 1, NC * 1024), np.float32)       # per particle: g, then re, im per image
+                    for j, i in enumerate(ids):
+                        flat[j, 0, slot] = g[i][pix]
+                        n = min(s0 + T, nt[i] - 1) - s0                                  # the zero image stays zero
+                        if n > 0:                    # S_t X = e^{i (tx x + ty y)} X, the sines per distinct coordinate as in _operands
+                            z = (np.exp(1j * np.asarray(tx[i][s0:s0 + n], np.float64)[:, None] * xu)[:, xj]
+                                 * np.exp(1j * np.asarray(ty[i][s0:s0 + n], np.float64)[:, None] * yu)[:, yj] * Xc[i])
+                            flat[j, 1:1 + 2 * n:2][:, slot] = z.real
+                            flat[j, 2:2 + 2 * n:2][:, slot] = z.imag
+                    img = flat.reshape(len(ids), 2 * T + 1, NC, 1024).transpose(0, 2, 1, 3)
+                    t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
+                    t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
+                    D = proj_rot(self.tab, t_pix, t_rot, self.geom, img=t_img, T=T)
+                    v = ttnn.to_torch(D).numpy().reshape(len(oi), T, 1024)
+                    for t in (D, t_img, t_rot):
+                        ttnn.deallocate(t)
+                    for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):
+                        n = min(int(nt[i]) - s0, T)                                      # this group's images of the particle
+                        last = s0 + n == nt[i]                                           # its last one is the zero image
+                        k = n - 1 if last else n
+                        if k > 0:
+                            Lp[i] += np.einsum("ot,otl->l", w[i][:, s0:s0 + k], vi[:, :k].astype(np.float64))
+                        if last:
+                            La[i] += w[i].sum(1) @ vi[:, n - 1].astype(np.float64)
         shell = ires[pix]
         out = []
         for i in range(N):
