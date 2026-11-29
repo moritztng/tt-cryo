@@ -15,7 +15,7 @@ for a in w2a w2b; do
   until [ -e runs/$a/run_it002_data.star ]; do
     [ -e $L/STOP ] && { say STOP; exit 3; }; [ -e $HOME/fleet/HANDBACK ] && { say HANDBACK; exit 3; }
     [ $(date +%s) -ge $END ] && { say "gave up before $a"; exit 3; }
-    echo "# RLX-LSUM CHIPS 16-23 (rlx-lsum $(date -u +%FT%H:%MZ)): anx ~/rlx-lsum/w02.sh, RELION it002 arm $a (K=4, 3 ranks, <= 20 min), refuses within 25 min of a window, waits for closed nodes; touch ~/rlx-lsum/STOP ends it." >> $HOME/fleet/HOLDER
+    echo "# RLX-LSUM CHIPS 16-23 (rlx-lsum $(date -u +%FT%H:%MZ)): ~/rlx-lsum/w02.sh, RELION it002 arm $a (K=4, 3 ranks, <= 20 min), refuses within 25 min of a window, waits for closed nodes; touch ~/rlx-lsum/STOP ends it." >> $HOME/fleet/HOLDER
     W=$L E=$HOME/rlx-e2e SRC=../rlx-lsum/$SRC $L/$SRC/perf/rlx/wide/arm02.sh $a $L/relion-xc/build/bin/relion_refine_mpi 1200
     cat runs/$a.status >> $S
     [ -e runs/$a/run_it002_data.star ] || sleep 120
