@@ -57,12 +57,21 @@ def main():
             on = np.array([len(o) for _, o in wo])
             g = np.stack([(q["ctfs"] if q["refs_are_ctf_corrected"] else np.full(P, q["part_scale"])).astype(np.float32) for q in rs])
             xr, xi = np.stack([q["Fimg_real"] for q in rs]), np.stack([q["Fimg_imag"] for q in rs])
+            prof = None
+            if b0 and os.environ.get("PROFILE"):        # where a warm batch's wall goes
+                import cProfile
+                prof = cProfile.Profile()
+                prof.enable()
             t0 = time.time()
             got = res.wavg_shells("s", x.astype(np.float32), y.astype(np.float32), ires, shells, eul, on,
                                   [w[:, c] for (w, _), c in zip(wo, cols)], xr, xi, g,
                                   [q["trans_x"].astype(np.float64)[c] for q, c in zip(rs, cols)],
                                   [q["trans_y"].astype(np.float64)[c] for q, c in zip(rs, cols)])
             dt = time.time() - t0
+            if prof is not None:
+                import pstats
+                prof.disable()
+                pstats.Stats(prof, stream=sys.stderr).sort_stats("cumulative").print_stats(18)
             if b0:
                 walls.append(dt)
                 done += len(rs)
