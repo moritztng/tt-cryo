@@ -1,0 +1,36 @@
+diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -83,6 +83,10 @@
+ 
+ #ifdef ALTCPU
+ #include "src/acc/tt/tt_profile.h"
++#if defined(__SSE2__) && !defined(ACC_DOUBLE_PRECISION)
++#include <emmintrin.h>
++#define TT_SPLAT_SSE
++#endif
+ void AccBackprojector::splatTake(AccSplatLog::Lists &log)
+ {
+ 	std::lock_guard<std::mutex> l(splat->lists);
+@@ -200,6 +204,21 @@
+ 					XFLOAT dd111 = (1 - mfz - mfy + mfz_mfy) - dd110;
+ 
+ 					XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
++#ifdef TT_SPLAT_SSE
++					// relion5-splat-sse (rlx-late): the two voxels of a row are six floats in a line, four in one
++					// register and two in the low half of another. Each voxel gets the product the scalar lines
++					// below add (one multiply, one add, no fused form), so the volume is the same bit for bit.
++					const __m128 lo = _mm_setr_ps(p.real, p.imag, p.weight, p.real), hi = _mm_setr_ps(p.imag, p.weight, 0.f, 0.f);
++					#define TT_SPLAT_ROW(d0, d1) { \
++						_mm_storeu_ps(q, _mm_add_ps(_mm_loadu_ps(q), _mm_mul_ps(_mm_setr_ps(d0, d0, d0, d1), lo))); \
++						_mm_storel_pi((__m64 *)(q + 4), _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)(q + 4)), _mm_mul_ps(_mm_set1_ps(d1), hi))); }
++					TT_SPLAT_ROW(dd000, dd001) q += 3UL * mdl_x;
++					TT_SPLAT_ROW(dd010, dd011) q += 3UL * (mdl_x_mdl_y - mdl_x);
++					TT_SPLAT_ROW(dd100, dd101) q += 3UL * mdl_x;
++					TT_SPLAT_ROW(dd110, dd111)
++					#undef TT_SPLAT_ROW
++					continue;
++#endif
+ 					q[0] += dd000 * p.real; q[1] += dd000 * p.imag; q[2] += dd000 * p.weight;
+ 					q[3] += dd001 * p.real; q[4] += dd001 * p.imag; q[5] += dd001 * p.weight;
+ 					q += 3UL * mdl_x;
