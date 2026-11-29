@@ -1,0 +1,11 @@
+# rlx-late: the per-cube body (row + place + pixel, halo assembly) against a direct 128-bit splat (perf/rlx/late/splat_plane_test.cpp)
+# pc, host CPU under memcap 12 GB, 2026-11-29. args: orientations size C.
+$ splat_plane_test 6 64 16
+size 64 C 16: 12 half planes, 9822 pixels direct, 9822 through 500 cubes; 6298803 sums (170445 nonzero), 0 differ from the 128-bit direct splat
+rc=0
+$ splat_plane_test 4 106 24
+size 106 C 24: 8 half planes, 17832 pixels direct, 17832 through 500 cubes; 21083403 sums (289602 nonzero), 0 differ from the 128-bit direct splat
+rc=0
+$ splat_plane_test 3 258 24
+size 258 C 24: 6 half planes, 78774 pixels direct, 78774 through 5324 cubes; 222473595 sums (1186797 nonzero), 0 differ from the 128-bit direct splat
+rc=0

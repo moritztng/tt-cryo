@@ -40,6 +40,10 @@ OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that b
 # keeps one host thread busy for as long as it lasts; a sleep does not, and the cores go to RELION's threads. Default
 # 0.85 (0 turns it off). Below 1 the sleep ends before the chip does unless a phase got faster than it has ever been.
 SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
+# TT_RELION_SYNC_RECENT=<n>: predict from the shortest of a phase's last n runs instead of its shortest ever (0). On
+# a loaded host a phase runs well over its shortest ever, and the wait after the sleep is a spinning thread. A sleep
+# that overshoots is booked as the phase's time, so the prediction comes back down by SYNC_SLEEP a run.
+SYNC_RECENT = int(os.environ.get("TT_RELION_SYNC_RECENT", "0"))
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
@@ -184,7 +188,7 @@ class Resident:
         self.c = dict(host_s=0.0, dev_s=0.0, proj_s=0.0, refdig_s=0.0, imgdig_s=0.0, prod_s=0.0, read_s=0.0,
                       px_oz_s=0.0, px_comb_s=0.0, pn_oz_s=0.0, pn_comb_s=0.0, p_asm_s=0.0,
                       batches=0, rows=0, rows_padded=0, slept_s=0.0, model_s=0.0)      # model_s: the table, once per model
-        self.pred = {}          # (phase, shapes) -> its shortest wall after the first run (TT_RELION_SYNC_SLEEP)
+        self.pred = {}          # (phase, shapes) -> its walls after the first run that the sleep predicts from
 
     def _mark(self, name, t0, key=None, per=1):
         """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
@@ -192,7 +196,7 @@ class Resident:
         orientations of a batch, a new number every time); the prediction is then the shortest time per unit."""
         if SYNC_SLEEP > 0 and key is not None:
             key = (name,) + tuple(key)
-            d = t0 + SYNC_SLEEP * (self.pred.get(key) or 0.0) * per - time.time()
+            d = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per - time.time()
             if d > 0.003:
                 time.sleep(d)
                 self.c["slept_s"] += d
@@ -202,7 +206,12 @@ class Resident:
         if SYNC_SLEEP > 0 and key is not None:
             # A shape's first run holds its program build, so it predicts nothing: seeded with the build's seconds,
             # the sleeps after it would overshoot and come down by only 1 - SYNC_SLEEP a batch.
-            self.pred[key] = min(self.pred[key] or 1e9, (t1 - t0) / per) if key in self.pred else None
+            p = self.pred.setdefault(key, None)
+            if p is None:
+                self.pred[key] = []
+            else:
+                p.append((t1 - t0) / per)
+                p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
         return t1
 
     def _sub(self, name, t0):

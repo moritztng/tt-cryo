@@ -532,3 +532,24 @@ def test_wavg_shells_folds_lanes_into_the_pixel_sums(monkeypatch):
         for name, a, b in zip(("parts", "XA", "AA"), got[i], (parts, XA, AA)):
             b = np.bincount(ires[keep], b[keep], shells)
             assert np.abs(a - b).max() < 1e-5 * np.abs(b).max(), (i, name)
+
+
+def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
+    """The sleep before a device wait is SYNC_SLEEP x the shortest of the phase's last SYNC_RECENT runs (0: the
+    shortest ever), per unit, and a shape's first run (its program build) predicts nothing."""
+    from tt_relion import resident as R
+    now, slept = [0.0], []
+    monkeypatch.setattr(R.time, "time", lambda: now[0])
+    monkeypatch.setattr(R.time, "sleep", lambda d: (slept.append(d), now.__setitem__(0, now[0] + d)))
+    monkeypatch.setattr(R, "SYNC_SLEEP", 0.5)
+    for recent, want in ((0, [0.5, 0.5, 0.5]), (2, [0.5, 0.5, 1.0])):
+        monkeypatch.setattr(R, "SYNC_RECENT", recent)
+        r, dev = Resident.__new__(Resident), [0.0]
+        r.dev, r.pred, r.c = None, {}, dict(proj_s=0.0, slept_s=0.0)
+        monkeypatch.setattr(R.ttnn, "synchronize_device", lambda d: now.__setitem__(0, max(now[0], dev[0])), raising=False)
+        del slept[:]
+        for per, unit in ((1, 9.0), (2, 1.0), (1, 2.0), (1, 2.0), (1, 2.0)):      # build, a fast run, three slow ones
+            t0 = now[0]
+            dev[0] = t0 + unit * per
+            assert r._mark("proj_s", t0, ("k",), per) == dev[0]
+        assert np.allclose(slept, want) and np.isclose(r.c["slept_s"], sum(want))
