@@ -72,7 +72,7 @@ git checkout -q "$REV"
 # relion5-peer-memory (rlx-iter2, written against the tree with relion5-iter-clock): with one reference per half set, the
 # first follower of a half adds the other followers' weighted-sum volumes to its own straight from their memory (the
 # stock code packs, MPI_Allreduces and unpacks 4.5 GB on every follower at box 360, and only that rank reads the sum),
-# and makes the reference transform once and writes it into the others. At the last iteration rank 1 adds rank 2's
+# and makes the reference transform once; the others read it from its memory, all at the same time. At the last iteration rank 1 adds rank 2's
 # volumes the same way (the stock code broadcasts the joined pack to every follower). PEER_MEMORY=1 puts it in (off by default until
 # graded); TT_RELION_PEER_MEMORY=0 at run time takes RELION's code, TT_RELION_PEER_CHECK=1 has every follower make the
 # transform itself and print whether it received the same bits.

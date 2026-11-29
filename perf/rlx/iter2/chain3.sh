@@ -1,9 +1,11 @@
 #!/bin/bash
-# rlx-iter2 on relion-yb, chips 18-23 (chip 16 is hung), 7 ranks x --j 288, K=1. Twins are one binary, lever off / on.
+# rlx-iter2 on relion-yc (the job series + relion5-peer-memory), chips 18-23 (chip 16 is hung), 7 ranks x --j 288, K=1. Twins are one binary, lever off / on.
 # p0 / p1 / p2: it026 + it027 from full5's it025, every 8th particle: off, on, on + check (p2 against p1 = rerun noise).
 # f0 / f1: it027 + the final all-data iteration from full5's it026, every 8th particle, off / on.
 # Q0 / Q1: the p arm on every particle, off / on, for the seconds at full size.
-B=$HOME/rlx-iter2/relion-yb/build/bin/relion_refine_mpi; . "$(dirname "$0")/lib.sh"
+B=$HOME/rlx-iter2/relion-yc/build/bin/relion_refine_mpi; . "$(dirname "$0")/lib.sh"
+for i in $(seq 360); do grep -q "^rc=" $I/runs/build_yc.log 2>/dev/null && break; sleep 10; done
+[ -x $B ] || { say "chain3: no relion-yc"; exit 1; }
 arm p0 8 900 "$J TT_RELION_PEER_MEMORY=0" chips ""
 arm p1 8 900 "$J" chips ""
 arm p2 8 900 "$J TT_RELION_PEER_CHECK=1" chips ""
