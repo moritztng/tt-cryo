@@ -42,6 +42,17 @@ def test_record_roundtrip(tmp_path):
         assert np.array_equal(out, ref)
 
 
+def test_record_from_skips_the_first_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(record, "_FROM", 2)
+    monkeypatch.setattr(record, "_seen", [])
+    _calls(str(tmp_path))                               # one model: nothing is written
+    assert not glob.glob(str(tmp_path / "rec.*.pkl"))
+    monkeypatch.setattr(record, "_seen", ["an earlier model"])
+    _calls(str(tmp_path))
+    models, _, calls = record.load(glob.glob(str(tmp_path / "rec.*.pkl"))[0])
+    assert len(models) == 1 and len(calls) == 12
+
+
 def test_replay_matches_itself(tmp_path):
     _calls(str(tmp_path))
     rec = glob.glob(str(tmp_path / "rec.*.pkl"))[0]

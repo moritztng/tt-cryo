@@ -64,6 +64,40 @@ def proj_lerp(table, idx, frc):
     return out
 
 
+TAB_DIR = kernel_dir("table")
+VP = 512        # voxels per page of the model that corner_table reads
+
+
+def corner_table(pages, table, X, Y):
+    """The table of proj_lerp built on the chip. pages: fp32 RM [M, 1024] = the model, VP voxels (re, im) a page and
+    zeros past the last voxel as far as a corner reaches (resident._model_pages). table: fp32 RM [nvox, 16], filled
+    here: row v = voxels v + dx + X dy + X Y dz. The cores copy, so the table is the one the host would build, at an
+    eighth of the bytes through the host."""
+    dev = pages.device()
+    nvox = int(table.shape[0])
+    assert int(pages.shape[1]) == 2 * VP and int(table.shape[1]) == 16
+    assert int(pages.shape[0]) >= (nvox + X * Y + X) // VP + 2
+    g = dev.compute_with_storage_grid_size()
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, -(-nvox // VP), 0)
+    cbs = [ttnn.CBDescriptor(total_size=8 * _PAGE, core_ranges=grid, format_descriptors=[
+        ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.float32, page_size=_PAGE)]) for i in (0, 1)]
+    rt = ttnn.RuntimeArgs()
+    first = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx in range(cr.start.x, cr.end.x + 1):
+                for cy in range(cr.start.y, cr.end.y + 1):
+                    rt[cx][cy] = [first, per]
+                    first += per
+    assert first == -(-nvox // VP)
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    k = ttnn.KernelDescriptor(kernel_source=str(TAB_DIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                              core_ranges=grid, compile_time_args=acc(pages) + acc(table), runtime_args=rt,
+                              common_runtime_args=[pages.buffer_address(), table.buffer_address(), X, X * Y, nvox],
+                              config=ttnn.ReaderConfigDescriptor())
+    ttnn.generic_op([pages, table], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
+
+
 ROT_DIR = kernel_dir("proj_rot")
 # 1: the SFPU makes the next chunk's coordinates before this chunk's lerps, so the reader's gather and the lerps overlap
 AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
