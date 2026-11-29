@@ -1,5 +1,6 @@
 # rlx-iter2 arms on anx (sourced): relion-ya = the job series + relion5-peer-memory, on rlx-iter's arm.sh.
 # arm TAG EVERY MAX_S "ENV" chips|"" [IT]; cmp A B IT: pose rows and half maps of run B against run A.
+LIST=${LIST:-18,19,20,21,22,23}; NR=${NR:-7}   # chip 16 is hung (D147): 6 chips, 7 ranks, RELION needs an odd count
 I=$HOME/rlx-iter2; F=$HOME/rlx-full2; T=$I/src; S=$I/runs/status; PY=$HOME/fleet/env/bin/python
 B=${B:-$I/relion-ya/build/bin/relion_refine_mpi}; J="TT_RELION_WAVG=252 TT_RELION_SPLAT_AHEAD=32 TT_RELION_ITER_CLOCK=1"
 say() { echo "$(date -u +%FT%TZ) $* load1 $(cut -d' ' -f1 /proc/loadavg)" >> $S; }
@@ -7,7 +8,7 @@ cmp() { say "cmp $1 $2 it$3: $($PY $T/perf/rlx/star_cmp.py $I/runs/$1/run_it$3_d
   say "map $1 $2 it$3: $($PY $T/perf/rlx/wide/mapcmp.py $((10#$3)) $I/runs/$1 $I/runs/$2 2>&1 | tr '\n' ' ')"; }
 arm() { local tag=$1 every=$2 max=$3 extra=$4 chips=$5 it=$6
   for try in $(seq 150); do
-    env I=$I T=$T TAG=$tag EVERY=$every ${it:+IT=$it} ${chips:+LIST=16,17,18,19,20,21,22,23 K=1} MAX_S=$max RBIN=$B EXTRA="$extra" $T/perf/rlx/iter/arm.sh; rc=$?
+    env I=$I T=$T TAG=$tag EVERY=$every ${it:+IT=$it} ${chips:+LIST=$LIST K=1} NR=$NR MAX_S=$max RBIN=$B EXTRA="$extra" $T/perf/rlx/iter/arm.sh; rc=$?
     [ $rc = 3 ] || break; sleep 120
   done
   say "$tag arm rc=$rc tries $try peer lines: same $(grep -c 'TTPEER.*same' $I/runs/$tag/refine.log) DIFFERS $(grep -c 'TTPEER.*DIFFERS' $I/runs/$tag/refine.log) fallback $(grep -c 'TT_FATAL\|declined: \|TTBridge: .* raised' $I/runs/$tag/refine.log)"
