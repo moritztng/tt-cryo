@@ -13,7 +13,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
 
 --- a/src/acc/acc_backprojector.h
 +++ b/src/acc/acc_backprojector.h
-@@ -54,6 +54,62 @@
+@@ -64,6 +64,62 @@ struct AccSplatLog
  };
  #endif
  
@@ -76,7 +76,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  class AccBackprojector
  {
  
-@@ -70,6 +126,8 @@
+@@ -80,6 +136,8 @@ public:
  	void splatTake(std::vector<AccSplatPixel> &log);    // an empty log for one kernel call
  	void splatGive(std::vector<AccSplatPixel> &log);    // hand it back filled; applies a batch when one is full
  	void splatFlush(bool wait, bool tail = false);      // apply what is waiting; tail: called outside a kernel call
@@ -85,7 +85,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  #endif
  
  	size_t allocaton_size;
-@@ -92,7 +150,7 @@
+@@ -102,7 +160,7 @@ public:
  				d_mdlReal(NULL), d_mdlImag(NULL), d_mdlWeight(NULL),
  				stream(0)
  #ifdef ALTCPU
@@ -96,16 +96,16 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  
 --- a/src/acc/acc_backprojector_impl.h
 +++ b/src/acc/acc_backprojector_impl.h
-@@ -68,6 +68,8 @@
- 			// hit L3 directly in parallel instead of serialising --j threads behind one flusher.
- 			splat = (mdlZ > 1 && !force_off && (force_on || vol_bytes > (80u << 20))) ? new AccSplatLog : NULL;
+@@ -70,6 +70,8 @@ size_t AccBackprojector::setMdlDim(
+ 			splat = (mdlZ > 1 && !force_off && (force_on || vol_bytes > (80u << 20))) ? new AccSplatLog(mdlZ) : NULL;
  			if (splat && b && atol(b) > 0) splat->batch_pixels = atol(b);
+ 			if (splat && nf && atoi(nf) > 0) splat->flushers = atoi(nf);
 +			const char *s = getenv("TT_RELION_SUMS_SHARED"), *m = getenv("TT_RELION_SUMS_SHARED_MB");
 +			shared = (mdlZ > 1 && !(s && s[0] == '0')) ? new AccOrientRows((size_t)(m && atol(m) > 0 ? atol(m) : 3072) << 20) : NULL;
  		}
  #endif
  
-@@ -111,6 +113,16 @@
+@@ -113,6 +115,16 @@ void AccBackprojector::splatGive(std::vector<AccSplatPixel> &log)
  	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 2 * splat->batch_pixels);
  }
  
@@ -122,7 +122,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  void AccBackprojector::splatFlush(bool wait, bool tail)
  {
  	if (!splat) return;
-@@ -252,6 +264,7 @@
+@@ -274,6 +286,7 @@ void AccBackprojector::initMdl()
  void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
  {
  #ifdef ALTCPU
@@ -130,7 +130,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  	splatFlush(true, true);
  #endif
  #ifdef _CUDA_ENABLED
-@@ -289,6 +302,7 @@
+@@ -311,6 +324,7 @@ void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
  void AccBackprojector::getMdlDataPtrs(XFLOAT *& r, XFLOAT *& i, XFLOAT *& w)
  {
  #ifdef ALTCPU
@@ -138,7 +138,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  	splatFlush(true, true);
  	r = d_mdlReal;
  	i = d_mdlImag;
-@@ -328,6 +342,8 @@
+@@ -350,6 +364,8 @@ void AccBackprojector::clear()
  		free(d_mdlReal);
  		delete [] mutexes;
  		delete splat;
@@ -149,7 +149,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  
 --- a/src/acc/acc_helper_functions.h
 +++ b/src/acc/acc_helper_functions.h
-@@ -123,7 +123,8 @@
+@@ -123,7 +123,8 @@ void runBackProjectKernel(
  		bool data_is_3D,
  		bool do_grad,
  		bool ctf_premultiplied,
@@ -161,7 +161,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  void deviceInitComplexValue(AccPtr<T> &data, XFLOAT value)
 --- a/src/acc/acc_helper_functions_impl.h
 +++ b/src/acc/acc_helper_functions_impl.h
-@@ -592,7 +592,8 @@
+@@ -592,7 +592,8 @@ void runBackProjectKernel(
  		bool data_is_3D,
  		bool do_grad,
  		bool ctf_premultiplied,
@@ -171,7 +171,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  {
  
  	if(BP.mdlZ==1)
-@@ -1129,6 +1130,8 @@
+@@ -1129,6 +1130,8 @@ void runBackProjectKernel(
  #else
  			{
  			std::vector<AccSplatPixel> splat_log, *defer = NULL;
@@ -180,7 +180,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  			if (BP.splat) { BP.splatTake(splat_log); defer = &splat_log; }
  			if(ctf_premultiplied)
  				CpuKernels::backprojectRef3D<true>(imageCount,
-@@ -1139,7 +1142,7 @@
+@@ -1139,7 +1142,7 @@ void runBackProjectKernel(
  					BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
  					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
  					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
@@ -189,7 +189,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  			else
  				CpuKernels::backprojectRef3D<false>(imageCount,
  					d_img_real, d_img_imag,
-@@ -1149,7 +1152,7 @@
+@@ -1149,7 +1152,7 @@ void runBackProjectKernel(
  					BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
  					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
  					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
@@ -200,7 +200,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  #endif
 --- a/src/acc/acc_ml_optimiser_impl.h
 +++ b/src/acc/acc_ml_optimiser_impl.h
-@@ -3876,7 +3876,9 @@
+@@ -3876,7 +3876,9 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
  					accMLO->dataIs3D,
  					(baseMLO->do_grad),
  					ctf_premultiplied,
@@ -220,7 +220,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  #include <stdlib.h>
  #include <string.h>
  #include <signal.h>
-@@ -494,6 +497,17 @@
+@@ -494,6 +497,17 @@ void backproject3D(
  // translation index. Since sin(a+B) = sin(A) * cos(B) + cos(A) * sin(B), and
  // cos(A+B) = cos(A) * cos(B) - sin(A) * sin(B), we can use lookup table to
  // compute sin(x*tx + y*ty) and cos(x*tx + y*ty).
@@ -238,7 +238,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  template < bool CTF_PREMULTIPLIED >
  inline
  void backprojectRef3D(
-@@ -525,7 +539,8 @@
+@@ -525,7 +539,8 @@ void backprojectRef3D(
  		int      mdl_initz,
  		tbb::spin_mutex *mutexes,
  		std::vector<AccSplatPixel> *defer = NULL,
@@ -248,7 +248,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  {
  	int img_y_half = img_y / 2;
  	int img_y_half_2 = img_y_half * img_y_half;
-@@ -550,10 +565,10 @@
+@@ -550,10 +565,10 @@ void backprojectRef3D(
  	
  	XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
  
@@ -261,7 +261,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  	for (unsigned long img=0; img<imageCount; img++) {
  		if (!live_image[img])
  			continue;
-@@ -561,7 +576,8 @@
+@@ -561,7 +576,8 @@ void backprojectRef3D(
  		for(int i = 0; i < 9; i++)
  			s_eulers[i] = g_eulers[img*9+i];
  
@@ -271,7 +271,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  		size_t pixel = 0;
  		for(int iy = 0; iy < img_y; iy++) {
  			int y = iy;
-@@ -634,6 +650,47 @@
+@@ -634,6 +650,47 @@ void backprojectRef3D(
  				}
  			}
  
@@ -319,7 +319,7 @@ the cap, with orientation priors (local searches), multi-body or tomo data, the 
  #if _OPENMP >= 201307	// For OpenMP 4.0 and later
  			#pragma omp simd simdlen(SIMD_LEN)
  #endif
-@@ -766,10 +823,45 @@
+@@ -766,10 +823,45 @@ void backprojectRef3D(
  					g_model_weight[3UL * idx_tmp]+=dd111 * Fweight[x];
  				}
  			}  // for x direction
