@@ -1,10 +1,11 @@
 #!/bin/bash
 # wg4.sh: the 7.5 deg iteration at the full job's host budget. An 8-chip arm on a free 64-core host reads 15.5 chip-ms per
 # particle with TT_RELION_CHIP_SHIFT off or on (wg2), the 32-chip job 35.7: the job has 2 cores per chip, the arm 8. These
+# A second launch (NAME, TREE, P, AFTER_PID, REF) runs the same arms on another tree behind the first. These
 # arms pin RELION and its chip servers to 16 cores (CORES), lever on and off in ABBA order, then one unpinned arm records
 # it004 for replay (TT_RELION_RECORD). Opens nothing inside or 15 min ahead of any open line of HOLDER.windows. Hard stop END.
 set -u
-G=$HOME/rlx-global; E=$HOME/rlx-e2e; S=$G/wg4.status; PY=$HOME/fleet/env/bin/python; T=$G/src
+G=$HOME/rlx-global; E=$HOME/rlx-e2e; N=${NAME:-wg4}; S=$G/$N.status; PY=$HOME/fleet/env/bin/python; T=${TREE:-$G/src}; P=${P:-c}
 CORES=${CORES:-48-63}
 say() { echo "$(date -u +%FT%TZ) $* load1 $(cut -d" " -f1 /proc/loadavg)" >> $S; }
 clk() { awk -F"\t" -v L="$2" 'BEGIN{n0=split(L,q,","); for(i=1;i<=n0;i++) want[q[i]+8]=1} NR==1{for(i=2;i<=NF;i++) if($i in want) c[i]=1; next} NF<33{next}
@@ -60,11 +61,15 @@ cmp() {   # iteration, reference dir, arm dir
   $PY $T/perf/rlx/d32_cmp.py $1 $2 $3 2>&1 | tail -1 >> $S
 }
 D=$HOME/rlx/runs/dev_ref_bh
-: > $S; say "wg4 armed cores $CORES"
-for a in "c04_1 1" "c04_0 0" "c04_0b 0" "c04_1b 1"; do set -- $a
+: > $S; say "$N armed cores $CORES tree $(basename $T)"
+while kill -0 ${AFTER_PID:-0} 2>/dev/null; do sleep 10; done
+for a in "${P}04_1 1" "${P}04_0 0" "${P}04_0b 0" "${P}04_1b 1"; do set -- $a
   run_cell $1 $D/run_it003_optimiser.star run_it005_data.star 900 $2 $CORES; done
-cmp 04 $G/runs/c04_0 $G/runs/c04_1; cmp 04 $G/runs/c04_0 $G/runs/c04_0b; cmp 04 $G/runs/c04_0 $G/runs/c04_1b
-# it004 recorded for replay: every call of the first follower threads, lever off, unpinned
-mkdir -p $G/rec/g04; rm -f $G/rec/g04/*; export TT_RELION_RECORD=$G/rec/g04 TT_RELION_RECORD_N=${RECORD_N:-1500}
-run_cell r04 $D/run_it003_optimiser.star run_it004_data.star 480 0
-say "wg4 done rec $(du -sh $G/rec/g04 | cut -f1) $(ls $G/rec/g04 | wc -l) files"
+R=$G/runs/${REF:-${P}04_0}
+for a in ${P}04_0 ${P}04_1 ${P}04_0b ${P}04_1b; do [ $G/runs/$a = $R ] || cmp 04 $R $G/runs/$a; done
+if [ -z "${REF:-}" ]; then      # it004 recorded for replay: the first calls of every follower, lever off, unpinned
+  mkdir -p $G/rec/g04; rm -f $G/rec/g04/*; export TT_RELION_RECORD=$G/rec/g04 TT_RELION_RECORD_N=${RECORD_N:-1500}
+  run_cell r04 $D/run_it003_optimiser.star run_it004_data.star 480 0
+  say "rec $(du -sh $G/rec/g04 | cut -f1) $(ls $G/rec/g04 | wc -l) files"
+fi
+say "$N done"
