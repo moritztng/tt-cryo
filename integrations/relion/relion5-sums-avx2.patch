@@ -1,0 +1,52 @@
+diff --git a/src/acc/cpu/cpu_kernels/BP.h b/src/acc/cpu/cpu_kernels/BP.h
+index d9a060dd..3bbb3ca4 100644
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -6,6 +6,13 @@
+ #include "src/acc/acc_backprojector.h"
+ #include "src/acc/cpu/cpu_kernels/helper.h"
+ 
++// relion5-sums-avx2 (rlx-lsum): RELION is built with plain -O3, so these kernels are SSE2 code. Compile the kernels of
++// this header for AVX2: eight pixels of a row at a time instead of four. AVX2 has no fused multiply-add and each
++// pixel keeps its own accumulator, so every sum sees the same operations in the same order.
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC push_options
++#pragma GCC target("avx2")
++#endif
+ namespace CpuKernels
+ {
+ template < bool CTF_PREMULTIPLIED >
+@@ -1376,3 +1383,6 @@ void backproject2D_SGD(
+ 
+ 
+ } // namespace
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC pop_options
++#endif
+diff --git a/src/acc/cpu/cpu_kernels/wavg.h b/src/acc/cpu/cpu_kernels/wavg.h
+index d833c568..b3d7d369 100644
+--- a/src/acc/cpu/cpu_kernels/wavg.h
++++ b/src/acc/cpu/cpu_kernels/wavg.h
+@@ -10,6 +10,13 @@
+ #include "src/acc/cpu/cpu_kernels/cpu_utils.h"
+ #include "src/acc/cpu/cpu_kernels/helper.h"
+ 
++// relion5-sums-avx2 (rlx-lsum): RELION is built with plain -O3, so these kernels are SSE2 code. Compile the kernels of
++// this header for AVX2: eight pixels of a row at a time instead of four. AVX2 has no fused multiply-add and each
++// pixel keeps its own accumulator, so every sum sees the same operations in the same order.
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC push_options
++#pragma GCC target("avx2")
++#endif
+ namespace CpuKernels
+ {
+ 
+@@ -370,5 +377,8 @@ void wavg_3D(
+ }
+ 
+ } // end of namespace CpuKernels
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC pop_options
++#endif
+ 
+ #endif /* WAVG_KERNEL_H_ */
