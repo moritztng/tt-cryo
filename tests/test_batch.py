@@ -546,4 +546,7 @@ def test_own_form_auto_gate(monkeypatch):
     assert not relion._use_own(mk([900] + [10] * 29), same=False)  # skewed fine batch: On=1024 >> mean
     assert not relion._use_own(mk([1200] * 4), same=False)      # On > 1024 stays on d2
     assert not relion._use_own(mk([180] * 30, t=600), same=False)  # > 512 translations stays on d2
+    monkeypatch.setattr(relion, "_OWN_DIRECT", True)             # the direct form pads nothing: every own batch
+    assert relion._use_own(mk([900] + [10] * 29), same=False) and relion._use_own(mk([10]), same=False)
+    assert not relion._use_own(mk([180] * 30), same=True)
 
