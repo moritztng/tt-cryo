@@ -38,6 +38,42 @@ inline void pixel(uint32_t* v, const uint32_t* p, uint32_t S) {
         }
     }
 }
+
+// ---- the core finds its own pixels (perf/rlx/late/splat_raster_test.cpp; not yet called by kernel_main) ----
+// An orientation is a plane p' = a0 x + a1 y (x, y the image pixel, a the first two matrix columns times the
+// padding, Q40) and its mirror -a (RELION negates a point with x' < 0). The cores have no 64-bit divide, so the
+// host sends 1 / |a0[i]| ~ m 2^-e with m in [2^31, 2^32).
+// ceil(N / a) clamped to [0, M + 1], for a > 0 and N < 2^50: one 32 x 32 product, then exact by multiplying back.
+inline int32_t cut(int64_t N, int64_t a, uint32_t m, uint32_t e, int32_t M) {
+    if (N <= 0) return 0;
+    if (N > a * M) return M + 1;
+    int64_t q = (int64_t)(((uint64_t)(uint32_t)(N >> 18) * m) >> (e - 18));
+    while (a * q < N) ++q;
+    while (q > 0 && a * (q - 1) >= N) --q;
+    return (int32_t)q;
+}
+
+// The pixels x0..x1 of image row y (x in [0, M]) whose lower corner voxel lies in the cube [lo, lo + C)^3; false
+// if none. a0, a1, m, e: the plane as above. strict: the mirror half, which takes x' > 0 only.
+inline bool row(const int64_t* a0, const int64_t* a1, const uint32_t* m, const uint32_t* e, bool strict,
+                const int32_t* lo, int32_t C, int32_t y, int32_t M, int32_t& x0, int32_t& x1) {
+    x0 = 0; x1 = M;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const int64_t b = a1[i] * y;
+        int64_t L = ((int64_t)lo[i] << 40) - b, H = ((int64_t)(lo[i] + C) << 40) - 1 - b, a = a0[i];     // a x in [L, H]
+        if (i == 0 && strict && lo[0] == 0) L = 1 - b;
+        if (a == 0) {
+            if (L > 0 || H < 0) return false;
+            continue;
+        }
+        if (a < 0) { const int64_t t = L; L = -H; H = -t; a = -a; }
+        const int32_t c0 = cut(L, a, m[i], e[i], M), c1 = cut(H + 1, a, m[i], e[i], M) - 1;
+        if (c0 > x0) x0 = c0;
+        if (c1 < x1) x1 = c1;
+        if (x0 > x1) return false;
+    }
+    return true;
+}
 }  // namespace splat_cube
 
 #ifndef SPLAT_CUBE_HOST
