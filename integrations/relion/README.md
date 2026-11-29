@@ -88,10 +88,11 @@ Environment read by the Python side:
 | `TT_RELION_KERNEL_CACHE` | `1` (default) or a directory: the chip kernels' sources are copied once to a directory named by their content (`1` = `~/.cache/tt-relion/kernels`) and read from there. tt-metal keys a kernel build on the source file's path, so without it the first run from every new copy of the tree builds all kernels again (31 to 83 chip seconds of slow batches in one iteration on two chips; 7 s with the cache on a fresh tree). Set `0` to read sources in place. |
 | `TT_RELION_SYNC_SLEEP` | `<f>`: the device server sleeps f times a phase's shortest time so far before it waits for the card, instead of holding a host thread busy through the wait. Default `0.85` (cuts coarse server CPU 2.6-3.3x at no wall penalty; set `0` to turn off). |
 | `TT_RELION_OZ_ZIG` | `1` (default): zigzag digit-unit order in `oz_fused` so cores share the heavy high-digit units evenly instead of the last cores setting the wall. Cuts global coarse product ~19 % (E-step 146 s to 118 s warm on two chips). Set `0` for plain k-major order. |
+| `TT_RELION_CHIP_SHIFT` | The card builds a batch's translated images itself from one upload per particle. `0`: the host builds every (particle, translation) row and uploads all of them (84 MB for a fine batch of 21 particles). 17.5 ms against about 250 ms per 1024-row batch on one Blackhole chip; the rows differ from the host's by 9e-8 rms and RELION assigns the same orientations either way. Default 1. |
 | `TT_RELION_PIX_DROP` | `0` hands every pixel to the card. Default: only the pixels RELION weights. RELION passes the whole coarse or fine image and gives the pixels past its resolution limit a weight of exactly zero (21 % of them in the recorded 3D refinement: 1300 points of which 1021 weighted on a 50-pixel coarse pass); they add nothing to any sum |
 | `TT_RELION_OWN_FORM` | `1` scores every per-particle orientation batch with `Resident.d2_own`; an integer `>= 2` (e.g. `1500`) auto-gates `d2_own` to batches whose orientation union is at least that wide and balanced (`On <= 1024`, `N * On <= 2 * O_union`), keeping small fine passes on `d2` and moving large local/final coarse passes to `d2_own`. Off (`0`) by default |
 | `TT_RELION_OWN_DIRECT` | `1`: `d2_own` computes `sum w |ref - img|^2` in float32 on the core that projects the reference, as one program over all orientations of a batch, with no digit product. With it any non-zero `TT_RELION_OWN_FORM` sends every batch of per-particle orientation sets to `d2_own`. `TT_RELION_OWN_FOLD=1` adds the per-pixel-lane sums on the card as well, so 256 bytes per orientation come back. Both off (`0`) by default. In a late local iteration (0.234 deg, 8 cards, state of the 105,247-particle job) the two together take 28.7 ms of card time per particle against 74.3 without, and 2 of 13,156 particles change orientation, which is what two runs of the same code differ by |
-| `TT_RELION_CHIP_TABLE` | `1`: the card builds the reference's lookup table from the model itself, so the host sends 8 bytes per voxel and not 64. Off (`0`) by default. For the model of a late local iteration one card has its table after 1.4 s against 9.1 s, with the same results on every replayed call. It matters most with many cards on one host: in the 32-card job each card waited 172 s on average for its table in the last iteration |
+| `TT_RELION_CHIP_TABLE` | `1`: the card builds the reference's lookup table from the model itself, so the host sends 8 bytes per voxel and not 64. Off (`0`) by default. For the model of a late local iteration one card has its table after 1.4 s against 9.1 s, with the same results on every replayed call. Through RELION on 8 cards that iteration then takes 23.1 ms of card time per particle against 28.7, and no particle changes orientation. It matters most with many cards on one host: in the 32-card job each card waited 172 s on average for its table in the last iteration |
 | `TT_RELION_OP_THREADS` | host threads that build a batch's image operand in the device server (default 4) |
 
 ## Two CPU fixes that need no Tenstorrent hardware
@@ -169,6 +170,33 @@ cut it without changing what is summed:
   maps agree to rounding (relative L2 3e-8, the same as two runs of unpatched RELION with more than one thread)
   and poses are identical. Up to eight threads apply a batch each at the same time, each holding the slab of z
   planes it writes, so one rank's splat is not limited to one core. It takes about 100 MB per rank and applying thread.
+- `relion5-sums-shared.patch` (opt-in, `SUMS_SHARED=1` at build; needs the whole default series): in a search
+  without orientation priors all particles share one grid of rotation matrices and the splat is linear, so the
+  back-projection adds each (particle, orientation) image to a row per matrix and splats each row once when the
+  volume is read. Same products in another order; float64 form in `tt_relion/sums.py` (`backproject_shared`).
+  One iteration over 2,709 particles against the default series: poses identical, half maps 1 - correlation
+  6e-11, and 2.6e-5 smaller overall. That scale is RELION's float32 volume sum, not the patch: with the volume
+  and the rows summed in double, the patched and the unpatched build agree to relative L2 8.6e-9, the float32
+  patched build sits 7.3e-7 from that and unpatched float32 RELION 2.8e-5. Small weights added one by one to a
+  large float32 voxel are partly lost, and a row adds a matrix's particles together first. The loss grows with
+  the particle count: on the 105,247-particle iteration the patched float32 maps are within 8e-6 of the
+  double-sum maps and unpatched RELION is 9.2e-4 away, 8.6e-4 of it one overall scale.
+  `TT_RELION_SUMS_SHARED=0` turns it off, `TT_RELION_SUMS_SHARED_MB` caps the rows.
+- `relion5-ref-cache.patch` (opt-in, `REF_CACHE=1` at build; needs `relion5-sums-shared.patch`): on the same
+  shared grid the weighted sums keep the reference projection of each rotation matrix, so a matrix is projected
+  once per iteration and rank instead of once per particle that uses it. The stored row comes from the same
+  kernel code. Half maps agree with the shared-orientation build to rounding (relative L2 2e-8), poses are
+  identical. `TT_RELION_REF_CACHE=0` turns it off, `TT_RELION_REF_CACHE_MB` caps the rows.
+- `relion5-sums-z.patch` (opt-in, `SUMS_Z=1` at build; needs `relion5-ref-cache.patch`): the weighted average
+  and the back-projection each walked every significant (orientation, translation) pair of a particle and
+  shifted the image per pair. All of their sums are linear in Z, the weighted sum of the translation phases of
+  one orientation, so both now make Z once per orientation and apply the image, the reference and the CTF to it
+  once. The phase factors in x and y separate, so Z costs one pass per distinct y shift, not one per pair. Every
+  significant pair still enters with its own weight. The float32 operations run in another order, so the sums
+  are not equal to the bit: against the float64 form (`tt_relion/sums.py`) the worst relative error over 12
+  wide recorded particles is 3.6e-7, where RELION's own loops read 2.7e-6. On the widest particle of that
+  subset (652,256 significant pairs) it is 4.5e-6 against RELION's 1.1e-3, which is why `_rlnNormCorrection`
+  of a few very wide particles moves in the fourth digit. `TT_RELION_SUMS_Z=0` turns it off.
 - `relion5-sums-prefetch.patch`: the projection asks for the reference lines of an image row before it
   interpolates the row. Same bits.
 

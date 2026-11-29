@@ -1,0 +1,34 @@
+cpu start 2026-11-29T00:56:08Z 3 ranks --j 21 load1 47.53 MemAvailable 343 GB
+cpu rc=0 2026-11-29T01:38:13Z wall 42:05.64  Auto-refine: + Final resolution (without masking) is: 6.7 Using Point-to-Point MPI Blocksize = 1073741824 bytes
+cpu gate4 written 2026-11-29T01:38:27Z
+2026-11-29T01:42:29Z tt start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 src-y relion-y, from dr2_L4 it033, MemAvailable 255 GB load1 15.00
+2026-11-29T01:55:10Z tt stopped: handback or MemAvailable 48 GB load1 55.52
+2026-11-29T01:55:10Z tt rc=1 wall 12:40.76  aiclk nodes 24-31 samples 5784 under1200 0 min 1343 load1 55.52
+it034 E     105 s  M      1 s
+iterations 1  E 105 s  M 1 s
+2026-11-29T01:55:10Z tt: no final map load1 55.52
+2026-11-29T02:06:53Z tt start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 src-y relion-y, from dr2_L4 it033, MemAvailable 267 GB load1 21.52
+2026-11-29T02:20:23Z tt rc=0 wall 13:29.50  Auto-refine: + Final resolution (without masking) is: 6.7 aiclk nodes 24-31 samples 6176 under1200 8 min 800 load1 36.02
+it034 E     105 s  M      0 s
+it035 E     575 s  M     10 s
+iterations 2  E 680 s  M 10 s
+2026-11-29T02:20:40Z fsc run_class001.mrc dr2_ttfix vs dr2_cpufix: px 1.3400 A  corr 0.999981  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 0.7407  load1 32.93
+2026-11-29T02:20:42Z fsc run_half1_class001_unfil.mrc dr2_ttfix vs dr2_cpufix: px 1.3400 A  corr 0.995955  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 0.7060  load1 32.93
+2026-11-29T02:20:45Z fsc run_half2_class001_unfil.mrc dr2_ttfix vs dr2_cpufix: px 1.3400 A  corr 0.995942  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 0.7013  load1 32.53
+2026-11-29T02:20:45Z tt arm done load1 32.53
+# joined map as a x half1 + b x half2 (gate4.py)
+dr2_cpufix s30: c1 0.9174 c2 0.9170 h12 0.6995 cs 0.9950 ideal_c1 0.9218 | s60: c1 0.7742 c2 0.7664 h12 0.2730 cs 0.9655 ideal_c1 0.7978 | s120: c1 0.6312 c2 0.6294 h12 0.0170 cs 0.8840 ideal_c1 0.7131 | s179: c1 0.6039 c2 0.6023 h12 0.0020 cs 0.8521 ideal_c1 0.7078 |
+   fit c = a*h1 + b*h2: s30 a 0.432 b 0.432 s60 a 0.281 b 0.275 s120 a 0.071 b 0.071 s179 a 0.023 b 0.023
+--
+dr2_ttfix s30: c1 0.9174 c2 0.9171 h12 0.6995 cs 0.9950 ideal_c1 0.9218 | s60: c1 0.7741 c2 0.7664 h12 0.2729 cs 0.9655 ideal_c1 0.7978 | s120: c1 0.6312 c2 0.6295 h12 0.0172 cs 0.8839 ideal_c1 0.7131 | s179: c1 0.5679 c2 0.5620 h12 -0.0014 cs 0.7994 ideal_c1 0.7066 |
+   fit c = a*h1 + b*h2: s30 a 0.432 b 0.432 s60 a 0.281 b 0.275 s120 a 0.071 b 0.071 s179 a 0.016 b 0.015
+# AICLK, the 8 chips used, 1 s samples: 780 rows, rows 9-779 min 1343 MHz; rows 1-8 (device open) and row 780 (after the last batch) read 800 idle
+# joined map TT vs CPU, lowest FSC on any shell to 6.7 A (shell 72): 0.9996 at shell 68
+# old CPU references (stock binary, 4 GiB block) are half 1 alone:
+ref_cpu_dev       fit c = a*h1 + b*h2: s30 a 0.844 b 0.019 s60 a 0.531 b 0.019
+ref_cpu_dev_seed1 fit c = a*h1 + b*h2: s30 a 0.836 b 0.019 s60 a 0.516 b 0.017
+# gate against that old pair, fsc.py REF X --floor SEED1 --res=6.7 (REF = old CPU seed 0):
+dr2_cpufix joined: worst shell 69 (6.99 A) 0.7178 against the seeds' 0.8124, margin -0.0946 (a true join against a half-1 map)
+dr2_ttfix  joined: worst shell 69 (6.99 A) 0.7180 against the seeds' 0.8124, margin -0.0944
+dr2_cpufix half1 / half2: margin +0.0000 / +0.0000 PASS (corr 0.934784 / 0.929373)
+dr2_ttfix  half1 / half2: margin +0.0000 / +0.0000 PASS (corr 0.936407 / 0.930998)

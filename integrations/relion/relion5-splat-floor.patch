@@ -2,10 +2,7 @@ diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
 index c3a66a6d..88a80076 100644
 --- a/src/acc/acc_backprojector_impl.h
 +++ b/src/acc/acc_backprojector_impl.h
-@@ -113,6 +113,11 @@ void AccBackprojector::splatGive(std::vector<AccSplatPixel> &log)
- 	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 2 * splat->batch_pixels);
- }
- 
+@@ -116,3 +116,8 @@
 +// floor() of a volume coordinate as an int (rlx-lsum). RELION is built without -march, so floorf is a call into libm,
 +// seven times per pixel of the deferred splat. Truncate and step down when that went up: the same integer as
 +// (int)floorf(v) for every finite v inside int range, so every term of the splat is the same.
