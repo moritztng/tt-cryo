@@ -54,8 +54,9 @@ git checkout -q "$REV"
 # relion5-sums-row, relion5-sums-avx2 and relion5-proj-avx2 are written against the sums code without rlx-wide's
 # three patches and do not apply after them: SUMS_SHARED=1 leaves all three out. relion5-sums-chip and the splat
 # patches (prof, ahead, floor) apply either way.
-# relion5-pool-even (rlx-global2): the leader gives every follower of a half set the same number of equal jobs, none
-# larger than pool x threads, so no follower works a last job alone. Left out unless POOL_EVEN=1;
+# relion5-pool-even (rlx-global2): the leader hands out at most what is left of a half set divided by its followers
+# (never under one particle a thread, never over pool x threads), so the last jobs shrink and the followers end
+# together instead of a whole job apart. Left out unless POOL_EVEN=1;
 # TT_RELION_POOL_EVEN=0 at run time gives RELION's jobs. Applies after any of the series.
 # relion5-mpi-block: RELION's own bug, always applied. Without it the final map of a job whose packed sums pass
 # 4 GiB (box 360 at --pad 2) is built from half 1 alone.
