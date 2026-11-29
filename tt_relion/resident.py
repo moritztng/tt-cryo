@@ -22,7 +22,7 @@ import torch
 import ttnn
 
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
-from .proj_lerp import T_MAX, proj_rot
+from .proj_lerp import T_MAX, VP, corner_table, proj_rot
 
 KC = 480        # K run of the digit product (oz_fused KR = 15 tiles)
 RBLK = 512      # oz_fused row block
@@ -52,6 +52,9 @@ OWN_DIRECT = int(os.environ.get("TT_RELION_OWN_DIRECT", "0"))
 # 1: the chip adds the direct form's 1,024 lane sums itself (exactly, in the writer) and 256 B per orientation come
 # back. 0: the lane sums come back, 4 KB per (orientation, translation), and are added here.
 OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
+# 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
+# of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
+CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
 
 
 def _nb(tiles, most):
@@ -109,6 +112,15 @@ def _corner_table(mdl, X, Y):
     return tb.view(np.float32).reshape(nvox, 16)
 
 
+def _model_pages(mdl, X, Y):
+    """mdl float32 [nvox, 2] -> [M, 1024] for proj_lerp.corner_table: VP voxels a page, then zeros as far as the last
+    voxel's corners reach and one page more (a core reads two pages per corner pair)."""
+    nvox = len(mdl)
+    m = np.zeros(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
+    m.reshape(-1)[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
+    return m
+
+
 @contextlib.contextmanager
 def _turn():
     """One of TURNS places on this host, waited for. The table of a full-size model is 12 GB and passes through host
@@ -148,7 +160,7 @@ class Resident:
         # the device synchronised at each mark), and how full the row tile was (rows used of rows computed)
         self.c = dict(host_s=0.0, dev_s=0.0, proj_s=0.0, refdig_s=0.0, imgdig_s=0.0, prod_s=0.0, read_s=0.0,
                       px_oz_s=0.0, px_comb_s=0.0, pn_oz_s=0.0, pn_comb_s=0.0, p_asm_s=0.0,
-                      batches=0, rows=0, rows_padded=0, slept_s=0.0)
+                      batches=0, rows=0, rows_padded=0, slept_s=0.0, model_s=0.0)      # model_s: the table, once per model
         self.pred = {}          # (phase, shapes) -> its shortest wall after the first run (TT_RELION_SYNC_SLEEP)
 
     def _mark(self, name, t0, key=None, per=1):
@@ -187,19 +199,30 @@ class Resident:
         if key == self.model_key:
             return
         assert maxR2 < FAR * FAR
+        t0 = time.time()
         self._drop_refs()
         for pix, _, _ in self.pixsets.values():
             ttnn.deallocate(pix)
         self.pixsets = {}
         if self.tab is not None:
             ttnn.deallocate(self.tab)
-        with _turn() if len(mdl) * 64 > 1 << 30 else contextlib.nullcontext():
-            self.tab = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+        with _turn() if len(mdl) * (8 if CHIP_TABLE else 64) > 1 << 30 else contextlib.nullcontext():
+            if CHIP_TABLE:      # the turn covers what passes through the host; the chips then build side by side
+                self.tab = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                                                          self.dev, ttnn.DRAM_MEMORY_CONFIG)
+                pages = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+            else:
+                self.tab = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
             ttnn.synchronize_device(self.dev)
+        if CHIP_TABLE:
+            corner_table(pages, self.tab, X, Y)
+            ttnn.synchronize_device(self.dev)
+            ttnn.deallocate(pages)
         v = ttnn.get_memory_view(self.dev, ttnn.BufferType.DRAM)
         self.free = v.num_banks * v.total_bytes_free_per_bank       # what the table leaves of the chip's memory
         self.geom = dict(X=X, Y=Y, Z=Z, initY=initY, initZ=initZ, maxR2=maxR2)
         self.pf, self.model_key = pf, key
+        self.c["model_s"] += time.time() - t0
 
     def set_radius(self, maxR2):
         """The projection's radius cut for the calls that follow. It belongs to the pass (the coarse pass cuts the same
