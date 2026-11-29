@@ -113,6 +113,7 @@ def main():
                 print("TTW %.4f %.4f %d %d %d" % (t0, time.time() - t0, O, T, P), file=sys.stderr, flush=True)
             reply.write("ok\n")
             continue
+        if req.get("op") == "d2":
             if res is None:
                 from tt_relion.resident import Resident
                 # base-4 digits; 13 is at the float32 floor of the operands. TT_RELION_NORM_DIGITS gives the norm
