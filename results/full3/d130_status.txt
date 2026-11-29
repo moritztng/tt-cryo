@@ -1,0 +1,240 @@
+2026-11-29T11:10:36Z d130 tt-smi -glx_reset rc 0 tree src.f83a82c3 f83a82c3 build relion-xc load1 1.30
+2026-11-29T11:10:36Z d130 armed src.f83a82c3 relion-xc window to 12:30Z load1 1.30
+2026-11-29T11:10:36Z d130 a04_288 start it004 --j 288 [] MemAvailable 429 GB load1 1.30
+2026-11-29T11:12:07Z d130 a04_288 rc=1 wall 1:30.59 done=yes aiclk samples 2208 under1200 0 min 1343 load1 during 1.30-49.53 median 31.79 load1 39.01
+it004 E      60 s  M      0 s
+iterations 1  E 60 s  M 0 s
+estep 1: wall_s 69.1 batches 8870 busy_s 1511.1 busy_share 0.684 idle_ms_per_batch 51 tail_idle_s 182.0 slow_batches 5 slow_excess_s 9.9
+estep 1: wall_s 69.1 particles 105009 chip_ms/p 21.05 busy 14.39 idle 6.66 busy_share 0.684
+  P 9188 fine: batches 4394 p/b 23.9 rows/b 950 O/b 664 ms/b 249 | chip_ms/p 10.42: read_req 0.01 host 4.18 proj 4.08 refdig 0.00 imgdig 1.85 prod 0.00 read 0.25 wait 0.05 | slept 2.52 cpu 11.45 dense_chunks 0 reproj_batches 4394
+  P 285 coarse: batches 4476 p/b 23.5 rows/b 493 O/b 4608 ms/b 93 | chip_ms/p 3.97: read_req 0.05 host 0.28 proj 0.05 refdig 0.03 imgdig 0.50 prod 1.95 read 1.08 wait 0.02 | slept 1.19 cpu 2.89 dense_chunks 1688 reproj_batches 32
+TTPROF oneParticle                                    15497.2125       134.5546        14592   100.00%
+TTPROF storeWeightedSums                                 42.5584        39.2322        14592    29.16%
+TTPROF oneParticle                                    18523.1161       139.7526        13824   100.00%
+TTPROF storeWeightedSums                                 47.1557        43.7786        13824    31.33%
+cmp full5 a04_288 it004
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 357.964
+_rlnAngleTilt differ 105247 max 169.404
+_rlnAnglePsi differ 105247 max 357.828
+_rlnOriginXAngst differ 105247 max 12.7987
+_rlnOriginYAngst differ 105247 max 12.7987
+_rlnNrOfSignificantSamples differ 95778 max 7874
+2026-11-29T11:12:09Z d130 a04_144 start it004 --j 144 [] MemAvailable 428 GB load1 39.01
+2026-11-29T11:13:35Z d130 a04_144 rc=1 wall 1:25.64 done=yes aiclk samples 2144 under1200 1 min 0 load1 during 36.04-55.98 median 48.93 load1 130.19
+it004 E      62 s  M      0 s
+iterations 1  E 62 s  M 0 s
+estep 1: wall_s 63.6 batches 10101 busy_s 1399.3 busy_share 0.688 idle_ms_per_batch 48 tail_idle_s 116.2 slow_batches 6 slow_excess_s 15.9
+estep 2: wall_s 0.7 batches 53 busy_s 12.2 busy_share 0.546 idle_ms_per_batch 179 tail_idle_s 1.4 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 63.6 particles 105002 chip_ms/p 19.38 busy 13.33 idle 6.05 busy_share 0.688
+  P 9188 fine: batches 5163 p/b 20.3 rows/b 808 O/b 565 ms/b 194 | chip_ms/p 9.52: read_req 0.01 host 3.49 proj 3.99 refdig 0.01 imgdig 1.72 prod 0.01 read 0.24 wait 0.05 | slept 2.44 cpu 10.83 dense_chunks 0 reproj_batches 5163
+  P 285 coarse: batches 4938 p/b 21.3 rows/b 446 O/b 4608 ms/b 81 | chip_ms/p 3.81: read_req 0.05 host 0.24 proj 0.02 refdig 0.03 imgdig 0.43 prod 1.98 read 1.04 wait 0.02 | slept 1.19 cpu 2.87 dense_chunks 1248 reproj_batches 37
+estep 2: wall_s 0.7 particles 1128 chip_ms/p 19.80 busy 10.81 idle 9.00 busy_share 0.546
+TTPROF oneParticle                                     8344.4116       117.7714        13824   100.00%
+TTPROF storeWeightedSums                                 39.0304        38.0426        13824    32.30%
+TTPROF oneParticle                                     8128.6962       119.4986        13824   100.00%
+TTPROF storeWeightedSums                                 39.2091        38.1831        13824    31.95%
+cmp full5 a04_144 it004
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 357.964
+_rlnAngleTilt differ 105247 max 169.404
+_rlnAnglePsi differ 105247 max 357.828
+_rlnOriginXAngst differ 105247 max 12.7987
+_rlnOriginYAngst differ 105247 max 12.7987
+_rlnNrOfSignificantSamples differ 95778 max 7874
+2026-11-29T11:13:37Z d130 a04_n19 start it004 --j 288 [TT_RELION_NICE=19] MemAvailable 426 GB load1 130.19
+2026-11-29T11:15:05Z d130 a04_n19 rc=1 wall 1:28.46 done=yes aiclk samples 2688 under1200 0 min 1337 load1 during 77.95-130.19 median 97.93 load1 72.51
+it004 E      62 s  M      1 s
+iterations 1  E 62 s  M 1 s
+estep 1: wall_s 66.8 batches 9067 busy_s 1421.4 busy_share 0.664 idle_ms_per_batch 54 tail_idle_s 163.6 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 0.4 batches 6 busy_s 1.4 busy_share 0.129 idle_ms_per_batch 1456 tail_idle_s 0.8 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 66.8 particles 105037 chip_ms/p 20.36 busy 13.53 idle 6.83 busy_share 0.664
+  P 9188 fine: batches 4518 p/b 23.2 rows/b 924 O/b 646 ms/b 226 | chip_ms/p 9.71: read_req 0.01 host 3.71 proj 3.93 refdig 0.00 imgdig 1.78 prod 0.00 read 0.23 wait 0.05 | slept 2.51 cpu 11.12 dense_chunks 0 reproj_batches 4517
+  P 285 coarse: batches 4549 p/b 23.1 rows/b 484 O/b 4608 ms/b 88 | chip_ms/p 3.82: read_req 0.05 host 0.27 proj 0.02 refdig 0.03 imgdig 0.45 prod 1.94 read 1.03 wait 0.02 | slept 1.19 cpu 2.87 dense_chunks 1656 reproj_batches 32
+estep 2: wall_s 0.4 particles 135 chip_ms/p 83.01 busy 10.73 idle 72.28 busy_share 0.129
+TTPROF oneParticle                                    15940.9305       117.3318        10240   100.00%
+TTPROF storeWeightedSums                                 45.4676        37.2441        10240    31.74%
+TTPROF oneParticle                                    15988.5196       133.9738        13824   100.00%
+TTPROF storeWeightedSums                                 46.3141        37.6532        13824    28.10%
+cmp full5 a04_n19 it004
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 357.964
+_rlnAngleTilt differ 105247 max 169.404
+_rlnAnglePsi differ 105247 max 357.828
+_rlnOriginXAngst differ 105247 max 12.7987
+_rlnOriginYAngst differ 105247 max 12.7987
+_rlnNrOfSignificantSamples differ 95778 max 7874
+2026-11-29T11:15:08Z d130 a04_pin start it004 --j 288 [TT_RELION_SERVER_CPUS=0-15 RLX_RANK_CPUS=16-63] MemAvailable 428 GB load1 72.51
+2026-11-29T11:16:50Z d130 a04_pin rc=1 wall 1:42.49 done=yes aiclk samples 2592 under1200 0 min 1343 load1 during 55.26-76.06 median 62.19 load1 70.77
+it004 E      71 s  M      0 s
+iterations 1  E 71 s  M 0 s
+estep 1: wall_s 80.4 batches 8764 busy_s 2005.6 busy_share 0.780 idle_ms_per_batch 33 tail_idle_s 205.0 slow_batches 2 slow_excess_s 4.1
+estep 1: wall_s 80.4 particles 105023 chip_ms/p 24.49 busy 19.10 idle 5.39 busy_share 0.780
+  P 9188 fine: batches 4319 p/b 24.3 rows/b 966 O/b 675 ms/b 345 | chip_ms/p 14.21: read_req 0.01 host 7.13 proj 4.27 refdig 0.00 imgdig 2.27 prod 0.00 read 0.49 wait 0.04 | slept 2.60 cpu 8.39 dense_chunks 0 reproj_batches 4319
+  P 285 coarse: batches 4445 p/b 23.6 rows/b 496 O/b 4608 ms/b 116 | chip_ms/p 4.89: read_req 0.07 host 0.36 proj 0.04 refdig 0.06 imgdig 0.69 prod 2.12 read 1.54 wait 0.02 | slept 1.15 cpu 2.12 dense_chunks 1682 reproj_batches 32
+TTPROF oneParticle                                    20329.8356       112.2016        10240   100.00%
+TTPROF storeWeightedSums                                 35.2231        34.8387        10240    31.05%
+TTPROF oneParticle                                    19357.0115       129.0222        13824   100.00%
+TTPROF storeWeightedSums                                 35.0382        34.5284        13824    26.76%
+cmp full5 a04_pin it004
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 357.964
+_rlnAngleTilt differ 105247 max 169.404
+_rlnAnglePsi differ 105247 max 357.828
+_rlnOriginXAngst differ 105247 max 12.7987
+_rlnOriginYAngst differ 105247 max 12.7987
+_rlnNrOfSignificantSamples differ 95778 max 7874
+2026-11-29T11:16:53Z d130 a04_288b start it004 --j 288 [] MemAvailable 428 GB load1 70.77
+2026-11-29T11:18:21Z d130 a04_288b rc=1 wall 1:28.53 done=yes aiclk samples 2208 under1200 0 min 1343 load1 during 50.81-70.77 median 57.77 load1 82.62
+it004 E      59 s  M      0 s
+iterations 1  E 59 s  M 0 s
+estep 1: wall_s 67.5 batches 8874 busy_s 1483.0 busy_share 0.687 idle_ms_per_batch 52 tail_idle_s 170.4 slow_batches 6 slow_excess_s 13.9
+estep 1: wall_s 67.5 particles 105055 chip_ms/p 20.55 busy 14.12 idle 6.44 busy_share 0.687
+  P 9188 fine: batches 4385 p/b 23.9 rows/b 951 O/b 665 ms/b 244 | chip_ms/p 10.18: read_req 0.01 host 4.11 proj 3.94 refdig 0.00 imgdig 1.83 prod 0.00 read 0.24 wait 0.05 | slept 2.52 cpu 11.39 dense_chunks 0 reproj_batches 4384
+  P 285 coarse: batches 4489 p/b 23.4 rows/b 491 O/b 4608 ms/b 92 | chip_ms/p 3.93: read_req 0.05 host 0.28 proj 0.02 refdig 0.04 imgdig 0.50 prod 1.95 read 1.08 wait 0.02 | slept 1.18 cpu 2.92 dense_chunks 1718 reproj_batches 32
+TTPROF oneParticle                                    14921.6568       123.9688        13824   100.00%
+TTPROF storeWeightedSums                                 40.4429        37.4540        13824    30.21%
+TTPROF oneParticle                                    18172.6883       145.3335        13824   100.00%
+TTPROF storeWeightedSums                                 45.9033        42.8865        13824    29.51%
+cmp full5 a04_288b it004
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 357.964
+_rlnAngleTilt differ 105247 max 169.404
+_rlnAnglePsi differ 105247 max 357.828
+_rlnOriginXAngst differ 105247 max 12.7987
+_rlnOriginYAngst differ 105247 max 12.7987
+_rlnNrOfSignificantSamples differ 95778 max 7874
+2026-11-29T11:18:24Z d130 a26_288 start it026 --j 288 [] MemAvailable 428 GB load1 82.62
+2026-11-29T11:22:48Z d130 a26_288 rc=1 wall 4:23.70 done=yes aiclk samples 6464 under1200 0 min 1350 load1 during 76.80-328.86 median 294.94 load1 317.54
+it026 E     210 s  M      2 s
+iterations 1  E 210 s  M 2 s
+estep 1: wall_s 239.5 batches 9504 busy_s 5690.4 busy_share 0.743 idle_ms_per_batch 183 tail_idle_s 287.1 slow_batches 9 slow_excess_s 16.6
+estep 1: wall_s 239.5 particles 210030 chip_ms/p 36.48 busy 27.09 idle 9.39 busy_share 0.743
+  P 26341 coarse: batches 9504 p/b 22.1 rows/b 191 O/b 2280 ms/b 599 | chip_ms/p 27.09: read_req 0.18 host 13.41 proj 8.22 refdig 0.00 imgdig 4.83 prod 0.00 read 0.37 wait 0.08 | slept 6.28 cpu 7.16 dense_chunks 0 reproj_batches 9504
+TTPROF oneParticle                                    63979.7425      1800.1653        13824   100.00%
+TTPROF storeWeightedSums                              21461.3670      1638.3306        13824    91.01%
+TTPROF oneParticle                                    54443.2994      1360.3587        10752   100.00%
+TTPROF storeWeightedSums                              15414.4606      1229.3751        10752    90.37%
+cmp full5 a26_288 it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90658 max 37
+2026-11-29T11:22:52Z d130 a26_wavg start it026 --j 288 [TT_RELION_WAVG=1] MemAvailable 428 GB load1 294.59
+2026-11-29T11:26:32Z d130 a26_wavg rc=1 wall 3:39.67 done=yes aiclk samples 5888 under1200 0 min 1343 load1 during 62.41-294.59 median 110.58 load1 192.83
+it026 E     164 s  M      2 s
+iterations 1  E 164 s  M 2 s
+estep 1: wall_s 194.6 batches 7359 busy_s 3126.1 busy_share 0.502 idle_ms_per_batch 401 tail_idle_s 368.1 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 194.6 particles 210162 chip_ms/p 29.62 busy 14.87 idle 14.75 busy_share 0.502
+  P 26341 coarse: batches 7359 p/b 28.6 rows/b 247 O/b 2948 ms/b 425 | chip_ms/p 14.87: read_req 0.12 host 4.70 proj 7.71 refdig 0.00 imgdig 2.16 prod 0.00 read 0.12 wait 0.06 | slept 6.18 cpu 17.90 dense_chunks 0 reproj_batches 7359
+TTPROF oneParticle                                    53679.2336       800.0496        13824   100.00%
+TTPROF storeWeightedSums                              19428.7288       601.8203        13824    75.22%
+TTPROF oneParticle                                    54889.9557       797.7162        13824   100.00%
+TTPROF storeWeightedSums                              19508.7007       577.5177        13824    72.40%
+cmp full5 a26_wavg it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90658 max 37
+2026-11-29T11:26:36Z d130 a26_144 start it026 --j 144 [] MemAvailable 428 GB load1 180.03
+2026-11-29T11:30:54Z d130 a26_144 rc=1 wall 4:18.37 done=yes aiclk samples 6656 under1200 0 min 1350 load1 during 140.88-272.65 median 235.05 load1 183.42
+it026 E     227 s  M      0 s
+iterations 1  E 227 s  M 0 s
+estep 1: wall_s 234.6 batches 14864 busy_s 5051.0 busy_share 0.673 idle_ms_per_batch 158 tail_idle_s 280.9 slow_batches 7 slow_excess_s 15.3
+estep 1: wall_s 234.6 particles 210168 chip_ms/p 35.72 busy 24.03 idle 11.69 busy_share 0.673
+  P 26341 coarse: batches 14864 p/b 14.1 rows/b 122 O/b 1459 ms/b 340 | chip_ms/p 24.03: read_req 0.17 host 11.48 proj 8.34 refdig 0.00 imgdig 3.62 prod 0.00 read 0.36 wait 0.06 | slept 6.28 cpu 7.34 dense_chunks 0 reproj_batches 14864
+TTPROF oneParticle                                    30123.2598      1577.6235        13056   100.00%
+TTPROF storeWeightedSums                               5425.1404      1433.4493        13056    90.86%
+TTPROF oneParticle                                    28953.7159      1486.4242        12032   100.00%
+TTPROF storeWeightedSums                               5270.6690      1351.8720        12032    90.95%
+cmp full5 a26_144 it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90658 max 37
+2026-11-29T11:31:00Z d130 a26_n19 start it026 --j 288 [TT_RELION_NICE=19] MemAvailable 426 GB load1 168.81
+2026-11-29T11:35:16Z d130 a26_n19 rc=1 wall 4:16.21 done=yes aiclk samples 6848 under1200 0 min 1350 load1 during 168.81-352.26 median 329.82 load1 259.71
+it026 E     195 s  M      0 s
+iterations 1  E 195 s  M 0 s
+estep 1: wall_s 229.9 batches 15618 busy_s 3049.9 busy_share 0.415 idle_ms_per_batch 259 tail_idle_s 441.6 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 229.9 particles 210145 chip_ms/p 35.01 busy 14.51 idle 20.50 busy_share 0.415
+  P 26341 coarse: batches 15618 p/b 13.5 rows/b 116 O/b 1388 ms/b 195 | chip_ms/p 14.51: read_req 0.14 host 4.61 proj 7.93 refdig 0.00 imgdig 1.59 prod 0.00 read 0.19 wait 0.05 | slept 6.16 cpu 8.46 dense_chunks 0 reproj_batches 15618
+TTPROF oneParticle                                    63299.8711      1599.3867        13824   100.00%
+TTPROF storeWeightedSums                              31740.4305      1450.6904        13824    90.70%
+TTPROF oneParticle                                    53913.6776      1325.2172        10752   100.00%
+TTPROF storeWeightedSums                              29959.1336      1200.1279        10752    90.56%
+cmp full5 a26_n19 it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90658 max 37
+2026-11-29T11:35:21Z d130 a26_pin start it026 --j 288 [TT_RELION_SERVER_CPUS=0-15 RLX_RANK_CPUS=16-63] MemAvailable 427 GB load1 238.99
+2026-11-29T11:39:49Z d130 a26_pin rc=1 wall 4:28.25 done=yes aiclk samples 7424 under1200 0 min 1343 load1 during 175.22-327.47 median 275.01 load1 270.06
+it026 E     203 s  M      0 s
+iterations 1  E 203 s  M 0 s
+estep 1: wall_s 241.5 batches 23257 busy_s 3015.9 busy_share 0.390 idle_ms_per_batch 188 tail_idle_s 482.0 slow_batches 3 slow_excess_s 6.7
+estep 1: wall_s 241.5 particles 210243 chip_ms/p 36.76 busy 14.35 idle 22.41 busy_share 0.390
+  P 26341 coarse: batches 23257 p/b 9.0 rows/b 78 O/b 933 ms/b 130 | chip_ms/p 14.35: read_req 0.18 host 4.33 proj 8.11 refdig 0.00 imgdig 1.55 prod 0.00 read 0.13 wait 0.05 | slept 6.13 cpu 8.15 dense_chunks 0 reproj_batches 23257
+TTPROF oneParticle                                    67956.6573      1445.7328        13824   100.00%
+TTPROF storeWeightedSums                              44440.4035      1317.3490        13824    91.12%
+TTPROF oneParticle                                    56345.9613      1128.0176        10752   100.00%
+TTPROF storeWeightedSums                              38249.1325      1027.7093        10752    91.11%
+cmp full5 a26_pin it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90658 max 37
+2026-11-29T11:39:54Z d130 a26_288b start it026 --j 288 [] MemAvailable 427 GB load1 249.31
+2026-11-29T11:44:19Z d130 a26_288b rc=1 wall 4:25.22 done=yes aiclk samples 6560 under1200 0 min 1350 load1 during 229.51-344.41 median 317.36 load1 253.78
+it026 E     202 s  M      0 s
+iterations 1  E 202 s  M 0 s
+estep 1: wall_s 240.2 batches 9531 busy_s 5573.1 busy_share 0.725 idle_ms_per_batch 187 tail_idle_s 346.7 slow_batches 9 slow_excess_s 16.3
+estep 1: wall_s 240.2 particles 210042 chip_ms/p 36.60 busy 26.53 idle 10.06 busy_share 0.725
+  P 26341 coarse: batches 9531 p/b 22.0 rows/b 191 O/b 2275 ms/b 585 | chip_ms/p 26.53: read_req 0.19 host 13.04 proj 8.19 refdig 0.00 imgdig 4.69 prod 0.00 read 0.36 wait 0.07 | slept 6.27 cpu 7.18 dense_chunks 0 reproj_batches 9531
+TTPROF oneParticle                                    60223.1521      1712.6297        13824   100.00%
+TTPROF storeWeightedSums                              15368.7600      1556.5226        13824    90.88%
+TTPROF oneParticle                                    62948.2212      1778.1698        13824   100.00%
+TTPROF storeWeightedSums                              18337.2125      1623.1368        13824    91.28%
+cmp full5 a26_288b it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90658 max 37
+2026-11-29T11:44:24Z d130 a26_wavgb start it026 --j 288 [TT_RELION_WAVG=1] MemAvailable 428 GB load1 234.42
+2026-11-29T11:48:04Z d130 a26_wavgb rc=130 wall  done=yes aiclk samples 5920 under1200 0 min 1350 load1 during 75.48-258.35 median 113.55 load1 70.24
+it026 E     166 s  M      1 s
+iterations 1  E 166 s  M 1 s
+estep 1: wall_s 194.7 batches 7398 busy_s 3104.3 busy_share 0.498 idle_ms_per_batch 404 tail_idle_s 377.0 slow_batches 10 slow_excess_s 21.9
+estep 1: wall_s 194.7 particles 210195 chip_ms/p 29.64 busy 14.77 idle 14.87 busy_share 0.498
+  P 26341 coarse: batches 7398 p/b 28.4 rows/b 246 O/b 2931 ms/b 420 | chip_ms/p 14.77: read_req 0.17 host 4.56 proj 7.74 refdig 0.00 imgdig 2.12 prod 0.00 read 0.11 wait 0.06 | slept 6.18 cpu 17.68 dense_chunks 0 reproj_batches 7398
+TTPROF oneParticle                                    52651.1924       779.5448        13824   100.00%
+TTPROF storeWeightedSums                              18855.7053       590.8612        13824    75.80%
+TTPROF oneParticle                                    53135.2600       757.8776        13824   100.00%
+TTPROF storeWeightedSums                              18870.6000       569.8630        13824    75.19%
+cmp full5 a26_wavgb it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90658 max 37
+2026-11-29T11:48:06Z d130 wd130 done load1 65.49
