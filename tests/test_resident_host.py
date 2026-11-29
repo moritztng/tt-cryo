@@ -331,8 +331,8 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         ref[0, :, :P], ref[1, :, :P] = proj(e, np.arange(P))
         im = img.a
         assert (im.ndim == 4) == shift
-        if shift:               # tiles [n, NC, 32, 32 NA] in memory order: tile (n, chunk, a) is page a of the chunk
-            im = im.reshape(-1, NC, 32, 2 * T + 1, 32).transpose(0, 1, 3, 2, 4)
+        if shift:               # tiles [n, NC, 32, 32 NA]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
+            im = im.reshape(-1, NC, 2, 16, 2 * T + 1, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6)
         im = im.reshape(-1, NC, 2 * T + 1, 1024)
         part = rot.a[:, 6].astype(int)
         assert fold and part.max() == len(im) - 1 and (np.diff(part) >= 0).all()
