@@ -259,12 +259,13 @@ the model's pass through the host. On one chip with the 0.234 degree model: 1.40
 replayed calls equal (`results/fill/`, AICLK 1350 MHz, host load 40).
 
 Through RELION, on eight chips as two ranks of four and a 1/8 subset continued from the job's state, the last iteration
-takes 53.5 ms of chip time per particle with the direct form (`TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1`) and the
-chip-built table, against 157.9 with the digit form and the host-built table. The E-step falls from 272.0 s to 100.9 s
-(AICLK 1343 MHz or more in every sample while the chips were open, host load 14 to 68 and 6 to 24). 14 of 13,156
-particles end one sampling step away in some pose value (7 of them in Rot), each a tie between two neighbouring
-samples, the half maps differ by 1 - correlation 3.2e-07 and 5.6e-07, and the two final maps have FSC 1.0000 to
-Nyquist (`results/fill/lf/ln0.table`, `ln1.table`, `status.txt`).
+takes 47.5 to 53.5 ms of chip time per particle over three runs with the direct form (`TT_RELION_OWN_DIRECT=1
+TT_RELION_OWN_FOLD=1`) and the chip-built table, against 157.9 with the digit form and the host-built table. The E-step
+falls from 272.0 s to between 87.1 and 100.9 s (AICLK 1343 MHz or more in every sample while the chips were open, host
+load 1 to 68). The three runs give every particle the same pose. Against the digit form 14 of 13,156 particles end one
+sampling step away in some pose value (7 of them in Rot), each a tie between two neighbouring samples. The half maps
+differ by 1 - correlation 1.8e-07 to 5.6e-07, where two runs of the same code differ by up to 3.8e-07, and the final
+maps have FSC 1.0000 to Nyquist (`results/fill/lf/ln0.table`, `ln1.table`, `ln1b.table`, `ln1c.table`, `status.txt`).
 
 `--preread_images` also counts here: RELION keeps the whole
 particle set in every MPI rank, so with one rank per chip the host holds as many copies as it has chips. Without it
