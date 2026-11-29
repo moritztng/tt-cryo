@@ -46,10 +46,10 @@ SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
 # the wall. Narrower units give every core several (with TT_RELION_OZ_ZIG balanced), at more B fetches per product.
 OWN_NB = int(os.environ.get("TT_RELION_OWN_NB", "0"))
-# TT_RELION_CHIP_SHIFT=1: d2 uploads each particle's weighted image once and the chip makes the translated rows
-# (Resident._shift). The host form builds every row in float64 and uploads all of them: 84 MB for a fine batch of
+# d2 uploads each particle's weighted image once and the chip makes the translated rows (Resident._shift). The host
+# form (TT_RELION_CHIP_SHIFT=0) builds every row in float64 and uploads all of them: 84 MB for a fine batch of
 # 21 particles, 250 ms of a busy host per batch against 18 ms on the chip.
-SHIFT = os.environ.get("TT_RELION_CHIP_SHIFT", "0") not in ("", "0")
+SHIFT = os.environ.get("TT_RELION_CHIP_SHIFT", "1") not in ("", "0")
 
 
 def _nb(tiles, most):

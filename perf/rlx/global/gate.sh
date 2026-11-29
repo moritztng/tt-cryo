@@ -1,8 +1,10 @@
 #!/bin/bash
 # gate.sh <tag> <chip> "<KEY=VAL ...>": replay gates g16h and l24h on one chip under its lease, AICLK sampled.
-tag=$1; c=$2; kv=$3; G=$HOME/rlx-global; B=$HOME/rlx-bridge; node=$((c + 8))
+# NODE: the chip's device node when it is not chip + 8; LOCK: a second flock to hold (a borrowed chip's owner lock).
+tag=$1; c=$2; kv=$3; G=$HOME/rlx-global; B=$HOME/rlx-bridge; node=${NODE:-$((c + 8))}
 [ $(date +%s) -gt ${NOT_AFTER:-9999999999} ] && { echo "$tag past NOT_AFTER" >> $G/gate.status; exit 3; }
 [ "$(fuser /dev/tenstorrent/$node 2>/dev/null | wc -w)" = 0 ] || { echo "$tag node $node busy" >> $G/gate.status; exit 3; }
+[ -z "${LOCK:-}" ] || { exec {lk}>>$LOCK; flock -n $lk || { echo "$tag $LOCK held" >> $G/gate.status; exit 3; }; }
 exec {fd}>/tmp/tt-bio-device-leases/$(hostname)-card$c.json
 flock -n $fd || { echo "$tag chip $c leased" >> $G/gate.status; exit 3; }
 printf '{"host":"%s","card":"%s","holder":"worker:rlx-global","pid":%d,"acquired":%d,"released":null}\n' "$(hostname)" "$c" $$ "$(date +%s)" >&$fd
