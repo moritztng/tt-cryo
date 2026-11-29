@@ -2,7 +2,8 @@
 // orientation times the padding, Q40 integers) and rasterises the plane through its cube: per image row y three
 // interval cuts in x, then pixels by adding the matrix column. No run list from the host.
 // Checked here against the brute force (every pixel of the half image placed by the same integers and binned by
-// its corner voxel): the same (plane, x, y, cube) set, each once. Also the cheap reject (cube centre to plane).
+// its corner voxel): the same (plane, x, y, cube) set, each once. Also the cheap reject (cube centre to plane),
+// and the cuts in the form a core can run (no divide) against the exact division.
 //   g++ -O2 -std=c++17 splat_raster_test.cpp -o splat_raster_test && ./splat_raster_test [planes=24] [size=258] [C=24] [bound=1]
 // The mirror half (RELION negates a point with x' < 0 and conjugates) is the plane -A with x' > 0 strict.
 #include <algorithm>
@@ -19,7 +20,22 @@ static const int Q = 40;
 static inline i64 fdiv(i64 a, i64 b) { i64 q = a / b; return q - ((a % b != 0) && ((a < 0) != (b < 0))); }   // floor
 static inline i64 cdiv(i64 a, i64 b) { return -fdiv(-a, b); }                                              // ceil
 
-struct Plane { i64 a[3][2]; bool strict; };     // x' = a[i][0] x + a[i][1] y (Q40); strict: the mirror half, x' > 0
+// The core has no 64-bit divide (rv32im: a library call of some hundred instructions). ceil(N / a) for a > 0, clamped
+// to [0, M + 1], from a 32-bit reciprocal the host sends with the matrix (1 / a ~ m 2^-e, m in [2^31, 2^32)) and a
+// fix-up by multiplying back: two 32 x 32 products and at most `fix` steps of one 64 x 8 product each.
+static long fix_steps = 0, fix_max = 0, cuts = 0;
+static inline i64 cdiv_core(i64 N, i64 a, uint32_t m, int e, i64 M) {
+    cuts++;
+    if (N <= 0) return 0;
+    if (N > a * M) return M + 1;
+    i64 q = (i64)(((unsigned __int128)(uint64_t)(N >> 18) * m) >> (e - 18));      // N < 2^50: N >> 18 is one word
+    long f = 0;
+    while (a * q < N) { q++; f++; }
+    while (q > 0 && a * (q - 1) >= N) { q--; f++; }
+    fix_steps += f; if (f > fix_max) fix_max = f;
+    return q;
+}
+struct Plane { i64 a[3][2]; bool strict; uint32_t m[3]; int e[3]; };     // x' = a[i][0] x + a[i][1] y (Q40); strict: the mirror half, x' > 0
 
 int main(int argc, char **argv) {
     int NP = argc > 1 ? atoi(argv[1]) : 24, size = argc > 2 ? atoi(argv[2]) : 258, C = argc > 3 ? atoi(argv[3]) : 24;
@@ -43,6 +59,10 @@ int main(int argc, char **argv) {
             a.a[i][0] = (i64)std::llround(pad * u[i] * std::ldexp(1.0, Q)); a.a[i][1] = (i64)std::llround(pad * v[i] / std::sqrt(f) * std::ldexp(1.0, Q));
             b.a[i][0] = -a.a[i][0]; b.a[i][1] = -a.a[i][1];
         }
+        for (int i = 0; i < 3; i++) {                       // the reciprocal of |a[i][0]|
+            int ex; double fr = std::frexp(1.0 / (double)std::max<i64>(1, std::llabs(a.a[i][0])), &ex);      // fr in [0.5, 1)
+            a.m[i] = b.m[i] = (uint32_t)std::min(4294967295.0, std::floor(fr * 4294967296.0)); a.e[i] = b.e[i] = 32 - ex;
+        }
         a.strict = false; b.strict = true; planes.push_back(a); planes.push_back(b);
     }
     typedef std::tuple<int, int, int, int> Hit;             // plane, cube, y, x
@@ -54,7 +74,7 @@ int main(int argc, char **argv) {
         if (P.strict ? X <= 0 : X < 0) continue;
         want.emplace_back(p, cube_of(X, Y, Z), y, x);
     }
-    long tests = 0, kept = 0, rows = 0, rows_hit = 0, runs = 0, wrong_reject = 0, hit_cubes = 0;
+    long core_differs = 0, tests = 0, kept = 0, rows = 0, rows_hit = 0, runs = 0, wrong_reject = 0, hit_cubes = 0;
     const i64 one = (i64)1 << Q;
     // reject: |n . centre| > half diagonal + 1 voxel, n the unit normal in Q30 (host supplies it with the matrix);
     // doubles stand in here for the core's fixed point in the bounds, the cuts themselves are the integers
@@ -85,9 +105,11 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < 3 && ok; i++) {         // lo <= a x + b < hi in Q40, x' itself > 0 on the mirror half
                     i64 a = P.a[i][0], b = P.a[i][1] * y, L = lo[i] * one - b, H = (lo[i] + C) * one - 1 - b;
                     if (i == 0 && P.strict && lo[0] == 0) L = 1 - b;
-                    if (a > 0) { x0 = std::max(x0, cdiv(L, a)); x1 = std::min(x1, fdiv(H, a)); }
-                    else if (a < 0) { x0 = std::max(x0, cdiv(H, a)); x1 = std::min(x1, fdiv(L, a)); }
-                    else ok = L <= 0 && H >= 0;
+                    if (a == 0) { ok = L <= 0 && H >= 0; continue; }
+                    if (a < 0) { i64 t = L; L = -H; H = -t; a = -a; }           // a x in [L, H] with a > 0
+                    i64 M = xmax[y + r], c0 = cdiv_core(L, a, P.m[i], P.e[i], M), c1 = cdiv_core(H + 1, a, P.m[i], P.e[i], M) - 1;
+                    core_differs += c0 != std::min(std::max<i64>(0, cdiv(L, a)), M + 1) || c1 != std::min(std::max<i64>(-1, fdiv(H, a)), M);
+                    x0 = std::max(x0, c0); x1 = std::min(x1, c1);
                 }
                 rows += keep;
                 if (BOUND && !keep) continue;
@@ -108,5 +130,6 @@ int main(int argc, char **argv) {
            2.0 * want.size() / planes.size(), 2.0 * kept / planes.size(), 2.0 * hit_cubes / planes.size(), 2.0 * rows / planes.size(),
            2.0 * rows_hit / planes.size(), (double)want.size() / rows_hit);
     printf("host seconds: %.2f (bound %d: 1 = only kept cubes and their rows are cut)\n", s, (int)BOUND);
-    return !(want == got && !dup && wrong_reject == 0);
+    printf("cuts without a divide: %ld, %ld differ from the exact division, fix-up steps %.3f a cut, most %ld\n", cuts, core_differs, (double)fix_steps / std::max(1L, cuts), fix_max);
+    return !(want == got && !dup && wrong_reject == 0 && core_differs == 0);
 }
