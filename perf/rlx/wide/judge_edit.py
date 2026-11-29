@@ -30,5 +30,7 @@ sub("acc/cpu/cpu_kernels/BP.h", [
     (r"XFLOAT \*v = row->v;", "BPFLOAT *v = row->v;", 1 if rows else 0),
     (r"const XFLOAT \*a = r->v \+ \(size_t\)iy \* img_x;\n\s*memcpy\(real, a, sizeof\(XFLOAT\) \* xmax\);\n\s*memcpy\(imag, a \+ img_xy, sizeof\(XFLOAT\) \* xmax\);\n\s*memcpy\(Fweight, a \+ 2 \* img_xy, sizeof\(XFLOAT\) \* xmax\);",
      "const BPFLOAT *a = r->v + (size_t)iy * img_x;\n\t\t\t\t\tfor (int k = 0; k < xmax; k++) { real[k] = a[k]; imag[k] = a[k + img_xy]; Fweight[k] = a[k + 2 * img_xy]; }", 1 if rows else 0)])
+# the record-only second backprojection writes a float volume of its own; the judge build never records
+sub("acc/acc_helper_functions_impl.h", [(r"#ifdef _TT_ENABLED\n(\s*// TT_RELION_RECORD_SUMS only: the same kernel once more)", r"#if 0\n\1", 1)])
 for f in ("ml_optimiser.cpp", "ml_optimiser_mpi.cpp"):
     sub(f, [(r"XFLOAT \*(reals|imags|weights) = NULL;", r"BPFLOAT *\1 = NULL;", 3)])
