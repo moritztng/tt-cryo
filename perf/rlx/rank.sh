@@ -24,4 +24,6 @@ if [ "$r" -gt 0 ] && [ "${TT_RELION_BACKEND:-}" = ttnn ]; then
         done
     fi
 fi
+# RLX_RANK_CPUS=<taskset list>: this rank's threads stay on these cores (the device servers take TT_RELION_SERVER_CPUS).
+[ -n "${RLX_RANK_CPUS:-}" ] && exec taskset -c "$RLX_RANK_CPUS" "$@"
 exec "$@"

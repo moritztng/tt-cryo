@@ -82,6 +82,7 @@ Environment read by the Python side:
 | `TT_RELION_ORI_CHUNK` | orientations per chunk, bounds peak host memory |
 | `TT_RELION_CHECK` | keep the computed scores for a residual check |
 | `TT_RELION_NICE` | `<n>`: RELION's `--j` threads lower their own priority by n after their first batch, so the device server gets a core when it asks. Default 0: off. |
+| `TT_RELION_SERVER_CPUS` | `<taskset list>`, for example `0-15`: the device servers run on these cores only. Set `RLX_RANK_CPUS` (read by `perf/rlx/rank.sh`) to the other cores so RELION's threads stay off them. Default empty: no pinning. |
 | `TT_RELION_SWITCH_MS` | `<ms>`: how long a thread may keep the interpreter lock while another asks for it (`sys.setswitchinterval`). Default 0: CPython's 5 ms. Not measured through RELION yet. |
 | `TT_RELION_YIELD_MS` | `<ms>`: threads whose result is in, or that bring a new particle, wait at most this long while a batch leader with a chip reserved sends its batch. Default 250; 0 turns it off. |
 | `TT_RELION_STAGE` | `1` (default): a full batch is written to a chip that still runs the batch before it (its own shared segment, the request waiting in the server's pipe), so the server starts it without a thread being woken in between. A batch that is not full waits for an idle chip as before. Warm two-chip runs cut chip idle from 30 ms to 7 ms a batch at batch 96 (144 s to 132-135 s) and from 11 ms to 3 ms at `--j 160` batch 32 (150 s to 143 s, warm it017 93 s to 83 s). Set `0` to turn off. |
