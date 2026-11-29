@@ -1,10 +1,8 @@
 diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
-index 7d8445b4..90ae13c5 100644
+index 1ebb9d89..82ae1ae1 100644
 --- a/src/acc/acc_ml_optimiser_impl.h
 +++ b/src/acc/acc_ml_optimiser_impl.h
-@@ -3752,6 +3752,27 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
- 						op.local_Minvsigma2.xdim-1);
- 
+@@ -3759,2 +3759,23 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
  				CTIC(accMLO->timer,"wavg");
 +#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
 +				// TT_RELION_WAVG=1: the three sums come from a chip as shell sums, laid into the per-pixel arrays so
@@ -28,5 +26,3 @@ index 7d8445b4..90ae13c5 100644
 +						(long)(baseMLO->image_current_size[optics_group] / 2 + 1))))
 +#endif
  				runWavgKernel(
- 						projKernel,
- 						~eulers[iclass],
