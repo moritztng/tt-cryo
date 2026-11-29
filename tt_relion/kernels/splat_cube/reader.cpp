@@ -1,7 +1,7 @@
 // splat_cube: RELION's trilinear back-projection splat on a core, in integers (the RISC-V cores have no FPU).
 // A core owns one cube of C^3 voxels (+1 halo on the upper faces) in L1, three sums per voxel, 96 bits each
 // (uint32 lo, mid, hi; two's complement). A pixel is 10 words: the voxel of its lower corner inside the cube
-// ((z * S + y) * S + x, S = C + 1), the fractions fx, fy, fz in Q24, and real, imag, weight as int64 (lo, hi).
+// ((z * S + y) * S + x, S = C + 1), the fractions fx, fy, fz in Q30, and real, imag, weight as int64 (lo, hi).
 // Corner weights are rounded to Q31 as perf/rlx/late/splat_bench.cpp fix_add does; products and sums are exact.
 // This is the timing and parity screen: core j loads row j of CUBE, adds NR pages of PP pixels from PIX and stores
 // the cube. MODE 1 reads only the first page and adds it NR times (the adds without the NoC reads).
@@ -26,14 +26,14 @@ inline void add96(uint32_t* acc, uint32_t g, uint32_t vlo, uint32_t vhi) {
 
 // one pixel into the cube at `v` (9 words a voxel), S voxels a side
 inline void pixel(uint32_t* v, const uint32_t* p, uint32_t S) {
-    const uint32_t one = 1u << 24, fx = p[1], fy = p[2], fz = p[3];
+    const uint32_t one = 1u << 30, fx = p[1], fy = p[2], fz = p[3];
     uint32_t* q = v + 9 * p[0];
     for (uint32_t dz = 0; dz < 2; ++dz) {
         for (uint32_t dy = 0; dy < 2; ++dy) {
-            const uint64_t zy = ((uint64_t)(dz ? fz : one - fz) * (dy ? fy : one - fy) + (1u << 16)) >> 17;   // Q31
+            const uint64_t zy = ((uint64_t)(dz ? fz : one - fz) * (dy ? fy : one - fy) + (1u << 28)) >> 29;   // Q31
             uint32_t* c = q + 9 * ((dz * S + dy) * S);
             for (uint32_t dx = 0; dx < 2; ++dx, c += 9) {
-                const uint32_t g = (uint32_t)((zy * (dx ? fx : one - fx) + (1u << 23)) >> 24);                 // Q31
+                const uint32_t g = (uint32_t)((zy * (dx ? fx : one - fx) + (1u << 29)) >> 30);                 // Q31
                 add96(c, g, p[4], p[5]);
                 add96(c + 3, g, p[6], p[7]);
                 add96(c + 6, g, p[8], p[9]);
@@ -79,13 +79,13 @@ inline bool row(const int64_t* a0, const int64_t* a1, const uint32_t* m, const u
 }
 
 // Pixel x of row y as pixel() wants it: p[0] its lower corner voxel inside the cube at lo (S = C + 1 a side),
-// p[1..3] the fractions, Q40 rounded to Q24 (a fraction of 2^24 puts the whole pixel on the upper voxel, in the halo).
+// p[1..3] the fractions, Q40 rounded to Q30 (a fraction of 2^30 puts the whole pixel on the upper voxel, in the halo).
 inline void place(const int64_t* a0, const int64_t* a1, const int32_t* lo, uint32_t S, int32_t x, int32_t y, uint32_t* p) {
     uint32_t c[3];
     for (uint32_t i = 0; i < 3; ++i) {
         const int64_t X = a0[i] * x + a1[i] * y;
         c[i] = (uint32_t)((int32_t)(X >> 40) - lo[i]);
-        p[1 + i] = (uint32_t)(((X & ((1ll << 40) - 1)) + (1 << 15)) >> 16);
+        p[1 + i] = (uint32_t)(((X & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
     }
     p[0] = (c[2] * S + c[1]) * S + c[0];
 }

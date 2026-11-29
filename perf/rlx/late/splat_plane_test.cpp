@@ -65,19 +65,27 @@ int main(int argc, char **argv) {
     }
     // the reference: every pixel of every half image, 128-bit sums
     std::vector<i128> ref((size_t)VX * VY * VY * 3, 0);
+    // ... and the float64 one: the fp32 values as sent, fractions and weights not rounded, long double sums
+    std::vector<long double> fref(ref.size(), 0.0L);
     long npix = 0;
     for (int p = 0; p < (int)planes.size(); p++) for (int y = -r; y <= r; y++) for (int x = 0; x <= xmax[y + r]; x++) {
         const Plane &P = planes[p];
         i64 X[3], c[3], fr[3], v[3];
-        for (int i = 0; i < 3; i++) { X[i] = P.a0[i] * x + P.a1[i] * y; c[i] = X[i] >> 40; fr[i] = ((X[i] & (((i64)1 << 40) - 1)) + (1 << 15)) >> 16; }
+        for (int i = 0; i < 3; i++) { X[i] = P.a0[i] * x + P.a1[i] * y; c[i] = X[i] >> 40; fr[i] = ((X[i] & (((i64)1 << 40) - 1)) + (1 << 9)) >> 10; }
         if (P.strict ? X[0] <= 0 : X[0] < 0) continue;
         value(p / 2, x, y, P.strict, v); npix++;
-        const i64 one = 1 << 24;
+        const i64 one = 1 << 30;
         for (int dz = 0; dz < 2; dz++) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) {
-            i64 zy = ((dz ? fr[2] : one - fr[2]) * (dy ? fr[1] : one - fr[1]) + (1 << 16)) >> 17;
-            i64 w = (zy * (dx ? fr[0] : one - fr[0]) + (1 << 23)) >> 24;
+            i64 zy = ((dz ? fr[2] : one - fr[2]) * (dy ? fr[1] : one - fr[1]) + (1 << 28)) >> 29;
+            i64 w = (zy * (dx ? fr[0] : one - fr[0]) + (1 << 29)) >> 30;
             size_t at = (((size_t)(c[2] + off + dz) * VY + (c[1] + off + dy)) * VX + (c[0] + dx)) * 3;
             for (int k = 0; k < 3; k++) ref[at + k] += (i128)w * v[k];
+            long double g = 1.0L;
+            for (int i = 0; i < 3; i++) {
+                const long double f = std::ldexp((long double)(X[i] & (((i64)1 << 40) - 1)), -40);
+                g *= (i == 0 ? dx : i == 1 ? dy : dz) ? f : 1.0L - f;
+            }
+            for (int k = 0; k < 3; k++) fref[at + k] += g * (long double)(k == 1 && P.strict ? -fvalue(p / 2, x, y, k) : fvalue(p / 2, x, y, k));
         }
     }
     // what the kernel is given: 20 words a half plane and its unit normal, and the image rows of every orientation (3 fp32 a pixel)
@@ -107,6 +115,7 @@ int main(int argc, char **argv) {
     for (int y = 0; y <= r; y++) if (xm[y] != xmax[y + r]) { printf("circle differs at y %d\n", y); return 1; }
     // the cubes
     std::vector<i128> vol(ref.size(), 0);
+    std::vector<double> dvol(ref.size(), 0.0);              // as the host gets it: flt() of every cube's sums, halos added in float64
     std::vector<uint32_t> cube((size_t)S * S * S * 9);
     long kpix = 0;
     for (int cx = 0; cx < nx; cx++) for (int cy = 0; cy < nyz; cy++) for (int cz = 0; cz < nyz; cz++) {
@@ -119,12 +128,22 @@ int main(int argc, char **argv) {
             const uint32_t *w = &cube[(((size_t)z * S + y) * S + x) * 9 + 3 * k];
             i128 t = (i128)(((unsigned __int128)w[2] << 64) | ((unsigned __int128)w[1] << 32) | w[0]);
             t = (t << 32) >> 32;                                    // sign of the 96-bit sum
-            vol[(((size_t)(lo[2] + off + z) * VY + (lo[1] + off + y)) * VX + (lo[0] + x)) * 3 + k] += t;
+            const size_t at = (((size_t)(lo[2] + off + z) * VY + (lo[1] + off + y)) * VX + (lo[0] + x)) * 3 + k;
+            vol[at] += t;
+            const uint64_t fb = splat_cube::flt(w);
+            double d;
+            std::memcpy(&d, &fb, 8);
+            dvol[at] += d;
         }
     }
     long differ = 0, nonzero = 0;
     for (size_t i = 0; i < ref.size(); i++) { differ += ref[i] != vol[i]; nonzero += ref[i] != 0; }
-    printf("size %d C %d: %zu half planes, %ld pixels direct, %ld through %d cubes; %zu sums (%ld nonzero), %ld differ from the 128-bit direct splat\n",
-           size, C, planes.size(), npix, kpix, nx * nyz * nyz, ref.size(), nonzero, differ);
-    return !(differ == 0 && npix == kpix);
+    long double num[3] = {0, 0, 0}, den[3] = {0, 0, 0};
+    for (size_t i = 0; i < ref.size(); i++) { const long double e = (long double)dvol[i] - fref[i]; num[i % 3] += e * e; den[i % 3] += fref[i] * fref[i]; }
+    double l2[3];
+    for (int k = 0; k < 3; k++) l2[k] = (double)std::sqrt(num[k] / den[k]);
+    printf("size %d C %d: %zu half planes, %ld pixels direct, %ld through %d cubes; %zu sums (%ld nonzero), %ld differ from the 128-bit direct splat; "
+           "as float64 against the float64 splat rel L2 real %.3g imag %.3g weight %.3g\n",
+           size, C, planes.size(), npix, kpix, nx * nyz * nyz, ref.size(), nonzero, differ, l2[0], l2[1], l2[2]);
+    return !(differ == 0 && npix == kpix && l2[0] < 1e-8 && l2[1] < 1e-8 && l2[2] < 1e-8);
 }

@@ -9,3 +9,10 @@ rc=0
 $ splat_plane_test 3 258 24
 size 258 C 24: 6 half planes, 78774 pixels direct, 78774 through 5324 cubes; 222473595 sums (1186797 nonzero), 0 differ from the 128-bit direct splat
 rc=0
+
+## 2026-11-29 pass 8 (pc, CPU): fractions Q30 (were Q24), the volume as float64 (flt on the core, halos added in float64 on the host)
+Float64 reference: the fp32 values as sent, fractions and weights unrounded, long double sums, straight from the matrices.
+size 64 C 16: 12 half planes, 9822 pixels direct, 9822 through 500 cubes; 6298803 sums (152236 nonzero), 0 differ from the 128-bit direct splat; as float64 against the float64 splat rel L2 real 8.96e-10 imag 9.1e-10 weight 8.37e-10
+size 106 C 24: 12 half planes, 26748 pixels direct, 26748 through 500 cubes; 21083403 sums (427468 nonzero), 0 differ from the 128-bit direct splat; as float64 against the float64 splat rel L2 real 8.8e-10 imag 9.14e-10 weight 8.64e-10
+size 258 C 24: 8 half planes, 105032 pixels direct, 105032 through 5324 cubes; 222473595 sums (1567872 nonzero), 0 differ from the 128-bit direct splat; as float64 against the float64 splat rel L2 real 7.81e-10 imag 7.77e-10 weight 7.75e-10
+{"test": "flt", "values": 20003792, "bits_differ": 0}
