@@ -743,7 +743,10 @@ class Resident:
         nt = np.array([len(t) + 1 for t in tx])             # the particle's translations and the zero image
         Xr, Xi = np.asarray(xr, np.float64)[:, pix], np.asarray(xi, np.float64)[:, pix]
         (xu, xj), (yu, yj) = (np.unique(a[pix].astype(np.float64), return_inverse=True) for a in (x, y))
-        Xc = Xr + 1j * Xi
+        # the image and its coordinates in lane order, once per call: a translated image is then written where it
+        # goes (the empty slots hold 0, so their coordinate is anyone's)
+        Xc, xs, ys = np.zeros((N, NC * 1024), np.complex128), np.zeros(NC * 1024, np.intp), np.zeros(NC * 1024, np.intp)
+        Xc[:, slot], xs[slot], ys[slot] = Xr + 1j * Xi, xj, yj
         # per particle two lane vectors, weighted on the host in float64: sum_ot w lanes(o, t) and sum_o sw_o lanes(o, zero)
         Lp, La = np.zeros((N, 1024)), np.zeros((N, 1024))
         ph = self.wavg_phase = [0.0] * 4                    # seconds of this call: image build, upload, kernel + read, fold
@@ -766,10 +769,9 @@ class Resident:
                         flat[j, 0, slot] = g[i][pix]
                         n = min(s0 + T, nt[i] - 1) - s0                                  # the zero image stays zero
                         if n > 0:                    # S_t X = e^{i (tx x + ty y)} X, the sines per distinct coordinate as in _operands
-                            z = (np.exp(1j * np.asarray(tx[i][s0:s0 + n], np.float64)[:, None] * xu)[:, xj]
-                                 * np.exp(1j * np.asarray(ty[i][s0:s0 + n], np.float64)[:, None] * yu)[:, yj] * Xc[i])
-                            flat[j, 1:1 + 2 * n:2][:, slot] = z.real
-                            flat[j, 2:2 + 2 * n:2][:, slot] = z.imag
+                            z = (np.exp(1j * np.asarray(tx[i][s0:s0 + n], np.float64)[:, None] * xu)[:, xs]
+                                 * np.exp(1j * np.asarray(ty[i][s0:s0 + n], np.float64)[:, None] * yu)[:, ys] * Xc[i])
+                            flat[j, 1:1 + 2 * n:2], flat[j, 2:2 + 2 * n:2] = z.real, z.imag
                     img = flat.reshape(len(ids), 2 * T + 1, NC, 1024).transpose(0, 2, 1, 3)
                     ph[0], tp = ph[0] + time.time() - tp, time.time()
                     t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
