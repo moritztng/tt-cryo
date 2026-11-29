@@ -23,7 +23,7 @@ r0._put = lambda a, layout=None: np.ascontiguousarray(a, np.float32)
 r0.tab, r0.geom, r0.pf, r0.free = None, {}, 2.0, 12 << 30
 walls = []
 for b0 in range(0, len(paths), batch):
-    rs = [sums.load(p) for p in paths[b0:b0 + batch]]
+    rs = [sums.read(p) for p in paths[b0:b0 + batch]]      # the model is the kernel's, not the host's
     r = rs[0]
     nx, ny, maxR, P = r["imgX"], r["imgY"], r["maxR"], r["image_size"]
     p = np.arange(P); x, iy = p % nx, p // nx
