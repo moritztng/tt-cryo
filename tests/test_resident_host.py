@@ -262,12 +262,14 @@ def test_own_form_scores_each_particle_on_its_own_set():
     rs.oz_combine = oz_combine
 
     rng = np.random.default_rng(5)
-    P = 1500
-    x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
-    for N, free in ((5, 1 << 40), (5, 3 * 4 * 13 * 4320 * 96 * 2), (1, 1 << 40)):
+    # 1,500 pixels are two chunks; 285 are part of one, and K then holds only the tiles they fill
+    for P, Kp, N, tight in ((1500, 4320, 5, 0), (1500, 4320, 5, 1), (1500, 4320, 1, 0), (285, 960 if rs.K_PACK else 2400, 5, 1)):
+        x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
+        free = 3 * 4 * 13 * Kp * 96 * 2 if tight else 1 << 40
         r = Resident(None)
         r.free, r.pf, r.geom, r.tab = free, 2, None, None
         r.set_pixels("k", x, y)
+        assert r.Kp == Kp
         on = rng.integers(20, 90, N)
         nt = rng.integers(1, 12, N)
         eul = rng.uniform(-1, 1, (int(on.sum()), 9)).astype(np.float32)
