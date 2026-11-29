@@ -67,6 +67,7 @@ def proj_lerp(table, idx, frc):
 ROT_DIR = kernel_dir("proj_rot")
 # 1: the SFPU makes the next chunk's coordinates before this chunk's lerps, so the reader's gather and the lerps overlap
 AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
+T_MAX = 16      # translations per particle in one squared-difference program
 CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17
 CB_FOLD = 18
 
@@ -89,7 +90,7 @@ def proj_rot(table, pix, rot, geom, img=None, On=1, T=0, fold=False):
     NA = 2 * T + 1 if T else 0
     assert (img is None) == (T == 0)
     assert T == 0 or (O % On == 0 and int(img.shape[0]) == O // On * NC * NA and int(img.shape[1]) == 1024)
-    assert T <= 16, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
+    assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not fold
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64] if fold else [O * T if T else 2 * O * NC, 1024]),
                                          ttnn.uint32 if fold else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
