@@ -2,7 +2,7 @@
 # arm02.sh <tag> <relion_refine_mpi> [max seconds, 1200]: the it002 cell of the full job on chips 16-23 with a
 # given RELION build, to read the host cost of the weighted sums in a RELION-called run. Same configuration as the
 # reference arm dc37 (3 ranks x --j 160, K=4, 105,247 particles, continues full2's it001), graded against it.
-# Opens nothing while a whole-box window is booked within 25 minutes, waits 10 minutes for closed nodes, stops
+# Opens nothing while a whole-box window is booked within its own time cap plus 12 minutes, waits 10 minutes for closed nodes, stops
 # itself 12 minutes before a window, on HANDBACK, on a STOP file or under 50 GB of free memory.
 # Env: W (work dir, default ~/rlx-wide), E (the reference runs and bridge source, default ~/rlx-e2e), SRC (src-x),
 # CPUS (a taskset list for RELION and the chip servers; 16 threads for 8 chips is the full job's 64 for 32).
@@ -23,7 +23,7 @@ window() { local now=$(date +%s) lead=$1 row a b rest; while read -r row a b res
 stop() { [ -e $HOME/fleet/HANDBACK ] || [ -e $W/STOP ] || window 720; }
 
 : > $S
-window 1500 && { say "$tag refused: a whole-box window within 25 min"; exit 1; }
+window $((max_s + 720)) && { say "$tag refused: a whole-box window starts before the arm could end"; exit 1; }
 w=0; while ! closed && [ $w -lt 60 ]; do sleep 10; w=$((w + 1)); done
 closed || { say "$tag refused: chips 16-23 not closed after 10 min"; exit 1; }
 
