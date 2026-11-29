@@ -22,7 +22,7 @@ import torch
 import ttnn
 
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
-from .proj_lerp import proj_rot
+from .proj_lerp import T_MAX, proj_rot
 
 KC = 480        # K run of the digit product (oz_fused KR = 15 tiles)
 RBLK = 512      # oz_fused row block
@@ -45,6 +45,12 @@ SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
 # the wall. Narrower units give every core several (with TT_RELION_OZ_ZIG balanced), at more B fetches per product.
 OWN_NB = int(os.environ.get("TT_RELION_OWN_NB", "0"))
+# 1: d2_own forms sum w |ref - img|^2 directly in float32 on the core that projects (proj_rot with img), with no digit
+# product. A program takes T_MAX translations per particle; a particle with more takes another pass.
+OWN_DIRECT = int(os.environ.get("TT_RELION_OWN_DIRECT", "0"))
+# 1: the chip adds the direct form's 1,024 lane sums itself (exactly, in the writer) and 256 B per orientation come
+# back. 0: the lane sums come back, 4 KB per (orientation, translation), and are added here.
+OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
 
 
 def _nb(tiles, most):
@@ -530,6 +536,63 @@ class Resident:
         A[at] = U
         return A, e, ea
 
+    def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0):
+        """d2_own as one pass per program: the core that projects an orientation also takes its squared differences.
+
+        The expanded form needs two exact products because the norm and the cross term cancel to a part in 1e7.
+        sum w |ref - S_t X|^2 itself is a sum of positive float32 terms: with g = sqrt(w) the core forms
+        d = g ref - (g S_t X) per chunk and adds d_re^2 + d_im^2 into 1,024 lane sums per (orientation, translation).
+        The lane sums come back and are added in float64 here. No projection, digit plane or product reaches DRAM.
+        """
+        N = len(xr)
+        On = -(-int(on.max()) // 32) * 32
+        qmax = max(1, OCH // On)
+        qmax = min(32, 1 << (qmax.bit_length() - 1))
+        eul = np.asarray(eul, np.float32).reshape(-1, 9)
+        g = np.sqrt(w.astype(np.float64))
+        A, G, _ = self._operands(xr, xi, g, tx, ty, pn, x, y, sel=np.arange(N))       # g S_t X [R, K], g [N, K]
+        A, G = A.reshape(-1, self.NC, 2, 1024), G.reshape(N, self.NC, 2, 1024)
+        t0 = t1 = self._mark("host_s", t0)
+        out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
+        c = self.c
+        for s0 in range(0, int(nt.max()), T_MAX):       # translations s0 .. s0 + T of the particles that have them
+            sel = np.flatnonzero(nt > s0)
+            T = min(int(nt[sel].max()) - s0, T_MAX)
+            for p0 in range(0, len(sel), qmax):
+                ids = sel[p0:p0 + qmax]
+                q = 1 << (len(ids) - 1).bit_length()    # the last program of a pass is padded with its first particle
+                rot = np.zeros((q, On, 8), np.float32)
+                img = np.zeros((q, self.NC, 2 * T + 1, 1024), np.float32)
+                for j, i in enumerate(np.concatenate([ids, np.full(q - len(ids), ids[0])])):
+                    e = eul[e0[i]:e0[i + 1]]
+                    rot[j, :len(e), :6] = e[:, [0, 1, 3, 4, 6, 7]] * self.pf
+                    rot[j, len(e):] = rot[j, 0]
+                    img[j, :, 0] = G[i, :, 0]
+                    a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]                  # [<= T, NC, 2, 1024]
+                    img[j, :, 1:1 + 2 * len(a)] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), 1024)
+                t0 = self._mark("host_s", t0)
+                t_rot = self._put(rot.reshape(q * On, 8), ttnn.ROW_MAJOR_LAYOUT)
+                t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
+                t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
+                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, On=On, T=T, fold=bool(OWN_FOLD))
+                t0 = self._mark("proj_s", t0, ("own_direct", q, On, T, self.NC))
+                if OWN_FOLD:
+                    u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(q * On, 64) & 0xffffffff
+                    assert not u[:, 63].any(), "a lane sum outside the range of the chip's fold"
+                    v = ((u[:, 1:2 * T:2] * 4294967296.0 + u[:, 0:2 * T:2]) * 2.0 ** -40).reshape(q, On, T)
+                else:
+                    v = ttnn.to_torch(D).double().numpy().reshape(q, On, T, 1024).sum(-1)
+                for t in (D, t_img, t_rot):
+                    ttnn.deallocate(t)
+                t0 = self._mark("read_s", t0)
+                for j, i in enumerate(ids):
+                    k = min(int(nt[i]) - s0, T)
+                    out[i][s0:s0 + k] = v[j, :on[i], :k].T
+            c["rows_padded"] += len(sel) * T
+        c["dev_s"] += time.time() - t1
+        c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
+        return out
+
     def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y):
         """Every particle against its own orientations: a list of float32 [T_i, on_i]. eul [sum(on), 9] in particle
         order, on [N] the particles' set sizes; xr, xi, w, tx, ty, pn as in d2.
@@ -546,6 +609,8 @@ class Resident:
         r0 = np.concatenate([[0], np.cumsum(nt)])
         e0 = np.concatenate([[0], np.cumsum(on)])
         assert (np.diff(pn) >= 0).all() and nt.min() > 0 and on.min() > 0
+        if OWN_DIRECT:
+            return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0)
         R1 = -(-int(nt.max()) // 32) * 32
         assert R1 <= RBLK, "more translations per particle than a row block holds"
         On = -(-int(on.max()) // 32) * 32
