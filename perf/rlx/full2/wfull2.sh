@@ -8,15 +8,16 @@
 # after START for all 32 nodes to be closed and all 32 leases free, else it refuses. It resets the box first
 # (tt-smi -glx_reset, all nodes closed). It stops itself 2 min before END, under 40 GB MemAvailable and at
 # ~/fleet/HANDBACK; a stopped leg continues with FROM in a later window (walls then add, and the result says so).
-# When the run ends every open rlx-full2 line in ~/fleet/HOLDER.windows is closed. Lines: runs/full2.status.
-R=$HOME/rlx-full2; E=$HOME/rlx-e2e; S=$R/runs/full2.status; PY=$HOME/fleet/env/bin/python
+# When the run ends every open line of SLUG (default rlx-full2) in ~/fleet/HOLDER.windows is closed. Lines: S (default
+# runs/full2.status).
+R=$HOME/rlx-full2; E=$HOME/rlx-e2e; S=${S:-$R/runs/full2.status}; PY=$HOME/fleet/env/bin/python
 T=${T:-src.18ea0ecc}; B=${B:-relion-w}; K=${K:-4}; J=${J:-288}; o=$R/runs/${TAG:-full5}
 : ${START:?} ${END:?}
 LD=/tmp/tt-bio-device-leases; H=$(hostname)
 say() { echo "$(date -u +%FT%TZ) $* load1 $(cut -d' ' -f1 /proc/loadavg)" >> $S; }
 avail() { awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo; }
 opened() { for x in $(seq 0 31); do [ -n "$(cat /proc/driver/tenstorrent/$x/pids 2>/dev/null)" ] && echo -n "node$x "; flock -n $LD/$H-card$x.json true 2>/dev/null || echo -n "lease$x "; done; }
-close() { $PY $R/$T/perf/rlx/full2/winclose.py "$1"; }      # the window goes back the minute the work ends
+close() { $PY $R/$T/perf/rlx/full3/winclose.py ${SLUG:-rlx-full2} "$1"; }      # the window goes back the minute the work ends
 [ -e $o ] && { say "full: $o exists, choose another TAG"; exit 2; }
 [ -x $R/$B/build/bin/relion_refine_mpi ] && [ -d $R/$T/tt_relion ] || { say "full: no build $B or tree $T"; close "no build"; exit 2; }
 while [ $(date +%s) -lt $START ]; do
@@ -40,7 +41,7 @@ cd $E/full || exit 2
 if [ -n "${FROM:-}" ]; then args="--continue $FROM"
 else args="--i full.star --ref emd_2660.map --ini_high 60 --firstiter_cc --auto_refine --split_random_halves --particle_diameter 360 --ctf --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --norm --scale --pad 2 --sym C1 --low_resol_join_halves 40 --random_seed 0"; fi
 mkdir -p $o
-say "full job $(basename $o): $T $(cat $R/$T/SHA 2>/dev/null) $B, 32 chips x$K per rank, ranks $NR --j $J, pool 12 batch 32 rows 1024 cand 40 digits 13 table turns $TT_RELION_TABLE_TURNS, prep 1 oz_zig 1 sync_sleep 0.85 kcache 1 stage 1 own_form 1500, direct fold proj_ahead on, extra [${EXTRA:-}], no preread, hugetlb, profile on, from ${FROM:-start}, MemAvailable $(avail) GB, psm $(ls /dev/shm | grep -c '^psm_')"
+say "full job $(basename $o): $T $(cat $R/$T/SHA 2>/dev/null) $B, 32 chips x$K per rank, ranks $NR --j $J, pool 12 batch 32 rows 1024 cand 40 digits 13 table turns $TT_RELION_TABLE_TURNS, prep 1 oz_zig 1 sync_sleep 0.85 kcache 1 stage 1 own_form 1500, direct fold on proj_ahead $TT_RELION_PROJ_AHEAD, extra [${EXTRA:-}], no preread, hugetlb, profile on, from ${FROM:-start}, MemAvailable $(avail) GB, psm $(ls /dev/shm | grep -c '^psm_')"
 echo 800 > /proc/self/oom_score_adj
 GLIBC_TUNABLES=glibc.malloc.hugetlb=1 setsid timeout -k 60 -s INT $(( END - 120 - $(date +%s) )) $R/$T/perf/rlx/run.sh $o $NR $J \
   $args --dont_combine_weights_via_disc --pool 12 --o $o/run &
