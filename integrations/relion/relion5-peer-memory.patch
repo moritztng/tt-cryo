@@ -163,7 +163,7 @@
  #include "src/ml_optimiser.h"
  #ifdef _CUDA_ENABLED
  	#include "src/acc/cuda/cuda_ml_optimiser.h"
-@@ -998,6 +999,84 @@
+@@ -998,6 +999,88 @@
  #endif
  }
  
@@ -179,28 +179,32 @@
 +	return on && o.mymodel.nr_classes * o.mymodel.nr_bodies == 1 && o.mymodel.PPref.size() == 1;
 +}
 +
-+// The first follower of this rank's half. Its pid goes to the others, which admit it to their memory.
-+static int peerRoot(MlOptimiserMpi &o)
++// The first follower of this rank's half (halves = true and the data are split) or of all followers. Its pid goes to
++// the others, which admit it to their memory.
++static int peerRoot(MlOptimiserMpi &o, bool halves = true)
 +{
-+	const int root = o.do_split_random_halves ? 2 - o.node->rank % 2 : 1;
++	const bool split = halves && o.do_split_random_halves;
++	const int root = split ? 2 - o.node->rank % 2 : 1;
 +	long pid = getpid();
-+	o.node->relion_MPI_Bcast(&pid, 1, MPI_LONG, 0, o.do_split_random_halves ? o.node->splitC : o.node->followerC);
++	o.node->relion_MPI_Bcast(&pid, 1, MPI_LONG, 0, split ? o.node->splitC : o.node->followerC);
 +	if (o.node->rank != root) peerAllow(pid);
 +	return root;
 +}
 +
-+// One array of a half's first follower against the same array of each other follower of the half: summed into the
-+// first follower's (sum = true) or copied from the first follower's to the others'. By MPI where the memory is closed.
++// One array of rank root against the same array of the ranks root + step, root + 2 step, ... up to last: summed into
++// root's (sum = true) or copied from root's to the others'. By MPI where the memory is closed. The default ranks are
++// the other followers of root's half.
 +template <typename T>
-+static void peerArray(MlOptimiserMpi &o, int root, MultidimArray<T> &array, bool sum)
++static void peerArray(MlOptimiserMpi &o, int root, MultidimArray<T> &array, bool sum, int step = 0, int last = 0)
 +{
 +	MPI_Status status;
 +	const std::ptrdiff_t n = MULTIDIM_SIZE(array) * (sizeof(T) / sizeof(RFLOAT));
-+	const int step = o.do_split_random_halves ? 2 : 1;
++	if (step == 0) step = o.do_split_random_halves ? 2 : 1;
++	if (last == 0) last = o.node->size - 1;
 +	if (o.node->rank == root)
 +	{
 +		MultidimArray<RFLOAT> other;
-+		for (int peer = root + step; peer < o.node->size; peer += step)
++		for (int peer = root + step; peer <= last; peer += step)
 +		{
 +			long at[3]; // pid, address, values
 +			o.node->relion_MPI_Recv(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
@@ -221,7 +225,7 @@
 +				o.node->relion_MPI_Send(mine, n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD);
 +		}
 +	}
-+	else
++	else if (o.node->rank <= last && (o.node->rank - root) % step == 0)
 +	{
 +		long at[3] = {(long)getpid(), (long)MULTIDIM_ARRAY(array), (long)n};
 +		int direct;
@@ -248,7 +252,7 @@
  void MlOptimiserMpi::expectation()
  {
  #ifdef TIMING
-@@ -1030,6 +1109,22 @@
+@@ -1030,6 +1113,22 @@
  #endif
  	if (!node->isLeader())
  	{
@@ -271,7 +275,7 @@
  		MlOptimiser::expectationSetup();
  
  		mydata.MDimg.clear();
-@@ -2063,8 +2158,9 @@
+@@ -2063,8 +2162,9 @@
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -283,7 +287,7 @@
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2076,7 +2172,13 @@
+@@ -2076,7 +2176,13 @@
   #endif
  
  			Mpack.clear();
@@ -298,6 +302,50 @@
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
+@@ -2270,28 +2376,38 @@
+ 	// The leader does not have a wsum_model!
+ 	if (!node->isLeader())
+ 	{
++		// relion5-peer-memory: at the last iteration (do_join_random_halves) rank 1 alone reconstructs, so the volumes
++		// stay out of the pack and rank 1 adds rank 2's to its own. With do_always_join_random_halves rank 2
++		// reconstructs from the joined sums as well: RELION's code.
++		const bool peer = peerMemory(*this) && do_join_random_halves;
+ 		if (node->rank == 1)
+ 		{
+ 			if (verb > 0) std::cout << " Combining two random halves ..."<< std::endl;
+-			wsum_model.pack(Mpack);
+-			Msum.resize(wsum_model.getPackSize());
++			wsum_model.pack(Mpack, !peer);
++			Msum.resize(wsum_model.getPackSize(!peer));
+ 			node->relion_MPI_Recv(MULTIDIM_ARRAY(Msum), MULTIDIM_SIZE(Msum), MY_MPI_DOUBLE, 2, MPITAG_PACK, MPI_COMM_WORLD, status);
+ 			Mpack += Msum;
+ 			Msum.clear();
+ 		}
+ 		else if (node->rank == 2)
+ 		{
+-			wsum_model.pack(Mpack);
++			wsum_model.pack(Mpack, !peer);
+ 			node->relion_MPI_Send(MULTIDIM_ARRAY(Mpack), MULTIDIM_SIZE(Mpack), MY_MPI_DOUBLE, 1, MPITAG_PACK, MPI_COMM_WORLD);
+ 		}
+ 		else
+-			Mpack.resize(wsum_model.getPackSize());
++			Mpack.resize(wsum_model.getPackSize(!peer));
+ 
+ 		// rank one sends Mpack to everyone else
+ 		node->relion_MPI_Bcast(MULTIDIM_ARRAY(Mpack), MULTIDIM_SIZE(Mpack), MY_MPI_DOUBLE, 0, node->followerC);
+ 
+ 		// Everyone unpacks the new Mpack
+-		wsum_model.unpack(Mpack);
++		wsum_model.unpack(Mpack, !peer);
++		if (peer)
++		{
++			const int root = peerRoot(*this, false);
++			peerArray(*this, root, wsum_model.BPref[0].data, true, 1, 2);
++			peerArray(*this, root, wsum_model.BPref[0].weight, true, 1, 2);
++		}
+ 	}
+ #else
+ 	int piece = 0;
 --- a/src/peer_memory.h
 +++ b/src/peer_memory.h
 @@ -0,0 +1,92 @@
