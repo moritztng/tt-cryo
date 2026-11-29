@@ -256,7 +256,17 @@ average, a sixth of the iteration), and 34 s on average in a 0.234 degree iterat
 `TT_RELION_CHIP_TABLE=1` sends the model instead, 8 bytes a voxel, and one program on the chip copies every voxel's
 eight corners into its row (`proj_lerp.corner_table`). The table is the same bit for bit, and a turn then covers only
 the model's pass through the host. On one chip with the 0.234 degree model: 1.40 s against 9.15 s, the digests of 320
-replayed calls equal (`results/fill/`, AICLK 1350 MHz, host load 40). `--preread_images` also counts here: RELION keeps the whole
+replayed calls equal (`results/fill/`, AICLK 1350 MHz, host load 40).
+
+Through RELION, on eight chips as two ranks of four and a 1/8 subset continued from the job's state, the last iteration
+takes 53.5 ms of chip time per particle with the direct form (`TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1`) and the
+chip-built table, against 157.9 with the digit form and the host-built table. The E-step falls from 272.0 s to 100.9 s
+(AICLK 1343 MHz or more in every sample while the chips were open, host load 14 to 68 and 6 to 24). 14 of 13,156
+particles end one sampling step away in some pose value (7 of them in Rot), each a tie between two neighbouring
+samples, the half maps differ by 1 - correlation 3.2e-07 and 5.6e-07, and the two final maps have FSC 1.0000 to
+Nyquist (`results/fill/lf/ln0.table`, `ln1.table`, `status.txt`).
+
+`--preread_images` also counts here: RELION keeps the whole
 particle set in every MPI rank, so with one rank per chip the host holds as many copies as it has chips. Without it
 RELION reads each particle from its stack when it needs it, which costs nothing here if the stacks are in the page
 cache or on tmpfs: the same dev-cell iteration without `--preread_images` gave 0 of 13,156 differing poses and an
