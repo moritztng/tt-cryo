@@ -65,7 +65,9 @@ D=${STATE:-$HOME/rlx/runs/dev_ref_bh}        # STATE: a directory of subset.sh (
 ARMS=${ARMS:-"${P}04_1 1;${P}04_0 0;${P}04_0b 0;${P}04_1b 1"}
 IFS=";" read -ra AR <<< "$ARMS"
 for a in "${AR[@]}"; do set -- $a
-  run_cell $1 $D/run_it003_optimiser.star run_it005_data.star 900 $2 "$CORES" ${3:+$G/$3} ${4:-}; done
+  for try in $(seq 40); do      # a refused lease (another row is loading with the nodes still closed) ends in under a second: again
+    run_cell $1 $D/run_it003_optimiser.star run_it005_data.star 900 $2 "$CORES" ${3:+$G/$3} ${4:-}
+    grep -q "^TTB" $G/runs/$1/refine.log 2>/dev/null && break; stop && break; sleep 30; done; done
 R=$G/runs/${REF:-${P}04_0}
 for a in "${AR[@]}"; do set -- $a; [ $G/runs/$1 = $R ] || cmp 04 $R $G/runs/$1; done
 if [ -z "${REF:-}" ]; then      # it004 recorded for replay: the first calls of every follower, lever off, unpinned
