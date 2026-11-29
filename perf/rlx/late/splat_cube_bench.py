@@ -5,8 +5,10 @@ Parity: the cubes read back must equal the same terms in Python integers, word f
 Timing: NR = 0 is the cube's load and store alone; the slope over NR is the cost of a page, with the NoC read of
 every page (mode 0) and without (mode 1, the first page added NR times). AICLK is sampled during every timed run.
 Mode 2 is the splat as the job would run it: a core gets its cube's origin and NH half planes of a size-SIZE image
-(padding 2), finds its pixels itself and reads their runs from the image rows. Parity as above against a brute
-force over every pixel; timing over the number of half planes, with the pixels each core added.
+(padding 2), drops the planes that pass its cube by (their normals, held in L1), finds its pixels in the others
+and reads their runs from the image rows. Parity as above against a brute force over every pixel. Timing: all NH
+half planes against a random cube a core (the slowest core sets the wall), and against a cube far outside the
+volume, where nearly every plane is dropped: that is the cost of asking.
   TT_VISIBLE_DEVICES=16 timeout 900 python splat_cube_bench.py [C=24] [PP=8] [SIZE=258]
 """
 import json
@@ -89,13 +91,14 @@ PIX = put(P.reshape(ncores * NR_MAX, PW))
 CUBE = put(np.zeros((ncores, CW), np.uint32))
 KDIR = kernel_dir("splat_cube")
 
-# mode 2: NO orientations of a SIZE image at padding 2, each a half plane and its mirror; a core owns one cube
-R, NO = SIZE // 2, 32
+# mode 2: NO orientations at padding 2, each a half plane and its mirror, over NI size-SIZE images; a core owns one cube
+R, NO, NI = SIZE // 2, 2048, 32
 ROWS, W, NH = 2 * R + 1, R + 1, 2 * NO
 YY, XX = np.meshgrid(np.arange(-R, R + 1), np.arange(W), indexing="ij")
 INSIDE = XX * XX + YY * YY <= R * R
 A = np.zeros((NH, 2, 3), np.int64)                      # a0, a1 in Q40
-HDR = np.zeros((NH, 24), np.uint32)
+HDR = np.zeros((NH, 20), np.uint32)
+NRM = np.zeros((1, NO * 3), np.uint32)
 for o in range(NO):
     u, w = np.linalg.qr(rng.normal(size=(3, 2)))[0].T
     for h, sign in ((2 * o, 1), (2 * o + 1, -1)):
@@ -105,10 +108,10 @@ for o in range(NO):
         for i in range(3):
             fr, ex = math.frexp(1.0 / max(1, abs(int(A[h, 0, i]))))
             HDR[h, 12 + i], HDR[h, 15 + i] = min(2**32 - 1, math.floor(fr * 2.0**32)), 32 - ex
-        HDR[h, 18], HDR[h, 19] = sign < 0, o * ROWS
-        HDR[h, 20:23] = np.round(np.cross(u, w) * 2.0**30).astype(np.int64) & 0xffffffff
-IV = rng.integers(-(1 << 45), 1 << 45, (NO, ROWS, W, 3)) >> rng.integers(0, 40, (NO, ROWS, W, 3))
-IMG = np.zeros((NO, ROWS, W, 6), np.uint32)
+        HDR[h, 18], HDR[h, 19] = sign < 0, o % NI * ROWS
+    NRM[0, 3 * o:3 * o + 3] = np.round(np.cross(u, w) * 2.0**30).astype(np.int64) & 0xffffffff
+IV = rng.integers(-(1 << 45), 1 << 45, (NI, ROWS, W, 3)) >> rng.integers(0, 40, (NI, ROWS, W, 3))
+IMG = np.zeros((NI, ROWS, W, 6), np.uint32)
 IMG[..., 0::2] = (IV & 0xffffffff).astype(np.uint32)
 IMG[..., 1::2] = ((IV >> 32) & 0xffffffff).astype(np.uint32)
 NC = 2 * R // C + 1                                     # cubes along x; y and z have 2 NC, origin in the middle
@@ -137,17 +140,34 @@ def reference2(j, nh):
         c = (X >> 40) - LO[j]
         p[:, 0] = (c[:, 2] * S + c[:, 1]) * S + c[:, 0]
         p[:, 1:4] = ((X & ((1 << 40) - 1)) + (1 << 15)) >> 16
-        v = IV[h // 2, yi, xi].copy()
+        v = IV[h // 2 % NI, yi, xi].copy()
         if h & 1:
             v[:, 1] = -v[:, 1]
         reference(p, v, acc)
     return to_words(acc)
 
 
-HEAD, IMGT = put(HDR), put(IMG.reshape(NO * ROWS, W * 6))
+def counts(nh):
+    """Per core: the pixels of half planes < nh that fall in its cube, and how many of those planes have any."""
+    key = {tuple(int(t) for t in LO[j] // C): j for j in range(ncores)}
+    npx, npl = np.zeros(ncores, np.int64), np.zeros(ncores, np.int64)
+    for h in range(nh):
+        X = A[h, 0][None, None, :] * XX[..., None] + A[h, 1][None, None, :] * YY[..., None]
+        ok = INSIDE & ((X[..., 0] > 0) if h & 1 else (X[..., 0] >= 0))
+        cubes, n = np.unique((X[ok] >> 40) // C, axis=0, return_counts=True)
+        for c, k in zip(cubes, n):
+            j = key.get(tuple(int(t) for t in c))
+            if j is not None:
+                npx[j] += k
+                npl[j] += 1
+    return npx, npl
 
 
-def run(nr, mode):
+HEAD, IMGT, NORM = put(HDR), put(IMG.reshape(NI * ROWS, W * 6)), put(NRM)
+FAR = [30000] * 3                                       # a cube no plane's disc reaches; one plane in ~2,000 passes near it
+
+
+def run(nr, mode, far=False):
     def cb(i, page):
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=page)
         return ttnn.CBDescriptor(total_size=page, core_ranges=grid, format_descriptors=[fmt])
@@ -159,16 +179,16 @@ def run(nr, mode):
         for cr in group.ranges():
             for cx in range(cr.start.x, cr.end.x + 1):
                 for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [core, 0, nr] + [int(t) & 0xffffffff for t in LO[core]] if mode == 2 else [core, core * NR_MAX, nr]
+                    rt[cx][cy] = [core, 0, nr] + [int(t) & 0xffffffff for t in (FAR if far else LO[core])] if mode == 2 else [core, core * NR_MAX, nr]
                     core += 1
     assert core == ncores
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     k = ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                              core_ranges=grid, compile_time_args=acc(CUBE) + acc(pix) + acc(HEAD) + [S, PP, mode, R], runtime_args=rt,
-                              common_runtime_args=[CUBE.buffer_address(), pix.buffer_address(), HEAD.buffer_address()],
+                              core_ranges=grid, compile_time_args=acc(CUBE) + acc(pix) + acc(HEAD) + acc(NORM) + [S, PP, mode, R, NO * 12], runtime_args=rt,
+                              common_runtime_args=[CUBE.buffer_address(), pix.buffer_address(), HEAD.buffer_address(), NORM.buffer_address()],
                               config=ttnn.ReaderConfigDescriptor())
     t0 = time.perf_counter()
-    ttnn.generic_op([CUBE, pix, HEAD], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb(0, CW * 4), cb(1, max(PW * 4, W * 24 + 64)), cb(2, 96)]))
+    ttnn.generic_op([CUBE, pix, HEAD, NORM], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb(0, CW * 4), cb(1, max(PW * 4, W * 24 + 64)), cb(2, 80), cb(3, NO * 12)]))
     ttnn.synchronize_device(dev)
     return time.perf_counter() - t0
 
@@ -195,28 +215,28 @@ for mode in (0, 1):
                           us_a_pixel_a_core=round(per_page / PP * 1e6, 3), us_a_page=round(per_page * 1e6, 2),
                           aiclk_min=lo, aiclk_med=med, load1=open("/proc/loadavg").read().split()[0])), flush=True)
 
-# mode 2. Parity: 16 half planes into zero cubes, four cores against the brute force.
+# mode 2. Parity: 64 half planes into zero cubes, the four cores with the most pixels against the brute force.
 CUBE = put(np.zeros((ncores, CW), np.uint32))
-run(16, 2)
+run(64, 2)
 got = np.ascontiguousarray(ttnn.to_torch(CUBE).numpy()).view(np.uint32).reshape(ncores, CW)
-bad, npx, nz = 0, 0, [0, 0]
-for j in (0, 1, ncores // 2, ncores - 1):
-    want = reference2(j, 16)
+bad, nz = 0, [0, 0]
+check = np.argsort(counts(64)[0])[-4:]
+for j in check:
+    want = reference2(j, 64)
     bad += int((got[j] != want).sum())
     nz[0] += int((got[j] != 0).sum())
     nz[1] += int((want != 0).sum())
-    npx += sum(len(y[0]) for y, _ in hits(j, 16))
-print(json.dumps(dict(check="parity planes", size=SIZE, cube=C, half_planes=16, cores_checked=4, pixels=npx, words_nonzero_chip=nz[0], words_nonzero_want=nz[1], words_differ=bad)), flush=True)
-count = np.array([[len(y[0]) for y, _ in hits(j, NH)] for j in range(ncores)])       # [core, half plane]
+print(json.dumps(dict(check="parity planes", size=SIZE, cube=C, half_planes=64, cores_checked=4, pixels=int(counts(64)[0][check].sum()),
+                      words_nonzero_chip=nz[0], words_nonzero_want=nz[1], words_differ=bad)), flush=True)
+npx, npl = counts(NH)
 walls = {}
 clk = Clock(nodes)
-for nh in (0, 16, NH):
-    walls[nh] = min(run(nh, 2) for _ in range(3))
+for key in (0, NH, "far"):
+    walls[key] = min(run(NH if key == "far" else key, 2, far=key == "far") for _ in range(3))
 lo, med = clk.stop()
-dt, per_core = walls[NH] - walls[16], count[:, 16:].sum(1)
-print(json.dumps(dict(mode="planes", size=SIZE, cube=C, cores=ncores, half_planes=NH, s_0=round(walls[0], 4), s_16=round(walls[16], 4),
-                      s_all=round(walls[NH], 4), pixels_48_planes_mean_core=round(float(per_core.mean()), 1),
-                      pixels_48_planes_max_core=int(per_core.max()), planes_hit_mean_core=round(float((count[:, 16:] > 0).sum(1).mean()), 1),
-                      us_a_pixel_slowest_core=round(dt / max(1, per_core.max()) * 1e6, 3),
-                      us_a_half_plane_a_core=round(dt / (NH - 16) * 1e6, 1),
+print(json.dumps(dict(mode="planes", size=SIZE, cube=C, cores=ncores, half_planes=NH, s_0=round(walls[0], 4), s_far=round(walls["far"], 4),
+                      s_all=round(walls[NH], 4), pixels_mean_core=round(float(npx.mean()), 1), pixels_max_core=int(npx.max()),
+                      planes_hit_mean_core=round(float(npl.mean()), 1), planes_hit_max_core=int(npl.max()),
+                      us_a_half_plane_dropped=round((walls["far"] - walls[0]) / NH * 1e6, 3),
+                      us_a_pixel_slowest_core=round((walls[NH] - walls["far"]) / max(1, npx.max()) * 1e6, 3),
                       aiclk_min=lo, aiclk_med=med, load1=open("/proc/loadavg").read().split()[0])), flush=True)

@@ -98,11 +98,18 @@ inline void circle(int32_t r, int32_t* xm) {
     }
 }
 
-// One half plane into the cube at lo; returns the pixels added. h is 24 words: a0[3], a1[3] (int64 as lo, hi),
-// m[3], e[3], flags (bit 0: the mirror half, x' > 0 only and the values conjugated), the page of image row -r,
-// the plane's unit normal in Q30 (int32 x 3), one spare. Padding 2 (|a0| = |a1| = 2): a plane further from the
-// cube's centre than its half diagonal is skipped, and only the image rows within that reach of the centre's own
-// row are cut.
+// Whether the plane with unit normal n (Q30) passes within the half diagonal of the cube at lo (C a side). A core
+// asks this of every orientation of a batch for every cube, so it reads three words, not the plane's header.
+inline bool near(const int32_t* n, const int32_t* lo, int32_t C) {
+    int64_t d = 0;                                          // twice the distance of the centre, Q30
+    for (uint32_t i = 0; i < 3; ++i) d += (int64_t)n[i] * (2 * lo[i] + C);
+    if (d < 0) d = -d;
+    return d <= ((int64_t)(7 * C / 4 + 3) << 30);           // sqrt(3) C < 7 C / 4
+}
+
+// One half plane into the cube at lo; returns the pixels added. h is 20 words: a0[3], a1[3] (int64 as lo, hi),
+// m[3], e[3], flags (bit 0: the mirror half, x' > 0 only and the values conjugated), the page of image row -r.
+// Padding 2 (|a0| = |a1| = 2): only the image rows within the cube's half diagonal of its centre's own row are cut.
 // run(page, x0, n) gives n pixels of that row from x0, 6 words each: real, imag, weight as int64 (lo, hi).
 template <class Run>
 inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_t S, int32_t r, const int32_t* xm, Run&& run) {
@@ -113,13 +120,8 @@ inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_
     }
     const bool strict = h[18] & 1;
     const int32_t C = (int32_t)S - 1;
-    int64_t d = 0, yc = 0;                                  // twice the centre: its distance to the plane (Q30), its row (Q43)
-    for (uint32_t i = 0; i < 3; ++i) {
-        d += (int64_t)(int32_t)h[20 + i] * (2 * lo[i] + C);
-        yc += a1[i] * (2 * lo[i] + C);
-    }
-    if (d < 0) d = -d;
-    if (d > ((int64_t)(7 * C / 4 + 3) << 30)) return 0;     // sqrt(3) C < 7 C / 4
+    int64_t yc = 0;                                         // the row of twice the centre, Q43
+    for (uint32_t i = 0; i < 3; ++i) yc += a1[i] * (2 * lo[i] + C);
     const int32_t ym = (int32_t)(yc >> 43), dy = 7 * C / 16 + 2;   // sqrt(3) C / 4 pixels
     uint32_t n = 0;
     for (int32_t y = ym - dy < -r ? -r : ym - dy, y1 = ym + dy + 1 > r ? r : ym + dy + 1; y <= y1; ++y) {
@@ -145,11 +147,13 @@ void kernel_main() {
     constexpr auto c_args = TensorAccessorArgs<0>();
     constexpr auto p_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
     constexpr auto h_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
-    constexpr uint32_t base = h_args.next_compile_time_args_offset();
+    constexpr auto n_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
+    constexpr uint32_t base = n_args.next_compile_time_args_offset();
     constexpr uint32_t S = get_compile_time_arg_val(base + 0), PP = get_compile_time_arg_val(base + 1);
     constexpr uint32_t MODE = get_compile_time_arg_val(base + 2);
     constexpr int32_t R = get_compile_time_arg_val(base + 3);                           // MODE 2: the image is 2 R + 1 rows of R + 1 pixels
-    constexpr uint32_t CB = S * S * S * 36, PB = MODE == 2 ? (R + 1) * 24 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2;
+    constexpr uint32_t NB = get_compile_time_arg_val(base + 4);                         // MODE 2: bytes of the normals, 12 an orientation
+    constexpr uint32_t CB = S * S * S * 36, PB = MODE == 2 ? (R + 1) * 24 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2, cb_n = 3;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
     const uint32_t core = get_arg_val<uint32_t>(0), page0 = get_arg_val<uint32_t>(1), nr = get_arg_val<uint32_t>(2);
@@ -160,13 +164,18 @@ void kernel_main() {
     uint32_t* v = reinterpret_cast<uint32_t*>(lc);
     const uint32_t* px = reinterpret_cast<const uint32_t*>(lp);
     if (MODE == 2) {                                                                    // page0 = the first plane header, nr = how many
-        const auto sh = TensorAccessor(h_args, get_common_arg_val<uint32_t>(2), 96);
+        const auto sh = TensorAccessor(h_args, get_common_arg_val<uint32_t>(2), 80);
+        const auto sn = TensorAccessor(n_args, get_common_arg_val<uint32_t>(3), NB);
         const int32_t lo[3] = {(int32_t)get_arg_val<uint32_t>(3), (int32_t)get_arg_val<uint32_t>(4), (int32_t)get_arg_val<uint32_t>(5)};
-        cb_reserve_back(cb_h, 1);
-        const uint32_t lh = get_write_ptr(cb_h);
+        cb_reserve_back(cb_h, 1); cb_reserve_back(cb_n, 1);
+        const uint32_t lh = get_write_ptr(cb_h), ln = get_write_ptr(cb_n);
+        for (uint32_t o = 0; o < NB; o += CHUNK) noc_async_read(sn.get_noc_addr(0, o), ln + o, NB - o < CHUNK ? NB - o : CHUNK);
+        noc_async_read_barrier();
+        const int32_t* nrm = reinterpret_cast<const int32_t*>(ln);
         int32_t xm[R + 1];
         splat_cube::circle(R, xm);
-        for (uint32_t r = 0; r < nr; ++r) {
+        for (uint32_t r = 0; r < nr; ++r) {                                             // half planes 2 o, 2 o + 1 are orientation o
+            if (!splat_cube::near(nrm + 3 * ((page0 + r) / 2), lo, S - 1)) continue;
             noc_async_read_page(page0 + r, sh, lh);
             noc_async_read_barrier();
             splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t n) {
