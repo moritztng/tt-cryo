@@ -212,3 +212,16 @@ The first number held a kernel build per distinct translation count (up to 16 in
 builds seeded. Warm batches of 32 particles in m26_sl_a: coarse 0.40-0.52 s (~5,200 orientations), fine 0.19-0.33 s
 (~1,500 orientations, up to three programs of 16 translations). m26_mix_a (padded form, fine pass on the union
 product): own-direct 19.1 and fine 20.5 ms per call.
+
+Flat direct form through RELION (tree 43d4cc0e, relion-f, --j 288, chips 16-23 K=4, it026 of the job's it025 state,
+13,156 particles; OWN_DIRECT=1 OWN_FOLD=1 PROJ_AHEAD=1, OWN_FORM 1500):
+  arm    E wall s  chip-ms/particle busy (wall)  coarse  fine  busy   AICLK min (samples)  load1
+  lf5    126.1     74.3 (76.7)                   54.4    19.7  0.969  1343                 44-47   digit own form
+  lf7     74.7     42.9 (45.5)                   22.5    19.9  0.942  1343 (656)           38      padded direct, coarse only
+  lf10    56.8     30.6 (34.5)                   22.5     7.6  0.887  1350 (512)           42-47   flat direct, cold
+  lf11    54.1     28.7 (32.9)                   21.4     7.1  0.872  1350 (552)           40-42   flat direct, warm
+lf10 vs lf5: 2 of 13,156 Rot rows (max 0.176 deg), half maps 1-corr 6.94e-12 / 1.34e-11. lf10 vs lf8: 1 Rot row.
+lf11 vs lf10: 0 Rot rows, 2.04e-12 / 2.05e-12. Floor (same code, lf0 vs lf3): 1 Rot row, 1.01e-11.
+Coarse 21.4 = proj 11.7 + other 6.1 (the model table upload of the first batch per chip, 78.5 s over 8 chips; 3.0 in the
+32-chip job) + host 2.5 + image upload 1.0. The chips now wait on the host 13 % of the time: rank CPU is 87-91 ms per
+particle (wavg 45-46, backproject 33).
