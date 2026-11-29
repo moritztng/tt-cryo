@@ -17,11 +17,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 sampler=$!
 trap 'kill $sampler 2>/dev/null' EXIT
 date -u +%FT%TZ > "$out/start"
-/usr/bin/time -v -o "$out/time.txt" mpirun -n "$n" --oversubscribe --bind-to none \
+job() { /usr/bin/time -v -o "$out/time.txt" mpirun -n "$n" --oversubscribe --bind-to none \
     -x PYTHONPATH -x TT_RELION_BACKEND -x RLX_CHIPS -x RLX_CHIP_LIST -x RLX_CHIP_BASE -x RLX_CHIPS_PER_RANK -x RLX_LEASE_DIR -x RLX_LEASE_HOST \
     -x TT_RELION_KCHUNK -x TT_RELION_SPLIT -x TT_RELION_FIDELITY -x TT_RELION_DEV_CHUNK -x TT_RELION_PROFILE -x TT_RELION_PROFILE_FILE -x TT_RELION_TORCH_THREADS -x TT_RELION_BATCH -x TT_RELION_BATCH_ROWS -x TT_RELION_OWN_ROWS -x TT_RELION_OWN_FORM -x TT_RELION_PIX_DROP -x TT_RELION_OP_THREADS -x TT_RELION_OZ_ZIG -x TT_RELION_BATCH_WAIT_MS -x TT_RELION_RESIDENT -x TT_RELION_RECORD -x TT_RELION_RECORD_N -x TT_RELION_RECORD_FROM -x TT_RELION_RECORD_SUMS -x TT_RELION_RECORD_SUMS_N -x TT_RELION_BATCHLOG -x TT_RELION_DIGITS -x TT_RELION_NORM_DIGITS -x TT_RELION_CAND_WINDOW -x TT_RELION_CAND_CAP -x TT_RELION_OCH -x TT_RELION_MIN_ORI -x TT_RELION_PREP -x TT_RELION_PREP_WISDOM -x TT_RELION_RECORD_PREP -x TT_RELION_RECORD_PREP_N -x TT_RELION_NICE -x TT_RELION_SWITCH_MS -x TT_RELION_YIELD_MS -x TT_RELION_STAGE -x TT_RELION_KERNEL_CACHE -x TT_RELION_SYNC_SLEEP -x TT_RELION_CHIP_SHIFT -x TT_RELION_SPLAT_DEFER -x TT_RELION_SPLAT_BATCH -x TT_RELION_SPLAT_FLUSHERS -x TT_RELION_OWN_DIRECT -x TT_RELION_CHIP_TABLE -x TT_RELION_OWN_FOLD -x TT_RELION_PROJ_AHEAD -x TT_RELION_WAVG -x TT_RELION_WAVG_BATCH -x TT_RELION_WAVG_WAIT_MS -x TT_RELION_SPLAT_ROW -x TT_RELION_SPLAT_AHEAD -x TT_RELION_PLAN_CACHE -x LD_LIBRARY_PATH -x TT_RELION_TABLE_TURNS \
-    "$here/rank.sh" "$RELION_BIN" "$@" --j "$j" --cpu > "$out/refine.log" 2>&1
-rc=$?
+    "$here/rank.sh" "$RELION_BIN" "$@" --j "$j" --cpu; }
+# RLX_CLOCK=1: also write clock.tsv, RELION's own stdout lines with the time each arrived (iter/phases.py reads it)
+if [ -n "${RLX_CLOCK:-}" ]; then job 2>&1 | python3 "$here/iter/clock.py" "$out/refine.log" "$out/clock.tsv"; rc=${PIPESTATUS[0]}
+else job > "$out/refine.log" 2>&1; rc=$?; fi
 date -u +%FT%TZ > "$out/end"
 echo "rc=$rc" > "$out/rc"
 exit $rc
