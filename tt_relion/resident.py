@@ -22,7 +22,7 @@ import torch
 import ttnn
 
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
-from .proj_lerp import T_MAX, proj_rot
+from .proj_lerp import T_MAX, VP, corner_table, proj_rot
 
 KC = 480        # K run of the digit product (oz_fused KR = 15 tiles)
 RBLK = 512      # oz_fused row block
@@ -36,9 +36,9 @@ TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host th
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
 # TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
-# that phase has taken at the same shapes. A wait on the device keeps one host thread busy for as long as it lasts;
-# a sleep does not, and the cores go to RELION's threads. Default 0.85 (0 turns it off). Below 1 the sleep ends before
-# the chip does unless a phase got faster than it has ever been.
+# that phase has taken at the same shapes (the first run aside: it holds the program build). A wait on the device
+# keeps one host thread busy for as long as it lasts; a sleep does not, and the cores go to RELION's threads. Default
+# 0.85 (0 turns it off). Below 1 the sleep ends before the chip does unless a phase got faster than it has ever been.
 SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
@@ -52,6 +52,9 @@ OWN_DIRECT = int(os.environ.get("TT_RELION_OWN_DIRECT", "0"))
 # 1: the chip adds the direct form's 1,024 lane sums itself (exactly, in the writer) and 256 B per orientation come
 # back. 0: the lane sums come back, 4 KB per (orientation, translation), and are added here.
 OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
+# 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
+# of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
+CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
 
 
 def _nb(tiles, most):
@@ -95,16 +98,27 @@ def _rep(x, k):
 def _corner_table(mdl, X, Y):
     """mdl float32 [nvox, 2] -> [nvox, 16]: the 8 trilinear corners of every base voxel on one row, corner
     4 dz + 2 dy + dx in columns 2c and 2c + 1, zero past the last voxel. Built a block at a time: at full image
-    size the table is 12 GB, and a corner per pass over all of it is eight times the memory traffic."""
+    size the table is 12 GB, and a corner per pass over all of it is eight times the memory traffic. A voxel moves
+    as one complex number: copied as pairs of floats the same build takes four times as long."""
     nvox = len(mdl)
-    tb = np.empty((nvox, 8, 2), np.float32)
+    mdl = np.ascontiguousarray(mdl, np.float32).view(np.complex64).reshape(nvox)
+    tb = np.empty((nvox, 8), np.complex64)
     offs = [dx + dy * X + dz * X * Y for dz in (0, 1) for dy in (0, 1) for dx in (0, 1)]
     for a in range(0, nvox, TBLK):
         for c, o in enumerate(offs):
             src = mdl[a + o:a + o + TBLK]
             tb[a:a + len(src), c] = src
             tb[a + len(src):a + TBLK, c] = 0
-    return tb.reshape(nvox, 16)
+    return tb.view(np.float32).reshape(nvox, 16)
+
+
+def _model_pages(mdl, X, Y):
+    """mdl float32 [nvox, 2] -> [M, 1024] for proj_lerp.corner_table: VP voxels a page, then zeros as far as the last
+    voxel's corners reach and one page more (a core reads two pages per corner pair)."""
+    nvox = len(mdl)
+    m = np.zeros(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
+    m.reshape(-1)[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
+    return m
 
 
 @contextlib.contextmanager
@@ -147,8 +161,8 @@ class Resident:
         # the device synchronised at each mark), and how full the row tile was (rows used of rows computed)
         self.c = dict(host_s=0.0, dev_s=0.0, proj_s=0.0, refdig_s=0.0, imgdig_s=0.0, prod_s=0.0, read_s=0.0,
                       px_oz_s=0.0, px_comb_s=0.0, pn_oz_s=0.0, pn_comb_s=0.0, p_asm_s=0.0,
-                      batches=0, rows=0, rows_padded=0, slept_s=0.0)
-        self.pred = {}          # (phase, shapes) -> its shortest wall so far (TT_RELION_SYNC_SLEEP)
+                      batches=0, rows=0, rows_padded=0, slept_s=0.0, model_s=0.0)      # model_s: the table, once per model
+        self.pred = {}          # (phase, shapes) -> its shortest wall after the first run (TT_RELION_SYNC_SLEEP)
 
     def _mark(self, name, t0, key=None, per=1):
         """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
@@ -156,7 +170,7 @@ class Resident:
         orientations of a batch, a new number every time); the prediction is then the shortest time per unit."""
         if SYNC_SLEEP > 0 and key is not None:
             key = (name,) + tuple(key)
-            d = t0 + SYNC_SLEEP * self.pred.get(key, 0.0) * per - time.time()
+            d = t0 + SYNC_SLEEP * (self.pred.get(key) or 0.0) * per - time.time()
             if d > 0.003:
                 time.sleep(d)
                 self.c["slept_s"] += d
@@ -164,7 +178,9 @@ class Resident:
         t1 = time.time()
         self.c[name] += t1 - t0
         if SYNC_SLEEP > 0 and key is not None:
-            self.pred[key] = min(self.pred.get(key, 1e9), (t1 - t0) / per)
+            # A shape's first run holds its program build, so it predicts nothing: seeded with the build's seconds,
+            # the sleeps after it would overshoot and come down by only 1 - SYNC_SLEEP a batch.
+            self.pred[key] = min(self.pred[key] or 1e9, (t1 - t0) / per) if key in self.pred else None
         return t1
 
     def _sub(self, name, t0):
@@ -184,19 +200,30 @@ class Resident:
         if key == self.model_key:
             return
         assert maxR2 < FAR * FAR
+        t0 = time.time()
         self._drop_refs()
         for pix, _, _ in self.pixsets.values():
             ttnn.deallocate(pix)
         self.pixsets = {}
         if self.tab is not None:
             ttnn.deallocate(self.tab)
-        with _turn() if len(mdl) * 64 > 1 << 30 else contextlib.nullcontext():
-            self.tab = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+        with _turn() if len(mdl) * (8 if CHIP_TABLE else 64) > 1 << 30 else contextlib.nullcontext():
+            if CHIP_TABLE:      # the turn covers what passes through the host; the chips then build side by side
+                self.tab = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                                                          self.dev, ttnn.DRAM_MEMORY_CONFIG)
+                pages = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+            else:
+                self.tab = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
             ttnn.synchronize_device(self.dev)
+        if CHIP_TABLE:
+            corner_table(pages, self.tab, X, Y)
+            ttnn.synchronize_device(self.dev)
+            ttnn.deallocate(pages)
         v = ttnn.get_memory_view(self.dev, ttnn.BufferType.DRAM)
         self.free = v.num_banks * v.total_bytes_free_per_bank       # what the table leaves of the chip's memory
         self.geom = dict(X=X, Y=Y, Z=Z, initY=initY, initZ=initZ, maxR2=maxR2)
         self.pf, self.model_key = pf, key
+        self.c["model_s"] += time.time() - t0
 
     def set_radius(self, maxR2):
         """The projection's radius cut for the calls that follow. It belongs to the pass (the coarse pass cuts the same
