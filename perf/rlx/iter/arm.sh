@@ -11,6 +11,7 @@ TAG=${TAG:?}; EVERY=${EVERY:-400}; NR=${NR:-9}; J=${J:-288}; FROM=${FROM:-$F/run
 here=$(cd "$(dirname "$0")" && pwd); PY=$HOME/fleet/env/bin/python
 say() { echo "$(date -u +%FT%TZ) $TAG $* load1 $(cut -d" " -f1 /proc/loadavg)" >> $S; }
 mkdir -p $I/runs; . $F/win.sh
+exec 9> $I/runs/arm.lock; flock 9   # this row's arms run one at a time (a CPU arm beside a chip arm voids both walls)
 while inwin; do [ -e $HOME/fleet/HANDBACK ] && { say "HANDBACK"; exit 0; }; sleep 30; done
 [ -e $HOME/fleet/HANDBACK ] && { say "HANDBACK"; exit 0; }
 D=$I/st/e$EVERY; mkdir -p $D
