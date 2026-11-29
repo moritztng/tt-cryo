@@ -36,6 +36,7 @@ git checkout -q "$REV"
 # relion5-splat-floor (rlx-lsum, needs relion5-splat-ahead): the deferred splat takes floor() by truncation instead of
 # seven libm calls per pixel (the build has no SSE4.1); the same integers (perf/rlx/lsum/floor_check.cpp, every float
 # below 1e9). SPLAT_FLOOR=0 leaves it out.
+# CXXFLAGS_EXTRA="...": extra compiler flags for all of RELION (rlx-lsum: stock builds with plain -O3, i.e. SSE2).
 # relion5-mpi-block: RELION's own bug, always applied. Without it the final map of a job whose packed sums pass
 # 4 GiB (box 360 at --pad 2) is built from half 1 alone.
 for p in relion5-mpi-block relion5-tt $([ "${CANDIDATES:-1}" = 1 ] && echo relion5-tt-candidates) relion5-coarse-blocking relion5-nonzeroprob relion5-estep-profile relion5-prep relion5-sums-record $([ "${SUMS_SPARSE:-1}" = 1 ] && echo relion5-sums-sparse) $([ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-memory) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-defer) $([ "${SUMS_PREFETCH:-1}" = 1 ] && echo relion5-sums-prefetch) $([ "${PLAN_CACHE:-1}" = 1 ] && echo relion5-plan-cache) $([ "${HOST_THREADS:-1}" = 1 ] && echo relion5-host-threads) $([ "${ARENA:-1}" = 1 ] && echo relion5-particle-arena) $([ "${SUMS_CHIP:-1}" = 1 ] && echo relion5-sums-chip) $([ "${SUMS_ROW:-1}" = 1 ] && echo relion5-sums-row) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && echo relion5-splat-prof) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && [ "${SPLAT_AHEAD:-1}" = 1 ] && echo relion5-splat-ahead) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && [ "${SPLAT_PROF:-1}" = 1 ] && [ "${SPLAT_AHEAD:-1}" = 1 ] && [ "${SPLAT_FLOOR:-1}" = 1 ] && echo relion5-splat-floor); do
@@ -45,5 +46,5 @@ mkdir -p src/acc/tt build
 cp "$HERE"/src_acc_tt/* src/acc/tt/
 cd build
 "$CMAKE" .. -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DALTCPU=ON -DCUDA=OFF \
-  -DTT=ON -DGUI=OFF -DFETCH_WEIGHTS=OFF
+  -DTT=ON -DGUI=OFF -DFETCH_WEIGHTS=OFF ${CXXFLAGS_EXTRA:+"-DCMAKE_CXX_FLAGS=$CXXFLAGS_EXTRA"}
 make -j"${JOBS:-$(( $(nproc) / 4 ))}" refine_mpi
