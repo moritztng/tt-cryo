@@ -36,9 +36,9 @@ TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host th
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
 # TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
-# that phase has taken at the same shapes. A wait on the device keeps one host thread busy for as long as it lasts;
-# a sleep does not, and the cores go to RELION's threads. Default 0.85 (0 turns it off). Below 1 the sleep ends before
-# the chip does unless a phase got faster than it has ever been.
+# that phase has taken at the same shapes (the first run aside: it holds the program build). A wait on the device
+# keeps one host thread busy for as long as it lasts; a sleep does not, and the cores go to RELION's threads. Default
+# 0.85 (0 turns it off). Below 1 the sleep ends before the chip does unless a phase got faster than it has ever been.
 SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
@@ -147,7 +147,7 @@ class Resident:
         self.c = dict(host_s=0.0, dev_s=0.0, proj_s=0.0, refdig_s=0.0, imgdig_s=0.0, prod_s=0.0, read_s=0.0,
                       px_oz_s=0.0, px_comb_s=0.0, pn_oz_s=0.0, pn_comb_s=0.0, p_asm_s=0.0,
                       batches=0, rows=0, rows_padded=0, slept_s=0.0)
-        self.pred = {}          # (phase, shapes) -> its shortest wall so far (TT_RELION_SYNC_SLEEP)
+        self.pred = {}          # (phase, shapes) -> its shortest wall after the first run (TT_RELION_SYNC_SLEEP)
 
     def _mark(self, name, t0, key=None, per=1):
         """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
@@ -155,7 +155,7 @@ class Resident:
         orientations of a batch, a new number every time); the prediction is then the shortest time per unit."""
         if SYNC_SLEEP > 0 and key is not None:
             key = (name,) + tuple(key)
-            d = t0 + SYNC_SLEEP * self.pred.get(key, 0.0) * per - time.time()
+            d = t0 + SYNC_SLEEP * (self.pred.get(key) or 0.0) * per - time.time()
             if d > 0.003:
                 time.sleep(d)
                 self.c["slept_s"] += d
@@ -163,7 +163,9 @@ class Resident:
         t1 = time.time()
         self.c[name] += t1 - t0
         if SYNC_SLEEP > 0 and key is not None:
-            self.pred[key] = min(self.pred.get(key, 1e9), (t1 - t0) / per)
+            # A shape's first run holds its program build, so it predicts nothing: seeded with the build's seconds,
+            # the sleeps after it would overshoot and come down by only 1 - SYNC_SLEEP a batch.
+            self.pred[key] = min(self.pred[key] or 1e9, (t1 - t0) / per) if key in self.pred else None
         return t1
 
     def _sub(self, name, t0):
