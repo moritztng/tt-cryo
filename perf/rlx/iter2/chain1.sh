@@ -11,7 +11,7 @@ cmp() { say "cmp $1 $2 it$3: $($PY $T/perf/rlx/star_cmp.py $I/runs/$1/run_it$3_d
   say "map $1 $2 it$3: $($PY $T/perf/rlx/wide/mapcmp.py $((10#$3)) $I/runs/$1 $I/runs/$2 2>&1 | tr '\n' ' ')"; }
 arm() { local tag=$1 every=$2 max=$3 extra=$4 chips=$5 it=$6
   for try in $(seq 150); do
-    I=$I T=$T TAG=$tag EVERY=$every ${it:+IT=$it} ${chips:+LIST=16,17,18,19,20,21,22,23 K=1} MAX_S=$max RBIN=$B EXTRA="$extra" $T/perf/rlx/iter/arm.sh; rc=$?
+    env I=$I T=$T TAG=$tag EVERY=$every ${it:+IT=$it} ${chips:+LIST=16,17,18,19,20,21,22,23 K=1} MAX_S=$max RBIN=$B EXTRA="$extra" $T/perf/rlx/iter/arm.sh; rc=$?
     [ $rc = 3 ] || break; sleep 120
   done
   say "$tag arm rc=$rc tries $try peer lines: same $(grep -c 'TTPEER.*same' $I/runs/$tag/refine.log) DIFFERS $(grep -c 'TTPEER.*DIFFERS' $I/runs/$tag/refine.log) fallback $(grep -c 'TT_FATAL\|declined: \|TTBridge: .* raised' $I/runs/$tag/refine.log)"
