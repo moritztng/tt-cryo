@@ -74,6 +74,18 @@ inline bool row(const int64_t* a0, const int64_t* a1, const uint32_t* m, const u
     }
     return true;
 }
+
+// Pixel x of row y as pixel() wants it: p[0] its lower corner voxel inside the cube at lo (S = C + 1 a side),
+// p[1..3] the fractions, Q40 rounded to Q24 (a fraction of 2^24 puts the whole pixel on the upper voxel, in the halo).
+inline void place(const int64_t* a0, const int64_t* a1, const int32_t* lo, uint32_t S, int32_t x, int32_t y, uint32_t* p) {
+    uint32_t c[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        const int64_t X = a0[i] * x + a1[i] * y;
+        c[i] = (uint32_t)((int32_t)(X >> 40) - lo[i]);
+        p[1 + i] = (uint32_t)(((X & ((1ll << 40) - 1)) + (1 << 15)) >> 16);
+    }
+    p[0] = (c[2] * S + c[1]) * S + c[0];
+}
 }  // namespace splat_cube
 
 #ifndef SPLAT_CUBE_HOST
