@@ -901,19 +901,23 @@ def diff2_fine(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv,
         return False
 
 
-_WAVG = os.environ.get("TT_RELION_WAVG", "") not in ("", "0")
+# TT_RELION_WAVG=<n>: the wavg sums of iterations whose current image size is at least n run on a chip (1 = every
+# iteration, unset or 0 = none). A request costs the chip ~0.4-0.5 ms per live orientation whatever the image, RELION's
+# loops cost the host by the pixel: at size 258 (late local, 15 orientations a particle) the chip is 5x cheaper, at
+# size 106 (global search, 190 orientations) 8x dearer (results/lsum/arm_w2.txt).
+_WAVG = int(os.environ.get("TT_RELION_WAVG", "") or 0)
 
 
 def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_mv, parts_mv, xa_mv, aa_mv,
                 mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded, padding_factor, imgX, imgY,
                 significant_weight, weight_norm, part_scale, refs_ctf, orientation_num, translation_num, image_size,
                 shells):
-    """RELION's wavg kernel (3D reference, 2D data) for one particle, on a chip (TT_RELION_WAVG=1). RELION keeps only
+    """RELION's wavg kernel (3D reference, 2D data) for one particle, on a chip (TT_RELION_WAVG). RELION keeps only
     the shell sums of the three per-pixel outputs, so that is what the chip returns (Resident.wavg_shells), and they
     are handed back in RELION's per-pixel arrays: a shell's sum sits on the shell's first pixel, the float32 rounding
     of it on the second, zero on the rest, so RELION's own fold over the pixels of a shell reads the float64 sum.
     False (RELION runs its kernel) when off, when no chip of the rank holds the model, or on any failure."""
-    if not _WAVG or _BACKEND in ("nullbase", "null"):
+    if not _WAVG or 2 * (shells - 1) < _WAVG or _BACKEND in ("nullbase", "null"):
         return False
     try:
         import hashlib
