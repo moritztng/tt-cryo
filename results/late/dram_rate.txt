@@ -1,0 +1,12 @@
+# rlx-late lc4: host <-> chip DRAM rates on one chip (chip 20, src d3cb0a25, 2026-11-29T21:37Z-21:38Z; perf/rlx/late/dram_rate_bench.py)
+2026-11-29T21:37:26Z lc4 dram_rate start src d3cb0a25 load1 17.71
+2026-11-29T21:38:30Z lc4 dram_rate rc=0
+{"mb": 5.2, "row_words": 390, "equal": true, "up_mb_s_wall": 2578, "up_mb_s_cpu": 121, "down_mb_s_wall": 2608, "down_mb_s_cpu": 82, "aiclk_min": 1350, "aiclk_med": 1350, "load1": "15.16"}
+{"mb": 67.1, "row_words": 390, "equal": true, "up_mb_s_wall": 1253, "up_mb_s_cpu": 278, "down_mb_s_wall": 746, "down_mb_s_cpu": 745, "aiclk_min": 1350, "aiclk_med": 1350, "load1": "15.16"}
+{"mb": 536.9, "row_words": 390, "equal": true, "up_mb_s_wall": 1210, "up_mb_s_cpu": 1204, "down_mb_s_wall": 738, "down_mb_s_cpu": 735, "aiclk_min": 1350, "aiclk_med": 1350, "load1": "14.58"}
+2026-11-29T21:38:30Z lc4 done
+# Reading (AICLK min 1350 MHz, load1 15; best of three, int32 row-major tensors, rows of 390 words):
+# - Up (ttnn.from_torch): 1.2 GB/s wall at 67 and 537 MB, one core busy at 537 MB (1.2 GB/s of process CPU). Small uploads cost more CPU than their wall (5 MB: 2 ms wall, 43 ms of process CPU across threads), so image rows go up a batch at a time, not a particle at a time.
+# - Down (ttnn.to_torch): 0.74 GB/s, one core.
+# - The splat's images as fp32 (17 orientations x 26,258 pixels x 12 B = 5.4 MB a particle at size 258): 4.5 cpu-ms a particle to upload, against the 15.1 cpu-ms of the host apply and its ~5 of pixel log that the chip splat removes.
+# - The volume back once an iteration: 2.5 GB a chip at 36 B a voxel is 3.4 s a chip on one core before any conversion; the half sphere alone is 52 % of the voxels.
