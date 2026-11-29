@@ -3,8 +3,8 @@
 // each pixel's base-voxel index on the RISC-V from the float bits (floors are small integers, r2 >= 0 compares as uint);
 // gather the 64 B corner brick per pixel; scatter it into 16 corner tiles, zeroing pixels outside the radius and negating
 // the imaginary corners of Friedel-flipped pixels (xp < 0): exact, since lerp(-a, -b, f) == -lerp(a, b, f) in IEEE.
-// NA > 0 (the direct squared difference): orientation o belongs to particle o / ON, and per chunk the particle's NA
-// image pages (sqrt(w), then re, im per translation, already times sqrt(w)) go to compute as well.
+// NA > 0 (the direct squared difference): the seventh word of an orientation's row names its particle, and per chunk
+// that particle's NA image pages (sqrt(w), then re, im per translation, already times sqrt(w)) go to compute as well.
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
@@ -30,8 +30,7 @@ void kernel_main() {
     constexpr int32_t ZS = get_compile_time_arg_val(base + 4);
     constexpr int32_t IY = get_compile_time_arg_val(base + 5);     // -initY
     constexpr int32_t IZ = get_compile_time_arg_val(base + 6);
-    constexpr uint32_t ON = get_compile_time_arg_val(base + 7);
-    constexpr uint32_t NA = get_compile_time_arg_val(base + 8);
+    constexpr uint32_t NA = get_compile_time_arg_val(base + 7);
     constexpr uint32_t cb_v = 0, cb_c = 6, cb_xy = 7, cb_i = 8, cb_stage = 3, cb_rot = 9, cb_flag = 12, cb_a = 13;
     constexpr uint32_t PAGE = 4096, BRICK = 64;
 
@@ -59,6 +58,7 @@ void kernel_main() {
             for (uint32_t k = 0; k < 1024; ++k) c[j * 1024 + k] = v;
         }
         cb_push_back(cb_c, 6);
+        const uint32_t part = NA ? uint32_t(f2i(rot[6])) : 0;
         for (uint32_t ch = 0; ch < NC; ++ch) {
             cb_reserve_back(cb_xy, 2);
             const uint32_t xy = get_write_ptr(cb_xy);
@@ -69,7 +69,7 @@ void kernel_main() {
             if (NA) {
                 cb_reserve_back(cb_a, NA);
                 const uint32_t ap = get_write_ptr(cb_a);
-                const uint32_t a0 = ((o / ON) * NC + ch) * NA;
+                const uint32_t a0 = (part * NC + ch) * NA;
                 for (uint32_t j = 0; j < NA; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
                 noc_async_read_barrier();
                 cb_push_back(cb_a, NA);
