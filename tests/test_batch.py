@@ -556,12 +556,16 @@ def test_a_lone_particle_of_a_local_search_takes_the_direct_form(monkeypatch):
     from tt_relion import relion
     rng = np.random.default_rng(0)
     mv = lambda a: memoryview(a.tobytes())  # noqa: E731
-    item = lambda a: dict(zip(("eul", "lo", "eh"), relion._orient(mv(a), len(a), None)))  # noqa: E731
+    item = lambda a: dict(zip(("eul", "lo", "eh"), relion._orient(mv(a), len(a), None)), tx=np.zeros(9, np.float32))  # noqa: E731
     relion._sets["kept"], relion._sets["new"] = [], []
     own, big = (rng.standard_normal((n, 9)).astype(np.float32) for n in (177, 2000))
     glob = rng.standard_normal((500, 9)).astype(np.float32)
     lone, wide, first = item(own), item(big), item(glob)
     monkeypatch.setattr(relion, "_OWN_FORM", 1500)
+    monkeypatch.setattr(relion, "_OWN_DIRECT", True)
+    assert relion._shared([lone])                           # no chip op that takes own sets: as before
+    monkeypatch.setattr(relion, "_RESIDENT", True)
+    monkeypatch.setattr(relion, "_BACKEND", "ttnn")
     monkeypatch.setattr(relion, "_OWN_DIRECT", False)
     assert relion._shared([lone])                           # without the direct form: as before
     monkeypatch.setattr(relion, "_OWN_DIRECT", True)
