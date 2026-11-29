@@ -42,11 +42,11 @@ rng = np.random.default_rng(0)
 
 
 def pixels(n):
-    """n pixels as uint32 [n, 10]: corner voxel, fx, fy, fz (Q24), real, imag, weight (int64 as lo, hi; up to 46 bits)."""
+    """n pixels as uint32 [n, 10]: corner voxel, fx, fy, fz (Q30), real, imag, weight (int64 as lo, hi; up to 46 bits)."""
     p = np.zeros((n, 10), np.uint32)
     x, y, z = (rng.integers(0, C, n) for _ in range(3))
     p[:, 0] = (z * S + y) * S + x
-    p[:, 1:4] = rng.integers(0, 1 << 24, (n, 3))
+    p[:, 1:4] = rng.integers(0, 1 << 30, (n, 3))
     p[::97, 1:4] = 0                                    # a zero fraction gives the weight 2^31
     v = rng.integers(-(1 << 45), 1 << 45, (n, 3)) >> rng.integers(0, 40, (n, 3))
     p[:, 4::2] = (v & 0xffffffff).astype(np.uint32)
@@ -58,15 +58,15 @@ def reference(p, v, acc=None):
     """The cube of one core in Python integers -> uint32 [S^3 * 9]. acc: sums to add to (returned instead)."""
     words = acc is None
     acc = [0] * (S * S * S * 3) if words else acc
-    one = 1 << 24
+    one = 1 << 30
     for i in range(len(p)):
         fx, fy, fz = (int(t) for t in p[i, 1:4])
         val = [int(t) for t in v[i]]
         for dz in (0, 1):
             for dy in (0, 1):
-                zy = ((fz if dz else one - fz) * (fy if dy else one - fy) + (1 << 16)) >> 17
+                zy = ((fz if dz else one - fz) * (fy if dy else one - fy) + (1 << 28)) >> 29
                 for dx in (0, 1):
-                    gw = (zy * (fx if dx else one - fx) + (1 << 23)) >> 24
+                    gw = (zy * (fx if dx else one - fx) + (1 << 29)) >> 30
                     q = 3 * (int(p[i, 0]) + (dz * S + dy) * S + dx)
                     for k in range(3):
                         acc[q + k] += gw * val[k]
@@ -140,7 +140,7 @@ def reference2(lo, nh, times=1):
         p = np.zeros((len(yi), 10), np.uint32)
         c = (X >> 40) - lo
         p[:, 0] = (c[:, 2] * S + c[:, 1]) * S + c[:, 0]
-        p[:, 1:4] = ((X & ((1 << 40) - 1)) + (1 << 15)) >> 16
+        p[:, 1:4] = ((X & ((1 << 40) - 1)) + (1 << 9)) >> 10
         v = IV[h // 2 % NI, yi, xi].copy()
         if h & 1:
             v[:, 1] = -v[:, 1]
