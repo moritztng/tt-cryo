@@ -27,7 +27,7 @@ export TT_RELION_BATCH=32 TT_RELION_BATCH_ROWS=1024 TT_RELION_BATCH_WAIT_MS=50
 export TT_RELION_OZ_ZIG=1 TT_RELION_SYNC_SLEEP=0.85 TT_RELION_KERNEL_CACHE=1 TT_RELION_PREP=1 TT_RELION_CAND_WINDOW=40
 export TT_RELION_STAGE=1 TT_RELION_OWN_FORM=1500 TT_RELION_TABLE_TURNS=4
 unset TT_RELION_MIN_ORI TT_RELION_SPLAT_DEFER
-LIST=16,17,18,19,20,21,22,23; K=4; J=160; NC=8
+LIST=16,17,18,19,20,21,22,23; K=4; J=${J:-160}; NC=8
 export RLX_CHIPS_PER_RANK=$K RLX_CHIP_LIST=$LIST
 
 run_cell() {    # tag, optimiser to continue from, star that ends the arm, max seconds, lever, cores ("" = all), tree, K=V,K=V for this arm
@@ -67,7 +67,7 @@ ARMS=${ARMS:-"${P}04_1 1;${P}04_0 0;${P}04_0b 0;${P}04_1b 1"}
 IFS=";" read -ra AR <<< "$ARMS"
 for a in "${AR[@]}"; do set -- $a
   for try in $(seq 40); do      # a refused lease (another row is loading with the nodes still closed) ends in under a second: again
-    run_cell $1 $D/run_it0${FROM}_optimiser.star run_it0$((10#$FROM + 2))_data.star 900 $2 "$CORES" ${3:+$G/$3} ${4:-}
+    run_cell $1 $D/run_it0${FROM}_optimiser.star run_it$(printf %03d $((10#$FROM + 2)))_data.star ${MAX_S:-900} $2 "$CORES" ${3:+$G/$3} ${4:-}
     grep -q "^TTB" $G/runs/$1/refine.log 2>/dev/null && break; stop && break; sleep 30; done; done
 R=${REF:-${P}04_0}; case $R in /*) ;; *) R=$G/runs/$R;; esac      # REF: an arm's tag or a run directory
 for a in "${AR[@]}"; do set -- $a; [ $G/runs/$1 = $R ] || cmp $(printf %02d $((10#$FROM + 1))) $R $G/runs/$1; done
