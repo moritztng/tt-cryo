@@ -24,9 +24,17 @@ git checkout -q "$REV"
 # relion5-prep (rlx-prep): particle prep on tables and its own FFT plans; TT_RELION_PREP=0 at run time takes RELION's code.
 # relion5-tt-candidates (rlx-bridge): the coarse pass may hand back candidates instead of the dense matrix (used only
 # with TT_RELION_CAND_WINDOW). relion5-particle-arena: --j may exceed the core count. CANDIDATES=0 / ARENA=0 leave them out.
+# relion5-sums-shared (rlx-wide): in a search without orientation priors the back-projection adds each (particle,
+# orientation) to a row per rotation matrix and splats every row once at the end of the E-step. Left out unless
+# SUMS_SHARED=1 (needs the full default series before it); TT_RELION_SUMS_SHARED=0 turns it off at run time.
+# relion5-ref-cache (rlx-wide): the weighted sums keep the reference projection of each rotation matrix of that grid
+# and every later particle reads it. Left out unless REF_CACHE=1 (needs SUMS_SHARED=1); TT_RELION_REF_CACHE=0 at run time.
+# relion5-sums-z (rlx-wide): both sums kernels make Z = sum over a particle's significant translations of weight x
+# phase once per orientation and apply image, reference and CTF to it once. Left out unless SUMS_Z=1 (needs
+# REF_CACHE=1); TT_RELION_SUMS_Z=0 at run time.
 # relion5-mpi-block: RELION's own bug, always applied. Without it the final map of a job whose packed sums pass
 # 4 GiB (box 360 at --pad 2) is built from half 1 alone.
-for p in relion5-mpi-block relion5-tt $([ "${CANDIDATES:-1}" = 1 ] && echo relion5-tt-candidates) relion5-coarse-blocking relion5-nonzeroprob relion5-estep-profile relion5-prep relion5-sums-record $([ "${SUMS_SPARSE:-1}" = 1 ] && echo relion5-sums-sparse) $([ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-memory) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-defer) $([ "${SUMS_PREFETCH:-1}" = 1 ] && echo relion5-sums-prefetch) $([ "${PLAN_CACHE:-1}" = 1 ] && echo relion5-plan-cache) $([ "${HOST_THREADS:-1}" = 1 ] && echo relion5-host-threads) $([ "${ARENA:-1}" = 1 ] && echo relion5-particle-arena); do
+for p in relion5-mpi-block relion5-tt $([ "${CANDIDATES:-1}" = 1 ] && echo relion5-tt-candidates) relion5-coarse-blocking relion5-nonzeroprob relion5-estep-profile relion5-prep relion5-sums-record $([ "${SUMS_SPARSE:-1}" = 1 ] && echo relion5-sums-sparse) $([ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-memory) $([ "${SUMS_DEFER:-1}" = 1 ] && [ "${SUMS_MEMORY:-1}" = 1 ] && echo relion5-sums-defer) $([ "${SUMS_PREFETCH:-1}" = 1 ] && echo relion5-sums-prefetch) $([ "${PLAN_CACHE:-1}" = 1 ] && echo relion5-plan-cache) $([ "${HOST_THREADS:-1}" = 1 ] && echo relion5-host-threads) $([ "${ARENA:-1}" = 1 ] && echo relion5-particle-arena) $([ "${SUMS_SHARED:-0}" = 1 ] && echo relion5-sums-shared) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && echo relion5-ref-cache) $([ "${SUMS_SHARED:-0}" = 1 ] && [ "${REF_CACHE:-0}" = 1 ] && [ "${SUMS_Z:-0}" = 1 ] && echo relion5-sums-z); do
   git apply "$HERE/$p.patch"
 done
 mkdir -p src/acc/tt build

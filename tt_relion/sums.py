@@ -135,8 +135,9 @@ def post_shells(r, XA, AA, X2):
     return shells, shells.sum(), XA[scaled].sum() / r["part_scale"], AA[scaled].sum() / r["part_scale"] ** 2
 
 
-def backproject(r):
-    """backprojectRef3D of this particle alone into an empty half volume: (real, imag, weight), [voxels] float64."""
+def _back_rows(r):
+    """What a particle hands the splat, before any geometry: (x, y of the kept pixels, euler matrices [O, 9]
+    float32 of its significant orientations, B [O, kept] complex128, F [O, kept] float64)."""
     nx, ny = r["imgX"], r["imgY"]
     pix = np.arange(r["image_size"])
     x, iy = pix % nx, pix // nx
@@ -152,9 +153,13 @@ def backproject(r):
     data_gain = m if r["ctf_premultiplied"] else m * ctf
     B = (w @ _phases(r, x, y)) * (data_gain * N)
     F = w.sum(1)[:, None] * (data_gain * ctf)
+    return x, y, r["eulers"].reshape(-1, 9)[o], B, F
 
+
+def _splat(r, x, y, e, B, F):
+    """Rows B, F along the euler matrices e into an empty half volume: (real, imag, weight), [voxels] float64.
+    A pixel whose weight is not positive adds nothing, as in RELION."""
     f32 = np.float32
-    e = r["eulers"].reshape(-1, 9)[o]
     pf = f32(r["bp_padding_factor"])
     xf, yf = x.astype(f32), y.astype(f32)
     xp = (e[:, 0:1] * xf + e[:, 1:2] * yf) * pf
@@ -183,6 +188,32 @@ def backproject(r):
                 np.add.at(imag, idx, g * B.imag)
                 np.add.at(weight, idx, g * F)
     return real, imag, weight
+
+
+def backproject(r):
+    """backprojectRef3D of this particle alone into an empty half volume: (real, imag, weight), [voxels] float64."""
+    return _splat(r, *_back_rows(r))
+
+
+def backproject_shared(rs):
+    """backprojectRef3D of several particles of one rank, one splat per distinct euler matrix: the splat is linear
+    in the image, and in a global iteration every particle draws its orientations from the same grid, so the rows
+    of one matrix (same bit pattern) are summed over the particles first. A particle's own pixels without positive
+    weight are left out of the row, since RELION skips them. Returns (real, imag, weight) and the number of rows
+    splatted; equal to the sum of backproject(r) over rs up to float64 rounding."""
+    rows = {}
+    for r in rs:
+        x, y, e, B, F = _back_rows(r)
+        live = F > 0
+        for k, b, f in zip(e, np.where(live, B, 0), np.where(live, F, 0)):
+            k = k.tobytes()
+            if k in rows:
+                rows[k][0] += b
+                rows[k][1] += f
+            else:
+                rows[k] = [b, f]
+    e = np.frombuffer(b"".join(rows), np.float32).reshape(-1, 9)
+    return _splat(rs[0], x, y, e, np.array([v[0] for v in rows.values()]), np.array([v[1] for v in rows.values()])), len(rows)
 
 
 def post(r, parts, XA, AA):
