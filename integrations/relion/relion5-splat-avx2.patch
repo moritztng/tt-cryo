@@ -1,0 +1,27 @@
+diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
+index 88a80076..16f27adb 100644
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -113,6 +113,12 @@ void AccBackprojector::splatGive(std::vector<AccSplatPixel> &log)
+ 	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 2 * splat->batch_pixels);
+ }
+ 
++// relion5-splat-avx2 (rlx-lsum): the flush compiled for AVX2 (the build is plain -O3 = SSE2). No fused multiply-add
++// and no reduction in it: each voxel still gets the same product added in the same order.
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC push_options
++#pragma GCC target("avx2")
++#endif
+ // floor() of a volume coordinate as an int (rlx-lsum). RELION is built without -march, so floorf is a call into libm,
+ // seven times per pixel of the deferred splat. Truncate and step down when that went up: the same integer as
+ // (int)floorf(v) for every finite v inside int range, so every term of the splat is the same.
+@@ -258,6 +264,9 @@ void AccBackprojector::splatFlush(bool wait, bool tail)
+ 	splat->slot.notify_all();
+ 	while (tail && splat->flushing) splat->slot.wait(l);         // a read sees every batch applied
+ }
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC pop_options
++#endif
+ #endif
+ 
+ void AccBackprojector::initMdl()
