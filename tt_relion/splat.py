@@ -107,3 +107,78 @@ class Host:
         out = np.zeros(self.sums.size // 3, np.uint64)
         self.lib.splat_cube_flt(self.sums.ctypes.data_as(ctypes.c_void_p), out.ctypes.data_as(ctypes.c_void_p), ctypes.c_uint64(out.size))
         return volume(out.view(np.float64).reshape(len(self.org), -1), self.org, shape, init, self.C)
+
+
+class Chip:
+    """The two programs on a chip (kernels/splat_cube/reader.cpp, MODE 2 and 3), the interface of Host. The volume
+    stays in the chip's DRAM from batch to batch; a batch holds up to `orientations` (fewer cost no rebuild)."""
+
+    def __init__(self, dev, r, pf=2, C=CUBE, orientations=2048):
+        import ttnn
+        from tt_bio import core_split
+
+        from tt_relion.kdir import kernel_dir
+        self.ttnn, self.dev, self.r, self.pf, self.C, self.S, self.O = ttnn, dev, r, pf, C, C + 1, orientations
+        g = dev.compute_with_storage_grid_size()
+        ncores, self.grid, cg1, cg2, _, _ = core_split.split_work_to_cores(g, g.x * g.y, 0)
+        self.cores = [(x, y) for group in (cg1, cg2) for cr in group.ranges()
+                      for x in range(cr.start.x, cr.end.x + 1) for y in range(cr.start.y, cr.end.y + 1)]
+        assert len(self.cores) == ncores
+        self.org = cubes(r, pf, C)
+        tab, self.share, _ = deal(self.org, ncores, C)
+        self.tab = self._put(tab.reshape(1, -1))
+        self.vol = self._put(np.zeros((len(self.org), self.S**3 * 9), np.uint32))
+        self.out = self._put(np.zeros((len(self.org), self.S**3 * 6), np.uint32))
+        self.head, self.norm = self._put(np.zeros((2 * orientations, 20), np.uint32)), self._put(np.zeros((1, orientations * 3), np.uint32))
+        self.src = str(kernel_dir("splat_cube") / "reader.cpp")
+        self.t = (0.0, 0.0)                                 # the last batch's upload and run seconds
+
+    def _put(self, a):
+        import torch
+        ttnn = self.ttnn
+        return ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(a).view(np.int32)), dtype=ttnn.int32,
+                               layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+
+    def _run(self, mode, nh, second):
+        ttnn = self.ttnn
+        rt = ttnn.RuntimeArgs()
+        for (x, y), (first, n) in zip(self.cores, self.share):
+            rt[x][y] = [first, n, nh]
+        io = [self.vol, second, self.head, self.norm, self.tab]
+        ob = int(self.tab.shape[-1]) * 4
+        args = sum((list(ttnn.TensorAccessorArgs(t).get_compile_time_args()) for t in io), [])
+        k = ttnn.KernelDescriptor(kernel_source=self.src, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=self.grid,
+                                  compile_time_args=args + [self.S, 8, mode, self.r, self.O * 12, ob], runtime_args=rt,
+                                  common_runtime_args=[t.buffer_address() for t in io], config=ttnn.ReaderConfigDescriptor())
+
+        def cb(i, page):
+            fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=page)
+            return ttnn.CBDescriptor(total_size=page, core_ranges=self.grid, format_descriptors=[fmt])
+
+        cbs = [cb(0, self.S**3 * 36), cb(1, (self.r + 1) * 12 + 64), cb(2, 80), cb(3, self.O * 12), cb(4, ob)]
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
+        ttnn.synchronize_device(self.dev)
+
+    def batch(self, eul, rows):
+        """eul [n, 9] fp32, rows fp32 [n, 2 r + 1, r + 1, 3] (y = -r..r; real, imag, weight), n <= orientations."""
+        import time
+        n, R, W = len(eul), 2 * self.r + 1, self.r + 1
+        assert n <= self.O and np.shape(rows) == (n, R, W, 3)
+        t0 = time.perf_counter()
+        hdr, nrm = np.zeros((2 * self.O, 20), np.uint32), np.zeros((1, self.O * 3), np.uint32)
+        hdr[:2 * n], nrm[0, :3 * n] = (a.reshape(b) for a, b in zip(planes(eul, self.pf, np.arange(n) * R), ((2 * n, 20), (3 * n,))))
+        img = np.zeros((self.O * R, W * 3), np.float32)
+        img[:n * R] = np.asarray(rows, np.float32).reshape(n * R, W * 3)
+        self.head, self.norm, img = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
+        t1 = time.perf_counter()
+        self._run(2, 2 * n, img)
+        self.t = (t1 - t0, time.perf_counter() - t1)
+
+    def words(self):
+        """The integer sums as they are on the chip, uint32 [cubes, S^3 * 9] (Host.sums)."""
+        return np.ascontiguousarray(self.ttnn.to_torch(self.vol).numpy()).view(np.uint32).reshape(len(self.org), -1)
+
+    def read(self, shape, init):
+        self._run(3, 0, self.out)
+        f = np.ascontiguousarray(self.ttnn.to_torch(self.out).numpy()).view(np.float64).reshape(len(self.org), -1)
+        return volume(f, self.org, shape, init, self.C)
