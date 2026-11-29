@@ -550,3 +550,33 @@ def test_own_form_auto_gate(monkeypatch):
     assert relion._use_own(mk([900] + [10] * 29), same=False) and relion._use_own(mk([10]), same=False)
     assert not relion._use_own(mk([180] * 30), same=True)
 
+
+def test_a_lone_particle_of_a_local_search_takes_the_direct_form(monkeypatch):
+    """A batch of one is a shared set only if a second particle has brought the same set; else it is its own."""
+    from tt_relion import relion
+    rng = np.random.default_rng(0)
+    mv = lambda a: memoryview(a.tobytes())  # noqa: E731
+    item = lambda a: dict(zip(("eul", "lo", "eh"), relion._orient(mv(a), len(a), None)), tx=np.zeros(9, np.float32))  # noqa: E731
+    relion._sets["kept"], relion._sets["new"] = [], []
+    own, big = (rng.standard_normal((n, 9)).astype(np.float32) for n in (177, 2000))
+    glob = rng.standard_normal((500, 9)).astype(np.float32)
+    lone, wide, first = item(own), item(big), item(glob)
+    monkeypatch.setattr(relion, "_OWN_FORM", 1500)
+    monkeypatch.setattr(relion, "_OWN_DIRECT", True)
+    assert relion._shared([lone])                           # no chip op that takes own sets: as before
+    monkeypatch.setattr(relion, "_RESIDENT", True)
+    monkeypatch.setattr(relion, "_BACKEND", "ttnn")
+    monkeypatch.setattr(relion, "_OWN_DIRECT", False)
+    assert relion._shared([lone])                           # without the direct form: as before
+    monkeypatch.setattr(relion, "_OWN_DIRECT", True)
+    assert not relion._shared([lone])                       # its set came once: a local search's
+    assert not relion._shared([first])                      # so far the same holds for the first of a global pass
+    assert relion._shared([wide])                           # wider than a direct program has run: stays shared
+    second = item(glob.copy())                              # a second particle brings the set: the iteration's
+    assert second["eul"] is first["eul"] and relion._shared([first]) and relion._shared([second])
+    assert relion._shared([first, second]) and not relion._shared([lone, first])
+    for k in range(40):                                     # the sets of other lone particles do not push it out
+        assert not relion._shared([item(rng.standard_normal((177, 9)).astype(np.float32))])
+    assert relion._shared([second])
+    monkeypatch.setattr(relion, "_OWN_FORM", 0)
+    assert relion._shared([lone])
