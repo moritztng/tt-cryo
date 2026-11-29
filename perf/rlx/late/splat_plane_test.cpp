@@ -1,5 +1,5 @@
-// rlx-late: the whole per-cube body on the host. Every cube rasterises every plane with the kernel's row(), places
-// the pixels with place() and adds them with pixel() (96-bit sums, halo on the upper faces); the cubes laid back
+// rlx-late: the whole per-cube body on the host. Every cube runs the kernel's plane() over every half plane's
+// header (row, place, pixel; 96-bit sums, halo on the upper faces; image rows read from a store); the cubes laid back
 // into one volume must equal, word for word, a direct splat of every pixel in 128-bit integers.
 //   g++ -O2 -std=c++17 splat_plane_test.cpp -o splat_plane_test && ./splat_plane_test [orientations=6] [size=64] [C=16]
 #include <cmath>
@@ -63,6 +63,26 @@ int main(int argc, char **argv) {
             for (int k = 0; k < 3; k++) ref[at + k] += (i128)w * v[k];
         }
     }
+    // what the kernel is given: 20 words a half plane, and the image rows of every orientation (6 words a pixel)
+    int W = r + 1, rows = 2 * r + 1;
+    std::vector<uint32_t> hdr(planes.size() * 20), pix((size_t)NO * rows * W * 6, 0u);
+    for (int p = 0; p < (int)planes.size(); p++) {
+        uint32_t *h = &hdr[p * 20];
+        for (int i = 0; i < 3; i++) {
+            h[2 * i] = (uint32_t)planes[p].a0[i]; h[2 * i + 1] = (uint32_t)(planes[p].a0[i] >> 32);
+            h[2 * i + 6] = (uint32_t)planes[p].a1[i]; h[2 * i + 7] = (uint32_t)(planes[p].a1[i] >> 32);
+            h[12 + i] = planes[p].m[i]; h[15 + i] = planes[p].e[i];
+        }
+        h[18] = planes[p].strict; h[19] = (uint32_t)(p / 2 * rows);
+    }
+    for (int o = 0; o < NO; o++) for (int y = -r; y <= r; y++) for (int x = 0; x <= xmax[y + r]; x++) {
+        i64 v[3]; value(o, x, y, false, v);
+        uint32_t *q = &pix[(((size_t)o * rows + (y + r)) * W + x) * 6];
+        for (int k = 0; k < 3; k++) { q[2 * k] = (uint32_t)v[k]; q[2 * k + 1] = (uint32_t)(v[k] >> 32); }
+    }
+    std::vector<int32_t> xm(r + 1);
+    splat_cube::circle(r, xm.data());
+    for (int y = 0; y <= r; y++) if (xm[y] != xmax[y + r]) { printf("circle differs at y %d\n", y); return 1; }
     // the cubes
     std::vector<i128> vol(ref.size(), 0);
     std::vector<uint32_t> cube((size_t)S * S * S * 9);
@@ -70,18 +90,9 @@ int main(int argc, char **argv) {
     for (int cx = 0; cx < nx; cx++) for (int cy = 0; cy < nyz; cy++) for (int cz = 0; cz < nyz; cz++) {
         std::fill(cube.begin(), cube.end(), 0u);
         int32_t lo[3] = {cx * C, cy * C - off, cz * C - off};
-        for (int p = 0; p < (int)planes.size(); p++) for (int y = -r; y <= r; y++) {
-            const Plane &P = planes[p];
-            int32_t x0, x1;
-            if (!splat_cube::row(P.a0, P.a1, P.m, P.e, P.strict, lo, C, y, xmax[y + r], x0, x1)) continue;
-            for (int32_t x = x0; x <= x1; x++) {
-                uint32_t px[10]; i64 v[3];
-                splat_cube::place(P.a0, P.a1, lo, S, x, y, px);
-                value(p / 2, x, y, P.strict, v);
-                for (int k = 0; k < 3; k++) { px[4 + 2 * k] = (uint32_t)v[k]; px[5 + 2 * k] = (uint32_t)(v[k] >> 32); }
-                splat_cube::pixel(cube.data(), px, S); kpix++;
-            }
-        }
+        for (int p = 0; p < (int)planes.size(); p++)
+            kpix += splat_cube::plane(cube.data(), &hdr[p * 20], lo, S, r, xm.data(),
+                                      [&](uint32_t page, uint32_t x0, uint32_t) { return &pix[((size_t)page * W + x0) * 6]; });
         for (int z = 0; z < S; z++) for (int y = 0; y < S; y++) for (int x = 0; x < S; x++) for (int k = 0; k < 3; k++) {
             const uint32_t *w = &cube[(((size_t)z * S + y) * S + x) * 9 + 3 * k];
             i128 t = (i128)(((unsigned __int128)w[2] << 64) | ((unsigned __int128)w[1] << 32) | w[0]);
