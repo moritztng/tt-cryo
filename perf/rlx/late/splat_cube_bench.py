@@ -110,10 +110,10 @@ for o in range(NO):
             HDR[h, 12 + i], HDR[h, 15 + i] = min(2**32 - 1, math.floor(fr * 2.0**32)), 32 - ex
         HDR[h, 18], HDR[h, 19] = sign < 0, o % NI * ROWS
     NRM[0, 3 * o:3 * o + 3] = np.round(np.cross(u, w) * 2.0**30).astype(np.int64) & 0xffffffff
-IV = rng.integers(-(1 << 45), 1 << 45, (NI, ROWS, W, 3)) >> rng.integers(0, 40, (NI, ROWS, W, 3))
-IMG = np.zeros((NI, ROWS, W, 6), np.uint32)
-IMG[..., 0::2] = (IV & 0xffffffff).astype(np.uint32)
-IMG[..., 1::2] = ((IV >> 32) & 0xffffffff).astype(np.uint32)
+IMG = (rng.normal(size=(NI, ROWS, W, 3)) * 2.0 ** rng.integers(-30, 21, (NI, ROWS, W, 3))).astype(np.float32)    # as the host sends them
+IMG[:, ::7, ::5] = 0
+IV = IMG.astype(np.float64) * 2.0**24                               # what the core makes of them: units of 2^-24,
+IV = (np.sign(IV) * np.floor(np.abs(IV) + 0.5)).astype(np.int64)     # nearest, ties away from zero
 NC = 2 * R // C + 1                                     # cubes along x; y and z have 2 NC, origin in the middle
 cand = np.array([(cx, cy, cz) for cx in range(NC) for cy in range(-NC, NC) for cz in range(-NC, NC)
                  if (cx + .5) ** 2 + (cy + .5) ** 2 + (cz + .5) ** 2 < (2 * R / C) ** 2])
@@ -163,7 +163,7 @@ def counts(nh):
     return npx, npl
 
 
-HEAD, IMGT, NORM = put(HDR), put(IMG.reshape(NI * ROWS, W * 6)), put(NRM)
+HEAD, IMGT, NORM = put(HDR), put(IMG.view(np.uint32).reshape(NI * ROWS, W * 3)), put(NRM)
 FAR = [30000] * 3                                       # a cube no plane's disc reaches; one plane in ~2,000 passes near it
 
 
@@ -188,7 +188,7 @@ def run(nr, mode, far=False):
                               common_runtime_args=[CUBE.buffer_address(), pix.buffer_address(), HEAD.buffer_address(), NORM.buffer_address()],
                               config=ttnn.ReaderConfigDescriptor())
     t0 = time.perf_counter()
-    ttnn.generic_op([CUBE, pix, HEAD, NORM], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb(0, CW * 4), cb(1, max(PW * 4, W * 24 + 64)), cb(2, 80), cb(3, NO * 12)]))
+    ttnn.generic_op([CUBE, pix, HEAD, NORM], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb(0, CW * 4), cb(1, max(PW * 4, W * 12 + 64)), cb(2, 80), cb(3, NO * 12)]))
     ttnn.synchronize_device(dev)
     return time.perf_counter() - t0
 
