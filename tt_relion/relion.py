@@ -381,16 +381,17 @@ class _Server:
                     self.turn.notify_all()
         return out
 
-    def wavg(self, model_key, maxR2, eul, x, y, ires, xr, xi, g, tx, ty, w, shells):
-        """One particle's wavg sums as shell sums from this chip (device_server "wavg"): float64 [3, shells]
-        (parts, XA, AA), or None when the chip does not hold the model. w float64 [O, T], normalised and 0 where not
-        significant. The request goes alone: it waits for the staged replies before it and holds the lock until its
+    def wavg(self, model_key, maxR2, x, y, ires, shells, items):
+        """The wavg sums of N particles of one pixel grid as shell sums from this chip (device_server "wavg"):
+        float64 [N, 3, shells] (parts, XA, AA), or None when the chip does not hold the model. items: per particle
+        (eul [O, 9], xr, xi, g [P], tx, ty [T], w float64 [O, T] normalised and 0 where not significant); layout in
+        wavg_wire. The request goes alone: it waits for the staged replies before it and holds the lock until its
         own is read."""
         from multiprocessing import resource_tracker, shared_memory
-        O, T, P = eul.shape[0], tx.size, x.size
-        n64 = O * T + 3 * shells
-        parts = [eul, x, y, ires, xr, xi, g, tx, ty]
-        need = 8 * n64 + 4 * sum(a.size for a in parts)
+        from tt_relion import wavg_wire
+        on, nt = [int(it[0].shape[0]) for it in items], [int(it[4].size) for it in items]
+        nw, n64, n32 = wavg_wire.words(x.size, shells, on, nt)
+        need = 4 * n32
         with self.lock:
             with self.turn:
                 while self.got != self.sent:
@@ -403,20 +404,16 @@ class _Server:
                     shm.close()
                 shm = self.wshm = shared_memory.SharedMemory(create=True, size=need + need // 2)
                 resource_tracker.unregister(shm._name, "shared_memory")
-            buf = np.ndarray((need // 4,), np.float32, shm.buf)
-            buf[:2 * O * T].view(np.float64)[:] = w.reshape(-1)
-            o = 2 * n64
-            for a in parts:
-                buf[o:o + a.size] = a.reshape(-1)
-                o += a.size
-            req = {"op": "wavg", "shm": shm.name, "staged": 1, "dims": [O, T, P, shells], "model_key": model_key,
-                   "maxR2": maxR2}
+            buf = np.ndarray((n32,), np.float32, shm.buf)
+            wavg_wire.pack(buf, x, y, ires, shells, items)
+            req = {"op": "wavg", "shm": shm.name, "staged": 1, "dims": [int(x.size), shells], "on": on, "nt": nt,
+                   "model_key": model_key, "maxR2": maxR2}
             if drop:
                 req["drop"] = drop
             self.p.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
             self.p.stdin.flush()
             ans = self.p.stdout.readline().split()
-            out = buf[2 * O * T:2 * n64].view(np.float64).reshape(3, shells).copy() if ans[:1] == ["ok"] else None
+            out = buf[2 * nw:2 * n64].view(np.float64).reshape(len(items), 3, shells).copy() if ans[:1] == ["ok"] else None
             del buf
             if ans[:1] not in (["ok"], ["no"]):
                 raise RuntimeError("device server died, rc=%s" % self.p.poll())
@@ -933,14 +930,12 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
         y = np.where((iy > maxR) & (iy >= imgY - maxR), iy - imgY, iy)
         f32 = np.float32
         g = np.frombuffer(ctf_mv, dtype=f32) if refs_ctf else np.full(P, part_scale, f32)
-        s = _server()
-        try:
-            got = s.wavg(hashlib.sha256(repr(_model_key(mdl_mv)).encode()).hexdigest(), maxR2_padded,
-                         np.frombuffer(eul_mv, dtype=f32).reshape(O, 9)[o], x.astype(f32), y.astype(f32), ires.astype(f32),
-                         np.frombuffer(re_mv, dtype=f32), np.frombuffer(im_mv, dtype=f32), g,
-                         np.frombuffer(tx_mv, dtype=f32)[t], np.frombuffer(ty_mv, dtype=f32)[t], w[o][:, t], shells)
-        finally:
-            _done(s)
+        mkey = hashlib.sha256(repr(_model_key(mdl_mv)).encode()).hexdigest()
+        got = _wavg_join((mkey, maxR2_padded, P, shells, imgX, imgY, maxR, hash(ires.tobytes())), x.astype(f32),
+                         y.astype(f32), ires.astype(f32), shells,
+                         (np.frombuffer(eul_mv, dtype=f32).reshape(O, 9)[o], np.frombuffer(re_mv, dtype=f32),
+                          np.frombuffer(im_mv, dtype=f32), g, np.frombuffer(tx_mv, dtype=f32)[t],
+                          np.frombuffer(ty_mv, dtype=f32)[t], w[o][:, t]))
         if got is None:
             _stats["wavg_declined"] = _stats.get("wavg_declined", 0) + 1
             return False
@@ -977,6 +972,58 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
 
 
 _wavg_slots = {}
+_WAVG_BATCH = int(os.environ.get("TT_RELION_WAVG_BATCH", "32"))            # particles that close a chip wavg request
+_WAVG_WAIT = float(os.environ.get("TT_RELION_WAVG_WAIT_MS", "100")) / 1e3   # or this long after its first particle
+_wq = {}             # group (model, radius, pixel grid) -> the particles waiting for a request: [item, reply, event, error]
+_wlead = set()       # the groups whose request is being gathered by a thread
+_wcv = threading.Condition(threading.Lock())
+
+
+def _wavg_join(group, x, y, ires, shells, item):
+    """One particle's chip wavg, sent with the other particles of its group that arrive within _WAVG_WAIT (at most
+    about _WAVG_BATCH): the first thread gathers and sends for all, the others wait for it. One request per
+    particle drained the chip's staged replies 6,400 times an iteration and quadrupled the E step (lw1); a
+    particle's sums do not depend on its company (every row is that particle's own). Returns float64 [3, shells],
+    or None when the chip does not hold the model."""
+    me = [item, None, threading.Event(), None]
+    mine = None
+    with _wcv:
+        q = _wq.setdefault(group, [])
+        q.append(me)
+        if group not in _wlead:
+            _wlead.add(group)
+            end = time.time() + _WAVG_WAIT
+            while len(q) < _WAVG_BATCH:
+                left = end - time.time()
+                if left <= 0:
+                    break
+                _wcv.wait(left)
+            mine = q[:]
+            del q[:]
+            _wlead.discard(group)
+        elif len(q) >= _WAVG_BATCH:
+            _wcv.notify_all()
+    if mine is None:
+        me[2].wait()
+    else:
+        try:
+            s = _server()
+            try:
+                got = s.wavg(group[0], group[1], x, y, ires, shells, [m[0] for m in mine])
+            finally:
+                _done(s)
+            for k, m in enumerate(mine):
+                m[1] = None if got is None else got[k]
+            _stats["wavg_requests"] = _stats.get("wavg_requests", 0) + 1
+        except Exception as exc:                                 # every waiter declines with the leader
+            for m in mine:
+                m[3] = exc
+        finally:
+            for m in mine:
+                m[2].set()
+    if me[3] is not None:
+        raise me[3]
+    return me[1]
 
 
 def stats():

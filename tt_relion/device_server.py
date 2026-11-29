@@ -85,27 +85,26 @@ def main():
                 s_.close()
         shm = segs[name]
         if req.get("op") == "wavg":
-            # RELION's wavg sums of one particle as shell sums (Resident.wavg_shells). The segment: float64 w [O, T]
+            # RELION's wavg sums of N particles as shell sums (Resident.wavg_shells). The segment (wavg_wire): float64 w [O, T]
             # (normalised, 0 where not significant) and out [3, shells] (parts, XA, AA), then float32 eul [O, 9],
             # x, y, shell of each pixel, image re, im, g (what multiplies the projection) [P] each, tx, ty [T].
             # "no" when this chip does not hold the model: the caller runs RELION's kernel.
-            O, T, P, shells = req["dims"]
+            from tt_relion import wavg_wire
+            P, shells = req["dims"]
+            on, nt = req["on"], req["nt"]
             if res is None or res.model_key != req["model_key"]:
                 reply.write("no\n")
                 continue
-            n64 = O * T + 3 * shells
-            sizes = [2 * n64, 9 * O, P, P, P, P, P, P, T, T]
-            buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
-            d, eul, x, y, ires, xr, xi, g, tx, ty = np.split(buf, np.cumsum(sizes)[:-1])
-            d = d.view(np.float64)
+            buf = np.ndarray((wavg_wire.words(P, shells, on, nt)[2],), np.float32, shm.buf)
+            x, y, ires, eul, w, xr, xi, g, tx, ty, d = wavg_wire.unpack(buf, P, shells, on, nt)
             res.set_radius(req["maxR2"])
             import zlib
             ir = ires.astype(np.int64)
             key = (P, shells, zlib.crc32(ires.tobytes()), zlib.crc32(x.tobytes() + y.tobytes()))
             t1 = time.time()
-            got = res.wavg_shells(key, x, y, ir, shells, eul.reshape(O, 9), np.array([O]), [d[:O * T].reshape(O, T).copy()],
-                                  xr.reshape(1, P), xi.reshape(1, P), g.reshape(1, P), [tx.astype(np.float64)], [ty.astype(np.float64)])
-            d[O * T:] = np.concatenate(got[0])
+            got = res.wavg_shells(key, x, y, ir, shells, eul, np.array(on), w, xr, xi, g, tx, ty)
+            d[:] = np.concatenate([np.concatenate(v) for v in got])
+            O, T = sum(on), len(on)       # logged below: orientations and particles of the request
             del d, eul, x, y, ires, xr, xi, g, tx, ty, buf
             wavg_n, wavg_s = wavg_n + 1, wavg_s + time.time() - t1
             mm += time.time() - t1        # the chip is busy with it: counted in busy_s
