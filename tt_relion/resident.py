@@ -174,7 +174,7 @@ class Resident:
         self.tab = None
         self.pixsets = {}       # key -> (pixel coordinates on the chip, P, NC)
         self.phase = {}         # key -> the same coordinates in the chip's K order, for _shift
-        self.pages = {}         # (key, pages per chunk) -> the coordinates once per image page, for _direct_pages
+        self.pages = {}         # key -> the coordinates once per image page, for _direct_pages
         self.lanes = {}         # key -> wavg_shells' pixel layout (host side)
         self.model_key = self.ref_key = None
         self.refs = []          # per orientation chunk: dict(O, B, B2) before the first batch, digits after
@@ -528,20 +528,22 @@ class Resident:
         _free(cu, sv)
         return A
 
-    def _direct_pages(self, G, T, ids, r0, s0, tx, ty, x, y):
-        """proj_rot's image pages of particles ids at translations s0 .. s0 + T, made on the chip: no translated row
-        passes through the host. G [N, NC, 3, 1024] = g, g re X, g im X per chunk.
+    def _direct_pages(self, G, n, ids, r0, s0, tx, ty, x, y):
+        """proj_rot's image pages of particles ids at translations s0 .. s0 + T_MAX, made on the chip: no translated
+        row passes through the host. G [N, NC, 3, 1024] = g, g re X, g im X per chunk.
 
-        A page is 1,024 fp32 and so is a tile: the tensor is [n, NC, 32, 32 (2 T + 1)] in tiles, whose tile
-        (n, chunk, a) is the kernel's page (n NC + chunk)(2 T + 1) + a. Page a = 0 is g (th = 0 there), then
-        re, im of each translation: cos(th) (g re X, g im X) + sin(th) (-g im X, g re X) as in _shift. A particle
-        with fewer translations gets th = 0 for the rest, pages nobody reads."""
-        n, NA, NC = len(ids), 2 * T + 1, self.NC
-        if (self.pkey, NA) not in self.pages:
+        A page is 1,024 fp32 and so is a tile: the tensor is [n, NC, 32, 32 NA] in tiles, NA = 2 T_MAX + 1, whose tile
+        (particle, chunk, a) is the kernel's page (particle NC + chunk) NA + a. Page a = 0 is g (th = 0 there), then
+        re, im of each translation: cos(th) (g re X, g im X) + sin(th) (-g im X, g re X) as in _shift. The shape is
+        the same for every program of a pixel set and n (the caller rounds the particles up): a new shape costs
+        every op here a program, 0.8 s together. Translations and particles past the real ones get th = 0 and
+        g = 0, pages nobody reads."""
+        T, NA, NC = T_MAX, 2 * T_MAX + 1, self.NC
+        if self.pkey not in self.pages:
             xy = np.zeros((2, NC * 1024), np.float32)
             xy[0, :self.P], xy[1, :self.P] = x, y
-            self.pages[self.pkey, NA] = [self._put(_wide(np.repeat(v.reshape(1, NC, 1, 1024), NA, 2))) for v in xy]
-        t_x, t_y = self.pages[self.pkey, NA]
+            self.pages[self.pkey] = [self._put(_wide(np.repeat(v.reshape(1, NC, 1, 1024), NA, 2))) for v in xy]
+        t_x, t_y = self.pages[self.pkey]
         cx, cy = np.zeros((2, n, T))
         for j, i in enumerate(ids):
             k = min(int(r0[i + 1] - r0[i]) - s0, T)
@@ -556,7 +558,9 @@ class Resident:
             r = ttnn.add(px, py)
             _free(ta, tb, px, py)
             return r
-        g, re, im = (G[ids][:, :, k:k + 1] for k in range(3))
+        Gn = np.zeros((n,) + G.shape[1:], np.float32)
+        Gn[:len(ids)] = G[ids]
+        g, re, im = (Gn[:, :, k:k + 1] for k in range(3))
 
         def pages(head, pair):                  # head, then the pair T times
             parts = self._put(_wide(head)), _rep(self._put(_wide(np.concatenate(pair, 2))), T, 3)
@@ -740,7 +744,7 @@ class Resident:
         for s0 in range(0, int(nt.max()), T_MAX):       # translations s0 .. s0 + T of the particles that have them
             sel = np.flatnonzero(nt > s0)
             T = min(int(nt[sel].max()) - s0, T_MAX)
-            page = self.NC * (2 * T + 1) * 4096         # a particle's image tiles
+            page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096                  # a particle's image tiles
             qmax = max(1, min(self.free // (16 if chip else 2), 1 << 28) // page)     # on the chip: 7 tensors of it at once
             for p0 in range(0, len(sel), qmax):
                 ids = sel[p0:p0 + qmax]
@@ -756,7 +760,7 @@ class Resident:
                         img[j, :, 1:1 + 2 * len(a)] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), 1024)
                 t0 = self._mark("host_s", t0)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
-                t_img = (self._direct_pages(G, T, ids, r0, s0, tx, ty, x, y) if chip
+                t_img = (self._direct_pages(G, min(-(-len(ids) // 8) * 8, qmax), ids, r0, s0, tx, ty, x, y) if chip
                          else self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT))
                 t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD))
