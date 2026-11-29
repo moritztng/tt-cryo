@@ -632,9 +632,10 @@ class Resident:
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
         e0 = np.r_[0, np.cumsum(on)]
         nt = np.array([len(t) + 1 for t in tx])             # the particle's translations and the zero image
-        X = (xr.astype(np.float64) + 1j * xi)[:, pix]
+        Xr, Xi = np.asarray(xr, np.float64)[:, pix], np.asarray(xi, np.float64)[:, pix]
         xs, ys = x[pix].astype(np.float64), y[pix].astype(np.float64)
-        lanes = [np.empty((on[i], nt[i], shells)) for i in range(N)]
+        # per particle two lane vectors, weighted on the host in float64: sum_ot w lanes(o, t) and sum_o sw_o lanes(o, zero)
+        Lp, La = np.zeros((N, 1024)), np.zeros((N, 1024))
         for s0 in range(0, int(nt.max()), T_MAX):
             sel = np.flatnonzero(nt > s0)
             T = min(int(nt[sel].max()) - s0, T_MAX)
@@ -649,24 +650,32 @@ class Resident:
                 flat = np.zeros((len(ids), 2 * T + 1, NC * 1024), np.float32)       # per particle: g, then re, im per image
                 for j, i in enumerate(ids):
                     flat[j, 0, slot] = g[i][pix]
-                    for u, t in enumerate(range(s0, min(s0 + T, nt[i] - 1))):       # the zero image stays zero
-                        a = np.exp(1j * (tx[i][t] * xs + ty[i][t] * ys)) * X[i]
-                        flat[j, 1 + 2 * u, slot], flat[j, 2 + 2 * u, slot] = a.real, a.imag
+                    n = min(s0 + T, nt[i] - 1) - s0                                  # the zero image stays zero
+                    if n > 0:
+                        ph = np.asarray(tx[i][s0:s0 + n])[:, None] * xs + np.asarray(ty[i][s0:s0 + n])[:, None] * ys
+                        c, sn = np.cos(ph), np.sin(ph)
+                        flat[j, 1:1 + 2 * n:2][:, slot] = c * Xr[i] - sn * Xi[i]
+                        flat[j, 2:2 + 2 * n:2][:, slot] = c * Xi[i] + sn * Xr[i]
                 img = flat.reshape(len(ids), 2 * T + 1, NC, 1024).transpose(0, 2, 1, 3)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
                 t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
                 D = proj_rot(self.tab, t_pix, t_rot, self.geom, img=t_img, T=T)
-                v = ttnn.to_torch(D).double().numpy().reshape(len(oi), T, 1024) @ fold      # [O, T, shells]
+                v = ttnn.to_torch(D).numpy().reshape(len(oi), T, 1024)
                 for t in (D, t_img, t_rot):
                     ttnn.deallocate(t)
                 for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):
-                    n = min(int(nt[i]) - s0, T)
-                    lanes[i][:, s0:s0 + n] = vi[:, :n]
+                    n = min(int(nt[i]) - s0, T)                                      # this group's images of the particle
+                    last = s0 + n == nt[i]                                           # its last one is the zero image
+                    k = n - 1 if last else n
+                    if k > 0:
+                        Lp[i] += np.einsum("ot,otl->l", w[i][:, s0:s0 + k], vi[:, :k].astype(np.float64))
+                    if last:
+                        La[i] += w[i].sum(1) @ vi[:, n - 1].astype(np.float64)
+        shell = ires[pix]
         out = []
         for i in range(N):
-            parts = np.einsum("ot,ots->s", w[i], lanes[i][:, :-1])
-            AA = w[i].sum(1) @ lanes[i][:, -1]
-            X2 = (np.abs(X[i]) ** 2) @ fold[slot % 1024] * w[i].sum()
+            parts, AA = Lp[i] @ fold, La[i] @ fold
+            X2 = np.bincount(shell, Xr[i] * Xr[i] + Xi[i] * Xi[i], shells) * w[i].sum()
             out.append((parts, (AA + X2 - parts) / 2, AA))
         return out
 
