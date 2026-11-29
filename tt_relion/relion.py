@@ -926,32 +926,33 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
                 a[:] = 0
             return True
         t = np.flatnonzero(w[o].any(0))
-        p = np.arange(P)
-        x, iy = p % imgX, p // imgX
-        y = np.where((iy > maxR) & (iy >= imgY - maxR), iy - imgY, iy)
         f32 = np.float32
+        key = (P, shells, imgX, imgY, maxR, hash(ires.tobytes()))
+        with _lock:
+            grid = _wavg_grid.get(key)
+        if grid is None:                                         # per pixel grid, not per particle: 0.8 ms of numpy
+            p = np.arange(P)
+            x, iy = p % imgX, p // imgX
+            y = np.where((iy > maxR) & (iy >= imgY - maxR), iy - imgY, iy)
+            pix = np.flatnonzero(ires > -1)
+            first = np.full(shells, -1)
+            first[ires[pix][::-1]] = pix[::-1]
+            second = np.full(shells, -1)
+            rest = pix[first[ires[pix]] != pix]
+            second[ires[rest][::-1]] = rest[::-1]
+            grid = (x.astype(f32), y.astype(f32), ires.astype(f32), first, second)
+            with _lock:
+                _wavg_grid[key] = grid
+        x, y, iresf, first, second = grid
         g = np.frombuffer(ctf_mv, dtype=f32) if refs_ctf else np.full(P, part_scale, f32)
         mkey = hashlib.sha256(repr(_model_key(mdl_mv)).encode()).hexdigest()
-        got = _wavg_join((mkey, maxR2_padded, P, shells, imgX, imgY, maxR, hash(ires.tobytes())), x.astype(f32),
-                         y.astype(f32), ires.astype(f32), shells,
+        got = _wavg_join((mkey, maxR2_padded) + key, x, y, iresf, shells,
                          (np.frombuffer(eul_mv, dtype=f32).reshape(O, 9)[o], np.frombuffer(re_mv, dtype=f32),
                           np.frombuffer(im_mv, dtype=f32), g, np.frombuffer(tx_mv, dtype=f32)[t],
                           np.frombuffer(ty_mv, dtype=f32)[t], w[o][:, t]))
         if got is None:
             _stats["wavg_declined"] = _stats.get("wavg_declined", 0) + 1
             return False
-        key = (P, shells, hash(ires.tobytes()))
-        with _lock:
-            slots = _wavg_slots.get(key)
-            if slots is None:
-                pix = np.flatnonzero(ires > -1)
-                first = np.full(shells, -1)
-                first[ires[pix][::-1]] = pix[::-1]
-                second = np.full(shells, -1)
-                rest = pix[first[ires[pix]] != pix]
-                second[ires[rest][::-1]] = rest[::-1]
-                slots = _wavg_slots[key] = (first, second)
-        first, second = slots
         for a, v in zip(outs, got):
             a[:] = 0
             has = first > -1
@@ -972,7 +973,7 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
         return False
 
 
-_wavg_slots = {}
+_wavg_grid = {}
 _WAVG_BATCH = int(os.environ.get("TT_RELION_WAVG_BATCH", "32"))            # particles that close a chip wavg request
 _WAVG_WAIT = float(os.environ.get("TT_RELION_WAVG_WAIT_MS", "100")) / 1e3   # or this long after its first particle
 _wq = {}             # group (model, radius, pixel grid) -> the particles waiting for a request: [item, reply, event, error]
