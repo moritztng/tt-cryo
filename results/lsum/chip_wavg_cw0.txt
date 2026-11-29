@@ -1,0 +1,70 @@
+2026-11-29 03:39:21.840 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:69)
+2026-11-29 03:39:21.889 | info     |             UMD | Established firmware bundle version: 19.13.1 (topology_discovery.cpp:471)
+2026-11-29 03:39:21.889 | info     |             UMD | Firmware bundle version 19.13.1 on the system is newer than the latest fully tested version 19.5.0 for blackhole architecture. Newest features may not be supported. (topology_discovery.cpp:503)
+2026-11-29 03:39:21.891 | warning  |             UMD | Board 0x47331831011 has 1 chips, but expected 32 chips for board type ubb_blackhole. (cluster_descriptor.cpp:1229)
+2026-11-29 03:39:21.914 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:224)
+2026-11-29 03:39:21.936 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:69)
+2026-11-29 03:39:21.960 | info     |             UMD | Established firmware bundle version: 19.13.1 (topology_discovery.cpp:471)
+2026-11-29 03:39:21.960 | info     |             UMD | Firmware bundle version 19.13.1 on the system is newer than the latest fully tested version 19.5.0 for blackhole architecture. Newest features may not be supported. (topology_discovery.cpp:503)
+2026-11-29 03:39:21.962 | warning  |             UMD | Board 0x47331831011 has 1 chips, but expected 32 chips for board type ubb_blackhole. (cluster_descriptor.cpp:1229)
+2026-11-29 03:39:21.986 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:69)
+2026-11-29 03:39:22.012 | info     |             UMD | Established firmware bundle version: 19.13.1 (topology_discovery.cpp:471)
+2026-11-29 03:39:22.012 | info     |             UMD | Firmware bundle version 19.13.1 on the system is newer than the latest fully tested version 19.5.0 for blackhole architecture. Newest features may not be supported. (topology_discovery.cpp:503)
+2026-11-29 03:39:22.022 | warning  |             UMD | Board 0x47331831011 has 1 chips, but expected 32 chips for board type ubb_blackhole. (cluster_descriptor.cpp:1229)
+2026-11-29 03:39:22.023 | info     |             UMD | Harvesting masks for chip 0 tensix: 0x8 dram: 0x0 eth: 0x120 pcie: 0x1 l2cpu: 0x0 (cluster.cpp:325)
+2026-11-29 03:39:22.132 | info     |             UMD | Opening local chip ids/PCIe ids: {0}/[24] and remote chip ids {} (cluster.cpp:180)
+2026-11-29 03:39:22.132 | info     |             UMD | IOMMU: disabled (cluster.cpp:155)
+2026-11-29 03:39:22.132 | info     |             UMD | KMD version: 2.10.0 (cluster.cpp:158)
+2026-11-29 03:39:22.133 | info     |             UMD | Starting devices in cluster (cluster.cpp:951)
+2026-11-29 03:39:22.134 | info     |             UMD | Mapped hugepage 0x640000000 to NOC address 0x1000000000000000 (silicon_sysmem_manager.cpp:215)
+2026-11-29 03:39:22.366 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:330)
+2026-11-29 03:39:22.366 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:392)
+2026-11-29 03:39:22.390 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:69)
+2026-11-29 03:39:22.413 | info     |             UMD | Established firmware bundle version: 19.13.1 (topology_discovery.cpp:471)
+2026-11-29 03:39:22.413 | info     |             UMD | Firmware bundle version 19.13.1 on the system is newer than the latest fully tested version 19.5.0 for blackhole architecture. Newest features may not be supported. (topology_discovery.cpp:503)
+2026-11-29 03:39:22.415 | warning  |             UMD | Board 0x47331831011 has 1 chips, but expected 32 chips for board type ubb_blackhole. (cluster_descriptor.cpp:1229)
+2026-11-29 03:39:22.417 | info     |          Fabric | TopologyMapper: Logical Multi-Mesh Adjacency Map: (topology_mapper.cpp:1474)
+2026-11-29 03:39:22.417 | info     |          Fabric | 
+=== Logical Mesh-Level Graph Adjacency Map ===
+Total nodes: 1
+Degree histogram: {0:1}
+ (topology_solver.tpp:91)
+2026-11-29 03:39:22.417 | info     |          Fabric | 
+=== Logical Mesh 0 Internal Graph Adjacency Map ===
+Total nodes: 1
+Degree histogram: {0:1}
+ (topology_solver.tpp:91)
+2026-11-29 03:39:22.417 | info     |          Fabric | TopologyMapper: Physical Multi-Mesh Adjacency Map: (topology_mapper.cpp:1485)
+2026-11-29 03:39:22.417 | info     |          Fabric | 
+=== Physical Mesh-Level Graph Adjacency Map ===
+Total nodes: 1
+Degree histogram: {0:1}
+ (topology_solver.tpp:91)
+2026-11-29 03:39:22.417 | info     |          Fabric | 
+=== Physical Mesh 0 Internal Graph Adjacency Map ===
+Total nodes: 1
+Degree histogram: {0:1}
+ (topology_solver.tpp:91)
+2026-11-29 03:39:22.417 | info     |          Fabric | Starting multi-mesh mapping: 1 logical mesh(es) to 1 physical mesh(es) (topology_mapper_utils.cpp:1117)
+2026-11-29 03:39:22.417 | info     |          Fabric | Multi-mesh mapping attempt 1/2: Trying inter-mesh mapping (topology_mapper_utils.cpp:1158)
+2026-11-29 03:39:22.417 | info     |          Fabric | Attempt 1: Inter-mesh mapping succeeded, found 1 mesh pair(s) (topology_mapper_utils.cpp:1187)
+2026-11-29 03:39:22.417 | info     |          Fabric | Multi-mesh mapping succeeded after 1 attempt(s): 1 mesh pair(s) mapped (topology_mapper_utils.cpp:1326)
+100 orientations 54 translations 11 parts_chip=1.12e-08 parts_relion=7.09e-08 XA_chip=2.09e-08 XA_relion=9.85e-08 AA_chip=2.05e-08 AA_relion=1.27e-07
+103 orientations 39 translations 13 parts_chip=1.47e-08 parts_relion=5.14e-08 XA_chip=1.96e-08 XA_relion=1.08e-07 AA_chip=1.96e-08 AA_relion=6.68e-08
+105 orientations 18 translations 8 parts_chip=1.41e-08 parts_relion=4.33e-08 XA_chip=2.71e-08 XA_relion=5.69e-08 AA_chip=2.85e-08 AA_relion=5.13e-08
+106 orientations 40 translations 11 parts_chip=1.40e-08 parts_relion=3.19e-08 XA_chip=3.22e-08 XA_relion=6.04e-08 AA_chip=2.91e-08 AA_relion=7.87e-08
+batch 0 particles 4 wall 1.283 s aiclk 1350 load1 54.63
+109 orientations 18 translations 5 parts_chip=2.79e-08 parts_relion=4.18e-08 XA_chip=4.88e-08 XA_relion=3.39e-08 AA_chip=3.50e-08 AA_relion=4.67e-08
+11 orientations 8 translations 4 parts_chip=4.59e-08 parts_relion=3.47e-08 XA_chip=6.31e-08 XA_relion=3.10e-08 AA_chip=4.08e-08 AA_relion=3.53e-08
+110 orientations 8 translations 4 parts_chip=2.42e-08 parts_relion=4.50e-08 XA_chip=3.48e-08 XA_relion=4.57e-08 AA_chip=4.02e-08 AA_relion=5.14e-08
+112 orientations 14 translations 5 parts_chip=2.30e-08 parts_relion=2.48e-08 XA_chip=3.66e-08 XA_relion=6.54e-08 AA_chip=3.28e-08 AA_relion=4.40e-08
+batch 1 particles 4 wall 1.412 s aiclk 1350 load1 52.58
+114 orientations 10 translations 6 parts_chip=2.21e-08 parts_relion=2.20e-08 XA_chip=3.78e-08 XA_relion=1.62e-08 AA_chip=2.86e-08 AA_relion=5.47e-08
+115 orientations 11 translations 4 parts_chip=1.58e-08 parts_relion=3.15e-08 XA_chip=3.86e-08 XA_relion=4.99e-08 AA_chip=4.09e-08 AA_relion=4.21e-08
+119 orientations 26 translations 4 parts_chip=2.44e-08 parts_relion=5.17e-08 XA_chip=4.66e-08 XA_relion=6.73e-08 AA_chip=3.73e-08 AA_relion=3.84e-08
+12 orientations 6 translations 4 parts_chip=2.52e-08 parts_relion=3.28e-08 XA_chip=3.50e-08 XA_relion=3.44e-08 AA_chip=2.81e-08 AA_relion=4.35e-08
+batch 2 particles 4 wall 1.247 s aiclk 1350 load1 50.77
+worst over 12: parts_chip=4.59e-08 parts_relion=7.09e-08 XA_chip=6.31e-08 XA_relion=1.08e-07 AA_chip=4.09e-08 AA_relion=1.27e-07
+wall per particle after the first batch: 332.4 ms over 8 (host fold and image build included, every orientation against every translation that has a significant pair); AICLK min 800 max 1350
+2026-11-29 03:39:45.583 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:478)
+2026-11-29 03:39:45.583 | info     |             UMD | Closing devices in cluster (cluster.cpp:962)
