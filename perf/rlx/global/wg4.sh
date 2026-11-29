@@ -27,18 +27,19 @@ export TT_RELION_BATCH=32 TT_RELION_BATCH_ROWS=1024 TT_RELION_BATCH_WAIT_MS=50
 export TT_RELION_OZ_ZIG=1 TT_RELION_SYNC_SLEEP=0.85 TT_RELION_KERNEL_CACHE=1 TT_RELION_PREP=1 TT_RELION_CAND_WINDOW=40
 export TT_RELION_STAGE=1 TT_RELION_OWN_FORM=1500 TT_RELION_TABLE_TURNS=4
 unset TT_RELION_MIN_ORI TT_RELION_SPLAT_DEFER
-LIST=16,17,18,19,20,21,22,23; K=${K:-4}; RANKS=${RANKS:-3}; J=${J:-160}; NC=8     # RANKS = 8 / K + 1
+LIST=${LIST:-16,17,18,19,20,21,22,23}; K=${K:-4}; RANKS=${RANKS:-3}; J=${J:-160}; POOL=${POOL:-12}     # RANKS = chips / K + 1
+NC=$(echo $LIST | tr , "\n" | wc -l); NODES=$(for c in ${LIST//,/ }; do echo $((c + 8)); done)
 export RLX_CHIPS_PER_RANK=$K RLX_CHIP_LIST=$LIST
 
 run_cell() {    # tag, optimiser to continue from, star that ends the arm, max seconds, lever, cores ("" = all), tree, K=V,K=V for this arm
   local tag=$1 from=$2 stop_star=$3 max_s=$4 o=$G/runs/$1 T=${7:-$T}
   export PYTHONPATH=$T:$HOME/fleet/env/lib/python3.10/site-packages
-  while inwin || ! closed 24 25 26 27 28 29 30 31; do stop && break; sleep 3; done
+  while inwin || ! closed $NODES; do stop && break; sleep 3; done
   stop && { say "$tag skipped: stop"; return 1; }
   rm -rf $o; mkdir -p $o; cd ${DATA:-$HOME/rlx/data} || return 2     # DATA: where the STATE's particle paths resolve
   export TT_RELION_PROFILE_FILE=$o/prof TT_RELION_CHIP_SHIFT=$5
-  CS=$(cores); say "$tag start chips $LIST x$K ranks $RANKS --j $J --pool 12 shift $5 cores ${6:-all} ${8:-} MemAvailable $(avail) GB"
-  setsid env ${8:+${8//,/ }} ${6:+taskset -c $6} timeout -k 30 -s INT $max_s $T/perf/rlx/run.sh $o $RANKS $J --continue $from --dont_combine_weights_via_disc --pool 12 --o $o/run &
+  CS=$(cores); say "$tag start chips $LIST x$K ranks $RANKS --j $J --pool $POOL shift $5 cores ${6:-all} ${8:-} MemAvailable $(avail) GB"
+  setsid env ${8:+${8//,/ }} ${6:+taskset -c $6} timeout -k 30 -s INT $max_s $T/perf/rlx/run.sh $o $RANKS $J --continue $from --dont_combine_weights_via_disc --pool $POOL --o $o/run &
   local p=$!
   while kill -0 $p 2>/dev/null; do
     if [ -e $o/$stop_star ]; then sleep 4; kill -INT -- -$p 2>/dev/null; break; fi
