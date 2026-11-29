@@ -526,11 +526,11 @@ def _done(s):
         _free.put(s)
 
 
-_SPLAT_BATCH = int(os.environ.get("TT_RELION_SPLAT_BATCH", "2048"))         # orientations a chip takes in one batch
+_SPLAT_BATCH = int(os.environ.get("TT_RELION_SPLAT_CHIP_BATCH", "2048"))         # orientations a chip takes in one batch
 
 
 def splat_batch(eul_mv, rows_mv, n, r, pf):
-    """The back-projection of n <= TT_RELION_SPLAT_BATCH orientations on a chip of this rank (whichever is free; every
+    """The back-projection of n <= TT_RELION_SPLAT_CHIP_BATCH orientations on a chip of this rank (whichever is free; every
     chip keeps a volume of its own): eul float32 [n, 9] RELION's matrices, rows float32 [n, 2 r + 1, r + 1, 3] the
     weighted image of each (row y + r, pixel x; real, imag, weight; zero where RELION splats nothing)."""
     from tt_relion import splat
