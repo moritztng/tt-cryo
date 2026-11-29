@@ -1,0 +1,3 @@
+2026-11-29T03:34:15Z chain26 t26_tab_c: PASS compared 320 same_argmin 320 same_set 316 max_dmin_err 0.001866 sig_err C 0.001177775855467189 F 0.0019978721320512705 | digests equal to m26_sl_c: {'arg_min': True, 'd_min': True, 'h_sig': True, 'sig_val': True} | model_s [1.3955] | aiclk_min 1350 load1 ['40.99', '39.67']
+2026-11-29T03:34:16Z chain26 t26_host_c: PASS compared 320 same_argmin 320 same_set 316 max_dmin_err 0.001866 sig_err C 0.001177775855467189 F 0.0019978721320512705 | digests equal to m26_sl_c: {'arg_min': True, 'd_min': True, 'h_sig': True, 'sig_val': True} | model_s [9.1495] | aiclk_min 1350 load1 ['39.67', '40.02']
+2026-11-29T03:34:16Z chain26 done
