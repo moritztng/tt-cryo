@@ -2,7 +2,8 @@
 # rlx-iter arm: it026 (and it027 if RELION goes on) from the full job's it025 state on every Nth particle, at the
 # job's rank layout (9 ranks, --j 288), stdout clocked (RLX_CLOCK). Reads the host seconds between E-steps.
 # LIST unset: CPU only (no chip opened). LIST=16,...,23 K=1: the chips of LIST under the lease flock.
-# usage: TAG=c0 EVERY=400 [LIST=.. K=1] [RBIN=relion_refine_mpi] [EXTRA="A=1 B=2"] [MAX_S=600] arm.sh
+# IT=000: from the start instead, it001 only (the cross-correlation iteration).
+# usage: TAG=c0 EVERY=400 [IT=000] [LIST=.. K=1] [RBIN=relion_refine_mpi] [EXTRA="A=1 B=2"] [MAX_S=600] arm.sh
 # Waits while a whole-box window is open or starts within 15 min (HOLDER.windows); ~/fleet/HANDBACK stops it.
 set -u
 I=${I:-$HOME/rlx-iter}; F=$HOME/rlx-full2; E=$HOME/rlx-e2e; T=${T:-$F/src.3be05dab}; S=$I/runs/status
@@ -12,15 +13,19 @@ say() { echo "$(date -u +%FT%TZ) $TAG $* load1 $(cut -d" " -f1 /proc/loadavg)" >
 mkdir -p $I/runs; . $F/win.sh
 while inwin; do [ -e $HOME/fleet/HANDBACK ] && { say "HANDBACK"; exit 0; }; sleep 30; done
 [ -e $HOME/fleet/HANDBACK ] && { say "HANDBACK"; exit 0; }
-D=$I/st/e$EVERY
-if [ ! -e $D/run_it${IT}_optimiser.star ]; then
-  mkdir -p $D
+D=$I/st/e$EVERY; mkdir -p $D
+if [ $IT = 000 ]; then      # from the start: it001 only (the job's own arguments, wfull2.sh)
+  [ -e $D/full.star ] || awk -v N=$EVERY '/mrcs/{n++; if(n%N!=1) next} {print}' $E/full/full.star > $D/full.star
+  args="--i $D/full.star --ref emd_2660.map --ini_high 60 --firstiter_cc --auto_refine --split_random_halves --particle_diameter 360 --ctf --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --norm --scale --pad 2 --sym C1 --low_resol_join_halves 40 --random_seed 0"
+  n=$(grep -c mrcs $D/full.star); nx=001
+elif [ ! -e $D/run_it${IT}_optimiser.star ]; then
   awk -v N=$EVERY '/^data_particles/{p=1} p && /mrcs/{n++; if(n%N!=1) next} {print}' $FROM/run_it${IT}_data.star > $D/run_it${IT}_data.star
   for f in half1_model half2_model sampling; do cp $FROM/run_it${IT}_$f.star $D/; done
   for f in $FROM/run_it${IT}_half?_class001.mrc; do ln -sf $f $D/; done
   sed "s|$FROM/run_it${IT}|$D/run_it${IT}|g" $FROM/run_it${IT}_optimiser.star > $D/run_it${IT}_optimiser.star
   sed -i "s|$FROM/run_it${IT}|$D/run_it${IT}|g" $D/run_it${IT}_half?_model.star
 fi
+[ $IT = 000 ] || { args="--continue $D/run_it${IT}_optimiser.star"; n=$(grep -c mrcs $D/run_it${IT}_data.star); nx=$(printf %03d $((10#$IT + 2))); }
 export RELION_BIN=${RBIN:-$F/relion-w/build/bin/relion_refine_mpi} GLIBC_TUNABLES=glibc.malloc.hugetlb=1 RLX_CLOCK=1
 export PYTHONPATH=$T:$HOME/fleet/env/lib/python3.10/site-packages TT_RELION_PYTHON=$PY
 export TT_RELION_PREP=1 TT_RELION_PROFILE=1 TT_RELION_DIGITS=13
@@ -37,10 +42,9 @@ if [ -n "${LIST:-}" ]; then
 fi
 for kv in ${EXTRA:-}; do export "$kv"; done
 o=$I/runs/$TAG; rm -rf $o; mkdir -p $o
-n=$(grep -c mrcs $D/run_it${IT}_data.star); nx=$(printf %03d $((10#$IT + 2)))
 say "start particles $n ranks $NR --j $J chips [${LIST:-cpu}] bin $RELION_BIN extra [${EXTRA:-}] MemAvailable $(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo) GB"
 cd $E/full || exit 2
-setsid timeout -k 30 -s INT ${MAX_S:-600} $here/../run.sh $o $NR $J --continue $D/run_it${IT}_optimiser.star \
+setsid timeout -k 30 -s INT ${MAX_S:-600} $here/../run.sh $o $NR $J $args \
   --dont_combine_weights_via_disc --pool 12 --o $o/run &
 p=$!
 ( while kill -0 $p 2>/dev/null; do
