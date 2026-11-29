@@ -89,3 +89,53 @@ def test_serve_two_ops_on_a_segment():
         assert np.array_equal(got, h.read(shape, init)) and got.any()
         splat.serve(vol, {"op": "splat_read", "dims": [*shape, *init]}, out, make)
         assert not got.any()
+
+
+SERVER = """
+import json, sys
+from multiprocessing import shared_memory
+from tt_relion import splat
+vol, segs = None, {}
+print("ready", flush=True)
+for line in sys.stdin:                              # the device server's loop, Host in place of the chip
+    req = json.loads(line)
+    if req["shm"] not in segs:
+        segs[req["shm"]] = shared_memory.SharedMemory(name=req["shm"])
+        segs[req["shm"]].unlink()
+    for d in req.get("drop", ()):
+        segs.pop(d).close()
+    vol = splat.serve(vol, req, segs[req["shm"]].buf, lambda r, pf, cap: splat.Host(r, pf, 8, build=sys.argv[1]))
+    print("ok", flush=True)
+"""
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++ for the kernel's host build")
+def test_client_through_a_server_process():
+    """_Server.splat / splat_read against a process that answers as the device server does."""
+    import subprocess
+    import sys
+    import threading
+
+    from tt_relion.relion import _Server
+    rng = np.random.default_rng(2)
+    r, pf = 16, 2
+    pad = 2 * pf * r + 3
+    shape, init = (pad, pad, pad // 2 + 1), (-(pad // 2), -(pad // 2))
+    y, x = np.meshgrid(np.arange(-r, r + 1), np.arange(r + 1), indexing="ij")
+    with tempfile.TemporaryDirectory() as tmp:
+        s = object.__new__(_Server)
+        s.p = subprocess.Popen([sys.executable, "-c", SERVER, tmp], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        s.wait_ready(retries=0)
+        s.lock, s.turn, s.got, s.sent = threading.Lock(), threading.Condition(threading.Lock()), 0, 0
+        h = splat.Host(r, pf, 8, build=tmp)
+        for n in (3, 7, 2):                                 # the segment grows once, then is reused
+            eul = np.array([np.linalg.qr(rng.normal(size=(3, 3)))[0].ravel() for _ in range(n)], np.float32)
+            rows = rng.normal(size=(n, 2 * r + 1, r + 1, 3)).astype(np.float32)
+            rows[:, x * x + y * y >= r * r] = 0
+            s.splat(eul, rows, r, pf, 64)
+            h.batch(eul, rows)
+        got = s.splat_read(shape, init)
+        assert np.array_equal(got, h.read(shape, init)) and got.any()
+        assert not s.splat_read(shape, init).any()
+        s.p.stdin.close()
+        assert s.p.wait(timeout=10) == 0
