@@ -180,12 +180,23 @@ static inline void project_row(const Model &m, const Row &c, int xs, int xe, flo
 	}
 }
 
+static double *VD = NULL;       // VOLD=1: the fused splat adds into doubles (the particle's private volume), rounded to float once at the end
+
 static inline void splat_row(Vol3 &V, const Row &c, int xmax, const float *re, const float *im, const float *fw)
 {
 	const long X = V.X, XY = V.X * V.Y;
 	for (int x = 0; x < xmax; x++)
 	{
 		if (!c.ok[x] || fw[x] <= 0) continue;
+		if (VD)
+		{
+			const double fx = c.fx[x], fy = c.fy[x], fz = c.fz[x], r = re[x], mi = c.sign[x] * im[x], f = fw[x];
+			const __m512d val = _mm512_setr_pd(r, mi, f, r, mi, f, 0, 0), wx = _mm512_setr_pd(1 - fx, 1 - fx, 1 - fx, fx, fx, fx, 0, 0);
+			double *q = VD + 3 * (long)c.idx[x];
+			auto add = [&](double *p, double a) { _mm512_mask_storeu_pd(p, 0x3f, _mm512_add_pd(_mm512_maskz_loadu_pd(0x3f, p), _mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(a), wx), val))); };
+			add(q, (1 - fz) * (1 - fy)); add(q + 3 * X, (1 - fz) * fy); add(q + 3 * XY, fz * (1 - fy)); add(q + 3 * (XY + X), fz * fy);
+			continue;
+		}
 		if (DIAG == 3) { V.v[0] += c.fx[x] + re[x]; continue; }   // everything but the eight voxels
 		const float fx = c.fx[x], fy = c.fy[x], fz = c.fz[x], r = re[x], mi = c.sign[x] * im[x], f = fw[x];
 		const __m256 val = _mm256_setr_ps(r, mi, f, r, mi, f, 0, 0), wx = _mm256_setr_ps(1 - fx, 1 - fx, 1 - fx, fx, fx, fx, 0, 0);
@@ -364,6 +375,11 @@ int main(int argc, char **argv)
 		// ---- fused: both kernels in one pass by row
 		std::vector<float> fXA(P, 0), fAA(P, 0), fparts(P), zr(nx), zi(nx);
 		std::memset(vol[1].v, 0, 3 * vol[1].n * 4);
+		if (std::getenv("VOLD"))
+		{
+			if (!VD) VD = (double *)std::aligned_alloc(4096, (3 * vol[1].n * 8 + 4095) / 4096 * 4096);
+			std::memset(VD, 0, 3 * vol[1].n * 8);
+		}
 		Row c(nx);
 		double tf[2];
 		for (int pass = 0; pass < 2; pass++)            // pass 0: wavg alone, pass 1: wavg and backprojection
@@ -418,6 +434,7 @@ int main(int argc, char **argv)
 			tf[pass] = cpu_ms() - t0;
 		}
 		const double ef = std::max(rel(fparts.data(), F(r, "wdiff2s_parts"), P), std::max(rel(fXA.data(), F(r, "wdiff2s_XA"), P), rel(fAA.data(), F(r, "wdiff2s_AA"), P)));
+		if (VD) for (size_t i = 0; i < 3 * vol[1].n; i++) vol[1].v[i] = (float)VD[i];
 		const double efs = rel(vol[1].v, vol[0].v, 3 * vol[0].n);
 		if (const char *dump = std::getenv("DUMP"))       // the fused pass's three sums, for the float64 grade (fused_check.py)
 		{
