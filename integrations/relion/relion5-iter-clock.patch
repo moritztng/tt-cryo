@@ -1,0 +1,152 @@
+diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
+--- a/src/ml_optimiser_mpi.cpp
++++ b/src/ml_optimiser_mpi.cpp
+@@ -36,6 +36,19 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++// relion5-iter-clock: TT_RELION_ITER_CLOCK=1 prints "TTIT <rank> <iteration> <phase> <epoch s>" on stderr when a phase of
++// the iteration ends on that rank (perf/rlx/iter/phases.py reads it). Nothing is printed or timed without it.
++#include <sys/time.h>
++static void ttit(int rank, int iter, const char *phase)
++{
++	static const bool on = getenv("TT_RELION_ITER_CLOCK") != NULL;
++	if (!on) return;
++	struct timeval tv;
++	gettimeofday(&tv, NULL);
++	fprintf(stderr, "TTIT %d %d %s %.3f\n", rank, iter, phase, tv.tv_sec + 1e-6 * tv.tv_usec);
++}
++#define TTIT(phase) ttit(node->rank, iter, phase)
++
+ //#define PRINT_GPU_MEM_INFO
+ //#define DEBUG
+ //#define DEBUG_MPIEXP2
+@@ -1027,6 +1040,7 @@
+ 	}
+ 
+ 	MPI_Barrier(MPI_COMM_WORLD);
++	TTIT("x_setup");
+ #ifdef TIMING
+ 	timer.toc(TIMING_EXP_1a);
+ #endif
+@@ -1075,6 +1089,7 @@
+ 	}
+ #endif
+ 
++	TTIT("x_bcast");
+ #ifdef TIMING
+ 	timer.toc(TIMING_EXP_1);
+ 	timer.tic(TIMING_EXP_2);
+@@ -1087,6 +1102,7 @@
+        (do_auto_refine || !do_grad || iter % 10 == 0 || iter == nr_iter || iter <= 1))
+ 		calculateExpectedAngularErrors(0, n_trials_acc - 1);
+ 
++	TTIT("x_acc");
+ #ifdef TIMING
+ 		timer.toc(TIMING_EXP_2);
+ 		timer.tic(TIMING_EXP_3);
+@@ -1145,6 +1161,7 @@
+ 	// Follower 1 sends has_converged to everyone else (in particular the leader needs it!)
+ 	node->relion_MPI_Bcast(&has_converged, 1, MPI_INT, first_follower, MPI_COMM_WORLD);
+ 	node->relion_MPI_Bcast(&do_join_random_halves, 1, MPI_INT, first_follower, MPI_COMM_WORLD);
++	TTIT("x_sampling");
+ #ifdef TIMING
+ 	timer.toc(TIMING_EXP_3);
+ 	timer.tic(TIMING_EXP_4);
+@@ -1337,6 +1354,7 @@
+ 	fftw_plan_with_nthreads(1);
+ #endif
+ 
++	TTIT("x_bundle");
+ #ifdef TIMING
+ 	timer.toc(TIMING_EXP_4);
+ #endif
+@@ -1690,6 +1708,7 @@
+ 			}
+ //		TODO: define MPI_COMM_SLAVES!!!!	MPI_Barrier(node->MPI_COMM_SLAVES);
+ 
++			TTIT("x_jobs");
+ #if defined _CUDA_ENABLED || defined _HIP_ENABLED
+ 			if (do_gpu)
+ 			{
+@@ -1893,6 +1912,7 @@
+ 		progress_bar(my_nr_particles);
+ 	}
+ 
++	TTIT("x_close");
+ #ifdef TIMING
+ 	// Measure how long I have to wait for the rest
+ 	timer.tic(TIMING_MPIWAIT);
+@@ -3870,6 +3890,7 @@
+ #endif
+ 
+ 		// Nobody can start the next iteration until everyone has finished
++		TTIT("top");
+ 		MPI_Barrier(MPI_COMM_WORLD);
+ 
+ 		if (gradient_refine && iter < 10)
+@@ -3920,7 +3941,9 @@
+ 			std::cerr << " WARNING: skipping randomisation of particle order because random_seed equals zero..." << std::endl;
+ 		}
+ 
++		TTIT("pre");
+ 		expectation();
++		TTIT("exp");
+ #ifdef DEBUG
+ 		std::cerr << " finished expectation..." << std::endl;
+ #endif
+@@ -3955,6 +3978,7 @@
+ #endif
+ 
+ 		MPI_Barrier(MPI_COMM_WORLD);
++		TTIT("combine");
+ 
+ 		// Sjors & Shaoda Apr 2015
+ 		// This function does enforceHermitianSymmetry, applyHelicalSymmetry and applyPointGroupSymmetry sequentially.
+@@ -3978,6 +4002,7 @@
+ 			}
+ 		}
+ 		symmetriseReconstructions();
++		TTIT("sym");
+ 
+ 		if ( (verb > 0) && (node->isLeader()) && (fn_local_symmetry_masks.size() != 0) && (fn_local_symmetry_operators.size() != 0) )
+ 			std::cout << " Applying local symmetry in real space..." << std::endl;
+@@ -4086,6 +4111,7 @@
+ 		timer.tic(TIMING_MAX);
+ #endif
+ 
++		TTIT("fsc");
+ 		maximization();
+ 
+ 		// Make sure all nodes have the same resolution, set the data_vs_prior array from half1 also for half2
+@@ -4115,6 +4141,7 @@
+ #endif
+ 
+ 		MPI_Barrier(MPI_COMM_WORLD);
++		TTIT("max");
+ 
+ #ifdef TIMING
+ 		timer.tic(TIMING_ITER_HELICALREFINE);
+@@ -4157,12 +4184,14 @@
+ #endif
+         if (do_solvent && !has_converged)
+         	solventFlatten();
++		TTIT("solv");
+ #ifdef TIMING
+         timer.toc(TIMING_SOLVFLAT);
+         timer.tic(TIMING_UPDATERES);
+ #endif
+         // Re-calculate the current resolution, do this before writing to get the correct values in the output files
+         updateCurrentResolution();
++		TTIT("res");
+ #ifdef TIMING
+         timer.toc(TIMING_UPDATERES);
+         timer.tic(TIMING_ITER_WRITE);
+@@ -4193,6 +4222,7 @@
+ 		timer.toc(TIMING_ITER_WRITE);
+ #endif
+ 
++		TTIT("write");
+ 		if (do_auto_refine && has_converged)
+ 		{
+ 			if (verb > 0)
