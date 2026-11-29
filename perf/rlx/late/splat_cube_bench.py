@@ -95,7 +95,7 @@ ROWS, W, NH = 2 * R + 1, R + 1, 2 * NO
 YY, XX = np.meshgrid(np.arange(-R, R + 1), np.arange(W), indexing="ij")
 INSIDE = XX * XX + YY * YY <= R * R
 A = np.zeros((NH, 2, 3), np.int64)                      # a0, a1 in Q40
-HDR = np.zeros((NH, 20), np.uint32)
+HDR = np.zeros((NH, 24), np.uint32)
 for o in range(NO):
     u, w = np.linalg.qr(rng.normal(size=(3, 2)))[0].T
     for h, sign in ((2 * o, 1), (2 * o + 1, -1)):
@@ -106,6 +106,7 @@ for o in range(NO):
             fr, ex = math.frexp(1.0 / max(1, abs(int(A[h, 0, i]))))
             HDR[h, 12 + i], HDR[h, 15 + i] = min(2**32 - 1, math.floor(fr * 2.0**32)), 32 - ex
         HDR[h, 18], HDR[h, 19] = sign < 0, o * ROWS
+        HDR[h, 20:23] = np.round(np.cross(u, w) * 2.0**30).astype(np.int64) & 0xffffffff
 IV = rng.integers(-(1 << 45), 1 << 45, (NO, ROWS, W, 3)) >> rng.integers(0, 40, (NO, ROWS, W, 3))
 IMG = np.zeros((NO, ROWS, W, 6), np.uint32)
 IMG[..., 0::2] = (IV & 0xffffffff).astype(np.uint32)
@@ -167,7 +168,7 @@ def run(nr, mode):
                               common_runtime_args=[CUBE.buffer_address(), pix.buffer_address(), HEAD.buffer_address()],
                               config=ttnn.ReaderConfigDescriptor())
     t0 = time.perf_counter()
-    ttnn.generic_op([CUBE, pix, HEAD], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb(0, CW * 4), cb(1, max(PW * 4, W * 24)), cb(2, 80)]))
+    ttnn.generic_op([CUBE, pix, HEAD], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb(0, CW * 4), cb(1, max(PW * 4, W * 24 + 64)), cb(2, 96)]))
     ttnn.synchronize_device(dev)
     return time.perf_counter() - t0
 
@@ -198,11 +199,14 @@ for mode in (0, 1):
 CUBE = put(np.zeros((ncores, CW), np.uint32))
 run(16, 2)
 got = np.ascontiguousarray(ttnn.to_torch(CUBE).numpy()).view(np.uint32).reshape(ncores, CW)
-bad, npx = 0, 0
+bad, npx, nz = 0, 0, [0, 0]
 for j in (0, 1, ncores // 2, ncores - 1):
-    bad += int((got[j] != reference2(j, 16)).sum())
+    want = reference2(j, 16)
+    bad += int((got[j] != want).sum())
+    nz[0] += int((got[j] != 0).sum())
+    nz[1] += int((want != 0).sum())
     npx += sum(len(y[0]) for y, _ in hits(j, 16))
-print(json.dumps(dict(check="parity planes", size=SIZE, cube=C, half_planes=16, cores_checked=4, pixels=npx, words_differ=bad)), flush=True)
+print(json.dumps(dict(check="parity planes", size=SIZE, cube=C, half_planes=16, cores_checked=4, pixels=npx, words_nonzero_chip=nz[0], words_nonzero_want=nz[1], words_differ=bad)), flush=True)
 count = np.array([[len(y[0]) for y, _ in hits(j, NH)] for j in range(ncores)])       # [core, half plane]
 walls = {}
 clk = Clock(nodes)

@@ -98,8 +98,11 @@ inline void circle(int32_t r, int32_t* xm) {
     }
 }
 
-// One half plane into the cube at lo; returns the pixels added. h is 20 words: a0[3], a1[3] (int64 as lo, hi),
-// m[3], e[3], flags (bit 0: the mirror half, x' > 0 only and the values conjugated), the page of image row -r.
+// One half plane into the cube at lo; returns the pixels added. h is 24 words: a0[3], a1[3] (int64 as lo, hi),
+// m[3], e[3], flags (bit 0: the mirror half, x' > 0 only and the values conjugated), the page of image row -r,
+// the plane's unit normal in Q30 (int32 x 3), one spare. Padding 2 (|a0| = |a1| = 2): a plane further from the
+// cube's centre than its half diagonal is skipped, and only the image rows within that reach of the centre's own
+// row are cut.
 // run(page, x0, n) gives n pixels of that row from x0, 6 words each: real, imag, weight as int64 (lo, hi).
 template <class Run>
 inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_t S, int32_t r, const int32_t* xm, Run&& run) {
@@ -109,10 +112,19 @@ inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_
         a1[i] = (int64_t)(((uint64_t)h[2 * i + 7] << 32) | h[2 * i + 6]);
     }
     const bool strict = h[18] & 1;
+    const int32_t C = (int32_t)S - 1;
+    int64_t d = 0, yc = 0;                                  // twice the centre: its distance to the plane (Q30), its row (Q43)
+    for (uint32_t i = 0; i < 3; ++i) {
+        d += (int64_t)(int32_t)h[20 + i] * (2 * lo[i] + C);
+        yc += a1[i] * (2 * lo[i] + C);
+    }
+    if (d < 0) d = -d;
+    if (d > ((int64_t)(7 * C / 4 + 3) << 30)) return 0;     // sqrt(3) C < 7 C / 4
+    const int32_t ym = (int32_t)(yc >> 43), dy = 7 * C / 16 + 2;   // sqrt(3) C / 4 pixels
     uint32_t n = 0;
-    for (int32_t y = -r; y <= r; ++y) {
+    for (int32_t y = ym - dy < -r ? -r : ym - dy, y1 = ym + dy + 1 > r ? r : ym + dy + 1; y <= y1; ++y) {
         int32_t x0, x1;
-        if (!row(a0, a1, h + 12, h + 15, strict, lo, (int32_t)S - 1, y, xm[y < 0 ? -y : y], x0, x1)) continue;
+        if (!row(a0, a1, h + 12, h + 15, strict, lo, C, y, xm[y < 0 ? -y : y], x0, x1)) continue;
         const uint32_t* s = run(h[19] + (uint32_t)(y + r), (uint32_t)x0, (uint32_t)(x1 - x0 + 1));
         for (int32_t x = x0; x <= x1; ++x, s += 6, ++n) {
             uint32_t p[10];
@@ -148,7 +160,7 @@ void kernel_main() {
     uint32_t* v = reinterpret_cast<uint32_t*>(lc);
     const uint32_t* px = reinterpret_cast<const uint32_t*>(lp);
     if (MODE == 2) {                                                                    // page0 = the first plane header, nr = how many
-        const auto sh = TensorAccessor(h_args, get_common_arg_val<uint32_t>(2), 80);
+        const auto sh = TensorAccessor(h_args, get_common_arg_val<uint32_t>(2), 96);
         const int32_t lo[3] = {(int32_t)get_arg_val<uint32_t>(3), (int32_t)get_arg_val<uint32_t>(4), (int32_t)get_arg_val<uint32_t>(5)};
         cb_reserve_back(cb_h, 1);
         const uint32_t lh = get_write_ptr(cb_h);
@@ -158,9 +170,10 @@ void kernel_main() {
             noc_async_read_page(page0 + r, sh, lh);
             noc_async_read_barrier();
             splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t n) {
-                noc_async_read(sp.get_noc_addr(page, x0 * 24), lp, n * 24);
+                const uint32_t off = x0 * 24, al = off & ~63u;              // DRAM reads start on a 64-byte boundary
+                noc_async_read(sp.get_noc_addr(page, al), lp, off - al + n * 24);
                 noc_async_read_barrier();
-                return px;
+                return px + (off - al) / 4;
             });
         }
     }
