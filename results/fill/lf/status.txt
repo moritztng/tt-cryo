@@ -325,3 +325,294 @@ lf13                                     res 10.263830  dOri 0.151549 dOff 0.157
 lf13 vs lf11: 0 of 13,156 Rot / Tilt / Psi rows, half maps 1-corr 0 / 2.07e-12. 28.7 -> 23.1 chip-ms per particle,
 E wall 54.1 -> 41.2 s: no slow first batch is left (slow_excess_s 78.5 -> 0.0), each chip has its table 0.37-0.56 s
 after the model arrives with all 8 uploading at once. AICLK min 1350 (400 samples), load1 38-41.
+
+## Final iteration (subset it034 + final it035), chips 16-23 K=4: ln0 = digit form + host table, ln1 = flat direct form + chip table
+cmp ln0 ln1 (final)
+rows 13156 vs 13156
+_rlnAngleRot differ 7 max 1.27914
+_rlnAngleTilt differ 7 max 0.368022
+_rlnAnglePsi differ 9 max 0.469253
+_rlnOriginXAngst differ 4 max 0.32462
+_rlnOriginYAngst differ 2 max 0.32462
+_rlnMaxValueProbDistribution differ 12695 max 0.048324
+_rlnLogLikeliContribution differ 1301 max 18.6
+_rlnNrOfSignificantSamples differ 26 max 1
+ln1 vs ln0 half1 unfil 1-corr 3.211e-07
+ln1 vs ln0 half2 unfil 1-corr 5.568e-07
+px 1.3400 A  corr 1.000000  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 1.0000
+cmp ln0 ln1 run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 9309 max 0.006108
+_rlnLogLikeliContribution differ 8 max 0.1
+_rlnNrOfSignificantSamples differ 4 max 1
+cmp rec_n35 ln1 run_it034_data.star (rec_n35 = RELION --cpu on the same subset state)
+rows 13156 vs 13156
+_rlnAngleRot differ 23 max 1.03822
+_rlnAngleTilt differ 23 max 0.189297
+_rlnAnglePsi differ 27 max 1.17577
+_rlnOriginXAngst differ 5 max 0.324614
+_rlnOriginYAngst differ 7 max 0.32462
+_rlnMaxValueProbDistribution differ 13150 max 0.076556
+_rlnLogLikeliContribution differ 361 max 0.3
+_rlnNrOfSignificantSamples differ 45 max 1
+cmp rec_n35 ln0 run_it034_data.star (rec_n35 = RELION --cpu on the same subset state)
+rows 13156 vs 13156
+_rlnAngleRot differ 23 max 1.03822
+_rlnAngleTilt differ 23 max 0.189297
+_rlnAnglePsi differ 27 max 1.17577
+_rlnOriginXAngst differ 5 max 0.324614
+_rlnOriginYAngst differ 7 max 0.32462
+_rlnMaxValueProbDistribution differ 13150 max 0.076555
+_rlnLogLikeliContribution differ 363 max 0.3
+_rlnNrOfSignificantSamples differ 45 max 1
+ln1: aiclk rows 172, up from +9.4 s to +180.2 s of 181.2 s, samples 1296 under1200 0 min 1343; rows after the last up row: 1
+ln0: aiclk rows 417, up from +9.4 s to +433.4 s of 434.4 s, samples 3256 under1200 0 min 1343; rows after the last up row: 1
+2026-11-29T05:04:38Z ln1 rc=0 wall 3:01.54 final=yes aiclk samples 1304 under1200 8 min 800 psm 20 load1 67.94
+2026-11-29T05:04:38Z chain30 ln1 model_s per chip: 0.4819 0.4795 0.5087 0.5180 0.3444 0.4755 0.4771 0.4728 2.2299 1.8139 3.8782 3.2056 4.9202 5.2781 6.1209 6.3965 
+2026-11-29T06:19:46Z ln0 rc=0 wall 7:14.58 final=yes aiclk samples 3264 under1200 8 min 800 psm 28 load1 23.59
+ln1 vs ln0, final it035: 53.5 chip-ms per particle busy (61.4 wall) against 157.9 (165.7), E 100.9 s against 272.0 s.
+it034: 23.3 against 70.6, 0 pose rows between the two forms; each differs from the CPU run by the same 23 Rot rows.
+The "under1200 8 min 800" of the rc lines is the one clock row written after the chips closed (clkmin lines above).
+2026-11-29T09:15:48Z chain32 one26_old: PASS compared 320 same_argmin 320 same_set 317 max_dmin_err 0.00172 sig_err C 0.0013333457864064258 F 0.0021705522885895334 | batches 320 with digit product 320, chip s per batch 0.2667 | wall_s 101.315 aiclk_min 1350 load1 ['117.21', '38.48']
+2026-11-29T09:15:48Z chain32 one26_new: PASS compared 320 same_argmin 320 same_set 316 max_dmin_err 0.001866 sig_err C 0.001177775855467189 F 0.0019978721320512705 | batches 320 with digit product 0, chip s per batch 0.0147 | wall_s 23.911 aiclk_min 1350 load1 ['126.02', '92.26']
+2026-11-29T09:19:11Z chain32 one35_old: PASS compared 320 same_argmin 320 same_set 314 max_dmin_err 0.003152 sig_err C 0.003560714096238371 F 0.0036009656250826083 | batches 320 with digit product 320, chip s per batch 0.5100 | wall_s 179.65 aiclk_min 1343 load1 ['33.17', '16.06']
+2026-11-29T09:19:11Z chain32 one35_new: PASS compared 320 same_argmin 320 same_set 314 max_dmin_err 0.002299 sig_err C 0.002360674538067542 F 0.002409699583949987 | batches 320 with digit product 0, chip s per batch 0.0271 | wall_s 29.471 aiclk_min 1350 load1 ['35.46', '29.16']
+2026-11-29T09:46:13Z ln1b start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 relion-g extra [TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_CHIP_TABLE=1 TT_RELION_PROJ_AHEAD=1] rem 1500s MemAvailable 407 GB load1 1.07
+2026-11-29T09:48:58Z ln1b rc=0 wall 2:44.79 final=yes aiclk samples 1184 under1200 0 min 1343 psm 28 load1 34.65
+34 all: span_s 40.4 batches 855 chip_s 295 busy_share 0.913 particles 13155 chip_ms/particle 22.4 (busy) 24.6 (wall)
+35 all: span_s 87.1 batches 1163 chip_s 625 busy_share 0.897 particles 13150 chip_ms/particle 47.5 (busy) 53.0 (wall)
+2026-11-29T09:48:58Z ln done load1 34.65
+2026-11-29T09:48:58Z ln1c start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 relion-g extra [TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_CHIP_TABLE=1] rem 1500s MemAvailable 401 GB load1 34.65
+2026-11-29T09:51:45Z ln1c rc=0 wall 2:46.82 final=yes aiclk samples 1200 under1200 2 min 800 psm 28 load1 56.60
+34 all: span_s 42.2 batches 853 chip_s 309 busy_share 0.916 particles 13156 chip_ms/particle 23.5 (busy) 25.7 (wall)
+35 all: span_s 87.7 batches 924 chip_s 648 busy_share 0.924 particles 13149 chip_ms/particle 49.3 (busy) 53.3 (wall)
+2026-11-29T09:51:45Z ln done load1 56.60
+runs/ln1: aiclk rows 172, up from +9.4 s to +180.2 s of 181.2 s, samples 1296 under1200 0 min 1343; rows after the last up row: 1
+runs/ln1b: aiclk rows 157, up from +9.5 s to +164.1 s of 164.1 s, samples 1184 under1200 0 min 1343; rows after the last up row: 0
+runs/ln1c: aiclk rows 159, up from +9.4 s to +165.3 s of 166.3 s, samples 1192 under1200 0 min 1350; rows after the last up row: 1
+runs/ln0: aiclk rows 417, up from +9.4 s to +433.4 s of 434.4 s, samples 3256 under1200 0 min 1343; rows after the last up row: 1
+cmp ln1 ln1b run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 5 max 0.000307
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+cmp ln1 ln1b run_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 3502 max 0.045086
+_rlnLogLikeliContribution differ 5 max 0.2
+_rlnNrOfSignificantSamples differ 2 max 1
+ln1b vs ln1 final half1 unfil 1-corr 5.174e-10
+ln1b vs ln1 final half2 unfil 1-corr 3.811e-07
+cmp ln1 ln1c run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 5 max 1.4e-05
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+cmp ln1 ln1c run_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 3228 max 0.000986
+_rlnLogLikeliContribution differ 6 max 0.1
+_rlnNrOfSignificantSamples differ 2 max 1
+ln1c vs ln1 final half1 unfil 1-corr 4.448e-10
+ln1c vs ln1 final half2 unfil 1-corr 3.869e-10
+cmp ln1b ln1c run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 6 max 0.000307
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+cmp ln1b ln1c run_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 3430 max 0.045086
+_rlnLogLikeliContribution differ 5 max 0.2
+_rlnNrOfSignificantSamples differ 2 max 1
+ln1c vs ln1b final half1 unfil 1-corr 4.131e-10
+ln1c vs ln1b final half2 unfil 1-corr 3.811e-07
+cmp ln0 ln1b run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 9307 max 0.006108
+_rlnLogLikeliContribution differ 8 max 0.1
+_rlnNrOfSignificantSamples differ 4 max 1
+cmp ln0 ln1b run_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 7 max 1.27914
+_rlnAngleTilt differ 7 max 0.368022
+_rlnAnglePsi differ 9 max 0.469253
+_rlnOriginXAngst differ 4 max 0.32462
+_rlnOriginYAngst differ 2 max 0.32462
+_rlnMaxValueProbDistribution differ 12687 max 0.048324
+_rlnLogLikeliContribution differ 1300 max 18.6
+_rlnNrOfSignificantSamples differ 24 max 1
+ln1b vs ln0 final half1 unfil 1-corr 3.214e-07
+ln1b vs ln0 final half2 unfil 1-corr 1.761e-07
+cmp ln0 ln1c run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 9307 max 0.006108
+_rlnLogLikeliContribution differ 8 max 0.1
+_rlnNrOfSignificantSamples differ 4 max 1
+cmp ln0 ln1c run_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 7 max 1.27914
+_rlnAngleTilt differ 7 max 0.368022
+_rlnAnglePsi differ 9 max 0.469253
+_rlnOriginXAngst differ 4 max 0.32462
+_rlnOriginYAngst differ 2 max 0.32462
+_rlnMaxValueProbDistribution differ 12696 max 0.048324
+_rlnLogLikeliContribution differ 1301 max 18.6
+_rlnNrOfSignificantSamples differ 24 max 1
+ln1c vs ln0 final half1 unfil 1-corr 3.216e-07
+ln1c vs ln0 final half2 unfil 1-corr 5.568e-07
+2026-11-29T09:51:57Z chain31 done
+Same code twice at the final iteration (ln1, ln1b, ln1c = flat direct form + chip table; ln1c without TT_RELION_PROJ_AHEAD):
+0 pose rows of 13,156 between any two of the three, 2 significant-sample counts, half maps 1-corr 3.9e-10 to 3.8e-07.
+Digit form (ln0) against each of the three: the same 7 Rot rows (14 particles in some pose value, one sampling step each),
+half maps 1-corr 1.8e-07 to 5.6e-07. Final it035 chip-ms per particle busy (wall): ln1 53.5 (61.4), ln1b 47.5 (53.0),
+ln1c 49.3 (53.3); it034 23.3, 22.4, 23.5. TT_RELION_PROJ_AHEAD: no gain outside the spread, left off.
+Lone particles (replay on one thread, every batch one particle, 320 calls against float64): one26 = the 0.234 deg record,
+one35 = the final iteration's; old = shared digit path, new = direct form (e9088d4a).
+full5.table (the second 32-chip job, table.py full5.log 32 2, row n = iteration n + 1): its "union" rows are the lone
+particles on the digit path: 8.5 to 12.4 % of the chip seconds of the three 0.234 deg iterations (1,188 to 1,748 batches
+of 0.37-0.38 s) and 23.8 % of the final iteration (4,576 batches of 0.60 s, 2,741 of 11,527 chip-s).
+2026-11-29T09:53:40Z ln1d start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 relion-g extra [TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_PROJ_AHEAD=1 TT_RELION_CHIP_TABLE=1] rem 1500s MemAvailable 398 GB load1 85.70
+2026-11-29T09:56:23Z ln1d rc=0 wall 2:42.89 final=yes aiclk samples 1176 under1200 8 min 800 psm 28 load1 41.57
+34 all: span_s 39.4 batches 873 chip_s 293 busy_share 0.928 particles 13156 chip_ms/particle 22.2 (busy) 24.0 (wall)
+35 all: span_s 85.3 batches 1181 chip_s 610 busy_share 0.894 particles 13153 chip_ms/particle 46.4 (busy) 51.9 (wall)
+2026-11-29T09:56:23Z ln done load1 41.57
+runs/ln1d: aiclk rows 156, up from +9.4 s to +161.7 s of 162.7 s, samples 1168 under1200 0 min 1350; rows after the last up row: 1
+cmp ln1 ln1b run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 5 max 0.000307
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+cmp ln1 ln1b run_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 3502 max 0.045086
+_rlnLogLikeliContribution differ 5 max 0.2
+_rlnNrOfSignificantSamples differ 2 max 1
+ln1b vs ln1 final half1 unfil 1-corr 5.174e-10
+ln1b vs ln1 final half2 unfil 1-corr 3.811e-07
+cmp ln1 ln1d run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 2 max 2e-06
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+cmp ln1 ln1d run_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 3256 max 0.001282
+_rlnLogLikeliContribution differ 4 max 0.1
+_rlnNrOfSignificantSamples differ 1 max 1
+ln1d vs ln1 final half1 unfil 1-corr 4.234e-10
+ln1d vs ln1 final half2 unfil 1-corr 4.443e-10
+cmp ln1b ln1d run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 3 max 0.000307
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+cmp ln1b ln1d run_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 3393 max 0.045091
+_rlnLogLikeliContribution differ 7 max 0.2
+_rlnNrOfSignificantSamples differ 1 max 1
+ln1d vs ln1b final half1 unfil 1-corr 4.242e-10
+ln1d vs ln1b final half2 unfil 1-corr 3.811e-07
+cmp ln0 ln1d run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 9308 max 0.006108
+_rlnLogLikeliContribution differ 8 max 0.1
+_rlnNrOfSignificantSamples differ 4 max 1
+cmp ln0 ln1d run_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 7 max 1.27914
+_rlnAngleTilt differ 7 max 0.368022
+_rlnAnglePsi differ 9 max 0.469253
+_rlnOriginXAngst differ 4 max 0.32462
+_rlnOriginYAngst differ 2 max 0.32462
+_rlnMaxValueProbDistribution differ 12686 max 0.048324
+_rlnLogLikeliContribution differ 1299 max 18.6
+_rlnNrOfSignificantSamples differ 25 max 1
+ln1d vs ln0 final half1 unfil 1-corr 3.212e-07
+ln1d vs ln0 final half2 unfil 1-corr 5.568e-07
+2026-11-29T09:56:32Z chain32 relion done
+ln1d = ln1 on e9088d4a (a lone particle of a local search takes the direct form): final it035 46.4 chip-ms per particle
+busy (51.9 wall), E 85.3 s, it034 22.2 (24.0); 0 pose rows against ln1 and ln1b at both iterations, the same 7 Rot rows
+against the digit form. Lone batches: ln1b it034 7 of 0.394 s and final 31 of 0.599 s, all with the digit product;
+ln1d 9 of 0.022 s and 24 of 0.046 s, no batch with a digit product.

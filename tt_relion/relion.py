@@ -1173,6 +1173,18 @@ def _use_own(batch, same):
     return on_pad <= 1024 and len(batch) * on_pad <= 2 * o_sum
 
 
+def _shared(batch):
+    """True when the batch's particles brought one orientation set: the iteration's, whose projections the chip keeps.
+    A lone particle shows that only once a second particle has brought its set, which no local search does. Where the
+    direct form takes own sets, such a particle is scored on its own set like the rest of its pass and not through
+    the digit product of a shared set (0.38 to 0.65 s a batch in the 32-chip job against ~0.05 s). Sets above 1,024
+    orientations stay shared: one direct program has not run wider than a full batch of local sets."""
+    eh = batch[0]["eh"]
+    if len(batch) > 1 or len(batch[0]["eul"]) > 1024 or not (_OWN_DIRECT and _use_own(batch, False)):
+        return all(b["eh"] == eh for b in batch)
+    return any(e[2] == eh for e in _sets["kept"])
+
+
 # TT_RELION_NICE=<n>: a RELION --j thread lowers its own priority by n once it has been through a batch. The device
 # server is a process of its own, started before that, so it and its operand threads keep theirs and get a core
 # when they ask: the chip waits on the server's host work, RELION's threads lose only the slices the server takes.
@@ -1372,7 +1384,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                 _gcv.release()
                 try:
                     t_lead, c_lead = time.time(), time.thread_time()
-                    same = all(b["eh"] == batch[0]["eh"] for b in batch)
+                    same = _shared(batch)
                     st = lambda k: np.stack([b[k] for b in batch])  # noqa: E731
                     cat = lambda k: np.concatenate([b[k] for b in batch])  # noqa: E731
                     cand = prior is not None and same        # own orientation sets: the window is cut per block here
