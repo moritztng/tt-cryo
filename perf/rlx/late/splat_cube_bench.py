@@ -298,10 +298,12 @@ print(json.dumps(dict(mode="volume", size=SIZE, cube=C, cores=ncores, cubes=NV, 
 
 # The volume back: every sum as float64 bits, made on the cores (24 B a voxel instead of 36), then read to the host.
 # Parity: every sum of every cube against Python's correctly rounded int -> float of the words read above.
+# The convert zeroes the sums it has read, so the first run (which also builds the kernel) is the one checked and the
+# second, over the zeroed volume into a second tensor, the one timed: the same loads, conversions and stores.
 OUT = put(np.zeros((NV, S * S * S * 6), np.uint32))
 run(0, 3, (VOL, DEAL), OUT)
 clk = Clock(nodes)
-wall3 = run(0, 3, (VOL, DEAL), OUT)
+wall3 = run(0, 3, (VOL, DEAL), put(np.zeros((NV, S * S * S * 6), np.uint32)))
 t0 = time.perf_counter()
 f64 = np.ascontiguousarray(ttnn.to_torch(OUT).numpy()).view(np.float64).reshape(NV, S * S * S * 3)
 back = time.perf_counter() - t0
