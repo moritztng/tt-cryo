@@ -419,6 +419,15 @@ int main(int argc, char **argv)
 		}
 		const double ef = std::max(rel(fparts.data(), F(r, "wdiff2s_parts"), P), std::max(rel(fXA.data(), F(r, "wdiff2s_XA"), P), rel(fAA.data(), F(r, "wdiff2s_AA"), P)));
 		const double efs = rel(vol[1].v, vol[0].v, 3 * vol[0].n);
+		if (const char *dump = std::getenv("DUMP"))       // the fused pass's three sums, for the float64 grade (fused_check.py)
+		{
+			const std::string out_path = std::string(dump) + "/fused." + path.substr(slash == std::string::npos ? 0 : slash + 1);
+			if (FILE *f = std::fopen(out_path.c_str(), "wb"))
+			{
+				std::fwrite(fparts.data(), 4, P, f); std::fwrite(fXA.data(), 4, P, f); std::fwrite(fAA.data(), 4, P, f);
+				std::fclose(f);
+			}
+		}
 		tot_f[0] += tf[0]; tot_f[1] += tf[1]; worst_f = std::max(worst_f, ef); worst_fs = std::max(worst_fs, efs);
 		if (sink != sink) std::printf("nan\n");
 
