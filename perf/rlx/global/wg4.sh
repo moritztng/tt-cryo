@@ -57,7 +57,7 @@ cmp() {   # iteration, reference dir, arm dir
   $PY $T/perf/rlx/star_cmp.py $2/run_it0$1_data.star $3/run_it0$1_data.star >> $S 2>&1
   $PY $T/perf/rlx/d32_cmp.py $1 $2 $3 2>&1 | tail -1 >> $S
 }
-D=$HOME/rlx/runs/dev_ref_bh
+D=${STATE:-$HOME/rlx/runs/dev_ref_bh}        # STATE: a directory of subset.sh (the full job's own iteration 3)
 : > $S; say "$N armed cores $CORES tree $(basename $T)"
 while kill -0 ${AFTER_PID:-0} 2>/dev/null; do sleep 10; done
 for a in "${P}04_1 1" "${P}04_0 0" "${P}04_0b 0" "${P}04_1b 1"; do set -- $a
@@ -65,8 +65,8 @@ for a in "${P}04_1 1" "${P}04_0 0" "${P}04_0b 0" "${P}04_1b 1"; do set -- $a
 R=$G/runs/${REF:-${P}04_0}
 for a in ${P}04_0 ${P}04_1 ${P}04_0b ${P}04_1b; do [ $G/runs/$a = $R ] || cmp 04 $R $G/runs/$a; done
 if [ -z "${REF:-}" ]; then      # it004 recorded for replay: the first calls of every follower, lever off, unpinned
-  mkdir -p $G/rec/g04; rm -f $G/rec/g04/*; export TT_RELION_RECORD=$G/rec/g04 TT_RELION_RECORD_N=${RECORD_N:-1500}
+  mkdir -p $G/rec/${P}04; rm -f $G/rec/${P}04/*; export TT_RELION_RECORD=$G/rec/${P}04 TT_RELION_RECORD_N=${RECORD_N:-1500}
   run_cell r04 $D/run_it003_optimiser.star run_it004_data.star 480 0
-  say "rec $(du -sh $G/rec/g04 | cut -f1) $(ls $G/rec/g04 | wc -l) files"
+  say "rec $(du -sh $G/rec/${P}04 | cut -f1) $(ls $G/rec/${P}04 | wc -l) files"
 fi
 say "$N done"
