@@ -902,7 +902,7 @@ def diff2_fine(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv,
 
 # TT_RELION_WAVG=<n>: the wavg sums of iterations whose current image size is at least n run on a chip (1 = every
 # iteration, unset or 0 = none). A request costs the chip ~0.4-0.5 ms per live orientation whatever the image, RELION's
-# loops cost the host by the pixel: at size 252 (late local, 15 orientations a particle) the chip is 5x cheaper, at
+# loops cost the host by the pixel: at size 258 (late local, 15 orientations a particle) the chip is 5x cheaper, at
 # size 106 (global search, 190 orientations) 8x dearer (results/lsum/arm_w2.txt).
 _WAVG = int(os.environ.get("TT_RELION_WAVG", "") or 0)
 
