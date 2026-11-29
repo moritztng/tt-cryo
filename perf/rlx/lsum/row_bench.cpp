@@ -142,6 +142,59 @@ struct Vol3
 	}
 };
 
+// ---- the fused form: by row, Z = sum_t w' S_t once per (orientation, row) for both kernels, coordinates of a row
+// in one vectorised loop, then per pixel four 16-byte loads (projection) or four masked 32-byte updates (splat).
+struct Row { std::vector<float> fx, fy, fz, sign; std::vector<int> idx; std::vector<char> ok; Row(int n) : fx(n), fy(n), fz(n), sign(n), idx(n), ok(n) {} };
+
+// cell index and fractions of every pixel of a row; ok = inside the sphere of radius2 r2 (RELION's two tests differ: int() for the projector)
+static inline void coords(Row &c, const float *e, int y, int xs, int xe, float pf, float r2, bool trunc, long X, long Y, long initY, long initZ)
+{
+	for (int x = xs; x < xe; x++)
+	{
+		float xp = (e[0] * x + e[1] * y) * pf, yp = (e[3] * x + e[4] * y) * pf, zp = (e[6] * x + e[7] * y) * pf;
+		const float d = xp * xp + yp * yp + zp * zp;
+		c.ok[x] = trunc ? (int)d <= (int)r2 : d <= r2;
+		const float sg = xp < 0 ? -1.0f : 1.0f;
+		xp *= sg; yp *= sg; zp *= sg;
+		const float x0 = std::floor(xp), y0 = std::floor(yp), z0 = std::floor(zp);
+		c.fx[x] = xp - x0; c.fy[x] = yp - y0; c.fz[x] = zp - z0; c.sign[x] = sg;
+		c.idx[x] = (((int)z0 - (int)initZ) * (int)Y + (int)y0 - (int)initY) * (int)X + (int)x0;
+	}
+}
+
+static inline void project_row(const Model &m, const Row &c, int xs, int xe, float *re, float *im)
+{
+	const long dy = 2 * m.X, dz = 2 * m.X * m.Y;
+	for (int x = xs; x < xe; x++)
+	{
+		if (!c.ok[x]) { re[x] = im[x] = 0; continue; }
+		if (DIAG == 3) { re[x] = c.fx[x]; im[x] = c.fy[x]; continue; }
+		const float *q = m.v + 2 * (long)c.idx[x];
+		const __m128 vx = _mm_set1_ps(c.fx[x]), vy = _mm_set1_ps(c.fy[x]), vz = _mm_set1_ps(c.fz[x]);
+		auto along_x = [&](const float *p) { const __m128 v = _mm_loadu_ps(p); return _mm_add_ps(v, _mm_mul_ps(_mm_sub_ps(_mm_movehl_ps(v, v), v), vx)); };
+		const __m128 a00 = along_x(q), a10 = along_x(q + dy), a01 = along_x(q + dz), a11 = along_x(q + dz + dy);
+		const __m128 b0 = _mm_add_ps(a00, _mm_mul_ps(_mm_sub_ps(a10, a00), vy)), b1 = _mm_add_ps(a01, _mm_mul_ps(_mm_sub_ps(a11, a01), vy));
+		const __m128 r = _mm_add_ps(b0, _mm_mul_ps(_mm_sub_ps(b1, b0), vz));
+		re[x] = _mm_cvtss_f32(r);
+		im[x] = c.sign[x] * _mm_cvtss_f32(_mm_shuffle_ps(r, r, 1));
+	}
+}
+
+static inline void splat_row(Vol3 &V, const Row &c, int xmax, const float *re, const float *im, const float *fw)
+{
+	const long X = V.X, XY = V.X * V.Y;
+	for (int x = 0; x < xmax; x++)
+	{
+		if (!c.ok[x] || fw[x] <= 0) continue;
+		if (DIAG == 3) { V.v[0] += c.fx[x] + re[x]; continue; }   // everything but the eight voxels
+		const float fx = c.fx[x], fy = c.fy[x], fz = c.fz[x], r = re[x], mi = c.sign[x] * im[x], f = fw[x];
+		const __m256 val = _mm256_setr_ps(r, mi, f, r, mi, f, 0, 0), wx = _mm256_setr_ps(1 - fx, 1 - fx, 1 - fx, fx, fx, fx, 0, 0);
+		float *q = V.v + 3 * (long)c.idx[x];
+		auto add = [&](float *p, float a) { _mm256_mask_storeu_ps(p, 0x3f, _mm256_add_ps(_mm256_maskz_loadu_ps(0x3f, p), _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(a), wx), val))); };
+		add(q, (1 - fz) * (1 - fy)); add(q + 3 * X, (1 - fz) * fy); add(q + 3 * XY, fz * (1 - fy)); add(q + 3 * (XY + X), fz * fy);
+	}
+}
+
 static double rel(const float *a, const float *b, size_t n)
 {
 	double d = 0, s = 0;
@@ -155,6 +208,7 @@ int main(int argc, char **argv)
 	std::printf("# particle O_sig pairs P kept | wavg by orientation: project, all | by row: project, all | splat by orientation: sums, all | "
 	            "by row: sums, all | wavg orders equal to the bit, worst rel err vs record, splat orders rel L2\n");
 	double tot[8] = {0}, units_w = 0, units_s = 0, worst_rec = 0, worst_splat = 0;
+	double tot_f[2] = {0}, worst_f = 0, worst_fs = 0;
 	int count = 0, equal = 0;
 	std::string model_path;
 	Rec model;
@@ -306,6 +360,66 @@ int main(int argc, char **argv)
 				tb[by_row][pass] = cpu_ms() - t0;
 			}
 		const double es = rel(vol[1].v, vol[0].v, 3 * vol[0].n);
+
+		// ---- fused: both kernels in one pass by row
+		std::vector<float> fXA(P, 0), fAA(P, 0), fparts(P), zr(nx), zi(nx);
+		std::memset(vol[1].v, 0, 3 * vol[1].n * 4);
+		Row c(nx);
+		double tf[2];
+		for (int pass = 0; pass < 2; pass++)            // pass 0: wavg alone, pass 1: wavg and backprojection
+		{
+			std::fill(fXA.begin(), fXA.end(), 0); std::fill(fAA.begin(), fAA.end(), 0);
+			evict();
+			const double t0 = cpu_ms();
+			float sw_all = 0;
+			std::vector<float> swo(O, 0);
+			for (long o : sig_o) { for (int t : ts[o]) swo[o] += w[o * T + t] * wn_inv; sw_all += swo[o]; }
+			for (int iy = 0; iy < ny; iy++)
+			{
+				int y = iy, xs = 0, xe = nx;
+				if (iy > maxR) { if (iy >= ny - maxR) y = iy - ny; else { xs = maxR; xe = xs + 1; } }
+				const int yb = iy > half ? iy - ny : iy, xmax = std::sqrt((float)(half * half - yb * yb));
+				const long px = iy * nx;
+				const int ze = std::max(xe, xmax);
+				for (long o : sig_o)
+				{
+					std::fill(zr.begin(), zr.begin() + ze, 0); std::fill(zi.begin(), zi.begin() + ze, 0);
+					for (int t : ts[o])
+					{
+						const float wt = w[o * T + t] * wn_inv;
+						float cs, sn;
+						phase_y(t, yb, cs, sn);
+						const float *sxr = &sx[t * nx], *cxr = &cx[t * nx];
+						for (int x = 0; x < ze; x++) { zr[x] += wt * (cxr[x] * cs - sxr[x] * sn); zi[x] += wt * (sxr[x] * cs + cxr[x] * sn); }
+					}
+					coords(c, E + 9 * o, y, xs, xe, m.pf, (float)m.maxR2, true, m.X, m.Y, m.initY, m.initZ);
+					project_row(m, c, xs, xe, ref_r.data(), ref_i.data());
+					const float sw = swo[o];
+					for (int x = xs; x < xe; x++)
+					{
+						const float s = refctf ? ctf[px + x] : part_scale, rr = ref_r[x] * s, ri = ref_i[x] * s;
+						const float yr = zr[x] * xr[px + x] - zi[x] * xi[px + x], yi = zr[x] * xi[px + x] + zi[x] * xr[px + x];
+						fXA[px + x] += rr * yr + ri * yi;
+						fAA[px + x] += sw * (rr * rr + ri * ri);
+					}
+					if (!pass) continue;
+					for (int x = 0; x < xmax; x++)
+					{
+						const float g = minv[px + x] * (premult ? 1.0f : ctf[px + x]);
+						fw[x] = sw * g * ctf[px + x];
+						re[x] = g * (zr[x] * nr[px + x] - zi[x] * ni[px + x]);
+						im[x] = g * (zr[x] * ni[px + x] + zi[x] * nr[px + x]);
+					}
+					coords(c, E + 9 * o, yb, 0, xmax, pf_bp, (float)max_r2_vol, false, vol[1].X, vol[1].Y, vol[1].initY, vol[1].initZ);
+					splat_row(vol[1], c, xmax, re.data(), im.data(), fw.data());
+				}
+			}
+			for (long i = 0; i < P; i++) fparts[i] = fAA[i] - 2 * fXA[i] + sw_all * (xr[i] * xr[i] + xi[i] * xi[i]);
+			tf[pass] = cpu_ms() - t0;
+		}
+		const double ef = std::max(rel(fparts.data(), F(r, "wdiff2s_parts"), P), std::max(rel(fXA.data(), F(r, "wdiff2s_XA"), P), rel(fAA.data(), F(r, "wdiff2s_AA"), P)));
+		const double efs = rel(vol[1].v, vol[0].v, 3 * vol[0].n);
+		tot_f[0] += tf[0]; tot_f[1] += tf[1]; worst_f = std::max(worst_f, ef); worst_fs = std::max(worst_fs, efs);
 		if (sink != sink) std::printf("nan\n");
 
 		std::printf("%ld %zu %ld %ld %ld | %.2f %.2f | %.2f %.2f | %.2f %.2f | %.2f %.2f | %s %.1e %.1e\n", I(r, "part_id"), sig_o.size(), pairs, P, kept,
@@ -324,6 +438,8 @@ int main(int argc, char **argv)
 		std::printf("ns per (orientation, pixel): wavg %.1f -> %.1f, backproject %.1f -> %.1f | wavg equal to the bit in %d of %d, worst rel err vs record %.1e, "
 		            "splat orders differ by rel L2 %.1e at worst\n", tot[1] * 1e6 / units_w, tot[3] * 1e6 / units_w, tot[5] * 1e6 / units_s, tot[7] * 1e6 / units_s,
 		            equal, count, worst_rec, worst_splat);
+		std::printf("fused by row, vector projection and splat: wavg %.2f ms per particle, with backprojection %.2f = %.1f ns per (orientation, pixel) for both | "
+		            "worst rel L2: sums vs record %.1e, volume vs RELION's order %.1e\n", tot_f[0] / count, tot_f[1] / count, tot_f[1] * 1e6 / units_w, worst_f, worst_fs);
 	}
 	return 0;
 }
