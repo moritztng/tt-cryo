@@ -1,0 +1,412 @@
+diff --git a/src/acc/acc_backprojector.h b/src/acc/acc_backprojector.h
+--- a/src/acc/acc_backprojector.h
++++ b/src/acc/acc_backprojector.h
+@@ -39,28 +39,42 @@
+ #include <vector>
+ // Deferred splat. A slice pixel lands in 8 voxels of a volume far larger than the caches, so splatting a
+ // particle as it comes misses the cache on nearly every pixel. Instead the kernel appends the pixel (already
+-// folded to xp >= 0) to a log, and once enough pixels are waiting the log is sorted by the volume tile it lands
+-// in (z plane, band of 32 rows) and applied tile by tile: the adds then hit a tile that sits in L2 and the
+-// volume is streamed once per batch. The sums are the same adds in another order per voxel.
++// folded to xp >= 0) to the list of the slab of SLAB z planes it lands in, and once enough pixels are waiting a
++// flusher walks up through the volume and applies the lists slab by slab: a batch then streams the volume once
++// and every line it touches is shared by the batch's pixels of that slab. The sums are the same adds in another
++// order per voxel. (Until rlx-late the log was one list, sorted by volume tile at the flush: the sort cost as
++// much as the adds and bought them nothing the slab lists do not.)
+ // TT_RELION_SPLAT_DEFER=0 keeps RELION's direct splat; TT_RELION_SPLAT_BATCH is the batch in pixels,
+ // TT_RELION_SPLAT_FLUSHERS how many threads may apply a batch at once (8).
+ struct AccSplatPixel { XFLOAT xp, yp, zp, real, imag, weight; };
++// floor() of a volume coordinate as an int (rlx-lsum). RELION is built without -march, so floorf is a call into libm.
++// Truncate and step down when that went up: the same integer as (int)floorf(v) for every finite v inside int range.
++static inline int tt_floor(XFLOAT v) { const int t = (int)v; return t - ((XFLOAT)t > v); }
+ struct AccSplatLog
+ {
+ 	// Up to `flushers` threads apply a batch each at the same time. A pixel adds to z planes z and z + 1, so the
+ 	// volume is locked in slabs of SLAB planes: a flusher holds the slab it applies and the next one, walks up
+ 	// through the volume, and the flushers follow each other two slabs apart.
+ 	enum { SLAB = 8 };
+-	struct Work { std::vector<AccSplatPixel> sorted; std::vector<unsigned> start; };
++	typedef std::vector<AccSplatPixel> List;
++	// One kernel call's log: a list per slab, n pixels in all.
++	struct Lists
++	{
++		std::vector<List> slab;
++		size_t n;
++		int init_z;
++		Lists(): n(0), init_z(0) {}
++		inline void add(const AccSplatPixel &p) { slab[(tt_floor(p.zp) - init_z) / SLAB].push_back(p); n++; }
++	};
+ 	std::mutex lists, *slabs;
+ 	std::condition_variable slot;                       // a flusher is done
+-	std::vector<std::vector<AccSplatPixel> > pending, spare;
+-	std::vector<Work *> work;                           // sort buffers no flusher holds
++	std::vector<std::vector<List> > pending;            // per slab, the lists handed in
++	std::vector<List> spare;                            // empty lists that keep their memory
+ 	size_t pending_pixels, batch_pixels;
+-	int flushing, flushers;
+-	AccSplatLog(int mdl_z): slabs(new std::mutex[mdl_z / SLAB + 2]), pending_pixels(0), batch_pixels(4u << 20),
+-		flushing(0), flushers(8) {}
+-	~AccSplatLog() { delete [] slabs; for (size_t i = 0; i < work.size(); i++) delete work[i]; }
++	int nslabs, init_z, flushing, flushers;
++	AccSplatLog(int mdl_z, int mdl_init_z): slabs(new std::mutex[mdl_z / SLAB + 2]), pending(mdl_z / SLAB + 1),
++		pending_pixels(0), batch_pixels(4u << 20), nslabs(mdl_z / SLAB + 1), init_z(mdl_init_z), flushing(0), flushers(8) {}
++	~AccSplatLog() { delete [] slabs; }
+ };
+ #endif
+ 
+@@ -133,8 +147,8 @@
+ #ifdef ALTCPU
+ 	tbb::spin_mutex *mutexes;
+ 	AccSplatLog *splat;                                 // NULL: direct splat
+-	void splatTake(std::vector<AccSplatPixel> &log);    // an empty log for one kernel call
+-	void splatGive(std::vector<AccSplatPixel> &log);    // hand it back filled; applies a batch when one is full
++	void splatTake(AccSplatLog::Lists &log);            // an empty log for one kernel call
++	void splatGive(AccSplatLog::Lists &log);            // hand it back filled; applies a batch when one is full
+ 	void splatFlush(bool wait, bool tail = false);      // apply what is waiting; tail: called outside a kernel call
+ 	AccOrientRows *shared;                              // NULL: every (particle, orientation) is splatted as it comes
+ 	void sharedFlush();                                 // splat the rows; called outside a kernel call, before a read
+diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -67,7 +67,7 @@
+ 			const bool force_off = (e && e[0] == '0');
+ 			// Defer only when the volume exceeds L3 (> 80 MB): small early-iteration volumes (e.g. it002 at 58 MB)
+ 			// hit L3 directly in parallel instead of serialising --j threads behind one flusher.
+-			splat = (mdlZ > 1 && !force_off && (force_on || vol_bytes > (80u << 20))) ? new AccSplatLog(mdlZ) : NULL;
++			splat = (mdlZ > 1 && !force_off && (force_on || vol_bytes > (80u << 20))) ? new AccSplatLog(mdlZ, mdlInitZ) : NULL;
+ 			if (splat && b && atol(b) > 0) splat->batch_pixels = atol(b);
+ 			if (splat && nf && atoi(nf) > 0) splat->flushers = atoi(nf);
+ 			const char *s = getenv("TT_RELION_SUMS_SHARED"), *m = getenv("TT_RELION_SUMS_SHARED_MB");
+@@ -83,31 +83,29 @@
+ 
+ #ifdef ALTCPU
+ #include "src/acc/tt/tt_profile.h"
+-void AccBackprojector::splatTake(std::vector<AccSplatPixel> &log)
++void AccBackprojector::splatTake(AccSplatLog::Lists &log)
+ {
+ 	std::lock_guard<std::mutex> l(splat->lists);
+-	if (!splat->spare.empty()) { log.swap(splat->spare.back()); splat->spare.pop_back(); }
+-	log.clear();
++	log.slab.resize(splat->nslabs);
++	log.init_z = splat->init_z;
++	log.n = 0;
++	for (int s = 0; s < splat->nslabs && !splat->spare.empty(); s++)
++		if (!log.slab[s].capacity()) { log.slab[s].swap(splat->spare.back()); splat->spare.pop_back(); }
+ }
+ 
+-void AccBackprojector::splatGive(std::vector<AccSplatPixel> &log)
++void AccBackprojector::splatGive(AccSplatLog::Lists &log)
+ {
+-	if (log.empty())
++	size_t waiting;
+ 	{
+ 		std::lock_guard<std::mutex> l(splat->lists);
+-		if (splat->spare.size() < 64 && log.capacity() <= (1u << 17))
++		for (int s = 0; s < splat->nslabs; s++)
+ 		{
+-			splat->spare.emplace_back();
+-			splat->spare.back().swap(log);
++			AccSplatLog::List &a = log.slab[s];
++			if (!a.empty()) { splat->pending[s].emplace_back(); splat->pending[s].back().swap(a); }
++			else if (a.capacity() && splat->spare.size() < (size_t)64 * splat->nslabs) { splat->spare.emplace_back(); splat->spare.back().swap(a); }
+ 		}
+-		return;
+-	}
+-	size_t waiting;
+-	{
+-		std::lock_guard<std::mutex> l(splat->lists);
+-		splat->pending_pixels += log.size();
+-		splat->pending.emplace_back();
+-		splat->pending.back().swap(log);
++		splat->pending_pixels += log.n;
++		log.n = 0;
+ 		waiting = splat->pending_pixels;
+ 	}
+ 	// A thread that fills a batch applies one if a flusher slot is free, and the others keep appending. If they
+@@ -125,147 +123,107 @@
+ 	TTProf::toc(region);
+ }
+ 
+-// floor() of a volume coordinate as an int (rlx-lsum). RELION is built without -march, so floorf is a call into libm,
+-// seven times per pixel of the deferred splat. Truncate and step down when that went up: the same integer as
+-// (int)floorf(v) for every finite v inside int range, so every term of the splat is the same.
+-static inline int tt_floor(XFLOAT v) { const int t = (int)v; return t - ((XFLOAT)t > v); }
+-
+ void AccBackprojector::splatFlush(bool wait, bool tail)
+ {
+ 	if (!splat) return;
+-	AccSplatLog::Work *w = NULL;
+ 	{
+ 		std::unique_lock<std::mutex> l(splat->lists);
+ 		if (!wait && splat->flushing >= splat->flushers) return;     // every slot is applying: the next batch takes these
+ 		while (splat->flushing >= splat->flushers) splat->slot.wait(l);
++		if (!tail && splat->pending_pixels < splat->batch_pixels) return;   // another flusher took the batch meanwhile
+ 		splat->flushing++;
+-		if (!splat->work.empty()) { w = splat->work.back(); splat->work.pop_back(); }
+ 	}
+-	if (!w) w = new AccSplatLog::Work;
+ 	// a flush inside a kernel call is counted in RELION's "backproject" region; the one before a read is not
+-	static const char *region = "splat_flush_tail";
+-	if (tail) TTProf::tic(region);
+-	for (;;)
++	static const char *region = "splat_flush_tail", *r_apply = "splat_apply";   // r_apply: inside "backproject" unless tail
++	TTProf::tic(tail ? region : r_apply);
++	// the splat of CpuKernels::backprojectRef3D, same weights and products, one walk up through the volume
++	const size_t mdl_x = mdlX, mdl_x_mdl_y = (size_t)mdlX * (size_t)mdlY;
++	XFLOAT *v = d_mdlReal;
++	// One walk takes every list waiting at a slab when it gets there, so a batch grows while it is applied.
++	std::vector<AccSplatLog::List> take;
++	for (int s = 0; s < splat->nslabs; s++)
+ 	{
+-		std::vector<std::vector<AccSplatPixel> > batch;
+-		size_t n = 0;
+ 		{
+ 			std::lock_guard<std::mutex> l(splat->lists);
+-			if (!tail && splat->pending_pixels < splat->batch_pixels) break;
+-			// Pop at most one batch (~batch_pixels) per pass so a flusher's sorted copy stays bounded (~100 MB).
+-			while (!splat->pending.empty() && (n == 0 || n + splat->pending.back().size() <= splat->batch_pixels))
+-			{
+-				size_t sz = splat->pending.back().size();
+-				n += sz;
+-				splat->pending_pixels -= sz;
+-				batch.emplace_back();
+-				batch.back().swap(splat->pending.back());
+-				splat->pending.pop_back();
+-			}
++			take.swap(splat->pending[s]);
++			for (size_t k = 0; k < take.size(); k++) splat->pending_pixels -= take[k].size();
+ 		}
+-		if (n == 0) break;
+-		static const char *r_sort = "splat_sort", *r_apply = "splat_apply";   // inside "backproject" unless tail
+-		TTProf::tic(r_sort);
+-		// stable counting sort by tile = (lower z plane, band of 32 rows of the lower y)
+-		const int BAND = 32, bands = (mdlY + BAND - 1) / BAND;
+-		std::vector<unsigned> &start = w->start;
+-		start.assign((size_t)mdlZ * bands + 1, 0);
+-		#define TT_SPLAT_TILE(p) ((size_t)(tt_floor((p).zp) - mdlInitZ) * bands + (tt_floor((p).yp) - mdlInitY) / BAND)
+-		for (size_t i = 0; i < batch.size(); i++)
+-			for (size_t k = 0; k < batch[i].size(); k++) start[TT_SPLAT_TILE(batch[i][k]) + 1]++;
+-		for (size_t t = 0; t + 1 < start.size(); t++) start[t + 1] += start[t];
+-		if (w->sorted.size() < n) w->sorted.resize(n);
+-		AccSplatPixel *sorted = &w->sorted[0];
+-		for (size_t i = 0; i < batch.size(); i++)
+-			for (size_t k = 0; k < batch[i].size(); k++) sorted[start[TT_SPLAT_TILE(batch[i][k])]++] = batch[i][k];
+-		#undef TT_SPLAT_TILE
+-		TTProf::toc(r_sort);
+-		TTProf::tic(r_apply);
+-
+-		// the splat of CpuKernels::backprojectRef3D, same weights and products. After the sort start[t] is the end of
+-		// tile t, so a slab of z planes is one run of the sorted log.
+-		const size_t mdl_x = mdlX, mdl_x_mdl_y = (size_t)mdlX * (size_t)mdlY;
+-		XFLOAT *v = d_mdlReal;
+-		for (int z = 0; z < mdlZ; z += AccSplatLog::SLAB)
++		if (take.empty()) continue;
+ 		{
+-			const size_t run0 = z ? start[(size_t)z * bands - 1] : 0;
+-			const size_t run1 = start[(size_t)(z + AccSplatLog::SLAB < mdlZ ? z + AccSplatLog::SLAB : mdlZ) * bands - 1];
+-			if (run0 == run1) continue;
+-			std::lock_guard<std::mutex> l0(splat->slabs[z / AccSplatLog::SLAB]), l1(splat->slabs[z / AccSplatLog::SLAB + 1]);
+-			for (size_t i = run0; i < run1; i++)
++			std::lock_guard<std::mutex> l0(splat->slabs[s]), l1(splat->slabs[s + 1]);
++			for (size_t k = 0; k < take.size(); k++)
+ 			{
+-				// TT_RELION_SPLAT_AHEAD=<n> (rlx-lsum): fetch the eight voxel pairs of the pixel n places ahead in the sorted
+-				// log for writing. The log is sorted by tile, not by voxel, so inside a tile every pixel still lands on
+-				// lines the caches have not seen; the addresses are known, so they can be asked for early. Nothing about
+-				// the sums changes: same terms, same order.
+-				static const int ahead = []{ const char *e = getenv("TT_RELION_SPLAT_AHEAD"); return e ? atoi(e) : 0; }();
+-				if (ahead > 0 && i + ahead < run1)
++				const AccSplatPixel *px = &take[k][0];
++				const size_t run1 = take[k].size();
++				for (size_t i = 0; i < run1; i++)
+ 				{
+-					const AccSplatPixel &a = sorted[i + ahead];
+-					const char *c = (const char *)(v + 3UL * ((size_t)(tt_floor(a.zp) - mdlInitZ) * mdl_x_mdl_y
+-						+ (size_t)(tt_floor(a.yp) - mdlInitY) * mdl_x + (size_t)tt_floor(a.xp)));
+-					const size_t row = 3UL * mdl_x * sizeof(XFLOAT), plane = 3UL * mdl_x_mdl_y * sizeof(XFLOAT);
+-					__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1);
+-					__builtin_prefetch(c + row, 1); __builtin_prefetch(c + row + 20, 1);
+-					__builtin_prefetch(c + plane, 1); __builtin_prefetch(c + plane + 20, 1);
+-					__builtin_prefetch(c + plane + row, 1); __builtin_prefetch(c + plane + row + 20, 1);
++					// TT_RELION_SPLAT_AHEAD=<n> (rlx-lsum): fetch the eight voxel pairs of the pixel n places ahead in its
++					// list for writing. A list holds a slab's pixels as they came, so nearly every pixel lands on lines the
++					// caches have not seen; the addresses are known, so they can be asked for early. Nothing about
++					// the sums changes: same terms, same order.
++					static const int ahead = []{ const char *e = getenv("TT_RELION_SPLAT_AHEAD"); return e ? atoi(e) : 0; }();
++					if (ahead > 0 && i + ahead < run1)
++					{
++						const AccSplatPixel &a = px[i + ahead];
++						const char *c = (const char *)(v + 3UL * ((size_t)(tt_floor(a.zp) - mdlInitZ) * mdl_x_mdl_y
++							+ (size_t)(tt_floor(a.yp) - mdlInitY) * mdl_x + (size_t)tt_floor(a.xp)));
++						const size_t row = 3UL * mdl_x * sizeof(XFLOAT), plane = 3UL * mdl_x_mdl_y * sizeof(XFLOAT);
++						__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1);
++						__builtin_prefetch(c + row, 1); __builtin_prefetch(c + row + 20, 1);
++						__builtin_prefetch(c + plane, 1); __builtin_prefetch(c + plane + 20, 1);
++						__builtin_prefetch(c + plane + row, 1); __builtin_prefetch(c + plane + row + 20, 1);
++					}
++					const AccSplatPixel &p = px[i];
++					int x0 = tt_floor(p.xp);
++					XFLOAT fx = p.xp - x0;
++					int y0 = tt_floor(p.yp);
++					XFLOAT fy = p.yp - y0;
++					y0 -= mdlInitY;
++					int z0 = tt_floor(p.zp);
++					XFLOAT fz = p.zp - z0;
++					z0 -= mdlInitZ;
++
++					XFLOAT mfx = (XFLOAT)1.0 - fx;
++					XFLOAT mfy = (XFLOAT)1.0 - fy;
++					XFLOAT mfz = (XFLOAT)1.0 - fz;
++					XFLOAT mfz_mfy = mfz * mfy;
++
++					XFLOAT dd000 = mfz_mfy * mfx;
++					XFLOAT dd001 = mfz_mfy - dd000;
++					XFLOAT dd010 = (mfz - mfz_mfy) * mfx;
++					XFLOAT dd011 = (mfz - mfz_mfy) - dd010;
++					XFLOAT dd100 = (mfy - mfz_mfy) * mfx;
++					XFLOAT dd101 = (mfy - mfz_mfy) - dd100;
++					XFLOAT dd110 = (1 - mfz - mfy + mfz_mfy) * mfx;
++					XFLOAT dd111 = (1 - mfz - mfy + mfz_mfy) - dd110;
++
++					XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
++					q[0] += dd000 * p.real; q[1] += dd000 * p.imag; q[2] += dd000 * p.weight;
++					q[3] += dd001 * p.real; q[4] += dd001 * p.imag; q[5] += dd001 * p.weight;
++					q += 3UL * mdl_x;
++					q[0] += dd010 * p.real; q[1] += dd010 * p.imag; q[2] += dd010 * p.weight;
++					q[3] += dd011 * p.real; q[4] += dd011 * p.imag; q[5] += dd011 * p.weight;
++					q += 3UL * (mdl_x_mdl_y - mdl_x);
++					q[0] += dd100 * p.real; q[1] += dd100 * p.imag; q[2] += dd100 * p.weight;
++					q[3] += dd101 * p.real; q[4] += dd101 * p.imag; q[5] += dd101 * p.weight;
++					q += 3UL * mdl_x;
++					q[0] += dd110 * p.real; q[1] += dd110 * p.imag; q[2] += dd110 * p.weight;
++					q[3] += dd111 * p.real; q[4] += dd111 * p.imag; q[5] += dd111 * p.weight;
+ 				}
+-				const AccSplatPixel &p = sorted[i];
+-				int x0 = tt_floor(p.xp);
+-				XFLOAT fx = p.xp - x0;
+-				int y0 = tt_floor(p.yp);
+-				XFLOAT fy = p.yp - y0;
+-				y0 -= mdlInitY;
+-				int z0 = tt_floor(p.zp);
+-				XFLOAT fz = p.zp - z0;
+-				z0 -= mdlInitZ;
+-
+-				XFLOAT mfx = (XFLOAT)1.0 - fx;
+-				XFLOAT mfy = (XFLOAT)1.0 - fy;
+-				XFLOAT mfz = (XFLOAT)1.0 - fz;
+-				XFLOAT mfz_mfy = mfz * mfy;
+-
+-				XFLOAT dd000 = mfz_mfy * mfx;
+-				XFLOAT dd001 = mfz_mfy - dd000;
+-				XFLOAT dd010 = (mfz - mfz_mfy) * mfx;
+-				XFLOAT dd011 = (mfz - mfz_mfy) - dd010;
+-				XFLOAT dd100 = (mfy - mfz_mfy) * mfx;
+-				XFLOAT dd101 = (mfy - mfz_mfy) - dd100;
+-				XFLOAT dd110 = (1 - mfz - mfy + mfz_mfy) * mfx;
+-				XFLOAT dd111 = (1 - mfz - mfy + mfz_mfy) - dd110;
+-
+-				XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
+-				q[0] += dd000 * p.real; q[1] += dd000 * p.imag; q[2] += dd000 * p.weight;
+-				q[3] += dd001 * p.real; q[4] += dd001 * p.imag; q[5] += dd001 * p.weight;
+-				q += 3UL * mdl_x;
+-				q[0] += dd010 * p.real; q[1] += dd010 * p.imag; q[2] += dd010 * p.weight;
+-				q[3] += dd011 * p.real; q[4] += dd011 * p.imag; q[5] += dd011 * p.weight;
+-				q += 3UL * (mdl_x_mdl_y - mdl_x);
+-				q[0] += dd100 * p.real; q[1] += dd100 * p.imag; q[2] += dd100 * p.weight;
+-				q[3] += dd101 * p.real; q[4] += dd101 * p.imag; q[5] += dd101 * p.weight;
+-				q += 3UL * mdl_x;
+-				q[0] += dd110 * p.real; q[1] += dd110 * p.imag; q[2] += dd110 * p.weight;
+-				q[3] += dd111 * p.real; q[4] += dd111 * p.imag; q[5] += dd111 * p.weight;
+ 			}
+ 		}
+-		TTProf::toc(r_apply);
+-		{
+-			std::lock_guard<std::mutex> l(splat->lists);
+-			for (size_t i = 0; i < batch.size(); i++)
++		std::lock_guard<std::mutex> l(splat->lists);
++		for (size_t k = 0; k < take.size(); k++)
++			if (splat->spare.size() < (size_t)64 * splat->nslabs && take[k].capacity() <= (1u << 17))
+ 			{
+-				if (splat->spare.size() < 64 && batch[i].capacity() <= (1u << 17))
+-				{
+-					batch[i].clear();
+-					splat->spare.emplace_back();
+-					splat->spare.back().swap(batch[i]);
+-				}
++				take[k].clear();
++				splat->spare.emplace_back();
++				splat->spare.back().swap(take[k]);
+ 			}
+-		}
+-		if (!tail) break;
++		take.clear();
+ 	}
+-	if (tail) TTProf::toc(region);
++	TTProf::toc(tail ? region : r_apply);
+ 	std::unique_lock<std::mutex> l(splat->lists);
+-	splat->work.push_back(w);
+ 	splat->flushing--;
+ 	splat->slot.notify_all();
+ 	while (tail && splat->flushing) splat->slot.wait(l);         // a read sees every batch applied
+diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_impl.h
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -1129,7 +1129,7 @@
+ 						BP.mdlX, BP.mdlY, BP.mdlInitY, BP.mdlInitZ, BP.mdlXYZ, optStream);
+ #else
+ 			{
+-			std::vector<AccSplatPixel> splat_log, *defer = NULL;
++			AccSplatLog::Lists splat_log, *defer = NULL;
+ 			AccOrientRows *rows = shared_grid ? BP.shared : NULL;
+ 			if (rows) rows->splat = &CpuKernels::splatShared;
+ 			if (BP.splat) { BP.splatTake(splat_log); defer = &splat_log; }
+diff --git a/src/acc/cpu/cpu_kernels/BP.h b/src/acc/cpu/cpu_kernels/BP.h
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -506,7 +506,7 @@
+ 		int max_r2_vol, XFLOAT padding_factor,
+ 		unsigned mdl_x, unsigned mdl_y, int mdl_inity, int mdl_initz,
+ 		tbb::spin_mutex *mutexes,
+-		std::vector<AccSplatPixel> *defer, AccBackprojector *bp_defer);
++		AccSplatLog::Lists *defer, AccBackprojector *bp_defer);
+ 
+ template < bool CTF_PREMULTIPLIED >
+ inline
+@@ -538,7 +538,7 @@
+ 		int      mdl_inity,
+ 		int      mdl_initz,
+ 		tbb::spin_mutex *mutexes,
+-		std::vector<AccSplatPixel> *defer = NULL,
++		AccSplatLog::Lists *defer = NULL,
+ 		AccBackprojector *bp_defer = NULL,
+ 		AccOrientRows *shared = NULL)
+ {
+@@ -709,7 +709,7 @@
+ 		int max_r2_vol, XFLOAT padding_factor,
+ 		unsigned mdl_x, unsigned mdl_y, int mdl_inity, int mdl_initz,
+ 		tbb::spin_mutex *mutexes,
+-		std::vector<AccSplatPixel> *defer, AccBackprojector *bp_defer)
++		AccSplatLog::Lists *defer, AccBackprojector *bp_defer)
+ {
+ 			alignas(MEM_ALIGN) XFLOAT xp[xmax + 1], yp[xmax + 1], zp[xmax + 1];
+ 			size_t mdl_x_mdl_y = (size_t)mdl_x * (size_t)mdl_y;
+@@ -747,8 +747,8 @@
+ 				if (defer)
+ 				{
+ 					AccSplatPixel sp = {xp[x], yp[x], zp[x], real[x], imag[x], Fweight[x]};
+-					defer->push_back(sp);
+-					if (bp_defer && defer->size() >= (1u << 16))
++					defer->add(sp);
++					if (bp_defer && defer->n >= (1u << 16))
+ 					{
+ 						bp_defer->splatGive(*defer);
+ 						bp_defer->splatTake(*defer);
+@@ -858,7 +858,7 @@
+ 	{
+ 		alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
+ 		XFLOAT s_eulers[9];
+-		std::vector<AccSplatPixel> splat_log, *defer = NULL;
++		AccSplatLog::Lists splat_log, *defer = NULL;
+ 		if (BP.splat) { BP.splatTake(splat_log); defer = &splat_log; }
+ 		for (int b; (b = next++) < AccOrientRows::BUCKETS; )
+ 			for (AccOrientRows::Row *r = t.bucket[b]; r; r = r->next)
