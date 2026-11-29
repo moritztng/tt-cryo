@@ -1,0 +1,17 @@
+a26: it026 on 32 chips, chip wavg off / on, rank CPU read from rlx-full3's arms (2026-11-29 11:18-11:48Z)
+
+The arms are rlx-full3's (tree f83a82c3 = this branch's f2f31c5b merged, relion-xc, the job's it025 state,
+32 chips K=4, 9 ranks, --j 288, TT_RELION_SPLAT_AHEAD=32 in both; on = TT_RELION_WAVG=1). E wall, pose rows and
+the chip spans are its readings (wk/rlx-full3 results/full3/README.md). Rank CPU below is summed over the eight
+followers' TTPROF lines (oneParticle cpu-s / particles).
+
+arm        wavg  rank CPU ms  wavg cpu  backproject  E wall s  AICLK min (under 1200)  load1 median
+a26_288    off   127.3        79.2      33.9         210       1350 (0 of 6464)        295
+a26_wavg   on     57.6         2.1      37.2         164       1343 (0 of 5888)        111
+a26_288b   off   126.7        78.8      33.9         202       1350 (0 of 6560)        317
+a26_wavgb  on     56.5         2.1      36.8         166       1350 (0 of 5920)        114
+
+0 of 105,247 rows differ between off and on in any pose or score column (rlx-full3's cmp).
+The off arms read 127 ms where three ranks on eight chips read 80-94: 9 x 288 threads on 64 hardware threads
+spin, and cpu-ms counts the spin. With the wavg on the chips are busy half the time (14.8 busy, 14.9 idle
+chip-ms per particle), so the E wall is bound by the ranks' remaining work, of which the splat is 37 of 56 ms.
