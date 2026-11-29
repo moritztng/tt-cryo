@@ -183,7 +183,8 @@ class _Server:
 
     def _start(self):
         import subprocess
-        self.p = subprocess.Popen([_PYTHON, "-m", "tt_relion.device_server", _FIDELITY],
+        pin = ["taskset", "-c", _SERVER_CPUS] if _SERVER_CPUS else []
+        self.p = subprocess.Popen(pin + [_PYTHON, "-m", "tt_relion.device_server", _FIDELITY],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self._env, text=True)
 
     def wait_ready(self, retries=3):
@@ -1177,6 +1178,9 @@ def _use_own(batch, same):
 # when they ask: the chip waits on the server's host work, RELION's threads lose only the slices the server takes.
 # 0 (the default): off.
 _NICE = int(os.environ.get("TT_RELION_NICE", "0"))
+# TT_RELION_SERVER_CPUS=<taskset list, "0-15">: the device servers run on these cores only. With RLX_RANK_CPUS (rank.sh)
+# keeping RELION's threads off them, a server never queues behind ranks x --j threads for a core. Empty: no pinning.
+_SERVER_CPUS = os.environ.get("TT_RELION_SERVER_CPUS", "")
 _YIELD = float(os.environ.get("TT_RELION_YIELD_MS", "250")) / 1e3       # 0 = off
 # TT_RELION_STAGE=1 (default): staged hand-over. A full batch does not wait for an idle chip: its leader writes it to
 # a chip that still runs the batch before it (a second shared segment, the request in the server's pipe), so the
