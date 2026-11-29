@@ -9,7 +9,9 @@ say() { echo "$(date -u +%FT%TZ) chain8 $*" >> $S; }
 END=$(date -d ${GIVE_UP:-2026-11-29T16:00:00Z} +%s)
 OWN="TT_RELION_OWN_DIRECT=1 TT_RELION_OWN_FOLD=1 TT_RELION_PROJ_AHEAD=1"
 . $F/win.sh
-nodes_closed() { for n in "$@"; do [ -z "$(cat /proc/driver/tenstorrent/$n/pids 2>/dev/null)" ] || return 1; done; }
+# chip c is node c + 8; a rank of another row holds the chip's lease before its server opens the node
+nodes_closed() { for n in "$@"; do [ -z "$(cat /proc/driver/tenstorrent/$n/pids 2>/dev/null)" ] || return 1
+    flock -n /tmp/tt-bio-device-leases/$(hostname)-card$((n - 8)).json true 2>/dev/null || return 1; done; }
 wait_free() { until { ! inwin && nodes_closed "$@"; }; do
     [ -e $F/STOP ] && { say "STOP"; exit 3; }
     [ -e $HOME/fleet/HANDBACK ] && { say "HANDBACK"; exit 3; }
