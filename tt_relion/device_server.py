@@ -20,6 +20,9 @@ returns d2 [R, O] for R (particle, translation) rows of N particles, "dims" = [N
 float32 and back to back: the model [nvox, 2] (only when "model_sent"), eul [O, 9], x [P], y [P], xr [N, P],
 xi [N, P], w [N, P], tx [R], ty [R], the particle of each row [R], then out.
 "model" = [key, X, Y, Z, initY, initZ, maxR2, pf, nvox]; "ref_key" marks an orientation set to keep on the chip.
+
+"op": "splat" and "splat_read" are the back-projection on the chip (tt_relion/splat.py serve): batches of weighted
+images go into a volume resident in the chip's DRAM, and one read an iteration returns it as float64.
 EOF on stdin closes the device and exits.
 """
 import json
@@ -60,6 +63,7 @@ def main():
     shm, segs = None, {}                # the client's shared segments by name
     held_key, held = None, None
     res = None                          # the resident diff2 state of this chip, made on first use
+    spl, spl_n, spl_s = None, 0, 0.0    # the resident back-projection volume, its requests and the seconds in them
     batchlog = os.environ.get("TT_RELION_BATCHLOG", "") not in ("", "0")
     seen = {}                           # the op's phase seconds at the last batch line
     t_open, calls, client = time.time(), 0, {}
@@ -84,6 +88,16 @@ def main():
             if s_ is not None:
                 s_.close()
         shm = segs[name]
+        if req.get("op") in ("splat", "splat_read"):
+            from tt_relion import splat
+            spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap: splat.Chip(dev, r, pf, orientations=cap))
+            spl_n, spl_s = spl_n + 1, spl_s + time.time() - t0
+            mm += time.time() - t0        # the chip is busy with it: counted in busy_s
+            if batchlog:
+                print("TTSPLAT %.4f %.4f %s %s" % (t0, time.time() - t0, req["op"], " ".join(str(d) for d in req["dims"])),
+                      file=sys.stderr, flush=True)
+            reply.write("ok\n")
+            continue
         if req.get("op") == "wavg":
             # RELION's wavg sums of N particles as shell sums (Resident.wavg_shells). The segment (wavg_wire): float64 w [O, T]
             # (normalised, 0 where not significant) and out [3, shells] (parts, XA, AA), then float32 eul [O, 9],
@@ -244,6 +258,8 @@ def main():
     # The WALLMAP reads this (perf/rlx/wallmap.py). busy_s = up + mm + down; mm_s is the matmul alone,
     # synchronised; the client fields are the bridge's (round trip incl. the server, shm copies, bytes).
     # Print before close_device so teardown time is excluded from cpu_s and totals flush even if teardown hangs.
+    if spl_n:
+        print("TTSPLATS chip=%s calls=%d s=%.3f" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), spl_n, spl_s), file=sys.stderr, flush=True)
     if wavg_n:
         print("TTWAVG chip=%s calls=%d s=%.3f" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), wavg_n, wavg_s), file=sys.stderr, flush=True)
     print("TTDEV chip=%s calls=%d busy_s=%.3f up_s=%.3f mm_s=%.3f down_s=%.3f life_s=%.3f client=%s"

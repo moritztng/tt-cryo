@@ -75,6 +75,29 @@ def volume(sums, org, shape, init, C=CUBE):
     return out
 
 
+def words(n, r):
+    """float32 words of a "splat" request: eul [n, 9], then rows [n, 2 r + 1, r + 1, 3]."""
+    return n * 9 + n * (2 * r + 1) * (r + 1) * 3
+
+
+def serve(vol, req, mem, make):
+    """device_server's two ops on the request's shared memory `mem`. "splat", dims [n, r, pf, capacity]: a batch into
+    the resident volume. "splat_read", dims [Z, Y, X, init z, init y]: the volume as float64 [Z, Y, X, 3] into the
+    segment, and the resident volume starts again from zero. vol is the Chip (or Host) so far; make(r, pf, capacity)
+    builds one on the first batch of a radius. Returns vol."""
+    if req["op"] == "splat":
+        n, r, pf, cap = req["dims"]
+        if vol is None or (vol.r, vol.pf) != (r, pf):
+            vol = make(r, pf, cap)
+        buf = np.ndarray((words(n, r),), np.float32, mem)
+        vol.batch(buf[:9 * n].reshape(n, 9), buf[9 * n:].reshape(n, 2 * r + 1, r + 1, 3))
+    else:
+        Z, Y, X, iz, iy = req["dims"]
+        out = np.ndarray((Z, Y, X, 3), np.float64, mem)
+        out[:] = 0 if vol is None else vol.read((Z, Y, X), (iz, iy))
+    return vol
+
+
 class Host:
     """The chip's two programs on the host, from the kernel's own source (kernels/splat_cube/host.cpp): batch() is a
     batch of orientations into the resident volume, read() the volume as float64. For tests and the float64 gate."""
@@ -104,8 +127,10 @@ class Host:
                                   p(rows), ctypes.c_uint32(W), ctypes.c_uint32(self.S), ctypes.c_int32(self.r))
 
     def read(self, shape, init):
+        """The volume in RELION's layout (volume()); the resident sums are zero afterwards."""
         out = np.zeros(self.sums.size // 3, np.uint64)
         self.lib.splat_cube_flt(self.sums.ctypes.data_as(ctypes.c_void_p), out.ctypes.data_as(ctypes.c_void_p), ctypes.c_uint64(out.size))
+        self.sums[:] = 0
         return volume(out.view(np.float64).reshape(len(self.org), -1), self.org, shape, init, self.C)
 
 
@@ -179,6 +204,7 @@ class Chip:
         return np.ascontiguousarray(self.ttnn.to_torch(self.vol).numpy()).view(np.uint32).reshape(len(self.org), -1)
 
     def read(self, shape, init):
+        """The volume in RELION's layout (volume()); the resident sums are zero afterwards."""
         self._run(3, 0, self.out)
         f = np.ascontiguousarray(self.ttnn.to_torch(self.out).numpy()).view(np.float64).reshape(len(self.org), -1)
         return volume(f, self.org, shape, init, self.C)
