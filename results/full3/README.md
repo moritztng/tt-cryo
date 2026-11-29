@@ -94,3 +94,19 @@ Accuracy (same gate as full5): masked resolution 3.23758 A (band 3.2266 to 3.270
 AICLK: 1337 MHz minimum over all 32 chips from the moment they were up (66 s in, after the host-only first iteration) to the end; the only rows under 1200 are the last second, when the devices close. load1 2 to 329, peak resident memory 349 GB. Chips were busy 0.582 of the 2,458 s span between the first and last request.
 
 Where the time still is: the three 0.234 deg iterations and the final one are 889 s, a third of the job; it002 did not move (175 s); 744 s pass outside the E and M steps.
+
+## Tail window: equal jobs per follower and the slab-list splat on 32 chips (16:33Z to 16:42Z, 29 Nov)
+
+Four one-iteration arms, 9 ranks, 4 chips per worker rank, `--j 288`, tree `295946f7`. Raw lines: `tail_status.txt`. Each pair runs one binary series off and on: equal jobs per follower of a half set (`relion5-pool-even`, rlx-global2) from full5's it003 state, and the slab-list splat (`relion5-splat-slab`, rlx-late) from its it025 state with `TT_RELION_WAVG=252`.
+
+| arm | from | wall s | E s | span s | chip-ms busy / idle | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| stock jobs (`TT_RELION_POOL_EVEN=0`) | it003 | 68.5 | 43 | 45.4 | 9.22 / 4.61 | 1343 | 16 |
+| equal jobs | it003 | 71.6 | 41 | 48.6 | 9.19 / 5.63 | 1343 | 54 |
+| sorted splat | it025 | 183.3 | 134 | 157.0 | 11.37 / 12.52 | 1331 | 65 |
+| slab-list splat | it025 | 167.0 | 120 | 140.6 | 10.92 / 10.49 | 1343 | 93 |
+
+No AICLK sample under 1200 MHz in any arm.
+
+- Slab-list splat: E 134 to 120 s and the E-step span 157.0 to 140.6 s at the it026 shape. The ranks' backproject timer, summed over the 8 worker ranks, drops from 4,060 to 3,160 s wall (3,499 to 2,776 s cpu). 0 of 105,247 rows differ in any column of the data star, significant-sample counts and log-likelihood included. The next job carries it.
+- Equal jobs: no gain in this pair. The off arm ran first on a quiet box (load1 2 to 22) and reads 13.83 chip-ms per particle; the on arm reads 14.81 at load1 46 to 77, and the same shape read 14.34 two hours earlier at load1 42 to 55. The three readings are inside what order and load move, so the 8-chip gain (idle 2.34 to 1.40) is not shown on 32 chips. Poses: 0 rows in Rot, Tilt, Psi and OriginX, one particle moves one 1.34 A step in OriginY. Not merged; it needs an off / on / on / off set at equal load to be read.

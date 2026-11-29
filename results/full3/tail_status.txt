@@ -1,0 +1,83 @@
+2026-11-29T16:33:35Z d130 tt-smi -glx_reset rc 0 tree src.295946f7 295946f7 build relion-xc load1 1.55
+2026-11-29T16:33:35Z d130 armed src.295946f7 relion-xc window to 17:05Z load1 1.55
+2026-11-29T16:33:35Z d130 a04_p0 start it004 --j 288 [RELION_BIN=~/rlx-global2/relion-xp/relion_refine_mpi_xp TT_RELION_POOL_EVEN=0] MemAvailable 431 GB load1 1.55
+2026-11-29T16:34:43Z d130 a04_p0 rc=1 wall 1:08.47 done=yes aiclk samples 1568 under1200 0 min 1343 load1 during 1.55-21.91 median 16.14 load1 76.53
+it004 E      43 s  M      0 s
+iterations 1  E 43 s  M 0 s
+estep 1: wall_s 45.4 batches 8868 busy_s 968.5 busy_share 0.667 idle_ms_per_batch 37 tail_idle_s 106.4 slow_batches 4 slow_excess_s 12.2
+estep 1: wall_s 45.4 particles 105026 chip_ms/p 13.83 busy 9.22 idle 4.61 busy_share 0.667
+  P 9188 fine: batches 4409 p/b 23.8 rows/b 947 O/b 662 ms/b 141 | chip_ms/p 5.93: read_req 0.01 host 0.39 proj 3.82 refdig 0.00 imgdig 1.57 prod 0.00 read 0.15 wait 0.01 | slept 2.57 cpu 3.37 dense_chunks 0 reproj_batches 4409
+  P 285 coarse: batches 4459 p/b 23.5 rows/b 494 O/b 4608 ms/b 77 | chip_ms/p 3.29: read_req 0.04 host 0.20 proj 0.02 refdig 0.03 imgdig 0.32 prod 1.92 read 0.75 wait 0.01 | slept 1.26 cpu 2.28 dense_chunks 1708 reproj_batches 32
+TTPROF oneParticle                                    11111.9056        84.1577        10241   100.00%
+TTPROF storeWeightedSums                                 25.5751        24.9459        10241    29.64%
+TTPROF oneParticle                                    11595.4241        92.8355        10240   100.00%
+TTPROF storeWeightedSums                                 29.5290        28.9632        10240    31.20%
+cmp full5 a04_p0 it004
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 357.964
+_rlnAngleTilt differ 105247 max 169.404
+_rlnAnglePsi differ 105247 max 357.828
+_rlnOriginXAngst differ 105247 max 12.7987
+_rlnOriginYAngst differ 105247 max 12.7987
+_rlnNrOfSignificantSamples differ 95778 max 7874
+2026-11-29T16:34:46Z d130 a04_p1 start it004 --j 288 [RELION_BIN=~/rlx-global2/relion-xp/relion_refine_mpi_xp] MemAvailable 430 GB load1 76.53
+2026-11-29T16:35:57Z d130 a04_p1 rc=1 wall 1:11.62 done=yes aiclk samples 1696 under1200 0 min 1343 load1 during 45.59-76.53 median 54.35 load1 58.91
+it004 E      41 s  M      0 s
+iterations 1  E 41 s  M 0 s
+estep 1: wall_s 48.6 batches 8874 busy_s 964.8 busy_share 0.620 idle_ms_per_batch 47 tail_idle_s 121.6 slow_batches 2 slow_excess_s 4.0
+estep 2: wall_s 1.1 batches 98 busy_s 14.8 busy_share 0.416 idle_ms_per_batch 196 tail_idle_s 0.0 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 48.6 particles 105029 chip_ms/p 14.81 busy 9.19 idle 5.63 busy_share 0.620
+  P 9188 fine: batches 4401 p/b 23.8 rows/b 948 O/b 663 ms/b 141 | chip_ms/p 5.90: read_req 0.01 host 0.38 proj 3.82 refdig 0.00 imgdig 1.55 prod 0.00 read 0.14 wait 0.01 | slept 2.57 cpu 3.34 dense_chunks 0 reproj_batches 4401
+  P 285 coarse: batches 4473 p/b 23.5 rows/b 493 O/b 4608 ms/b 77 | chip_ms/p 3.28: read_req 0.05 host 0.20 proj 0.02 refdig 0.03 imgdig 0.32 prod 1.92 read 0.74 wait 0.01 | slept 1.26 cpu 2.27 dense_chunks 1834 reproj_batches 32
+estep 2: wall_s 1.1 particles 2218 chip_ms/p 16.03 busy 6.68 idle 9.36 busy_share 0.416
+TTPROF oneParticle                                    12744.9033       118.8564        16385   100.00%
+TTPROF storeWeightedSums                                 31.1442        30.5543        16385    25.71%
+TTPROF oneParticle                                    11879.1970        96.2567        13057   100.00%
+TTPROF storeWeightedSums                                 28.7290        28.2132        13057    29.31%
+cmp full5 a04_p1 it004
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 357.964
+_rlnAngleTilt differ 105247 max 169.404
+_rlnAnglePsi differ 105247 max 357.828
+_rlnOriginXAngst differ 105247 max 12.7987
+_rlnOriginYAngst differ 105247 max 12.7987
+_rlnNrOfSignificantSamples differ 95778 max 7874
+2026-11-29T16:36:00Z d130 a26_xc start it026 --j 288 [TT_RELION_WAVG=252] MemAvailable 430 GB load1 54.99
+2026-11-29T16:39:03Z d130 a26_xc rc=1 wall 3:03.27 done=yes aiclk samples 5472 under1200 0 min 1331 load1 during 43.56-75.63 median 64.78 load1 55.60
+it026 E     134 s  M      0 s
+iterations 1  E 134 s  M 0 s
+estep 1: wall_s 157.0 batches 7582 busy_s 2390.4 busy_share 0.476 idle_ms_per_batch 326 tail_idle_s 304.1 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 157.0 particles 210233 chip_ms/p 23.89 busy 11.37 idle 12.52 busy_share 0.476
+  P 26341 coarse: batches 7582 p/b 27.7 rows/b 240 O/b 2862 ms/b 315 | chip_ms/p 11.37: read_req 0.12 host 1.45 proj 7.69 refdig 0.00 imgdig 2.00 prod 0.00 read 0.10 wait 0.02 | slept 6.18 cpu 10.66 dense_chunks 0 reproj_batches 7582
+TTPROF oneParticle                                    37967.8248       588.0087        11264   100.00%
+TTPROF storeWeightedSums                              11896.9428       428.9740        11264    72.95%
+TTPROF oneParticle                                    43243.9370       698.3789        13824   100.00%
+TTPROF storeWeightedSums                              13790.8663       530.4870        13824    75.96%
+cmp full5 a26_xc it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90656 max 37
+2026-11-29T16:39:08Z d130 a26_xd start it026 --j 288 [TT_RELION_WAVG=252 RELION_BIN=~/rlx-late/relion-xd/build/bin/relion_refine_mpi] MemAvailable 430 GB load1 55.60
+2026-11-29T16:41:55Z d130 a26_xd rc=1 wall 2:46.96 done=yes aiclk samples 4480 under1200 0 min 1343 load1 during 51.31-150.29 median 92.66 load1 56.00
+it026 E     120 s  M      2 s
+iterations 1  E 120 s  M 2 s
+estep 1: wall_s 140.6 batches 7469 busy_s 2295.2 busy_share 0.510 idle_ms_per_batch 280 tail_idle_s 258.7 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 140.6 particles 210211 chip_ms/p 21.41 busy 10.92 idle 10.49 busy_share 0.510
+  P 26341 coarse: batches 7469 p/b 28.1 rows/b 243 O/b 2906 ms/b 307 | chip_ms/p 10.92: read_req 0.11 host 1.29 proj 7.68 refdig 0.00 imgdig 1.75 prod 0.00 read 0.08 wait 0.01 | slept 6.18 cpu 9.80 dense_chunks 0 reproj_batches 7469
+TTPROF oneParticle                                    39809.6904       570.7013        13824   100.00%
+TTPROF storeWeightedSums                              13071.2182       414.9360        13824    72.71%
+TTPROF oneParticle                                    32724.7179       466.3520        10752   100.00%
+TTPROF storeWeightedSums                              10512.0492       344.8921        10752    73.96%
+cmp full5 a26_xd it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90656 max 37
+2026-11-29T16:41:57Z d130 wd130 done load1 56.00
