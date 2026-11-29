@@ -1,0 +1,52 @@
+diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
+index c3a66a6d..88a80076 100644
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -113,6 +113,11 @@ void AccBackprojector::splatGive(std::vector<AccSplatPixel> &log)
+ 	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 2 * splat->batch_pixels);
+ }
+ 
++// floor() of a volume coordinate as an int (rlx-lsum). RELION is built without -march, so floorf is a call into libm,
++// seven times per pixel of the deferred splat. Truncate and step down when that went up: the same integer as
++// (int)floorf(v) for every finite v inside int range, so every term of the splat is the same.
++static inline int tt_floor(XFLOAT v) { const int t = (int)v; return t - ((XFLOAT)t > v); }
++
+ void AccBackprojector::splatFlush(bool wait, bool tail)
+ {
+ 	if (!splat) return;
+@@ -153,7 +158,7 @@ void AccBackprojector::splatFlush(bool wait, bool tail)
+ 		const int BAND = 32, bands = (mdlY + BAND - 1) / BAND;
+ 		std::vector<unsigned> &start = w->start;
+ 		start.assign((size_t)mdlZ * bands + 1, 0);
+-		#define TT_SPLAT_TILE(p) ((size_t)((int)floorf((p).zp) - mdlInitZ) * bands + ((int)floorf((p).yp) - mdlInitY) / BAND)
++		#define TT_SPLAT_TILE(p) ((size_t)(tt_floor((p).zp) - mdlInitZ) * bands + (tt_floor((p).yp) - mdlInitY) / BAND)
+ 		for (size_t i = 0; i < batch.size(); i++)
+ 			for (size_t k = 0; k < batch[i].size(); k++) start[TT_SPLAT_TILE(batch[i][k]) + 1]++;
+ 		for (size_t t = 0; t + 1 < start.size(); t++) start[t + 1] += start[t];
+@@ -185,8 +190,8 @@ void AccBackprojector::splatFlush(bool wait, bool tail)
+ 				if (ahead > 0 && i + ahead < run1)
+ 				{
+ 					const AccSplatPixel &a = sorted[i + ahead];
+-					const char *c = (const char *)(v + 3UL * ((size_t)((int)floorf(a.zp) - mdlInitZ) * mdl_x_mdl_y
+-						+ (size_t)((int)floorf(a.yp) - mdlInitY) * mdl_x + (size_t)(int)floorf(a.xp)));
++					const char *c = (const char *)(v + 3UL * ((size_t)(tt_floor(a.zp) - mdlInitZ) * mdl_x_mdl_y
++						+ (size_t)(tt_floor(a.yp) - mdlInitY) * mdl_x + (size_t)tt_floor(a.xp)));
+ 					const size_t row = 3UL * mdl_x * sizeof(XFLOAT), plane = 3UL * mdl_x_mdl_y * sizeof(XFLOAT);
+ 					__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1);
+ 					__builtin_prefetch(c + row, 1); __builtin_prefetch(c + row + 20, 1);
+@@ -194,12 +199,12 @@ void AccBackprojector::splatFlush(bool wait, bool tail)
+ 					__builtin_prefetch(c + plane + row, 1); __builtin_prefetch(c + plane + row + 20, 1);
+ 				}
+ 				const AccSplatPixel &p = sorted[i];
+-				int x0 = floorf(p.xp);
++				int x0 = tt_floor(p.xp);
+ 				XFLOAT fx = p.xp - x0;
+-				int y0 = floorf(p.yp);
++				int y0 = tt_floor(p.yp);
+ 				XFLOAT fy = p.yp - y0;
+ 				y0 -= mdlInitY;
+-				int z0 = floorf(p.zp);
++				int z0 = tt_floor(p.zp);
+ 				XFLOAT fz = p.zp - z0;
+ 				z0 -= mdlInitZ;
+ 
