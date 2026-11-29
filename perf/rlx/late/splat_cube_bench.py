@@ -132,7 +132,7 @@ def hits(lo, nh):
     return out
 
 
-def reference2(lo, nh):
+def reference2(lo, nh, times=1):
     acc = [0] * (S * S * S * 3)
     for h, ((yi, xi), X) in enumerate(hits(lo, nh)):
         if len(yi) == 0:
@@ -145,7 +145,7 @@ def reference2(lo, nh):
         if h & 1:
             v[:, 1] = -v[:, 1]
         reference(p, v, acc)
-    return to_words(acc)
+    return to_words([a * times for a in acc])
 
 
 def counts(nh, org):
@@ -270,21 +270,27 @@ print(json.dumps(dict(mode="planes", size=SIZE, cube=C, cores=ncores, half_plane
                       us_a_pixel_slowest_core=round((walls[NH] - walls["far"]) / max(1, npx.max()) * 1e6, 3),
                       aiclk_min=lo, aiclk_med=med, load1=open("/proc/loadavg").read().split()[0])), flush=True)
 
-# The job's form: every cube of the half sphere resident, one batch of NH half planes (NO orientations, about NO / 17
-# particles at the it026 shape). Parity on four cubes of a few thousand pixels; the wall is the chip's time for the batch.
+# The job's form: every cube of the half sphere resident, batches of NH half planes (NO orientations, about NO / 17
+# particles at the it026 shape) added one after the other into the same volume. The first run of this shape also
+# builds the kernel, so the wall is the second batch's; s_0 is the cubes' loads and stores alone. Parity on four
+# cubes of a few thousand pixels after both batches: twice the brute force's sums.
 NV = len(ALL)
 VOL, DEAL = put(np.zeros((NV, CW), np.uint32)), deal(ALL)
 vpx = counts(NH, ALL)[0]
+run(0, 2, (VOL, DEAL))
 clk = Clock(nodes)
-wall = run(NH, 2, (VOL, DEAL))
+wall0 = run(0, 2, (VOL, DEAL))
+walls = [run(NH, 2, (VOL, DEAL)) for _ in range(2)]
 lo, med = clk.stop()
+wall = walls[1]
 got = cubes_back(VOL, NV)
 check = np.argsort(np.abs(vpx - 3000))[:4]
-bad = sum(int((got[j] != reference2(ALL[j], NH)).sum()) for j in check)
+bad = sum(int((got[j] != reference2(ALL[j], NH, 2)).sum()) for j in check)
 dealt = np.array([vpx[m].sum() for m in DEAL[2]])
 print(json.dumps(dict(mode="volume", size=SIZE, cube=C, cores=ncores, cubes=NV, volume_mb=round(NV * CW * 4 / 1e6), half_planes=NH,
-                      pixels=int(vpx.sum()), pixels_a_core_mean=int(dealt.mean()), pixels_a_core_max=int(dealt.max()),
-                      cubes_checked=4, pixels_checked=int(vpx[check].sum()), words_differ=bad, s_batch=round(wall, 4),
-                      us_a_pixel_chip=round(wall * ncores / max(1, vpx.sum()) * 1e6, 3),
+                      batches=2, pixels=int(vpx.sum()), pixels_a_core_mean=int(dealt.mean()), pixels_a_core_max=int(dealt.max()),
+                      cubes_checked=4, pixels_checked=int(vpx[check].sum()), words_differ=bad, s_0=round(wall0, 4),
+                      s_batch_1=round(walls[0], 4), s_batch=round(wall, 4),
+                      us_a_pixel_slowest_core=round((wall - wall0) / max(1, dealt.max()) * 1e6, 3),
                       chip_ms_a_particle=round(wall / (NO / 17) * 1e3, 2), aiclk_min=lo, aiclk_med=med,
                       load1=open("/proc/loadavg").read().split()[0])), flush=True)
