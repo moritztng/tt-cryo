@@ -325,3 +325,56 @@ lf13                                     res 10.263830  dOri 0.151549 dOff 0.157
 lf13 vs lf11: 0 of 13,156 Rot / Tilt / Psi rows, half maps 1-corr 0 / 2.07e-12. 28.7 -> 23.1 chip-ms per particle,
 E wall 54.1 -> 41.2 s: no slow first batch is left (slow_excess_s 78.5 -> 0.0), each chip has its table 0.37-0.56 s
 after the model arrives with all 8 uploading at once. AICLK min 1350 (400 samples), load1 38-41.
+
+## Final iteration (subset it034 + final it035), chips 16-23 K=4: ln0 = digit form + host table, ln1 = flat direct form + chip table
+cmp ln0 ln1 (final)
+rows 13156 vs 13156
+_rlnAngleRot differ 7 max 1.27914
+_rlnAngleTilt differ 7 max 0.368022
+_rlnAnglePsi differ 9 max 0.469253
+_rlnOriginXAngst differ 4 max 0.32462
+_rlnOriginYAngst differ 2 max 0.32462
+_rlnMaxValueProbDistribution differ 12695 max 0.048324
+_rlnLogLikeliContribution differ 1301 max 18.6
+_rlnNrOfSignificantSamples differ 26 max 1
+ln1 vs ln0 half1 unfil 1-corr 3.211e-07
+ln1 vs ln0 half2 unfil 1-corr 5.568e-07
+px 1.3400 A  corr 1.000000  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 1.0000
+cmp ln0 ln1 run_it034_data.star
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 9309 max 0.006108
+_rlnLogLikeliContribution differ 8 max 0.1
+_rlnNrOfSignificantSamples differ 4 max 1
+cmp rec_n35 ln1 run_it034_data.star (rec_n35 = RELION --cpu on the same subset state)
+rows 13156 vs 13156
+_rlnAngleRot differ 23 max 1.03822
+_rlnAngleTilt differ 23 max 0.189297
+_rlnAnglePsi differ 27 max 1.17577
+_rlnOriginXAngst differ 5 max 0.324614
+_rlnOriginYAngst differ 7 max 0.32462
+_rlnMaxValueProbDistribution differ 13150 max 0.076556
+_rlnLogLikeliContribution differ 361 max 0.3
+_rlnNrOfSignificantSamples differ 45 max 1
+cmp rec_n35 ln0 run_it034_data.star (rec_n35 = RELION --cpu on the same subset state)
+rows 13156 vs 13156
+_rlnAngleRot differ 23 max 1.03822
+_rlnAngleTilt differ 23 max 0.189297
+_rlnAnglePsi differ 27 max 1.17577
+_rlnOriginXAngst differ 5 max 0.324614
+_rlnOriginYAngst differ 7 max 0.32462
+_rlnMaxValueProbDistribution differ 13150 max 0.076555
+_rlnLogLikeliContribution differ 363 max 0.3
+_rlnNrOfSignificantSamples differ 45 max 1
+ln1: aiclk rows 172, up from +9.4 s to +180.2 s of 181.2 s, samples 1296 under1200 0 min 1343; rows after the last up row: 1
+ln0: aiclk rows 417, up from +9.4 s to +433.4 s of 434.4 s, samples 3256 under1200 0 min 1343; rows after the last up row: 1
+2026-11-29T05:04:38Z ln1 rc=0 wall 3:01.54 final=yes aiclk samples 1304 under1200 8 min 800 psm 20 load1 67.94
+2026-11-29T05:04:38Z chain30 ln1 model_s per chip: 0.4819 0.4795 0.5087 0.5180 0.3444 0.4755 0.4771 0.4728 2.2299 1.8139 3.8782 3.2056 4.9202 5.2781 6.1209 6.3965 
+2026-11-29T06:19:46Z ln0 rc=0 wall 7:14.58 final=yes aiclk samples 3264 under1200 8 min 800 psm 28 load1 23.59
+ln1 vs ln0, final it035: 53.5 chip-ms per particle busy (61.4 wall) against 157.9 (165.7), E 100.9 s against 272.0 s.
+it034: 23.3 against 70.6, 0 pose rows between the two forms; each differs from the CPU run by the same 23 Rot rows.
+The "under1200 8 min 800" of the rc lines is the one clock row written after the chips closed (clkmin lines above).
