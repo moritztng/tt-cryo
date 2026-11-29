@@ -427,6 +427,18 @@ int main(int argc, char **argv)
 				std::fwrite(fparts.data(), 4, P, f); std::fwrite(fXA.data(), 4, P, f); std::fwrite(fAA.data(), 4, P, f);
 				std::fclose(f);
 			}
+			if (FILE *f = std::fopen((out_path + ".vol").c_str(), "wb"))      // the fused splat, sparse: voxel, real, imag, weight
+			{
+				for (size_t i = 0; i < vol[1].n; i++)
+				{
+					const float *q = &vol[1].v[3 * i];
+					if (q[0] == 0 && q[1] == 0 && q[2] == 0) continue;
+					const float rec[4] = {(float)i, q[0], q[1], q[2]};
+					const int64_t at = (int64_t)i;
+					std::fwrite(&at, 8, 1, f); std::fwrite(rec + 1, 4, 3, f);
+				}
+				std::fclose(f);
+			}
 		}
 		tot_f[0] += tf[0]; tot_f[1] += tf[1]; worst_f = std::max(worst_f, ef); worst_fs = std::max(worst_fs, efs);
 		if (sink != sink) std::printf("nan\n");
