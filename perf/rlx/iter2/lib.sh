@@ -1,7 +1,7 @@
 # rlx-iter2 arms on anx (sourced): relion-ya = the job series + relion5-peer-memory, on rlx-iter's arm.sh.
 # arm TAG EVERY MAX_S "ENV" chips|"" [IT]; cmp A B IT: pose rows and half maps of run B against run A.
 I=$HOME/rlx-iter2; F=$HOME/rlx-full2; T=$I/src; S=$I/runs/status; PY=$HOME/fleet/env/bin/python
-B=$I/relion-ya/build/bin/relion_refine_mpi; J="TT_RELION_WAVG=252 TT_RELION_SPLAT_AHEAD=32 TT_RELION_ITER_CLOCK=1"
+B=${B:-$I/relion-ya/build/bin/relion_refine_mpi}; J="TT_RELION_WAVG=252 TT_RELION_SPLAT_AHEAD=32 TT_RELION_ITER_CLOCK=1"
 say() { echo "$(date -u +%FT%TZ) $* load1 $(cut -d' ' -f1 /proc/loadavg)" >> $S; }
 cmp() { say "cmp $1 $2 it$3: $($PY $T/perf/rlx/star_cmp.py $I/runs/$1/run_it$3_data.star $I/runs/$2/run_it$3_data.star 2>&1 | tr '\n' ' ')"
   say "map $1 $2 it$3: $($PY $T/perf/rlx/wide/mapcmp.py $((10#$3)) $I/runs/$1 $I/runs/$2 2>&1 | tr '\n' ' ')"; }
