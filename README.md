@@ -57,7 +57,7 @@ Build and run instructions are in that directory's README.
 
 ```sh
 pip install numpy torch pytest     # plus ttnn for the device test
-pytest tests/ -k "not device"      # host only
+pytest tests/                     # host only, never opens a card
 pytest tests/ --chip 0             # also runs the transform on that chip
 ```
 

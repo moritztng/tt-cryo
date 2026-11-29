@@ -1,7 +1,8 @@
 """FFT kernel tests against numpy.fft.
 
 The host-side tests run anywhere. The device test needs ttnn and a Blackhole card:
-    pytest tests/test_fft2d.py [--chip 1]
+    pytest tests/test_fft2d.py --chip 1
+Without --chip the device test is skipped, so a bare pytest never opens a card.
 """
 import numpy as np
 import pytest
