@@ -110,3 +110,28 @@ No AICLK sample under 1200 MHz in any arm.
 
 - Slab-list splat: E 134 to 120 s and the E-step span 157.0 to 140.6 s at the it026 shape. The ranks' backproject timer, summed over the 8 worker ranks, drops from 4,060 to 3,160 s wall (3,499 to 2,776 s cpu). 0 of 105,247 rows differ in any column of the data star, significant-sample counts and log-likelihood included. The next job carries it.
 - Equal jobs: no gain in this pair. The off arm ran first on a quiet box (load1 2 to 22) and reads 13.83 chip-ms per particle; the on arm reads 14.81 at load1 46 to 77, and the same shape read 14.34 two hours earlier at load1 42 to 55. The three readings are inside what order and load move, so the 8-chip gain (idle 2.34 to 1.40) is not shown on 32 chips. Poses: 0 rows in Rot, Tilt, Psi and OriginX, one particle moves one 1.34 A step in OriginY. Not merged; it needs an off / on / on / off set at equal load to be read.
+
+## Page-groups window: grouped fine-pass pages, SSE2 splat rows and the recent-sync switch on 32 chips (22:08Z to 22:28Z, 29 Nov)
+
+Ten one-iteration arms, 9 ranks, 4 chips per worker rank, `--j 288`, `TT_RELION_WAVG=252`, tree `a1948361`, `tt-smi -glx_reset` at the start. Raw lines: `q_status.txt`. Page groups (`TT_RELION_PAGE_GROUPS`, rlx-global2 `084bf9d2`, default 3) ran off / on / on / off from full5's it003 state and warm-up / off / on from its it013 state. The SSE2 splat rows (rlx-late `85849c96`) ran as a binary pair from the it025 state, then the same binary with `TT_RELION_SYNC_RECENT=8`.
+
+| arm | from | wall s | E s | span s | chip-ms busy / idle | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| groups 1 | it003 | 68.3 | 56 | 46.3 | 9.24 / 4.87 | 1343 | 17 |
+| groups 3 (builds the program) | it003 | 62.2 | 39 | 43.5 | 7.19 / 6.05 | 1343 | 21 |
+| groups 3 | it003 | 60.2 | 40 | 40.5 | 7.24 / 5.11 | 1343 | 32 |
+| groups 1 | it003 | 72.4 | 45 | 50.0 | 9.50 / 5.74 | 1343 | 58 |
+| groups 3 (warm-up) | it013 | 114.5 | 85 | 93.9 | 22.70 / 5.85 | 1331 | 44 |
+| groups 1 | it013 | 132.6 | 89 | 112.7 | 25.52 / 8.67 | 1343 | 31 |
+| groups 3 | it013 | 114.7 | 83 | 96.2 | 22.37 / 6.91 | 1343 | 28 |
+| scalar splat rows | it025 | 175.3 | 128 | 151.0 | 11.35 / 11.64 | 1343 | 84 |
+| SSE2 splat rows | it025 | 175.1 | 128 | 149.9 | 11.30 / 11.52 | 1343 | 69 |
+| SSE2 rows, `TT_RELION_SYNC_RECENT=8` | it025 | 175.0 | 128 | 150.9 | 11.32 / 11.66 | 1343 | 59 |
+
+No AICLK sample under 1200 MHz in any arm.
+
+- Page groups: the fine pass's projection time on the chip halves (3.86 to 1.89 chip-ms per particle at it004, 5.91 to 2.89 at it014). The E-step span drops from 46.3 / 50.0 to 43.5 / 40.5 s at the it004 shape and from 112.7 to 93.9 / 96.2 s at it014. 0 of 105,247 rows differ in Rot, Tilt, Psi against the groups-1 arm in all four on-arms; one particle of one it004 arm moves one 1.34 A step in OriginY, 0 origin rows in the other three. It is the default in this tree, so the next job carries it.
+- SSE2 splat rows: 0 of 105,247 rows in every column, and no wall gain that this pair can show (span 151.0 to 149.9 s, E 128 s both). It stays in the build.
+- `TT_RELION_SYNC_RECENT=8`: 0 rows in every column, span 150.9 against 149.9 s. No gain, the default stays 0.
+- The it026 shape read a 140.6 s span for the same splat code in the tail window six hours earlier and reads 150 to 151 s here in three arms. Window-to-window drift at this shape is about 10 s, larger than either lever in this pair, so only arms inside one window are compared.
+- At the it026 shape the chips are busy 0.49 of the span: a batch takes 316 ms on the chip and the chip then waits 303 ms for the next one. The host's weighted sums are 70 to 73 % of the per-particle thread time there, so the last iterations are bound by the host, not by the chips.
