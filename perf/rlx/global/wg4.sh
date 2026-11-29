@@ -12,7 +12,7 @@ clk() { awk -F"\t" -v L="$2" 'BEGIN{n0=split(L,q,","); for(i=1;i<=n0;i++) want[q
     {a=1; for(i in c) if($i+0<1200) a=0; if(a) up=1; if(!up) next
      for(i in c){n++; if($i+0<1200) lo++; if(m==""||$i+0<m) m=$i+0}} END{print "aiclk samples " n+0 " under1200 " lo+0 " min " m}' $1 2>/dev/null; }
 avail() { awk "/MemAvailable/{print int(\$2/1048576)}" /proc/meminfo; }
-closed() { for n in "$@"; do [ "$(fuser /dev/tenstorrent/$n 2>/dev/null | wc -w)" = 0 ] || return 1; done; }
+closed() { for n in "$@"; do [ -z "$(cat /proc/driver/tenstorrent/$n/pids 2>/dev/null)" ] || return 1; done; }
 END=$(date -d ${END_AT:-2026-11-29T03:30:00Z} +%s)
 . $G/win.sh
 stop() { [ -e $HOME/fleet/HANDBACK ] || [ -e $G/STOP ] || [ $(date +%s) -gt $END ]; }
@@ -30,9 +30,10 @@ unset TT_RELION_MIN_ORI TT_RELION_SPLAT_DEFER
 LIST=16,17,18,19,20,21,22,23; K=4; J=160; NC=8
 export RLX_CHIPS_PER_RANK=$K RLX_CHIP_LIST=$LIST
 
-run_cell() {    # tag, optimiser to continue from, star that ends the arm, max seconds, lever, cores ("" = all)
-  local tag=$1 from=$2 stop_star=$3 max_s=$4 o=$G/runs/$1
-  while inwin || ! closed 24 25 26 27 28 29 30 31; do stop && break; sleep 10; done
+run_cell() {    # tag, optimiser to continue from, star that ends the arm, max seconds, lever, cores ("" = all), tree
+  local tag=$1 from=$2 stop_star=$3 max_s=$4 o=$G/runs/$1 T=${7:-$T}
+  export PYTHONPATH=$T:$HOME/fleet/env/lib/python3.10/site-packages
+  while inwin || ! closed 24 25 26 27 28 29 30 31; do stop && break; sleep 3; done
   stop && { say "$tag skipped: stop"; return 1; }
   rm -rf $o; mkdir -p $o; cd $HOME/rlx/data || return 2
   export TT_RELION_PROFILE_FILE=$o/prof TT_RELION_CHIP_SHIFT=$5
@@ -59,11 +60,14 @@ cmp() {   # iteration, reference dir, arm dir
 }
 D=${STATE:-$HOME/rlx/runs/dev_ref_bh}        # STATE: a directory of subset.sh (the full job's own iteration 3)
 : > $S; say "$N armed cores $CORES tree $(basename $T)"
-while kill -0 ${AFTER_PID:-0} 2>/dev/null; do sleep 10; done
-for a in "${P}04_1 1" "${P}04_0 0" "${P}04_0b 0" "${P}04_1b 1"; do set -- $a
-  run_cell $1 $D/run_it003_optimiser.star run_it005_data.star 900 $2 $CORES; done
+[ -z "${AFTER_PID:-}" ] || while kill -0 $AFTER_PID 2>/dev/null; do sleep 10; done   # never kill -0 0: that is this process group
+# ARMS: "tag lever [tree]" per arm, in run order; the first lever-off arm of the first tree is the reference unless REF names one
+ARMS=${ARMS:-"${P}04_1 1;${P}04_0 0;${P}04_0b 0;${P}04_1b 1"}
+IFS=";" read -ra AR <<< "$ARMS"
+for a in "${AR[@]}"; do set -- $a
+  run_cell $1 $D/run_it003_optimiser.star run_it005_data.star 900 $2 "$CORES" ${3:+$G/$3}; done
 R=$G/runs/${REF:-${P}04_0}
-for a in ${P}04_0 ${P}04_1 ${P}04_0b ${P}04_1b; do [ $G/runs/$a = $R ] || cmp 04 $R $G/runs/$a; done
+for a in "${AR[@]}"; do set -- $a; [ $G/runs/$1 = $R ] || cmp 04 $R $G/runs/$1; done
 if [ -z "${REF:-}" ]; then      # it004 recorded for replay: the first calls of every follower, lever off, unpinned
   mkdir -p $G/rec/${P}04; rm -f $G/rec/${P}04/*; export TT_RELION_RECORD=$G/rec/${P}04 TT_RELION_RECORD_N=${RECORD_N:-1500}
   run_cell r04 $D/run_it003_optimiser.star run_it004_data.star 480 0
