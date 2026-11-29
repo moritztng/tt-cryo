@@ -6,6 +6,8 @@
 //   mode c  split by slab, applied without the tile sort
 //   mode d  each pixel logged straight into the list of its slab, the lists applied one after the other: no sort
 // a and b add the same terms to every voxel in the same order; the volume checksum printed at the end must match.
+// REF=1: every logged pixel is also splatted in float64 (weights and products in double, as tt_relion.sums._splat),
+// and the float32 volume's relative L2 distance from that is printed for real, imag and weight.
 // Build: g++ -O3 -std=c++17 splat_bench.cpp -o splat_bench   (no -march: RELION is built without one)
 #include <cstdint>
 #include <cstdio>
@@ -58,6 +60,8 @@ static int SLAB = 8;   // z planes per slab (env SLAB)
 static std::vector<std::vector<Pixel> > slabs;   // mode d: the log by slab
 static int SLABBUF = 0;  // mode d: a slab's list is applied as soon as it holds this many pixels (0: at the batch)
 static double t_inline;
+static std::vector<double> ref;   // REF=1: the float64 volume
+static void ref_add(const Pixel &p);
 struct VolFwd; static void apply_fwd(std::vector<Pixel> &s);
 static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
 {
@@ -105,6 +109,7 @@ static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
 				float im = imag[x];
 				if (xp < 0) { xp = -xp; yp = -yp; zp = -zp; im = -im; }
 				if (fw[x] <= 0) continue;
+				if (!ref.empty()) ref_add(Pixel{xp, yp, zp, real[x], im, fw[x]});
 				if (!slabs.empty())
 				{
 					std::vector<Pixel> &s = slabs[(tt_floor(zp) - initZ) / SLAB];
@@ -158,6 +163,19 @@ static inline void apply(const Vol &m, const Pixel *sorted, size_t run0, size_t 
 }
 
 static const Vol *g_vol;
+static void ref_add(const Pixel &p)
+{
+	const Vol &m = *g_vol;
+	const int x0 = tt_floor(p.xp), y0 = tt_floor(p.yp), z0 = tt_floor(p.zp);
+	const double fx = (double)p.xp - x0, fy = (double)p.yp - y0, fz = (double)p.zp - z0;
+	const size_t base = ((size_t)(z0 - m.initZ) * m.Y + (y0 - m.initY)) * m.X + x0;
+	for (int dz = 0; dz < 2; dz++) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++)
+	{
+		const double g = (dz ? fz : 1 - fz) * (dy ? fy : 1 - fy) * (dx ? fx : 1 - fx);
+		double *q = &ref[3 * (base + ((size_t)dz * m.Y + dy) * m.X + dx)];
+		q[0] += g * p.real; q[1] += g * p.imag; q[2] += g * p.weight;
+	}
+}
 static void apply_fwd(std::vector<Pixel> &s) { const double t = cpu_ns(); apply(*g_vol, s.data(), 0, s.size()); s.clear(); t_inline += cpu_ns() - t; }
 enum { BAND = 32 };
 static double t_sort, t_apply;
@@ -243,6 +261,8 @@ int main(int argc, char **argv)
 			std::memset(m.v, 0, bytes);
 		}
 		const double t0 = cpu_ns();
+		g_vol = &m;
+		if (std::getenv("REF") && ref.empty()) ref.assign((size_t)m.X * m.Y * m.Z * 3, 0.0);
 		if (mode == 'd' && slabs.empty()) { slabs.resize(m.Z / SLAB + 1); g_vol = &m; if (SLABBUF) for (auto &s : slabs) s.reserve(SLABBUF); }
 		log_particle(r, log, m.initZ);
 		t_log += cpu_ns() - t0 - t_inline; t_apply += t_inline; t_inline = 0;
@@ -273,5 +293,11 @@ int main(int argc, char **argv)
 	std::printf("mode %c batch %zu ahead %d particles %ld pixels %zu (%.0f per particle) flushes %zu | ns per pixel: image+log %.1f sort %.1f apply %.1f | ms per particle: %.2f %.2f %.2f | volume %016llx\n",
 		mode, batch, AHEAD, particles, pixels, (double)pixels / particles, flushes, t_log / pixels, t_sort / pixels, t_apply / pixels,
 		t_log / particles * 1e-6, t_sort / particles * 1e-6, t_apply / particles * 1e-6, (unsigned long long)h);
+	if (!ref.empty())
+	{
+		double num[3] = {0, 0, 0}, den[3] = {0, 0, 0};
+		for (size_t i = 0; i < ref.size(); i++) { const double d = (double)m.v[i] - ref[i]; num[i % 3] += d * d; den[i % 3] += ref[i] * ref[i]; }
+		std::printf("float32 volume against float64, relative L2: real %.3e imag %.3e weight %.3e\n", std::sqrt(num[0] / den[0]), std::sqrt(num[1] / den[1]), std::sqrt(num[2] / den[2]));
+	}
 	return 0;
 }
