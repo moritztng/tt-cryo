@@ -1,0 +1,29 @@
+# rlx-late: a core rasterises a plane through its cube from the matrix alone (perf/rlx/late/splat_raster_test.cpp)
+# pc, host CPU under memcap 8 GB, 2026-11-29. args: planes size C bound. rc 0 = same (plane, cube, y, x) set as the brute force, each once, no pixel-holding cube rejected.
+$ splat_raster_test 24 258 24 1
+size 258 C 24 cubes 5324 planes 48 (with mirrors): pixels brute 630192 raster 630192 equal 1 duplicates 0
+reject test: kept 10341 of 255552 (plane, cube) pairs, 7087 hold pixels, 0 holding pixels wrongly rejected
+per orientation (plane + mirror): 26258 pixels, 431 cubes kept, 295 with pixels, 10353 rows cut in kept cubes, 3357 rows with pixels, 7.8 pixels a row
+host seconds: 0.06 (bound 1: 1 = only kept cubes and their rows are cut)
+rc=0
+$ splat_raster_test 24 258 24 0
+size 258 C 24 cubes 5324 planes 48 (with mirrors): pixels brute 630192 raster 630192 equal 1 duplicates 0
+reject test: kept 10341 of 255552 (plane, cube) pairs, 7087 hold pixels, 0 holding pixels wrongly rejected
+per orientation (plane + mirror): 26258 pixels, 431 cubes kept, 295 with pixels, 111597 rows cut in kept cubes, 3357 rows with pixels, 7.8 pixels a row
+host seconds: 0.59 (bound 0: 1 = only kept cubes and their rows are cut)
+rc=0
+$ splat_raster_test 40 152 24 1
+size 152 C 24 cubes 1372 planes 80 (with mirrors): pixels brute 365560 raster 365560 equal 1 duplicates 0
+reject test: kept 7128 of 109760 (plane, cube) pairs, 4509 hold pixels, 0 holding pixels wrongly rejected
+per orientation (plane + mirror): 9139 pixels, 178 cubes kept, 113 with pixels, 4108 rows cut in kept cubes, 1210 rows with pixels, 7.6 pixels a row
+host seconds: 0.03 (bound 1: 1 = only kept cubes and their rows are cut)
+rc=0
+$ splat_raster_test 12 258 16 1
+size 258 C 16 cubes 19652 planes 24 (with mirrors): pixels brute 315096 raster 315096 equal 1 duplicates 0
+reject test: kept 11087 of 471648 (plane, cube) pairs, 7486 hold pixels, 0 holding pixels wrongly rejected
+per orientation (plane + mirror): 26258 pixels, 924 cubes kept, 624 with pixels, 16099 rows cut in kept cubes, 4654 rows with pixels, 5.6 pixels a row
+host seconds: 0.08 (bound 1: 1 = only kept cubes and their rows are cut)
+rc=0
+# Reading (size 258, cubes of 24): per orientation 26,258 pixels land in 295 cubes; 431 cubes pass the reject and cut
+# 10,353 rows (0.39 a pixel, 3 interval cuts each), 3,357 rows hold 7.8 pixels. The host sends 2 x 3 Q40 integers,
+# the normal and two image-side rows per orientation instead of 59k runs per particle.
