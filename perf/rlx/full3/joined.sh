@@ -1,0 +1,25 @@
+#!/bin/bash
+# rlx-full3, before the fourth job: the joined build (relion-xj: slab-list splat + ref-pruned in one binary) against the
+# third job's build (relion-xi), same tree, on rlx-iter's chip arm (it026 + it027 from full5's it025 state, every 8th
+# particle, chips 16-23, K=1, 9 ranks x --j 288, chip wavg from 252). Waits for prejob.sh, retries while the chips are
+# taken. Pose rows xj against xi per iteration go to runs/full3.status.
+# usage: T=src.<sha> ./joined.sh
+F=$HOME/rlx-full2; S=$F/runs/full3.status; PY=$HOME/fleet/env/bin/python; T=${T:?}; I=$F/xj
+say() { echo "$(date -u +%FT%TZ) joined $* load1 $(cut -d' ' -f1 /proc/loadavg)" >> $S; }
+for i in $(seq 120); do tail -n 40 $S | grep -q "prejob done" && break; sleep 30; done
+for b in xi xj; do
+  for try in $(seq 150); do
+    I=$I T=$F/$T TAG=j_$b EVERY=8 LIST=16,17,18,19,20,21,22,23 K=1 MAX_S=900 RBIN=$F/relion-$b/build/bin/relion_refine_mpi \
+      EXTRA="TT_RELION_WAVG=252 TT_RELION_SPLAT_AHEAD=32 TT_RELION_ITER_CLOCK=1" $F/$T/perf/rlx/iter/arm.sh; rc=$?
+    [ $rc = 3 ] || break; sleep 120
+  done
+  say "j_$b arm rc=$rc tries $try: $(grep " j_$b " $I/runs/status | grep "rc=" | tail -1 | cut -d' ' -f3-)"
+  grep -A1 " j_$b rc=" $I/runs/status | grep aiclk | tail -1 >> $S
+  grep -c "TT_FATAL\|declined: \|TTBridge: .* raised" $I/runs/j_$b/refine.log | sed "s/^/j_$b fallback lines /" >> $S
+  $PY $F/$T/perf/rlx/iter/gaps.py $I/runs/j_$b 2>&1 | tail -4 >> $S
+done
+for it in 026 027; do
+  say "cmp j_xi j_xj it$it: $($PY $F/$T/perf/rlx/star_cmp.py $I/runs/j_xi/run_it${it}_data.star $I/runs/j_xj/run_it${it}_data.star 2>&1 | tr '\n' ' ')"
+done
+rm -f $I/runs/j_x?/*.mrc
+say "done"
