@@ -360,6 +360,90 @@ bool diff2Fine(
 	return handled;
 }
 
+bool wavgShells(
+		const float *mdlComplex,
+		int mdlX, int mdlY, int mdlZ, int mdlInitY, int mdlInitZ,
+		int maxR, int maxR2_padded, float padding_factor,
+		int imgX, int imgY,
+		const float *eulers,
+		const float *trans_x, const float *trans_y,
+		const float *Fimg_real, const float *Fimg_imag,
+		const float *weights, const float *ctfs, const int *ires,
+		float *wdiff2s_parts, float *wdiff2s_XA, float *wdiff2s_AA,
+		double significant_weight, double weight_norm, double part_scale, bool refs_are_ctf_corrected,
+		long orientation_num, long translation_num, long image_size, long shells)
+{
+	static const bool on = []{ const char *e = std::getenv("TT_RELION_WAVG"); return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0'); }();
+	static std::atomic<bool> usable{true};
+	static std::atomic<PyObject*> fn{nullptr};
+	if (!on || !usable.load(std::memory_order_acquire) || !ensureReady() || orientation_num <= 0)
+		return false;
+
+	PyGILState_STATE gil = PyGILState_Ensure();
+	PyObject *f_wavg = fn.load(std::memory_order_acquire);
+	if (f_wavg == nullptr)
+	{
+		PyObject *mod = PyImport_ImportModule("tt_relion.relion");
+		f_wavg = mod ? PyObject_GetAttrString(mod, "wavg_shells") : nullptr;
+		Py_XDECREF(mod);
+		if (f_wavg == nullptr || !PyCallable_Check(f_wavg))
+		{
+			PyErr_Clear();
+			std::fprintf(stderr, "TTBridge: tt_relion.relion.wavg_shells missing, wavg stays on the host\n");
+			usable.store(false, std::memory_order_release);
+			PyGILState_Release(gil);
+			return false;
+		}
+		fn.store(f_wavg, std::memory_order_release);
+	}
+
+	const long nvox = (long)mdlX * (long)mdlY * (long)mdlZ;
+	const Py_ssize_t f = (Py_ssize_t)sizeof(float);
+	PyObject *a[12] = {
+		PyMemoryView_FromMemory((char*)mdlComplex, nvox * 2 * f, PyBUF_READ),
+		PyMemoryView_FromMemory((char*)eulers,     orientation_num * 9 * f, PyBUF_READ),
+		PyMemoryView_FromMemory((char*)trans_x,    translation_num * f, PyBUF_READ),
+		PyMemoryView_FromMemory((char*)trans_y,    translation_num * f, PyBUF_READ),
+		PyMemoryView_FromMemory((char*)Fimg_real,  image_size * f, PyBUF_READ),
+		PyMemoryView_FromMemory((char*)Fimg_imag,  image_size * f, PyBUF_READ),
+		PyMemoryView_FromMemory((char*)weights,    orientation_num * translation_num * f, PyBUF_READ),
+		PyMemoryView_FromMemory((char*)ctfs,       image_size * f, PyBUF_READ),
+		PyMemoryView_FromMemory((char*)ires,       image_size * (Py_ssize_t)sizeof(int), PyBUF_READ),
+		PyMemoryView_FromMemory((char*)wdiff2s_parts, image_size * f, PyBUF_WRITE),
+		PyMemoryView_FromMemory((char*)wdiff2s_XA,    image_size * f, PyBUF_WRITE),
+		PyMemoryView_FromMemory((char*)wdiff2s_AA,    image_size * f, PyBUF_WRITE)};
+	bool all = true;
+	for (int i = 0; i < 12; i++) all = all && a[i] != nullptr;
+	PyObject *res = nullptr;
+	if (all)
+		res = PyObject_CallFunction(f_wavg, "OOOOOOOOOOOOiiiiiiifiidddillll",
+				a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
+				mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded,
+				(double)padding_factor, imgX, imgY,
+				significant_weight, weight_norm, part_scale, (int)refs_are_ctf_corrected,
+				orientation_num, translation_num, image_size, shells);
+	for (int i = 0; i < 12; i++) Py_XDECREF(a[i]);
+
+	bool handled = false;
+	if (res == nullptr)
+	{
+		PyErr_Print();
+		std::fprintf(stderr, "TTBridge: wavg_shells raised, wavg stays on the host\n");
+		usable.store(false, std::memory_order_release);
+	}
+	else
+	{
+		handled = PyObject_IsTrue(res) == 1;
+		Py_DECREF(res);
+	}
+	PyGILState_Release(gil);
+	static std::atomic<long> n_handled{0}, n_declined{0};
+	const long h = handled ? n_handled.fetch_add(1) + 1 : n_handled.load(), d = handled ? n_declined.load() : n_declined.fetch_add(1) + 1;
+	if (((h + d) & 4095) == 1)
+		std::fprintf(stderr, "TTBridge: wavgShells handled=%ld declined=%ld\n", h, d);
+	return handled;
+}
+
 void diff2FineCheck(const float *diff2s, long significant_num)
 {
 	if (!g_check || !t_ours_valid || (long)t_ours.size() != significant_num)

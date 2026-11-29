@@ -381,6 +381,47 @@ class _Server:
                     self.turn.notify_all()
         return out
 
+    def wavg(self, model_key, maxR2, eul, x, y, ires, xr, xi, g, tx, ty, w, shells):
+        """One particle's wavg sums as shell sums from this chip (device_server "wavg"): float64 [3, shells]
+        (parts, XA, AA), or None when the chip does not hold the model. w float64 [O, T], normalised and 0 where not
+        significant. The request goes alone: it waits for the staged replies before it and holds the lock until its
+        own is read."""
+        from multiprocessing import resource_tracker, shared_memory
+        O, T, P = eul.shape[0], tx.size, x.size
+        n64 = O * T + 3 * shells
+        parts = [eul, x, y, ires, xr, xi, g, tx, ty]
+        need = 8 * n64 + 4 * sum(a.size for a in parts)
+        with self.lock:
+            with self.turn:
+                while self.got != self.sent:
+                    self.turn.wait()
+            shm = getattr(self, "wshm", None)
+            drop = []
+            if shm is None or shm.size < need:
+                if shm is not None:
+                    drop.append(shm.name)
+                    shm.close()
+                shm = self.wshm = shared_memory.SharedMemory(create=True, size=need + need // 2)
+                resource_tracker.unregister(shm._name, "shared_memory")
+            buf = np.ndarray((need // 4,), np.float32, shm.buf)
+            buf[:2 * O * T].view(np.float64)[:] = w.reshape(-1)
+            o = 2 * n64
+            for a in parts:
+                buf[o:o + a.size] = a.reshape(-1)
+                o += a.size
+            req = {"op": "wavg", "shm": shm.name, "staged": 1, "dims": [O, T, P, shells], "model_key": model_key,
+                   "maxR2": maxR2}
+            if drop:
+                req["drop"] = drop
+            self.p.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
+            self.p.stdin.flush()
+            ans = self.p.stdout.readline().split()
+            out = buf[2 * O * T:2 * n64].view(np.float64).reshape(3, shells).copy() if ans[:1] == ["ok"] else None
+            del buf
+            if ans[:1] not in (["ok"], ["no"]):
+                raise RuntimeError("device server died, rc=%s" % self.p.poll())
+        return out
+
 
 def _server():
     """One of this rank's chips, taken until _free.put. RLX_RANK_CHIPS="a,b,..." gives a rank several chips
@@ -859,6 +900,85 @@ def diff2_fine(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv,
         return False
 
 
+_WAVG = os.environ.get("TT_RELION_WAVG", "") not in ("", "0")
+
+
+def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_mv, parts_mv, xa_mv, aa_mv,
+                mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded, padding_factor, imgX, imgY,
+                significant_weight, weight_norm, part_scale, refs_ctf, orientation_num, translation_num, image_size,
+                shells):
+    """RELION's wavg kernel (3D reference, 2D data) for one particle, on a chip (TT_RELION_WAVG=1). RELION keeps only
+    the shell sums of the three per-pixel outputs, so that is what the chip returns (Resident.wavg_shells), and they
+    are handed back in RELION's per-pixel arrays: a shell's sum sits on the shell's first pixel, the float32 rounding
+    of it on the second, zero on the rest, so RELION's own fold over the pixels of a shell reads the float64 sum.
+    False (RELION runs its kernel) when off, when no chip of the rank holds the model, or on any failure."""
+    if not _WAVG or _BACKEND in ("nullbase", "null"):
+        return False
+    try:
+        import hashlib
+        t0, c0 = time.time(), time.thread_time()
+        O, T, P = orientation_num, translation_num, image_size
+        w = np.frombuffer(w_mv, dtype=np.float32).reshape(O, T)
+        w = np.where(w >= np.float32(significant_weight), w, 0).astype(np.float64) / weight_norm
+        o = np.flatnonzero(w.any(1))
+        ires = np.frombuffer(ires_mv, dtype=np.int32)
+        outs = [np.frombuffer(mv, dtype=np.float32) for mv in (parts_mv, xa_mv, aa_mv)]
+        if not len(o):
+            for a in outs:
+                a[:] = 0
+            return True
+        t = np.flatnonzero(w[o].any(0))
+        p = np.arange(P)
+        x, iy = p % imgX, p // imgX
+        y = np.where((iy > maxR) & (iy >= imgY - maxR), iy - imgY, iy)
+        f32 = np.float32
+        g = np.frombuffer(ctf_mv, dtype=f32) if refs_ctf else np.full(P, part_scale, f32)
+        s = _server()
+        try:
+            got = s.wavg(hashlib.sha256(repr(_model_key(mdl_mv)).encode()).hexdigest(), maxR2_padded,
+                         np.frombuffer(eul_mv, dtype=f32).reshape(O, 9)[o], x.astype(f32), y.astype(f32), ires.astype(f32),
+                         np.frombuffer(re_mv, dtype=f32), np.frombuffer(im_mv, dtype=f32), g,
+                         np.frombuffer(tx_mv, dtype=f32)[t], np.frombuffer(ty_mv, dtype=f32)[t], w[o][:, t], shells)
+        finally:
+            _done(s)
+        if got is None:
+            _stats["wavg_declined"] = _stats.get("wavg_declined", 0) + 1
+            return False
+        key = (P, shells, hash(ires.tobytes()))
+        with _lock:
+            slots = _wavg_slots.get(key)
+            if slots is None:
+                pix = np.flatnonzero(ires > -1)
+                first = np.full(shells, -1)
+                first[ires[pix][::-1]] = pix[::-1]
+                second = np.full(shells, -1)
+                rest = pix[first[ires[pix]] != pix]
+                second[ires[rest][::-1]] = rest[::-1]
+                slots = _wavg_slots[key] = (first, second)
+        first, second = slots
+        for a, v in zip(outs, got):
+            a[:] = 0
+            has = first > -1
+            assert not v[~has].any(), "a shell without a pixel has a sum"
+            hi = v[has].astype(f32)
+            a[first[has]] = hi
+            two = second[has] > -1
+            a[second[has][two]] = (v[has] - hi)[two].astype(f32)
+        _book("W_s", time.time() - t0)
+        _book_cpu("W", c0)
+        _stats["wavg_handled"] = _stats.get("wavg_handled", 0) + 1
+        return True
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        print("tt_relion.relion: wavg_shells declined: %r" % (exc,))
+        _stats["wavg_declined"] = _stats.get("wavg_declined", 0) + 1
+        return False
+
+
+_wavg_slots = {}
+
+
 def stats():
     return dict(_stats)
 
@@ -1086,7 +1206,7 @@ _groups = {}
 # 1.2 ms for a 58-particle batch on an idle host, with the chip reserved and idle meanwhile.
 _glock = threading.RLock()
 _gcv = threading.Condition(_glock)
-_cpu = {"C": 0.0, "F": 0.0}         # CPU seconds this rank's threads spent inside the bridge, by pass
+_cpu = {"C": 0.0, "F": 0.0, "W": 0.0}         # CPU seconds this rank's threads spent inside the bridge, by pass
 _cpu_lock = threading.Lock()
 
 
