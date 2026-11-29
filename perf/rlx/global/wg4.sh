@@ -59,6 +59,7 @@ cmp() {   # iteration, reference dir, arm dir
   $PY $T/perf/rlx/d32_cmp.py $1 $2 $3 2>&1 | tail -1 >> $S
 }
 D=${STATE:-$HOME/rlx/runs/dev_ref_bh}        # STATE: a directory of subset.sh (the full job's own iteration 3)
+FROM=${FROM:-03}                             # the iteration the arms continue from: they run FROM+1 and FROM+2, cmp grades FROM+1
 : > $S; say "$N armed cores $CORES tree $(basename $T)"
 [ -z "${AFTER_PID:-}" ] || while kill -0 $AFTER_PID 2>/dev/null; do sleep 10; done   # never kill -0 0: that is this process group
 # ARMS: "tag lever [tree [K=V,K=V]]" per arm, in run order; the first lever-off arm of the first tree is the reference unless REF names one
@@ -66,10 +67,10 @@ ARMS=${ARMS:-"${P}04_1 1;${P}04_0 0;${P}04_0b 0;${P}04_1b 1"}
 IFS=";" read -ra AR <<< "$ARMS"
 for a in "${AR[@]}"; do set -- $a
   for try in $(seq 40); do      # a refused lease (another row is loading with the nodes still closed) ends in under a second: again
-    run_cell $1 $D/run_it003_optimiser.star run_it005_data.star 900 $2 "$CORES" ${3:+$G/$3} ${4:-}
+    run_cell $1 $D/run_it0${FROM}_optimiser.star run_it0$((10#$FROM + 2))_data.star 900 $2 "$CORES" ${3:+$G/$3} ${4:-}
     grep -q "^TTB" $G/runs/$1/refine.log 2>/dev/null && break; stop && break; sleep 30; done; done
-R=$G/runs/${REF:-${P}04_0}
-for a in "${AR[@]}"; do set -- $a; [ $G/runs/$1 = $R ] || cmp 04 $R $G/runs/$1; done
+R=${REF:-${P}04_0}; case $R in /*) ;; *) R=$G/runs/$R;; esac      # REF: an arm's tag or a run directory
+for a in "${AR[@]}"; do set -- $a; [ $G/runs/$1 = $R ] || cmp $(printf %02d $((10#$FROM + 1))) $R $G/runs/$1; done
 if [ -z "${REF:-}" ]; then      # it004 recorded for replay: the first calls of every follower, lever off, unpinned
   mkdir -p $G/rec/${P}04; rm -f $G/rec/${P}04/*; export TT_RELION_RECORD=$G/rec/${P}04 TT_RELION_RECORD_N=${RECORD_N:-1500}
   run_cell r04 $D/run_it003_optimiser.star run_it004_data.star 480 0
