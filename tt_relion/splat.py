@@ -192,8 +192,9 @@ class Chip:
         t0 = time.perf_counter()
         hdr, nrm = np.zeros((2 * self.O, 20), np.uint32), np.zeros((1, self.O * 3), np.uint32)
         hdr[:2 * n], nrm[0, :3 * n] = (a.reshape(b) for a, b in zip(planes(eul, self.pf, np.arange(n) * R), ((2 * n, 20), (3 * n,))))
-        img = np.zeros((self.O * R, W * 3), np.float32)
-        img[:n * R] = np.asarray(rows, np.float32).reshape(n * R, W * 3)
+        img = np.asarray(rows, np.float32).reshape(n * R, W * 3)
+        if n < self.O:                                      # the program is built for O images: a short batch is padded
+            img = np.concatenate([img, np.zeros(((self.O - n) * R, W * 3), np.float32)])
         self.head, self.norm, img = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
         t1 = time.perf_counter()
         self._run(2, 2 * n, img)
