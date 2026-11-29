@@ -165,6 +165,14 @@ cut it without changing what is summed:
   once per iteration and rank instead of once per particle that uses it. The stored row comes from the same
   kernel code. Half maps agree with the shared-orientation build to rounding (relative L2 2e-8), poses are
   identical. `TT_RELION_REF_CACHE=0` turns it off, `TT_RELION_REF_CACHE_MB` caps the rows.
+- `relion5-sums-z.patch` (opt-in, `SUMS_Z=1` at build; needs `relion5-ref-cache.patch`): the weighted average
+  and the back-projection each walked every significant (orientation, translation) pair of a particle and
+  shifted the image per pair. All of their sums are linear in Z, the weighted sum of the translation phases of
+  one orientation, so both now make Z once per orientation and apply the image, the reference and the CTF to it
+  once. The phase factors in x and y separate, so Z costs one pass per distinct y shift, not one per pair. Every
+  significant pair still enters with its own weight. The float32 operations run in another order, so the sums
+  are not equal to the bit: against the float64 form (`tt_relion/sums.py`) the worst relative error over 12
+  wide recorded particles is 3.6e-7, where RELION's own loops read 2.7e-6. `TT_RELION_SUMS_Z=0` turns it off.
 - `relion5-sums-prefetch.patch`: the projection asks for the reference lines of an image row before it
   interpolates the row. Same bits.
 

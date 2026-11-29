@@ -1,0 +1,186 @@
+RELION 5 (7f45a711): the weighted sums through Z = sum_t w' S[t] (TT_RELION_SUMS_Z, on by default).
+
+Applies on top of relion5-ref-cache.patch. wavg_ref3D and backprojectRef3D each walk every significant
+(orientation, translation) pair of a particle and, per pixel, shift the image and form their products. All of
+those sums are linear in Z = sum_t w'[o, t] exp(i (x tx[t] + y ty[t])), so both kernels now make Z and apply the
+image, the reference, the CTF and the noise weights once per orientation. The phase is separable and translations
+with one ty share its y factor, so Z costs one multiply-add per pixel and pair along x only (a row per distinct
+ty) and one complex multiply-add per pixel and distinct ty (ZRows in cpu_kernels/helper.h):
+  sum_t w' S[t] X = Z X,  sum_t w' |R - S[t] X|^2 = sw (|R|^2 + |X|^2) - 2 Re(R conj(Z X)),  sw = sum_t w'.
+Every significant pair still enters with its own weight and the significance rule is RELION's. The float32
+operations happen in another order, so the sums are not equal to the bit; perf/rlx/wide/zform.py grades the form
+against the float64 reference (tt_relion/sums.py). TT_RELION_SUMS_Z=0 takes RELION's loops.
+
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -564,6 +564,7 @@
+ 	alignas(MEM_ALIGN) XFLOAT s_eulers[9];
+ 	
+ 	XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
++	CpuKernels::ZRows zrows(g_trans_y, trans_num, live_trans, &cos_x[0][0], &sin_x[0][0], img_x, &cos_y[0][0], &sin_y[0][0], img_y);
+ 
+ 	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
+ 	const size_t img_xy = (size_t)img_x * (size_t)img_y;
+@@ -578,6 +579,7 @@
+ 
+ 		AccOrientRows::Row *row = shared ? shared->row(s_eulers, img_x, img_y) : NULL;
+ 		if (row) acc.assign(3 * img_xy, (XFLOAT) 0.0);
++		if (CpuKernels::sumsThroughZ()) zrows.orientation(g_weights + img * trans_num, significant_weight, (XFLOAT) 1.0);
+ 		size_t pixel = 0;
+ 		for(int iy = 0; iy < img_y; iy++) {
+ 			int y = iy;
+@@ -592,6 +594,26 @@
+ 			memset(real,   0,sizeof(XFLOAT)*img_x);
+ 			memset(imag,   0,sizeof(XFLOAT)*img_x);
+ 
++			if (CpuKernels::sumsThroughZ()) {
++				alignas(MEM_ALIGN) XFLOAT zr[img_x], zi[img_x];
++				zrows.row(y, 0, xmax, zr, zi);
++				const XFLOAT sw = zrows.sw;
++#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++				#pragma omp simd simdlen(SIMD_LEN)
++#endif
++				for(int x=0; x<xmax; x++) {
++					XFLOAT minvsigma2 = g_Minvsigma2s[pixel + x];
++					XFLOAT ctf        = g_ctfs       [pixel + x];
++					XFLOAT inv_minsigma_ctf = CTF_PREMULTIPLIED ? weight_norm_inverse * minvsigma2
++					                                            : weight_norm_inverse * ctf * minvsigma2;
++					XFLOAT img_real   = g_img_real   [pixel + x];
++					XFLOAT img_imag   = g_img_imag   [pixel + x];
++					Fweight[x] = sw * inv_minsigma_ctf * ctf;
++					real[x]    = (zr[x] * img_real - zi[x] * img_imag) * inv_minsigma_ctf;
++					imag[x]    = (zr[x] * img_imag + zi[x] * img_real) * inv_minsigma_ctf;
++				}
++			}
++			else
+ 			for (unsigned long itrans = 0; itrans < trans_num; itrans++)
+ 			{
+ 				XFLOAT weight = g_weights[img * trans_num + itrans];
+--- a/src/acc/cpu/cpu_kernels/helper.h
++++ b/src/acc/cpu/cpu_kernels/helper.h
+@@ -621,6 +621,81 @@
+ // compute sin(x*tx + y*ty) and cos(x*tx + y*ty). 
+ // Which orientations and which translations have a sample at or above significant_weight. The weighted-sum
+ // kernels add nothing for the rest, so they skip those orientations and build no phase table for those translations.
++// The sums over a particle's translations through Z. With S[t] = exp(i (x tx[t] + y ty[t])) and w' the significant
++// weights of one orientation, every sum the two kernels make is linear in Z = sum_t w' S[t] (and |S[t]| = 1):
++//   sum_t w' S[t] X = Z X,   sum_t w' |R - S[t] X|^2 = sw (|R|^2 + |X|^2) - 2 Re(R conj(Z X)),   sw = sum_t w'.
++// The phase is separable, S[t] = ex[t](x) ey[t](y), and translations with one ty share ey. So ZRows makes
++// G[g] = sum_{t in g} w' ex[t] once per orientation and a row of Z is one complex multiply-add per pixel and
++// distinct ty, not per pair. The image, reference, ctf and noise terms are applied once per orientation. Every significant pair still enters with its own weight; only the order of the float32
++// operations differs (perf/rlx/wide/zform.py grades the form against float64). TT_RELION_SUMS_Z=0: RELION's loop.
++inline bool sumsThroughZ()
++{
++	static const bool on = [] { const char *e = getenv("TT_RELION_SUMS_Z"); return !(e && e[0] == '0'); }();
++	return on;
++}
++
++struct ZRows
++{
++	int n, ny, groups;
++	const XFLOAT *cos_x, *sin_x, *cos_y, *sin_y;   // [translation][n], [translation][ny]
++	std::vector<int> gid, rep, live;               // a translation's ty group, a translation of each group, groups in use
++	std::vector<char> seen;
++	std::vector<XFLOAT> gr, gi;                    // G, [groups][n]
++	XFLOAT sw;                                     // sum of the orientation's significant weights
++	ZRows(const XFLOAT *trans_y, unsigned long trans_num, const std::vector<char> &live_trans,
++	      const XFLOAT *cx, const XFLOAT *sx, int n_, const XFLOAT *cy, const XFLOAT *sy, int ny_)
++		: n(n_), ny(ny_), groups(0), cos_x(cx), sin_x(sx), cos_y(cy), sin_y(sy), gid(trans_num, -1), sw(0)
++	{
++		if (!sumsThroughZ()) return;
++		for (unsigned long t = 0; t < trans_num; t++)
++		{
++			if (!live_trans[t]) continue;
++			int g = 0;
++			while (g < groups && memcmp(trans_y + rep[g], trans_y + t, sizeof(XFLOAT))) g++;
++			if (g == groups) { rep.push_back(t); groups++; }
++			gid[t] = g;
++		}
++		gr.resize((size_t)groups * n); gi.resize((size_t)groups * n); seen.resize(groups);
++	}
++	// G of one orientation from its weights w[translation], each significant one times scale
++	void orientation(const XFLOAT *w, XFLOAT significant_weight, XFLOAT scale)
++	{
++		live.clear(); sw = (XFLOAT) 0.0;
++		std::fill(seen.begin(), seen.end(), 0);
++		for (size_t t = 0; t < gid.size(); t++)
++		{
++			XFLOAT weight = w[t];
++			if (weight < significant_weight) continue;
++			weight *= scale;
++			sw += weight;
++			const int g = gid[t];
++			XFLOAT *r = &gr[(size_t)g * n], *i = &gi[(size_t)g * n];
++			const XFLOAT *c = cos_x + t * n, *s = sin_x + t * n;
++			if (!seen[g]) { seen[g] = 1; live.push_back(g); memset(r, 0, sizeof(XFLOAT) * n); memset(i, 0, sizeof(XFLOAT) * n); }
++#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++			#pragma omp simd
++#endif
++			for (int x = 0; x < n; x++) { r[x] += weight * c[x]; i[x] += weight * s[x]; }
++		}
++	}
++	// Z of image row y for x in [x0, x1)
++	void row(int y, int x0, int x1, XFLOAT *zr, XFLOAT *zi) const
++	{
++		for (int x = x0; x < x1; x++) zr[x] = zi[x] = (XFLOAT) 0.0;
++		const int ay = y < 0 ? -y : y;
++		for (size_t k = 0; k < live.size(); k++)
++		{
++			const size_t t = rep[live[k]];
++			const XFLOAT cy = cos_y[t * ny + ay], sy = y < 0 ? -sin_y[t * ny + ay] : sin_y[t * ny + ay];
++			const XFLOAT *r = &gr[(size_t)live[k] * n], *i = &gi[(size_t)live[k] * n];
++#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++			#pragma omp simd
++#endif
++			for (int x = x0; x < x1; x++) { zr[x] += r[x] * cy - i[x] * sy; zi[x] += i[x] * cy + r[x] * sy; }
++		}
++	}
++};
++
+ inline void  markSignificant(const XFLOAT  *weights,
+                              unsigned long  orientation_num,
+                              unsigned long  trans_num,
+--- a/src/acc/cpu/cpu_kernels/wavg.h
++++ b/src/acc/cpu/cpu_kernels/wavg.h
+@@ -49,6 +49,7 @@
+ 
+ 	std::vector<char> live_orientation, live_trans;
+ 	markSignificant(g_weights, orientation_num, trans_num, significant_weight, live_orientation, live_trans);
++	ZRows zrows(g_trans_y, trans_num, live_trans, &cos_x[0][0], &sin_x[0][0], xSize, &cos_y[0][0], &sin_y[0][0], ySize);
+ 	for (unsigned long i = 0; i < trans_num; i++)
+ 		if (live_trans[i])
+ 			computeSincosLookupTable2D(1, g_trans_x + i, g_trans_y + i, xSize, ySize,
+@@ -92,6 +93,7 @@
+ 		const bool ref_read = ref_row && !ref_fill;
+ 
+ 		XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
++		if (sumsThroughZ()) zrows.orientation(g_weights + bid * trans_num, significant_weight, weight_norm_inverse);
+ 		unsigned long pixel = 0;
+ 		for(int iy = 0; iy < ySize; iy++) {
+ 			int xstart = 0, xend = xSize;
+@@ -180,6 +182,25 @@
+ 				}
+ 			}
+ 
++			if (sumsThroughZ()) {
++				alignas(MEM_ALIGN) XFLOAT zr[xSize], zi[xSize];
++				zrows.row(y, xstart, xend, zr, zi);
++				const XFLOAT sw = zrows.sw;
++#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++				#pragma omp simd simdlen(SIMD_LEN)
++#endif
++				for(int x = xstart; x < xend; x++) {
++					const XFLOAT trans_real = zr[x] * img_real[x] - zi[x] * img_imag[x];
++					const XFLOAT trans_imag = zr[x] * img_imag[x] + zi[x] * img_real[x];
++					const XFLOAT xa = ref_real[x] * trans_real + ref_imag[x] * trans_imag;
++					const XFLOAT aa = ref_real[x] * ref_real[x] + ref_imag[x] * ref_imag[x];
++					const XFLOAT xx = img_real[x] * img_real[x] + img_imag[x] * img_imag[x];
++					wdiff2s_parts[x] += sw * (aa + xx) - (XFLOAT) 2.0 * xa;
++					wdiff2s_XA   [x] += xa;
++					wdiff2s_AA   [x] += sw * aa;
++				}
++			}
++			else
+ 			for (unsigned long itrans = 0; itrans < trans_num; itrans++) {
+ 				XFLOAT weight = g_weights[bid * trans_num + itrans];
+ 				if (weight < significant_weight)
