@@ -63,17 +63,21 @@ int main(int argc, char **argv) {
             for (int k = 0; k < 3; k++) ref[at + k] += (i128)w * v[k];
         }
     }
-    // what the kernel is given: 20 words a half plane, and the image rows of every orientation (6 words a pixel)
+    // what the kernel is given: 24 words a half plane, and the image rows of every orientation (6 words a pixel)
     int W = r + 1, rows = 2 * r + 1;
-    std::vector<uint32_t> hdr(planes.size() * 20), pix((size_t)NO * rows * W * 6, 0u);
+    std::vector<uint32_t> hdr(planes.size() * 24), pix((size_t)NO * rows * W * 6, 0u);
     for (int p = 0; p < (int)planes.size(); p++) {
-        uint32_t *h = &hdr[p * 20];
+        uint32_t *h = &hdr[p * 24];
         for (int i = 0; i < 3; i++) {
             h[2 * i] = (uint32_t)planes[p].a0[i]; h[2 * i + 1] = (uint32_t)(planes[p].a0[i] >> 32);
             h[2 * i + 6] = (uint32_t)planes[p].a1[i]; h[2 * i + 7] = (uint32_t)(planes[p].a1[i] >> 32);
             h[12 + i] = planes[p].m[i]; h[15 + i] = planes[p].e[i];
         }
         h[18] = planes[p].strict; h[19] = (uint32_t)(p / 2 * rows);
+        const i64 *u = planes[p].a0, *v = planes[p].a1;
+        double nn[3] = {(double)u[1] * v[2] - (double)u[2] * v[1], (double)u[2] * v[0] - (double)u[0] * v[2], (double)u[0] * v[1] - (double)u[1] * v[0]};
+        double len = std::sqrt(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]);
+        for (int i = 0; i < 3; i++) h[20 + i] = (uint32_t)(int32_t)std::llround(nn[i] / len * 1073741824.0);
     }
     for (int o = 0; o < NO; o++) for (int y = -r; y <= r; y++) for (int x = 0; x <= xmax[y + r]; x++) {
         i64 v[3]; value(o, x, y, false, v);
@@ -91,7 +95,7 @@ int main(int argc, char **argv) {
         std::fill(cube.begin(), cube.end(), 0u);
         int32_t lo[3] = {cx * C, cy * C - off, cz * C - off};
         for (int p = 0; p < (int)planes.size(); p++)
-            kpix += splat_cube::plane(cube.data(), &hdr[p * 20], lo, S, r, xm.data(),
+            kpix += splat_cube::plane(cube.data(), &hdr[p * 24], lo, S, r, xm.data(),
                                       [&](uint32_t page, uint32_t x0, uint32_t) { return &pix[((size_t)page * W + x0) * 6]; });
         for (int z = 0; z < S; z++) for (int y = 0; y < S; y++) for (int x = 0; x < S; x++) for (int k = 0; k < 3; k++) {
             const uint32_t *w = &cube[(((size_t)z * S + y) * S + x) * 9 + 3 * k];
