@@ -72,13 +72,13 @@ CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7
 CB_FOLD = 18
 
 
-def proj_rot(table, pix, rot, geom, img=None, On=1, T=0, fold=False):
+def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     """Full on-chip projection: rot fp32 RM [O, 8] = PF * (e0, e1, e3, e4, e6, e7, 0, 0) per orientation; pix fp32 RM
     [2 NC, 1024] = pixel x, y per 1024-pixel chunk (pad pixels far outside the radius); table as proj_lerp, laid out on the
     padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows.
 
-    With img, the direct squared difference of T translations: orientations o come in runs of On per particle, and
-    img fp32 RM [(O / On) NC (2 T + 1), 1024] holds per (particle, chunk) the tile g = sqrt(w) and then per
+    With img, the direct squared difference of T translations: rot[o, 6] names orientation o's particle, and img
+    fp32 RM [particles NC (2 T + 1), 1024] holds per (particle, chunk) the tile g = sqrt(w) and then per
     translation t the tiles g re(S_t X), g im(S_t X). Out fp32 RM [O T, 1024]: row (o, t) = 1,024 lane sums whose
     total is sum w |ref_o - S_t X|^2 over the pixels; the projection itself stays on the core. fold: the writer adds
     the 1,024 lane sums exactly and the output is uint32 RM [O, 64]: words 2 t, 2 t + 1 = low, high half of the total
@@ -89,7 +89,7 @@ def proj_rot(table, pix, rot, geom, img=None, On=1, T=0, fold=False):
     assert int(rot.shape[1]) == 8 and int(pix.shape[1]) == 1024 and int(table.shape[1]) == 16
     NA = 2 * T + 1 if T else 0
     assert (img is None) == (T == 0)
-    assert T == 0 or (O % On == 0 and int(img.shape[0]) == O // On * NC * NA and int(img.shape[1]) == 1024)
+    assert T == 0 or (int(img.shape[0]) % (NC * NA) == 0 and int(img.shape[1]) == 1024)
     assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not fold
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64] if fold else [O * T if T else 2 * O * NC, 1024]),
@@ -126,7 +126,7 @@ def proj_rot(table, pix, rot, geom, img=None, On=1, T=0, fold=False):
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     lim = struct.unpack("<I", struct.pack("<f", float(geom["maxR2"] + 1)))[0]
     rct = acc(table) + acc(pix) + acc(rot) + acc(img) + [NC, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"],
-                                                         -geom["initZ"], On, NA]
+                                                         -geom["initZ"], NA]
     reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rt,
                                    common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address(),
