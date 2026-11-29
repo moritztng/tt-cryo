@@ -35,8 +35,9 @@ def test_operands_match_direct_form():
 
 def test_layout_spreads_the_particle_norm_over_its_rows():
     """The chip runs sum w |P|^2 on the norm rows and copies it over rows // nb slots. Done here in float64, every
-    layout gives the direct sum: many particles (one norm row each), ragged translation lists, and a few particles
-    with many translations (a norm row per row)."""
+    layout gives the direct sum: many particles (one norm row each), ragged translation lists, a few particles with
+    many translations and a fine batch (several norm rows per particle). No layout has more rows than the
+    translations fill."""
     rng = np.random.default_rng(1)
     P, O = 300, 5
     x, y = rng.integers(0, 30, P).astype(np.float32), rng.integers(-30, 30, P).astype(np.float32)
@@ -45,15 +46,16 @@ def test_layout_spreads_the_particle_norm_over_its_rows():
     r.P, r.NC = P, 1
     r.K = 2048
     B = r._kchip(pr, pi).astype(np.float64)
-    for counts, per_particle in (([37] * 24, True), ([4, 16, 8, 1, 9] * 4, True), ([37] * 3, False), ([2] * 40, True)):
+    fine = [60, 12, 36, 44, 28, 8, 52, 40, 36, 24, 48, 32, 36, 56, 20, 40, 36, 44, 28, 36, 64]
+    for counts, nb_want in (([37] * 24, 128), ([4, 16, 8, 1, 9] * 4, 32), ([37] * 3, 32), ([2] * 40, 64), (fine, 64)):
         N = len(counts)
         pn = np.repeat(np.arange(N), counts)
         xr, xi = rng.normal(size=(2, N, P)).astype(np.float32)
         w = rng.uniform(0, 1, (N, P)).astype(np.float32)
         tx, ty = (rng.normal(size=(2, len(pn))) * 0.05).astype(np.float32)
         dr, sel, nb, rows = r._layout(pn, N)
-        assert (len(sel) == N) == per_particle and rows % nb == 0 and rows % 512 == 0 and len(set(dr)) == len(pn)
-        assert nb in (32, 64, 128, 256) or nb % 512 == 0
+        assert rows == -(-len(pn) // 512) * 512 and rows % nb == 0 and len(set(dr)) == len(pn) and nb == nb_want
+        assert np.array_equal(sel[dr % nb], pn) and len(sel) <= nb
         A, A2, nx = r._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel)
         norm = np.zeros((nb, O))
         norm[:len(A2)] = nx[:, None] + A2 @ (B * B).T
@@ -346,15 +348,15 @@ def test_chip_shift_makes_the_rows_of_the_host_form(monkeypatch):
     r.P, r.NC, r.pkey = P, -(-P // 1024), "k"
     r.K = r.NC * 2048
     dr, sel, nb, rows = r._layout(pn, N)
-    assert np.array_equal(dr % nb, pn) and len(sel) == N
-    U, V, M, A2, nx = r._shift_operands(xr, xi, w, x, y)
+    assert np.array_equal(sel[dr % nb], pn) and N < len(sel) <= nb and 4 * nb <= rows      # two norm rows a particle
+    U, V, M, A2, nx = r._shift_operands(xr, xi, w, x, y, sel)
     A = r._shift(U, V, tx, ty, dr, nb, rows)
     A0, A20, nx0 = r._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, rows)
     assert A.shape == A0.shape == (rows, r.K)
     assert np.array_equal(A2, A20) and np.array_equal(nx, nx0)
     assert np.abs(A[dr].astype(np.float64) - A0[dr]).max() < 1e-6 * np.abs(A0).max()
     assert np.sqrt(((A[dr].astype(np.float64) - A0[dr]) ** 2).mean() / (A0[dr].astype(np.float64) ** 2).mean()) < 2e-7
-    assert (np.abs(A).reshape(rows // nb, nb, -1)[:, :N].max(2) <= M.max(1) * (1 + 1e-5)).all()
+    assert (np.abs(A).reshape(rows // nb, nb, -1)[:, :len(sel)].max(2) <= M.max(1) * (1 + 1e-5)).all()
     # the turn count of every row and pixel is exact in fp32: its float64 recomputation has the same bits
     tp = 2 * np.pi
     q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(tx).max() * 90.0 + np.abs(ty).max() * 90.0) / tp + 1))))
@@ -363,4 +365,4 @@ def test_chip_shift_makes_the_rows_of_the_host_form(monkeypatch):
     assert np.array_equal(seen["u"][dr].astype(np.float64), u64)
     # a pixel set with a fractional coordinate keeps the host form
     r.pkey = "frac"
-    assert r._shift_operands(xr, xi, w, x + 0.5, y) is None
+    assert r._shift_operands(xr, xi, w, x + 0.5, y, sel) is None
