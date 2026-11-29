@@ -139,3 +139,47 @@ def test_client_through_a_server_process():
         assert not s.splat_read(shape, init).any()
         s.p.stdin.close()
         assert s.p.wait(timeout=10) == 0
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++ for the kernel's host build")
+def test_rank_entry_points(monkeypatch):
+    """relion.splat_batch / splat_volume as the bridge calls them, two stand-in chips: the sum of their volumes."""
+    import queue
+    import subprocess
+    import sys
+    import threading
+
+    from tt_relion import relion
+    rng = np.random.default_rng(3)
+    r, pf = 16, 2
+    pad = 2 * pf * r + 3
+    shape, init = (pad, pad, pad // 2 + 1), (-(pad // 2), -(pad // 2))
+    y, x = np.meshgrid(np.arange(-r, r + 1), np.arange(r + 1), indexing="ij")
+    with tempfile.TemporaryDirectory() as tmp:
+        srvs = []
+        for _ in range(3):                                  # the third chip gets no batch and is not read
+            s = object.__new__(relion._Server)
+            s.p = subprocess.Popen([sys.executable, "-c", SERVER, tmp], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            s.wait_ready(retries=0)
+            s.lock, s.turn, s.got, s.sent, s.inflight = threading.Lock(), threading.Condition(threading.Lock()), 0, 0, 0
+            srvs.append(s)
+        turn = iter([srvs[0], srvs[1], srvs[0]])
+        monkeypatch.setattr(relion, "_srv", srvs)
+        monkeypatch.setattr(relion, "_server", lambda: next(turn))
+        monkeypatch.setattr(relion, "_done", lambda s: None)
+        h = splat.Host(r, pf, 8, build=tmp)
+        for n in (4, 6, 3):
+            eul = np.array([np.linalg.qr(rng.normal(size=(3, 3)))[0].ravel() for _ in range(n)], np.float32)
+            rows = rng.normal(size=(n, 2 * r + 1, r + 1, 3)).astype(np.float32)
+            rows[:, x * x + y * y >= r * r] = 0
+            relion.splat_batch(memoryview(eul), memoryview(rows), n, r, float(pf))
+            h.batch(eul, rows)
+        out = np.ones((*shape, 3))
+        relion.splat_volume(memoryview(out), *shape, *init)
+        want = h.read(shape, init)
+        assert not hasattr(srvs[2], "sshm")
+        l2 = np.linalg.norm(out - 1 - want) / np.linalg.norm(want)
+        assert l2 < 1e-12                                   # two chips' float64 volumes added, against one volume's exact sums
+        for s in srvs:
+            s.p.stdin.close()
+            assert s.p.wait(timeout=10) == 0
