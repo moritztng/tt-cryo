@@ -124,3 +124,47 @@ Files: `wg2g.status`, `proj_time_groups.txt`.
 (22 batches, AICLK min 1337 inside the calls): 58 % is the image-side product, 22 % the norm-side product.
 
 Files: `a04_32chip.status`, `a04_pool_32chip.status`, `wg2p.status`.
+
+## Idle chips: shrinking last jobs and guest chips, 6 chips
+
+Both levers leave the batches and kernels alone and only change which chip is fed when. 7 ranks x K=1 on six chips,
+--j 80 --pool 6 (jobs of 480 particles, about fourteen a half set), it004 and it005 continued from the job's it003
+state, off / on in ABBA order. Chip-ms per particle of E-step span, busy + idle:
+
+| lever | arm | it004 | it005 | load1 |
+|---|---|---|---|---|
+| shrinking last jobs (relion5-pool-even) | on q04_1 | 8.03 = 6.76 + 1.27 | 6.46 | 45-57 |
+| | off q04_0 | 8.83 = 6.79 + 2.04 | 6.97 | 54-57 |
+| | off q04_0b | 12.52 = 9.47 + 3.05 | 8.40 | 99-127, not a reading |
+| | on q04_1b | 7.78 = 6.71 + 1.07 | 6.92 | 88-98 |
+| guest chips (TT_RELION_GUEST=1) | on u04_1 | 7.99 = 6.81 + 1.18 | 6.45 | 30-36 |
+| | off u04_0 | 8.54 = 6.75 + 1.79 | 6.99 | 36-69 |
+| | off u04_0b | 8.39 = 6.75 + 1.63 | 6.88 | 53-69 |
+| | on u04_1b | 7.91 = 6.75 + 1.17 | 6.54 | 47-49 |
+
+Busy is level, idle falls 0.5-0.8 with either. q04_0b ran with another job on all cores (cores 0.98 busy), so the
+shrinking-jobs reading is two on arms against one off arm. Guest batches were 123 and 132 of ~2,400 an arm. AICLK min
+1343 MHz, 0 samples under 1200 in all eight. Every arm against the first off arm of its set: 0 of 13,156 rows differ
+in Rot, Tilt, Psi, both origins, Pmax, log-likelihood and significant samples; half maps 1 - corr <= 2.7e-12.
+The two levers aim at the same idle (a rank that ends early), so they are not expected to add up; the pair together
+has its own arms.
+
+Files: `wg2q.status`, `wg2u.status`.
+
+## Product K for a one-chunk pixel set: float64 gate
+
+`TT_RELION_K_PACK` (default 1) builds the coarse product's K from the tiles a pixel set of at most 1,024 pixels
+fills, 576 instead of 2,048 columns at 285 pixels. Replay of two records of the job's it004 on one chip, packed and
+unpacked: every output array is equal between the two (argmin, minimum, significant counts, offsets, indices and
+values). Against float64 both read the same: coarse 16 / 16 and 8 / 8 argmin and sets, fine 15 / 16 and 8 / 8 argmin.
+The one fine miss is in both legs and in a record made of particles whose two best translations tie within the
+kernel's fp32 error. AICLK 1350 MHz inside the calls.
+
+Files: `wg2k.status`, `wg2a_kpack.status`.
+
+## it018 shape on 6 chips
+
+`wg2s.status`: two arms of one tree from the job's it017 state, 3 ranks x K=3. it018 reads 7.60 chip-ms per particle,
+4.12 busy + 3.48 idle (the first arm 8.90, it builds the programs), AICLK min 1343 MHz. A rank spends 6.1 cpu-ms per
+particle and its 160 threads are inside the two weight-pass calls for 0.25 s (coarse) and 0.19 s (fine) per particle
+while a batch takes 26 and 53-71 ms: the chips are idle with every thread waiting in the bridge.
