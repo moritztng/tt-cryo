@@ -1,0 +1,29 @@
+2026-11-29T03:24:38Z wg17a armed cores 48-63 tree src load1 49.17
+2026-11-29T03:37:15Z d16_1 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 shift 1 cores 48-63  MemAvailable 305 GB load1 45.19
+2026-11-29T03:39:14Z d16_1 rc=1 wall 1:58.90 stop_star=yes aiclk samples 824 under1200 0 min 1337 cores_busy 0.59 load1 62.30
+it016 E      41 s  M      0 s
+it017 E      42 s  M      0 s
+iterations 2  E 83 s  M 0 s
+P 1021 coarse: batches 1241 particles/batch 21.1 rows/batch 781 tile_fill 0.91 O 19683 s/batch 0.405 total_s 502.1 particles/s/chip-busy 52.2
+P 9922 fine: batches 1086 particles/batch 24.1 rows/batch 212 tile_fill 0.41 O 234 s/batch 0.115 total_s 124.8 particles/s/chip-busy 210.1
+span_s 100.6 chips 8 busy_s 626.8 busy_share 0.779
+estep 1: wall_s 48.5 batches 1168 busy_s 310.2 busy_share 0.800 idle_ms_per_batch 50 tail_idle_s 23.1 slow_batches 8 slow_excess_s 27.9
+estep 2: wall_s 45.6 batches 1159 busy_s 316.7 busy_share 0.868 idle_ms_per_batch 38 tail_idle_s 6.8 slow_batches 8 slow_excess_s 30.0
+estep 1: wall_s 48.5 particles 13156 chip_ms/p 29.49 busy 23.58 idle 5.91 busy_share 0.800
+  P 1021 coarse: batches 625 p/b 21.0 rows/b 779 O/b 20231 ms/b 386 | chip_ms/p 18.36: read_req 1.17 host 0.40 proj 0.09 refdig 0.14 imgdig 0.77 prod 14.13 read 1.65 wait 0.02 | slept 11.13 cpu 6.82 dense_chunks 0 reproj_batches 11
+  P 9922 fine: batches 543 p/b 24.0 rows/b 228 O/b 233 ms/b 126 | chip_ms/p 5.22: read_req 0.01 host 0.25 proj 0.65 refdig 0.77 imgdig 0.79 prod 2.70 read 0.04 wait 0.02 | slept 2.81 cpu 2.36 dense_chunks 0 reproj_batches 543
+estep 2: wall_s 45.6 particles 13156 chip_ms/p 27.74 busy 24.07 idle 3.67 busy_share 0.868
+  P 1021 coarse: batches 616 p/b 21.2 rows/b 783 O/b 19126 ms/b 423 | chip_ms/p 19.80: read_req 1.05 host 0.39 proj 0.07 refdig 0.10 imgdig 0.57 prod 16.03 read 1.57 wait 0.02 | slept 12.75 cpu 5.97 dense_chunks 0 reproj_batches 11
+  P 9922 fine: batches 543 p/b 24.2 rows/b 196 O/b 234 ms/b 103 | chip_ms/p 4.27: read_req 0.01 host 0.25 proj 0.60 refdig 0.73 imgdig 0.68 prod 1.94 read 0.04 wait 0.02 | slept 2.11 cpu 2.03 dense_chunks 0 reproj_batches 543
+cmp it16 dc2_N d16_1
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 2 max 1.31755
+_rlnOriginYAngst differ 1 max 1.31755
+_rlnMaxValueProbDistribution differ 9796 max 0.002184
+_rlnLogLikeliContribution differ 12415 max 0.007698
+_rlnNrOfSignificantSamples differ 0 max 0
+d16_1                                    res 14.188235  dOri 3.432365 dOff 1.217678  corr h1 1.000000 (1-c 1.03e-10)  h2 1.000000 (1-c 1.16e-10)
+2026-11-29T03:39:18Z wg17a done load1 62.30

@@ -29,11 +29,12 @@ export TT_RELION_STAGE=1 TT_RELION_OWN_FORM=1500 TT_RELION_TABLE_TURNS=4
 unset TT_RELION_MIN_ORI TT_RELION_SPLAT_DEFER
 LIST=16,17,18,19,20,21,22,23; K=4; J=160; NC=8
 export RLX_CHIPS_PER_RANK=$K RLX_CHIP_LIST=$LIST
+leasefree() { local c; for c in ${LIST//,/ }; do flock -n $RLX_LEASE_DIR/$RLX_LEASE_HOST-card$c.json true || return 1; done; }   # no other row holds a lease while it loads with the nodes still closed
 
 run_cell() {    # tag, optimiser to continue from, star that ends the arm, max seconds, lever, cores ("" = all), tree, K=V,K=V for this arm
   local tag=$1 from=$2 stop_star=$3 max_s=$4 o=$G/runs/$1 T=${7:-$T}
   export PYTHONPATH=$T:$HOME/fleet/env/lib/python3.10/site-packages
-  while inwin || ! closed 24 25 26 27 28 29 30 31; do stop && break; sleep 3; done
+  while inwin || ! closed 24 25 26 27 28 29 30 31 || ! leasefree; do stop && break; sleep 1; done
   stop && { say "$tag skipped: stop"; return 1; }
   rm -rf $o; mkdir -p $o; cd ${DATA:-$HOME/rlx/data} || return 2     # DATA: where the STATE's particle paths resolve
   export TT_RELION_PROFILE_FILE=$o/prof TT_RELION_CHIP_SHIFT=$5
@@ -60,15 +61,15 @@ cmp() {   # iteration, reference dir, arm dir
 }
 D=${STATE:-$HOME/rlx/runs/dev_ref_bh}        # STATE: a directory of subset.sh (the full job's own iteration 3)
 FROM=${FROM:-03}                             # the iteration the arms continue from: they run FROM+1 and FROM+2, cmp grades FROM+1
-: > $S; say "$N armed cores $CORES tree $(basename $T)"
+: >> $S; say "$N armed cores $CORES tree $(basename $T)"
 [ -z "${AFTER_PID:-}" ] || while kill -0 $AFTER_PID 2>/dev/null; do sleep 10; done   # never kill -0 0: that is this process group
 # ARMS: "tag lever [tree [K=V,K=V]]" per arm, in run order; the first lever-off arm of the first tree is the reference unless REF names one
 ARMS=${ARMS:-"${P}04_1 1;${P}04_0 0;${P}04_0b 0;${P}04_1b 1"}
 IFS=";" read -ra AR <<< "$ARMS"
 for a in "${AR[@]}"; do set -- $a
-  for try in $(seq 40); do      # a refused lease (another row is loading with the nodes still closed) ends in under a second: again
+  for try in $(seq 60); do      # a refused lease (another row is loading with the nodes still closed) ends in under a second: again
     run_cell $1 $D/run_it0${FROM}_optimiser.star run_it0$((10#$FROM + 2))_data.star 900 $2 "$CORES" ${3:+$G/$3} ${4:-}
-    grep -q "^TTB" $G/runs/$1/refine.log 2>/dev/null && break; stop && break; sleep 30; done; done
+    grep -q "^TTB" $G/runs/$1/refine.log 2>/dev/null && break; stop && break; sleep 2; done; done
 R=${REF:-${P}04_0}; case $R in /*) ;; *) R=$G/runs/$R;; esac      # REF: an arm's tag or a run directory
 for a in "${AR[@]}"; do set -- $a; [ $G/runs/$1 = $R ] || cmp $(printf %02d $((10#$FROM + 1))) $R $G/runs/$1; done
 if [ -z "${REF:-}" ]; then      # it004 recorded for replay: the first calls of every follower, lever off, unpinned
