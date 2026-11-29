@@ -1,0 +1,16 @@
+ref_gpu_full_s0 s30: c1 0.9897 c2 0.9896 h12 0.9588 cs 1.0000 ideal_c1 0.9897 | s60: c1 0.9352 c2 0.9349 h12 0.7518 cs 0.9991 ideal_c1 0.9359 | s120: c1 0.7488 c2 0.7465 h12 0.1710 cs 0.9771 ideal_c1 0.7652 | s179: c1 0.6175 c2 0.6177 h12 -0.0030 cs 0.8747 ideal_c1 0.7060 |
+   fit c = a*h1 + b*h2: s30 a 0.494 b 0.491 s60 a 0.452 b 0.451 s120 a 0.236 b 0.234 s179 a 0.020 b 0.019
+   residual rms / map rms by radius (px): r10 nan/34.610 r40 nan/27.433 r80 nan/20.334 r120 nan/4.048 r134 nan/2.782 r150 nan/1.872 r170 nan/1.313 r200 nan/0.070 r250 nan/0.082
+   residual energy fraction total nan, inside r<134 nan of residual
+full4_L2 s30: c1 1.0000 c2 0.9598 h12 0.9596 cs 0.9899 ideal_c1 0.9899 | s60: c1 0.9993 c2 0.7588 h12 0.7562 cs 0.9380 ideal_c1 0.9371 | s120: c1 0.9785 c2 0.1799 h12 0.1724 cs 0.7551 ideal_c1 0.7656 | s179: c1 0.8643 c2 -0.0049 h12 -0.0048 cs 0.6067 ideal_c1 0.7054 |
+   fit c = a*h1 + b*h2: s30 a 0.984 b 0.002 s60 a 0.900 b 0.006 s120 a 0.474 b 0.006 s179 a 0.031 b -0.000
+   residual rms / map rms by radius (px): r10 0.676/34.422 r40 0.531/27.434 r80 0.372/20.352 r120 0.317/4.190 r134 0.314/2.988 r150 0.309/2.122 r170 0.308/1.646 r200 0.272/0.071 r250 0.272/0.083
+   residual energy fraction total 0.0021, inside r<134 0.2935 of residual
+ref_cpu_dev s30: c1 0.9955 c2 0.7097 h12 0.7015 cs 0.9246 ideal_c1 0.9224 | s60: c1 0.9633 c2 0.2953 h12 0.2736 cs 0.7869 ideal_c1 0.7980 | s120: c1 0.8880 c2 0.0183 h12 0.0168 cs 0.6339 ideal_c1 0.7130 | s179: c1 0.8048 c2 -0.0007 h12 -0.0045 cs 0.5657 ideal_c1 0.7055 |
+   fit c = a*h1 + b*h2: s30 a 0.844 b 0.019 s60 a 0.531 b 0.019 s120 a 0.145 b 0.001 s179 a 0.028 b 0.000
+   residual rms / map rms by radius (px): r10 1.621/34.697 r40 1.314/27.044 r80 0.935/20.460 r120 0.670/4.902 r134 0.651/3.850 r150 0.628/3.086 r170 0.614/2.642 r200 0.054/0.073 r250 0.031/0.083
+   residual energy fraction total 0.0060, inside r<134 0.5329 of residual
+dr2_L4 s30: c1 0.9952 c2 0.7075 h12 0.6995 cs 0.9237 ideal_c1 0.9218 | s60: c1 0.9638 c2 0.2952 h12 0.2737 cs 0.7876 ideal_c1 0.7980 | s120: c1 0.8841 c2 0.0199 h12 0.0168 cs 0.6344 ideal_c1 0.7130 | s179: c1 0.8023 c2 0.0005 h12 -0.0008 cs 0.5656 ideal_c1 0.7068 |
+   fit c = a*h1 + b*h2: s30 a 0.843 b 0.019 s60 a 0.535 b 0.019 s120 a 0.142 b 0.001 s179 a 0.028 b 0.000
+   residual rms / map rms by radius (px): r10 1.638/34.583 r40 1.322/27.084 r80 0.954/20.475 r120 0.674/4.905 r134 0.663/3.853 r150 0.633/3.084 r170 0.622/2.642 r200 0.054/0.073 r250 0.032/0.084
+   residual energy fraction total 0.0061, inside r<134 0.5339 of residual
