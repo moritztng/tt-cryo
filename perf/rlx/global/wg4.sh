@@ -30,15 +30,15 @@ unset TT_RELION_MIN_ORI TT_RELION_SPLAT_DEFER
 LIST=16,17,18,19,20,21,22,23; K=4; J=160; NC=8
 export RLX_CHIPS_PER_RANK=$K RLX_CHIP_LIST=$LIST
 
-run_cell() {    # tag, optimiser to continue from, star that ends the arm, max seconds, lever, cores ("" = all), tree
+run_cell() {    # tag, optimiser to continue from, star that ends the arm, max seconds, lever, cores ("" = all), tree, K=V,K=V for this arm
   local tag=$1 from=$2 stop_star=$3 max_s=$4 o=$G/runs/$1 T=${7:-$T}
   export PYTHONPATH=$T:$HOME/fleet/env/lib/python3.10/site-packages
   while inwin || ! closed 24 25 26 27 28 29 30 31; do stop && break; sleep 3; done
   stop && { say "$tag skipped: stop"; return 1; }
   rm -rf $o; mkdir -p $o; cd ${DATA:-$HOME/rlx/data} || return 2     # DATA: where the STATE's particle paths resolve
   export TT_RELION_PROFILE_FILE=$o/prof TT_RELION_CHIP_SHIFT=$5
-  CS=$(cores); say "$tag start chips $LIST x$K ranks 3 --j $J --pool 12 shift $5 cores ${6:-all} MemAvailable $(avail) GB"
-  setsid ${6:+taskset -c $6} timeout -k 30 -s INT $max_s $T/perf/rlx/run.sh $o 3 $J --continue $from --dont_combine_weights_via_disc --pool 12 --o $o/run &
+  CS=$(cores); say "$tag start chips $LIST x$K ranks 3 --j $J --pool 12 shift $5 cores ${6:-all} ${8:-} MemAvailable $(avail) GB"
+  setsid env ${8:+${8//,/ }} ${6:+taskset -c $6} timeout -k 30 -s INT $max_s $T/perf/rlx/run.sh $o 3 $J --continue $from --dont_combine_weights_via_disc --pool 12 --o $o/run &
   local p=$!
   while kill -0 $p 2>/dev/null; do
     if [ -e $o/$stop_star ]; then sleep 4; kill -INT -- -$p 2>/dev/null; break; fi
@@ -61,11 +61,11 @@ cmp() {   # iteration, reference dir, arm dir
 D=${STATE:-$HOME/rlx/runs/dev_ref_bh}        # STATE: a directory of subset.sh (the full job's own iteration 3)
 : > $S; say "$N armed cores $CORES tree $(basename $T)"
 [ -z "${AFTER_PID:-}" ] || while kill -0 $AFTER_PID 2>/dev/null; do sleep 10; done   # never kill -0 0: that is this process group
-# ARMS: "tag lever [tree]" per arm, in run order; the first lever-off arm of the first tree is the reference unless REF names one
+# ARMS: "tag lever [tree [K=V,K=V]]" per arm, in run order; the first lever-off arm of the first tree is the reference unless REF names one
 ARMS=${ARMS:-"${P}04_1 1;${P}04_0 0;${P}04_0b 0;${P}04_1b 1"}
 IFS=";" read -ra AR <<< "$ARMS"
 for a in "${AR[@]}"; do set -- $a
-  run_cell $1 $D/run_it003_optimiser.star run_it005_data.star 900 $2 "$CORES" ${3:+$G/$3}; done
+  run_cell $1 $D/run_it003_optimiser.star run_it005_data.star 900 $2 "$CORES" ${3:+$G/$3} ${4:-}; done
 R=$G/runs/${REF:-${P}04_0}
 for a in "${AR[@]}"; do set -- $a; [ $G/runs/$1 = $R ] || cmp 04 $R $G/runs/$1; done
 if [ -z "${REF:-}" ]; then      # it004 recorded for replay: the first calls of every follower, lever off, unpinned
