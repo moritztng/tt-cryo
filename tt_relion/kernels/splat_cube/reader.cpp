@@ -205,7 +205,8 @@ void kernel_main() {
     };
     if (MODE == 3) {
         // The volume back to the host: this core's cubes of the deal, every sum as float64 bits (flt), cube page c
-        // of the second tensor. Halo voxels go as they are; the host adds them to their neighbours.
+        // of the second tensor. Halo voxels go as they are; the host adds them to their neighbours. The cube is
+        // left zero: the next iteration starts from an empty volume without an upload.
         const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(4), OB);
         const uint32_t first = get_arg_val<uint32_t>(0), n = get_arg_val<uint32_t>(1);
         cb_reserve_back(cb_o, 1);
@@ -222,6 +223,8 @@ void kernel_main() {
             }
             for (uint32_t o = 0; o < FB; o += CHUNK) noc_async_write(lc + o, sp.get_noc_addr(c, o), FB - o < CHUNK ? FB - o : CHUNK);
             noc_async_write_barrier();
+            for (uint32_t j = 0; j < CB / 4; ++j) v[j] = 0;
+            store(c);
         }
         return;
     }

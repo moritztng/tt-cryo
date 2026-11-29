@@ -52,8 +52,40 @@ def test_volume_against_float64(size, C):
         h.batch(eul[:O], rows[:O])
         h.batch(eul[O:], rows[O:])                          # the volume carries from batch to batch
         got = h.read(shape, init)
+        assert not h.sums.any()                             # a read takes the volume
     want = _reference(eul, rows, r, pf, shape, init)
     for k, name in enumerate(("real", "imag", "weight")):
         l2 = np.linalg.norm(got[..., k] - want[..., k]) / np.linalg.norm(want[..., k])
         print(f"size {size} C {C} {name}: rel L2 {l2:.3g}")
         assert l2 < 1e-8
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++ for the kernel's host build")
+def test_serve_two_ops_on_a_segment():
+    """device_server's "splat" and "splat_read" on plain memory, Host in place of the chip: same volume as direct calls."""
+    rng = np.random.default_rng(1)
+    r, pf, n = 16, 2, 5
+    pad = 2 * pf * r + 3
+    shape, init = (pad, pad, pad // 2 + 1), (-(pad // 2), -(pad // 2))
+    eul = np.array([np.linalg.qr(rng.normal(size=(3, 3)))[0].ravel() for _ in range(n)], np.float32)
+    y, x = np.meshgrid(np.arange(-r, r + 1), np.arange(r + 1), indexing="ij")
+    rows = rng.normal(size=(n, 2 * r + 1, r + 1, 3)).astype(np.float32)
+    rows[:, x * x + y * y >= r * r] = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        made = []
+        make = lambda r_, pf_, cap: made.append(cap) or splat.Host(r_, pf_, 8, build=tmp)  # noqa: E731
+        mem = bytearray(4 * splat.words(n, r))
+        buf = np.ndarray((splat.words(n, r),), np.float32, mem)
+        buf[:9 * n], buf[9 * n:] = eul.ravel(), rows.ravel()
+        vol = splat.serve(None, {"op": "splat", "dims": [n, r, pf, 64]}, mem, make)
+        vol = splat.serve(vol, {"op": "splat", "dims": [n, r, pf, 64]}, mem, make)
+        assert made == [64]
+        out = bytearray(8 * int(np.prod(shape)) * 3)
+        assert splat.serve(vol, {"op": "splat_read", "dims": [*shape, *init]}, out, make) is vol
+        got = np.ndarray((*shape, 3), np.float64, out)
+        h = splat.Host(r, pf, 8, build=tmp)
+        h.batch(eul, rows)
+        h.batch(eul, rows)
+        assert np.array_equal(got, h.read(shape, init)) and got.any()
+        splat.serve(vol, {"op": "splat_read", "dims": [*shape, *init]}, out, make)
+        assert not got.any()

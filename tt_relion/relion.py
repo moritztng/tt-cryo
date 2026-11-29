@@ -424,6 +424,47 @@ class _Server:
         return out
 
 
+    def _alone(self, req, need, fill):
+        """One request outside the staged hand-over, in a segment of its own kind: waits for the staged replies before
+        it, holds the lock until its own is read. fill(mem) writes the request; returns the segment's memory."""
+        from multiprocessing import resource_tracker, shared_memory
+        with self.turn:
+            while self.got != self.sent:
+                self.turn.wait()
+        shm = getattr(self, "sshm", None)
+        if shm is None or shm.size < need:
+            if shm is not None:
+                req["drop"] = [shm.name]
+                shm.close()
+            shm = self.sshm = shared_memory.SharedMemory(create=True, size=need)
+            resource_tracker.unregister(shm._name, "shared_memory")
+        fill(shm.buf)
+        self.p.stdin.write(json.dumps(dict(req, shm=shm.name, staged=1), separators=(",", ":")) + "\n")
+        self.p.stdin.flush()
+        if self.p.stdout.readline().split()[:1] != ["ok"]:
+            raise RuntimeError("device server died, rc=%s" % self.p.poll())
+        return shm.buf
+
+    def splat(self, eul, rows, r, pf, cap):
+        """A batch of the back-projection into this chip's resident volume (device_server "splat", splat.serve):
+        eul [n, 9], rows [n, 2 r + 1, r + 1, 3] (real, imag, weight), n <= cap."""
+        from tt_relion import splat
+        n = len(eul)
+
+        def fill(mem):
+            buf = np.ndarray((splat.words(n, r),), np.float32, mem)
+            buf[:9 * n], buf[9 * n:] = np.asarray(eul, np.float32).reshape(-1), np.asarray(rows, np.float32).reshape(-1)
+
+        with self.lock:
+            self._alone({"op": "splat", "dims": [n, r, pf, cap]}, 4 * splat.words(n, r), fill)
+
+    def splat_read(self, shape, init):
+        """This chip's back-projection volume, float64 [Z, Y, X, 3] in RELION's layout; the chip starts again from zero."""
+        with self.lock:
+            mem = self._alone({"op": "splat_read", "dims": [*shape, *init]}, 8 * 3 * int(np.prod(shape)), lambda mem: None)
+            return np.ndarray((*shape, 3), np.float64, mem).copy()
+
+
 def _server():
     """One of this rank's chips, taken until _free.put. RLX_RANK_CHIPS="a,b,..." gives a rank several chips
     (one server each), so fewer ranks, and so less host memory, can still drive every chip."""

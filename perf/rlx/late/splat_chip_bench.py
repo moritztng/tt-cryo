@@ -1,7 +1,8 @@
 """One-chip gate of the chip back-projection as the job will call it (tt_relion/splat.py Chip) against the kernel's own
 code on the host (splat.Host): O orientations of a size-SIZE image a batch, two batches into the same resident volume.
 Parity: every word of every cube's integer sums, then every bit of the float64 volume laid into RELION's array.
-Timing: the second batch (the first builds the kernel), upload and chip run apart; the second read. O / 17 orientations
+Timing: the second batch (the first builds the kernel), upload and chip run apart; the read (its program is built by a
+read of the empty volume first; a read leaves the volume zero, checked). O / 17 orientations
 are a particle at the it026 shape. AICLK is sampled during the timed runs.
   TT_VISIBLE_DEVICES=20 timeout 900 python splat_chip_bench.py [SIZE=258] [O=2048]
 """
@@ -42,6 +43,7 @@ t0 = time.perf_counter()
 chip = splat.Chip(dev, r, pf, orientations=O)
 t_init = time.perf_counter() - t0
 host = splat.Host(r, pf)
+empty = chip.read(shape, init)                              # builds the read program
 clk = Clock(nodes)
 ts, px = [], 0
 for i in range(2):
@@ -60,7 +62,6 @@ print(json.dumps(dict(check="chip batch", size=SIZE, cube=splat.CUBE, cores=len(
                       chip_ms_a_particle=round(ts[1][1] / (O / 17) * 1e3, 2), upload_ms_a_particle=round(ts[1][0] / (O / 17) * 1e3, 2),
                       aiclk_min=lo, aiclk_med=med, load1=load1())), flush=True)
 del words
-chip.read(shape, init)                                      # builds the read program
 clk = Clock(nodes)
 t0 = time.perf_counter()
 got = chip.read(shape, init)
@@ -69,4 +70,5 @@ lo, med = clk.stop()
 want = host.read(shape, init)
 print(json.dumps(dict(check="chip read", shape=list(shape), sums=int(want.size), sums_nonzero=int((want != 0).sum()),
                       bits_differ=int((got.view(np.uint64) != want.view(np.uint64)).sum()), s_read=round(t_read, 3),
+                      nonzero_before_first_batch=int((empty != 0).sum()), words_nonzero_after_read=int((chip.words() != 0).sum()),
                       aiclk_min=lo, aiclk_med=med, load1=load1())), flush=True)
