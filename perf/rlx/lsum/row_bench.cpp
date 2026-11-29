@@ -180,6 +180,7 @@ static inline void project_row(const Model &m, const Row &c, int xs, int xe, flo
 	}
 }
 
+static std::vector<double> DRE, DIM, DFW;    // with VOLD the weighted image and its weight are doubles too
 static double *VD = NULL;       // VOLD=1: the fused splat adds into doubles (the particle's private volume), rounded to float once at the end
 
 static inline void splat_row(Vol3 &V, const Row &c, int xmax, const float *re, const float *im, const float *fw)
@@ -190,7 +191,7 @@ static inline void splat_row(Vol3 &V, const Row &c, int xmax, const float *re, c
 		if (!c.ok[x] || fw[x] <= 0) continue;
 		if (VD)
 		{
-			const double fx = c.fx[x], fy = c.fy[x], fz = c.fz[x], r = re[x], mi = c.sign[x] * im[x], f = fw[x];
+			const double fx = c.fx[x], fy = c.fy[x], fz = c.fz[x], r = DRE[x], mi = c.sign[x] * DIM[x], f = DFW[x];
 			const __m512d val = _mm512_setr_pd(r, mi, f, r, mi, f, 0, 0), wx = _mm512_setr_pd(1 - fx, 1 - fx, 1 - fx, fx, fx, fx, 0, 0);
 			double *q = VD + 3 * (long)c.idx[x];
 			auto add = [&](double *p, double a) { _mm512_mask_storeu_pd(p, 0x3f, _mm512_add_pd(_mm512_maskz_loadu_pd(0x3f, p), _mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(a), wx), val))); };
@@ -390,6 +391,8 @@ int main(int argc, char **argv)
 			float sw_all = 0;
 			std::vector<float> swo(O, 0);
 			for (long o : sig_o) { for (int t : ts[o]) swo[o] += w[o * T + t] * wn_inv; sw_all += swo[o]; }
+			std::vector<double> dswo(O, 0);        // the same sum in double, for the VOLD splat's weight
+			for (long o : sig_o) for (int t : ts[o]) dswo[o] += (double)w[o * T + t] * (double)wn_inv;
 			for (int iy = 0; iy < ny; iy++)
 			{
 				int y = iy, xs = 0, xe = nx;
@@ -425,6 +428,17 @@ int main(int argc, char **argv)
 						fw[x] = sw * g * ctf[px + x];
 						re[x] = g * (zr[x] * nr[px + x] - zi[x] * ni[px + x]);
 						im[x] = g * (zr[x] * ni[px + x] + zi[x] * nr[px + x]);
+					}
+					if (VD)
+					{
+						DRE.resize(nx); DIM.resize(nx); DFW.resize(nx);
+						for (int x = 0; x < xmax; x++)
+						{
+							const double g = (double)minv[px + x] * (premult ? 1.0 : (double)ctf[px + x]);
+							DFW[x] = dswo[o] * g * ctf[px + x];
+							DRE[x] = g * ((double)zr[x] * nr[px + x] - (double)zi[x] * ni[px + x]);
+							DIM[x] = g * ((double)zr[x] * ni[px + x] + (double)zi[x] * nr[px + x]);
+						}
 					}
 					coords(c, E + 9 * o, yb, 0, xmax, pf_bp, (float)max_r2_vol, false, vol[1].X, vol[1].Y, vol[1].initY, vol[1].initZ);
 					splat_row(vol[1], c, xmax, re.data(), im.data(), fw.data());
