@@ -15,7 +15,8 @@ while :; do try=$((try + 1))
   t0=$(date +%s); $D/arm02.sh $tag-$try $BIN $max_s
   echo "$(date -u +%FT%TZ) try $try: $(grep -m1 "rc=" $W/runs/$tag-$try.status)" >> $S
   grep -q "it002=yes" $W/runs/$tag-$try.status && break
-  [ $(($(date +%s) - t0)) -gt 120 ] && break   # it ran and failed: keep the evidence, a person reads it
+  # it ran and failed: keep the evidence, a person reads it. A stop for a window that was booked or moved under it is retried.
+  [ $(($(date +%s) - t0)) -gt 120 ] && ! grep -q "stopped early" $W/runs/$tag-$try.status && break
   rm -rf $W/runs/$tag-$try $W/runs/$tag-$try.status; sleep 20
 done
 echo "# RLX-WIDE (rlx-wide $(date -u +%FT%TZ)): arm $tag ended, nodes 24-31 closed by it, nothing of rlx-wide armed on chips." >> $HOME/fleet/HOLDER
