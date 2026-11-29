@@ -164,3 +164,12 @@ _rlnLogLikeliContribution differ 3 max 0.1
 _rlnNrOfSignificantSamples differ 1 max 1
 lf5                                      res 10.263830  dOri 0.151547 dOff 0.157245  corr h1 1.000000 (1-c 4.02e-13)  h2 1.000000 (1-c 2.18e-12)
 2026-11-28T23:20:03Z chain3 done
+
+chain9, 2026-11-29 00:58-01:01Z, replay of l26 on chips 16 / 17, AICLK min 1350, load1 45-52 (replay_h26.jsonl)
+h26_direct_c  TT_RELION_OWN_DIRECT=1, 320 calls vs float64: 320 argmin, 316 sets, coarse max err 0.0011, sig_err 0.0012
+h26_ahead_c   TT_RELION_PROJ_AHEAD=1, 320 calls vs float64: 320 argmin, 317 sets, coarse max err 0.0013, sig_err 0.0013
+steady 10 batches: direct dev 11.48 s, digit path 11.53 s. The direct form is correct and not faster.
+1,200 calls, own form ms per particle (15 batches, N 480), base a / b vs ahead a / b:
+  proj 13.96 / 13.97 vs 13.52 / 13.51   dev 43.69 / 43.72 vs 43.06 / 43.07   refdig 12.46  prod 10.9  imgdig 4.7
+fine union (18 batches, N 560): dev 20.3-22.8, proj 4.06, refdig 3.65, prod 8.9-11.3, imgdig 3.7
+ahead vs base digests: 1,200 / 1,200 argmin, 1,199 sets, 1,153-1,176 identical minima; base vs base 1,200, 1,198, 1,164
