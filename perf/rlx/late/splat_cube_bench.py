@@ -187,8 +187,9 @@ def deal(org, one=False):
     return put((tab.reshape(1, -1) & 0xffffffff).astype(np.uint32)), [(int(f), len(m)) for f, m in zip(first, mine)], mine
 
 
-def run(nr, mode, vol=None):
-    """Modes 0, 1: nr pages of pixels into a cube a core. Mode 2: nr half planes into vol = (cubes, their deal)."""
+def run(nr, mode, vol=None, out=None):
+    """Modes 0, 1: nr pages of pixels into a cube a core. Mode 2: nr half planes into vol = (cubes, their deal).
+    Mode 3: vol's sums as float64 into out, a page a cube."""
     def cb(i, page):
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=page)
         return ttnn.CBDescriptor(total_size=page, core_ranges=grid, format_descriptors=[fmt])
@@ -200,11 +201,11 @@ def run(nr, mode, vol=None):
         for cr in group.ranges():
             for cx in range(cr.start.x, cr.end.x + 1):
                 for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [*share[core], nr] if mode == 2 else [core, core * NR_MAX, nr]
+                    rt[cx][cy] = [*share[core], nr] if mode >= 2 else [core, core * NR_MAX, nr]
                     core += 1
     assert core == ncores
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    io = [cube, IMGT if mode == 2 else PIX, HEAD, NORM, tab]
+    io = [cube, out if mode == 3 else IMGT if mode == 2 else PIX, HEAD, NORM, tab]
     k = ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                               core_ranges=grid, compile_time_args=sum((acc(t) for t in io), []) + [S, PP, mode, R, NO * 12, int(tab.shape[-1]) * 4],
                               runtime_args=rt, common_runtime_args=[t.buffer_address() for t in io], config=ttnn.ReaderConfigDescriptor())
@@ -293,4 +294,25 @@ print(json.dumps(dict(mode="volume", size=SIZE, cube=C, cores=ncores, cubes=NV, 
                       s_batch_1=round(walls[0], 4), s_batch=round(wall, 4),
                       us_a_pixel_slowest_core=round((wall - wall0) / max(1, dealt.max()) * 1e6, 3),
                       chip_ms_a_particle=round(wall / (NO / 17) * 1e3, 2), aiclk_min=lo, aiclk_med=med,
+                      load1=open("/proc/loadavg").read().split()[0])), flush=True)
+
+# The volume back: every sum as float64 bits, made on the cores (24 B a voxel instead of 36), then read to the host.
+# Parity: every sum of every cube against Python's correctly rounded int -> float of the words read above.
+OUT = put(np.zeros((NV, S * S * S * 6), np.uint32))
+run(0, 3, (VOL, DEAL), OUT)
+clk = Clock(nodes)
+wall3 = run(0, 3, (VOL, DEAL), OUT)
+t0 = time.perf_counter()
+f64 = np.ascontiguousarray(ttnn.to_torch(OUT).numpy()).view(np.float64).reshape(NV, S * S * S * 3)
+back = time.perf_counter() - t0
+lo, med = clk.stop()
+nzc = np.nonzero((got != 0).any(1))[0]
+nzc = nzc[:: max(1, len(nzc) // 32)]                                    # ~32 cubes with sums, spread over the volume
+w = got[nzc].astype(object)
+ints = w[:, 0::3] + (w[:, 1::3] << 32) + (w[:, 2::3] << 64)
+want = np.array([[math.ldexp(float(a - (1 << 96) if a >> 95 else a), -55) for a in row] for row in ints])
+print(json.dumps(dict(mode="volume as float64", cubes=NV, mb=round(NV * S * S * S * 24 / 1e6), cubes_checked=len(nzc),
+                      sums_checked=int(want.size), sums_nonzero=int((want != 0).sum()),
+                      bits_differ=int((want.view(np.uint64) != f64[nzc].view(np.uint64)).sum()),
+                      s_convert_chip=round(wall3, 4), s_read_host=round(back, 4), aiclk_min=lo, aiclk_med=med,
                       load1=open("/proc/loadavg").read().split()[0])), flush=True)

@@ -99,6 +99,30 @@ inline int64_t fix(uint32_t b) {
     return b >> 31 ? -q : q;
 }
 
+// A 96-bit sum (two's complement, units of 2^-55: values at 2^-24 times Q31 weights) as the bits of the nearest
+// float64, ties to even. The volume goes back to the host in this form: 8 B a sum instead of 12, and the host only adds.
+inline uint64_t flt(const uint32_t* acc) {
+    uint32_t w0 = acc[0], w1 = acc[1], w2 = acc[2];
+    const uint64_t sign = (uint64_t)(w2 >> 31) << 63;
+    if (sign) {
+        w0 = ~w0 + 1; w1 = ~w1 + (w0 == 0); w2 = ~w2 + (w0 == 0 && w1 == 0);
+    }
+    if (!(w0 | w1 | w2)) return 0;
+    const int32_t p = w2 ? 95 - __builtin_clz(w2) : w1 ? 63 - __builtin_clz(w1) : 31 - __builtin_clz(w0);   // top bit
+    const uint64_t lo = ((uint64_t)w1 << 32) | w0;
+    uint64_t m;                                              // 53 bits, the top one at bit 52
+    int32_t e = p - 55 + 1023;
+    if (p <= 52) m = lo << (52 - p);
+    else {
+        const uint32_t sh = (uint32_t)p - 52;                // 1..43
+        m = (lo >> sh) | ((uint64_t)w2 << (64 - sh));
+        const uint64_t rem = lo & (((uint64_t)1 << sh) - 1), half = (uint64_t)1 << (sh - 1);
+        if (rem > half || (rem == half && (m & 1))) ++m;
+        if (m >> 53) { m >>= 1; ++e; }
+    }
+    return sign | ((uint64_t)e << 52) | (m & (((uint64_t)1 << 52) - 1));
+}
+
 // xm[|y|] = floor(sqrt(r^2 - y^2)): the last pixel of image row y inside the circle of radius r
 inline void circle(int32_t r, int32_t* xm) {
     int32_t x = r;
@@ -164,7 +188,7 @@ void kernel_main() {
     constexpr uint32_t MODE = get_compile_time_arg_val(base + 2);
     constexpr int32_t R = get_compile_time_arg_val(base + 3);                           // MODE 2: the image is 2 R + 1 rows of R + 1 pixels
     constexpr uint32_t NB = get_compile_time_arg_val(base + 4), OB = get_compile_time_arg_val(base + 5);   // MODE 2: bytes of normals, of the deal
-    constexpr uint32_t CB = S * S * S * 36, PB = MODE == 2 ? (R + 1) * 12 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2, cb_n = 3, cb_o = 4;
+    constexpr uint32_t CB = S * S * S * 36, FB = S * S * S * 24, PB = MODE == 3 ? FB : MODE == 2 ? (R + 1) * 12 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2, cb_n = 3, cb_o = 4;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
     cb_reserve_back(cb_c, 1); cb_reserve_back(cb_p, 1);
@@ -179,6 +203,28 @@ void kernel_main() {
         for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_write(lc + o, sc.get_noc_addr(c, o), CB - o < CHUNK ? CB - o : CHUNK);
         noc_async_write_barrier();
     };
+    if (MODE == 3) {
+        // The volume back to the host: this core's cubes of the deal, every sum as float64 bits (flt), cube page c
+        // of the second tensor. Halo voxels go as they are; the host adds them to their neighbours.
+        const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(4), OB);
+        const uint32_t first = get_arg_val<uint32_t>(0), n = get_arg_val<uint32_t>(1);
+        cb_reserve_back(cb_o, 1);
+        const uint32_t lo_ = get_write_ptr(cb_o);
+        for (uint32_t o = 0; o < OB; o += CHUNK) noc_async_read(so.get_noc_addr(0, o), lo_ + o, OB - o < CHUNK ? OB - o : CHUNK);
+        noc_async_read_barrier();
+        const int32_t* deal = reinterpret_cast<const int32_t*>(lo_) + 4 * first;
+        for (uint32_t i = 0; i < n; ++i, deal += 4) {
+            const uint32_t c = (uint32_t)deal[0];
+            load(c);
+            for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to 2 j..
+                const uint64_t f = splat_cube::flt(v + 3 * j);
+                v[2 * j] = (uint32_t)f; v[2 * j + 1] = (uint32_t)(f >> 32);
+            }
+            for (uint32_t o = 0; o < FB; o += CHUNK) noc_async_write(lc + o, sp.get_noc_addr(c, o), FB - o < CHUNK ? FB - o : CHUNK);
+            noc_async_write_barrier();
+        }
+        return;
+    }
     if (MODE == 2) {
         // The job's form. The volume is the cube tensor, a page a cube. The host deals the cubes (four words each:
         // page, origin) so that the cores get alike; this core takes n of them from `first` and adds the batch's nh
