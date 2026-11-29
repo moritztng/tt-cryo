@@ -177,8 +177,10 @@ cut it without changing what is summed:
   and the rows summed in double, the patched and the unpatched build agree to relative L2 8.6e-9, the float32
   patched build sits 7.3e-7 from that and unpatched float32 RELION 2.8e-5. Small weights added one by one to a
   large float32 voxel are partly lost, and a row adds a matrix's particles together first. The loss grows with
-  the particle count: on the 105,247-particle iteration the patched float32 maps are within 8e-6 of the
-  double-sum maps and unpatched RELION is 9.2e-4 away, 8.6e-4 of it one overall scale.
+  the particle count: on the 105,247-particle iteration, against unpatched RELION with double sums, the patched
+  float32 maps are within 1.1e-6 and unpatched float32 RELION is 9.2e-4 away, 8.6e-4 of it one overall scale.
+  (One particle's weights take one of two values from run to run in any build; a run that lands on the other
+  one differs by 8e-6 in that half map.)
   `TT_RELION_SUMS_SHARED=0` turns it off, `TT_RELION_SUMS_SHARED_MB` caps the rows.
 - `relion5-ref-cache.patch` (opt-in, `REF_CACHE=1` at build; needs `relion5-sums-shared.patch`): on the same
   shared grid the weighted sums keep the reference projection of each rotation matrix, so a matrix is projected
