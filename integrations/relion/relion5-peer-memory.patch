@@ -163,7 +163,7 @@
  #include "src/ml_optimiser.h"
  #ifdef _CUDA_ENABLED
  	#include "src/acc/cuda/cuda_ml_optimiser.h"
-@@ -998,6 +999,88 @@
+@@ -998,6 +999,110 @@
  #endif
  }
  
@@ -171,8 +171,8 @@
 +// relion5-peer-memory. With one reference per half set, the first follower of a half (rank 1, and rank 2 when the data are
 +// split) is the only rank that reads the summed volumes: it does the FSC and the reconstruction. So it adds the other
 +// followers' volumes to its own straight from their memory, and nothing is packed or sent back. Before the E-step the
-+// followers of a half all transform the same reference: the first follower does it once and writes the result into
-+// the others. TT_RELION_PEER_MEMORY=0 takes RELION's code for both.
++// followers of a half all transform the same reference: the first follower does it once and the others read the
++// result from its memory. TT_RELION_PEER_MEMORY=0 takes RELION's code for both.
 +static bool peerMemory(const MlOptimiserMpi &o)
 +{
 +	static const bool on = !(getenv("TT_RELION_PEER_MEMORY") != NULL && atoi(getenv("TT_RELION_PEER_MEMORY")) == 0);
@@ -201,7 +201,33 @@
 +	const std::ptrdiff_t n = MULTIDIM_SIZE(array) * (sizeof(T) / sizeof(RFLOAT));
 +	if (step == 0) step = o.do_split_random_halves ? 2 : 1;
 +	if (last == 0) last = o.node->size - 1;
-+	if (o.node->rank == root)
++	if (!sum)
++	{
++		// Copy: the others read root's array at the same time, each on its own threads
++		long at[3] = {(long)getpid(), (long)MULTIDIM_ARRAY(array), (long)n};
++		int direct;
++		if (o.node->rank == root)
++		{
++			peerAllowAll(true);
++			for (int peer = root + step; peer <= last; peer += step)
++				o.node->relion_MPI_Send(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD);
++			for (int peer = root + step; peer <= last; peer += step)
++			{
++				o.node->relion_MPI_Recv(&direct, 1, MPI_INT, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
++				if (!direct) o.node->relion_MPI_Send(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD);
++			}
++			peerAllowAll(false);
++		}
++		else if (o.node->rank <= last && (o.node->rank - root) % step == 0)
++		{
++			o.node->relion_MPI_Recv(at, 3, MPI_LONG, root, MPITAG_PACK, MPI_COMM_WORLD, status);
++			if (at[2] != n) REPORT_ERROR("peerArray: the followers of a half hold arrays of different size");
++			direct = peerGet(at[0], MULTIDIM_ARRAY(array), (void *)at[1], n * sizeof(RFLOAT));
++			o.node->relion_MPI_Send(&direct, 1, MPI_INT, root, MPITAG_PACK, MPI_COMM_WORLD);
++			if (!direct) o.node->relion_MPI_Recv(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, root, MPITAG_PACK, MPI_COMM_WORLD, status);
++		}
++	}
++	else if (o.node->rank == root)
 +	{
 +		MultidimArray<RFLOAT> other;
 +		for (int peer = root + step; peer <= last; peer += step)
@@ -210,10 +236,10 @@
 +			o.node->relion_MPI_Recv(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
 +			if (at[2] != n) REPORT_ERROR("peerArray: the followers of a half hold arrays of different size");
 +			RFLOAT *mine = (RFLOAT *)MULTIDIM_ARRAY(array), *theirs = (RFLOAT *)at[1];
-+			int direct = sum ? peerReadable(at[0], theirs) : peerPut(at[0], mine, theirs, n * sizeof(RFLOAT));
-+			if (direct && sum) peerAdd(at[0], mine, theirs, n);
++			int direct = peerReadable(at[0], theirs);
++			if (direct) peerAdd(at[0], mine, theirs, n);
 +			o.node->relion_MPI_Send(&direct, 1, MPI_INT, peer, MPITAG_PACK, MPI_COMM_WORLD);
-+			if (!direct && sum)
++			if (!direct)
 +			{
 +				other.resize(n);
 +				o.node->relion_MPI_Recv(MULTIDIM_ARRAY(other), n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
@@ -221,8 +247,6 @@
 +				for (std::ptrdiff_t i = 0; i < n; i++)
 +					mine[i] += DIRECT_MULTIDIM_ELEM(other, i);
 +			}
-+			else if (!direct)
-+				o.node->relion_MPI_Send(mine, n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD);
 +		}
 +	}
 +	else if (o.node->rank <= last && (o.node->rank - root) % step == 0)
@@ -231,10 +255,8 @@
 +		int direct;
 +		o.node->relion_MPI_Send(at, 3, MPI_LONG, root, MPITAG_PACK, MPI_COMM_WORLD);
 +		o.node->relion_MPI_Recv(&direct, 1, MPI_INT, root, MPITAG_PACK, MPI_COMM_WORLD, status);
-+		if (!direct && sum)
++		if (!direct)
 +			o.node->relion_MPI_Send(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, root, MPITAG_PACK, MPI_COMM_WORLD);
-+		else if (!direct)
-+			o.node->relion_MPI_Recv(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, root, MPITAG_PACK, MPI_COMM_WORLD, status);
 +	}
 +}
 +
@@ -252,7 +274,7 @@
  void MlOptimiserMpi::expectation()
  {
  #ifdef TIMING
-@@ -1030,6 +1113,22 @@
+@@ -1030,6 +1135,24 @@
  #endif
  	if (!node->isLeader())
  	{
@@ -263,9 +285,11 @@
 +			static const bool check = getenv("TT_RELION_PEER_CHECK") != NULL && atoi(getenv("TT_RELION_PEER_CHECK")) != 0;
 +			const int root = peerRoot(*this);
 +			MlOptimiser::expectationSetup(node->rank == root || check);
++			TTIT("s_own");
 +			const size_t own = check ? peerHash(mymodel.PPref[0].data) + peerHash(mymodel.tau2_class[0]) : 0;
 +			peerArray(*this, root, mymodel.PPref[0].data, false);
 +			if (!fix_tau) peerArray(*this, root, mymodel.tau2_class[0], false);
++			TTIT("s_ref");
 +			if (check && node->rank != root)
 +				fprintf(stderr, "TTPEER rank %d iteration %d reference transform %s\n", node->rank, iter,
 +						own == peerHash(mymodel.PPref[0].data) + peerHash(mymodel.tau2_class[0]) ? "same" : "DIFFERS");
@@ -275,7 +299,7 @@
  		MlOptimiser::expectationSetup();
  
  		mydata.MDimg.clear();
-@@ -2063,8 +2162,9 @@
+@@ -2063,8 +2186,9 @@
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -287,7 +311,7 @@
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2076,7 +2176,13 @@
+@@ -2076,7 +2200,13 @@
   #endif
  
  			Mpack.clear();
@@ -302,7 +326,7 @@
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
-@@ -2270,28 +2376,38 @@
+@@ -2270,28 +2400,38 @@
  	// The leader does not have a wsum_model!
  	if (!node->isLeader())
  	{
@@ -348,12 +372,12 @@
  	int piece = 0;
 --- a/src/peer_memory.h
 +++ b/src/peer_memory.h
-@@ -0,0 +1,92 @@
-+// relion5-peer-memory: the ranks of a job that share a host read and write each other's volumes directly, on the
+@@ -0,0 +1,99 @@
++// relion5-peer-memory: the ranks of a job that share a host read each other's volumes directly, on the
 +// big-array threads, instead of packing them into a second array and passing that through MPI on one thread each.
 +// A volume of box 360 at padding 2 is 4.5 GB per rank; the weighted sums of an iteration went through pack,
 +// MPI_Allreduce and unpack on every follower (about 40 GB of memory traffic per rank) though one rank per half reads them.
-+// The calls are process_vm_readv / process_vm_writev (Linux); every function returns false where the kernel refuses
++// The call is process_vm_readv (Linux); every function returns false where the kernel refuses
 +// (another host, another user, no permission), and the caller then takes its MPI path.
 +#ifndef PEER_MEMORY_H_
 +#define PEER_MEMORY_H_
@@ -367,18 +391,18 @@
 +#include <sys/uio.h>
 +#include <sys/prctl.h>
 +
-+// Let process pid read and write this process (Yama's ptrace_scope 1 admits only ancestors unless told).
++// Let process pid read this process (Yama's ptrace_scope 1 admits only ancestors unless told).
 +static inline void peerAllow(long pid)
 +{
 +	prctl(PR_SET_PTRACER, (unsigned long)pid, 0, 0, 0);
 +}
 +
-+static inline bool peerMove(long pid, void *local, void *remote, size_t bytes, bool write)
++static inline bool peerMove(long pid, void *local, void *remote, size_t bytes)
 +{
 +	for (size_t done = 0; done < bytes; )
 +	{
 +		struct iovec l = {(char *)local + done, bytes - done}, r = {(char *)remote + done, bytes - done};
-+		const ssize_t k = write ? process_vm_writev(pid, &l, 1, &r, 1, 0) : process_vm_readv(pid, &l, 1, &r, 1, 0);
++		const ssize_t k = process_vm_readv(pid, &l, 1, &r, 1, 0);
 +		if (k <= 0) return false;
 +		done += k;
 +	}
@@ -389,7 +413,7 @@
 +static inline bool peerReadable(long pid, const void *remote)
 +{
 +	char byte;
-+	return peerMove(pid, &byte, (void *)remote, 1, false);
++	return peerMove(pid, &byte, (void *)remote, 1);
 +}
 +
 +// local[i] += the n values at address remote of process pid. Call only after peerReadable said yes.
@@ -406,7 +430,7 @@
 +		for (long c = 0; c < nr_chunks; c++)
 +		{
 +			const size_t first = c * chunk, m = (n - first < chunk) ? n - first : chunk;
-+			if (!peerMove(pid, buf.data(), (void *)(remote + first), m * sizeof(T), false)) { failed++; continue; }
++			if (!peerMove(pid, buf.data(), (void *)(remote + first), m * sizeof(T))) { failed++; continue; }
 +			for (size_t i = 0; i < m; i++)
 +				local[first + i] += buf[i];
 +		}
@@ -414,21 +438,27 @@
 +	if (failed > 0) REPORT_ERROR("peerAdd: reading a rank's volume failed part way");
 +}
 +
-+// Copy bytes from local to address remote of process pid. false = refused before anything was written.
-+static inline bool peerPut(long pid, const void *local, void *remote, size_t bytes)
++// Let every process of this user read this process while a copy is out (Yama admits one named pid otherwise).
++static inline void peerAllowAll(bool on)
++{
++	prctl(PR_SET_PTRACER, on ? PR_SET_PTRACER_ANY : 0UL, 0, 0, 0);
++}
++
++// Copy bytes from address remote of process pid to local. false = refused before anything was read.
++static inline bool peerGet(long pid, void *local, void *remote, size_t bytes)
 +{
 +	const size_t chunk = (size_t)2 << 20;
 +	if (bytes == 0) return true;
-+	if (!peerMove(pid, (void *)local, remote, 1, true)) return false;
++	if (!peerMove(pid, local, remote, 1)) return false;
 +	const long nr_chunks = (bytes + chunk - 1) / chunk;
 +	long failed = 0;
 +	#pragma omp parallel for num_threads(bigArrayThreads()) schedule(static) reduction(+:failed)
 +	for (long c = 0; c < nr_chunks; c++)
 +	{
 +		const size_t first = c * chunk, m = (bytes - first < chunk) ? bytes - first : chunk;
-+		if (!peerMove(pid, (char *)local + first, (char *)remote + first, m, true)) failed++;
++		if (!peerMove(pid, (char *)local + first, (char *)remote + first, m)) failed++;
 +	}
-+	if (failed > 0) REPORT_ERROR("peerPut: writing a rank's volume failed part way");
++	if (failed > 0) REPORT_ERROR("peerGet: reading a rank's volume failed part way");
 +	return true;
 +}
 +
@@ -437,7 +467,8 @@
 +static inline void peerAllow(long) {}
 +static inline bool peerReadable(long, const void *) { return false; }
 +template <typename T> static inline void peerAdd(long, T *, const T *, size_t) {}
-+static inline bool peerPut(long, const void *, void *, size_t) { return false; }
++static inline void peerAllowAll(bool) {}
++static inline bool peerGet(long, void *, void *, size_t) { return false; }
 +
 +#endif
 +#endif
