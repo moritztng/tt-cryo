@@ -7,7 +7,7 @@
 #     compared with rlx-fill's lf10 (flat direct form before this merge);
 # (4) RELION arms m04_a, m04_b (K=4, it004 and it005 of the job's it003 state, 16 cores as rlx-global's arms),
 #     compared with rlx-global's k04_1 (its own tree, lever on) and f04_0 (before the lever).
-# Each leg waits for closed nodes, never inside or within 14 min of a window. touch ~/rlx-full2/STOP ends it.
+# A leg whose chip is leased with its node closed tries again every 30 s. Each leg waits for closed nodes, never inside or within 14 min of a window. touch ~/rlx-full2/STOP ends it.
 F=$HOME/rlx-full2; cd $F; S=$F/runs/full2.status; T=${T:?tree dir under ~/rlx-full2}; GG=$HOME/rlx-global
 PY=$HOME/fleet/env/bin/python; R=$F/$T/perf/rlx
 say() { echo "$(date -u +%FT%TZ) chain4 $*" >> $S; }
@@ -27,8 +27,9 @@ replay_env() { export TT_RELION_BACKEND=ttnn TT_RELION_RESIDENT=1 TT_RELION_BATC
 say "armed tree $T $(cat $F/$T/SHA)"
 # 1. it026 calls against float64
 if [ ! -s $HOME/rlx-bridge/runs/i26_full2_g/replay.jsonl ]; then
-  for try in $(seq 20); do
-    wait_free 24; hold "CHIP 16" "one replay leg of <= 170 s"
+  hold "CHIP 16" "one replay leg of <= 170 s"
+  for try in $(seq 600); do
+    wait_free 24
     ( replay_env; export NOT_AFTER=$END CORES=8
       TO=170 CORE_BASE=32 $R/bridge/replay_chips.sh l26 i26_full2_g "16" --think 0 --limit 320 --warm 64 --threads 96 )
     [ -s $HOME/rlx-bridge/runs/i26_full2_g/replay.jsonl ] && break
@@ -39,8 +40,9 @@ fi
 # 2. it004 fine calls against float64
 if ! grep -q "chain4 gate f04 \(PASS\|FAIL\) " $S; then
   rec=$(ls $GG/rec/f04/rec.*.pkl | head -1); ref=$GG/rec/f04/ref64.npz
-  for try in $(seq 20); do
-    wait_free 24; hold "CHIP 16" "one replay leg of <= 300 s"
+  hold "CHIP 16" "one replay leg of <= 300 s"
+  for try in $(seq 600); do
+    wait_free 24
     out=$( exec {fd}>/tmp/tt-bio-device-leases/$(hostname)-card16.json; flock -n $fd || exit 3
       printf '{"host":"%s","card":"16","holder":"worker:rlx-full2","pid":%d,"acquired":%d,"released":null}\n' "$(hostname)" $$ "$(date +%s)" >&$fd
       replay_env; export PYTHONPATH=$HOME/fleet/env/lib/python3.10/site-packages TT_RELION_PYTHON=$PY
@@ -51,11 +53,14 @@ if ! grep -q "chain4 gate f04 \(PASS\|FAIL\) " $S; then
   done
 fi
 # 3. it026 through RELION, K=4 on 16-23
-for try in $(seq 20); do
+ran=0; hold "CHIPS 16-23" "RELION arm fa3 (K=4, it026, <= 7 min)"
+for try in $(seq 600); do
   [ -e runs/fa3/run_it026_data.star ] && break
-  wait_free 24 25 26 27 28 29 30 31; hold "CHIPS 16-23" "RELION arm fa3 (K=4, it026, <= 7 min)"
+  wait_free 24 25 26 27 28 29 30 31; t0=$(date +%s)
   END=$END LIST=16,17,18,19,20,21,22,23 K=4 J=288 T=../rlx-full2/$T B=relion-h RBIN=$F/relion-h/build/bin/relion_refine_mpi ARMS=fa3 ENV_fa3="$OWN" MAX_S=420 ./lf.sh
-  [ -e runs/fa3/run_it026_data.star ] || { say "fa3 try $try: no it026"; sleep 30; }
+  [ -e runs/fa3/run_it026_data.star ] && break
+  [ $(( $(date +%s) - t0 )) -gt 60 ] && ran=$((ran + 1))      # it ran and failed, not a refused lease
+  [ ${ran:-0} -ge 2 ] && { say "fa3 failed twice, no more tries"; break; }; sleep 30
 done
 if [ -e runs/fa3/run_it026_data.star ]; then
   for ref in $HOME/rlx-fill/runs/lf10 runs/fa2; do [ -e $ref/run_it026_data.star ] || continue
