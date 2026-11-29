@@ -173,9 +173,13 @@ cut it without changing what is summed:
   back-projection adds each (particle, orientation) image to a row per matrix and splats each row once when the
   volume is read. Same products in another order; float64 form in `tt_relion/sums.py` (`backproject_shared`).
   One iteration over 2,709 particles against the default series: poses identical, half maps 1 - correlation
-  6e-11, and 2.6e-5 smaller overall. The check against a double-precision build that says which side that
-  scale belongs to is not in yet, so the patch stays opt-in. `TT_RELION_SUMS_SHARED=0` turns it off,
-  `TT_RELION_SUMS_SHARED_MB` caps the rows.
+  6e-11, and 2.6e-5 smaller overall. That scale is RELION's float32 volume sum, not the patch: with the volume
+  and the rows summed in double, the patched and the unpatched build agree to relative L2 8.6e-9, the float32
+  patched build sits 7.3e-7 from that and unpatched float32 RELION 2.8e-5. Small weights added one by one to a
+  large float32 voxel are partly lost, and a row adds a matrix's particles together first. The loss grows with
+  the particle count: on the 105,247-particle iteration the patched float32 maps are within 8e-6 of the
+  double-sum maps and unpatched RELION is 9.2e-4 away, 8.6e-4 of it one overall scale.
+  `TT_RELION_SUMS_SHARED=0` turns it off, `TT_RELION_SUMS_SHARED_MB` caps the rows.
 - `relion5-ref-cache.patch` (opt-in, `REF_CACHE=1` at build; needs `relion5-sums-shared.patch`): on the same
   shared grid the weighted sums keep the reference projection of each rotation matrix, so a matrix is projected
   once per iteration and rank instead of once per particle that uses it. The stored row comes from the same
@@ -188,7 +192,9 @@ cut it without changing what is summed:
   once. The phase factors in x and y separate, so Z costs one pass per distinct y shift, not one per pair. Every
   significant pair still enters with its own weight. The float32 operations run in another order, so the sums
   are not equal to the bit: against the float64 form (`tt_relion/sums.py`) the worst relative error over 12
-  wide recorded particles is 3.6e-7, where RELION's own loops read 2.7e-6. `TT_RELION_SUMS_Z=0` turns it off.
+  wide recorded particles is 3.6e-7, where RELION's own loops read 2.7e-6. On the widest particle of that
+  subset (652,256 significant pairs) it is 4.5e-6 against RELION's 1.1e-3, which is why `_rlnNormCorrection`
+  of a few very wide particles moves in the fourth digit. `TT_RELION_SUMS_Z=0` turns it off.
 - `relion5-sums-prefetch.patch`: the projection asks for the reference lines of an image row before it
   interpolates the row. Same bits.
 
