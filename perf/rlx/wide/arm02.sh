@@ -4,7 +4,8 @@
 # reference arm dc37 (3 ranks x --j 160, K=4, 105,247 particles, continues full2's it001), graded against it.
 # Opens nothing while a whole-box window is booked within 25 minutes, waits 10 minutes for closed nodes, stops
 # itself 12 minutes before a window, on HANDBACK, on a STOP file or under 50 GB of free memory.
-# Env: W (work dir, default ~/rlx-wide), E (the reference runs and bridge source, default ~/rlx-e2e), SRC (src-x).
+# Env: W (work dir, default ~/rlx-wide), E (the reference runs and bridge source, default ~/rlx-e2e), SRC (src-x),
+# CPUS (a taskset list for RELION and the chip servers; 16 threads for 8 chips is the full job's 64 for 32).
 set -u
 tag=${1:?tag}; BIN=${2:?relion_refine_mpi}; max_s=${3:-1200}
 W=${W:-$HOME/rlx-wide}; E=${E:-$HOME/rlx-e2e}; T=$E/${SRC:-src-x}; S=$W/runs/$tag.status; PY=$HOME/fleet/env/bin/python; o=$W/runs/$tag
@@ -39,8 +40,8 @@ export RLX_CHIPS_PER_RANK=4 RLX_CHIP_LIST=$LIST
 
 rm -rf $o; mkdir -p $o; cd $E/full || exit 2
 export TT_RELION_PROFILE_FILE=$o/prof
-say "$tag start chips $LIST x4 ranks 3 --j 160 --pool 12 bin $BIN max ${max_s}s MemAvailable $(avail) GB"
-setsid timeout -k 30 -s INT $max_s $T/perf/rlx/run.sh $o 3 160 \
+say "$tag start chips $LIST x4 ranks 3 --j 160 --pool 12 bin $BIN cpus ${CPUS:-all} max ${max_s}s MemAvailable $(avail) GB"
+setsid ${CPUS:+taskset -c $CPUS} timeout -k 30 -s INT $max_s $T/perf/rlx/run.sh $o 3 160 \
   --continue $E/runs/full2/run_it001_optimiser.star --dont_combine_weights_via_disc --pool 12 --o $o/run &
 p=$!
 ( echo -e "t\tavail_gb\tload1\tpid\trss_gb" > $o/rss.tsv
