@@ -267,6 +267,13 @@ sampling step away in some pose value (7 of them in Rot), each a tie between two
 differ by 1 - correlation 1.8e-07 to 5.6e-07, where two runs of the same code differ by up to 3.8e-07, and the final
 maps have FSC 1.0000 to Nyquist (`results/fill/lf/ln0.table`, `ln1.table`, `ln1b.table`, `ln1c.table`, `status.txt`).
 
+A particle of a local search that reaches a chip alone brings its own orientation set like any other, but used to be
+scored as a shared set with the digit form: 0.60 s a batch at this size. It takes the direct form now, 0.05 s a batch.
+On the same eight chips the last iteration then reads 46.4 ms per particle with every pose unchanged (AICLK 1350 MHz,
+host load 42 to 86, `ln1d.table`). It matters with many chips on one host, where the batches run short: in the second
+32-chip job, which ran before this change, batches of one particle were 24 % of the last iteration's chip time and 9 to
+12 % of each 0.234 degree iteration's (`results/fill/full5.table`).
+
 `--preread_images` also counts here: RELION keeps the whole
 particle set in every MPI rank, so with one rank per chip the host holds as many copies as it has chips. Without it
 RELION reads each particle from its stack when it needs it, which costs nothing here if the stacks are in the page
