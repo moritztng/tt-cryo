@@ -42,3 +42,14 @@ for t, d in ev:
 tot = sum((chips - k) * v for k, v in hist.items() if k <= chips)
 print("  idle chip-s by active chips:", " ".join(f"{lo}-{hi}:{ms(sum((chips-k)*v for k,v in hist.items() if lo<=k<=hi)):.2f}" for lo, hi in ((0,7),(8,15),(16,23),(24,27),(28,31),(32,99))))
 print(f"  max active {max(hist)} total idle chip-ms/p {ms(tot):.2f}")
+# per chip, from the TTC lines (chip start wall N) when the log has them: when each chip ran its last batch of the
+# E-step and how many particles it took, so a rank or a half set that ends early shows as its chips
+last, took = defaultdict(float), defaultdict(int)
+for ln in open(sys.argv[1], errors="replace"):
+    if ln.startswith("TTC "):
+        f = ln.split()
+        if len(f) == 5 and a - 0.01 <= float(f[2]) < b:
+            last[f[1]], took[f[1]] = max(last[f[1]], float(f[2]) + float(f[3])), took[f[1]] + int(f[4])
+if last:
+    print("  chip: last batch ends s before the span's end / particles (both passes)")
+    print("  " + " ".join(f"{c}:{b - last[c]:.1f}/{took[c]}" for c in sorted(last, key=lambda c: (len(c), c))))
