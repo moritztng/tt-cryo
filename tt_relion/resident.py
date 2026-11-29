@@ -33,6 +33,7 @@ RUP = 64        # uploaded rows come in whole steps of this: a fine pass has a n
                 # each new shape costs seconds of program builds
 TBLK = 1 << 14  # voxels per block of the table build (1 MB of table)
 TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host that upload a large table at once
+K_PACK = os.environ.get("TT_RELION_K_PACK", "1") not in ("", "0")
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
 # TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
@@ -281,8 +282,15 @@ class Resident:
             self.pixsets[key] = (pix, P, NC)
         self.pix, self.P, self.NC = self.pixsets[key]
         self.pkey = key
-        self.K = self.NC * 2048
+        # A set of one chunk fills only the first tiles of its re and im halves (a coarse pass at 285 pixels: 9 of
+        # 32), and the products pay for every K column: K holds those tiles alone. TT_RELION_K_PACK=0: all 32.
+        self.K = self.NC * 2 * (-(-self.P // 32) * 32 if K_PACK and self.NC == 1 else 1024)
         self.Kp = -(-self.K // KC) * KC
+
+    @property
+    def W(self):
+        """K columns of a chunk's real (and imaginary) half."""
+        return self.K // (2 * self.NC)
 
     def _drop_refs(self):
         for r in self.refs:
@@ -293,11 +301,18 @@ class Resident:
 
     # ---- reference side ------------------------------------------------------------------------------------
     def _kchip(self, re, im):
-        """[n, P] real and imaginary parts -> [n, K] in the chip's K order: per 1024-pixel chunk, re then im."""
+        """[n, P] real and imaginary parts -> [n, K] in the chip's K order: per chunk of pixels, re then im."""
         n = re.shape[0]
-        z = np.zeros((2, n, self.NC * 1024), np.float32)
+        z = np.zeros((2, n, self.NC * self.W), np.float32)
         z[0, :, :self.P], z[1, :, :self.P] = re, im
-        return z.reshape(2, n, self.NC, 1024).transpose(1, 2, 0, 3).reshape(n, self.K)
+        return z.reshape(2, n, self.NC, self.W).transpose(1, 2, 0, 3).reshape(n, self.K)
+
+    def _kref(self, pr, n):
+        """proj_rot's rows [2 n NC, 1024] (re, im per orientation and chunk) -> tiles [n, K]."""
+        if self.W < 1024:
+            pr, full = ttnn.slice(pr, [0, 0], [2 * n, self.W]), pr
+            ttnn.deallocate(full)
+        return ttnn.to_layout(ttnn.reshape(pr, (n, self.K)), ttnn.TILE_LAYOUT)
 
     def _colmax(self, t):
         return ttnn.to_torch(ttnn.max(ttnn.abs(t), dim=0)).double().numpy().reshape(-1)[:self.K]
@@ -316,7 +331,7 @@ class Resident:
             rot[len(e):] = rot[0]               # pad with a real orientation, so the maxima are the set's own
             t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
             pr = proj_rot(self.tab, self.pix, t_rot, self.geom)
-            B = ttnn.to_layout(ttnn.reshape(pr, (Op, self.K)), ttnn.TILE_LAYOUT)
+            B = self._kref(pr, Op)
             ttnn.deallocate(t_rot)
             out.append(dict(O=len(e), B=B, B2=ttnn.multiply(B, B)))
         return out
@@ -456,7 +471,7 @@ class Resident:
         w = w.astype(np.float64)
         xw = (xr + 1j * xi) * w                                                              # [N, P] complex128
         (xu, xj), (yu, yj) = np.unique(x, return_inverse=True), np.unique(y, return_inverse=True)
-        A = np.zeros((n, self.NC, 2, 1024), np.float32)
+        A = np.zeros((n, self.NC, 2, self.W), np.float32)
 
         def rows(a, b):                         # rows a .. b: their own rows of A, so the parts run side by side
             ex = np.exp(1j * tx[a:b, None].astype(np.float64) * xu)                          # [rows, distinct x]
@@ -747,7 +762,8 @@ class Resident:
             G = _wide(z.reshape(3, N, self.NC, 1024).transpose(1, 2, 0, 3))             # g, g re X, g im X as tiles [N, NC, 32, 96]
         else:
             A, G, _ = self._operands(xr, xi, g, tx, ty, pn, x, y, sel=np.arange(N))   # g S_t X [R, K], g [N, K]
-            A, G = A.reshape(-1, self.NC, 2, 1024), G.reshape(N, self.NC, 2, 1024)
+            W = self.W
+            A, G = A.reshape(-1, self.NC, 2, W), G.reshape(N, self.NC, 2, W)
         t0 = t1 = self._mark("host_s", t0)
         out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
         c = self.c
@@ -771,9 +787,9 @@ class Resident:
                 if not chip:
                     img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
                     for j, i in enumerate(ids):
-                        img[j, :, 0] = G[i, :, 0]
-                        a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]              # [<= T, NC, 2, 1024]
-                        img[j, :, 1:1 + 2 * len(a)] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), 1024)
+                        img[j, :, 0, :W] = G[i, :, 0]
+                        a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]              # [<= T, NC, 2, W]
+                        img[j, :, 1:1 + 2 * len(a), :W] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), W)
                 t0 = self._mark("host_s", t0)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
                 n = min(-(-len(ids) // 8) * 8, qmax)
@@ -934,7 +950,7 @@ class Resident:
                 rot[j, :len(e), :6] = e[:, [0, 1, 3, 4, 6, 7]] * self.pf
                 rot[j, len(e):] = rot[j, 0]     # pad with one of its own, so the maxima are the set's
             t_rot = self._put(rot.reshape(q * On, 8), ttnn.ROW_MAJOR_LAYOUT)
-            B = ttnn.to_layout(ttnn.reshape(proj_rot(self.tab, self.pix, t_rot, self.geom), (q * On, self.K)), ttnn.TILE_LAYOUT)
+            B = self._kref(proj_rot(self.tab, self.pix, t_rot, self.geom), q * On)
             ttnn.deallocate(t_rot)
             B2 = ttnn.multiply(B, B)
             t0 = self._mark("proj_s", t0, ("own", q, On, self.NC))
