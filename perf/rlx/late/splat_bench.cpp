@@ -62,6 +62,8 @@ static int SLABBUF = 0;  // mode d: a slab's list is applied as soon as it holds
 static double t_inline;
 static std::vector<double> ref;   // REF=1: the float64 volume
 static void ref_add(const Pixel &p);
+static void fix_add(const Pixel &p);
+static bool FIX;
 struct VolFwd; static void apply_fwd(std::vector<Pixel> &s);
 static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
 {
@@ -110,6 +112,7 @@ static void log_particle(const Rec &r, std::vector<Pixel> &log, long initZ)
 				if (xp < 0) { xp = -xp; yp = -yp; zp = -zp; im = -im; }
 				if (fw[x] <= 0) continue;
 				if (!ref.empty()) ref_add(Pixel{xp, yp, zp, real[x], im, fw[x]});
+				if (FIX) fix_add(Pixel{xp, yp, zp, real[x], im, fw[x]});
 				if (!slabs.empty())
 				{
 					std::vector<Pixel> &s = slabs[(tt_floor(zp) - initZ) / SLAB];
@@ -174,6 +177,33 @@ static void ref_add(const Pixel &p)
 		const double g = (dz ? fz : 1 - fz) * (dy ? fy : 1 - fy) * (dx ? fx : 1 - fx);
 		double *q = &ref[3 * (base + ((size_t)dz * m.Y + dy) * m.X + dx)];
 		q[0] += g * p.real; q[1] += g * p.imag; q[2] += g * p.weight;
+	}
+}
+// REF=1 FIX=1: the same terms also in integers, as a core without hardware float would add them (the Blackhole
+// kernel cores are rv32im, float is a library call). Fractions in Q24 (exact for a float32 coordinate of magnitude
+// >= 1), weights rounded to Q<WB>, values rounded to 2^-VS, products exact, sums exact in a wide accumulator.
+// Prints the bits a value and a voxel sum need and the relative L2 distance from the float64 volume.
+static std::vector<__int128> fix;
+static int WB = 31, VS = 30;
+static double fix_vmax;
+static void fix_add(const Pixel &p)
+{
+	const Vol &m = *g_vol;
+	const int x0 = tt_floor(p.xp), y0 = tt_floor(p.yp), z0 = tt_floor(p.zp);
+	const int64_t one = 1 << 24;
+	const int64_t fx = std::llround(((double)p.xp - x0) * one), fy = std::llround(((double)p.yp - y0) * one), fz = std::llround(((double)p.zp - z0) * one);
+	const int64_t v[3] = {std::llround(std::ldexp((double)p.real, VS)), std::llround(std::ldexp((double)p.imag, VS)), std::llround(std::ldexp((double)p.weight, VS))};
+	for (int k = 0; k < 3; k++) fix_vmax = std::max(fix_vmax, std::fabs((double)v[k]));
+	const size_t base = ((size_t)(z0 - m.initZ) * m.Y + (y0 - m.initY)) * m.X + x0;
+	for (int dz = 0; dz < 2; dz++) for (int dy = 0; dy < 2; dy++)
+	{
+		const int64_t zy = ((dz ? fz : one - fz) * (dy ? fy : one - fy) + (1ll << (47 - WB))) >> (48 - WB);   // Q<WB>
+		for (int dx = 0; dx < 2; dx++)
+		{
+			const int64_t g = (zy * (dx ? fx : one - fx) + (1 << 23)) >> 24;                                   // Q<WB>
+			__int128 *q = &fix[3 * (base + ((size_t)dz * m.Y + dy) * m.X + dx)];
+			for (int k = 0; k < 3; k++) q[k] += (__int128)g * v[k];
+		}
 	}
 }
 static void apply_fwd(std::vector<Pixel> &s) { const double t = cpu_ns(); apply(*g_vol, s.data(), 0, s.size()); s.clear(); t_inline += cpu_ns() - t; }
@@ -263,6 +293,12 @@ int main(int argc, char **argv)
 		const double t0 = cpu_ns();
 		g_vol = &m;
 		if (std::getenv("REF") && ref.empty()) ref.assign((size_t)m.X * m.Y * m.Z * 3, 0.0);
+		if (std::getenv("FIX") && fix.empty())
+		{
+			FIX = true; fix.assign((size_t)m.X * m.Y * m.Z * 3, 0);
+			if (std::getenv("WB")) WB = std::atoi(std::getenv("WB"));
+			if (std::getenv("VS")) VS = std::atoi(std::getenv("VS"));
+		}
 		if (mode == 'd' && slabs.empty()) { slabs.resize(m.Z / SLAB + 1); g_vol = &m; if (SLABBUF) for (auto &s : slabs) s.reserve(SLABBUF); }
 		log_particle(r, log, m.initZ);
 		t_log += cpu_ns() - t0 - t_inline; t_apply += t_inline; t_inline = 0;
@@ -298,6 +334,17 @@ int main(int argc, char **argv)
 		double num[3] = {0, 0, 0}, den[3] = {0, 0, 0};
 		for (size_t i = 0; i < ref.size(); i++) { const double d = (double)m.v[i] - ref[i]; num[i % 3] += d * d; den[i % 3] += ref[i] * ref[i]; }
 		std::printf("float32 volume against float64, relative L2: real %.3e imag %.3e weight %.3e\n", std::sqrt(num[0] / den[0]), std::sqrt(num[1] / den[1]), std::sqrt(num[2] / den[2]));
+	}
+	if (FIX && !ref.empty())
+	{
+		double num[3] = {0, 0, 0}, den[3] = {0, 0, 0}, amax = 0;
+		for (size_t i = 0; i < ref.size(); i++)
+		{
+			amax = std::max(amax, std::fabs((double)fix[i]));
+			const double d = std::ldexp((double)fix[i], -(WB + VS)) - ref[i]; num[i % 3] += d * d; den[i % 3] += ref[i] * ref[i];
+		}
+		std::printf("integer volume (weights Q%d, values 2^-%d: %.1f bits a value, %.1f bits a voxel sum) against float64, relative L2: real %.3e imag %.3e weight %.3e\n",
+			WB, VS, std::log2(fix_vmax) + 1, std::log2(amax) + 1, std::sqrt(num[0] / den[0]), std::sqrt(num[1] / den[1]), std::sqrt(num[2] / den[2]));
 	}
 	return 0;
 }
