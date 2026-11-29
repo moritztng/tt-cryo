@@ -30,3 +30,35 @@ The arms do not match full5's own it004 / it026 rows (all rows differ, tilt up t
 - Thread count, nice and pinning do not move the wall. Pinning and nice 19 cut the chips' busy time at it026 from 26.5 to 14.4 ms per particle (the servers' host term falls from 13.0 to 4.5), and the idle time rises by the same amount. The ranks' own CPU work sets the pace at 32 chips, the device servers do not. The job keeps `--j 288` with no pinning.
 - The chip wavg is the first lever that moves the 32-chip late-local iteration: span 240.2 to 194.7 s (0.81x), E 202 to 166 s, with 0 changed pose rows. The host load halves (load1 317 to 114).
 - full5's it026 E was 205 s. The base arms carry the lone-particle gate and the splat levers and read 202 and 210 s, so those two did not move this shape on 32 chips.
+
+## Second window: final shape, image-size arms, chip-made pages (13:40Z to 14:26Z, 29 Nov)
+
+Ten arms on 32 chips, 9 ranks, 4 chips per worker rank, `--j 288`, same RELION build. Raw lines: `d136_status.txt`. The first eight run tree `49aec0e2`, the last two `6538b397` (the fine-pass image pages made on the chip, off and on).
+
+The final-shape arms continue from full5's it026 state and run to RELION's own exit. RELION did not converge at once: each arm ran it027 and it028 as normal iterations and then the final all-data one, so an arm is two late-local iterations plus the final.
+
+| arm | from | wall s | E s | span s | chip-ms busy / idle | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| base | it026, to the end | 987 | 753 (final 374) | 230.8, 226.5 | 26.62 / 8.56, 27.67 / 6.84 | 1350 | 299 |
+| chip wavg | it026, to the end | 830 | 627 (final 317) | 188.7, 182.8 | 14.73 / 14.02, 14.98 / 12.85 | 1350 | 81 |
+| base | it020, one iteration | 139 | 98 | 116.6 | 30.38 / 5.15 | 1343 | 63 |
+| chip wavg | it020 | 163 | 116 | 139.5 | 27.68 / 14.75 | 1343 | 70 |
+| base | it014 | 105 | 71 | 79.1 | 20.71 / 3.41 | 1337 | 102 |
+| chip wavg | it014 | 124 | 83 | 97.9 | 20.25 / 9.54 | 1337 | 115 |
+| base | it003 | 88 | 75 | 68.7 | 14.23 / 6.69 | 1343 | 128 |
+| chip wavg | it003 | 114 | 80 | 89.7 | 12.51 / 14.80 | 1343 | 53 |
+| host-made pages (`TT_RELION_CHIP_SHIFT=0`) | it003 | 91.7 | 59 | 69.8 | 14.23 / 7.01 | 1331 | 74 |
+| chip-made pages | it003 | 68.3 | 54 | 47.1 | 9.21 / 5.13 | 1343 | 47 |
+
+AICLK: no sample under 1200 MHz while the chips were open in any arm. The two final-shape arms log 800 MHz for the 13 to 17 s before the devices come up and for the last second or two as they close; the status line counts the closing rows (40 and 36 samples), and the minimum inside the iterations is 1350.
+
+Pose rows, arm against arm:
+
+- Chip wavg against base, one iteration from the same state: 0 of 105,247 rows in Rot, Tilt, Psi and both origins at it004, it015, it021 and it027. At it027 every column is equal.
+- Final-shape arms after that first iteration: the two runs drift apart as two runs of RELION do once their maps differ in the last bits. it028: 8 to 9 rows in the angles (largest 0.30 deg), 3 in the origins. Final: 61 to 67 rows in the angles (tilt up to 0.37 deg), 23 in the origins. The final maps of the two arms agree: correlation 1.000000 for the full map and both unfiltered half maps, FSC 1.0000 on every shell to Nyquist.
+- Chip-made against host-made pages at it004: 0 rows in Rot, Tilt, Psi. 4 particles differ in an origin by one 1.34 A translation step (2 rows in X, 3 in Y); their MaxValueProb is 0.20 to 0.50 with 6 to 20 significant samples and their log-likelihood is equal to six digits in both arms. MaxValueProb differs on 25,588 rows by at most 4.1e-4.
+
+## Reading of the second window
+
+- The chip wavg wins only at the last image sizes: the it026 state on (sizes 258 and up) and the final iteration, E 374 to 317 s. At sizes 84, 180 to 206 and 228 to 246 it loses 5 to 18 s of E. The job keeps `TT_RELION_WAVG=252`.
+- Chip-made pages cut the it004 E-step span from 69.8 to 47.1 s (0.675x) and the chip time per particle from 21.2 to 14.3 ms. It is the largest single lever read on 32 chips so far, and the 4 origin rows are near-ties, not a different answer. The job carries it; `TT_RELION_CHIP_SHIFT=0` turns it off.
