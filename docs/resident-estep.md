@@ -315,3 +315,12 @@ made of half 1 alone at this box size, which failed the same gate by 0.09 at 4.2
 resolution passed. RELION does not test convergence in the first iteration after a restart, so the rerun did one more
 local iteration before its last one: 1,793 s for the two (526 s and 1,205 s E-steps, AICLK 1343 MHz or more from the
 first batch to the last). Counting the legs that produced the graded map, the job took 11,413 s.
+
+The same fix checked against CPU RELION on the 13,156-particle dev cell (`results/e2e_full/dr2fix.status`): both
+arms continue from the same iteration 33, CPU RELION with the block fix and the Galaxy path on 8 chips. Both end at
+6.7 A and both combined maps are 0.432 x half 1 + 0.432 x half 2. The Galaxy map against the CPU map correlates at
+0.999981 (half maps 0.99596 and 0.99594), lowest FSC on any shell to 6.7 A 0.9996. AICLK was 1343 MHz or more from
+the first batch to the last, host load 22 to 36. The CPU seed pair recorded earlier for this cell was written by the
+unfixed binary, so its combined maps are half 1 alone and only its half maps serve as a floor: both arms' half maps
+pass it, and both combined maps sit 0.09 under it at 6.99 A, the CPU arm and the Galaxy arm within 0.0002 of each
+other.
