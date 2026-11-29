@@ -94,7 +94,7 @@ def test_threads_stage_full_batches_only(monkeypatch):
     from tt_relion import relion
 
     class S:
-        inflight, c, guest = 0, {}, False
+        inflight, c = 0, {}
     geom = (8, 8, 5, 0, 0, 3, 9, 2, 5, 8)
     P, rounds = 40, 3
     mdl = np.zeros(8 * 8 * 5 * 2, np.float32)

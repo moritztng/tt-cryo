@@ -542,7 +542,7 @@ def _server(own=False):
                     q.put(s)
                 _free = q
     s = _tl.__dict__.pop("reserved", None)
-    if s is not None and s.guest and own:
+    if s is not None and own and getattr(s, "guest", False):
         _done(s)
         s = None
     if s is None and _STAGE:
@@ -574,7 +574,7 @@ def _done(s):
     if _STAGE:
         with _gcv:
             s.inflight -= 1
-            if s.guest:
+            if getattr(s, "guest", False):     # (a test's stand-in chip has no such field)
                 s.release()
             _gcv.notify_all()
     else:
@@ -717,7 +717,7 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
             None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP), own)
     s = _server()
     try:
-        if s.guest:
+        if getattr(s, "guest", False):
             try:
                 if s.model_key != model[0]:
                     raise _NotHeld
