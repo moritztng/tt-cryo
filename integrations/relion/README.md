@@ -109,6 +109,21 @@ the final map is the same to the last digit (4.033896 Å post-processed).
 cd relion && git apply /path/to/relion5-coarse-blocking.patch /path/to/relion5-nonzeroprob.patch
 ```
 
+## A RELION bug that halves the final map of a large CPU job
+
+`relion5-mpi-block.patch` changes two constants in `src/mpi.cpp`. A CPU build (`-DALTCPU=ON`) sends large MPI
+messages in blocks of 4 GiB and passes the block's byte count to `MPI_Send` as an `int`, which makes it 0. In the
+last iteration of an auto-refine run with `--dont_combine_weights_via_disc` the second half's sums go to the
+first in one such message, so once they pass 4 GiB (box 360 at `--pad 2` is 4.23 GiB) `run_class001.mrc` is
+reconstructed from half 1 alone. The half maps, the resolution and `relion_postprocess` are not affected. The patch
+caps the block at 1 GiB; `MAX_MPI_P2P_BLOCK=1073741824` in the environment does the same for an unpatched binary.
+`perf/rlx/build_relion.sh` always applies it.
+
+The check is a 300-particle auto-refine on the CPU (`results/e2e_full/join_repro.sh`, 10 minutes an arm, graded by
+`gate4.py` beside it). At the 30th shell the final map correlates 0.64 with half 1 and 0.02 with half 2 on an
+unpatched binary at 3 and at 5 ranks, and 0.46 and 0.42 with the block capped; the half maps are the same in all
+three (`join_repro.out`).
+
 ## Particle preparation
 
 Before RELION scores a particle it shifts and normalises the image, applies the soft mask, takes the Fourier

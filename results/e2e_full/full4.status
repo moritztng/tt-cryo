@@ -1,0 +1,112 @@
+2026-11-28T18:16:15Z full job full4: src-x relion-x, 32 chips x4 per rank, ranks 9 --j 160, pool 12 batch 32 rows 1024 cand 40 digits 13 table turns 4, prep 1 oz_zig 1 sync_sleep 0.85 kcache 1 stage 1 own_form 1500, no preread, hugetlb, profile on, from start, MemAvailable 413 GB, psm 0 load1 1.05
+2026-11-28T19:53:03Z full job rc=124 wall 1:36:47 last run_it025_data.star;  load1 128.96
+2026-11-28T19:53:03Z peak rss GB by comm: relion_refine_m 21.0 python 9.9 ; sum of rss peak 214 GB; min MemAvailable 239 GB; load1 0.96-1006.04; psm 0 load1 128.96
+2026-11-28T19:53:03Z aiclk all 32 nodes, from the first sample with all up: samples 160992 under1200 0 min 1337 load1 128.96
+it001 E     195 s  M      0 s
+it002 E     815 s  M      0 s
+it003 E      71 s  M      0 s
+it004 E     104 s  M      0 s
+it005 E     106 s  M      0 s
+it006 E     101 s  M      0 s
+it007 E     111 s  M      0 s
+it008 E     109 s  M      0 s
+it009 E     109 s  M      1 s
+it010 E     115 s  M      0 s
+it011 E     127 s  M      0 s
+it012 E     112 s  M      0 s
+it013 E     113 s  M      1 s
+it014 E     179 s  M      0 s
+it015 E     124 s  M      0 s
+it016 E     127 s  M      0 s
+it017 E     126 s  M      0 s
+it018 E     219 s  M      0 s
+it019 E     201 s  M      0 s
+it020 E     215 s  M      0 s
+it021 E     254 s  M      0 s
+it022 E     253 s  M      0 s
+it023 E     226 s  M      0 s
+it024 E     283 s  M      0 s
+it025 E     492 s  M      0 s
+iterations 25  E 4888 s  M 2 s
+span_s 5562.6 chips 32 busy_s 140420.4 busy_share 0.789
+estep 1: wall_s 910.9 batches 25871 busy_s 17038.5 busy_share 0.585 idle_ms_per_batch 446 tail_idle_s 1869.4 slow_batches 709 slow_excess_s 1491.3
+estep 2: wall_s 81.3 batches 10546 busy_s 2015.0 busy_share 0.774 idle_ms_per_batch 41 tail_idle_s 176.5 slow_batches 83 slow_excess_s 296.8
+estep 3: wall_s 116.8 batches 10072 busy_s 3144.2 busy_share 0.841 idle_ms_per_batch 39 tail_idle_s 218.6 slow_batches 129 slow_excess_s 403.7
+estep 4: wall_s 120.6 batches 9918 busy_s 3221.8 busy_share 0.835 idle_ms_per_batch 41 tail_idle_s 248.2 slow_batches 59 slow_excess_s 344.3
+estep 5: wall_s 113.2 batches 9941 busy_s 3056.8 busy_share 0.844 idle_ms_per_batch 40 tail_idle_s 188.0 slow_batches 30 slow_excess_s 254.6
+estep 6: wall_s 123.9 batches 9946 busy_s 3381.2 busy_share 0.853 idle_ms_per_batch 40 tail_idle_s 212.2 slow_batches 60 slow_excess_s 375.0
+estep 7: wall_s 120.5 batches 9955 busy_s 3254.6 busy_share 0.844 idle_ms_per_batch 39 tail_idle_s 227.3 slow_batches 40 slow_excess_s 338.8
+estep 8: wall_s 120.3 batches 9993 busy_s 3271.3 busy_share 0.850 idle_ms_per_batch 41 tail_idle_s 190.3 slow_batches 31 slow_excess_s 319.4
+estep 9: wall_s 130.4 batches 9956 busy_s 3486.1 busy_share 0.835 idle_ms_per_batch 42 tail_idle_s 286.1 slow_batches 45 slow_excess_s 383.5
+estep 10: wall_s 126.4 batches 9927 busy_s 3397.4 busy_share 0.840 idle_ms_per_batch 41 tail_idle_s 258.7 slow_batches 33 slow_excess_s 335.8
+estep 11: wall_s 124.5 batches 9989 busy_s 3376.9 busy_share 0.848 idle_ms_per_batch 43 tail_idle_s 205.6 slow_batches 36 slow_excess_s 337.4
+estep 12: wall_s 126.4 batches 9921 busy_s 3361.6 busy_share 0.831 idle_ms_per_batch 45 tail_idle_s 258.6 slow_batches 35 slow_excess_s 363.1
+estep 13: wall_s 212.5 batches 10288 busy_s 5747.3 busy_share 0.845 idle_ms_per_batch 50 tail_idle_s 551.1 slow_batches 73 slow_excess_s 499.7
+estep 14: wall_s 135.0 batches 8957 busy_s 3823.3 busy_share 0.885 idle_ms_per_batch 35 tail_idle_s 197.0 slow_batches 36 slow_excess_s 493.4
+estep 15: wall_s 141.3 batches 9049 busy_s 4073.0 busy_share 0.901 idle_ms_per_batch 39 tail_idle_s 118.1 slow_batches 36 slow_excess_s 521.3
+estep 16: wall_s 141.3 batches 9038 busy_s 3952.8 busy_share 0.874 idle_ms_per_batch 37 tail_idle_s 247.3 slow_batches 32 slow_excess_s 528.2
+estep 17: wall_s 218.0 batches 9449 busy_s 6108.1 busy_share 0.875 idle_ms_per_batch 78 tail_idle_s 207.4 slow_batches 38 slow_excess_s 555.7
+estep 18: wall_s 222.5 batches 9061 busy_s 6265.4 busy_share 0.880 idle_ms_per_batch 86 tail_idle_s 150.7 slow_batches 93 slow_excess_s 924.3
+estep 19: wall_s 233.2 batches 9494 busy_s 6447.9 busy_share 0.864 idle_ms_per_batch 88 tail_idle_s 255.8 slow_batches 39 slow_excess_s 742.1
+estep 20: wall_s 281.2 batches 9475 busy_s 7965.9 busy_share 0.885 idle_ms_per_batch 85 tail_idle_s 295.2 slow_batches 60 slow_excess_s 925.0
+estep 21: wall_s 277.0 batches 9443 busy_s 8070.0 busy_share 0.910 idle_ms_per_batch 65 tail_idle_s 230.4 slow_batches 44 slow_excess_s 933.9
+estep 22: wall_s 247.8 batches 9401 busy_s 6928.3 busy_share 0.874 idle_ms_per_batch 67 tail_idle_s 410.1 slow_batches 34 slow_excess_s 841.7
+estep 23: wall_s 310.2 batches 9302 busy_s 9100.1 busy_share 0.917 idle_ms_per_batch 63 tail_idle_s 274.5 slow_batches 52 slow_excess_s 1046.8
+estep 24: wall_s 534.8 batches 23644 busy_s 14594.0 busy_share 0.853 idle_ms_per_batch 91 tail_idle_s 561.1 slow_batches 46 slow_excess_s 989.1
+estep 25: wall_s 185.8 batches 6652 busy_s 5339.1 busy_share 0.898 idle_ms_per_batch 69 tail_idle_s 176.7 slow_batches 80 slow_excess_s 1196.7
+2026-11-28T19:53:06Z wfull done (full4) load1 119.51
+2026-11-28T21:03:08Z tt-smi -glx_reset rc 0 load1 1.68
+2026-11-28T21:03:08Z full job full4_L2: src-x relion-x, 32 chips x4 per rank, ranks 9 --j 160, pool 12 batch 32 rows 1024 cand 40 digits 13 table turns 4, prep 1 oz_zig 1 sync_sleep 0.85 kcache 1 stage 1 own_form 1500, no preread, hugetlb, profile on, from runs/full4/run_it025_optimiser.star, MemAvailable 371 GB, psm 0 load1 1.68
+2026-11-28T22:30:06Z guard: resuming timer (relion alive: 0)
+2026-11-28T22:30:06Z full job rc=124 wall 1:26:56 last run_it033_data.star;  Auto-refine: + Final resolution (without masking) is: 3.9541 load1 54.92
+2026-11-28T22:30:06Z peak rss GB by comm: relion_refine_m 28.7 python 24.7 ; sum of rss peak 353 GB; min MemAvailable 49 GB; load1 1.71-169.65; psm 0 load1 54.92
+2026-11-28T22:30:06Z aiclk all 32 nodes, from the first sample with all up: samples 153568 under1200 0 min 1343 load1 54.92
+it026 E     490 s  M      1 s
+it027 E     439 s  M      0 s
+it028 E     435 s  M      0 s
+it029 E     440 s  M      0 s
+it030 E     437 s  M      0 s
+it031 E     445 s  M      0 s
+it032 E     440 s  M      0 s
+it033 E     439 s  M      0 s
+it034 E    1180 s  M     10 s
+iterations 9  E 4745 s  M 11 s
+span_s 5176.4 chips 32 busy_s 140496.5 busy_share 0.848
+estep 1: wall_s 519.5 batches 20747 busy_s 13941.2 busy_share 0.839 idle_ms_per_batch 96 tail_idle_s 739.5 slow_batches 47 slow_excess_s 1139.7
+estep 2: wall_s 487.8 batches 19792 busy_s 13478.4 busy_share 0.863 idle_ms_per_batch 96 tail_idle_s 408.9 slow_batches 40 slow_excess_s 1024.7
+estep 3: wall_s 485.3 batches 19482 busy_s 13413.3 busy_share 0.864 idle_ms_per_batch 93 tail_idle_s 463.5 slow_batches 39 slow_excess_s 1025.6
+estep 4: wall_s 487.4 batches 20026 busy_s 13563.1 busy_share 0.870 idle_ms_per_batch 88 tail_idle_s 417.7 slow_batches 33 slow_excess_s 1019.0
+estep 5: wall_s 482.3 batches 19158 busy_s 13339.6 busy_share 0.864 idle_ms_per_batch 91 tail_idle_s 498.1 slow_batches 43 slow_excess_s 1022.7
+estep 6: wall_s 483.8 batches 19339 busy_s 13251.6 busy_share 0.856 idle_ms_per_batch 91 tail_idle_s 603.0 slow_batches 31 slow_excess_s 1032.9
+estep 7: wall_s 481.0 batches 18949 busy_s 13141.8 busy_share 0.854 idle_ms_per_batch 89 tail_idle_s 672.2 slow_batches 32 slow_excess_s 1005.7
+estep 8: wall_s 483.4 batches 19346 busy_s 13285.0 busy_share 0.859 idle_ms_per_batch 92 tail_idle_s 543.6 slow_batches 31 slow_excess_s 1026.8
+estep 9: wall_s 1176.3 batches 28740 busy_s 33082.4 busy_share 0.879 idle_ms_per_batch 123 tail_idle_s 1181.4 slow_batches 406 slow_excess_s 6306.9
+2026-11-28T22:30:13Z fsc run_class001.mrc vs runs/ref_gpu_full_s0, floor runs/ref_gpu_full_s1: px 1.3400 A  corr 0.990681  FSC=0.5 at 2.69 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 0.3990 seed pair: FSC=0.143 at 2.68 A (shell 180). Worst shell 179 (2.69 A): 0.3990 against the pair's 0.6973. FAIL  load1 50.68
+2026-11-28T22:30:17Z fsc run_half1_class001_unfil.mrc vs runs/ref_gpu_full_s0, floor runs/ref_gpu_full_s1: px 1.3400 A  corr 0.988379  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 0.5456 seed pair: FSC=0.143 at 2.68 A (shell 180). Worst shell 179 (2.69 A): 0.5456 against the pair's 0.7082. FAIL  load1 46.94
+2026-11-28T22:30:21Z fsc run_half2_class001_unfil.mrc vs runs/ref_gpu_full_s0, floor runs/ref_gpu_full_s1: px 1.3400 A  corr 0.988412  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 0.5511 seed pair: FSC=0.143 at 2.68 A (shell 180). Worst shell 179 (2.69 A): 0.5511 against the pair's 0.6988. FAIL  load1 45.27
+2026-11-28T22:30:21Z wfull done (full4_L2) load1 45.27
+== postprocess (mask from GPU seed 0, --auto_bfac --angpix 1.34)
+gpu_s0.star:_rlnFinalResolution                               3.237584
+gpu_s0.star:_rlnBfactorUsedForSharpening                    -134.62735
+gpu_s1.star:_rlnFinalResolution                               3.259460
+gpu_s1.star:_rlnBfactorUsedForSharpening                    -135.38069
+gpu_s2.star:_rlnFinalResolution                               3.259460
+gpu_s2.star:_rlnBfactorUsedForSharpening                    -139.15798
+tt_full4.star:_rlnFinalResolution                               3.237584
+tt_full4.star:_rlnBfactorUsedForSharpening                    -139.11587
+== gate.py
+run_class001.mrc shells 1-149 (to 3.24 A): min FSC(TT,s0) 0.5849, worst margin vs worst seed pair -0.0902 at shell 114 (4.23 A: TT 0.7254 pair 0.8156) FAIL; to Nyquist: min margin -0.1363 at shell 179
+run_half1_class001_unfil.mrc shells 1-149 (to 3.24 A): min FSC(TT,s0) 0.8130, worst margin vs worst seed pair +0.0000 at shell 1 (482.40 A: TT 1.0000 pair 1.0000) PASS; to Nyquist: min margin +0.0000 at shell 1
+run_half2_class001_unfil.mrc shells 1-149 (to 3.24 A): min FSC(TT,s0) 0.8142, worst margin vs worst seed pair +0.0000 at shell 1 (482.40 A: TT 1.0000 pair 1.0000) PASS; to Nyquist: min margin +0.0000 at shell 1
+== gate2.py
+halfsum worst GPU pair             min<=149 0.6139 | s60 0.9667 s90 0.9022 s114 0.7991 s130 0.6993 s149 0.6139 s179 0.5298
+halfsum TT vs s0                   min<=149 0.8173 | s60 0.9819 s90 0.9527 s114 0.9054 s130 0.8609 s149 0.8173 s179 0.5499
+halfsum gate: worst margin -0.0004 at shell 20
+combined vs own halfsum ll_s0      min<=149 0.9328 | s60 0.9991 s90 0.9950 s114 0.9838 s130 0.9652 s149 0.9328 s179 0.8747
+combined vs own halfsum ll_s1      min<=149 0.9330 | s60 0.9990 s90 0.9946 s114 0.9828 s130 0.9637 s149 0.9330 s179 0.8724
+combined vs own halfsum ll_s2      min<=149 0.9336 | s60 0.9991 s90 0.9947 s114 0.9830 s130 0.9644 s149 0.9336 s179 0.8673
+combined vs own halfsum l4_L2      min<=149 0.6702 | s60 0.9380 s90 0.8637 s114 0.7844 s130 0.7203 s149 0.6702 s179 0.6067
+combined s0 vs s1                  min<=149 0.7599 | s60 0.9766 s90 0.9393 s114 0.8820 s130 0.8239 s149 0.7599 s179 0.6973
+combined s0 vs s2                  min<=149 0.6250 | s60 0.9680 s90 0.9089 s114 0.8156 s130 0.7191 s149 0.6250 s179 0.5353
+combined s1 vs s2                  min<=149 0.6940 | s60 0.9749 s90 0.9267 s114 0.8512 s130 0.7728 s149 0.6940 s179 0.6175
+combined TT vs s0                  min<=149 0.5849 | s60 0.9220 s90 0.8301 s114 0.7254 s130 0.6453 s149 0.5849 s179 0.3990
