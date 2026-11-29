@@ -139,6 +139,7 @@ class Resident:
         self.dev, self.n, self.n2 = dev, digits, norm_digits or digits
         self.tab = None
         self.pixsets = {}       # key -> (pixel coordinates on the chip, P, NC)
+        self.lanes = {}         # key -> wavg_shells' pixel layout (host side)
         self.model_key = self.ref_key = None
         self.refs = []          # per orientation chunk: dict(O, B, B2) before the first batch, digits after
         self.bal = None         # the K-diagonal balance of the held reference set, image side, per product
@@ -593,6 +594,79 @@ class Resident:
             c["rows_padded"] += len(sel) * T
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
+        return out
+
+    def wavg_shells(self, key, x, y, ires, shells, eul, on, w, xr, xi, g, tx, ty):
+        """RELION's wavg sums folded into resolution shells, which is all it keeps of them: per particle
+        (parts, XA, AA), float64 [shells] each. NOT yet run on a chip.
+
+        x, y [P] the image's pixel coordinates and ires [P] each pixel's shell (-1: in none), named by key; eul
+        [sum(on), 9] the particles' significant orientations in particle order; w a list of float64 [on_i, T_i], the
+        normalised weights of orientation x translation (0 where not significant); xr, xi [N, P] the masked image,
+        g [N, P] what multiplies the projection (the CTF, or the particle's scale); tx, ty lists of [T_i].
+
+        The direct squared-difference program does the work. Its output row (orientation, translation) is 1,024
+        lane sums over the chunks, so the pixels are laid out with one shell per run of lanes and a lane sum is a
+        piece of a shell sum. With one zero image after the translations:
+            parts = sum_ot w lanes(o, t)    AA = sum_o (sum_t w) lanes(o, zero)    XA = (AA + X2 - parts) / 2
+        X2 = sum_ot w sum |X|^2 is the host's. Lane sums are float32 on the core; everything after is float64."""
+        N = len(xr)
+        if key not in self.lanes:
+            pix = np.flatnonzero(ires > -1)
+            pix = pix[np.argsort(ires[pix], kind="stable")]
+            first = np.flatnonzero(np.r_[True, ires[pix][1:] != ires[pix][:-1]])
+            count = np.diff(np.r_[first, len(pix)])
+            NC = next(n for n in range(-(-len(pix) // 1024), 4096) if (-(-count // n)).sum() <= 1024)
+            k = np.arange(len(pix)) - np.repeat(first, count)
+            lane = np.repeat(np.cumsum(np.r_[0, (-(-count // NC))[:-1]]), count) + k // NC
+            fold = np.zeros((1024, shells))
+            fold[lane, ires[pix]] = 1
+            self.lanes[key] = (pix, (k % NC) * 1024 + lane, NC, fold)
+        pix, slot, NC, fold = self.lanes[key]
+        if ("shells", key) not in self.pixsets:
+            pxy = np.full((2, NC * 1024), FAR, np.float32)
+            pxy[0, slot], pxy[1, slot] = x[pix], y[pix]
+            t = self._put(pxy.reshape(2, NC, 1024).transpose(1, 0, 2).reshape(2 * NC, 1024), ttnn.ROW_MAJOR_LAYOUT)
+            self.pixsets[("shells", key)] = (t, len(pix), NC)
+        t_pix = self.pixsets[("shells", key)][0]
+        eul = np.asarray(eul, np.float32).reshape(-1, 9)
+        e0 = np.r_[0, np.cumsum(on)]
+        nt = np.array([len(t) + 1 for t in tx])             # the particle's translations and the zero image
+        X = (xr.astype(np.float64) + 1j * xi)[:, pix]
+        xs, ys = x[pix].astype(np.float64), y[pix].astype(np.float64)
+        lanes = [np.empty((on[i], nt[i], shells)) for i in range(N)]
+        for s0 in range(0, int(nt.max()), T_MAX):
+            sel = np.flatnonzero(nt > s0)
+            T = min(int(nt[sel].max()) - s0, T_MAX)
+            qmax = max(1, min(self.free // 2, 1 << 28) // (NC * (2 * T + 1) * 4096))
+            for p0 in range(0, len(sel), qmax):
+                ids = sel[p0:p0 + qmax]
+                oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
+                rot = np.zeros((len(oi), 8), np.float32)
+                rot[:, :6] = eul[oi][:, [0, 1, 3, 4, 6, 7]] * self.pf
+                rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
+                flat = np.zeros((len(ids), 2 * T + 1, NC * 1024), np.float32)       # per particle: g, then re, im per image
+                for j, i in enumerate(ids):
+                    flat[j, 0, slot] = g[i][pix]
+                    for u, t in enumerate(range(s0, min(s0 + T, nt[i] - 1))):       # the zero image stays zero
+                        a = np.exp(1j * (tx[i][t] * xs + ty[i][t] * ys)) * X[i]
+                        flat[j, 1 + 2 * u, slot], flat[j, 2 + 2 * u, slot] = a.real, a.imag
+                img = flat.reshape(len(ids), 2 * T + 1, NC, 1024).transpose(0, 2, 1, 3)
+                t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
+                t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
+                D = proj_rot(self.tab, t_pix, t_rot, self.geom, img=t_img, T=T)
+                v = ttnn.to_torch(D).double().numpy().reshape(len(oi), T, 1024) @ fold      # [O, T, shells]
+                for t in (D, t_img, t_rot):
+                    ttnn.deallocate(t)
+                for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):
+                    n = min(int(nt[i]) - s0, T)
+                    lanes[i][:, s0:s0 + n] = vi[:, :n]
+        out = []
+        for i in range(N):
+            parts = np.einsum("ot,ots->s", w[i], lanes[i][:, :-1])
+            AA = w[i].sum(1) @ lanes[i][:, -1]
+            X2 = (np.abs(X[i]) ** 2) @ fold[slot % 1024] * w[i].sum()
+            out.append((parts, (AA + X2 - parts) / 2, AA))
         return out
 
     def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y):
