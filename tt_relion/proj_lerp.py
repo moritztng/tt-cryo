@@ -124,7 +124,8 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     assert int(rot.shape[1]) == 8 and int(pix.shape[1]) == 1024 and int(table.shape[1]) == 16
     NA = 2 * T + 1 if T else 0
     assert (img is None) == (T == 0)
-    assert T == 0 or (int(img.shape[0]) % (NC * NA) == 0 and int(img.shape[1]) == 1024)
+    # img: row-major pages, or the same pages as tiles [particles, NC, 32, 32 NA] (a tile is 1,024 fp32 too)
+    assert T == 0 or tuple(img.shape)[1:] == (NC, 32, 32 * NA) or (int(img.shape[0]) % (NC * NA) == 0 and int(img.shape[1]) == 1024)
     assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not fold
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64] if fold else [O * T if T else 2 * O * NC, 1024]),
