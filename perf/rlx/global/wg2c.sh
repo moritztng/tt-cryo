@@ -10,4 +10,4 @@ cp $G/$T/perf/rlx/global/win.sh $G/win.sh
 kv=TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=$X
 echo "# RLX-GLOBAL2 CHIPS 16-23 (rlx-global2 $(date -u +%FT%H:%MZ)): anx ~/rlx-global2/$T/perf/rlx/global/wg2c.sh, four K=4 RELION arms of ~3 min (it004, it005) under the lease flock, outside every window; touch ~/rlx-global2/STOP ends it." >> $HOME/fleet/HOLDER
 G=$G END_AT=${END_AT:-2026-11-29T20:00:00Z} DATA=$HOME/rlx-e2e/full NAME=$N P=$P FROM=03 STATE=$HOME/rlx-global/st/f03 REF=${P}04_0 TREE=$G/$T \
-  ARMS="${P}04_1 1 $T $kv;${P}04_0 0 $T $kv;${P}04_0b 0 $T $kv;${P}04_1b 1 $T $kv" bash $G/$T/perf/rlx/global/wg4.sh
+  ARMS="$(for a in ${A:-1 0 0b 1b}; do printf '%s04_%s %s %s %s;' $P $a ${a:0:1} $T $kv; done)" bash $G/$T/perf/rlx/global/wg4.sh

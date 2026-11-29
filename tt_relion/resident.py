@@ -530,7 +530,7 @@ class Resident:
 
     def _direct_pages(self, G, n, ids, r0, s0, tx, ty, x, y):
         """proj_rot's image pages of particles ids at translations s0 .. s0 + T_MAX, made on the chip: no translated
-        row passes through the host. G [N, NC, 3, 1024] = g, g re X, g im X per chunk.
+        row passes through the host. G [N, NC, 32, 96] = g, g re X, g im X per chunk as three tiles (_wide).
 
         A page is 1,024 fp32 and so is a tile: the tensor is [n, NC, 32, 32 NA] in tiles, NA = 2 T_MAX + 1, whose tile
         (particle, chunk, a) is the kernel's page (particle NC + chunk) NA + a. Page a = 0 is g (th = 0 there), then
@@ -560,10 +560,10 @@ class Resident:
             return r
         Gn = np.zeros((n,) + G.shape[1:], np.float32)
         Gn[:len(ids)] = G[ids]
-        g, re, im = (Gn[:, :, k:k + 1] for k in range(3))
+        g, re, im = (Gn[..., 32 * k:32 * k + 32] for k in range(3))
 
         def pages(head, pair):                  # head, then the pair T times
-            parts = self._put(_wide(head)), _rep(self._put(_wide(np.concatenate(pair, 2))), T, 3)
+            parts = self._put(head), _rep(self._put(np.concatenate(pair, 3)), T, 3)
             t = ttnn.concat(list(parts), dim=3)
             _free(*parts)
             return t
@@ -734,7 +734,7 @@ class Resident:
         if chip:
             z = np.zeros((3, N, self.NC * 1024), np.float32)
             z[:, :, :self.P] = g, g * xr, g * xi
-            G = z.reshape(3, N, self.NC, 1024).transpose(1, 2, 0, 3)                    # g, g re X, g im X [N, NC, 3, 1024]
+            G = _wide(z.reshape(3, N, self.NC, 1024).transpose(1, 2, 0, 3))             # g, g re X, g im X as tiles [N, NC, 32, 96]
         else:
             A, G, _ = self._operands(xr, xi, g, tx, ty, pn, x, y, sel=np.arange(N))   # g S_t X [R, K], g [N, K]
             A, G = A.reshape(-1, self.NC, 2, 1024), G.reshape(N, self.NC, 2, 1024)
