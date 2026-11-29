@@ -1,0 +1,12 @@
+rlx-late: the splat in integers against float64 (perf/rlx/late/splat_bench.cpp, REF=1 FIX=1 WB=<weight bits> VS=<value scale>),
+recorded it026 particles (size 258), host CPU only, 2026-11-29. Fractions Q24, weights Q<WB>, values rounded to 2^-VS,
+products and sums exact. Why integers: the Blackhole kernel cores are rv32im, float there is a library call.
+8 particles, 5,200,071 pixels:
+float32 volume (RELION's arithmetic) against float64, relative L2: real 7.853e-08 imag 7.867e-08 weight 7.598e-08
+integer volume (weights Q31, values 2^-30: 51.0 bits a value, 82.1 bits a voxel sum) against float64, relative L2: real 5.216e-10 imag 5.207e-10 weight 5.254e-10
+integer volume (weights Q31, values 2^-24: 45.0 bits a value, 76.1 bits a voxel sum) against float64, relative L2: real 5.340e-10 imag 5.328e-10 weight 5.254e-10
+integer volume (weights Q31, values 2^-16: 37.0 bits a value, 68.1 bits a voxel sum) against float64, relative L2: real 3.508e-08 imag 3.469e-08 weight 5.281e-10
+integer volume (weights Q31, values 2^-10: 31.0 bits a value, 62.1 bits a voxel sum) against float64, relative L2: real 2.144e-06 imag 2.117e-06 weight 3.602e-09
+integer volume (weights Q31, values 2^-4: 25.0 bits a value, 56.1 bits a voxel sum) against float64, relative L2: real 1.386e-04 imag 1.371e-04 weight 2.213e-07
+integer volume (weights Q24, values 2^-10: 31.0 bits a value, 55.1 bits a voxel sum) against float64, relative L2: real 2.145e-06 imag 2.118e-06 weight 6.663e-08
+Reading: a value needs two words (one 32-bit word loses to float32 by 27x), weights Q31, sums 96 bits.
