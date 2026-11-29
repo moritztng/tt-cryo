@@ -32,7 +32,8 @@ OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)    
 RUP = 64        # uploaded rows come in whole steps of this: a fine pass has a new row count on every call, and
                 # each new shape costs seconds of program builds
 TBLK = 1 << 14  # voxels per block of the table build (1 MB of table)
-TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host that upload a large table at once
+TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host that upload a full-size table at once
+FULL = 12 << 30  # bytes of that table (image size 360); a smaller one gets as many more places as it is smaller
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
 # TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
@@ -106,14 +107,17 @@ def _corner_table(mdl, X, Y):
 
 
 @contextlib.contextmanager
-def _turn():
-    """One of TURNS places on this host, waited for. The table of a full-size model is 12 GB and passes through host
-    memory twice on its way to the chip; every chip of the host wants it in the same second of the last iteration."""
+def _turn(nbytes=FULL):
+    """A place on this host for a table of nbytes, waited for. The table of a full-size model is 12 GB and passes
+    through host memory twice on its way to the chip, and every chip of the host wants it in the same second of an
+    iteration: TURNS of those go at once. The places bound the bytes on their way, not the chips: with 4 places for
+    every table over 1 GB, the 1.2 GB tables of the 7.5 degree iterations went 4 at a time on a 32-chip host, 2 s
+    each, and the median chip waited 9 to 12 s of a 125 s iteration for 100 GB of free memory."""
     d = os.path.join(tempfile.gettempdir(), "tt-relion-turn")
     os.makedirs(d, exist_ok=True)
     fd = None
     while fd is None:
-        for i in range(TURNS):
+        for i in range(max(TURNS, TURNS * FULL // max(nbytes, 1))):
             f = os.open(os.path.join(d, str(i)), os.O_CREAT | os.O_RDWR, 0o666)
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -192,7 +196,7 @@ class Resident:
         self.pixsets, self.phase = {}, {}
         if self.tab is not None:
             ttnn.deallocate(self.tab)
-        with _turn() if len(mdl) * 64 > 1 << 30 else contextlib.nullcontext():
+        with _turn(len(mdl) * 64):
             self.tab = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
             ttnn.synchronize_device(self.dev)
         v = ttnn.get_memory_view(self.dev, ttnn.BufferType.DRAM)

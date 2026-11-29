@@ -103,6 +103,14 @@ def test_table_turns_are_host_wide_and_counted(monkeypatch, tmp_path):
     t.join()
 
 
+def test_a_smaller_table_gets_more_places(monkeypatch, tmp_path):
+    from tt_relion import resident
+    monkeypatch.setattr(resident, "TURNS", 1)
+    monkeypatch.setattr(resident.tempfile, "gettempdir", lambda: str(tmp_path))
+    with resident._turn(), resident._turn(resident.FULL // 4), resident._turn(resident.FULL // 4):
+        pass                                # the full-size table has place 0, a quarter-size one any of 4
+
+
 def test_candidates_are_the_window_of_each_particle():
     """The candidate form on stand-in chip pieces: an inexact row minimum, a compaction that emits exactly the
     elements under each row's threshold, device rows permuted. Every sample within the window of its particle's best
