@@ -95,16 +95,18 @@ def _rep(x, k):
 def _corner_table(mdl, X, Y):
     """mdl float32 [nvox, 2] -> [nvox, 16]: the 8 trilinear corners of every base voxel on one row, corner
     4 dz + 2 dy + dx in columns 2c and 2c + 1, zero past the last voxel. Built a block at a time: at full image
-    size the table is 12 GB, and a corner per pass over all of it is eight times the memory traffic."""
+    size the table is 12 GB, and a corner per pass over all of it is eight times the memory traffic. A voxel moves
+    as one complex number: copied as pairs of floats the same build takes four times as long."""
     nvox = len(mdl)
-    tb = np.empty((nvox, 8, 2), np.float32)
+    mdl = np.ascontiguousarray(mdl, np.float32).view(np.complex64).reshape(nvox)
+    tb = np.empty((nvox, 8), np.complex64)
     offs = [dx + dy * X + dz * X * Y for dz in (0, 1) for dy in (0, 1) for dx in (0, 1)]
     for a in range(0, nvox, TBLK):
         for c, o in enumerate(offs):
             src = mdl[a + o:a + o + TBLK]
             tb[a:a + len(src), c] = src
             tb[a + len(src):a + TBLK, c] = 0
-    return tb.reshape(nvox, 16)
+    return tb.view(np.float32).reshape(nvox, 16)
 
 
 @contextlib.contextmanager
