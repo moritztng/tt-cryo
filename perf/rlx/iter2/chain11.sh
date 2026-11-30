@@ -6,15 +6,9 @@
 # u003: two global-search iterations from full5's it003, trim once, for the close-out marks.
 # Every arm logs the peak resident memory of its ranks: the trim is there to save memory.
 export LIST=16,17,18,19,20,21,22,23 NR=9
-. "$(dirname "$0")/lib.sh"
-B=$I/relion-ye/build/bin/relion_refine_mpi
+B=$HOME/rlx-iter2/relion-ye/build/bin/relion_refine_mpi; . "$(dirname "$0")/lib.sh"
 for i in $(seq 360); do grep -q "Built target refine_mpi" $I/runs/build_ye.log && break; sleep 10; done
 grep -q "Built target refine_mpi" $I/runs/build_ye.log || { say "chain11: no relion-ye"; exit 1; }
-keep() { grep "TTIT" $I/runs/$1/refine.log > $I/runs/$1.ttit; rm -f $I/runs/$1/run_it???_half?_class001*.mrc; }
-marm() { local m=0 r; arm "$@" & local a=$!
-  while kill -0 $a 2>/dev/null; do
-    r=$(pgrep -f "^$B" | xargs -r ps -o rss= -p | awk '{s += $1} END {print int(s / 1048576)}'); [ "${r:-0}" -gt $m ] && m=$r; sleep 2
-  done; wait $a; say "$1 peak resident memory of the ranks $m GB"; }
 marm k0 8 420 "TT_RELION_ITER_CLOCK=1 TT_RELION_TRIM=1" "" 000
 marm k1 8 420 "TT_RELION_ITER_CLOCK=1" "" 000
 cmp k0 k1 001; keep k0; keep k1
