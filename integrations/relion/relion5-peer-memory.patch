@@ -330,7 +330,15 @@
  #endif
  	}
  
-@@ -1868,12 +2015,14 @@
+@@ -1859,6 +2006,7 @@
+ 
+ 					b->backprojectors[j].getMdlDataPtrs(reals, imags, weights);
+ 
++					PARALLEL_IF_BIG(s)
+ 					for (unsigned long n = 0; n < s; n++)
+ 					{
+ 						wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[3 * n];
+@@ -1868,12 +2016,14 @@
  
  					b->backprojectors[j].clear();
  				}
@@ -345,7 +353,7 @@
  
  				// Now clean up
  				unsigned nr_classes = mymodel.nr_classes;
-@@ -2063,8 +2212,9 @@
+@@ -2063,8 +2213,9 @@
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -357,7 +365,7 @@
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2076,7 +2226,13 @@
+@@ -2076,7 +2227,13 @@
   #endif
  
  			Mpack.clear();
@@ -372,7 +380,7 @@
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
-@@ -2270,28 +2426,38 @@
+@@ -2270,28 +2427,38 @@
  	// The leader does not have a wsum_model!
  	if (!node->isLeader())
  	{
@@ -416,7 +424,7 @@
  	}
  #else
  	int piece = 0;
-@@ -3891,6 +4057,9 @@
+@@ -3891,6 +4058,9 @@
  
  		// Nobody can start the next iteration until everyone has finished
  		TTIT("top");
