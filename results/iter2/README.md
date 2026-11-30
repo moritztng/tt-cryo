@@ -82,3 +82,53 @@ Check mode with 4: the same transform bits on every follower, 12 of 12.
 Leader setup at it027 / it028 in these arms (loaded box, one arm each, not interleaved): RELION's code 3.6 / 2.6 s,
 with 1-3 3.4 / 2.5, with 4 added 2.0 / 1.8, with 5 added 1.2-1.6 / 0.8-1.0. Peak resident memory of the nine ranks:
 82 GB trimming every iteration, 87-99 GB trimming once. The job with 4 and 5 has not run yet.
+
+## full12 and gate for levers 6 + 8 (chain18)
+
+full12 (28 iterations, 2,006 s PASS, AICLK min 1337 MHz, `TT_RELION_TRIM=1`) measured **202.5 s** with no chip busy
+(`gaps.py`: tail 98.2, write 20.4, setup 48.0, final setup 22.2, final tail 13.7; `intervals.py` it002-it027: setup 23.9,
+trim 20.7, close 21.8, M 43.6, write 19.2).
+
+Levers 6 (follower close-out volume sum on big-array threads) and 8 (MlDataBundle reference copy and
+`AccBackprojector::initMdl` zeroFill on big-array threads) were graded together in `chain18` (`relion-yi`, chips 16-23,
+9 ranks x --j 288, 13,156 particles, AICLK min 1343 MHz, 0 samples under 1200):
+
+| pair | Rot / Tilt / Psi / origin rows changed | half maps, relative L2 |
+|---|---|---|
+| CPU it001 (`m0` vs `q1`) | 0 (0 in all 8 columns) | 1.95e-8 (rerun noise 1.9e-8) |
+| chips it026 (`n0` vs `n1`) | 0 (0 in all 8 columns) | 2.02e-7, 1 - corr 0 |
+| chips it027 (`n0` vs `n1`) | 0 | 5.67e-7 / 6.45e-7, 1 - corr <= 1e-13 |
+| final (`f2` vs `e1`) | 1 of 13,156 (Rot 0.41, Tilt 0.19, Psi 0.47 deg) | 2.76e-5 / 2.68e-5, 1 - corr <= 3.8e-10 (matches on-on `f1-f1b`) |
+
+Final iteration (`f2` -> `e1`): `x_bundle` 1.3 -> 0.8 s, `x_close` 0.9 -> 0.3 s, `setup_before` 9.4 -> 7.5 s, host-only
+it028 29.0 -> 23.3 s.
+
+## Gate for levers 4b + 9 (chain19)
+
+Lever 4b trims the heap on iteration 1 and before the final iteration only (skipping `malloc_trim(0)` on it002-it027,
+preserving final-iteration memory headroom; `TT_RELION_TRIM=1` restores stock). Lever 9 parallelises the remaining
+serial 3D loops in M-step reconstruction and `solventFlatten` on `bigArrayThreads()` with deterministic `k`-order
+reductions (`windowFourierTransform`, 3D `MultidimArray::window`, `coreArrayByArray`/`Scalar`, `softMaskOutsideMap`
+background mean, `solventFlatten` mask build, `BackProjector::updateSSNRarrays`).
+
+Graded in `chain19` (`relion-yj`, chips 16-23, 9 ranks x --j 288, 13,156 particles, AICLK min 1343 MHz, 0 samples
+under 1200, 0 fallback, load1 18.7-58.0):
+
+| pair | Rot / Tilt / Psi / origin rows changed | half maps, relative L2 |
+|---|---|---|
+| CPU it001 (`q1` vs `r0`) | 0 (0 in all 8 columns) | — |
+| chips it026 (`n1` vs `r1`, `r1` vs `r2`) | 0 / 0 (0 in all 8 columns) | 1.98e-7, 1 - corr <= 1.9e-12 |
+| chips it027 (`n1` vs `r1`, `r1` vs `r2`) | 0 / 0 (0 in Rot/Tilt/Psi/Origin/LogLik/Sig) | 5.72e-7 / 6.22e-7, 1 - corr <= 2.0e-13 |
+| final (`e1` vs `e2`) | 1 of 13,156 (Rot 0.41, Tilt 0.19, Psi 0.47 deg) | 2.65e-5 / 2.66e-5, 1 - corr <= 3.6e-10 (matches on-on `f1-f1b`) |
+
+Timing:
+- Lever 9 (`n1` -> `r1` at it026 / it027): `max` 3.1 -> 1.7 s and 2.4 -> 1.2 s (0.50x), `RcS17_WindowReal` 1.10 -> 0.58 s
+  and 1.21 -> 0.68 s, `solv` 0.4 -> 0.2 s, `tail` 5.9 -> 3.1 s and 3.7 -> 1.8 s. Final (`e1` -> `e2`): `max` 8.4 -> 6.8 s.
+- Lever 4b (`r2` `TRIM=1` -> `r1` iter1+final): `x_setup` slowest follower 0.8 -> 0.1 s (it027) and 1.1 -> 0.1 s (it028),
+  `setup_before` 2.3 -> 1.6 s (it027), identical peak rank RSS (81 GB).
+
+Projected full-job no-chip wall from `full12` (202.5 s measured with levers 1-3, `TRIM=1`):
+202.5 - 11 (levers 6+8) - 20.7 (lever 4b, exact `full12` it002-it027 trim sum) - 24 (lever 9, `M` 50.2 s and `solv` 7.1 s
+at measured ratios) = **147 s** (target <= 170 s).
+
+
