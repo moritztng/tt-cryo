@@ -209,7 +209,7 @@ where the chips are the bound (busy share 0.81), the gain holds in the job.
 ## The job with the hand-out in the bridge, packed K and one page build a program
 
 The fifth full job (`full9.split`) carried the three levers read since. It ran beside another group's 8-rank CPU
-solver, load1 78-198 through these iterations, so its wall is a loaded reading. Per E-step on 32 chips, chip-ms per
+solver, load1 63-134 through these iterations, so its wall is a loaded reading. Per E-step on 32 chips, chip-ms per
 particle, against the third job (`full6.split`, load1 37-118):
 
 | iterations | third job: busy + idle | this job: busy + idle | E-step span s |
@@ -223,8 +223,8 @@ particle, against the third job (`full6.split`, load1 37-118):
 AICLK min 1337 MHz inside the it004 and it014 spans and 1343 at it018, no sample under 1200 (`aiclk_estep.py`).
 The job passed the map gate (FSC against the seed runs to the reported 3.24 A).
 
-At it004 the idle that is left is whole ranks waiting: 24 job boundaries of 1.4-2.4 s where a rank's four chips
-all stand (171 chip-s, 1.63 chip-ms a particle) and ranks that finish 2-5 s before the span ends (138 chip-s,
+At it004 the idle that is left is whole ranks waiting: 24 job boundaries of 0.4-2.5 s where a rank's four chips
+all stand (171 chip-s, 1.63 chip-ms a particle) and ranks that finish up to 6.3 s before the span ends (138 chip-s,
 1.31). Together 3.0 of the 3.41. The boundaries are RELION reading the next job's images in one thread
 (`relion5-read-threads.patch` moves that read into the particle threads). Busy at it004 is fine projection 2.10,
 page build 1.75, candidate readback 1.36, coarse product 1.06, server host 1.05.
