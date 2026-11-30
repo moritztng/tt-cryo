@@ -657,7 +657,7 @@ class Resident:
         A[at] = U
         return A, e, ea
 
-    def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0):
+    def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, groups=None):
         """d2_own as one program for the whole batch: the core that projects an orientation also takes its squared
         differences.
 
@@ -666,6 +666,11 @@ class Resident:
         d = g ref - (g S_t X) per chunk and adds d_re^2 + d_im^2 into 1,024 lane sums per (orientation, translation).
         No projection, digit plane or product reaches DRAM. The program takes the particles' orientations as one
         list, each naming its particle, so a particle costs its own set and no padding to the largest of the batch.
+
+        groups = (lane map on the chip, SP, S): the pixel set is a lane layout (_lane_layout) and the writer adds the
+        lanes per shell. A particle then runs one more image, all zero, after its translations, and the call
+        returns (out, rows): rows[i] float64 [on_i, nt_i + 1, S], the shell sums of sum w |ref - S_t X|^2 whose
+        total is out[i], and in the last column those of sum w |ref|^2.
         """
         N = len(xr)
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
@@ -674,10 +679,12 @@ class Resident:
         A, G = A.reshape(-1, self.NC, 2, 1024), G.reshape(N, self.NC, 2, 1024)
         t0 = t1 = self._mark("host_s", t0)
         out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
+        ni = nt + (groups is not None)                  # images a particle runs: its translations, then the zero image
+        rows = groups and [np.empty((on[i], ni[i], groups[2])) for i in range(N)]
         c = self.c
-        for s0 in range(0, int(nt.max()), T_MAX):       # translations s0 .. s0 + T of the particles that have them
-            sel = np.flatnonzero(nt > s0)
-            T = min(int(nt[sel].max()) - s0, T_MAX)
+        for s0 in range(0, int(ni.max()), T_MAX):       # images s0 .. s0 + T of the particles that have them
+            sel = np.flatnonzero(ni > s0)
+            T = min(int(ni[sel].max()) - s0, T_MAX)
             page = self.NC * (2 * T + 1) * 4096         # a particle's image tiles
             qmax = max(1, min(self.free // 2, 1 << 28) // page)
             for p0 in range(0, len(sel), qmax):
@@ -695,9 +702,14 @@ class Resident:
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
                 t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
                 t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
-                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD))
-                t0 = self._mark("proj_s", t0, ("own_direct", T, self.NC), len(oi))
-                if OWN_FOLD:
+                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=groups and groups[:2])
+                t0 = self._mark("proj_s", t0, ("own_direct", T, self.NC, groups is not None), len(oi))
+                if groups:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
+                    u = (ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), T, -1) & 0xffffffff).astype(np.uint64)
+                    assert not u[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
+                    u = (u[:, :, 1::2] << np.uint64(32)) + u[:, :, 0::2]
+                    v, sh = u.sum(-1) * 2.0 ** -40, u[:, :, :groups[2]] * 2.0 ** -40
+                elif OWN_FOLD:
                     u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), 64) & 0xffffffff
                     assert not u[:, 63].any(), "a lane sum outside the range of the chip's fold"
                     v = (u[:, 1:2 * T:2] * 4294967296.0 + u[:, 0:2 * T:2]) * 2.0 ** -40
@@ -708,11 +720,41 @@ class Resident:
                 t0 = self._mark("read_s", t0)
                 for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):          # [on_i, T] each
                     k = min(int(nt[i]) - s0, T)
-                    out[i][s0:s0 + k] = vi[:, :k].T
+                    if k > 0:
+                        out[i][s0:s0 + k] = vi[:, :k].T
+                for i, si in zip(ids, np.split(sh, np.cumsum(on[ids])[:-1]) if groups else ()):
+                    k = min(int(ni[i]) - s0, T)
+                    rows[i][:, s0:s0 + k] = si[:, :k]
             c["rows_padded"] += len(sel) * T
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
-        return out
+        return (out, rows) if groups else out
+
+    @staticmethod
+    def wavg_rows(rows, w, half_minv, x2):
+        """RELION's wavg shell sums (parts, XA, AA) of a particle from its d2_own rows [O, T + 1, S]: w float64 [O, T]
+        the normalised weights (0 where not significant), half_minv [S] = Minvsigma2 / 2 of a shell (the weight the
+        rows carry; not 0), x2 [S] = sum_ot w sum |X|^2 over the shell. Float64 throughout."""
+        o = np.flatnonzero(w.any(1))
+        parts = np.einsum("ot,ots->s", w[o], rows[o, :-1]) / half_minv
+        AA = w[o].sum(1) @ rows[o, -1] / half_minv
+        return parts, (AA + x2 - parts) / 2, AA
+
+    def _lane_layout(self, key, ires, shells):
+        """The pixels of the shells laid out one shell per run of lanes: (pix, slot, NC, fold). Pixel pix[j] sits at
+        slot[j] = chunk * 1024 + lane of NC chunks, a lane holds pixels of one shell, fold [1024, shells] says which."""
+        if key not in self.lanes:
+            pix = np.flatnonzero(ires > -1)
+            pix = pix[np.argsort(ires[pix], kind="stable")]
+            first = np.flatnonzero(np.r_[True, ires[pix][1:] != ires[pix][:-1]])
+            count = np.diff(np.r_[first, len(pix)])
+            NC = next(n for n in range(-(-len(pix) // 1024), 4096) if (-(-count // n)).sum() <= 1024)
+            k = np.arange(len(pix)) - np.repeat(first, count)
+            lane = np.repeat(np.cumsum(np.r_[0, (-(-count // NC))[:-1]]), count) + k // NC
+            fold = np.zeros((1024, shells))
+            fold[lane, ires[pix]] = 1
+            self.lanes[key] = (pix, (k % NC) * 1024 + lane, NC, fold)
+        return self.lanes[key]
 
     def wavg_shells(self, key, x, y, ires, shells, eul, on, w, xr, xi, g, tx, ty):
         """RELION's wavg sums folded into resolution shells, which is all it keeps of them: per particle
@@ -729,18 +771,7 @@ class Resident:
             parts = sum_ot w lanes(o, t)    AA = sum_o (sum_t w) lanes(o, zero)    XA = (AA + X2 - parts) / 2
         X2 = sum_ot w sum |X|^2 is the host's. Lane sums are float32 on the core; everything after is float64."""
         N = len(xr)
-        if key not in self.lanes:
-            pix = np.flatnonzero(ires > -1)
-            pix = pix[np.argsort(ires[pix], kind="stable")]
-            first = np.flatnonzero(np.r_[True, ires[pix][1:] != ires[pix][:-1]])
-            count = np.diff(np.r_[first, len(pix)])
-            NC = next(n for n in range(-(-len(pix) // 1024), 4096) if (-(-count // n)).sum() <= 1024)
-            k = np.arange(len(pix)) - np.repeat(first, count)
-            lane = np.repeat(np.cumsum(np.r_[0, (-(-count // NC))[:-1]]), count) + k // NC
-            fold = np.zeros((1024, shells))
-            fold[lane, ires[pix]] = 1
-            self.lanes[key] = (pix, (k % NC) * 1024 + lane, NC, fold)
-        pix, slot, NC, fold = self.lanes[key]
+        pix, slot, NC, fold = self._lane_layout(key, ires, shells)
         if ("shells", key) not in self.pixsets:
             pxy = np.full((2, NC * 1024), FAR, np.float32)
             pxy[0, slot], pxy[1, slot] = x[pix], y[pix]
@@ -808,7 +839,7 @@ class Resident:
             out.append((parts, (AA + X2 - parts) / 2, AA))
         return out
 
-    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y):
+    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y, ires=None, shells=0):
         """Every particle against its own orientations: a list of float32 [T_i, on_i]. eul [sum(on), 9] in particle
         order, on [N] the particles' set sizes; xr, xi, w, tx, ty, pn as in d2.
 
@@ -817,6 +848,10 @@ class Resident:
         one small product of its own, [T pad 32, K] by [K, on pad 32], and q of them run as one program. Per
         particle the image digits, the reference digits and the product are those of its own rows only. The two
         exact sums come back as (hi, lo) for the particle's rows alone and are added in float64 on the host.
+
+        ires [P] (each pixel's shell, -1: in none; w must be 0 there) with the direct program: the same sums by
+        shell as well, (out, rows) as _d2_own_direct says. RELION's wavg sums follow from the rows (wavg_rows), so
+        the particle needs no second pass over its significant orientations.
         """
         N, t0 = len(xr), time.time()
         on = np.asarray(on, np.int64)
@@ -824,6 +859,25 @@ class Resident:
         r0 = np.concatenate([[0], np.cumsum(nt)])
         e0 = np.concatenate([[0], np.cumsum(on)])
         assert (np.diff(pn) >= 0).all() and nt.min() > 0 and on.min() > 0
+        if OWN_DIRECT and ires is not None:
+            key = self.pkey
+            pix, slot, NC, fold = self._lane_layout(key, ires, shells)
+
+            def lay(a, fill=0):                 # [.., P] in pixel order -> [.., NC 1024] in lane order
+                b = np.full(a.shape[:-1] + (NC * 1024,), fill, a.dtype)
+                b[..., slot] = a[..., pix]
+                return b
+            x, y = lay(x, FAR), lay(y, FAR)
+            self.set_pixels(("lanes", key), x, y)
+            if ("map", key) not in self.pixsets:
+                m = ttnn.from_torch(torch.from_numpy(fold.argmax(1).astype(np.int32)[None]), dtype=ttnn.uint32,
+                                    layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                self.pixsets[("map", key)] = (m, shells, -(-(shells + 1) // 8) * 8)
+            m, _, SP = self.pixsets[("map", key)]
+            try:
+                return self._d2_own_direct(eul, on, nt, r0, e0, lay(xr), lay(xi), lay(w), tx, ty, pn, x, y, t0, (m, SP, shells))
+            finally:
+                self.set_pixels(key, None, None)
         if OWN_DIRECT:
             return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0)
         R1 = -(-int(nt.max()) // 32) * 32
