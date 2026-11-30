@@ -1,5 +1,5 @@
 lr ABBA: fused chip wavg (TT_RELION_WAVG_FUSED=252, shell rows of the fine pass, host-built pages), it026, 8 chips (16-23), 3 ranks, K=4,
---j 288, tree 52b337fd, binary relion-xp (full10's), TT_RELION_WAVG=252. anx ~/rlx-late/runs/late.status, arm dirs runs/lr0..lr3.
+--j 288, tree 52b337fd, binary relion-xp (full10's), TT_RELION_WAVG=252. status log runs/late.status, arm dirs runs/lr0..lr3.
 
 arm  fused  time (UTC)  E wall s  chip busy s  busy share  wavg requests  fused batches  AICLK min  under 1200  load1 end
 lr0  off    10:08       57.7      307.8        0.667       417            0              1343       0 of 520    61
