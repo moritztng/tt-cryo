@@ -501,23 +501,28 @@ namespace
 	}
 }
 
-bool splatBatch(const float *eulers, const float *rows, long n, int r, float padding_factor)
+bool splatBatch(const float *eulers, const int *wimg, const int *cnt, const int *timg, const float *tw, const float *rows,
+		long O, long K, long n, int r, float padding_factor)
 {
 	static std::atomic<bool> usable{true};
 	static std::atomic<PyObject*> fn{nullptr};
-	if (n <= 0 || !usable.load(std::memory_order_acquire) || !ensureReady())
+	if (O <= 0 || !usable.load(std::memory_order_acquire) || !ensureReady())
 		return false;
 	PyGILState_STATE gil = PyGILState_Ensure();
 	PyObject *f = relionFn(fn, "splat_batch"), *res = nullptr;
 	if (f != nullptr)
 	{
-		const Py_ssize_t w = (Py_ssize_t)sizeof(float);
-		PyObject *e = PyMemoryView_FromMemory((char*)eulers, n * 9 * w, PyBUF_READ);
-		PyObject *v = PyMemoryView_FromMemory((char*)rows, n * (2 * r + 1) * (Py_ssize_t)(r + 1) * 3 * w, PyBUF_READ);
-		if (e != nullptr && v != nullptr)
-			res = PyObject_CallFunction(f, "OOlid", e, v, n, r, (double)padding_factor);
-		Py_XDECREF(e);
-		Py_XDECREF(v);
+		const Py_ssize_t image = (Py_ssize_t)(2 * r + 1) * (r + 1) * 2;
+		const char *at[6] = {(const char*)eulers, (const char*)wimg, (const char*)cnt, (const char*)timg, (const char*)tw, (const char*)rows};
+		const Py_ssize_t words[6] = {O * 9, O, O, K, K, n * image};
+		PyObject *v[6];
+		bool ok = true;
+		for (int i = 0; i < 6; i++)
+			ok = (v[i] = PyMemoryView_FromMemory((char*)at[i], words[i] * 4, PyBUF_READ)) != nullptr && ok;
+		if (ok)
+			res = PyObject_CallFunction(f, "OOOOOOlllid", v[0], v[1], v[2], v[3], v[4], v[5], O, K, n, r, (double)padding_factor);
+		for (int i = 0; i < 6; i++)
+			Py_XDECREF(v[i]);
 		if (res == nullptr)
 		{
 			PyErr_Print();
