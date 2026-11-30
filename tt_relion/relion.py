@@ -1061,10 +1061,13 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
         if fused:
             with _lock:
                 fine = _fine_kept.pop(eul.tobytes(), None)
+            why = []
             got = fine and _wavg_fused(fine, w, g, ires, shells, np.frombuffer(re_mv, dtype=f32), np.frombuffer(im_mv, dtype=f32),
-                                       np.frombuffer(tx_mv, dtype=f32), np.frombuffer(ty_mv, dtype=f32))
-            k = "wavg_fused" if got is not None else "wavg_unfused"
-            _stats[k] = _stats.get(k, 0) + 1
+                                       np.frombuffer(tx_mv, dtype=f32), np.frombuffer(ty_mv, dtype=f32), why)
+            k = "wavg_fused" if got is not None else "wavg_unfused_" + (why[0] if why else "nofine")
+            _stats[k] = n = _stats.get(k, 0) + 1
+            if n & (n - 1) == 0:
+                print("tt_relion.relion: wavg pid %d %s" % (os.getpid(), {k: v for k, v in _stats.items() if k.startswith("wavg")}), flush=True)
         if got is None and not on:
             return False
         t = np.flatnonzero(w[o].any(0))
@@ -1096,7 +1099,7 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
         return False
 
 
-def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty):
+def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None):
     """A particle's wavg shell sums (parts, XA, AA), float64 [3, shells], from the shell rows of its own fine pass
     (fine: its _collect item), or None when that pass does not carry them.
 
@@ -1110,19 +1113,23 @@ def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty):
     t = np.flatnonzero(w.any(0))
     at = np.minimum(np.searchsorted(fine["trans"], t), len(fine["trans"]) - 1)
     if not (np.array_equal(fine["trans"][at], t) and np.array_equal(fine["tx"][at], tx[t]) and np.array_equal(fine["ty"][at], ty[t])):
+        why is None or why.append("trans")
         return None
     sh = ires > -1
     live = sh & (np.abs(g) > 1e-8)
     if (c[live] <= 0).any() or c[sh & ~live].any():
+        why is None or why.append("ctf")
         return None
     gl, il = g[live].astype(np.float64), ires[live]
     if np.abs(fine["ir"][live] * gl - re[live]).max() > 1e-5 * np.abs(re[live]).max() or \
             np.abs(fine["ii"][live] * gl - im[live]).max() > 1e-5 * np.abs(im[live]).max():
+        why is None or why.append("image")
         return None
     q = c[live] / (2 * gl * gl)                 # Minvsigma2 / 2 of the pixel's shell: what its row carries
     n = np.bincount(il, minlength=shells)
     half = np.where(n > 0, np.bincount(il, q, shells) / np.maximum(n, 1), 1)
     if (np.abs(q - half[il]) > 1e-5 * half[il]).any():
+        why is None or why.append("minv")
         return None
     wf = np.zeros((w.shape[0], len(fine["trans"])))
     wf[:, at] = w[:, t]
