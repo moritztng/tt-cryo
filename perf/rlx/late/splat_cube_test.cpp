@@ -11,7 +11,7 @@ int main() {
     std::vector<uint32_t> v((size_t)S * S * S * 9, 0);
     std::vector<__int128> ref((size_t)S * S * S * 3, 0);
     std::mt19937_64 rng(1);
-    const int64_t one = 1 << 24;
+    const int64_t one = 1 << 30;
     for (uint32_t n = 0; n < N; n++) {
         uint32_t p[10];
         const uint32_t x = rng() % C, y = rng() % C, z = rng() % C;
@@ -25,9 +25,9 @@ int main() {
         splat_cube::pixel(v.data(), p, S);
         const int64_t f[3] = {p[1], p[2], p[3]};
         for (int dz = 0; dz < 2; dz++) for (int dy = 0; dy < 2; dy++) {
-            const int64_t zy = ((dz ? f[2] : one - f[2]) * (dy ? f[1] : one - f[1]) + (1ll << 16)) >> 17;
+            const int64_t zy = ((dz ? f[2] : one - f[2]) * (dy ? f[1] : one - f[1]) + (1ll << 28)) >> 29;
             for (int dx = 0; dx < 2; dx++) {
-                const int64_t g = (zy * (dx ? f[0] : one - f[0]) + (1 << 23)) >> 24;
+                const int64_t g = (zy * (dx ? f[0] : one - f[0]) + (1 << 29)) >> 30;
                 __int128* q = &ref[3 * (p[0] + (dz * S + dy) * S + dx)];
                 for (int k = 0; k < 3; k++) q[k] += (__int128)g * val[k];
             }
