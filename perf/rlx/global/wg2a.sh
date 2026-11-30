@@ -16,11 +16,12 @@ wait_free() { until { ! inwin && [ -z "$(cat /proc/driver/tenstorrent/$node/pids
 # REC, REF, RT, LIMIT: another record with its float64 reference under its own tag (legs k1 / k0: TT_RELION_K_PACK on / off)
 # legs w1 / w0: a program's page groups as one tensor (default) / one build a group (TT_RELION_PAGE_WIDE=0)
 # legs f1 / f0: the product's K runs sized to K (TT_RELION_K_FIT=1) / whole 480-wide runs (default)
+# legs h1 / w1: a translation's phase made once for its re and im page (TT_RELION_PAGE_HALF=1) / per page (default)
 rec=${REC:-$(ls $GG/rec/f04/rec.*.pkl | head -1)}; ref=${REF:-$GG/rec/f04/ref64.npz}; RT=${RT:-f04}
 say "armed tree $T chip $C"
 echo "# RLX-GLOBAL2 CHIP $C (rlx-global2 $(date -u +%FT%H:%MZ)): anx ~/rlx-global2/src/perf/rlx/global/wg2a.sh, two replay legs of <= 300 s under the lease flock, waits for the chip; touch ~/rlx-global2/STOP ends it." >> $HOME/fleet/HOLDER
 for leg in ${LEGS:-s1 s0 s1b}; do
-  kv=; [ $leg = s0 ] && kv=TT_RELION_CHIP_SHIFT=0; [ $leg = k0 ] && kv=TT_RELION_K_PACK=0; [ $leg = w0 ] && kv=TT_RELION_PAGE_WIDE=0; [ $leg = f1 ] && kv=TT_RELION_K_FIT=1
+  kv=; [ $leg = s0 ] && kv=TT_RELION_CHIP_SHIFT=0; [ $leg = k0 ] && kv=TT_RELION_K_PACK=0; [ $leg = w0 ] && kv=TT_RELION_PAGE_WIDE=0; [ $leg = f1 ] && kv=TT_RELION_K_FIT=1; [ $leg = h1 ] && kv=TT_RELION_PAGE_HALF=1
   for try in $(seq 600); do
     wait_free
     o=$G/runs/g${RT#f}_$leg; rm -f $o/log $o/replay.jsonl   # a refused try must not read the last tree's leg

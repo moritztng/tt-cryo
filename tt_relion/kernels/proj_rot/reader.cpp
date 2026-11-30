@@ -8,6 +8,8 @@
 // NG groups of translations come as NG image tensors of one shape (GS = 0) or as one tensor whose S pages per chunk
 // hold them GS pages apart: the first group's pages are read before the gather, the others after it, while compute
 // lerps (cb_a holds two groups, and compute takes none before the corners).
+// TL > 0: one tensor whose chunk holds every group's re pages (TL a group), then every group's im pages, then the one
+// sqrt(w) page; compute gets them in the order above.
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
@@ -46,11 +48,20 @@ void kernel_main() {
     const uint32_t S = get_arg_val<uint32_t>(3);                           // image pages per chunk in the tensor, >= NA
     const uint32_t NG = NA ? get_arg_val<uint32_t>(4) : 0;
     const uint32_t GS = get_arg_val<uint32_t>(5);                          // pages from one group to the next in a chunk
+    const uint32_t TL = NA ? get_arg_val<uint32_t>(6) : 0;                 // translations per group in the tensor, or 0
     const auto images = [&](uint32_t g, uint32_t a0) {
         const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
         cb_reserve_back(cb_a, NA);
         const uint32_t ap = get_write_ptr(cb_a);
-        for (uint32_t j = 0; j < NA; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
+        if (TL) {
+            noc_async_read_page(a0 + 2 * NG * TL, s_img, ap);
+            for (uint32_t t = 0; 2 * t + 1 < NA; ++t) {
+                noc_async_read_page(a0 + g * TL + t, s_img, ap + (2 * t + 1) * PAGE);
+                noc_async_read_page(a0 + (NG + g) * TL + t, s_img, ap + (2 * t + 2) * PAGE);
+            }
+        } else {
+            for (uint32_t j = 0; j < NA; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
+        }
         noc_async_read_barrier();
         cb_push_back(cb_a, NA);
     };
