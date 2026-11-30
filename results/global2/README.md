@@ -264,3 +264,27 @@ Against n17_p no arm moves a particle's orientation or origin. Pmax differs on 1
 hand-out (at most 5.4e-4) and on 227 rows between the two Python arms (4.9e-4), so that is what two runs of one
 setting differ by here. With the chips full the host is the next bound at this shape: card time per particle is
 11.9-12.7 ms busy against 7.5-8.5, most of the rise in the server's host work and the image page build.
+
+## One page build per fine program (8 chips, it004)
+
+`wg2w.status`: the direct form builds a program's translated image pages in one tensor instead of one per group of 16
+translations (`TT_RELION_PAGE_WIDE`, default 1; 0 gives the per-group build). Four arms in the order off, on, on, off,
+bridge hand-out on in all four, 3 ranks x K=4 on chips 16-23, 288 threads a rank, cores 48-63, 30 Nov 03:36-03:42 UTC.
+
+| arm | page build | E-step s | chip-ms/p | busy | idle | page build chip-ms/p | AICLK min MHz | cores busy | load1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| w03_0 | per group | 23.1 | 14.06 | 11.86 | 2.20 | 2.89 | 1343 | 0.68 | 92 |
+| w03_1 | one | 20.3 | 12.33 | 10.54 | 1.79 | 2.49 | 1337 | 0.62 | 108 |
+| w03_1b | one | 20.8 | 12.65 | 10.53 | 2.12 | 2.37 | 1343 | 0.62 | 103 |
+| w03_0b | per group | 24.0 | 14.56 | 11.38 | 3.18 | 3.18 | 1337 | 0.61 | 98 |
+
+No AICLK sample under 1200 MHz in any arm. The host was loaded by other jobs in this window (load1 92-108 on 64
+cores): the same per-group setting read 8.2-8.7 half an hour earlier (n03_n, n03_nb above) at load1 82-87, with the
+candidate readback at 0.95 chip-ms a particle against 1.7-1.9 here. So the table ranks the two settings inside one
+window and is not a reading of the level. Iteration 5 in the same arms: page build 1.91 / 1.99 with one build against
+2.69 / 3.55.
+
+All three later arms give every one of the 13,156 particles the same orientation, origin and significant-sample
+count as w03_0; Pmax and log-likelihood differ on one row of w03_0b (5e-6), none with one build. Half maps agree to
+1-corr <= 2.6e-12. The float64 replay of the recorded fine calls passes the same for both settings: 160 of 160 best
+translations and significant sets, error 1.059e-3.
