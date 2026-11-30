@@ -107,7 +107,7 @@ CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7
 CB_FOLD = 18
 
 
-def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
+def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0):
     """Full on-chip projection: rot fp32 RM [O, 8] = PF * (e0, e1, e3, e4, e6, e7, 0, 0) per orientation; pix fp32 RM
     [2 NC, 1024] = pixel x, y per 1024-pixel chunk (pad pixels far outside the radius); table as proj_lerp, laid out on the
     padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows.
@@ -123,7 +123,8 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     img may be a list of up to G_MAX such tensors of one shape, each T more translations of the same particles. The
     projection is 90 % of a program at T = 16 (perf/rlx/global/proj_time.py), and this way an orientation is
     projected once for all of them. Out is then [O G T, 1024], row (o, g, t), or with fold [O, 64 G], 64 words per
-    group as above."""
+    group as above. groups = G with one tile tensor: it holds the G groups side by side, [particles, NC, 32, 32 S]
+    with group g's pages S / G g into a chunk's S."""
     import struct
     dev = pix.device()
     O, NC = int(rot.shape[0]), int(pix.shape[0]) // 2
@@ -131,13 +132,14 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     NA = 2 * T + 1 if T else 0
     assert (img is None) == (T == 0)
     imgs = list(img) if isinstance(img, (list, tuple)) else [img] * (T > 0)
-    NG = max(len(imgs), 1)
-    assert NG <= G_MAX and len({tuple(t.shape) for t in imgs}) <= 1
+    NG = groups or max(len(imgs), 1)
+    assert NG <= G_MAX and len({tuple(t.shape) for t in imgs}) <= 1 and len(imgs) in (0, 1, NG)
     img = imgs[0] if imgs else None
     # img: row-major pages, or the same pages as tiles [particles, NC, 32, 32 S] (a tile is 1,024 fp32 too) with
     # S >= NA pages per chunk, of which the kernel reads the first NA
     S = int(img.shape[3]) // 32 if T and len(img.shape) == 4 else NA
-    assert T == 0 or (tuple(img.shape)[1:3] == (NC, 32) and S >= NA) or (int(img.shape[0]) % (NC * NA) == 0 and int(img.shape[1]) == 1024)
+    GS = S // NG if len(imgs) < NG else 0       # one tensor for the groups: a chunk's pages shared out among them
+    assert T == 0 or (tuple(img.shape)[1:3] == (NC, 32) and (GS or S) >= NA) or (int(img.shape[0]) % (NC * NA) == 0 and int(img.shape[1]) == 1024 and not GS)
     assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not fold
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64 * NG] if fold else [O * NG * T if T else 2 * O * NC, 1024]),
@@ -168,7 +170,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
         for cr in group.ranges():
             for cx in range(cr.start.x, cr.end.x + 1):
                 for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [first, per, T, S, NG]
+                    rt[cx][cy] = [first, per, T, S, NG, GS]
                     first += per
     assert first == O
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -180,7 +182,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False):
     reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rt,
                                    common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address()]
-                                   + [t.buffer_address() for t in imgs],
+                                   + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=acc(out) + [NC, int(T > 0), int(fold)], runtime_args=rt,
