@@ -250,3 +250,17 @@ falls from 0.38 to 0.14-0.19.
 The three later arms give every one of the 13,156 particles the same row as n03_p in orientation, origin, Pmax,
 log-likelihood and significant-sample count, and the half maps agree to 1-corr <= 2.7e-12. The batches, the chip
 rule and the kernels are the same; only the threads that cut and stack the batches changed.
+
+The same four arms from the job's it017 state (it018, 13,156 particles in two half sets):
+
+| arm | hand-out | E-step s | chip-ms/p | chip busy share | AICLK min MHz | cores busy | load1 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| n17_p | Python | 47.0 | 28.55 | 0.30 | 1343 | 0.90 | 123 |
+| n17_n | bridge | 23.8 | 14.4 | 0.87 / 0.78 | 1343 | 0.93 | 97 |
+| n17_nb | bridge | 22.2 | 13.5 | 0.89 / 0.84 | 1343 | 0.92 | 85 |
+| n17_pb | Python | 38.1 | 23.19 | 0.32 | 1343 | 0.62 | 106 |
+
+Against n17_p no arm moves a particle's orientation or origin. Pmax differs on 173 and 161 rows with the bridge
+hand-out (at most 5.4e-4) and on 227 rows between the two Python arms (4.9e-4), so that is what two runs of one
+setting differ by here. With the chips full the host is the next bound at this shape: card time per particle is
+11.9-12.7 ms busy against 7.5-8.5, most of the rise in the server's host work and the image page build.
