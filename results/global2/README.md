@@ -390,6 +390,25 @@ shrinking last jobs; the one-iteration arms with both read 0 chip-s of boundarie
 fine projection 1.99, page build 1.45, candidate readback 0.98, coarse product 0.97, server host 0.78.
 At it014 the tail is 369 chip-s of the 5.78 idle (3.5), and the coarse pass is product 6.52 + candidate readback 2.60.
 
+## Image reads by the particle threads, in a full job
+
+`full11.split` is the seventh full job (rlx-full3's tree a00196b2, 2,134 s): the sixth job plus the image reads
+moved into the particle threads and the shrinking last jobs of a rank.
+
+| iterations | busy + idle | E-step span s | load1 median | sixth job |
+|---|---|---|---|---|
+| it004 | 7.60 + 1.09 = 8.69 | 28.5 | 119 | 6.66 + 2.84 = 9.50 |
+| it005-it013 | 7.1-7.7 + 0.6-0.8 | 25.5-27.5 | 101-143 | 9.1-9.5 |
+| it014 | 16.02 + 2.40 = 18.42 | 60.6 | 88 | 21.36 |
+| it015-it017 | 18.8-19.0 + 0.9-1.0 | 64.6-65.4 | 48-64 | 20.8-21.3 |
+| it018 | 7.45 + 2.67 = 10.13 | 33.2 | 73 | 10.53 |
+| it019-it023 | 10.5-16.8 + 1.0-1.6 | 39.9-58.5 | 89-135 | 12.3-22.4 |
+
+AICLK min 1337 MHz at it004 and it014, 1343 at it018, no sample under 1200. Idle at it004 fell from 2.84 to 1.09
+and is now mostly the last tenth of the span; busy rose 0.94, as in the one-iteration arms: the reads share the host
+cores with the chip servers. it004 busy 7.60: fine projection 2.06, page build 1.64, candidate readback 1.26, coarse
+product 1.03, server host 0.97.
+
 ## Candidate window cut and page-build sleep (8 chips, it004)
 
 `wg2sl.status`: tree A without, tree B with the radix window cut and the sleeping page-build wait, 3 ranks x K=4.
