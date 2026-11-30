@@ -551,7 +551,7 @@ def _server(own=False):
             while s is None:
                 _gcv.wait(0.05)
                 s = _idle(guests=not own)
-            s.inflight += 1
+            _reserve(s)
     elif s is None:
         s = _free.get()
     _tl.srv = s
@@ -569,11 +569,25 @@ def _idle(full=False, guests=True):
     return s if s.inflight == 0 or (full and s.inflight == 1) else None
 
 
+def _reserve(s):
+    """Under _glock: a batch is booked on the chip. An idle chip has waited since its last batch came home: under a
+    second that is booked as starve (the rank had no batch for it), over a second as long (between iterations and
+    jobs); from here until the request is written (_staged) it waits for this leader, booked as lead."""
+    if s.inflight == 0:
+        _tl.t_res = now = time.time()
+        gap = now - getattr(s, "t_free", now)
+        _gaps["starve" if gap < 1.0 else "long"] += gap
+    s.inflight += 1
+
+
 def _done(s):
     """The chip is given back: its batch is home (or never left)."""
+    _tl.__dict__.pop("t_res", None)
     if _STAGE:
         with _gcv:
             s.inflight -= 1
+            if s.inflight == 0:
+                s.t_free = time.time()
             if getattr(s, "guest", False):     # (a test's stand-in chip has no such field)
                 s.release()
             _gcv.notify_all()
@@ -1317,6 +1331,8 @@ _staging = [0]                      # leaders between a chip reserved and their 
 # until its batch was cut), chip (a leader with its batch collected, until a chip took it), wake (result in, thread
 # not yet running). Printed with the batch line: what the threads did while a chip was idle.
 _waits = {"stand": 0.0, "queue": 0.0, "chip": 0.0, "wake": 0.0}
+# Chip-seconds this rank's chips stood idle, by why (_reserve): starve + lead + long, printed as idle_s.
+_gaps = {"starve": 0.0, "lead": 0.0, "long": 0.0}
 _calm = threading.Condition(threading.Lock())
 # TT_RELION_PROFILE: one thread of the rank sleeps 5 ms at a time and books how much later than that it runs again,
 # which is how long a thread that wants the interpreter lock (and a core) waits for it. Printed with the batch line
@@ -1351,6 +1367,10 @@ def _stage(d):
 
 def _staged():
     """This leader's batch is with the server, or failed: the threads that stood back go on."""
+    t_res = _tl.__dict__.pop("t_res", None)
+    if t_res is not None:
+        with _cpu_lock:
+            _gaps["lead"] += time.time() - t_res
     if _tl.__dict__.pop("staging", None):
         _stage(-1)
 
@@ -1502,7 +1522,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                             while not _take(g["q"])[1] and time.time() < grace:
                                 _gcv.wait(grace - time.time())
                             s = _idle(_take(g["q"])[1])
-                    s.inflight += 1
+                    _reserve(s)
                     _tl.reserved = s
                     if _YIELD > 0:
                         _tl.staging = True
@@ -1572,7 +1592,8 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                         # copying it to the server, copy_s of it) and share_s (handing the results out); rt_s is
                         # the server's own time. lead_cpu_s is the leader thread's own CPU from the cut to the hand-out:
                         # what is left of lead_s - rt_s + share_s after it is the leader waiting for the interpreter
-                        # lock or for a core, not working. wait_s = stand + queue + chip + wake (_waits).
+                        # lock or for a core, not working. wait_s = stand + queue + chip + wake (_waits),
+                        # idle_s = starve + lead + long (_gaps).
                         print(f"tt_relion: batches={_stats['batches']} particles="
                               f"{_stats['batched']} mean={_stats['batched'] / _stats['batches']:.2f} "
                               f"calls={_stats['handled']}+{_stats['fine_handled']} "
@@ -1582,6 +1603,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                               f"rt_s={sum(s_.c.get('rt_s', 0) for s_ in _srv):.1f} "
                               f"lead_cpu_s={_stats['lead_cpu_s']:.1f} "
                               f"wait_s={_waits['stand']:.1f}+{_waits['queue']:.1f}+{_waits['chip']:.1f}+{_waits['wake']:.1f} "
+                              f"idle_s={_gaps['starve']:.1f}+{_gaps['lead']:.1f}+{_gaps['long']:.1f} "
                               f"lock_ms={_lock_ms()}",
                               file=sys.stderr, flush=True)
                 except Exception as exc:            # every particle of the batch declines

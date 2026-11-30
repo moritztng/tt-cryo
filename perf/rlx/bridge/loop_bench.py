@@ -120,6 +120,8 @@ with relion._glock:
     relion._stats.update(batches=0, batched=0, lead_s=0.0)
     for k_ in relion._waits:
         relion._waits[k_] = 0.0
+    for k_ in relion._gaps:
+        relion._gaps[k_] = 0.0
     for s in relion._srv:
         s.busy_s, s.c["rt_s"] = 0.0, 0.0
     relion._lock_ms()
@@ -133,6 +135,8 @@ print(f"lock_ms {LOCK * 2e3:.2f} threads {J} chips {K} yield_ms {relion._YIELD *
       f"lead - rt {(st.get('lead_s', 0) - sum(s.c['rt_s'] for s in relion._srv)) / max(1, st.get('batches', 0)) * 1e3:.1f} ms a batch, "
       f"wait thread-s a particle: stand {w['stand'] / max(n, 1):.3f} queue {w['queue'] / max(n, 1):.3f} "
       f"chip {w['chip'] / max(n, 1):.3f} wake {w['wake'] / max(n, 1):.3f}", flush=True)
-print("lock_ms mean/max", relion._lock_ms(), flush=True)
+g = relion._gaps
+print(f"lock_ms mean/max {relion._lock_ms()}, chip idle share: starve {g['starve'] / (K * span):.3f} lead {g['lead'] / (K * span):.3f} "
+      f"long {g['long'] / (K * span):.3f}", flush=True)
 stop.append(1)
 os._exit(0)
