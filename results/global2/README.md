@@ -366,3 +366,42 @@ last two arms have no busy / idle split: the split tool of that tree stopped on 
 other. Against p04_w0 every arm gives all 105,247 particles the same orientation and origin; Pmax differs on 1-2
 rows (at most 5.9e-5) with either setting. About 28 of the host's 64 cores were taken by another campaign's host
 jobs through the whole window, so the level is a loaded one.
+
+## The same tree on a quiet host
+
+`full10.split` is the sixth full job: the fifth job's tree again, alone on the host (2,175 s against 2,711 s).
+Chip-ms per particle per E-step on 32 chips:
+
+| iterations | busy + idle | E-step span s | load1 median |
+|---|---|---|---|
+| it004 | 6.66 + 2.84 = 9.50 | 31.2 | 71 |
+| it005-it013 | 6.4-6.9 + 2.4-2.9 | 29.8-31.2 | 59-96 |
+| it014 | 15.58 + 5.78 = 21.36 | 70.2 | 56 |
+| it015-it017 | 18.2-18.6 + 2.5-2.7 | 68.2-69.9 | 35-43 |
+| it018 | 6.84 + 3.69 = 10.53 | 34.6 | 112 |
+| it019-it023 | 9.7-19.7 + 2.4-2.7 | 40.5-73.6 | 70-126 |
+
+AICLK min 1343 MHz inside the it004 and it018 spans and 1337 at it014, no sample under 1200. it015-it017 read the
+third job's level again (69-75 s), so the fifth job's 79-83 s there was the loaded host.
+
+At it004 the 2.84 idle is 23 job boundaries where a rank's four chips all stand (128 chip-s, 1.22 chip-ms a
+particle) and ranks that end before the span does (140 chip-s, 1.33). This job has neither the read patch nor the
+shrinking last jobs; the one-iteration arms with both read 0 chip-s of boundaries and 36-57 of tail. Busy 6.66:
+fine projection 1.99, page build 1.45, candidate readback 0.98, coarse product 0.97, server host 0.78.
+At it014 the tail is 369 chip-s of the 5.78 idle (3.5), and the coarse pass is product 6.52 + candidate readback 2.60.
+
+## Candidate window cut and page-build sleep (8 chips, it004)
+
+`wg2sl.status`: tree A without, tree B with the radix window cut and the sleeping page-build wait, 3 ranks x K=4.
+
+| arm | tree | chip-ms/p | busy | idle | coarse read | fine cpu | load1 start-end | cores busy | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|
+| s03_0 | A | 7.59 | 7.20 | 0.39 | 1.06 | 2.43 | 329-199 | 0.66 | 1331 |
+| s03_1 | B | 7.93 | 7.04 | 0.89 | 0.81 | 2.07 | 199-155 | 0.64 | 1343 |
+| s03_1b | B | 14.92 | 12.58 | 2.33 | 1.93 | 4.08 | 57-99 | 0.76 | 1337 |
+| s03_0b | A | 8.49 | 8.11 | 0.39 | 1.32 | 2.74 | 27-66 | 0.69 | 1337 |
+
+No sample under 1200 MHz. s03_1b and s03_0b ran two hours after the first pair, and s03_1b shared its cores with
+another arm (every term doubled, the product too), so it is not a reading. That leaves one B arm between two A arms:
+coarse read 1.06 / 1.32 -> 0.81 and fine cpu 2.43 / 2.74 -> 2.07, the two terms the change touches. The totals do
+not rank. 0 of 13,156 rows differ in any column in all three arms against s03_0, half maps 1-corr <= 2.4e-12.
