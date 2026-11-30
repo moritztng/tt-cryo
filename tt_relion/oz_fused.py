@@ -183,24 +183,16 @@ def oz_cut(X, ea, n, grp=2):
 KCDIR = kernel_dir("cand")
 
 
-CAND_CAP = int(os.environ.get("TT_RELION_CAND_CAP", "0"))   # pairs per core in the compaction's output; 0 = from _PEAK
-_PEAK = {}                                                   # (R, O) -> recent largest per-core candidate count
-
-
-def cand_compact(D, thr, rows, cols, cap=None, max_cap=1 << 17):
+def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17):
     """Candidate compaction of d2 on chip. D fp32 TILE [R, O] (R, O multiples of 32), thr fp32 RM [R/32, 32] per-row
     thresholds. Every element D[r, c] < thr[r] with r < rows, c < cols is emitted as (r * cols + c, value) exactly.
     Returns (idx int64, val float32). A core over cap still counts everything, so an overflow reruns once with the
     cap sized from the measured maximum (broad particles: 832 significant samples, runs/dc1); None only if that
-    would exceed max_cap (caller reads D back in full).
-    The whole [ncores, 2 cap] output comes back whatever the counts, so cap sets the bytes read: with no cap given
-    it is the smallest of 256 / 1024 / 4096 that holds twice the recent peak of this shape (three programs)."""
+    would exceed max_cap (caller reads D back in full)."""
     import numpy as np
+    assert cap % 256 == 0  # flush offsets stay 2 KiB aligned and the last rounded write stays inside the row
     dev = D.device()
     R, O = int(D.padded_shape[-2]), int(D.padded_shape[-1])
-    if cap is None:
-        cap = CAND_CAP or next((b for b in (256, 1024) if b >= 2 * _PEAK.get((R, O), 4096)), 4096)
-    assert cap % 256 == 0  # flush offsets stay 2 KiB aligned and the last rounded write stays inside the row
     RT, OT = R // 32, O // 32
     units = RT * OT
     g = dev.compute_with_storage_grid_size()
@@ -233,12 +225,10 @@ def cand_compact(D, thr, rows, cols, cap=None, max_cap=1 << 17):
                               config=ttnn.ReaderConfigDescriptor())
     ttnn.generic_op([D, thr, OUT, CNT], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
     cnt = ttnn.to_torch(CNT).numpy().astype(np.int64)[:, 0]
-    _PEAK[R, O] = max(int(cnt.max()), _PEAK.get((R, O), 0) * 7 // 8)
     if cnt.max() > cap:
         need = int(cap)
         while need < int(cnt.max()):
             need <<= 1
-        need = max(need, 1024 if need <= 1024 else 4096)    # the same three programs below 4096
         ttnn.deallocate(OUT); ttnn.deallocate(CNT)
         # Power-of-2 bucket caps kernel compiles to a handful; if the padded compaction buffer
         # would move at least as many bytes as reading D whole, return None to read D directly.
