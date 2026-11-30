@@ -66,6 +66,9 @@ OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
 # 21 particles, 250 ms of a busy host per batch against 18 ms on the chip.
 SHIFT = os.environ.get("TT_RELION_CHIP_SHIFT", "1") not in ("", "0")
 WIDE = os.environ.get("TT_RELION_PAGE_WIDE", "1") != "0"    # a program's page groups are one tensor, made in one build
+# 1: the page build makes a translation's phase once for its re and im page (half the tiles through the phase ops), and
+# a chunk's pages are the re pages, the im pages, then g
+HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "0") not in ("", "0")
 GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # page groups a direct program takes; 1 = one program per 16 translations
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
@@ -564,8 +567,16 @@ class Resident:
         return self._turn_rows(tx, ty, lin, tU, tV)
 
     def _turn_rows(self, tx, ty, lin, tU, tV):
-        """cos(th) tU + sin(th) tV with th = x tx + y ty exact in turns (_shift); lin(ca, cb) = ca x + cb y in the
-        layout of tU and tV, which are consumed."""
+        """cos(th) tU + sin(th) tV, th as in _turn, in the layout of tU and tV, which are consumed."""
+        c, s = self._turn(tx, ty, lin)
+        cu, sv = ttnn.multiply(c, tU), ttnn.multiply(s, tV)
+        _free(c, s, tU, tV)
+        A = ttnn.add(cu, sv)
+        _free(cu, sv)
+        return A
+
+    def _turn(self, tx, ty, lin):
+        """cos(th), sin(th) with th = x tx + y ty exact in turns (_shift); lin(ca, cb) = ca x + cb y."""
         xm, ym = self.phase[self.pkey][2:]
         tp, tx, ty = 2 * np.pi, tx.astype(np.float64), ty.astype(np.float64)
         q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(tx).max() * xm + np.abs(ty).max() * ym) / tp + 1))))
@@ -577,11 +588,8 @@ class Resident:
         th = ttnn.add(th0, dl)
         _free(u, n, f, th0, dl)
         c, s = ttnn.cos(th), ttnn.sin(th)
-        cu, sv = ttnn.multiply(c, tU), ttnn.multiply(s, tV)
-        _free(th, c, s, tU, tV)
-        A = ttnn.add(cu, sv)
-        _free(cu, sv)
-        return A
+        _free(th)
+        return c, s
 
     def _direct_pages(self, G, n, ids, r0, s0, tx, ty, x, y, NG=1):
         """proj_rot's image pages of particles ids at translations s0 .. s0 + T_MAX, made on the chip: no translated
@@ -593,23 +601,28 @@ class Resident:
         the same for every program of a pixel set and n (the caller rounds the particles up): a new shape costs
         every op here a program, 0.8 s together. Translations and particles past the real ones get th = 0 and
         g = 0, pages nobody reads. NG > 1: the next groups of T_MAX translations follow in the same tensor,
-        [n, NC, 32, 32 NA NG], so a program's groups cost one build (15 ops whatever the size)."""
+        [n, NC, 32, 32 NA NG], so a program's groups cost one build (15 ops whatever the size).
+
+        HALF: re and im of a translation share th, so the phase ops run on [n, NC, 32, 32 T_MAX NG], one tile a
+        translation, and the tensor is [n, NC, 32, 32 (2 T_MAX NG + 1)]: the re pages, the im pages, then g
+        (proj_rot's half). The pages hold the same products, re = cos g re X - sin g im X, im = cos g im X + sin g re X."""
         T, NA, NC = T_MAX, 2 * T_MAX + 1, self.NC
-        if (self.pkey, NG) not in self.pages:
+        W = NG * (T if HALF else NA)            # phase tiles a chunk
+        if (self.pkey, W) not in self.pages:
             xy = np.zeros((2, NC * 1024), np.float32)
             xy[0, :self.P], xy[1, :self.P] = x, y
-            self.pages[self.pkey, NG] = [self._put(_wide(np.repeat(v.reshape(1, NC, 1, 1024), NA * NG, 2))) for v in xy]
-        t_x, t_y = self.pages[self.pkey, NG]
+            self.pages[self.pkey, W] = [self._put(_wide(np.repeat(v.reshape(1, NC, 1, 1024), W, 2))) for v in xy]
+        t_x, t_y = self.pages[self.pkey, W]
         cx, cy = np.zeros((2, n, NG * T))
         for j, i in enumerate(ids):
             k = max(min(int(r0[i + 1] - r0[i]) - s0, NG * T), 0)
             cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
 
         def lin(ca, cb):                        # per page: a = 0 none, then each translation's twice; [n, 1, 1, 32 NA NG]
-            cols = np.zeros((2, n, 1, 1, NG, NA, 32), np.float32)
-            cols[0, :, 0, 0, :, 1:], cols[1, :, 0, 0, :, 1:] = (np.repeat(v.reshape(n, NG, T), 2, 2)[..., None]
-                                                                for v in (ca, cb))
-            ta, tb = (ttnn.to_layout(self._put(v.reshape(n, 1, 1, NG * NA * 32), ttnn.ROW_MAJOR_LAYOUT), ttnn.TILE_LAYOUT)
+            cols = np.zeros((2, n, 1, 1, NG, T if HALF else NA, 32), np.float32)    # HALF: once per translation
+            cols[0, :, 0, 0, :, not HALF:], cols[1, :, 0, 0, :, not HALF:] = (
+                np.repeat(v.reshape(n, NG, T), 1 if HALF else 2, 2)[..., None] for v in (ca, cb))
+            ta, tb = (ttnn.to_layout(self._put(v.reshape(n, 1, 1, W * 32), ttnn.ROW_MAJOR_LAYOUT), ttnn.TILE_LAYOUT)
                       for v in cols)
             px, py = ttnn.multiply(ta, t_x), ttnn.multiply(tb, t_y)
             r = ttnn.add(px, py)
@@ -618,6 +631,17 @@ class Resident:
         Gn = np.zeros((n,) + G.shape[1:], np.float32)
         Gn[:len(ids)] = G[ids]
         g, re, im = (Gn[..., 32 * k:32 * k + 32] for k in range(3))
+        if HALF:
+            c, s = self._turn(cx.ravel(), cy.ravel(), lin)
+            tre, tim = (_rep(self._put(v), W, 3) for v in (re, im))
+            cr, si = ttnn.multiply(c, tre), ttnn.multiply(s, tim)
+            ci, sr = ttnn.multiply(c, tim), ttnn.multiply(s, tre)
+            _free(c, s, tre, tim)
+            parts = ttnn.subtract(cr, si), ttnn.add(ci, sr), self._put(g)
+            _free(cr, si, ci, sr)
+            t = ttnn.concat(list(parts), dim=3)
+            _free(*parts)
+            return t
 
         def pages(head, pair):                  # head, then the pair T times; all of that NG times
             parts = self._put(head), _rep(self._put(np.concatenate(pair, 3)), T, 3)
@@ -832,7 +856,8 @@ class Resident:
                 # the image upload, where the digit path books its image digits; the chip's part of a page build is
                 # slept through like the other phases instead of spun through
                 t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, NG) if chip else None)
-                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG)
+                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
+                             half=chip and HALF)
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC), len(oi))
                 if OWN_FOLD:
                     u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), NG, 64) & 0xffffffff

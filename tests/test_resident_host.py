@@ -290,12 +290,13 @@ def test_own_form_scores_each_particle_on_its_own_set():
             assert np.abs(got[i] - d).max() < 2e-6 * np.abs(d).max(), (N, i, np.abs(got[i] - d).max())
 
 
-@pytest.mark.parametrize("shift", [False, True])
+@pytest.mark.parametrize("shift", [False, True, "half"])
 def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(monkeypatch, shift):
     """The direct d2_own on a stand-in kernel (float64, the fold's output words): every particle's block is the sum
     w |P - S X|^2 over its own orientations and translations, with set sizes that differ by 30x, more translations
     than a program takes, and a memory budget that cuts the batch into several programs. shift: the image pages
-    are made by stand-in chip ops from the unshifted particle (tiles in the kernel's page order), not uploaded."""
+    are made by stand-in chip ops from the unshifted particle (tiles in the kernel's page order), not uploaded;
+    "half": a translation's phase is made once and the chunk holds re pages, im pages, g (TT_RELION_PAGE_HALF)."""
     import torch
 
     import tt_relion.resident as rs
@@ -312,6 +313,7 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
     monkeypatch.setattr(rs, "OWN_DIRECT", 1)
     monkeypatch.setattr(rs, "OWN_FOLD", 1)
     monkeypatch.setattr(rs, "SHIFT", shift)
+    monkeypatch.setattr(rs, "HALF", shift == "half")
     val = lambda v: v.a if isinstance(v, T) else v  # noqa: E731
     for name, f in (("multiply", np.multiply), ("add", np.add), ("subtract", np.subtract), ("round", np.rint),
                     ("cos", np.cos), ("sin", np.sin)):
@@ -325,7 +327,8 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         amp = 1.0 / (1.0 + 0.05 * pix)
         return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
 
-    def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0):
+    def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0, half=False):
+        assert half == (shift == "half")
         NC = pix.a.shape[0] // 2
         e = np.zeros((len(rot.a), 9))
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
@@ -336,12 +339,17 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         u = np.zeros((len(e), NG, 64), np.int64)
         for g in range(NG):     # a tensor of pages per group of T translations, or one tensor with the groups side by side
             im = img[g if len(img) == NG else 0].a
-            assert (im.ndim == 4) == shift
+            assert (im.ndim == 4) == bool(shift)
             if shift:           # tiles [n, NC, 32, 32 S]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
                 S = im.shape[3] // 32   # pages per chunk in the tensor: group g reads 2 T + 1 from page g GS on
                 GS = S // NG if len(img) < NG else 0
                 im = im.reshape(-1, NC, 2, 16, S, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, NC, S, 1024)
-                im = im[:, :, g * GS:g * GS + 2 * T + 1]
+                if half:        # re pages of every group (TL each), im pages, then g: the reader's order back
+                    TL = (S - 1) // (2 * NG)
+                    pair = np.stack([im[:, :, g * TL:g * TL + T], im[:, :, (NG + g) * TL:(NG + g) * TL + T]], 3)
+                    im = np.concatenate([im[:, :, -1:], pair.reshape(-1, NC, 2 * T, 1024)], 2)
+                else:
+                    im = im[:, :, g * GS:g * GS + 2 * T + 1]
             im = im.reshape(-1, NC, 2 * T + 1, 1024)
             assert fold and (part.max() == len(im) - 1 or shift and part.max() < len(im)) and (np.diff(part) >= 0).all()
             gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
