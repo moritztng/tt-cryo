@@ -1,3 +1,28 @@
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -27,6 +27,10 @@
+ // ----------------------------------------------------------------------------
+ // -------------------- getFourierTransformsAndCtfs ---------------------------
+ // ----------------------------------------------------------------------------
++// relion5-read-threads (ml_optimiser.cpp): the job's image names, read by the thread that takes the particle
++extern std::vector<FileName> tt_job_fn_img;
++extern bool tt_read_threads;
++
+ template <class MlClass>
+ void getFourierTransformsAndCtfs(long int part_id,
+ 		OptimisationParamters &op,
+@@ -320,6 +324,11 @@
+                 img().setXmippOrigin();
+                 CTOC(accMLO->timer,"ParaRead3DImages");
+             }
++            else if (tt_read_threads)
++            {
++                img.read(tt_job_fn_img[op.metadata_offset]);
++                img().setXmippOrigin();
++            }
+             else
+             {
+                 CTIC(accMLO->timer,"ParaRead2DImages");
 --- a/src/ml_optimiser.cpp
 +++ b/src/ml_optimiser.cpp
 @@ -4122,6 +4122,13 @@
@@ -7,25 +32,31 @@
 +// relion5-read-threads: RELION reads a job's images on one thread before its --j threads start (3,456 images at
 +// --pool 12 --j 288), and the rank computes nothing meanwhile. With this each thread reads its own particle's image
 +// when it takes the particle, as RELION already does for sub-tomograms. Same file, same slice, same pixels; a job's
-+// images are no longer all in memory at once. TT_RELION_READ_THREADS=0: RELION's read. Plain CPU path only.
-+static std::vector<FileName> tt_job_fn_img;
-+static bool tt_read_threads = false;
++// images are no longer all in memory at once. TT_RELION_READ_THREADS=0: RELION's read. Not on the GPU paths.
++std::vector<FileName> tt_job_fn_img;
++bool tt_read_threads = false;
 +
  void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int my_last_part_id)
  {
  
-@@ -4167,6 +4174,10 @@
+@@ -4167,6 +4174,16 @@
  
      // Store total number of particle images in this bunch of SomeParticles, and set translations and orientations for skip_align/rotate
      exp_imgs.clear();
-+    tt_read_threads = do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3 && !do_gpu && !do_cpu && !do_sycl
++    tt_read_threads = do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3 && !do_gpu && !do_sycl
 +                      && !(getenv("TT_RELION_READ_THREADS") && atoi(getenv("TT_RELION_READ_THREADS")) == 0);
++    static bool tt_said = false;
++    if (tt_read_threads && !tt_said)
++    {
++        tt_said = true;
++        std::cerr << "TTRead: images read by the particle threads" << std::endl;
++    }
 +    tt_job_fn_img.clear();
 +    std::istringstream tt_split(exp_fn_img);
      int metadata_offset = 0;
      for (long int part_id_sorted = my_first_part_id; part_id_sorted <= my_last_part_id; part_id_sorted++, metadata_offset++)
      {
-@@ -4233,7 +4244,18 @@
+@@ -4233,7 +4250,18 @@
  
          // Sjors 7 March 2016 to prevent too high disk access... Read in all pooled images simultaneously
          // Don't do this for sub-tomograms to save RAM!
@@ -45,7 +76,7 @@
          {
              // Read in the actual image from disc, only open/close common stacks once
  
-@@ -6176,6 +6198,11 @@
+@@ -6176,6 +6204,11 @@
                  img.read(fn_img);
                  img().setXmippOrigin();
              }
