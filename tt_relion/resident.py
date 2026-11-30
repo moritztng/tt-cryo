@@ -848,7 +848,7 @@ class Resident:
         if chip:
             G = self._direct_operands(xr, xi, w) if pre is None else pre
         else:
-            A, G, _ = self._operands(xr, xi, g, tx, ty, pn, x, y, sel=np.arange(N))   # g S_t X [R, K], g [N, K]
+            A, G, _ = self._operands(xr, xi, np.sqrt(w.astype(np.float64)), tx, ty, pn, x, y, sel=np.arange(N))   # g S_t X [R, K], g [N, K]
             W = self.W
             A, G = A.reshape(-1, self.NC, 2, W), G.reshape(N, self.NC, 2, W)
         t0 = t1 = self._mark("host_s", t0)
