@@ -163,3 +163,26 @@ What it does show, from the optimiser file times (s), full6 against full7:
 full7 converged in 28 iterations as full5 did, full6 in 27; RELION decides that on the same command line. The
 grouped pages gained 6 s per iteration at the it004 shape in the one-iteration arms above and nothing inside the job.
 Raw lines: `full7_status.txt`.
+
+## Chip back-projection window: rlx-late's per-translation form on 32 chips (01:56Z to 02:11Z, 30 Nov)
+
+Three arms at the it026 shape, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, binary relion-xh and rlx-late's tree
+(`0db76d5c`) in all three. Only `TT_RELION_SPLAT_CHIP` differs.
+
+| arm | TT_RELION_SPLAT_CHIP | E s | span s | chip-ms a particle (busy + idle) | rank backproject cpu-s | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| p26_h0 | unset | 214 | 251.6 | 38.33 (18.09 + 20.24) | 469 | 1350 | 94.6 |
+| p26_h1 | 252 | 199 | 238.6 | 36.32 (15.14 + 21.18) | 28 (+ 10.8 chip_splat) | 1350 | 70.8 |
+| p26_h0b | unset | 198 | 236.0 | 35.93 (17.51 + 18.42) | 440 | 1343 | 89.2 |
+
+- No gain: the on arm sits on the closing base arm, and the two base arms differ by 16 s.
+- The on arm did not finish. The launcher's 40 GB memory guard stopped it after the E-step, before the iteration's
+  files were written, so it has no pose rows to compare. It started with 290 GB available; the base arms fit in that.
+- The two base arms agree in every column: 0 of 105,247 rows differ.
+- The whole window is slow against the page-groups window (E 128 s for the same shape). The host has 64 cores and
+  another project ran about 27 threads on it throughout (load1 27 before the first arm). Read the arms against each
+  other only.
+- Rank CPU is not what the threads wait on at this shape. One follower's `storeWeightedSums` took 559 cpu-s inside
+  23,633 thread-seconds of wall in the base arm; with the splat on the chip it took 109 cpu-s inside 22,090.
+
+Raw lines: `h_status.txt`.
