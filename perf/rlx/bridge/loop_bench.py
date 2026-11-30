@@ -5,6 +5,8 @@
 # Prints particles per second, the chips' busy share and where the threads waited.
 # usage: loop_bench.py threads chips seconds [think_ms] [coarse_ms] [fine_ms]
 # LOCK_MS=<ms>: each call also holds the interpreter lock that long (pure Python), half before and half after the batch.
+# BURN_MS=<ms>: each particle also burns that much CPU outside the lock (RELION's own work), so the cores are contended.
+import hashlib
 import json
 import os
 import queue
@@ -26,6 +28,13 @@ J, K, SECS = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
 THINK, T_C, T_F = (float(sys.argv[i]) / 1e3 if len(sys.argv) > i else d for i, d in ((4, 0.02), (5, 0.077), (6, 0.090)))
 relion._BACKEND, relion._RESIDENT = "ttnn", True
 LOCK = float(os.environ.get("LOCK_MS", "0")) / 2e3
+BURN, _junk = float(os.environ.get("BURN_MS", "0")) / 1e3, bytes(1 << 18)
+
+
+def burn():
+    t = time.thread_time()
+    while time.thread_time() - t < BURN:
+        hashlib.sha256(_junk)                   # releases the lock
 
 
 def hold():
@@ -95,6 +104,7 @@ def worker(i):
     idx, val = np.zeros(4608 * 21, np.uint64), np.zeros(4608 * 21, np.float32)
     while not stop:
         time.sleep(THINK)                       # RELION's own work on the particle, outside the interpreter
+        burn()
         hold()
         relion.diff2_coarse_cand(mdl, eul_c, txc[0], txc[1], ic[0], ic[1], wc, lo, lt, idx, val, *geom_c, 4608, 21, 420)
         hold()

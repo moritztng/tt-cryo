@@ -1326,6 +1326,10 @@ _YIELD = float(os.environ.get("TT_RELION_YIELD_MS", "250")) / 1e3       # 0 = of
 # server starts it the moment it has answered that one and no thread has to be woken in between. A batch that is not
 # full still waits for an idle chip, so batches are no smaller than without it. Set 0 to turn off.
 _STAGE = os.environ.get("TT_RELION_STAGE", "1") not in ("", "0")
+# TT_RELION_STAGE_DUE=1: a batch that has waited out TT_RELION_BATCH_WAIT_MS is staged like a full one, so its leader
+# stacks and writes it while the chip still runs the batch before it. Off: it waits for an idle chip, which then
+# idles through the leader's work (33 ms a batch in the 8-chip arm y03_y250 against 69 ms of chip time).
+_STAGE_DUE = os.environ.get("TT_RELION_STAGE_DUE", "") not in ("", "0")
 _staging = [0]                      # leaders between a chip reserved and their batch sent to it
 # Thread-seconds this rank's threads waited in the bridge, by where: stand (stood back for a leader), queue (queued
 # until its batch was cut), chip (a leader with its batch collected, until a chip took it), wake (result in, thread
@@ -1509,19 +1513,19 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                             _done(_server())        # starts the rank's servers
                         finally:
                             _gcv.acquire()
-                    s = _idle(_take(g["q"])[1])
+                    s = _idle(_STAGE_DUE or _take(g["q"])[1])
                     waited, graces = False, 0
                     while s is None:
                         waited = True
                         _gcv.wait(0.05)
-                        s = _idle(_take(g["q"])[1])
+                        s = _idle(_STAGE_DUE or _take(g["q"])[1])
                         if (s is not None and waited and graces < 3 and not _take(g["q"])[1]
                                 and len(g["q"]) < max(2, _BATCH // 4)):
                             graces += 1
                             grace = time.time() + min(_BATCH_WAIT, 0.025)
                             while not _take(g["q"])[1] and time.time() < grace:
                                 _gcv.wait(grace - time.time())
-                            s = _idle(_take(g["q"])[1])
+                            s = _idle(_STAGE_DUE or _take(g["q"])[1])
                     _reserve(s)
                     _tl.reserved = s
                     if _YIELD > 0:
