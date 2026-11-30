@@ -26,3 +26,9 @@ arm() { local tag=$1 every=$2 max=$3 extra=$4 chips=$5 it=$6
   done; sleep 20   # another row's arm takes the chips next
   say "$tag arm rc=$rc tries $try peer lines: same $(grep -c 'TTPEER.*same' $I/runs/$tag/refine.log) DIFFERS $(grep -c 'TTPEER.*DIFFERS' $I/runs/$tag/refine.log) fallback $(grep -c 'TT_FATAL\|declined: \|TTBridge: .* raised' $I/runs/$tag/refine.log)"
   $PY $T/perf/rlx/iter/gaps.py $I/runs/$tag 2>&1 | tail -4 >> $S; }
+# keep TAG: the clock lines of an arm, its per-iteration half maps deleted. marm: arm, and the peak resident memory of its ranks.
+keep() { grep "TTIT" $I/runs/$1/refine.log > $I/runs/$1.ttit; rm -f $I/runs/$1/run_it???_half?_class001*.mrc; }
+marm() { local m=0 r; arm "$@" & local a=$!
+  while kill -0 $a 2>/dev/null; do
+    r=$(pgrep -f "^$B" | xargs -r ps -o rss= -p | awk '{s += $1} END {print int(s / 1048576)}'); [ "${r:-0}" -gt $m ] && m=$r; sleep 2
+  done; wait $a; say "$1 peak resident memory of the ranks $m GB"; }
