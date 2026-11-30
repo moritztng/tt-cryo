@@ -381,6 +381,11 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         big = free == 1 << 40
         assert programs == ([(1, 1)] if N == 1 else ([(6, 2), (1, 1)] if big else [(1, 2)] * 6 + [(1, 1)]) if shift
                             else [(k, 1) for k in ([6, 2, 1] if big else [2, 2, 2, 2, 1])])
+        if shift:   # TT_RELION_OVERLAP: the host operands made ahead give the same bits
+            pre = r.prep_own("k", xr, xi, w, x, y)
+            assert pre is not None and r.prep_own("other", xr, xi, w, x, y) is None
+            again = r.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y, pre)
+            assert all((u == v).all() for u, v in zip(got, again))
         e0, r0 = np.concatenate([[0], np.cumsum(on)]), np.concatenate([[0], np.cumsum(nt)])
         for i in range(N):
             pr, pi = proj(eul[e0[i]:e0[i + 1]].astype(np.float64), np.arange(P))

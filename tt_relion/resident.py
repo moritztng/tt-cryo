@@ -69,6 +69,9 @@ WIDE = os.environ.get("TT_RELION_PAGE_WIDE", "1") != "0"    # a program's page g
 # 1: the page build makes a translation's phase once for its re and im page (half the tiles through the phase ops), and
 # a chunk's pages are the re pages, the im pages, then g
 HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "0") not in ("", "0")
+# While the chip runs a phase the server would sleep (SYNC_SLEEP); with OVERLAP it first makes the host operands of the
+# request waiting behind this one (Resident.hook, set by the server), so that batch's host part is off the chip's time.
+OVERLAP = os.environ.get("TT_RELION_OVERLAP", "0") not in ("", "0")
 GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # page groups a direct program takes; 1 = one program per 16 translations
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
@@ -204,7 +207,8 @@ class Resident:
         self.c = dict(host_s=0.0, dev_s=0.0, proj_s=0.0, refdig_s=0.0, imgdig_s=0.0, prod_s=0.0, read_s=0.0,
                       px_oz_s=0.0, px_comb_s=0.0, pn_oz_s=0.0, pn_comb_s=0.0, p_asm_s=0.0,
                       rd_min_s=0.0, rd_thr_s=0.0, rd_scan_s=0.0, rd_cnt_s=0.0, rd_out_s=0.0, rd_dense_s=0.0, rd_post_s=0.0,
-                      batches=0, rows=0, rows_padded=0, slept_s=0.0, model_s=0.0)      # model_s: the table, once per model
+                      batches=0, rows=0, rows_padded=0, slept_s=0.0, model_s=0.0, ahead_s=0.0)  # model_s: the table, once per model
+        self.hook = None        # called while the chip runs (OVERLAP): makes the next request's host operands
         self.pred = {}          # (phase, shapes) -> its walls after the first run that the sleep predicts from
 
     def _mark(self, name, t0, key=None, per=1):
@@ -213,7 +217,13 @@ class Resident:
         orientations of a batch, a new number every time); the prediction is then the shortest time per unit."""
         if SYNC_SLEEP > 0 and key is not None:
             key = (name,) + tuple(key)
-            d = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per - time.time()
+            due = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per
+            d = due - time.time()
+            if d > 0.003 and self.hook is not None:
+                h0 = time.time()
+                self.hook()
+                self.c["ahead_s"] += time.time() - h0
+                d = due - time.time()
             if d > 0.003:
                 time.sleep(d)
                 self.c["slept_s"] += d
@@ -799,7 +809,29 @@ class Resident:
         A[at] = U
         return A, e, ea
 
-    def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0):
+    def _direct_operands(self, xr, xi, w):
+        """g, g re X, g im X as tiles [N, NC, 32, 96] (g = sqrt(w)): the host part of _d2_own_direct on chip pages."""
+        g = np.sqrt(w.astype(np.float64))
+        z = np.zeros((3, len(xr), self.NC * 1024), np.float32)
+        z[:, :, :self.P] = g, g * xr, g * xi
+        return _wide(z.reshape(3, len(xr), self.NC, 1024).transpose(1, 2, 0, 3))
+
+    def prep_own(self, pkey, xr, xi, w, x, y):
+        """_d2_own_direct's host operands for a later call on pixel set pkey, made now (OVERLAP), or None where that
+        call makes them itself (pixel set not on the chip yet, or no chip pages)."""
+        if not (OWN_DIRECT and SHIFT) or pkey not in self.pixsets or self.phase.get(pkey) is None:
+            return None
+        _, P, NC = self.pixsets[pkey]
+        if P != len(x):
+            return None
+        P0, NC0 = self.P, self.NC
+        self.P, self.NC = P, NC
+        try:
+            return self._direct_operands(xr, xi, w)
+        finally:
+            self.P, self.NC = P0, NC0
+
+    def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=None):
         """d2_own as one program for the whole batch: the core that projects an orientation also takes its squared
         differences.
 
@@ -811,12 +843,9 @@ class Resident:
         """
         N = len(xr)
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
-        g = np.sqrt(w.astype(np.float64))
         chip = SHIFT and self._turns_ok(x, y)   # the chip makes the translated pages (_direct_pages)
         if chip:
-            z = np.zeros((3, N, self.NC * 1024), np.float32)
-            z[:, :, :self.P] = g, g * xr, g * xi
-            G = _wide(z.reshape(3, N, self.NC, 1024).transpose(1, 2, 0, 3))             # g, g re X, g im X as tiles [N, NC, 32, 96]
+            G = self._direct_operands(xr, xi, w) if pre is None else pre
         else:
             A, G, _ = self._operands(xr, xi, g, tx, ty, pn, x, y, sel=np.arange(N))   # g S_t X [R, K], g [N, K]
             W = self.W
@@ -971,7 +1000,7 @@ class Resident:
             out.append((parts, (AA + X2 - parts) / 2, AA))
         return out
 
-    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y):
+    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y, pre=None):
         """Every particle against its own orientations: a list of float32 [T_i, on_i]. eul [sum(on), 9] in particle
         order, on [N] the particles' set sizes; xr, xi, w, tx, ty, pn as in d2.
 
@@ -988,7 +1017,7 @@ class Resident:
         e0 = np.concatenate([[0], np.cumsum(on)])
         assert (np.diff(pn) >= 0).all() and nt.min() > 0 and on.min() > 0
         if OWN_DIRECT:
-            return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0)
+            return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre)
         R1 = -(-int(nt.max()) // 32) * 32
         assert R1 <= RBLK, "more translations per particle than a row block holds"
         On = -(-int(on.max()) // 32) * 32

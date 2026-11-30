@@ -41,3 +41,23 @@ def test_segment_name_goes_when_the_server_attaches():
     del big
     os.unlink("/dev/shm/" + s.shm.name)         # this one never met a server
     s.shm.close()
+
+
+def test_stdin_peek_sees_the_next_line_without_taking_it():
+    """device_server._Stdin (TT_RELION_OVERLAP): peek returns the next whole line once it has arrived and never
+    waits; the iteration still yields every line once, in order."""
+    import os
+
+    from tt_relion.device_server import _Stdin
+    r, w = os.pipe()
+    s = _Stdin(r)
+    assert s.peek() is None
+    os.write(w, b'{"a": 1}\n{"b"')
+    assert s.peek() == '{"a": 1}'
+    it = iter(s)
+    assert next(it) == '{"a": 1}'
+    assert s.peek() is None             # half a line
+    os.write(w, b': 2}\n')
+    assert s.peek() == '{"b": 2}' and s.peek() == '{"b": 2}'
+    os.close(w)
+    assert list(it) == ['{"b": 2}']
