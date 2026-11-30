@@ -183,6 +183,7 @@ def oz_cut(X, ea, n, grp=2):
 
 
 KCDIR = kernel_dir("cand")
+CAND_SLICE = os.environ.get("TT_RELION_CAND_SLICE", "0") not in ("", "0")
 
 
 def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
@@ -233,9 +234,10 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
     ts = sub("rd_scan_s", ts)
     cnt = ttnn.to_torch(CNT).numpy().astype(np.int64)[:, 0]
     ts = sub("rd_cnt_s", ts)
-    if cnt.max() > cap:
+    m = int(cnt.max())
+    if m > cap:
         need = int(cap)
-        while need < int(cnt.max()):
+        while need < m:
             need <<= 1
         ttnn.deallocate(OUT); ttnn.deallocate(CNT)
         # Power-of-2 bucket caps kernel compiles to a handful; if the padded compaction buffer
@@ -243,8 +245,23 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
         if need > max_cap or 2 * ncores * need >= rows * cols:
             return None
         return cand_compact(D, thr, rows, cols, need, max_cap, sub)
-    o = ttnn.to_torch(OUT).numpy()              # only the filled part of each core's row is converted
-    idx = np.concatenate([o[j, 0:2 * cnt[j]:2] for j in range(ncores)]).astype(np.int64) & 0xffffffff
-    val = (np.concatenate([o[j, 1:2 * cnt[j]:2] for j in range(ncores)]).astype(np.int64) & 0xffffffff).astype(np.uint32).view(np.float32)
+    ttnn.deallocate(CNT)
+    if m == 0:
+        ttnn.deallocate(OUT)
+        sub("rd_out_s", ts)
+        return np.empty(0, np.int64), np.empty(0, np.float32)
+    w = -(-(2 * m) // 16) * 16
+    if CAND_SLICE and w < 2 * cap:
+        OUT_s = ttnn.slice(OUT, [0, 0], [ncores, w])
+        ttnn.deallocate(OUT)
+        o = ttnn.to_torch(OUT_s).numpy()
+        ttnn.deallocate(OUT_s)
+    else:
+        o = ttnn.to_torch(OUT).numpy()
+        ttnn.deallocate(OUT)
+    ou, of = o.view(np.uint32), o.view(np.float32)
+    nz = np.flatnonzero(cnt)
+    idx = np.concatenate([ou[j, 0:2 * cnt[j]:2] for j in nz]).astype(np.int64)
+    val = np.concatenate([of[j, 1:2 * cnt[j]:2] for j in nz])
     sub("rd_out_s", ts)
     return idx, val

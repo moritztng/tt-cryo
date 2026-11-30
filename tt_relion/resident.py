@@ -68,6 +68,8 @@ WIDE = os.environ.get("TT_RELION_PAGE_WIDE", "1") != "0"    # a program's page g
 # 1: the page build makes a translation's phase once for its re and im page (half the tiles through the phase ops), and
 # a chunk's pages are the re pages, the im pages, then g
 HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "1") not in ("", "0")
+# 1: HALF combine uses ttnn.addcmul (4 full-width ops instead of 6); opt-in until float64-gated on a chip
+PAGE_FMA = os.environ.get("TT_RELION_PAGE_FMA", "0") not in ("", "0")
 # While the chip runs a phase the server would sleep (SYNC_SLEEP); with OVERLAP it first makes the host operands of the
 # request waiting behind this one (Resident.hook, set by the server), so that batch's host part is off the chip's time.
 OVERLAP = os.environ.get("TT_RELION_OVERLAP", "1") not in ("", "0")
@@ -630,26 +632,44 @@ class Resident:
             cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
 
         def lin(ca, cb):                        # per page: a = 0 none, then each translation's twice; [n, 1, 1, 32 NA NG]
-            cols = np.zeros((2, n, 1, 1, NG, T if HALF else NA, 32), np.float32)    # HALF: once per translation
-            cols[0, :, 0, 0, :, not HALF:], cols[1, :, 0, 0, :, not HALF:] = (
-                np.repeat(v.reshape(n, NG, T), 1 if HALF else 2, 2)[..., None] for v in (ca, cb))
+            if HALF:
+                cols = np.empty((2, n, 1, 1, W, 32), np.float32)
+                cols[0, :, 0, 0] = ca.reshape(n, W, 1)
+                cols[1, :, 0, 0] = cb.reshape(n, W, 1)
+            else:
+                cols = np.zeros((2, n, 1, 1, NG, NA, 32), np.float32)
+                cols[0, :, 0, 0, :, 1:], cols[1, :, 0, 0, :, 1:] = (
+                    np.repeat(v.reshape(n, NG, T), 2, 2)[..., None] for v in (ca, cb))
             ta, tb = (ttnn.to_layout(self._put(v.reshape(n, 1, 1, W * 32), ttnn.ROW_MAJOR_LAYOUT), ttnn.TILE_LAYOUT)
                       for v in cols)
             px, py = ttnn.multiply(ta, t_x), ttnn.multiply(tb, t_y)
             r = ttnn.add(px, py)
             _free(ta, tb, px, py)
             return r
-        Gn = np.zeros((n,) + G.shape[1:], np.float32)
-        Gn[:len(ids)] = G[ids]
-        g, re, im = (Gn[..., 32 * k:32 * k + 32] for k in range(3))
+        if G.ndim == 5:
+            Gn = np.zeros((3, n) + G.shape[2:], np.float32)
+            Gn[:, :len(ids)] = G[:, ids]
+            g, re, im = Gn[0], Gn[1], Gn[2]
+        else:
+            Gn = np.zeros((n,) + G.shape[1:], np.float32)
+            Gn[:len(ids)] = G[ids]
+            g, re, im = (Gn[..., 32 * k:32 * k + 32] for k in range(3))
         if HALF:
             c, s = self._turn(cx.ravel(), cy.ravel(), lin)
             tre, tim = (_rep(self._put(v), W, 3) for v in (re, im))
-            cr, si = ttnn.multiply(c, tre), ttnn.multiply(s, tim)
-            ci, sr = ttnn.multiply(c, tim), ttnn.multiply(s, tre)
-            _free(c, s, tre, tim)
-            parts = ttnn.subtract(cr, si), ttnn.add(ci, sr), self._put(g)
-            _free(cr, si, ci, sr)
+            if PAGE_FMA:
+                cr, ci = ttnn.multiply(c, tre), ttnn.multiply(c, tim)
+                _free(c)
+                re_p = ttnn.addcmul(cr, s, tim, value=-1.0)
+                im_p = ttnn.addcmul(ci, s, tre, value=1.0)
+                _free(s, tre, tim, cr, ci)
+                parts = re_p, im_p, self._put(g)
+            else:
+                cr, si = ttnn.multiply(c, tre), ttnn.multiply(s, tim)
+                ci, sr = ttnn.multiply(c, tim), ttnn.multiply(s, tre)
+                _free(c, s, tre, tim)
+                parts = ttnn.subtract(cr, si), ttnn.add(ci, sr), self._put(g)
+                _free(cr, si, ci, sr)
             t = ttnn.concat(list(parts), dim=3)
             _free(*parts)
             if zero:
@@ -861,11 +881,11 @@ class Resident:
         return A, e, ea
 
     def _direct_operands(self, xr, xi, w):
-        """g, g re X, g im X as tiles [N, NC, 32, 96] (g = sqrt(w)): the host part of _d2_own_direct on chip pages."""
+        """g, g re X, g im X as contiguous tiles [3, N, NC, 32, 32] (g = sqrt(w)): the host part of _d2_own_direct on chip pages."""
         g = np.sqrt(w.astype(np.float64))
         z = np.zeros((3, len(xr), self.NC * 1024), np.float32)
         z[:, :, :self.P] = g, g * xr, g * xi
-        return _wide(z.reshape(3, len(xr), self.NC, 1024).transpose(1, 2, 0, 3))
+        return z.reshape(3, len(xr), self.NC, 1024)[..., _FACE]
 
     def prep_own(self, pkey, xr, xi, w, x, y):
         """_d2_own_direct's host operands for a later call on pixel set pkey, made now (OVERLAP), or None where that
