@@ -298,3 +298,39 @@ idle a batch) and the host load costs the most: those five iterations take 1,175
 Host memory: 399 GB available at the start, 83 GB at the lowest. In the final iteration the 9 ranks hold 284 GB
 (up to 37 GB each) and the 32 chip servers 86 GB (12 GB at the start of the job, 46 GB before the 0.234 deg
 iterations). The job does not fit in 300 GB as it is. Raw lines: `full9_status.txt`.
+
+## Read-threads window: image reads by the particle threads on 32 chips (07:50Z to 08:00Z, 30 Nov)
+
+Ten one-iteration arms, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, `TT_RELION_NATIVE=1`, tree `404f862e`, one
+binary in every arm: rlx-global2's `relion_refine_mpi_xr` (its `1bae4c3b`). Off is `TT_RELION_READ_THREADS=0`
+(RELION reads a job's images on one thread before the job's threads start), on is the default of that binary. The
+binary also hands out shrinking jobs (rlx-global2 `dd0859bb`) in every arm. The first arm of each shape is a warm-up.
+
+| shape | arm | read-threads | RELION E s | E-step span s | chip-ms a particle (busy + idle) | busy share | whole-rank gaps chip-s (count) | tail chip-s | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|---|---|---|
+| it004 | r04_w | on | 38 | 33.1 | 10.08 (7.18 + 2.91) | 0.71 | | | 1337 | 94 |
+| it004 | r04_0 | off | 40 | 33.4 | 10.18 (6.68 + 3.50) | 0.66 | 147 (26) | 57 | 1337 | 156 |
+| it004 | r04_1 | on | 36 | 30.4 + 0.9 | | 0.79 | 0 (0) | 54 | 1337 | 207 |
+| it004 | r04_1b | on | 36 | 30.3 | 9.24 (7.20 + 2.05) | 0.78 | 0 (0) | 56 | 1337 | 227 |
+| it004 | r04_0b | off | 39 | 31.5 | 9.61 (6.65 + 2.96) | 0.69 | 141 (26) | 36 | 1337 | 126 |
+| it018 | r18_w | on | 40 | 34.1 | 10.41 (6.75 + 3.65) | 0.65 | | | 1337 | 123 |
+| it018 | r18_0 | off | 43 | 36.5 | 11.11 (6.20 + 4.91) | 0.56 | 155 (32) | 45 | 1343 | 252 |
+| it018 | r18_1 | on | 41 | 34.0 | 10.36 (6.87 + 3.49) | 0.66 | 4 (3) | 8 | 1343 | 165 |
+| it018 | r18_1b | on | 41 | 35.1 | 10.68 (6.75 + 3.93) | 0.63 | 15 (10) | 21 | 1343 | 274 |
+| it018 | r18_0b | off | 43 | 36.6 | 11.15 (6.09 + 5.06) | 0.55 | 193 (35) | 11 | 1343 | 251 |
+
+- Read-threads: the E-step span drops 33.4 / 31.5 s off to 30.4 / 30.3 s on at it004 (0.94x) and 36.5 / 36.6 to
+  34.0 / 35.1 s at it018 (0.95x); RELION's own E wall 40 / 39 to 36 / 36 s and 43 / 43 to 41 / 41 s. The gaps in which
+  all four chips of a rank wait for the next job's images (26 to 35 of them, 141 to 193 chip-s) go to 0 to 15 chip-s.
+- Poses: 0 of 105,247 rows differ in Rot, Tilt, Psi and both origins in every off / on pair (r04_0 / r04_1,
+  r04_0b / r04_1b, r18_0 / r18_1, r18_0b / r18_1b). The two off arms differ from each other in the same few rows of
+  the other columns as an off / on pair does (1 to 2 rows by 1 significant sample at it004, 222 to 224 rows of
+  `_rlnMaxValueProbDistribution` by at most 4.7e-4 at it018).
+- Shrinking jobs: r04_0 against the page-wide window's on arms p04_1 / p04_1b (RELION's jobs, another binary): 0 of
+  105,247 pose rows; the idle chip time after a rank's last job is 36 to 57 chip-s against 155 to 176.
+- AICLK was 1337 MHz or more in every arm, sampled during the arm. The host was loaded by the arms themselves and by
+  other rows (load1 median 94 to 274), so read the arms against each other. Against the page-wide window (it004 span
+  43.8 to 44.0 s on another binary) the spans do not compare.
+- The chip-ms cell of r04_1 is empty because `ttsplit.py` stopped on a line of its log (fixed in `cb00cce5`).
+- Both ride the next job after full10: tree `a00196b2` (`404f862e` + rlx-global2 `cb00cce5`), binary relion-xr
+  (relion-xp's patch series built with `POOL_EVEN=1 READ_THREADS=1`).
