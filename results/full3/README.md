@@ -492,3 +492,43 @@ Against full11, it004-it013 runs 0.93x and it014-it017 0.96x; the 0.234 deg and 
 (583 / 329 against 547 / 324), and the second 0.234 deg iteration costs 199 s against 137-139 for its neighbours.
 RELION's E-step timers sum to 1,819 s over 28 iterations, M 10 s. The last five iterations are 912 s of 2,006 with
 the chips busy 0.57-0.66 of their span. Raw lines: `full12_status.txt`.
+
+## Ninth full job, full13: 2,043 s (17:15Z to 17:49Z, 30 Nov)
+
+full12 plus rlx-late's fused chip weighted average (`TT_RELION_WAVG_FUSED=252`, tree `d9da0896`, build relion-xs,
+otherwise full12's command line). This lever moved 5 of 105,247 pose rows by one sampling step on 32 chips, so it
+was graded on the whole job against full12. One mpirun, rc=0, 34:03.07 = 2,043 s, 29 iterations, unbroken. Against
+full12 (2,006 s, 28 iterations) that is 1.02x. RELION's own convergence rule ran three 0.9375 deg psi-step
+iterations where full12 ran two; that extra iteration costs about 80 s.
+
+Host: load1 20.3 before the start, 412 GB available. Everything that is not RELION or a chip server used at most 2.5
+cores in the samples taken during the job (60 s apart). load1 20 to 320. Lowest MemAvailable 113 GB, peak RSS sum
+360 GB.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -139.066; full map FSC worst shell 0.9975 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.495 / 0.491. PASS, the same masked resolution and worst shell
+as full12.
+
+AICLK: 1,862 rows over 32 chips at 1 Hz. All 32 are up from 55 s. From 60 s after that to 3 s before the end the
+minimum is 1337 MHz, the median 1350, and no sample is under 1200 MHz.
+
+Optimiser file times (s):
+
+| phase | full11 | full12 | full13 |
+|---|---|---|---|
+| it001 | 45 | 45 | 46 |
+| it002 | 108 | 102 | 102 |
+| it003 | 31 | 27 | 31 |
+| it004-it013 | 321 | 299 | 312 |
+| it014-it017 | 285 | 275 | 280 |
+| it018 to the last one before 0.234 deg | 473 (eight) | 339 (six) | 434 (seven) |
+| first 0.234 deg iteration starts at | 1,263 | 1,087 | 1,205 |
+| 0.234 deg iterations | 547 (four) | 583 (four: 108 / 199 / 139 / 137) | 548 (four: 93 / 196 / 135 / 125) |
+| final iteration | 324 | 329 | 284 |
+| wall | 2,134 | 2,006 | 2,043 |
+
+The fused average pays where it applies: the final iteration runs 0.86x of full12 and the four 0.234 deg iterations
+0.94x, about 80 s together. The extra 0.9375 deg iteration takes that back, and the phases before it run 1-4 % slower
+than full12 (37 s by it023), within what full10 to full12 vary run to run. Chips are busy 48,707 chip-s over a
+1,972 s span (0.772) against full12's 42,805 (0.692): the average now runs on the chip. Raw lines:
+`full13_status.txt`.
