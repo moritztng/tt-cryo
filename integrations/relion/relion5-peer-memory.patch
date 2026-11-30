@@ -1,3 +1,72 @@
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -261,7 +261,7 @@
+ 	stream->syclMemset(d_mdlWeight, 0, mdlXYZ * sizeof(XFLOAT));
+ 	stream->waitAll();
+ #else
+-	memset(d_mdlReal, 0, 3 * mdlXYZ * sizeof(XFLOAT));
++	zeroFill(d_mdlReal, 3 * mdlXYZ * sizeof(XFLOAT)); // on the big-array threads, with its first-touch faults
+ #endif
+ 
+     voxelCount = mdlXYZ;
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -26,7 +26,9 @@
+ 
+ #include "src/backprojector.h"
+ 
+-#ifdef TIMING
++// rlx-iter2: reconstruct()'s own timer is kept in every build and printed only when its caller asks (TT_RELION_RECON_TIMES on rank 1).
++#define TT_RECON_TIMER 1
++#if defined(TIMING) || TT_RECON_TIMER
+ 	#define RCTIC(timer,label) (timer.tic(label))
+     #define RCTOC(timer,label) (timer.toc(label))
+ #else
+@@ -1386,7 +1388,7 @@
+                                 bool printTimes,
+                                 Image<RFLOAT>* weight_out)
+ {
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+ 	Timer ReconTimer;
+ 	int ReconS_1 = ReconTimer.setNew(" RcS1_Init ");
+ 	int ReconS_2 = ReconTimer.setNew(" RcS2_Shape&Noise ");
+@@ -1808,7 +1810,7 @@
+ 
+ 	RCTOC(ReconTimer,ReconS_23);
+ 
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+ 	if(printTimes)
+ 		ReconTimer.printTimes(true);
+ #endif
+@@ -2530,7 +2532,7 @@
+ void BackProjector::windowToOridimRealSpace(FourierTransformer &transformer, MultidimArray<RFLOAT> &Mout, bool printTimes)
+ {
+ 
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+ 	Timer OriDimTimer;
+ 	int OriDim1  = OriDimTimer.setNew(" OrD1_getFourier ");
+ 	int OriDim2  = OriDimTimer.setNew(" OrD2_windowFFT ");
+@@ -2607,7 +2609,7 @@
+ 	transformer.setReal(Mout);
+ 	RCTOC(OriDimTimer,OriDim4);
+ 	RCTIC(OriDimTimer,OriDim5);
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+ 	if(printTimes)
+ 		std::cout << std::endl << "FFTrealDims = (" << transformer.fReal->xdim << " , " << transformer.fReal->ydim << " , " << transformer.fReal->zdim << " ) " << std::endl;
+ #endif
+@@ -2665,7 +2667,7 @@
+ 	tt.write("windoworidim_Fnew.spi");
+ #endif
+ 
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+     if(printTimes)
+     	OriDimTimer.printTimes(true);
+ #endif
 --- a/src/ml_model.cpp
 +++ b/src/ml_model.cpp
 @@ -1505,10 +1505,10 @@
@@ -123,7 +192,17 @@
  	// To save memory, the model itself will be cleared after packing.
 --- a/src/ml_optimiser.cpp
 +++ b/src/ml_optimiser.cpp
-@@ -3979,7 +3979,7 @@
+@@ -3685,7 +3685,8 @@
+ 
+             std::complex<XFLOAT> *pData = mdlClassComplex[iclass];
+ 
+-            // Copy results into complex number array
++            // Copy results into complex number array (elementwise, on the big-array threads)
++            PARALLEL_IF_BIG(mdlXYZ)
+             for (size_t i = 0; i < mdlXYZ; i ++)
+             {
+                 std::complex<XFLOAT> arrayval(
+@@ -3979,7 +3980,7 @@
  }
  
  
@@ -132,7 +211,7 @@
  {
  #ifdef DEBUG
      std::cerr << "Entering expectationSetup" << std::endl;
-@@ -3994,7 +3994,7 @@
+@@ -3994,7 +3995,7 @@
  
      // Initialise Projectors and fill vector with power_spectra for all classes
      MultidimArray<RFLOAT> *my_fourier_mask = (XSIZE(helical_fourier_mask) > 0) ? &helical_fourier_mask : NULL;
@@ -163,7 +242,17 @@
  #include "src/ml_optimiser.h"
  #ifdef _CUDA_ENABLED
  	#include "src/acc/cuda/cuda_ml_optimiser.h"
-@@ -998,6 +999,126 @@
+@@ -48,6 +49,9 @@
+ 	fprintf(stderr, "TTIT %d %d %s %.3f\n", rank, iter, phase, tv.tv_sec + 1e-6 * tv.tv_usec);
+ }
+ #define TTIT(phase) ttit(node->rank, iter, phase)
++// "TTJ <rank> <iteration> <first> <last> <in s> <out s>" per job of a follower (same switch): when the job was in hand and when
++// expectationSomeParticles returned. With the TTC batch lines it splits a rank's idle chips into hand-out, drain and in-job.
++static double ttnow() { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec + 1e-6 * tv.tv_usec; }
+ 
+ //#define PRINT_GPU_MEM_INFO
+ //#define DEBUG
+@@ -998,6 +1002,126 @@
  #endif
  }
  
@@ -290,7 +379,7 @@
  void MlOptimiserMpi::expectation()
  {
  #ifdef TIMING
-@@ -1030,12 +1151,38 @@
+@@ -1030,12 +1154,38 @@
  #endif
  	if (!node->isLeader())
  	{
@@ -330,7 +419,40 @@
  #endif
  	}
  
-@@ -1868,12 +2015,14 @@
+@@ -1331,7 +1481,8 @@
+ 
+ 			std::complex<XFLOAT> *pData = mdlClassComplex[iclass];
+ 
+-			// Copy results into complex number array
++			// Copy results into complex number array (elementwise, on the big-array threads)
++			PARALLEL_IF_BIG(mdlXYZ)
+ 			for (size_t i = 0; i < mdlXYZ; i ++)
+ 			{
+ 				std::complex<XFLOAT> arrayval(
+@@ -1690,7 +1841,13 @@
+ 					timer.toc(TIMING_MPISLAVEWAIT2);
+ 					timer.tic(TIMING_MPISLAVEWORK);
+ #endif
+-					expectationSomeParticles(JOB_FIRST, JOB_LAST);
++					{ static int marked = -1; if (marked != iter) { marked = iter; TTIT("j_first"); } } // first job in hand
++					{
++						static const bool ttj = getenv("TT_RELION_ITER_CLOCK") != NULL;
++						const double tj = ttj ? ttnow() : 0.;
++						expectationSomeParticles(JOB_FIRST, JOB_LAST);
++						if (ttj) fprintf(stderr, "TTJ %d %d %ld %ld %.3f %.3f\n", node->rank, iter, (long)JOB_FIRST, (long)JOB_LAST, tj, ttnow());
++					}
+ #ifdef TIMING
+ 					timer.toc(TIMING_MPISLAVEWORK);
+ 					timer.tic(TIMING_MPISLAVEWAIT3);
+@@ -1859,6 +2016,7 @@
+ 
+ 					b->backprojectors[j].getMdlDataPtrs(reals, imags, weights);
+ 
++					PARALLEL_IF_BIG(s)
+ 					for (unsigned long n = 0; n < s; n++)
+ 					{
+ 						wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[3 * n];
+@@ -1868,12 +2026,14 @@
  
  					b->backprojectors[j].clear();
  				}
@@ -345,7 +467,7 @@
  
  				// Now clean up
  				unsigned nr_classes = mymodel.nr_classes;
-@@ -2063,8 +2212,9 @@
+@@ -2063,8 +2223,9 @@
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -357,7 +479,7 @@
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2076,7 +2226,13 @@
+@@ -2076,7 +2237,13 @@
   #endif
  
  			Mpack.clear();
@@ -372,7 +494,7 @@
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
-@@ -2270,28 +2426,38 @@
+@@ -2270,28 +2437,38 @@
  	// The leader does not have a wsum_model!
  	if (!node->isLeader())
  	{
@@ -416,7 +538,16 @@
  	}
  #else
  	int piece = 0;
-@@ -3891,6 +4057,9 @@
+@@ -2496,7 +2673,7 @@
+ 										mymodel.tau2_fudge_factor,
+ 										wsum_model.pdf_class[iclass],
+ 										minres_map,
+-										false);
++										getenv("TT_RELION_RECON_TIMES") != NULL); // rlx-iter2: RELION's own reconstruction timer on rank 1
+ 							}
+ 						}
+ 					}
+@@ -3891,6 +4068,9 @@
  
  		// Nobody can start the next iteration until everyone has finished
  		TTIT("top");
