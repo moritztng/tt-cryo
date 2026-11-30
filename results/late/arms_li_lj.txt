@@ -1,0 +1,32 @@
+Chip back-projection, per-translation form (0db76d5c + 2b6e1a41, binary relion-xh), 2026-11-30
+
+One-chip gate lc7 (splat_chip_bench.py, chip 20, 00:16Z-00:18Z, AICLK min 1350 MHz, load1 49-55):
+  chip batch: 120 particles, 2,040 orientations, 840 images, 53.6M pixels a batch, 120 cores, 3,160 cubes
+    words_differ 0 of 444,375,000 against the host build
+    kernel 0.936 s a batch = 7.8 chip-ms a particle (old form 5.62), upload 0.136 s = 1.13 chip-ms (old form 7.01)
+  chip read: 0 bits differ of 210,101,580 sums, 2.97 s
+
+Through RELION, it026 (size 258), chips 18-23, K=3, 3 ranks, --j 288, TT_RELION_WAVG=252, 00:23Z-00:33Z
+  li0 TT_RELION_SPLAT_CHIP unset, li1 =100, same binary and tree
+                              li0        li1
+  E wall (estep 1)            75.4 s     98.9 s
+  chip busy share (d2 only)   0.684      0.510
+  idle ms a batch             147        320
+  rank backproject cpu        20.1       1.17    cpu-ms a particle (two ranks, 6,400 particles each)
+  rank storeWeightedSums cpu  23.4       4.22
+  rank oneParticle cpu        32.9       13.0
+  server "splat" op           -          1.595 s a batch, 99 batches, 157.9 s = 12.0 chip-ms a particle
+  server "splat_read"         -          3.04 s a chip, once
+  AICLK min, under 1200       1350, 0 of 486    1350, 0 of 684
+  load1 at arm end            54         20
+  li1 vs li0: 0 of 13,156 rows differ in Rot / Tilt / Psi / OriginX / OriginY / MaxValueProb / LogLikeli / NrSignificant
+  half maps 1 - corr 2.79e-12 / 7.24e-13
+
+Reading: the rank's back-projection is gone (20.1 -> 1.17 cpu-ms a particle, oneParticle 32.9 -> 13.0) and the
+result is unchanged, but six chips are chip-bound: the splat op holds a chip 12.0 ms a particle (7.8 kernel, 1.1
+upload, ~3 server host under load) on top of 23.0 ms of d2 passes, so E is 23.5 s longer. On 32 chips with 9 ranks
+the base is host-bound with chips idle 49 %, so the same op there trades 25 host cpu-ms for 12 chip-ms a particle;
+by this arithmetic 32 chips turn chip-bound near 34 busy chip-ms a particle = ~110 s against 120 s today.
+The kernel time is the term to cut.
+
+it004 (size 152), lj0 (unset): E 25.7 s, busy share 0.924, AICLK min 1343. lj1 (=100) waits behind the 32-chip windows.
