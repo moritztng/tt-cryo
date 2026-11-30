@@ -61,6 +61,7 @@ OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
 # form (TT_RELION_CHIP_SHIFT=0) builds every row in float64 and uploads all of them: 84 MB for a fine batch of
 # 21 particles, 250 ms of a busy host per batch against 18 ms on the chip.
 SHIFT = os.environ.get("TT_RELION_CHIP_SHIFT", "1") not in ("", "0")
+WIDE = os.environ.get("TT_RELION_PAGE_WIDE", "1") != "0"    # a program's page groups are one tensor, made in one build
 GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # page groups a direct program takes; 1 = one program per 16 translations
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
@@ -553,7 +554,7 @@ class Resident:
         _free(cu, sv)
         return A
 
-    def _direct_pages(self, G, n, ids, r0, s0, tx, ty, x, y):
+    def _direct_pages(self, G, n, ids, r0, s0, tx, ty, x, y, NG=1):
         """proj_rot's image pages of particles ids at translations s0 .. s0 + T_MAX, made on the chip: no translated
         row passes through the host. G [N, NC, 32, 96] = g, g re X, g im X per chunk as three tiles (_wide).
 
@@ -562,22 +563,24 @@ class Resident:
         re, im of each translation: cos(th) (g re X, g im X) + sin(th) (-g im X, g re X) as in _shift. The shape is
         the same for every program of a pixel set and n (the caller rounds the particles up): a new shape costs
         every op here a program, 0.8 s together. Translations and particles past the real ones get th = 0 and
-        g = 0, pages nobody reads."""
+        g = 0, pages nobody reads. NG > 1: the next groups of T_MAX translations follow in the same tensor,
+        [n, NC, 32, 32 NA NG], so a program's groups cost one build (15 ops whatever the size)."""
         T, NA, NC = T_MAX, 2 * T_MAX + 1, self.NC
-        if self.pkey not in self.pages:
+        if (self.pkey, NG) not in self.pages:
             xy = np.zeros((2, NC * 1024), np.float32)
             xy[0, :self.P], xy[1, :self.P] = x, y
-            self.pages[self.pkey] = [self._put(_wide(np.repeat(v.reshape(1, NC, 1, 1024), NA, 2))) for v in xy]
-        t_x, t_y = self.pages[self.pkey]
-        cx, cy = np.zeros((2, n, T))
+            self.pages[self.pkey, NG] = [self._put(_wide(np.repeat(v.reshape(1, NC, 1, 1024), NA * NG, 2))) for v in xy]
+        t_x, t_y = self.pages[self.pkey, NG]
+        cx, cy = np.zeros((2, n, NG * T))
         for j, i in enumerate(ids):
-            k = max(min(int(r0[i + 1] - r0[i]) - s0, T), 0)
+            k = max(min(int(r0[i + 1] - r0[i]) - s0, NG * T), 0)
             cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
 
-        def lin(ca, cb):                        # per page: a = 0 none, then each translation's twice; [n, 1, 1, 32 NA]
-            cols = np.zeros((2, n, 1, 1, NA, 32), np.float32)
-            cols[0, :, 0, 0, 1:], cols[1, :, 0, 0, 1:] = (np.repeat(v.reshape(n, T), 2, 1)[:, :, None] for v in (ca, cb))
-            ta, tb = (ttnn.to_layout(self._put(v.reshape(n, 1, 1, NA * 32), ttnn.ROW_MAJOR_LAYOUT), ttnn.TILE_LAYOUT)
+        def lin(ca, cb):                        # per page: a = 0 none, then each translation's twice; [n, 1, 1, 32 NA NG]
+            cols = np.zeros((2, n, 1, 1, NG, NA, 32), np.float32)
+            cols[0, :, 0, 0, :, 1:], cols[1, :, 0, 0, :, 1:] = (np.repeat(v.reshape(n, NG, T), 2, 2)[..., None]
+                                                                for v in (ca, cb))
+            ta, tb = (ttnn.to_layout(self._put(v.reshape(n, 1, 1, NG * NA * 32), ttnn.ROW_MAJOR_LAYOUT), ttnn.TILE_LAYOUT)
                       for v in cols)
             px, py = ttnn.multiply(ta, t_x), ttnn.multiply(tb, t_y)
             r = ttnn.add(px, py)
@@ -587,11 +590,11 @@ class Resident:
         Gn[:len(ids)] = G[ids]
         g, re, im = (Gn[..., 32 * k:32 * k + 32] for k in range(3))
 
-        def pages(head, pair):                  # head, then the pair T times
+        def pages(head, pair):                  # head, then the pair T times; all of that NG times
             parts = self._put(head), _rep(self._put(np.concatenate(pair, 3)), T, 3)
             t = ttnn.concat(list(parts), dim=3)
             _free(*parts)
-            return t
+            return _rep(t, NG, 3)
         return self._turn_rows(cx.ravel(), cy.ravel(), lin, pages(g, (re, im)), pages(np.zeros_like(g), (-im, re)))
 
     def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None):
@@ -793,10 +796,11 @@ class Resident:
                 t0 = self._mark("host_s", t0)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
                 n = min(-(-len(ids) // 8) * 8, qmax)
-                t_img = ([self._direct_pages(G, n, ids, r0, s0 + g * T_MAX, tx, ty, x, y) for g in range(NG)] if chip
+                t_img = ([self._direct_pages(G, n, ids, r0, s0, tx, ty, x, y, NG)] if chip and WIDE else
+                         [self._direct_pages(G, n, ids, r0, s0 + g * T_MAX, tx, ty, x, y) for g in range(NG)] if chip
                          else [self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)])
                 t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
-                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD))
+                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG)
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC), len(oi))
                 if OWN_FOLD:
                     u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), NG, 64) & 0xffffffff
