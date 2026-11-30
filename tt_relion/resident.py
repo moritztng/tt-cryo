@@ -819,15 +819,26 @@ class Resident:
                     ttnn.deallocate(t)
                 if prior is not None:           # the orientation prior belongs to the column: one more TwoSum here
                     Op = int(sh.shape[1])
-                    ph = np.full(Op, FARP, np.float32)
-                    ph[:r["O"]] = plo[oo:oo + r["O"]]
-                    pl = np.zeros(Op, np.float32)
-                    pl[:r["O"]] = plo[oo:oo + r["O"]] - ph[:r["O"]].astype(np.float64)
-                    t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
-                    sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
-                    lo = ttnn.add(ttnn.add(lo, sp), t_pl)
-                    for t in (t_ph, t_pl):
-                        ttnn.deallocate(t)
+                    p_chunk = plo[oo:oo + r["O"]]
+                    if r["O"] < Op or p_chunk.any():
+                        if ref_key is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
+                            t_ph, t_pl = r["_tph"], r["_tpl"]
+                        else:
+                            ph = np.full(Op, FARP, np.float32)
+                            ph[:r["O"]] = p_chunk
+                            pl = np.zeros(Op, np.float32)
+                            pl[:r["O"]] = p_chunk - ph[:r["O"]].astype(np.float64)
+                            t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
+                            if ref_key is not None:
+                                for old_k in ("_tph", "_tpl"):
+                                    if old_k in r:
+                                        ttnn.deallocate(r[old_k])
+                                r["_p"], r["_tph"], r["_tpl"] = p_chunk.copy(), t_ph, t_pl
+                        sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
+                        lo = ttnn.add(ttnn.add(lo, sp), t_pl)
+                        if ref_key is None:
+                            for t in (t_ph, t_pl):
+                                ttnn.deallocate(t)
                 sh, lo = _rep(sh, rows // nb), _rep(lo, rows // nb)
                 dh, de = tsum(sh, ttnn.neg(Ch))
                 D = ttnn.add(dh, ttnn.subtract(ttnn.add(de, lo), Cl))
