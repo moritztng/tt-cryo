@@ -44,7 +44,7 @@ def test_join_gathers(monkeypatch):
             calls.append(len(items))
             return np.stack([np.full((3, shells), float(it[6].sum())) for it in items])
 
-    monkeypatch.setattr(relion, "_server", lambda: Fake())
+    monkeypatch.setattr(relion, "_server", lambda own: Fake())
     monkeypatch.setattr(relion, "_done", lambda s: None)
     monkeypatch.setattr(relion, "_WAVG_BATCH", 8)
     monkeypatch.setattr(relion, "_WAVG_WAIT", 0.2)
@@ -70,7 +70,7 @@ def test_join_gathers(monkeypatch):
 def test_join_error_reaches_every_waiter(monkeypatch):
     from tt_relion import relion
 
-    def boom():
+    def boom(own):
         raise RuntimeError("no chip")
 
     monkeypatch.setattr(relion, "_server", boom)

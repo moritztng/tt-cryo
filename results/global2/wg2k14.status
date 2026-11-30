@@ -1,0 +1,132 @@
+2026-11-30T00:23:11Z wg2k14.arms armed cores 48-63 tree src.40cab603 load1 37.12
+2026-11-30T00:24:39Z k13_k1 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=~/rlx-full2/relion-xc/build/bin/relion_refine_mpi,TT_RELION_K_PACK=1 MemAvailable 367 GB load1 51.11
+2026-11-30T00:26:06Z k13_k1 rc=1 wall 1:27.16 stop_star=yes aiclk samples 600 under1200 0 min 1337 cores_busy 0.62 load1 58.52
+it014 E      29 s  M      1 s
+it015 E      30 s  M      0 s
+iterations 2  E 59 s  M 1 s
+P 285 coarse: batches 618 particles/batch 21.3 rows/batch 447 tile_fill 0.87 O 36864 s/batch 0.204 total_s 126.2 particles/s/chip-busy 104.3
+P 1021 coarse: batches 693 particles/batch 20.6 rows/batch 433 tile_fill 0.85 O 31579 s/batch 0.307 total_s 212.6 particles/s/chip-busy 67.3
+P 9922 fine: batches 46 particles/batch 26.2 rows/batch 360 tile_fill 0.70 O 265 s/batch 0.044 total_s 2.0 particles/s/chip-busy 590.5
+P 10168 coarse: batches 1 particles/batch 11.0 rows/batch 380 tile_fill 0.74 O 736 s/batch 0.201 total_s 0.2 particles/s/chip-busy 54.8
+P 10168 fine: batches 536 particles/batch 24.5 rows/batch 337 tile_fill 0.66 O 254 s/batch 0.051 total_s 27.5 particles/s/chip-busy 478.2
+P 12291 coarse: batches 45 particles/batch 12.0 rows/batch 640 tile_fill 0.82 O 2360 s/batch 0.278 total_s 12.5 particles/s/chip-busy 43.0
+P 12291 fine: batches 651 particles/batch 19.3 rows/batch 924 tile_fill 0.95 O 467 s/batch 0.100 total_s 64.8 particles/s/chip-busy 193.9
+span_s 78.2 chips 8 busy_s 445.8 busy_share 0.712
+estep 1: wall_s 30.6 batches 1314 busy_s 203.5 busy_share 0.831 idle_ms_per_batch 23 tail_idle_s 13.0 slow_batches 1 slow_excess_s 2.4
+estep 2: wall_s 34.3 batches 1174 busy_s 223.3 busy_share 0.813 idle_ms_per_batch 45 tail_idle_s 4.4 slow_batches 0 slow_excess_s 0.0
+estep 3: wall_s 2.8 batches 102 busy_s 19.1 busy_share 0.863 idle_ms_per_batch 16 tail_idle_s 0.8 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 30.6 particles 13166 chip_ms/p 18.60 busy 15.46 idle 3.15 busy_share 0.831
+  P 285 coarse: batches 618 p/b 21.3 rows/b 447 O/b 36864 ms/b 204 | chip_ms/p 9.58: read_req 0.11 host 0.16 proj 0.07 refdig 0.10 imgdig 0.28 prod 6.74 read 2.12 wait 0.01 | slept 4.17 cpu 5.09 dense_chunks 208 reproj_batches 10
+  P 12291 fine: batches 696 p/b 18.8 rows/b 906 O/b 589 ms/b 111 | chip_ms/p 5.87: read_req 0.01 host 0.46 proj 2.80 refdig 0.07 imgdig 2.33 prod 0.11 read 0.09 wait 0.01 | slept 1.92 cpu 4.04 dense_chunks 0 reproj_batches 696
+estep 2: wall_s 34.3 particles 13156 chip_ms/p 20.87 busy 16.97 idle 3.89 busy_share 0.813
+  P 1021 coarse: batches 637 p/b 20.5 rows/b 431 O/b 31867 ms/b 307 | chip_ms/p 14.87: read_req 0.07 host 0.35 proj 0.06 refdig 0.08 imgdig 0.38 prod 12.01 read 1.91 wait 0.01 | slept 8.03 cpu 5.04 dense_chunks 1 reproj_batches 7
+  P 10168 fine: batches 537 p/b 24.5 rows/b 337 O/b 255 ms/b 52 | chip_ms/p 2.10: read_req 0.01 host 0.46 proj 0.80 refdig 0.00 imgdig 0.79 prod 0.00 read 0.05 wait 0.01 | slept 0.34 cpu 1.32 dense_chunks 0 reproj_batches 537
+estep 3: wall_s 2.8 particles 1240 chip_ms/p 17.81 busy 15.37 idle 2.44 busy_share 0.863
+  P 1021 coarse: batches 56 p/b 22.1 rows/b 465 O/b 28299 ms/b 304 | chip_ms/p 13.72: read_req 0.68 host 0.21 proj 0.51 refdig 0.59 imgdig 0.25 prod 10.27 read 1.22 wait 0.01 | slept 7.55 cpu 6.61 dense_chunks 0 reproj_batches 7
+  P 9922 fine: batches 46 p/b 26.2 rows/b 360 O/b 265 ms/b 44 | chip_ms/p 1.65: read_req 0.01 host 0.34 proj 0.65 refdig 0.00 imgdig 0.61 prod 0.00 read 0.03 wait 0.01 | slept 0.23 cpu 1.43 dense_chunks 0 reproj_batches 46
+2026-11-30T00:26:10Z k13_k0 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=~/rlx-full2/relion-xc/build/bin/relion_refine_mpi,TT_RELION_K_PACK=0 MemAvailable 390 GB load1 54.96
+2026-11-30T00:27:51Z k13_k0 rc=1 wall 1:41.46 stop_star=yes aiclk samples 712 under1200 0 min 1337 cores_busy 0.63 load1 41.21
+it014 E      41 s  M      1 s
+it015 E      26 s  M      0 s
+iterations 2  E 67 s  M 1 s
+P 285 coarse: batches 641 particles/batch 20.5 rows/batch 431 tile_fill 0.84 O 36864 s/batch 0.360 total_s 230.9 particles/s/chip-busy 56.9
+P 1021 coarse: batches 667 particles/batch 21.0 rows/batch 441 tile_fill 0.86 O 31639 s/batch 0.292 total_s 195.0 particles/s/chip-busy 71.9
+P 9922 fine: batches 30 particles/batch 28.4 rows/batch 398 tile_fill 0.78 O 293 s/batch 0.048 total_s 1.5 particles/s/chip-busy 585.2
+P 10168 fine: batches 519 particles/batch 25.3 rows/batch 348 tile_fill 0.68 O 264 s/batch 0.045 total_s 23.2 particles/s/chip-busy 566.4
+P 12291 coarse: batches 46 particles/batch 10.2 rows/batch 556 tile_fill 0.78 O 2263 s/batch 0.283 total_s 13.0 particles/s/chip-busy 35.9
+P 12291 fine: batches 680 particles/batch 18.6 rows/batch 891 tile_fill 0.95 O 451 s/batch 0.104 total_s 70.9 particles/s/chip-busy 178.6
+span_s 92.5 chips 8 busy_s 534.4 busy_share 0.722
+estep 1: wall_s 46.0 batches 1367 busy_s 314.8 busy_share 0.856 idle_ms_per_batch 33 tail_idle_s 12.4 slow_batches 1 slow_excess_s 2.4
+estep 2: wall_s 30.1 batches 1143 busy_s 204.7 busy_share 0.850 idle_ms_per_batch 29 tail_idle_s 6.2 slow_batches 0 slow_excess_s 0.0
+estep 3: wall_s 2.1 batches 73 busy_s 14.9 busy_share 0.889 idle_ms_per_batch 7 tail_idle_s 0.7 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 46.0 particles 13142 chip_ms/p 27.99 busy 23.95 idle 4.04 busy_share 0.856
+  P 285 coarse: batches 641 p/b 20.5 rows/b 431 O/b 36864 ms/b 360 | chip_ms/p 17.57: read_req 0.12 host 0.20 proj 0.07 refdig 0.13 imgdig 0.39 prod 13.70 read 2.94 wait 0.02 | slept 9.38 cpu 6.45 dense_chunks 166 reproj_batches 9
+  P 12291 fine: batches 726 p/b 18.1 rows/b 870 O/b 566 ms/b 116 | chip_ms/p 6.38: read_req 0.01 host 0.59 proj 2.91 refdig 0.08 imgdig 2.54 prod 0.13 read 0.11 wait 0.01 | slept 1.89 cpu 3.72 dense_chunks 0 reproj_batches 726
+estep 2: wall_s 30.1 particles 13151 chip_ms/p 18.32 busy 15.56 idle 2.75 busy_share 0.850
+  P 1021 coarse: batches 624 p/b 21.0 rows/b 441 O/b 31870 ms/b 291 | chip_ms/p 13.80: read_req 0.07 host 0.22 proj 0.05 refdig 0.06 imgdig 0.25 prod 11.74 read 1.40 wait 0.01 | slept 8.55 cpu 5.32 dense_chunks 2 reproj_batches 7
+  P 10168 fine: batches 519 p/b 25.3 rows/b 348 O/b 264 ms/b 45 | chip_ms/p 1.77: read_req 0.01 host 0.36 proj 0.71 refdig 0.00 imgdig 0.66 prod 0.00 read 0.03 wait 0.00 | slept 0.35 cpu 1.48 dense_chunks 0 reproj_batches 519
+estep 3: wall_s 2.1 particles 914 chip_ms/p 18.38 busy 16.34 idle 2.04 busy_share 0.889
+  P 1021 coarse: batches 43 p/b 21.3 rows/b 446 O/b 28294 ms/b 314 | chip_ms/p 14.75: read_req 1.02 host 0.21 proj 0.68 refdig 0.79 imgdig 0.25 prod 10.51 read 1.28 wait 0.00 | slept 7.69 cpu 7.73 dense_chunks 0 reproj_batches 7
+  P 9922 fine: batches 30 p/b 28.4 rows/b 398 O/b 293 ms/b 48 | chip_ms/p 1.59: read_req 0.01 host 0.30 proj 0.66 refdig 0.00 imgdig 0.59 prod 0.00 read 0.03 wait 0.00 | slept 0.26 cpu 1.37 dense_chunks 0 reproj_batches 30
+2026-11-30T00:27:54Z k13_k0b start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=~/rlx-full2/relion-xc/build/bin/relion_refine_mpi,TT_RELION_K_PACK=0 MemAvailable 389 GB load1 39.19
+2026-11-30T00:29:29Z k13_k0b rc=1 wall 1:35.15 stop_star=yes aiclk samples 664 under1200 0 min 1337 cores_busy 0.48 load1 52.00
+it014 E      40 s  M      0 s
+it015 E      27 s  M      0 s
+iterations 2  E 67 s  M 0 s
+P 285 coarse: batches 615 particles/batch 21.3 rows/batch 448 tile_fill 0.88 O 36864 s/batch 0.345 total_s 212.1 particles/s/chip-busy 61.9
+P 1021 coarse: batches 664 particles/batch 21.2 rows/batch 445 tile_fill 0.87 O 31612 s/batch 0.293 total_s 194.5 particles/s/chip-busy 72.3
+P 9922 fine: batches 33 particles/batch 28.3 rows/batch 387 tile_fill 0.76 O 286 s/batch 0.048 total_s 1.6 particles/s/chip-busy 593.7
+P 10168 fine: batches 515 particles/batch 25.5 rows/batch 351 tile_fill 0.68 O 265 s/batch 0.044 total_s 22.9 particles/s/chip-busy 573.6
+P 12291 coarse: batches 37 particles/batch 12.3 rows/batch 675 tile_fill 0.83 O 2727 s/batch 0.314 total_s 11.6 particles/s/chip-busy 39.3
+P 12291 fine: batches 660 particles/batch 19.2 rows/batch 922 tile_fill 0.96 O 472 s/batch 0.098 total_s 64.8 particles/s/chip-busy 195.9
+span_s 84.3 chips 8 busy_s 507.5 busy_share 0.752
+estep 1: wall_s 41.7 batches 1312 busy_s 288.6 busy_share 0.865 idle_ms_per_batch 22 tail_idle_s 17.2 slow_batches 1 slow_excess_s 2.3
+estep 2: wall_s 29.7 batches 1131 busy_s 202.7 busy_share 0.853 idle_ms_per_batch 31 tail_idle_s 2.8 slow_batches 0 slow_excess_s 0.0
+estep 3: wall_s 2.3 batches 81 busy_s 16.2 busy_share 0.880 idle_ms_per_batch 13 tail_idle_s 0.5 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 41.7 particles 13156 chip_ms/p 25.37 busy 21.94 idle 3.44 busy_share 0.865
+  P 285 coarse: batches 615 p/b 21.3 rows/b 448 O/b 36864 ms/b 345 | chip_ms/p 16.12: read_req 0.11 host 0.18 proj 0.08 refdig 0.12 imgdig 0.30 prod 13.17 read 2.16 wait 0.01 | slept 9.61 cpu 6.59 dense_chunks 194 reproj_batches 9
+  P 12291 fine: batches 697 p/b 18.9 rows/b 909 O/b 591 ms/b 110 | chip_ms/p 5.81: read_req 0.01 host 0.46 proj 2.81 refdig 0.06 imgdig 2.29 prod 0.10 read 0.08 wait 0.01 | slept 1.93 cpu 4.03 dense_chunks 0 reproj_batches 697
+estep 2: wall_s 29.7 particles 13134 chip_ms/p 18.09 busy 15.43 idle 2.66 busy_share 0.853
+  P 1021 coarse: batches 616 p/b 21.2 rows/b 445 O/b 31870 ms/b 292 | chip_ms/p 13.69: read_req 0.08 host 0.22 proj 0.05 refdig 0.07 imgdig 0.25 prod 11.65 read 1.37 wait 0.01 | slept 8.46 cpu 5.32 dense_chunks 2 reproj_batches 7
+  P 10168 fine: batches 515 p/b 25.5 rows/b 351 O/b 265 ms/b 44 | chip_ms/p 1.74: read_req 0.01 host 0.35 proj 0.69 refdig 0.00 imgdig 0.66 prod 0.00 read 0.03 wait 0.01 | slept 0.34 cpu 1.48 dense_chunks 0 reproj_batches 515
+estep 3: wall_s 2.3 particles 1006 chip_ms/p 18.35 busy 16.14 idle 2.21 busy_share 0.880
+  P 1021 coarse: batches 48 p/b 21.0 rows/b 440 O/b 28299 ms/b 306 | chip_ms/p 14.58: read_req 0.80 host 0.23 proj 0.63 refdig 0.76 imgdig 0.25 prod 10.61 read 1.29 wait 0.01 | slept 7.61 cpu 7.61 dense_chunks 0 reproj_batches 7
+  P 9922 fine: batches 33 p/b 28.3 rows/b 387 O/b 286 ms/b 48 | chip_ms/p 1.56: read_req 0.01 host 0.32 proj 0.63 refdig 0.00 imgdig 0.57 prod 0.00 read 0.03 wait 0.00 | slept 0.22 cpu 1.35 dense_chunks 0 reproj_batches 33
+2026-11-30T00:29:33Z k13_k1b start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 160 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=~/rlx-full2/relion-xc/build/bin/relion_refine_mpi,TT_RELION_K_PACK=1 MemAvailable 386 GB load1 52.00
+2026-11-30T00:30:53Z k13_k1b rc=1 wall 1:20.92 stop_star=yes aiclk samples 568 under1200 0 min 1337 cores_busy 0.48 load1 27.20
+it014 E      28 s  M      0 s
+it015 E      27 s  M      0 s
+iterations 2  E 55 s  M 0 s
+P 285 coarse: batches 619 particles/batch 21.2 rows/batch 446 tile_fill 0.87 O 36864 s/batch 0.196 total_s 121.5 particles/s/chip-busy 108.1
+P 1021 coarse: batches 671 particles/batch 21.1 rows/batch 442 tile_fill 0.86 O 31609 s/batch 0.291 total_s 195.3 particles/s/chip-busy 72.3
+P 9922 fine: batches 41 particles/batch 24.5 rows/batch 348 tile_fill 0.68 O 251 s/batch 0.044 total_s 1.8 particles/s/chip-busy 551.6
+P 10168 fine: batches 513 particles/batch 25.6 rows/batch 353 tile_fill 0.69 O 267 s/batch 0.045 total_s 23.1 particles/s/chip-busy 570.4
+P 12291 coarse: batches 36 particles/batch 12.9 rows/batch 678 tile_fill 0.85 O 2783 s/batch 0.327 total_s 11.8 particles/s/chip-busy 39.3
+P 12291 fine: batches 660 particles/batch 19.2 rows/batch 920 tile_fill 0.95 O 472 s/batch 0.098 total_s 64.6 particles/s/chip-busy 195.7
+span_s 72.8 chips 8 busy_s 418.1 busy_share 0.718
+estep 1: wall_s 29.9 batches 1315 busy_s 198.0 busy_share 0.827 idle_ms_per_batch 21 tail_idle_s 13.2 slow_batches 1 slow_excess_s 2.5
+estep 2: wall_s 29.9 batches 1135 busy_s 203.4 busy_share 0.850 idle_ms_per_batch 32 tail_idle_s 3.3 slow_batches 0 slow_excess_s 0.0
+estep 3: wall_s 2.5 batches 90 busy_s 16.7 busy_share 0.838 idle_ms_per_batch 20 tail_idle_s 0.8 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 29.9 particles 13142 chip_ms/p 18.21 busy 15.06 idle 3.15 busy_share 0.827
+  P 285 coarse: batches 619 p/b 21.2 rows/b 446 O/b 36864 ms/b 196 | chip_ms/p 9.25: read_req 0.11 host 0.15 proj 0.06 refdig 0.08 imgdig 0.17 prod 6.55 read 2.11 wait 0.01 | slept 4.21 cpu 5.02 dense_chunks 177 reproj_batches 8
+  P 12291 fine: batches 696 p/b 18.8 rows/b 907 O/b 591 ms/b 110 | chip_ms/p 5.81: read_req 0.01 host 0.42 proj 2.78 refdig 0.08 imgdig 2.31 prod 0.13 read 0.09 wait 0.01 | slept 1.89 cpu 4.05 dense_chunks 0 reproj_batches 696
+estep 2: wall_s 29.9 particles 13156 chip_ms/p 18.19 busy 15.46 idle 2.72 busy_share 0.850
+  P 1021 coarse: batches 622 p/b 21.0 rows/b 441 O/b 31870 ms/b 290 | chip_ms/p 13.71: read_req 0.07 host 0.22 proj 0.06 refdig 0.07 imgdig 0.28 prod 11.66 read 1.34 wait 0.01 | slept 8.43 cpu 5.46 dense_chunks 1 reproj_batches 7
+  P 10168 fine: batches 513 p/b 25.6 rows/b 353 O/b 267 ms/b 45 | chip_ms/p 1.75: read_req 0.01 host 0.34 proj 0.71 refdig 0.00 imgdig 0.66 prod 0.00 read 0.03 wait 0.01 | slept 0.36 cpu 1.45 dense_chunks 0 reproj_batches 513
+estep 3: wall_s 2.5 particles 1075 chip_ms/p 18.57 busy 15.57 idle 3.00 busy_share 0.838
+  P 1021 coarse: batches 49 p/b 21.9 rows/b 461 O/b 28297 ms/b 305 | chip_ms/p 13.88: read_req 0.71 host 0.21 proj 0.61 refdig 0.72 imgdig 0.24 prod 10.24 read 1.16 wait 0.00 | slept 7.59 cpu 6.86 dense_chunks 0 reproj_batches 7
+  P 9922 fine: batches 41 p/b 24.5 rows/b 348 O/b 251 ms/b 44 | chip_ms/p 1.69: read_req 0.01 host 0.31 proj 0.69 refdig 0.00 imgdig 0.65 prod 0.00 read 0.03 wait 0.00 | slept 0.24 cpu 1.48 dense_chunks 0 reproj_batches 41
+cmp it14 k13_k0 k13_k1
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 6 max 7.7e-05
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+k13_k1                                   res 13.782857  dOri 5.272261 dOff 1.379663  corr h1 1.000000 (1-c 0.00e+00)  h2 1.000000 (1-c 2.09e-12)
+cmp it14 k13_k0 k13_k0b
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 6 max 0.000238
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+k13_k0b                                  res 13.782857  dOri 5.272261 dOff 1.379663  corr h1 1.000000 (1-c 0.00e+00)  h2 1.000000 (1-c 2.09e-12)
+cmp it14 k13_k0 k13_k1b
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 4 max 0.000109
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+k13_k1b                                  res 13.782857  dOri 5.272261 dOff 1.379663  corr h1 1.000000 (1-c 0.00e+00)  h2 1.000000 (1-c 4.16e-14)
+2026-11-30T00:31:00Z wg2k14.arms done load1 25.99

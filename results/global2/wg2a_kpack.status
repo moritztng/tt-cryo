@@ -1,0 +1,8 @@
+2026-11-29T23:30:54Z wg2a armed tree src.40cab603 chip 16
+2026-11-29T23:31:14Z wg2a gate t041 k1 [] FAIL C 16/16 argmin 16/16 sets err 0.0001549 F 15/16 argmin 16/16 sets err 0.0006672 aiclk_min 1350 load1 ['12.92', '12.35'] | aiclk samples 21 under1200 4 min 800 load1 12.35
+2026-11-29T23:31:22Z wg2a gate t041 k0 [TT_RELION_K_PACK=0] FAIL C 16/16 argmin 16/16 sets err 0.0001549 F 15/16 argmin 16/16 sets err 0.0006672 aiclk_min 1350 load1 ['12.35', '14.08'] | aiclk samples 8 under1200 4 min 800 load1 14.08
+2026-11-29T23:31:22Z wg2a done
+2026-11-29T23:31:22Z wg2a armed tree src.40cab603 chip 16
+2026-11-29T23:31:29Z wg2a gate t042 k1 [] PASS C 8/8 argmin 8/8 sets err 2.83e-05 F 8/8 argmin 8/8 sets err 0.0005573 aiclk_min 1350 load1 ['14.08', '15.91'] | aiclk samples 7 under1200 4 min 800 load1 15.91
+2026-11-29T23:31:35Z wg2a gate t042 k0 [TT_RELION_K_PACK=0] PASS C 8/8 argmin 8/8 sets err 2.83e-05 F 8/8 argmin 8/8 sets err 0.0005573 aiclk_min 1350 load1 ['15.91', '16.16'] | aiclk samples 7 under1200 4 min 800 load1 16.16
+2026-11-29T23:31:35Z wg2a done

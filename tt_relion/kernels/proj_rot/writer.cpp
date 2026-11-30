@@ -3,7 +3,8 @@
 // lane sums of translation t. FOLD: the 1,024 lane sums of a translation are added here instead, exactly, as a
 // 64-bit integer in units of 2^-40 (32-bit halves; the lanes are non-negative float32), and orientation o is one
 // 256 B page of the uint32 [O, 64] output: words 2 t, 2 t + 1 = low, high half, word 63 != 0 if a lane was negative,
-// not finite or 8,192 and more (the sum would not fit).
+// not finite or 8,192 and more (the sum would not fit). NG groups of T translations: output row (o NG + g) T + t, and
+// with FOLD orientation o is one page of 64 NG words, 64 per group.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -12,16 +13,18 @@ void kernel_main() {
     constexpr uint32_t DIRECT = get_compile_time_arg_val(o_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t FOLD = get_compile_time_arg_val(o_args.next_compile_time_args_offset() + 2);
     constexpr uint32_t cb_out = 16, cb_fold = 18, PAGE = 4096;
-    const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0), FOLD ? 256 : PAGE);
     const uint32_t o0 = get_arg_val<uint32_t>(0);
     const uint32_t no = get_arg_val<uint32_t>(1);
     const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
-    for (uint32_t o = o0; T && o < o0 + no; ++o) {
+    const uint32_t NG = DIRECT ? get_arg_val<uint32_t>(4) : 1;
+    const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0), FOLD ? 256 * NG : PAGE);
+    for (uint32_t u = o0 * NG; T && u < (o0 + no) * NG; ++u) {
+        const uint32_t o = u / NG, g = u % NG;
         cb_wait_front(cb_out, T);
         const uint32_t rd = get_read_ptr(cb_out);
         if (FOLD) {
             volatile tt_l1_ptr uint32_t* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd);
-            const uint32_t fl1 = get_write_ptr(cb_fold);
+            const uint32_t fl1 = get_write_ptr(cb_fold) + 256 * g;
             volatile tt_l1_ptr uint32_t* f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fl1);
             uint32_t bad = 0;
             for (uint32_t t = 0; t < T; ++t) {
@@ -50,9 +53,9 @@ void kernel_main() {
                 f[2 * t + 1] = hi;
             }
             f[63] = bad;
-            noc_async_write_page(o, so, fl1);
+            if (g + 1 == NG) noc_async_write_page(o, so, get_write_ptr(cb_fold));
         } else {
-            for (uint32_t t = 0; t < T; ++t) noc_async_write_page(o * T + t, so, rd + t * PAGE);
+            for (uint32_t t = 0; t < T; ++t) noc_async_write_page(u * T + t, so, rd + t * PAGE);
         }
         noc_async_writes_flushed();
         cb_pop_front(cb_out, T);

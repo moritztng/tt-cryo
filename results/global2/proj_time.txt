@@ -1,0 +1,13 @@
+start 14:48:26 load1 47.16
+P 9063 NC 9 model 156 x 311 x 311 particles 24
+O  666 T 16: program ms mean 18.8 min 18.8, readback 0.2, us per (orientation, chunk) 3, aiclk 1350
+O  666 T 16: program ms mean 18.9 min 18.8, readback 0.2, us per (orientation, chunk) 3, aiclk 1350
+O  666 T  8: program ms mean 18.1 min 18.1, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O  666 T  4: program ms mean 17.7 min 17.3, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O  666 T  2: program ms mean 17.2 min 17.1, readback 0.2, us per (orientation, chunk) 3, aiclk 1350
+O  666 T  1: program ms mean 17.0 min 17.0, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O  666 T 16: program ms mean 18.8 min 18.7, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O 1332 T 16: program ms mean 36.5 min 36.5, readback 0.4, us per (orientation, chunk) 3, aiclk 1350
+O  333 T 16: program ms mean 10.1 min 10.1, readback 0.2, us per (orientation, chunk) 3, aiclk 1350
+fit at O 666: ms per program = 16.9 + 0.13 T; 40 translations as 16 + 16 + 8: 55.7, as one program: 22.0
+rc=0 14:48:32 aiclk 800 load1 41.45

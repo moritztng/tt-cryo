@@ -1,0 +1,8 @@
+# rlx-late lc1: splat_cube kernel on one chip (anx chip 16, src 755d17dd, 2026-11-29T15:53Z; perf/rlx/late/splat_cube_bench.py)
+2026-11-29T15:53:28Z lc1 splat_cube C=24 rc=0
+{"check": "parity", "cores": 120, "cube": 24, "pixels_a_core": 128, "cores_checked": 4, "words_differ": 0}
+{"mode": "read every page", "cores": 120, "cube": 24, "pixels_a_page": 8, "cube_load_store_s": 0.0007, "s_512": 0.0054, "s_2048": 0.0196, "us_a_pixel_a_core": 1.162, "us_a_page": 9.29, "aiclk_min": 1350, "aiclk_med": 1350, "load1": "28.23"}
+{"mode": "adds only", "cores": 120, "cube": 24, "pixels_a_page": 8, "cube_load_store_s": 0.0007, "s_512": 0.0052, "s_2048": 0.0189, "us_a_pixel_a_core": 1.121, "us_a_page": 8.97, "aiclk_min": 1350, "aiclk_med": 1350, "load1": "28.23"}
+2026-11-29T15:53:28Z lc1 done
+# Reading: 0 words differ from Python integers; 1.12 us a pixel a core for the adds, 1.16 with a NoC read per 8-pixel page; AICLK min 1350 during, load1 28.
+# 440k pixels x 1.12 (face straddles) x 1.16 us / 120 cores = 4.8 chip-ms per particle.
