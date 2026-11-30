@@ -147,8 +147,11 @@ def main():
             # "own": [on_1 .. on_N]: every particle against its own orientations (Resident.d2_own). eul then holds the
             # sets one after the other, O their sum, and the reply the particles' [T_i, on_i] blocks one after the other;
             # "own_out" is the length of that.
-            own = req.get("own")
-            sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [int(req["own_out"]) if own else R * O]
+            # "shells": S with "own": each pixel's shell [P] follows pn, and after the blocks, on an even word, come
+            # the sums by shell as float64, "rows_out" of them ([on_i, T_i + 1, S] per particle).
+            own, nsh, nrow = req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
+            sizes += [P] if nsh else []
+            sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [(int(req["own_out"]) if own else R * O) + (1 + 2 * nrow if nsh else 0)]
             buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
             mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out = np.split(buf, np.cumsum(sizes)[:-1])
             if req.get("model_sent"):
@@ -183,8 +186,13 @@ def main():
                     ovf_name = ovf.name
                     ovf.close()
             elif own:
-                out[:] = np.concatenate([b.ravel() for b in res.d2_own(
-                    eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty, pn.astype(np.int64), x, y)])
+                got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
+                                 pn.astype(np.int64), x, y, **(dict(ires=pri[0].astype(np.int64), shells=nsh) if nsh else {}))
+                if nsh:
+                    got, rows = got
+                    at = (sum(sizes[:-1]) + int(req["own_out"]) + 1) & ~1
+                    buf[at:at + 2 * nrow].view(np.float64)[:] = np.concatenate([r.ravel() for r in rows])
+                out[:int(req["own_out"])] = np.concatenate([b.ravel() for b in got])
             else:
                 res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                        pn.astype(np.int64), x, y, req.get("ref_key"), out.reshape(R, O))
