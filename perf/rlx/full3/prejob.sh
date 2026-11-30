@@ -4,12 +4,12 @@
 # memory), run the host tests, then it001 on all particles on the CPU with that build against full5's it001 (rlx-iter's
 # arm.sh, no chip opened). An existing build is kept; BUILD_ONLY=1 stops after the build (6 niced jobs), the it001
 # check takes every core for a minute and belongs outside other rows' windows.
-# usage: T=src.<sha> [B=xk] [BUILD_ONLY=1] ./prejob.sh        lines: runs/full3.status
+# usage: T=src.<sha> [B=xk] [POOL_EVEN=1] [READ_THREADS=1] [BUILD_ONLY=1] ./prejob.sh        lines: runs/full3.status
 F=$HOME/rlx-full2; S=$F/runs/full3.status; PY=$HOME/fleet/env/bin/python; T=${T:?}; B=${B:-xk}; R=$F/runs
 say() { echo "$(date -u +%FT%TZ) prejob $*" >> $S; }
 [ -x $F/relion-$B/build/bin/relion_refine_mpi ] || {
-say "build $B start tree $T SUMS_SHARED REF_CACHE SUMS_Z SPLAT_SLAB SPLAT_SSE PEER_MEMORY + sums-chip + cc-coarse + cc-ref + ref-pruned + iter-clock"
-SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1 SPLAT_SLAB=1 SPLAT_SSE=1 PEER_MEMORY=1 JOBS=6 nice -n 19 $F/$T/perf/rlx/build_relion.sh $HOME/rlx/relion 7f45a711105bc6c15976c2e47d087233d643f568 $F/relion-$B /usr/bin/cmake > $R/build_$B.log 2>&1
+say "build $B start tree $T SUMS_SHARED REF_CACHE SUMS_Z SPLAT_SLAB SPLAT_SSE PEER_MEMORY POOL_EVEN=${POOL_EVEN:-0} READ_THREADS=${READ_THREADS:-0} + sums-chip + cc-coarse + cc-ref + ref-pruned + iter-clock"
+SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1 SPLAT_SLAB=1 SPLAT_SSE=1 PEER_MEMORY=1 POOL_EVEN=${POOL_EVEN:-0} READ_THREADS=${READ_THREADS:-0} JOBS=6 nice -n 19 $F/$T/perf/rlx/build_relion.sh $HOME/rlx/relion 7f45a711105bc6c15976c2e47d087233d643f568 $F/relion-$B /usr/bin/cmake > $R/build_$B.log 2>&1
 say "build $B rc=$? $(ls -la $F/relion-$B/build/bin/relion_refine_mpi 2>&1 | cut -c1-90)"
 }
 [ -x $F/relion-$B/build/bin/relion_refine_mpi ] || exit 2
