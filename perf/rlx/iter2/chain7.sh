@@ -11,5 +11,10 @@ run() { local t=$1 every=$2 max=$3 e="$J"; case $t in a*|Q0*) e="$J TT_RELION_PE
   grep "TTIT" $I/runs/$t/refine.log > $I/runs/$t.ttit; rm -f $I/runs/$t/*.mrc; }
 for t in a1 b1 b2 a2 a3 b3 b4 a4; do run $t 8 900; done
 rm -rf $I/st/e1
-for t in Q0 Q1 Q1b Q0b; do run $t 1 2400; done
+# a full-size arm holds ~250 GB (the full job peaks at 349): it waits up to 30 min for the memory, then is skipped
+mem() { [ $(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo) -ge 260 ]; }
+for t in Q0 Q1 Q1b Q0b; do
+  for i in $(seq 180); do mem && break; sleep 10; done
+  mem && run $t 1 2400 || say "$t skipped: MemAvailable under 260 GB"
+done
 say "chain7 done"
