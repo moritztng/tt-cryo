@@ -453,3 +453,42 @@ full-job grade of its own.
 
 AICLK min 1331-1343 MHz in every arm, 0 samples under 1200. load1 median 36-174 (the arms themselves): arm against
 arm only. Raw lines: `x_status.txt`.
+
+## Eighth full job, full12: 2,006 s (13:55Z to 14:29Z, 30 Nov)
+
+full11's levers plus the two read in the window above: rlx-global2's window cut and rlx-iter2's reference transform on
+a second follower (tree `7131300b`, build relion-xs, `TT_RELION_TRIM=1`, otherwise full11's command line). One
+mpirun, rc=0, 33:26.47 = 2,006 s, 28 iterations, unbroken. Against full11 (2,134 s, 30 iterations) that is 0.94x,
+against full10 (2,175 s, also 28 iterations) 0.92x, against full5 (3,787 s) 0.53x. Under the 2,000 s target: no, by
+6 s.
+
+Host: load1 22.3 before the start, 407 GB available. Everything that is not RELION or a chip server used 0.1 to 3.4
+cores in the samples taken during the job (60 s apart). load1 23 to 332. Lowest MemAvailable 78 GB, peak RSS sum
+371 GB.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -140.215; full map FSC worst shell 0.9975 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.495 / 0.491. PASS.
+
+AICLK: 1,838 rows over 32 chips at 1 Hz. All 32 are up from 53 s. From 60 s after that to 3 s before the end the
+minimum is 1337 MHz, the median 1350, and no sample is under 1200 MHz. The 32 samples under 1200 in the status
+line are the first and last rows (800 MHz, chips idle).
+
+Optimiser file times (s):
+
+| phase | full10 | full11 | full12 |
+|---|---|---|---|
+| it001 | 52 | 45 | 45 |
+| it002 | 110 | 108 | 102 |
+| it003 | 34 | 31 | 27 |
+| it004-it013 | 361 | 321 | 299 |
+| it014-it017 | 307 | 285 | 275 |
+| it018 to the last one before 0.234 deg | 357 (six) | 473 (eight) | 339 (six) |
+| first 0.234 deg iteration starts at | 1,221 | 1,263 | 1,087 |
+| 0.234 deg iterations | 607 (four) | 547 (four) | 583 (four: 108 / 199 / 139 / 137) |
+| final iteration | 347 | 324 | 329 |
+| wall | 2,175 | 2,134 | 2,006 |
+
+Against full11, it004-it013 runs 0.93x and it014-it017 0.96x; the 0.234 deg and final iterations do not improve
+(583 / 329 against 547 / 324), and the second 0.234 deg iteration costs 199 s against 137-139 for its neighbours.
+RELION's E-step timers sum to 1,819 s over 28 iterations, M 10 s. The last five iterations are 912 s of 2,006 with
+the chips busy 0.57-0.62 of their span. Raw lines: `full12_status.txt`.
