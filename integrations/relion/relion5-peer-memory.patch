@@ -163,7 +163,7 @@
  #include "src/ml_optimiser.h"
  #ifdef _CUDA_ENABLED
  	#include "src/acc/cuda/cuda_ml_optimiser.h"
-@@ -998,6 +999,110 @@
+@@ -998,6 +999,126 @@
  #endif
  }
  
@@ -172,11 +172,25 @@
 +// split) is the only rank that reads the summed volumes: it does the FSC and the reconstruction. So it adds the other
 +// followers' volumes to its own straight from their memory, and nothing is packed or sent back. Before the E-step the
 +// followers of a half all transform the same reference: the first follower does it once and the others read the
-+// result from its memory. TT_RELION_PEER_MEMORY=0 takes RELION's code for both.
-+static bool peerMemory(const MlOptimiserMpi &o)
++// result from its memory. That one transform is made by the second follower of the half, and no rank waits at the top
++// of an iteration: the first follower is still writing the last iteration's files then, and the others set up
++// meanwhile. TT_RELION_PEER_MEMORY=0 takes RELION's code for all of it.
++static bool peerSingle(const MlOptimiserMpi &o) // the same on every rank, the leader included
 +{
 +	static const bool on = !(getenv("TT_RELION_PEER_MEMORY") != NULL && atoi(getenv("TT_RELION_PEER_MEMORY")) == 0);
-+	return on && o.mymodel.nr_classes * o.mymodel.nr_bodies == 1 && o.mymodel.PPref.size() == 1;
++	return on && o.mymodel.nr_classes * o.mymodel.nr_bodies == 1;
++}
++
++static bool peerMemory(const MlOptimiserMpi &o)
++{
++	return peerSingle(o) && o.mymodel.PPref.size() == 1;
++}
++
++// The follower that transforms the reference for its half: the second one where the half has two.
++static int peerSetupRoot(const MlOptimiserMpi &o)
++{
++	const int step = o.do_split_random_halves ? 2 : 1, first = (o.node->rank - 1) % step + 1;
++	return first + step < o.node->size ? first + step : first;
 +}
 +
 +// The first follower of this rank's half (halves = true and the data are split) or of all followers. Its pid goes to
@@ -192,8 +206,8 @@
 +}
 +
 +// One array of rank root against the same array of the ranks root + step, root + 2 step, ... up to last: summed into
-+// root's (sum = true) or copied from root's to the others'. By MPI where the memory is closed. The default ranks are
-+// the other followers of root's half.
++// root's (sum = true) or copied from root's to the others' (there root may be any of them). By MPI where the memory is
++// closed. The default ranks are the other followers of root's half.
 +template <typename T>
 +static void peerArray(MlOptimiserMpi &o, int root, MultidimArray<T> &array, bool sum, int step = 0, int last = 0)
 +{
@@ -208,11 +222,13 @@
 +		int direct;
 +		if (o.node->rank == root)
 +		{
++			const int first = (root - 1) % step + 1;
 +			peerAllowAll(true);
-+			for (int peer = root + step; peer <= last; peer += step)
-+				o.node->relion_MPI_Send(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD);
-+			for (int peer = root + step; peer <= last; peer += step)
++			for (int peer = first; peer <= last; peer += step)
++				if (peer != root) o.node->relion_MPI_Send(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD);
++			for (int peer = first; peer <= last; peer += step)
 +			{
++				if (peer == root) continue;
 +				o.node->relion_MPI_Recv(&direct, 1, MPI_INT, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
 +				if (!direct) o.node->relion_MPI_Send(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD);
 +			}
@@ -274,7 +290,7 @@
  void MlOptimiserMpi::expectation()
  {
  #ifdef TIMING
-@@ -1030,6 +1135,24 @@
+@@ -1030,12 +1151,38 @@
  #endif
  	if (!node->isLeader())
  	{
@@ -283,7 +299,7 @@
 +		{
 +			// TT_RELION_PEER_CHECK=1: every follower also makes the transform itself and says whether it got the same bits
 +			static const bool check = getenv("TT_RELION_PEER_CHECK") != NULL && atoi(getenv("TT_RELION_PEER_CHECK")) != 0;
-+			const int root = peerRoot(*this);
++			const int root = peerSetupRoot(*this);
 +			MlOptimiser::expectationSetup(node->rank == root || check);
 +			TTIT("s_own");
 +			const size_t own = check ? peerHash(mymodel.PPref[0].data) + peerHash(mymodel.tau2_class[0]) : 0;
@@ -299,7 +315,37 @@
  		MlOptimiser::expectationSetup();
  
  		mydata.MDimg.clear();
-@@ -2063,8 +2186,9 @@
+ 
+ #if !defined(__APPLE__)
+-		malloc_trim(0);
++		// relion5-peer-memory: only the first trim of a run frees memory that stays freed (MDimg). The later ones walk the heap
++		// on every follower at once and the E-step faults the pages back in. TT_RELION_TRIM=1 keeps them all.
++		static const bool always = getenv("TT_RELION_TRIM") != NULL && atoi(getenv("TT_RELION_TRIM")) != 0;
++		static bool trimmed = false;
++		if (always || !trimmed)
++		{
++			malloc_trim(0);
++			trimmed = true;
++		}
+ #endif
+ 	}
+ 
+@@ -1868,12 +2015,14 @@
+ 
+ 					b->backprojectors[j].clear();
+ 				}
++				TTIT("c_sums");
+ 
+ 				for (int j = 0; j < b->coarseProjectionPlans.size(); j++)
+ 					b->coarseProjectionPlans[j].clear();
+ 
+ 				delete b;
+ 				accDataBundles.clear();
++				TTIT("c_bundle");
+ 
+ 				// Now clean up
+ 				unsigned nr_classes = mymodel.nr_classes;
+@@ -2063,8 +2212,9 @@
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -311,7 +357,7 @@
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2076,7 +2200,13 @@
+@@ -2076,7 +2226,13 @@
   #endif
  
  			Mpack.clear();
@@ -326,7 +372,7 @@
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
-@@ -2270,28 +2400,38 @@
+@@ -2270,28 +2426,38 @@
  	// The leader does not have a wsum_model!
  	if (!node->isLeader())
  	{
@@ -370,6 +416,16 @@
  	}
  #else
  	int piece = 0;
+@@ -3891,6 +4057,9 @@
+ 
+ 		// Nobody can start the next iteration until everyone has finished
+ 		TTIT("top");
++#ifdef USE_MPI_COLLECTIVE
++		if (!peerSingle(*this))
++#endif
+ 		MPI_Barrier(MPI_COMM_WORLD);
+ 
+ 		if (gradient_refine && iter < 10)
 --- a/src/peer_memory.h
 +++ b/src/peer_memory.h
 @@ -0,0 +1,99 @@

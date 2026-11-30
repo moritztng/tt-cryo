@@ -334,3 +334,52 @@ binary also hands out shrinking jobs (rlx-global2 `dd0859bb`) in every arm. The 
 - The chip-ms cell of r04_1 is empty because `ttsplit.py` stopped on a line of its log (fixed in `cb00cce5`).
 - Both ride the next job after full10: tree `a00196b2` (`404f862e` + rlx-global2 `cb00cce5`), binary relion-xr
   (relion-xp's patch series built with `POOL_EVEN=1 READ_THREADS=1`).
+
+## Sixth full job, full10: 2,175 s (09:26Z to 10:03Z, 30 Nov)
+
+full9's tree and build again (`404f862e`, relion-xp, same command line) on a quiet host. One mpirun, rc=0,
+36:15.35 = 2,175 s, 28 iterations, unbroken. Against full6 (2,546 s, 27 iterations) that is 0.85x, against full5
+(3,787 s) 0.57x. Under the 2,000 s target: no.
+
+Host: load1 34.7 before the start, 422 GB available. Everything that is not RELION or a chip server used 0.1 to 2.4
+cores in the samples from 09:47Z on (another reading at 09:45Z: 1.0); the closing sample reads 7.0, kernel work at
+the job's exit. CPU pressure (some, 60 s average) was 8 to 59 % during the job with nothing else running, so that
+figure is the job's own and does not show a loaded host. load1 31 to 294.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -137.316; full map FSC worst shell 0.9974 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.495 / 0.491. PASS.
+
+AICLK: 1,995 rows over 32 chips at 1 Hz. All 32 are up from 60 s (iteration 1 runs on the host). From there to the
+last second the minimum is 1337 MHz and the median of the per-second minimum 1350. Only the closing row reads 800.
+
+Optimiser file times (s):
+
+| phase | full5 | full6 | full7 | full9 (loaded) | full10 |
+|---|---|---|---|---|---|
+| it001 | 236 | 53 | 50 | 65 | 52 |
+| it002 | 180 | 175 | 136 | 139 | 110 |
+| it003 | 56 | 50 | 50 | 45 | 34 |
+| it004-it013 | 768 | 508 | 507 | 459 | 361 |
+| it014-it017 | 420 | 377 | 351 | 360 | 307 |
+| it018 to the last one before 0.234 deg | 773 | 496 | 465 | 468 | 357 |
+| first 0.234 deg iteration starts at | 2,433 | 1,656 | 1,559 | 1,536 | 1,221 |
+| 0.234 deg iterations | 789 (three) | 545 (three) | 638 (four) | 782 (four) | 607 (four) |
+| final iteration | 565 | 344 | stopped | 393 | 347 |
+| wall | 3,787 | 2,546 | (2,251) | 2,711 | 2,175 |
+
+The four 0.234 deg iterations of full10 take 113 / 201 / 150 / 143 s. full5 has seven iterations between it017 and
+the first 0.234 deg one, the others six; full5 and full6 then run three at 0.234 deg, the later jobs four. That is
+RELION's own convergence rule on one command line.
+
+it004-it013 run at 36 s each against full7's 50 (0.71x). The one-iteration arms of the hand-out window read 0.68x of
+the E-step span there, so the window pairs stand as the acceptance signal; full9's 45 s was the host load.
+
+Where the time is now: RELION's E-step timers sum to 1,576 s and M to 8 s, which leaves 591 s outside them (full6:
+1,789, 13 and 744). The last five iterations (first 0.234 deg iteration to the end) take 954 s of the 2,175. In those the chips are busy 0.54 to 0.60
+of the time and wait 170 to 610 ms between batches; before them the share is 0.65 to 0.88 with 22 to 48 ms.
+
+Host memory: 422 GB available at the start, 103 GB at the lowest, peak RSS sum 371 GB (37.2 GB a rank).
+
+The grade's join line printed a warning instead of the fit: shell 0 holds one voxel, its 2 x 2 system is singular,
+and here the determinant came out exactly 0. The fit of every other shell is unchanged; `grade.sh` now reads the
+fit line by name. Raw lines: `full10_status.txt`.
