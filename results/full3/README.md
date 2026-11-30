@@ -135,3 +135,31 @@ No AICLK sample under 1200 MHz in any arm.
 - `TT_RELION_SYNC_RECENT=8`: 0 rows in every column, span 150.9 against 149.9 s. No gain, the default stays 0.
 - The it026 shape read a 140.6 s span for the same splat code in the tail window six hours earlier and reads 150 to 151 s here in three arms. Window-to-window drift at this shape is about 10 s, larger than either lever in this pair, so only arms inside one window are compared.
 - At the it026 shape the chips are busy 0.49 of the span: a batch takes 316 ms on the chip and the chip then waits 303 ms for the next one. The host's weighted sums are 70 to 73 % of the per-particle thread time there, so the last iterations are bound by the host, not by the chips.
+
+## Fourth full job, full7: stopped in the final iteration by the memory guard (00:50Z to 01:28Z, 30 Nov)
+
+Not a full-job wall. full6's command on tree `185b7d29` with relion-xk (slab-list splat, SSE2 rows, pruned reference
+setup, grouped fine-pass pages), `TT_RELION_WAVG=252`. The host had 388 GB available at the start, about 80 GB less
+than for full6, because other jobs held 140 GB in /dev/shm. Available memory fell to 39 GB 54 s into the final
+iteration and the launcher's 40 GB guard stopped the job at 2,251 s (rc=1). `wfull2.sh` now refuses to start under
+420 GB available.
+
+AICLK: 65,888 samples over 32 chips, none under 1200 MHz, min 1337. load1 11.5 to 176. No fallback lines.
+
+What it does show, from the optimiser file times (s), full6 against full7:
+
+| phase | full6 | full7 |
+|---|---|---|
+| it001 | 52 | 50 |
+| it002 | 175 | 136 |
+| it003 | 50 | 50 |
+| it004-it013 | 507 | 507 |
+| it014-it017 | 376 | 351 |
+| it018-it023 | 496 | 465 |
+| written at it023 | 1,656 | 1,559 |
+| 0.234 deg iterations | 545 (three) | 638 (four) |
+| last iteration before the final written at | 2,201 | 2,197 |
+
+full7 converged in 28 iterations as full5 did, full6 in 27; RELION decides that on the same command line. The
+grouped pages gained 6 s per iteration at the it004 shape in the one-iteration arms above and nothing inside the job.
+Raw lines: `full7_status.txt`.
