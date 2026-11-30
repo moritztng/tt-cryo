@@ -151,7 +151,7 @@ has its own arms.
 
 Files: `wg2q.status`, `wg2u.status`.
 
-## Product K for a one-chunk pixel set: float64 gate
+## Product K for a one-chunk pixel set
 
 `TT_RELION_K_PACK` (default 1) builds the coarse product's K from the tiles a pixel set of at most 1,024 pixels
 fills, 576 instead of 2,048 columns at 285 pixels. Replay of two records of the job's it004 on one chip, packed and
@@ -160,7 +160,51 @@ values). Against float64 both read the same: coarse 16 / 16 and 8 / 8 argmin and
 The one fine miss is in both legs and in a record made of particles whose two best translations tie within the
 kernel's fp32 error. AICLK 1350 MHz inside the calls.
 
-Files: `wg2k.status`, `wg2a_kpack.status`.
+Through RELION on 8 chips, 3 ranks x K=4, one tree, 2026-11-30 00:24Z-01:31Z. Chip-ms per particle, busy + idle:
+
+| state | arm | iteration | next iteration | coarse product | load1 |
+|---|---|---|---|---|---|
+| it014 (36,864 orientations, 285 px) | packed k13_k1 | 18.60 = 15.46 + 3.15 | 20.87 | 6.74 | 59 |
+| | unpacked k13_k0 | 27.99 = 23.95 + 4.04 | 18.32 | 13.70 | 41 |
+| | unpacked k13_k0b | 25.37 = 21.94 + 3.44 | 18.09 | 13.17 | 52 |
+| | packed k13_k1b | 18.21 = 15.06 + 3.15 | 18.19 | 6.55 | 27 |
+| it004 (4,608 orientations, 285 px) | packed k03_k1 | 10.51 = 6.37 + 4.14 | 8.32 | 1.41 | 26 |
+| | unpacked k03_k0b | 10.75 = 7.08 + 3.67 | 9.11 | 1.96 | 65 |
+| | packed k03_k1b | 10.20 = 5.98 + 4.22 | 8.90 | 1.02 | 38 |
+
+At it014 the iteration falls 26.7 -> 18.4 (x0.69) and the product halves. The iteration after it014 runs 1,021
+pixels, where K is unchanged, and reads level. At it004 busy falls 0.7-1.1 and 0.5 of it comes back as idle: at that
+shape the chips already wait for the ranks (see the full-job reading below). The first unpacked it004 arm was cut by a
+window after 5,946 particles (10.38) and is not in the table. AICLK min 1337-1343 MHz, 0 samples under 1200 in all
+seven. Packed against unpacked: 0 of 13,156 rows in Rot, Tilt, Psi and both origins at it014 and it004; Pmax differs
+on 4 rows (1.1e-4) at it014 and on 0-1 rows (5e-6) at it004, as two unpacked arms do (5 rows, 1.8e-4).
+
+Files: `wg2k.status`, `wg2a_kpack.status`, `wg2k14.status`, `wg2kb.status`.
+
+## Candidate readback sized from the recent peak: no gain, removed
+
+Reading back a candidate block of 256 or 1,024 entries a core instead of 4,096 (`e665eba0`, reverted) read level in
+ABBA on the same 8 chips: it014 25.60 / 24.47 sized against 25.99 / 25.30, coarse read 2.39 / 2.11 against 2.26 /
+2.21; it004 11.73 / 15.37 against 11.41 / 10.54. 0 pose rows either way. Files: `wg2r14.status`, `wg2r.status`.
+
+## Page groups inside a full job: the chips got faster, the iterations did not
+
+The fourth full job ran with page groups on (it stopped on host memory in its final iteration, so it has no wall).
+Per E-step on 32 chips against the job before it (`full6.split`, `full7.split`), chip-ms per particle:
+
+| iterations | before: busy + idle | with page groups: busy + idle | E-step span s |
+|---|---|---|---|
+| it004 | 9.33 + 4.11 | 7.49 + 5.92 | 44.1 -> 44.0 |
+| it005-it013 | 8.0-10.2 + 3.7-4.9 | 7.0-8.7 + 5.6-6.3 | 39-50 -> 42-49 |
+| it014 | 25.76 + 9.44 | 22.73 + 5.18 | 115.8 -> 91.9 |
+| it015-it017 | 18.3-20.4 + 2.5-2.6 | 18.9-20.0 + 2.9-3.4 | 69-75 -> 73-75 |
+
+The lever is active in the job: fine projection 3.89 -> 1.94 at it004 and busy falls 1.1-1.8 in every iteration up
+to it013. All of it returns as idle. In those iterations the chips' busy share is 0.49-0.67 in every tenth of the
+span, not only at the end, so the span is set by how fast the ranks hand particles out, and a faster kernel does not
+shorten it. The one-iteration arms read 14.68 -> 12.79 because their off arms ran at 14.11 and 15.25 where the job
+itself ran 13.44 at the same setting; the on arms (13.24, 12.34) are what the job then showed (13.41). At it014,
+where the chips are the bound (busy share 0.81), the gain holds in the job.
 
 ## it018 shape on 6 chips
 
