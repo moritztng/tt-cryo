@@ -29,4 +29,26 @@ the base is host-bound with chips idle 49 %, so the same op there trades 25 host
 by this arithmetic 32 chips turn chip-bound near 34 busy chip-ms a particle = ~110 s against 120 s today.
 The kernel time is the term to cut.
 
-it004 (size 152), lj0 (unset): E 25.7 s, busy share 0.924, AICLK min 1343. lj1 (=100) waits behind the 32-chip windows.
+it004 (size 152), lj0 (unset, 00:33Z) -> lj1 (=100, 01:28Z): arm wall 40.1 -> 54.1 s, batch-log span 25.7 -> 43.5 s
+(the log splits lj1's E-step in three at the waits behind splat batches). 0 of 13,156 rows differ in every column,
+half maps 1 - corr 1.36e-13 / 0. AICLK min 1343 / 1343, 0 under 1200, load1 at arm end 36 / 30.
+Small images lose as with the old form: the switch stays gated by size (TT_RELION_SPLAT_CHIP=252).
+
+Two processors a tile (Chip(procs=2)), one-chip gate lc8 (chip 20, 01:30Z-01:32Z, AICLK min 1350 MHz, load1 24-34):
+                              procs 1    procs 2
+  kernel, s a batch           0.9345     0.5041
+  chip-ms a particle          7.79       4.20
+  upload, chip-ms a particle  1.14       1.20
+  words_differ (444,375,000)  0          0
+  chip read bits_differ       0          0       (210,101,580 sums, 3.10 / 3.07 s)
+Through RELION on 6 chips (lm0 unset: E 75.5 s, AICLK min 1350, load1 22; lm1 =100 with two processors): lm1 has
+not run yet, the lease was held by another row at both tries (01:34Z, 02:10Z).
+
+32 chips, it026, 9 ranks, K=4, one processor a tile (rlx-full3's window 01:56Z-02:11Z, arms p26_h0 / h1 / h0b):
+  TT_RELION_SPLAT_CHIP unset / 252 / unset: E 214 / 199 / 198 s, chip-ms a particle busy + idle 18.09 + 20.24 /
+  15.14 + 21.18 / 17.51 + 18.42, AICLK min 1350 / 1350 / 1343, load1 median 95 / 71 / 89.
+  One follower, h0 -> h1: storeWeightedSums 559 -> 109 cpu-s, backproject 469 -> 28 cpu-s (+ chip_splat 10.8);
+  server cpu 18.89 -> 24.54 ms a particle.
+  Another campaign ran ~27 host threads throughout (E reads 128 s on a quiet host) and the base drifts 16 s between
+  its two arms, so the window shows no gain and no loss. h1 wrote no it026 files (the launcher's memory guard
+  tripped after the E-step), so there is no pose compare for it; h0 vs h0b 0 of 105,247 rows.
