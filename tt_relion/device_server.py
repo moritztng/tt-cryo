@@ -40,12 +40,43 @@ def guest_paths(chip):
     return "/tmp/%s.sock" % stem, "/dev/shm/%s.state" % stem
 
 
+class _Stdin:
+    """stdin by lines, with a look at the next line when it has already arrived (peek, never waits)."""
+
+    def __init__(self, fd=0):
+        self.fd, self.buf = fd, b""
+
+    def _fill(self, wait):
+        import select
+        if not wait and not select.select([self.fd], [], [], 0)[0]:
+            return False
+        got = os.read(self.fd, 1 << 16)
+        self.buf += got
+        return bool(got)
+
+    def peek(self):
+        while b"\n" not in self.buf and self._fill(False):
+            pass
+        return self.buf.partition(b"\n")[0].decode() if b"\n" in self.buf else None
+
+    def __iter__(self):
+        while True:
+            while b"\n" not in self.buf:
+                if not self._fill(True):
+                    return
+            line, _, self.buf = self.buf.partition(b"\n")
+            yield line.decode()
+
+
+STDIN = _Stdin()
+
+
 def _requests(reply, chip, held):
     """The requests in the order they are served, as (line, say, segs, guest): say writes the reply, segs is that
     client's shared segments by name. Without TT_RELION_GUEST that is stdin, line by line."""
     if os.environ.get("TT_RELION_GUEST", "0") in ("", "0"):
         segs = {}
-        for line in sys.stdin:
+        for line in STDIN:
             yield line, reply.write, segs, False
         return
     import mmap
@@ -101,6 +132,48 @@ def _requests(reply, chip, held):
         os.unlink(state)
 
 
+def _d2_views(req, shm, np):
+    """A d2 request's segment and its parts: model, eul, x, y, xr, xi, w, tx, ty, pn, [prior parts], out."""
+    N, R, O, P = req["dims"]
+    nvox = req["model"][8]
+    # "prior": [window, cap]: the candidate form. The segment then carries -log of the orientation prior [O]
+    # and of the offset prior [R] after pn, and room for cap candidates (row int32, orientation int32, delta
+    # float32) and the particles' best values [N] float64; the reply is "ok <n>", n = -1 when cap is too small.
+    pr = req.get("prior")
+    sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, N * P, N * P, N * P, R, R, R]
+    # "own": [on_1 .. on_N]: every particle against its own orientations (Resident.d2_own). eul then holds the
+    # sets one after the other, O their sum, and the reply the particles' [T_i, on_i] blocks one after the other;
+    # "own_out" is the length of that.
+    own = req.get("own")
+    sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [int(req["own_out"]) if own else R * O]
+    buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
+    return buf, np.split(buf, np.cumsum(sizes)[:-1])
+
+
+def _ahead(res, ahead, segs, np):
+    """Resident.hook (TT_RELION_OVERLAP), while the chip runs a phase of this request: when the next request has
+    arrived and is a d2 of the own form on the held model, make its host operands now (ahead)."""
+    line = STDIN.peek()
+    if line is None or line == ahead[0]:
+        return
+    ahead[:] = line, None
+    try:
+        r = json.loads(line)
+    except ValueError:
+        return
+    if (r.get("op") != "d2" or not r.get("own") or r.get("prior") or r.get("model_sent") or not r.get("staged")
+            or r["model"][0] != res.model_key):
+        return
+    name = r["shm"].lstrip("/")
+    if name not in segs:                # attached as the loop would (a staged client: nothing is closed)
+        from multiprocessing import shared_memory
+        segs[name] = shared_memory.SharedMemory(name=r["shm"])
+        segs[name].unlink()
+    N, R, O, P = r["dims"]
+    _, (mdl, eul, x, y, xr, xi, w, *_rest) = _d2_views(r, segs[name], np)
+    ahead[1] = res.prep_own((P, x.tobytes(), y.tobytes()), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), x, y)
+
+
 def main():
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)    # a stopped run closes stdin: the loop ends and the totals print
@@ -139,6 +212,8 @@ def main():
     wavg_n, wavg_s = 0, 0.0             # wavg requests and the seconds in them
     up = mm = down = 0.0
     cpu0 = None
+    guest_mode = os.environ.get("TT_RELION_GUEST", "0") not in ("", "0")
+    ahead = [None, None]                # TT_RELION_OVERLAP: the request line whose host operands are made, and they
     for line, say, segs, guest in _requests(reply, cid, lambda: (res.model_key if res is not None else None) or ""):
         req = json.loads(line)
         t0 = time.time()
@@ -198,20 +273,13 @@ def main():
                 # product drops does not cancel as in the cross term.
                 n = int(os.environ.get("TT_RELION_DIGITS", "13"))
                 res = Resident(dev, n, max(n, int(os.environ.get("TT_RELION_NORM_DIGITS", "0"))))
+                from tt_relion import resident
+                if resident.OVERLAP and not guest_mode:
+                    res.hook = lambda: _ahead(res, ahead, segs, np)
             N, R, O, P = req["dims"]
             key, X, Y, Z, initY, initZ, maxR2, pf, nvox = req["model"]
-            # "prior": [window, cap]: the candidate form. The segment then carries -log of the orientation prior [O]
-            # and of the offset prior [R] after pn, and room for cap candidates (row int32, orientation int32, delta
-            # float32) and the particles' best values [N] float64; the reply is "ok <n>", n = -1 when cap is too small.
-            pr = req.get("prior")
-            sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, N * P, N * P, N * P, R, R, R]
-            # "own": [on_1 .. on_N]: every particle against its own orientations (Resident.d2_own). eul then holds the
-            # sets one after the other, O their sum, and the reply the particles' [T_i, on_i] blocks one after the other;
-            # "own_out" is the length of that.
-            own = req.get("own")
-            sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [int(req["own_out"]) if own else R * O]
-            buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
-            mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out = np.split(buf, np.cumsum(sizes)[:-1])
+            pr, own = req.get("prior"), req.get("own")
+            buf, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out) = _d2_views(req, shm, np)
             if req.get("model_sent"):
                 res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
             res.set_radius(maxR2)       # the pass's, not the model's: coarse and fine cut one model at two radii
@@ -244,8 +312,11 @@ def main():
                     ovf_name = ovf.name
                     ovf.close()
             elif own:
+                pre = ahead[1] if ahead[0] == line else None
+                ahead[:] = None, None
                 out[:] = np.concatenate([b.ravel() for b in res.d2_own(
-                    eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty, pn.astype(np.int64), x, y)])
+                    eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty, pn.astype(np.int64), x, y,
+                    pre)])
             else:
                 res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                        pn.astype(np.int64), x, y, req.get("ref_key"), out.reshape(R, O))
