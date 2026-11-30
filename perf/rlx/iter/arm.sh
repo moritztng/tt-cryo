@@ -20,7 +20,7 @@ if [ $IT = 000 ]; then      # from the start: it001 only (the job's own argument
   args="--i $D/full.star --ref emd_2660.map --ini_high 60 --firstiter_cc --auto_refine --split_random_halves --particle_diameter 360 --ctf --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --norm --scale --pad 2 --sym C1 --low_resol_join_halves 40 --random_seed 0"
   n=$(grep -c mrcs $D/full.star); nx=001
 elif [ ! -e $D/run_it${IT}_optimiser.star ]; then
-  awk -v N=$EVERY '/^data_particles/{p=1} p && /mrcs/{n++; if(n%N!=1) next} {print}' $FROM/run_it${IT}_data.star > $D/run_it${IT}_data.star
+  awk -v N=$EVERY '/^data_particles/{p=1} p && /mrcs/{n++; if((n-1)%N) next} {print}' $FROM/run_it${IT}_data.star > $D/run_it${IT}_data.star
   for f in half1_model half2_model sampling; do cp $FROM/run_it${IT}_$f.star $D/; done
   for f in $FROM/run_it${IT}_half?_class001.mrc; do ln -sf $f $D/; done
   sed "s|$FROM/run_it${IT}|$D/run_it${IT}|g" $FROM/run_it${IT}_optimiser.star > $D/run_it${IT}_optimiser.star
@@ -54,6 +54,8 @@ p=$!
 ( while kill -0 $p 2>/dev/null; do
     if [ -e $o/run_it${nx}_data.star ] || [ -e $o/run_data.star ]; then sleep 3; kill -INT -- -$p 2>/dev/null; break; fi
     [ -e $HOME/fleet/HANDBACK ] && { say "stopped: HANDBACK"; kill -INT -- -$p 2>/dev/null; break; }
+    k=$((${k:-0} + 1))   # a window booked after the start (iter2's lib.sh exports soon)
+    [ -n "${LIST:-}" ] && [ $((k % 10)) = 0 ] && soon 120 2>/dev/null && { say "stopped: window"; kill -INT -- -$p 2>/dev/null; break; }
     sleep 2
   done ) &
 wait $p; rc=$?

@@ -13,10 +13,10 @@ import torch
 import ttnn
 
 from tt_relion.oz_fused import oz_cut
-from tt_relion.resident import KC, RBLK, _amax, _exp
+from tt_relion.resident import RBLK, _amax, _exp, k_pad
 
 rows, K, n = (int(v) for v in sys.argv[1:4]) if len(sys.argv) > 3 else (832, 26624, 13)
-Kp, rp = -(-K // KC) * KC, -(-rows // RBLK) * RBLK
+Kp, rp = k_pad(K), -(-rows // RBLK) * RBLK
 dev = ttnn.open_device(device_id=0)
 A = np.random.default_rng(0).standard_normal((rows, K), dtype=np.float32) * np.float32(1e3)
 ta = torch.from_numpy(A)

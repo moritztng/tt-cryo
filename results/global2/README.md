@@ -206,6 +206,64 @@ shorten it. The one-iteration arms read 14.68 -> 12.79 because their off arms ra
 itself ran 13.44 at the same setting; the on arms (13.24, 12.34) are what the job then showed (13.41). At it014,
 where the chips are the bound (busy share 0.81), the gain holds in the job.
 
+## The job with the hand-out in the bridge, packed K and one page build a program
+
+The fifth full job (`full9.split`) carried the three levers read since. It ran beside another group's 8-rank CPU
+solver, load1 63-134 through these iterations, so its wall is a loaded reading. Per E-step on 32 chips, chip-ms per
+particle, against the third job (`full6.split`, load1 37-118):
+
+| iterations | third job: busy + idle | this job: busy + idle | E-step span s |
+|---|---|---|---|
+| it004 | 9.33 + 4.11 | 8.18 + 3.41 | 44.1 -> 38.0 |
+| it005-it013 | 8.0-10.2 + 3.7-4.9 | 7.8-10.2 + 2.9-3.3 | 39-50 -> 36-43 |
+| it014 | 25.76 + 9.44 | 18.57 + 6.42 | 115.8 -> 82.3 |
+| it015-it017 | 18.3-20.4 + 2.5-2.6 | 20.8-22.4 + 2.8-3.4 | 69-75 -> 79-83 |
+| it018 | 6.30 + 7.77 | 9.87 + 4.04 | 46.2 -> 45.7 |
+
+AICLK min 1337 MHz inside the it004 and it014 spans and 1343 at it018, no sample under 1200 (`aiclk_estep.py`).
+The job passed the map gate (FSC against the seed runs to the reported 3.24 A).
+
+At it004 the idle that is left is whole ranks waiting: 24 job boundaries of 0.4-2.5 s where a rank's four chips
+all stand (171 chip-s, 1.63 chip-ms a particle) and ranks that finish up to 6.3 s before the span ends (138 chip-s,
+1.31). Together 3.0 of the 3.41. The boundaries are RELION reading the next job's images in one thread
+(`relion5-read-threads.patch` moves that read into the particle threads). Busy at it004 is fine projection 2.10,
+page build 1.75, candidate readback 1.36, coarse product 1.06, server host 1.05.
+
+`wg2rt.status` is the first 8-chip ABBA of the read patch at it004. The four arms ran at load1 67-264 beside other
+jobs, so the spans do not rank the settings. Whole-rank boundary gaps: 2 with RELION's read, 0 with the patch.
+0 of 13,156 rows differ in any column between all four arms.
+
+### Image reads by the particle threads, on 32 chips
+
+rlx-full3's window, 30 Nov 07:51-08:00 UTC, 9 ranks x K=4, 288 threads a rank, one binary (the job's patch series
+with `relion5-pool-even` and `relion5-read-threads`), `TT_RELION_READ_THREADS=0` against unset, order off, on, on,
+off after a warm-up (raw lines in results/full3/r_status.txt). Whole-rank idle is from `rankgaps.py <log> 4 0.3 1`:
+chip-seconds in which all four chips of a rank stand, before its first batch (head), between two of its batches for
+over 0.3 s (gaps, count in brackets) and after its last (tail).
+
+| arm | read | E-step span s | chip-ms/p | busy | idle | head | gaps | tail | AICLK min MHz | load1 median |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| r04_0 | RELION's | 33.4 | 10.18 | 6.68 | 3.50 | 113 | 147 (26) | 57 | 1337 | 156 |
+| r04_1 | threads | 30.4 | 9.28 | 7.28 | 2.00 | 99 | 0 | 54 | 1337 | 207 |
+| r04_1b | threads | 30.3 | 9.24 | 7.20 | 2.05 | 100 | 0 | 56 | 1337 | 227 |
+| r04_0b | RELION's | 31.5 | 9.61 | 6.65 | 2.96 | 87 | 141 (26) | 36 | 1337 | 126 |
+| r18_0 | RELION's | 36.5 | 11.11 | 6.20 | 4.91 | 108 | 155 (32) | 45 | 1343 | 252 |
+| r18_1 | threads | 34.0 | 10.36 | 6.87 | 3.49 | 78 | 4 (3) | 8 | 1343 | 165 |
+| r18_1b | threads | 35.1 | 10.68 | 6.75 | 3.93 | 117 | 15 (10) | 21 | 1343 | 274 |
+| r18_0b | RELION's | 36.6 | 11.15 | 6.09 | 5.06 | 128 | 193 (35) | 11 | 1343 | 251 |
+
+No AICLK sample under 1200 MHz in any arm. Every on arm gives all 105,247 particles the same orientation as the
+off arm before it (rlx-full3's comparison). The boundary gaps go: 141-147 chip-s at it004 and 155-193 at it018
+become 0-15. A third of that returns as busy time (6.7 -> 7.2 at it004), because the reads now run on the host's
+cores beside the device servers; the span falls 0.94x at it004 and 0.95x at it018. load1 here is mostly RELION's
+own 2,592 threads.
+
+All eight arms hand out shrinking last jobs (`relion5-pool-even`). Against the page-build arms an hour earlier,
+which used RELION's jobs, the tail is 36-57 chip-s at it004 where it was 155-176. That is two windows, not a pair.
+
+The head (87-128 chip-s, about 1 chip-ms a particle) belongs to a one-iteration arm: the ranks open their chips one
+after another before the first E-step. Inside a job it is 6-7 chip-s. Without it the it004 arms read about 8.3.
+
 ## it018 shape on 6 chips
 
 `wg2s.status`: two arms of one tree from the job's it017 state, 3 ranks x K=3. it018 reads 7.60 chip-ms per particle,
@@ -288,3 +346,75 @@ All three later arms give every one of the 13,156 particles the same orientation
 count as w03_0; Pmax and log-likelihood differ on one row of w03_0b (5e-6), none with one build. Half maps agree to
 1-corr <= 2.6e-12. The float64 replay of the recorded fine calls passes the same for both settings: 160 of 160 best
 translations and significant sets, error 1.059e-3.
+
+### The same pair on 32 chips
+
+rlx-full3's window, 30 Nov 06:05-06:13 UTC, 9 ranks x K=4, 288 threads a rank, bridge hand-out on, iteration 4, six
+arms in the order off, on, off, on, on, off (results/full3 has the raw status).
+
+| arm | page build | E-step span s | chip-ms/p | busy | idle | page build chip-ms/p | AICLK min MHz | load1 median |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p04_w0 | per group | 45.9 | 13.99 | 8.67 | 5.32 | 2.38 | 1337 | 66 |
+| p04_w1 | one | 42.8 | 13.03 | 7.99 | 5.05 | 1.78 | 1337 | 109 |
+| p04_0 | per group | 45.2 | 13.77 | 8.62 | 5.15 | 2.35 | 1337 | 106 |
+| p04_1 | one | 42.7 | 13.00 | 8.07 | 4.93 | 1.79 | 1337 | 103 |
+| p04_1b | one | 42.6 | 12.98 | | | | 1337 | 104 |
+| p04_0b | per group | 44.9 | 13.69 | | | | 1337 | 118 |
+
+Mean 13.82 per group, 13.00 with one build. No AICLK sample under 1200 MHz (p04_0b has one empty sysfs read). The
+last two arms have no busy / idle split: the split tool of that tree stopped on a log line two ranks wrote into each
+other. Against p04_w0 every arm gives all 105,247 particles the same orientation and origin; Pmax differs on 1-2
+rows (at most 5.9e-5) with either setting. About 28 of the host's 64 cores were taken by another campaign's host
+jobs through the whole window, so the level is a loaded one.
+
+## The same tree on a quiet host
+
+`full10.split` is the sixth full job: the fifth job's tree again, alone on the host (2,175 s against 2,711 s).
+Chip-ms per particle per E-step on 32 chips:
+
+| iterations | busy + idle | E-step span s | load1 median |
+|---|---|---|---|
+| it004 | 6.66 + 2.84 = 9.50 | 31.2 | 71 |
+| it005-it013 | 6.4-6.9 + 2.4-2.9 | 29.8-31.2 | 59-96 |
+| it014 | 15.58 + 5.78 = 21.36 | 70.2 | 56 |
+| it015-it017 | 18.2-18.6 + 2.5-2.7 | 68.2-69.9 | 35-43 |
+| it018 | 6.84 + 3.69 = 10.53 | 34.6 | 112 |
+| it019-it023 | 9.7-19.7 + 2.4-2.7 | 40.5-73.6 | 70-126 |
+
+AICLK min 1343 MHz inside the it004 and it018 spans and 1337 at it014, no sample under 1200. it015-it017 read the
+third job's level again (69-75 s), so the fifth job's 79-83 s there was the loaded host.
+
+At it004 the 2.84 idle is 23 job boundaries where a rank's four chips all stand (128 chip-s, 1.22 chip-ms a
+particle) and ranks that end before the span does (140 chip-s, 1.33). This job has neither the read patch nor the
+shrinking last jobs; the one-iteration arms with both read 0 chip-s of boundaries and 36-57 of tail. Busy 6.66:
+fine projection 1.99, page build 1.45, candidate readback 0.98, coarse product 0.97, server host 0.78.
+At it014 the tail is 369 chip-s of the 5.78 idle (3.5), and the coarse pass is product 6.52 + candidate readback 2.60.
+
+## Candidate window cut and page-build sleep (8 chips, it004)
+
+`wg2sl.status`: tree A without, tree B with the radix window cut and the sleeping page-build wait, 3 ranks x K=4.
+
+| arm | tree | chip-ms/p | busy | idle | coarse read | fine cpu | load1 start-end | cores busy | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|
+| s03_0 | A | 7.59 | 7.20 | 0.39 | 1.06 | 2.43 | 329-199 | 0.66 | 1331 |
+| s03_1 | B | 7.93 | 7.04 | 0.89 | 0.81 | 2.07 | 199-155 | 0.64 | 1343 |
+| s03_1b | B | 14.92 | 12.58 | 2.33 | 1.93 | 4.08 | 57-99 | 0.76 | 1337 |
+| s03_0b | A | 8.49 | 8.11 | 0.39 | 1.32 | 2.74 | 27-66 | 0.69 | 1337 |
+
+No sample under 1200 MHz. s03_1b and s03_0b ran two hours after the first pair, and s03_1b shared its cores with
+another arm (every term doubled, the product too), so it is not a reading. That leaves one B arm between two A arms:
+coarse read 1.06 / 1.32 -> 0.81 and fine cpu 2.43 / 2.74 -> 2.07, the two terms the change touches. The totals do
+not rank. 0 of 13,156 rows differ in any column in all three arms against s03_0, half maps 1-corr <= 2.4e-12.
+
+### The same pair at it014 (8 chips, 10:14Z-10:21Z)
+
+| arm | tree | it014 chip-ms/p | busy | idle | coarse read | coarse cpu | it015 chip-ms/p | it015 coarse read | load1 start-end | cores busy | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| s13_0 | A | 24.03 | 20.58 | 3.46 | 4.75 | 8.64 | 20.69 | 2.81 | 66-102 | 0.59 | 1337 |
+| s13_1 | B | 22.51 | 19.30 | 3.21 | 3.33 | 7.21 | 18.77 | 1.91 | 54-51 | 0.59 | 1337 |
+
+One pair, so it ranks the touched term only: the candidate readback falls 1.4 chip-ms a particle at it014 (9 orientation
+chunks a batch, 217-226 dense) and 0.9 at it015, and the coarse product is level (7.02 / 6.99 and 11.72 / 11.80).
+s13_0 has one sample under 1200 MHz of 696, the last one, as the chips close after the second E-step.
+s13_1 against s13_0 at it014: 0 of 13,156 rows in Rot / Tilt / Psi / OriginX / OriginY / LogLikeli / significant samples,
+3 Pmax rows <= 1.8e-4, half maps 1-corr <= 2.2e-12. The closing A arm is queued.

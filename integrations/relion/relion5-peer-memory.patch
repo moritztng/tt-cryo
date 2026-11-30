@@ -1,0 +1,530 @@
+--- a/src/ml_model.cpp
++++ b/src/ml_model.cpp
+@@ -1505,10 +1505,10 @@
+ 
+ 
+ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads, RFLOAT strict_lowres_exp,
+-		   const MultidimArray<RFLOAT> *fourier_mask)
++		   const MultidimArray<RFLOAT> *fourier_mask, bool do_transform)
+ {
+ 
+-	bool do_heavy(true);
++	bool do_heavy(do_transform);
+ 
+ 	int min_ires = -1;
+ 	if (strict_lowres_exp > 0)
+@@ -1839,7 +1839,7 @@
+ 
+ }
+ 
+-unsigned long long MlWsumModel::getPackSize()
++unsigned long long MlWsumModel::getPackSize(bool with_volumes)
+ {
+ 	unsigned long long packed_size = 0;
+ 	int spectral_size = (ori_size / 2) + 1;
+@@ -1856,8 +1856,11 @@
+ 
+ 	// for all class-related stuff
+ 	// data is complex: multiply by two!
++	if (with_volumes)
++	{
+ 	packed_size += nr_classes * nr_bodies * 2 * (unsigned long long) BPref[0].getSize(); // BPref.data
+ 	packed_size += nr_classes * nr_bodies * (unsigned long long) BPref[0].getSize(); // BPref.weight
++	}
+ 	packed_size += nr_classes * nr_bodies * (unsigned long long) nr_directions; // pdf_directions
+ 
+ 	// for pdf_class
+@@ -1878,9 +1881,9 @@
+ #define MAX_PACK_SIZE 67101000
+ #endif
+ 
+-void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
++void MlWsumModel::pack(MultidimArray<RFLOAT> &packed, bool with_volumes)
+ {
+-	unsigned long long packed_size = getPackSize();
++	unsigned long long packed_size = getPackSize(with_volumes);
+ 
+ 	// Get memory for the packed array
+ 	packed.clear();
+@@ -1926,6 +1929,8 @@
+ 	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
+ 	{
+ 
++		if (with_volumes)
++		{
+ 		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
+ 		{
+ 			DIRECT_MULTIDIM_ELEM(packed, idx++) = (DIRECT_MULTIDIM_ELEM(BPref[iclass].data, n)).real;
+@@ -1938,6 +1943,7 @@
+ 			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n);
+ 		}
+ 		BPref[iclass].weight.clear();
++		}
+ 		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(pdf_direction[iclass])
+ 		{
+ 			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], n);
+@@ -1966,7 +1972,7 @@
+ 	}
+ 
+ }
+-void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
++void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed, bool with_volumes)
+ {
+ 
+ 	unsigned long long idx = 0;
+@@ -2008,6 +2014,8 @@
+ 
+ 	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
+ 	{
++		if (with_volumes)
++		{
+ 		BPref[iclass].initialiseDataAndWeight(current_size);
+ 		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
+ 		{
+@@ -2018,6 +2026,7 @@
+ 		{
+ 			DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n) = DIRECT_MULTIDIM_ELEM(packed, idx++);
+ 		}
++		}
+ 		pdf_direction[iclass].resize(nr_directions);
+ 		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(pdf_direction[iclass])
+ 		{
+--- a/src/ml_model.h
++++ b/src/ml_model.h
+@@ -455,8 +455,9 @@
+ 
+ 	// Set FourierTransforms in Projector of each class
+ 	// current_size will determine the size of the transform (in number of Fourier shells) to be held in the projector ( thisClass == -1  => do all classes this call)
++	// relion5-peer-memory: do_transform = false sets the projectors up without the transform (their data stay zero)
+ 	void setFourierTransformMaps(bool update_tau2_spectra, int nr_threads = 1, RFLOAT strict_lowres_exp = -1,
+-			   const MultidimArray<RFLOAT> *fourier_mask = NULL );
++			   const MultidimArray<RFLOAT> *fourier_mask = NULL, bool do_transform = true);
+ 
+ 	// current_size will determine the size of the transform (in number of Fourier shells) to be held in the projector ( thisClass == -1  => do all classes this call)
+ 	void setFourierTransformMaps(bool update_tau2_spectra, std::vector<bool> ListCheapSetup, int nr_threads = 1, RFLOAT strict_lowres_exp = -1);
+@@ -526,14 +527,15 @@
+ 	void initZeros();
+ 
+ 	// Return the current pack size
+-	unsigned long long getPackSize();
++	// relion5-peer-memory: with_volumes = false leaves BPref's data and weight out of the pack (and untouched)
++	unsigned long long getPackSize(bool with_volumes = true);
+ 
+ 	// Pack entire structure into one large MultidimArray<RFLOAT> for reading/writing to disc
+ 	// To save memory, the model itself will be cleared after packing.
+-	void pack(MultidimArray<RFLOAT> &packed);
++	void pack(MultidimArray<RFLOAT> &packed, bool with_volumes = true);
+ 
+ 	// Fill the model again using unpack (this is the inverse operation from pack)
+-	void unpack(MultidimArray<RFLOAT> &packed);
++	void unpack(MultidimArray<RFLOAT> &packed, bool with_volumes = true);
+ 
+ 	// Pack entire structure into one large MultidimArray<RFLOAT> for shipping over with MPI
+ 	// To save memory, the model itself will be cleared after packing.
+--- a/src/ml_optimiser.cpp
++++ b/src/ml_optimiser.cpp
+@@ -3979,7 +3979,7 @@
+ }
+ 
+ 
+-void MlOptimiser::expectationSetup()
++void MlOptimiser::expectationSetup(bool do_transform)
+ {
+ #ifdef DEBUG
+     std::cerr << "Entering expectationSetup" << std::endl;
+@@ -3994,7 +3994,7 @@
+ 
+     // Initialise Projectors and fill vector with power_spectra for all classes
+     MultidimArray<RFLOAT> *my_fourier_mask = (XSIZE(helical_fourier_mask) > 0) ? &helical_fourier_mask : NULL;
+-    mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask);
++    mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask, do_transform);
+ 
+     // Initialise all weighted sums to zero
+     wsum_model.initZeros();
+--- a/src/ml_optimiser.h
++++ b/src/ml_optimiser.h
+@@ -1010,7 +1010,8 @@
+ 	 * explicitly later.*/
+ 	void expectationSetup(std::vector<bool> cheapSetup);
+ 
+-	void expectationSetup();
++	// relion5-peer-memory: do_transform = false leaves the reference transform to the caller
++	void expectationSetup(bool do_transform = true);
+ 
+ 	/* Check whether everything fits into memory, possibly adjust nr_pool and setup thread task managers */
+ 	void expectationSetupCheckMemory(int myverb = 1);
+--- a/src/ml_optimiser_mpi.cpp
++++ b/src/ml_optimiser_mpi.cpp
+@@ -18,6 +18,7 @@
+  * author citations must be preserved.
+  ***************************************************************************/
+ #include "src/ml_optimiser_mpi.h"
++#include "src/peer_memory.h"
+ #include "src/ml_optimiser.h"
+ #ifdef _CUDA_ENABLED
+ 	#include "src/acc/cuda/cuda_ml_optimiser.h"
+@@ -998,6 +999,126 @@
+ #endif
+ }
+ 
++#ifdef USE_MPI_COLLECTIVE
++// relion5-peer-memory. With one reference per half set, the first follower of a half (rank 1, and rank 2 when the data are
++// split) is the only rank that reads the summed volumes: it does the FSC and the reconstruction. So it adds the other
++// followers' volumes to its own straight from their memory, and nothing is packed or sent back. Before the E-step the
++// followers of a half all transform the same reference: the first follower does it once and the others read the
++// result from its memory. That one transform is made by the second follower of the half, and no rank waits at the top
++// of an iteration: the first follower is still writing the last iteration's files then, and the others set up
++// meanwhile. TT_RELION_PEER_MEMORY=0 takes RELION's code for all of it.
++static bool peerSingle(const MlOptimiserMpi &o) // the same on every rank, the leader included
++{
++	static const bool on = !(getenv("TT_RELION_PEER_MEMORY") != NULL && atoi(getenv("TT_RELION_PEER_MEMORY")) == 0);
++	return on && o.mymodel.nr_classes * o.mymodel.nr_bodies == 1;
++}
++
++static bool peerMemory(const MlOptimiserMpi &o)
++{
++	return peerSingle(o) && o.mymodel.PPref.size() == 1;
++}
++
++// The follower that transforms the reference for its half: the second one where the half has two.
++static int peerSetupRoot(const MlOptimiserMpi &o)
++{
++	const int step = o.do_split_random_halves ? 2 : 1, first = (o.node->rank - 1) % step + 1;
++	return first + step < o.node->size ? first + step : first;
++}
++
++// The first follower of this rank's half (halves = true and the data are split) or of all followers. Its pid goes to
++// the others, which admit it to their memory.
++static int peerRoot(MlOptimiserMpi &o, bool halves = true)
++{
++	const bool split = halves && o.do_split_random_halves;
++	const int root = split ? 2 - o.node->rank % 2 : 1;
++	long pid = getpid();
++	o.node->relion_MPI_Bcast(&pid, 1, MPI_LONG, 0, split ? o.node->splitC : o.node->followerC);
++	if (o.node->rank != root) peerAllow(pid);
++	return root;
++}
++
++// One array of rank root against the same array of the ranks root + step, root + 2 step, ... up to last: summed into
++// root's (sum = true) or copied from root's to the others' (there root may be any of them). By MPI where the memory is
++// closed. The default ranks are the other followers of root's half.
++template <typename T>
++static void peerArray(MlOptimiserMpi &o, int root, MultidimArray<T> &array, bool sum, int step = 0, int last = 0)
++{
++	MPI_Status status;
++	const std::ptrdiff_t n = MULTIDIM_SIZE(array) * (sizeof(T) / sizeof(RFLOAT));
++	if (step == 0) step = o.do_split_random_halves ? 2 : 1;
++	if (last == 0) last = o.node->size - 1;
++	if (!sum)
++	{
++		// Copy: the others read root's array at the same time, each on its own threads
++		long at[3] = {(long)getpid(), (long)MULTIDIM_ARRAY(array), (long)n};
++		int direct;
++		if (o.node->rank == root)
++		{
++			const int first = (root - 1) % step + 1;
++			peerAllowAll(true);
++			for (int peer = first; peer <= last; peer += step)
++				if (peer != root) o.node->relion_MPI_Send(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD);
++			for (int peer = first; peer <= last; peer += step)
++			{
++				if (peer == root) continue;
++				o.node->relion_MPI_Recv(&direct, 1, MPI_INT, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
++				if (!direct) o.node->relion_MPI_Send(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD);
++			}
++			peerAllowAll(false);
++		}
++		else if (o.node->rank <= last && (o.node->rank - root) % step == 0)
++		{
++			o.node->relion_MPI_Recv(at, 3, MPI_LONG, root, MPITAG_PACK, MPI_COMM_WORLD, status);
++			if (at[2] != n) REPORT_ERROR("peerArray: the followers of a half hold arrays of different size");
++			direct = peerGet(at[0], MULTIDIM_ARRAY(array), (void *)at[1], n * sizeof(RFLOAT));
++			o.node->relion_MPI_Send(&direct, 1, MPI_INT, root, MPITAG_PACK, MPI_COMM_WORLD);
++			if (!direct) o.node->relion_MPI_Recv(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, root, MPITAG_PACK, MPI_COMM_WORLD, status);
++		}
++	}
++	else if (o.node->rank == root)
++	{
++		MultidimArray<RFLOAT> other;
++		for (int peer = root + step; peer <= last; peer += step)
++		{
++			long at[3]; // pid, address, values
++			o.node->relion_MPI_Recv(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
++			if (at[2] != n) REPORT_ERROR("peerArray: the followers of a half hold arrays of different size");
++			RFLOAT *mine = (RFLOAT *)MULTIDIM_ARRAY(array), *theirs = (RFLOAT *)at[1];
++			int direct = peerReadable(at[0], theirs);
++			if (direct) peerAdd(at[0], mine, theirs, n);
++			o.node->relion_MPI_Send(&direct, 1, MPI_INT, peer, MPITAG_PACK, MPI_COMM_WORLD);
++			if (!direct)
++			{
++				other.resize(n);
++				o.node->relion_MPI_Recv(MULTIDIM_ARRAY(other), n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
++				PARALLEL_IF_BIG(n)
++				for (std::ptrdiff_t i = 0; i < n; i++)
++					mine[i] += DIRECT_MULTIDIM_ELEM(other, i);
++			}
++		}
++	}
++	else if (o.node->rank <= last && (o.node->rank - root) % step == 0)
++	{
++		long at[3] = {(long)getpid(), (long)MULTIDIM_ARRAY(array), (long)n};
++		int direct;
++		o.node->relion_MPI_Send(at, 3, MPI_LONG, root, MPITAG_PACK, MPI_COMM_WORLD);
++		o.node->relion_MPI_Recv(&direct, 1, MPI_INT, root, MPITAG_PACK, MPI_COMM_WORLD, status);
++		if (!direct)
++			o.node->relion_MPI_Send(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, root, MPITAG_PACK, MPI_COMM_WORLD);
++	}
++}
++
++template <typename T>
++static size_t peerHash(const MultidimArray<T> &array)
++{
++	size_t h = 0;
++	const size_t *word = (const size_t *)MULTIDIM_ARRAY(array);
++	for (size_t i = 0; i < MULTIDIM_SIZE(array) * sizeof(T) / sizeof(size_t); i++)
++		h = h * 1099511628211UL ^ word[i];
++	return h;
++}
++#endif
++
+ void MlOptimiserMpi::expectation()
+ {
+ #ifdef TIMING
+@@ -1030,12 +1151,38 @@
+ #endif
+ 	if (!node->isLeader())
+ 	{
++#ifdef USE_MPI_COLLECTIVE
++		if (peerMemory(*this))
++		{
++			// TT_RELION_PEER_CHECK=1: every follower also makes the transform itself and says whether it got the same bits
++			static const bool check = getenv("TT_RELION_PEER_CHECK") != NULL && atoi(getenv("TT_RELION_PEER_CHECK")) != 0;
++			const int root = peerSetupRoot(*this);
++			MlOptimiser::expectationSetup(node->rank == root || check);
++			TTIT("s_own");
++			const size_t own = check ? peerHash(mymodel.PPref[0].data) + peerHash(mymodel.tau2_class[0]) : 0;
++			peerArray(*this, root, mymodel.PPref[0].data, false);
++			if (!fix_tau) peerArray(*this, root, mymodel.tau2_class[0], false);
++			TTIT("s_ref");
++			if (check && node->rank != root)
++				fprintf(stderr, "TTPEER rank %d iteration %d reference transform %s\n", node->rank, iter,
++						own == peerHash(mymodel.PPref[0].data) + peerHash(mymodel.tau2_class[0]) ? "same" : "DIFFERS");
++		}
++		else
++#endif
+ 		MlOptimiser::expectationSetup();
+ 
+ 		mydata.MDimg.clear();
+ 
+ #if !defined(__APPLE__)
+-		malloc_trim(0);
++		// relion5-peer-memory: only the first trim of a run frees memory that stays freed (MDimg). The later ones walk the heap
++		// on every follower at once and the E-step faults the pages back in. TT_RELION_TRIM=1 keeps them all.
++		static const bool always = getenv("TT_RELION_TRIM") != NULL && atoi(getenv("TT_RELION_TRIM")) != 0;
++		static bool trimmed = false;
++		if (always || !trimmed)
++		{
++			malloc_trim(0);
++			trimmed = true;
++		}
+ #endif
+ 	}
+ 
+@@ -1868,12 +2015,14 @@
+ 
+ 					b->backprojectors[j].clear();
+ 				}
++				TTIT("c_sums");
+ 
+ 				for (int j = 0; j < b->coarseProjectionPlans.size(); j++)
+ 					b->coarseProjectionPlans[j].clear();
+ 
+ 				delete b;
+ 				accDataBundles.clear();
++				TTIT("c_bundle");
+ 
+ 				// Now clean up
+ 				unsigned nr_classes = mymodel.nr_classes;
+@@ -2063,8 +2212,9 @@
+ #ifdef USE_MPI_COLLECTIVE
+ 		if (!node->isLeader())
+ 		{
+-			// First all followers pack up their wsum_model
+-			wsum_model.pack(Mpack);
++			// First all followers pack up their wsum_model (relion5-peer-memory: without the volumes)
++			const bool peer = peerMemory(*this);
++			wsum_model.pack(Mpack, !peer);
+ 			Msum.initZeros(Mpack);
+ 
+ 			if (do_split_random_halves)
+@@ -2076,7 +2226,13 @@
+  #endif
+ 
+ 			Mpack.clear();
+-			wsum_model.unpack(Msum);
++			wsum_model.unpack(Msum, !peer);
++			if (peer)
++			{
++				const int root = peerRoot(*this);
++				peerArray(*this, root, wsum_model.BPref[0].data, true);
++				peerArray(*this, root, wsum_model.BPref[0].weight, true);
++			}
+ 		}
+ #else
+ 		// Loop over possibly multiple instances of Mpack of maximum size
+@@ -2270,28 +2426,38 @@
+ 	// The leader does not have a wsum_model!
+ 	if (!node->isLeader())
+ 	{
++		// relion5-peer-memory: at the last iteration (do_join_random_halves) rank 1 alone reconstructs, so the volumes
++		// stay out of the pack and rank 1 adds rank 2's to its own. With do_always_join_random_halves rank 2
++		// reconstructs from the joined sums as well: RELION's code.
++		const bool peer = peerMemory(*this) && do_join_random_halves;
+ 		if (node->rank == 1)
+ 		{
+ 			if (verb > 0) std::cout << " Combining two random halves ..."<< std::endl;
+-			wsum_model.pack(Mpack);
+-			Msum.resize(wsum_model.getPackSize());
++			wsum_model.pack(Mpack, !peer);
++			Msum.resize(wsum_model.getPackSize(!peer));
+ 			node->relion_MPI_Recv(MULTIDIM_ARRAY(Msum), MULTIDIM_SIZE(Msum), MY_MPI_DOUBLE, 2, MPITAG_PACK, MPI_COMM_WORLD, status);
+ 			Mpack += Msum;
+ 			Msum.clear();
+ 		}
+ 		else if (node->rank == 2)
+ 		{
+-			wsum_model.pack(Mpack);
++			wsum_model.pack(Mpack, !peer);
+ 			node->relion_MPI_Send(MULTIDIM_ARRAY(Mpack), MULTIDIM_SIZE(Mpack), MY_MPI_DOUBLE, 1, MPITAG_PACK, MPI_COMM_WORLD);
+ 		}
+ 		else
+-			Mpack.resize(wsum_model.getPackSize());
++			Mpack.resize(wsum_model.getPackSize(!peer));
+ 
+ 		// rank one sends Mpack to everyone else
+ 		node->relion_MPI_Bcast(MULTIDIM_ARRAY(Mpack), MULTIDIM_SIZE(Mpack), MY_MPI_DOUBLE, 0, node->followerC);
+ 
+ 		// Everyone unpacks the new Mpack
+-		wsum_model.unpack(Mpack);
++		wsum_model.unpack(Mpack, !peer);
++		if (peer)
++		{
++			const int root = peerRoot(*this, false);
++			peerArray(*this, root, wsum_model.BPref[0].data, true, 1, 2);
++			peerArray(*this, root, wsum_model.BPref[0].weight, true, 1, 2);
++		}
+ 	}
+ #else
+ 	int piece = 0;
+@@ -3891,6 +4057,9 @@
+ 
+ 		// Nobody can start the next iteration until everyone has finished
+ 		TTIT("top");
++#ifdef USE_MPI_COLLECTIVE
++		if (!peerSingle(*this))
++#endif
+ 		MPI_Barrier(MPI_COMM_WORLD);
+ 
+ 		if (gradient_refine && iter < 10)
+--- a/src/peer_memory.h
++++ b/src/peer_memory.h
+@@ -0,0 +1,99 @@
++// relion5-peer-memory: the ranks of a job that share a host read each other's volumes directly, on the
++// big-array threads, instead of packing them into a second array and passing that through MPI on one thread each.
++// A volume of box 360 at padding 2 is 4.5 GB per rank; the weighted sums of an iteration went through pack,
++// MPI_Allreduce and unpack on every follower (about 40 GB of memory traffic per rank) though one rank per half reads them.
++// The call is process_vm_readv (Linux); every function returns false where the kernel refuses
++// (another host, another user, no permission), and the caller then takes its MPI path.
++#ifndef PEER_MEMORY_H_
++#define PEER_MEMORY_H_
++
++#include <vector>
++#include <unistd.h>
++#include "src/multidim_array.h"
++#include "src/error.h"
++
++#ifdef __linux__
++#include <sys/uio.h>
++#include <sys/prctl.h>
++
++// Let process pid read this process (Yama's ptrace_scope 1 admits only ancestors unless told).
++static inline void peerAllow(long pid)
++{
++	prctl(PR_SET_PTRACER, (unsigned long)pid, 0, 0, 0);
++}
++
++static inline bool peerMove(long pid, void *local, void *remote, size_t bytes)
++{
++	for (size_t done = 0; done < bytes; )
++	{
++		struct iovec l = {(char *)local + done, bytes - done}, r = {(char *)remote + done, bytes - done};
++		const ssize_t k = process_vm_readv(pid, &l, 1, &r, 1, 0);
++		if (k <= 0) return false;
++		done += k;
++	}
++	return true;
++}
++
++// Whether this process may read the memory of process pid at address remote.
++static inline bool peerReadable(long pid, const void *remote)
++{
++	char byte;
++	return peerMove(pid, &byte, (void *)remote, 1);
++}
++
++// local[i] += the n values at address remote of process pid. Call only after peerReadable said yes.
++template <typename T>
++static inline void peerAdd(long pid, T *local, const T *remote, size_t n)
++{
++	const size_t chunk = (size_t)1 << 15; // values per read: stays in a core's cache between the read and the add
++	const long nr_chunks = (n + chunk - 1) / chunk;
++	long failed = 0;
++	#pragma omp parallel num_threads(bigArrayThreads()) reduction(+:failed)
++	{
++		std::vector<T> buf(chunk);
++		#pragma omp for schedule(static)
++		for (long c = 0; c < nr_chunks; c++)
++		{
++			const size_t first = c * chunk, m = (n - first < chunk) ? n - first : chunk;
++			if (!peerMove(pid, buf.data(), (void *)(remote + first), m * sizeof(T))) { failed++; continue; }
++			for (size_t i = 0; i < m; i++)
++				local[first + i] += buf[i];
++		}
++	}
++	if (failed > 0) REPORT_ERROR("peerAdd: reading a rank's volume failed part way");
++}
++
++// Let every process of this user read this process while a copy is out (Yama admits one named pid otherwise).
++static inline void peerAllowAll(bool on)
++{
++	prctl(PR_SET_PTRACER, on ? PR_SET_PTRACER_ANY : 0UL, 0, 0, 0);
++}
++
++// Copy bytes from address remote of process pid to local. false = refused before anything was read.
++static inline bool peerGet(long pid, void *local, void *remote, size_t bytes)
++{
++	const size_t chunk = (size_t)2 << 20;
++	if (bytes == 0) return true;
++	if (!peerMove(pid, local, remote, 1)) return false;
++	const long nr_chunks = (bytes + chunk - 1) / chunk;
++	long failed = 0;
++	#pragma omp parallel for num_threads(bigArrayThreads()) schedule(static) reduction(+:failed)
++	for (long c = 0; c < nr_chunks; c++)
++	{
++		const size_t first = c * chunk, m = (bytes - first < chunk) ? bytes - first : chunk;
++		if (!peerMove(pid, (char *)local + first, (char *)remote + first, m)) failed++;
++	}
++	if (failed > 0) REPORT_ERROR("peerGet: reading a rank's volume failed part way");
++	return true;
++}
++
++#else
++
++static inline void peerAllow(long) {}
++static inline bool peerReadable(long, const void *) { return false; }
++template <typename T> static inline void peerAdd(long, T *, const T *, size_t) {}
++static inline void peerAllowAll(bool) {}
++static inline bool peerGet(long, void *, void *, size_t) { return false; }
++
++#endif
++#endif

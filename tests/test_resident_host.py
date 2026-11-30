@@ -263,7 +263,7 @@ def test_own_form_scores_each_particle_on_its_own_set():
 
     rng = np.random.default_rng(5)
     # 1,500 pixels are two chunks; 285 are part of one, and K then holds only the tiles they fill
-    for P, Kp, N, tight in ((1500, 4320, 5, 0), (1500, 4320, 5, 1), (1500, 4320, 1, 0), (285, 960 if rs.K_PACK else 2400, 5, 1)):
+    for P, Kp, N, tight in ((1500, 4320, 5, 0), (1500, 4320, 5, 1), (1500, 4320, 1, 0), (285, (576 if rs.K_FIT else 960) if rs.K_PACK else rs.k_pad(2048), 5, 1)):
         x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
         free = 3 * 4 * 13 * Kp * 96 * 2 if tight else 1 << 40
         r = Resident(None)
