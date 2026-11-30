@@ -288,3 +288,23 @@ All three later arms give every one of the 13,156 particles the same orientation
 count as w03_0; Pmax and log-likelihood differ on one row of w03_0b (5e-6), none with one build. Half maps agree to
 1-corr <= 2.6e-12. The float64 replay of the recorded fine calls passes the same for both settings: 160 of 160 best
 translations and significant sets, error 1.059e-3.
+
+### The same pair on 32 chips
+
+rlx-full3's window, 30 Nov 06:05-06:13 UTC, 9 ranks x K=4, 288 threads a rank, bridge hand-out on, iteration 4, six
+arms in the order off, on, off, on, on, off (results/full3 has the raw status).
+
+| arm | page build | E-step span s | chip-ms/p | busy | idle | page build chip-ms/p | AICLK min MHz | load1 median |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p04_w0 | per group | 45.9 | 13.99 | 8.67 | 5.32 | 2.38 | 1337 | 66 |
+| p04_w1 | one | 42.8 | 13.03 | 7.99 | 5.05 | 1.78 | 1337 | 109 |
+| p04_0 | per group | 45.2 | 13.77 | 8.62 | 5.15 | 2.35 | 1337 | 106 |
+| p04_1 | one | 42.7 | 13.00 | 8.07 | 4.93 | 1.79 | 1337 | 103 |
+| p04_1b | one | 42.6 | 12.98 | | | | 1337 | 104 |
+| p04_0b | per group | 44.9 | 13.69 | | | | 1337 | 118 |
+
+Mean 13.82 per group, 13.00 with one build. No AICLK sample under 1200 MHz (p04_0b has one empty sysfs read). The
+last two arms have no busy / idle split: the split tool of that tree stopped on a log line two ranks wrote into each
+other. Against p04_w0 every arm gives all 105,247 particles the same orientation and origin; Pmax differs on 1-2
+rows (at most 5.9e-5) with either setting. About 28 of the host's 64 cores were taken by another campaign's host
+jobs through the whole window, so the level is a loaded one.
