@@ -241,8 +241,8 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
         if need > max_cap or 2 * ncores * need >= rows * cols:
             return None
         return cand_compact(D, thr, rows, cols, need, max_cap, sub)
-    o = np.ascontiguousarray(ttnn.to_torch(OUT).numpy()).astype(np.int64) & 0xffffffff
-    idx = np.concatenate([o[j, 0:2 * cnt[j]:2] for j in range(ncores)])
-    val = np.concatenate([o[j, 1:2 * cnt[j]:2] for j in range(ncores)]).astype(np.uint32).view(np.float32)
+    o = ttnn.to_torch(OUT).numpy()              # only the filled part of each core's row is converted
+    idx = np.concatenate([o[j, 0:2 * cnt[j]:2] for j in range(ncores)]).astype(np.int64) & 0xffffffff
+    val = (np.concatenate([o[j, 1:2 * cnt[j]:2] for j in range(ncores)]).astype(np.int64) & 0xffffffff).astype(np.uint32).view(np.float32)
     sub("rd_out_s", ts)
     return idx, val
