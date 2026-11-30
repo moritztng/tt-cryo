@@ -54,6 +54,8 @@ p=$!
 ( while kill -0 $p 2>/dev/null; do
     if [ -e $o/run_it${nx}_data.star ] || [ -e $o/run_data.star ]; then sleep 3; kill -INT -- -$p 2>/dev/null; break; fi
     [ -e $HOME/fleet/HANDBACK ] && { say "stopped: HANDBACK"; kill -INT -- -$p 2>/dev/null; break; }
+    k=$((${k:-0} + 1))   # a window booked after the start (iter2's lib.sh exports soon)
+    [ -n "${LIST:-}" ] && [ $((k % 10)) = 0 ] && soon 120 2>/dev/null && { say "stopped: window"; kill -INT -- -$p 2>/dev/null; break; }
     sleep 2
   done ) &
 wait $p; rc=$?
