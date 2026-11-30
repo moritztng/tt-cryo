@@ -183,13 +183,17 @@ def oz_cut(X, ea, n, grp=2):
 KCDIR = kernel_dir("cand")
 
 
-def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17):
+def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
     """Candidate compaction of d2 on chip. D fp32 TILE [R, O] (R, O multiples of 32), thr fp32 RM [R/32, 32] per-row
     thresholds. Every element D[r, c] < thr[r] with r < rows, c < cols is emitted as (r * cols + c, value) exactly.
     Returns (idx int64, val float32). A core over cap still counts everything, so an overflow reruns once with the
     cap sized from the measured maximum (broad particles: 832 significant samples, runs/dc1); None only if that
-    would exceed max_cap (caller reads D back in full)."""
+    would exceed max_cap (caller reads D back in full). sub(name, t0) -> now books the scan, the count readback and
+    the output readback apart (TT_RELION_SUBPHASE)."""
+    import time
+
     import numpy as np
+    sub, ts = sub or (lambda name, t0: t0), time.time()
     assert cap % 256 == 0  # flush offsets stay 2 KiB aligned and the last rounded write stays inside the row
     dev = D.device()
     R, O = int(D.padded_shape[-2]), int(D.padded_shape[-1])
@@ -224,7 +228,9 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17):
                                                                     OUT.buffer_address(), CNT.buffer_address()],
                               config=ttnn.ReaderConfigDescriptor())
     ttnn.generic_op([D, thr, OUT, CNT], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
+    ts = sub("rd_scan_s", ts)
     cnt = ttnn.to_torch(CNT).numpy().astype(np.int64)[:, 0]
+    ts = sub("rd_cnt_s", ts)
     if cnt.max() > cap:
         need = int(cap)
         while need < int(cnt.max()):
@@ -234,8 +240,9 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17):
         # would move at least as many bytes as reading D whole, return None to read D directly.
         if need > max_cap or 2 * ncores * need >= rows * cols:
             return None
-        return cand_compact(D, thr, rows, cols, need, max_cap)
+        return cand_compact(D, thr, rows, cols, need, max_cap, sub)
     o = np.ascontiguousarray(ttnn.to_torch(OUT).numpy()).astype(np.int64) & 0xffffffff
     idx = np.concatenate([o[j, 0:2 * cnt[j]:2] for j in range(ncores)])
     val = np.concatenate([o[j, 1:2 * cnt[j]:2] for j in range(ncores)]).astype(np.uint32).view(np.float32)
+    sub("rd_out_s", ts)
     return idx, val
