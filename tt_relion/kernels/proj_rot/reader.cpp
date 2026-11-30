@@ -5,8 +5,9 @@
 // the imaginary corners of Friedel-flipped pixels (xp < 0): exact, since lerp(-a, -b, f) == -lerp(a, b, f) in IEEE.
 // NA > 0 (the direct squared difference): the seventh word of an orientation's row names its particle, and per chunk
 // that particle's NA image pages (sqrt(w), then re, im per translation, already times sqrt(w)) go to compute as well.
-// NG image tensors of one shape hold NG groups of translations: the first group's pages are read before the gather,
-// the others after it, while compute lerps (cb_a holds two groups, and compute takes none before the corners).
+// NG groups of translations come as NG image tensors of one shape (GS = 0) or as one tensor whose S pages per chunk
+// hold them GS pages apart: the first group's pages are read before the gather, the others after it, while compute
+// lerps (cb_a holds two groups, and compute takes none before the corners).
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
@@ -44,6 +45,7 @@ void kernel_main() {
     const uint32_t NA = DIRECT ? 2 * get_arg_val<uint32_t>(2) + 1 : 0;     // T translations, a runtime argument
     const uint32_t S = get_arg_val<uint32_t>(3);                           // image pages per chunk in the tensor, >= NA
     const uint32_t NG = NA ? get_arg_val<uint32_t>(4) : 0;
+    const uint32_t GS = get_arg_val<uint32_t>(5);                          // pages from one group to the next in a chunk
     const auto images = [&](uint32_t g, uint32_t a0) {
         const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
         cb_reserve_back(cb_a, NA);
@@ -115,7 +117,7 @@ void kernel_main() {
                 }
             }
             cb_push_back(cb_v, 16);
-            for (uint32_t g = 1; g < NG; ++g) images(g, (part * NC + ch) * S);
+            for (uint32_t g = 1; g < NG; ++g) images(g, (part * NC + ch) * S + g * GS);
         }
     }
 }

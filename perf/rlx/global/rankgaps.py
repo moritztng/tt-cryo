@@ -1,5 +1,6 @@
 """Per rank (K chips each), from the TTC lines of one E-step: time before its first batch, gaps inside where none of
-its chips works (job boundaries), time after its last batch. usage: rankgaps.py refine.log K [min_gap_s]"""
+its chips works (job boundaries), time after its last batch. usage: rankgaps.py refine.log K [min_gap_s [estep]]
+(estep: the n-th E-step of the log, 1-based; default the one with most batches)"""
 import sys
 from collections import defaultdict
 K = int(sys.argv[2]); g0 = float(sys.argv[3]) if len(sys.argv) > 3 else 0.3
@@ -14,7 +15,8 @@ segs, cur, end = [], [], None
 for r in allr:
     if end is not None and r[0] - end > 2.0: segs.append(cur); cur = []
     cur.append(r); end = max(end or 0, r[1])
-segs.append(cur); seg = max(segs, key=len); a, b = seg[0][0], max(r[1] for r in seg)
+segs.append(cur); segs = [g for g in segs if len(g) >= 100]
+seg = segs[int(sys.argv[4]) - 1] if len(sys.argv) > 4 else max(segs, key=len); a, b = seg[0][0], max(r[1] for r in seg)
 tot = defaultdict(float)
 print(f"span {b-a:.1f} s, {len(iv)} ranks x {K} chips, gaps >= {g0} s")
 for rk in sorted(iv):

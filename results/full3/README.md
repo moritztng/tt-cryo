@@ -186,3 +186,200 @@ Three arms at the it026 shape, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, bi
   23,633 thread-seconds of wall in the base arm; with the splat on the chip it took 109 cpu-s inside 22,090.
 
 Raw lines: `h_status.txt`.
+
+## Hand-out window: the bridge's native hand-out and K pack on 32 chips (04:56Z to 05:33Z, 30 Nov)
+
+Eighteen one-iteration arms, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, tree `77d4aa96`, binary relion-xk with
+that tree's bridge linked in (`build_xn.sh`). The hand-out arms differ only in `TT_RELION_NATIVE`, the K pack arms only
+in `TT_RELION_K_PACK` (on by default). The first arm of each shape is a warm-up.
+
+| shape | arm | setting | E-step span s | chip-ms a particle (busy + idle) | busy share | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| it004 | n04_k0 | K pack off | 70.8 | | 0.45 | 1343 | 122 |
+| it004 | n04_p | Python hand-out | 73.2 | 22.31 (8.36 + 13.95) | 0.38 | 1337 | 120 |
+| it004 | n04_n | native | 52.3 | 15.93 (9.88 + 6.05) | 0.62 | 1337 | 134 |
+| it004 | n04_nb | native | 49.3 | | 0.63 | 1337 | 130 |
+| it004 | n04_pb | Python | 75.3 | 22.95 (8.38 + 14.57) | 0.37 | 1337 | 138 |
+| it014 | k14_0 | K pack off | 118.9 | 36.13 (26.99 + 9.14) | 0.75 | 1343 | 118 |
+| it014 | k14_1 | K pack on | 89.2 + 22.4 | 30.58 (21.49 + 9.09) | 0.70 | 1337 | 120 |
+| it014 | k14_1b | K pack on | 90.9 | 27.64 (20.04 + 7.61) | 0.73 | 1337 | 119 |
+| it014 | k14_0b | K pack off | 109.6 | 33.30 (24.98 + 8.32) | 0.75 | 1343 | 132 |
+| it018 | n18_p | Python | 68.0 | 20.72 (5.90 + 14.83) | 0.29 | 1343 | 175 |
+| it018 | n18_n | native | 50.4 | 15.36 (8.86 + 6.49) | 0.58 | 1343 | 135 |
+| it018 | n18_nb | native | 49.6 | 15.13 (9.16 + 5.97) | 0.61 | 1331 | 137 |
+| it018 | n18_pb | Python | 69.3 | 21.09 (5.91 + 15.18) | 0.28 | 1343 | 174 |
+| it026 | n26_p | Python | 194.0 | 29.54 (12.81 + 16.73) | 0.43 | 1343 | 133 |
+| it026 | n26_n | native | 181.1 | 27.57 (13.28 + 14.29) | 0.48 | 1343 | 147 |
+
+- Native hand-out: the E-step span drops 73.2 / 75.3 to 52.3 / 49.3 s at it004 (0.68x), 68.0 / 69.3 to 50.4 / 49.6 s at
+  it018 (0.73x) and 194.0 to 181.1 s at it026 (0.93x, one pair). The chips wait less between batches: idle 14 to 6
+  chip-ms a particle at it004 and it018. Each native arm's log has `native hand-out on (10 lead threads, batch 32)`
+  once per follower, and no arm fell back to the host.
+- Poses: 0 of 105,247 rows differ in Rot, Tilt, Psi and both origins between Python and native at it004 (both pairs),
+  it018 (both pairs) and it026. `_rlnNrOfSignificantSamples` differs by 1 in 2 to 4 rows at it004, as it does between the two
+  Python arms.
+- K pack at it014: span 118.9 / 109.6 s off against 90.9 s on (0.80x), chip-ms a particle 36.1 / 33.3 against 30.6 /
+  27.6. k14_1 split its E-step in two reads (93,304 + 12,040 particles), so its span is not comparable; its chip-ms is.
+  At it004 K pack does nothing (70.8 off, 73.2 / 75.3 on).
+- K pack poses: k14_1 and k14_1b agree with k14_0b in every pose column. k14_0 has one row that differs from all three
+  (Rot 2.8 deg, Tilt 2.4 deg, origin 1.9 A), including from k14_0b, which ran the same settings. That row is rerun
+  noise of the base, not the lever.
+- AICLK was 1331 MHz or more in every arm, no sample under 1200. The host was loaded throughout (load1 65 before the
+  first arm, 86 to 219 during), so the spans are slower than the same shapes in a job; read the arms against each other.
+- Both levers ride the next full job.
+
+Raw lines: `n_status.txt`.
+
+## Page-wide window: one page build per fine program on 32 chips (06:05Z to 06:18Z, 30 Nov)
+
+Ten one-iteration arms, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, `TT_RELION_NATIVE=1`, tree `735323a1`
+(`77d4aa96` + rlx-global2 `e081d56d`), binary relion-xk with the bridge linked in. The arms differ only in
+`TT_RELION_PAGE_WIDE` (default 1). The first two arms of each shape are warm-ups, also run off / on.
+
+| shape | arm | page-wide | E-step span s | chip-ms a particle (busy + idle) | busy share | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| it004 | p04_w0 | off | 45.9 | 13.99 (8.67 + 5.32) | 0.62 | 1337 | 66 |
+| it004 | p04_w1 | on | 42.8 + 1.0 | 13.03 (7.99 + 5.05) | 0.61 | 1337 | 109 |
+| it004 | p04_0 | off | 45.2 + 0.6 | 13.77 (8.62 + 5.15) | 0.63 | 1337 | 106 |
+| it004 | p04_1 | on | 42.7 + 1.2 | 13.00 (8.07 + 4.93) | 0.62 | 1337 | 103 |
+| it004 | p04_1b | on | 42.6 + 1.4 | | 0.63 | 1337 | 104 |
+| it004 | p04_0b | off | 44.9 + 2.4 | | 0.63 | 1331 | 118 |
+| it018 | p18_w0 | off | 48.6 | 14.79 (8.30 + 6.49) | 0.56 | 1331 | 158 |
+| it018 | p18_w1 | on | 45.5 | 13.86 (7.67 + 6.18) | 0.55 | 1337 | 179 |
+| it018 | p18_1 | on | 46.0 + 1.0 | 14.01 (7.94 + 6.07) | 0.57 | 1343 | 149 |
+| it018 | p18_0 | off | 47.7 | 14.55 (8.26 + 6.29) | 0.57 | 1343 | 198 |
+
+- Page-wide: the E-step span drops 45.8 to 47.3 s off against 43.8 to 44.0 s on at it004 (0.94x) and 48.6 / 47.7 against
+  45.5 / 47.0 s at it018 (0.96x). Chip-ms a particle 13.8 to 14.0 against 13.0 at it004, 14.6 to 14.8 against 13.9 to
+  14.0 at it018; the fine pass's image pages cost 2.38 against 1.78 chip-ms a particle at it004.
+- Poses: 0 of 105,247 rows differ in Rot, Tilt, Psi and both origins in every off / on pair (p04_w0 / p04_w1,
+  p04_0 / p04_1, p04_0b / p04_1b, p18_w0 / p18_w1, p18_0 / p18_1), and between the two off arms and the two on arms.
+  `_rlnNrOfSignificantSamples` differs by 1 in 2 to 3 rows at it004, as between the two off arms.
+- AICLK was 1331 MHz or more in every arm. The status line of p04_0b reads "under1200 1 min 0": its sample file ends
+  in a row cut short when the sampler was stopped, and the complete rows read 1331 or more. The host was loaded (load1
+  median 66 to 198), so read the arms against each other.
+- The chip-ms cells of p04_1b and p04_0b are empty because `ttsplit.py` stopped on a line of their logs; the span
+  lines come from the bridge's own E-step lines.
+- Page-wide rides the full job booked for 06:46Z (tree `404f862e`).
+
+## Fifth full job, full9: 2,711 s on a loaded host (06:46Z to 07:32Z, 30 Nov)
+
+Not a wall of record. full6's command on tree `404f862e` with relion-xp: the bridge's native hand-out, K pack, peer
+memory and one page build per fine program, `TT_RELION_WAVG=252 TT_RELION_NATIVE=1 TT_RELION_ITER_CLOCK=1`. One
+mpirun, rc=0, 45:11.47 = 2,711 s, 28 iterations. Another project's OpenFOAM reference run held 8 cores at 99 % from
+14 min before the start, a second container and a chip job joined later: load1 27 to 324, CPU pressure (some, 60 s
+average) 35 % near the end. full7 ran at load1 50 to 94. The job is repeated on a quiet host as full10.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -137.466; full map FSC worst shell 0.9975 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.496 / 0.491. PASS.
+
+AICLK: 75,232 samples over 32 chips. From 100 s to 2,700 s the minimum is 1337 MHz. The 800 MHz rows are the first
+~66 s (iteration 1 runs on the host, the chips are not up) and the two closing seconds.
+
+Optimiser file times (s), full7 against full9:
+
+| phase | full7 | full9 (loaded) |
+|---|---|---|
+| it001 | 50 | 65 |
+| it002 | 136 | 139 |
+| it003 | 50 | 45 |
+| it004-it013 | 507 | 459 |
+| it014-it017 | 351 | 360 |
+| it018-it023 | 465 | 468 |
+| written at it023 | 1,559 | 1,536 |
+| 0.234 deg iterations (four) | 638 | 782 |
+| last iteration before the final written at | 2,197 | 2,318 |
+| final iteration | stopped | 393 |
+
+The early iterations are 5 s each faster than full7's (the one-iteration arms read 0.68x of the E span there, the job
+shows 0.9x). From the first 0.234 deg iteration on the chips are busy half the time (share 0.48 to 0.56, 255 to 765 ms
+idle a batch) and the host load costs the most: those five iterations take 1,175 s of the 2,711.
+
+Host memory: 399 GB available at the start, 83 GB at the lowest. In the final iteration the 9 ranks hold 284 GB
+(up to 37 GB each) and the 32 chip servers 86 GB (12 GB at the start of the job, 46 GB before the 0.234 deg
+iterations). The job does not fit in 300 GB as it is. Raw lines: `full9_status.txt`.
+
+## Read-threads window: image reads by the particle threads on 32 chips (07:50Z to 08:00Z, 30 Nov)
+
+Ten one-iteration arms, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, `TT_RELION_NATIVE=1`, tree `404f862e`, one
+binary in every arm: rlx-global2's `relion_refine_mpi_xr` (its `1bae4c3b`). Off is `TT_RELION_READ_THREADS=0`
+(RELION reads a job's images on one thread before the job's threads start), on is the default of that binary. The
+binary also hands out shrinking jobs (rlx-global2 `dd0859bb`) in every arm. The first arm of each shape is a warm-up.
+
+| shape | arm | read-threads | RELION E s | E-step span s | chip-ms a particle (busy + idle) | busy share | whole-rank gaps chip-s (count) | tail chip-s | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|---|---|---|
+| it004 | r04_w | on | 38 | 33.1 | 10.08 (7.18 + 2.91) | 0.71 | | | 1337 | 94 |
+| it004 | r04_0 | off | 40 | 33.4 | 10.18 (6.68 + 3.50) | 0.66 | 147 (26) | 57 | 1337 | 156 |
+| it004 | r04_1 | on | 36 | 30.4 + 0.9 | | 0.79 | 0 (0) | 54 | 1337 | 207 |
+| it004 | r04_1b | on | 36 | 30.3 | 9.24 (7.20 + 2.05) | 0.78 | 0 (0) | 56 | 1337 | 227 |
+| it004 | r04_0b | off | 39 | 31.5 | 9.61 (6.65 + 2.96) | 0.69 | 141 (26) | 36 | 1337 | 126 |
+| it018 | r18_w | on | 40 | 34.1 | 10.41 (6.75 + 3.65) | 0.65 | | | 1337 | 123 |
+| it018 | r18_0 | off | 43 | 36.5 | 11.11 (6.20 + 4.91) | 0.56 | 155 (32) | 45 | 1343 | 252 |
+| it018 | r18_1 | on | 41 | 34.0 | 10.36 (6.87 + 3.49) | 0.66 | 4 (3) | 8 | 1343 | 165 |
+| it018 | r18_1b | on | 41 | 35.1 | 10.68 (6.75 + 3.93) | 0.63 | 15 (10) | 21 | 1343 | 274 |
+| it018 | r18_0b | off | 43 | 36.6 | 11.15 (6.09 + 5.06) | 0.55 | 193 (35) | 11 | 1343 | 251 |
+
+- Read-threads: the E-step span drops 33.4 / 31.5 s off to 30.4 / 30.3 s on at it004 (0.94x) and 36.5 / 36.6 to
+  34.0 / 35.1 s at it018 (0.95x); RELION's own E wall 40 / 39 to 36 / 36 s and 43 / 43 to 41 / 41 s. The gaps in which
+  all four chips of a rank wait for the next job's images (26 to 35 of them, 141 to 193 chip-s) go to 0 to 15 chip-s.
+- Poses: 0 of 105,247 rows differ in Rot, Tilt, Psi and both origins in every off / on pair (r04_0 / r04_1,
+  r04_0b / r04_1b, r18_0 / r18_1, r18_0b / r18_1b). The two off arms differ from each other in the same few rows of
+  the other columns as an off / on pair does (1 to 2 rows by 1 significant sample at it004, 222 to 224 rows of
+  `_rlnMaxValueProbDistribution` by at most 4.7e-4 at it018).
+- Shrinking jobs: r04_0 against the page-wide window's on arms p04_1 / p04_1b (RELION's jobs, another binary): 0 of
+  105,247 pose rows; the idle chip time after a rank's last job is 36 to 57 chip-s against 155 to 176.
+- AICLK was 1337 MHz or more in every arm, sampled during the arm. The host was loaded by the arms themselves and by
+  other rows (load1 median 94 to 274), so read the arms against each other. Against the page-wide window (it004 span
+  43.8 to 44.0 s on another binary) the spans do not compare.
+- The chip-ms cell of r04_1 is empty because `ttsplit.py` stopped on a line of its log (fixed in `cb00cce5`).
+- Both ride the next job after full10: tree `a00196b2` (`404f862e` + rlx-global2 `cb00cce5`), binary relion-xr
+  (relion-xp's patch series built with `POOL_EVEN=1 READ_THREADS=1`).
+
+## Sixth full job, full10: 2,175 s (09:26Z to 10:03Z, 30 Nov)
+
+full9's tree and build again (`404f862e`, relion-xp, same command line) on a quiet host. One mpirun, rc=0,
+36:15.35 = 2,175 s, 28 iterations, unbroken. Against full6 (2,546 s, 27 iterations) that is 0.85x, against full5
+(3,787 s) 0.57x. Under the 2,000 s target: no.
+
+Host: load1 34.7 before the start, 422 GB available. Everything that is not RELION or a chip server used 0.1 to 2.4
+cores in the samples from 09:47Z on (another reading at 09:45Z: 1.0); the closing sample reads 7.0, kernel work at
+the job's exit. CPU pressure (some, 60 s average) was 8 to 59 % during the job with nothing else running, so that
+figure is the job's own and does not show a loaded host. load1 31 to 294.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -137.316; full map FSC worst shell 0.9974 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.495 / 0.491. PASS.
+
+AICLK: 1,995 rows over 32 chips at 1 Hz. All 32 are up from 60 s (iteration 1 runs on the host). From there to the
+last second the minimum is 1337 MHz and the median of the per-second minimum 1350. Only the closing row reads 800.
+
+Optimiser file times (s):
+
+| phase | full5 | full6 | full7 | full9 (loaded) | full10 |
+|---|---|---|---|---|---|
+| it001 | 236 | 53 | 50 | 65 | 52 |
+| it002 | 180 | 175 | 136 | 139 | 110 |
+| it003 | 56 | 50 | 50 | 45 | 34 |
+| it004-it013 | 768 | 508 | 507 | 459 | 361 |
+| it014-it017 | 420 | 377 | 351 | 360 | 307 |
+| it018 to the last one before 0.234 deg | 773 | 496 | 465 | 468 | 357 |
+| first 0.234 deg iteration starts at | 2,433 | 1,656 | 1,559 | 1,536 | 1,221 |
+| 0.234 deg iterations | 789 (three) | 545 (three) | 638 (four) | 782 (four) | 607 (four) |
+| final iteration | 565 | 344 | stopped | 393 | 347 |
+| wall | 3,787 | 2,546 | (2,251) | 2,711 | 2,175 |
+
+The four 0.234 deg iterations of full10 take 113 / 201 / 150 / 143 s. full5 has seven iterations between it017 and
+the first 0.234 deg one, the others six; full5 and full6 then run three at 0.234 deg, the later jobs four. That is
+RELION's own convergence rule on one command line.
+
+it004-it013 run at 36 s each against full7's 50 (0.71x). The one-iteration arms of the hand-out window read 0.68x of
+the E-step span there, so the window pairs stand as the acceptance signal; full9's 45 s was the host load.
+
+Where the time is now: RELION's E-step timers sum to 1,576 s and M to 8 s, which leaves 591 s outside them (full6:
+1,789, 13 and 744). The last five iterations (first 0.234 deg iteration to the end) take 954 s of the 2,175. In those the chips are busy 0.54 to 0.60
+of the time and wait 170 to 610 ms between batches; before them the share is 0.65 to 0.88 with 22 to 48 ms.
+
+Host memory: 422 GB available at the start, 103 GB at the lowest, peak RSS sum 371 GB (37.2 GB a rank).
+
+The grade's join line printed a warning instead of the fit: shell 0 holds one voxel, its 2 x 2 system is singular,
+and here the determinant came out exactly 0. The fit of every other shell is unchanged; `grade.sh` now reads the
+fit line by name. Raw lines: `full10_status.txt`.

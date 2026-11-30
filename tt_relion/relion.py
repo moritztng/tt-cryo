@@ -1640,12 +1640,14 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
     return item["out"]
 
 
-# TT_RELION_NATIVE=1: the hand-out runs in tt_bridge.cpp. RELION's --j threads queue their calls there and sleep on a
-# native lock; a few threads of the bridge cut the batches, stack them and make one call a batch into native_batch, so
-# a rank has a handful of threads in the interpreter instead of --j of them. With 72 threads a chip a leader held its
-# reserved chip 61-65 ms a batch for 9.6 ms of work, the rest waiting to run again (8-chip arm j03_j288). Same batches
-# rule (_take), same chip rule (_idle), same kernels. Off with the diagnostics that wrap the per-call entries.
-_NATIVE = os.environ.get("TT_RELION_NATIVE", "") not in ("", "0")
+# TT_RELION_NATIVE (default 1): the hand-out runs in tt_bridge.cpp. RELION's --j threads queue their calls there and
+# sleep on a native lock; a few threads of the bridge cut the batches, stack them and make one call a batch into
+# native_batch, so a rank has a handful of threads in the interpreter instead of --j of them. With 72 threads a chip a
+# Python leader held its reserved chip 61-65 ms a batch for 9.6 ms of work, the rest waiting to run again; on 8 chips
+# the global iteration went from 10.4 to 8.2-8.7 chip-ms a particle with every particle's row unchanged
+# (results/global2). Same batch rule (_take), same chip rule (_idle), same kernels. Off with the diagnostics that wrap
+# the per-call entries, and with a bridge built before the hand-out (it never asks for native_config).
+_NATIVE = os.environ.get("TT_RELION_NATIVE", "1") != "0"
 
 
 def native_config():
