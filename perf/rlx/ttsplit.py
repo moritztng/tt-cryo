@@ -22,10 +22,11 @@ for ln in open(sys.argv[1], errors="replace"):
             pend[(r["N"], r["P"])].append(r)
     elif ln.startswith("TTP "):
         f = ln.split()
-        q = pend.get((int(f[1]), int(f[2])))
+        try: q = pend.get((int(f[1]), int(f[2])))
+        except (ValueError, IndexError): continue  # two ranks' lines written into each other
         if q:
             try: ph = {k: float(v) for k, v in (kv.split("=") for kv in f[3:])}
-            except ValueError: ph = {}  # two ranks' lines written into each other
+            except ValueError: ph = {}
             q.popleft()["ph"] = ph
 ev = sorted([(r["t0"], 1) for r in rows] + [(r["t0"] + r["wall"], -1) for r in rows])
 cuts, act, last = [ev[0][0]], 0, ev[0][0]

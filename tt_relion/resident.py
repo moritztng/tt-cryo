@@ -24,7 +24,11 @@ import ttnn
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, proj_rot
 
-KC = 480        # K run of the digit product (oz_fused KR = 15 tiles)
+KRUN = 480      # oz_fused's longest K run (15 tiles)
+# TT_RELION_K_FIT=1: the product's runs are sized to K. Padded to whole 480-wide runs, a 576-column product (285
+# pixels) runs 960 columns and a 2,048-column one 2,400; fitted they run 576 (2 runs of 9 tiles) and 2,080 (5 of 13).
+# Off until it has passed the float64 replay on a chip.
+K_FIT = os.environ.get("TT_RELION_K_FIT", "0") not in ("", "0")
 RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
 OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)     # orientations per product. Each chunk is
@@ -86,6 +90,12 @@ def _pool(p=[]):
 def _amax(a, axis):
     """max |a| along an axis, without the |a| temporary."""
     return np.maximum(a.max(axis), -a.min(axis)).astype(np.float64)
+
+
+def k_pad(K):
+    """K rounded up to the fewest equal runs oz_fused takes."""
+    nrun = -(-K // KRUN)
+    return nrun * (-(-K // (32 * nrun)) * 32 if K_FIT else KRUN)
 
 
 def _exp(m):
@@ -287,7 +297,7 @@ class Resident:
         # A set of one chunk fills only the first tiles of its re and im halves (a coarse pass at 285 pixels: 9 of
         # 32), and the products pay for every K column: K holds those tiles alone. TT_RELION_K_PACK=0: all 32.
         self.K = self.NC * 2 * (-(-self.P // 32) * 32 if K_PACK and self.NC == 1 else 1024)
-        self.Kp = -(-self.K // KC) * KC
+        self.Kp = k_pad(self.K)
 
     @property
     def W(self):
@@ -428,14 +438,18 @@ class Resident:
             best = np.full(N, np.inf)
             np.minimum.at(best, pn, 2.0 * d_full.min(axis=1).astype(np.float64) + plt)
             assert np.isfinite(best).all(), "a particle's window missed its own best sample"
-            cut = (best[pn] + window - plt) * 0.5
-            cut_f = cut.astype(np.float32)
-            pre = cut_f + np.maximum(np.abs(cut_f) * np.float32(1e-5), np.float32(1e-3))
-            r_, c_ = np.nonzero(d_full < pre[:, None])
-            dl = 2.0 * d_full[r_, c_].astype(np.float64) + plt[r_] - best[pn[r_]]
+            bp = best[pn]
+            cut_f = ((bp + window - plt) * 0.5).astype(np.float32)
+            m = d_full < (cut_f + np.maximum(np.abs(cut_f) * np.float32(1e-5), np.float32(1e-3)))[:, None]
+            i, n = np.flatnonzero(m), np.count_nonzero(m, axis=1)      # flat and per row: no 2-D gather, no row list
+            dl = d_full.reshape(-1)[i].astype(np.float64)
+            dl *= 2.0
+            dl += np.repeat(plt, n)
+            dl -= np.repeat(bp, n)
             k = np.flatnonzero(dl < window)
+            r_ = i[k] // total_O
             self.c["cand"] = self.c.get("cand", 0) + len(k)
-            return r_[k].astype(np.int32), c_[k].astype(np.int32), dl[k].astype(np.float32), best
+            return r_.astype(np.int32), (i[k] - r_ * total_O).astype(np.int32), dl[k].astype(np.float32), best
         rr = np.concatenate(rr)
         oo = np.concatenate(oo)
         vv = 2.0 * np.concatenate(vv).astype(np.float64) + plt[rr]
@@ -445,7 +459,11 @@ class Resident:
         assert np.isfinite(best).all(), "a particle's window missed its own best sample"
         dl = vv - best[pn[rr]]
         k = np.flatnonzero(dl < window)
-        k = k[np.argsort(rr[k].astype(np.int64) * total_O + oo[k], kind="quicksort")]
+        if len(pn) <= 65536 and total_O <= 65536:   # (row, orientation) order by two radix passes: numpy's stable sort
+            k = k[np.argsort(oo[k].astype(np.uint16), kind="stable")]                   # of 16-bit keys is one
+            k = k[np.argsort(rr[k].astype(np.uint16), kind="stable")]
+        else:
+            k = k[np.argsort(rr[k].astype(np.int64) * total_O + oo[k], kind="quicksort")]
         self.c["cand"] = self.c.get("cand", 0) + len(k)
         return rr[k].astype(np.int32), oo[k].astype(np.int32), dl[k].astype(np.float32), best
 
@@ -832,7 +850,9 @@ class Resident:
                 t_img = ([self._direct_pages(G, n, ids, r0, s0, tx, ty, x, y, NG, zero)] if chip and WIDE else
                          [self._direct_pages(G, n, ids, r0, s0 + g * T_MAX, tx, ty, x, y, zero=zero) for g in range(NG)] if chip
                          else [self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)])
-                t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
+                # the image upload, where the digit path books its image digits; the chip's part of a page build is
+                # slept through like the other phases instead of spun through
+                t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, NG, zero) if chip else None)
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
                              shells=shells and shells[:2])
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None), len(oi))
