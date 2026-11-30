@@ -243,7 +243,7 @@ Ten one-iteration arms, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, `TT_RELIO
 | it004 | p04_0 | off | 45.2 + 0.6 | 13.77 (8.62 + 5.15) | 0.63 | 1337 | 106 |
 | it004 | p04_1 | on | 42.7 + 1.2 | 13.00 (8.07 + 4.93) | 0.62 | 1337 | 103 |
 | it004 | p04_1b | on | 42.6 + 1.4 | | 0.63 | 1337 | 104 |
-| it004 | p04_0b | off | 44.9 + 2.4 | | 0.63 | 1350 | 118 |
+| it004 | p04_0b | off | 44.9 + 2.4 | | 0.63 | 1331 | 118 |
 | it018 | p18_w0 | off | 48.6 | 14.79 (8.30 + 6.49) | 0.56 | 1331 | 158 |
 | it018 | p18_w1 | on | 45.5 | 13.86 (7.67 + 6.18) | 0.55 | 1337 | 179 |
 | it018 | p18_1 | on | 46.0 + 1.0 | 14.01 (7.94 + 6.07) | 0.57 | 1343 | 149 |
@@ -256,7 +256,7 @@ Ten one-iteration arms, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, `TT_RELIO
   p04_0 / p04_1, p04_0b / p04_1b, p18_w0 / p18_w1, p18_0 / p18_1), and between the two off arms and the two on arms.
   `_rlnNrOfSignificantSamples` differs by 1 in 2 to 3 rows at it004, as between the two off arms.
 - AICLK was 1331 MHz or more in every arm. The status line of p04_0b reads "under1200 1 min 0": its sample file ends
-  in a row cut short when the sampler was stopped, and every complete row reads 1350. The host was loaded (load1
+  in a row cut short when the sampler was stopped, and the complete rows read 1331 or more. The host was loaded (load1
   median 66 to 198), so read the arms against each other.
 - The chip-ms cells of p04_1b and p04_0b are empty because `ttsplit.py` stopped on a line of their logs; the span
   lines come from the bridge's own E-step lines.
