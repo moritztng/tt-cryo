@@ -14,7 +14,7 @@ say "build $B rc=$? $(ls -la $F/relion-$B/build/bin/relion_refine_mpi 2>&1 | cut
 }
 [ -x $F/relion-$B/build/bin/relion_refine_mpi ] || exit 2
 [ -n "$BUILD_ONLY" ] && exit 0
-say "host tests $T: $(cd $F/$T && PYTHONPATH=$F/$T nice -n 19 $PY -m pytest -q tests 2>&1 | tail -1)"
+say "host tests $T: $(cd $F/$T && PYTHONPATH=$F/$T nice -n 19 $PY -m pytest -q -rf tests 2>&1 | tee $R/tests_$B.out | tail -1)"
 I=$F/$B T=$F/$T TAG=${B}1 EVERY=1 IT=000 RBIN=$F/relion-$B/build/bin/relion_refine_mpi MAX_S=900 $F/$T/perf/rlx/iter/arm.sh
 tail -25 $F/$B/runs/status >> $S
 say "cmp full5 ${B}1 it001: $($PY $F/$T/perf/rlx/star_cmp.py $R/full5/run_it001_data.star $F/$B/runs/${B}1/run_it001_data.star 2>&1 | tr '\n' ' ')"
