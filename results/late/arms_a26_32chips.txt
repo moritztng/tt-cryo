@@ -20,7 +20,7 @@ Device-server sleep from recent runs (TT_RELION_SYNC_RECENT=8, 1ad2e458) at it02
   spin to remove; the lever is aimed at the 32-chip load and is not measured there.
 
 SSE2 splat rows and the device-server sleep on 32 chips (rlx-full3's window, 22:19Z-22:28Z, tree a1948361, 9 ranks,
-K=4, --j 288, TT_RELION_WAVG=252, it026, all 105,247 particles; anx ~/rlx-full2/runs/full3.status "d130 q26_*"):
+K=4, --j 288, TT_RELION_WAVG=252, it026, all 105,247 particles; runs/full3.status "d130 q26_*"):
   q26_xj (relion-xj: the joined job binary, slab splat in)      E 128 s, E-step span 151.0 s, chips 22.99 ms wall a
     particle-pass (busy 11.35, share 0.494), server cpu 10.06 ms a particle-pass, slept 6.37;
     AICLK min 1343, 0 of 4,736 under 1200, load1 median 84.
