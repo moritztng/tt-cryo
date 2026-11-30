@@ -409,6 +409,24 @@ and is now mostly the last tenth of the span; busy rose 0.94, as in the one-iter
 cores with the chip servers. it004 busy 7.60: fine projection 2.06, page build 1.64, candidate readback 1.26, coarse
 product 1.03, server host 0.97.
 
+### The eighth job, with the candidate window cut
+
+`full12.split` is rlx-full3's full12 (tree 7131300b, 2,006 s, map gate PASS): the seventh job plus the candidate window
+cut and rlx-iter2's reference transform on a second follower.
+
+| iterations | busy + idle | E-step span s | load1 median | seventh job |
+|---|---|---|---|---|
+| it004 | 6.86 + 0.90 = 7.76 | 25.5 | 116 | 8.69 |
+| it005-it013 | 6.5-7.3 + 0.65-0.96 | 23.8-26.5 | | 7.8-8.4 |
+| it014 | 14.88 + 2.46 = 17.35 | 57.1 | 70 | 18.42 |
+| it015-it017 | 18.2-18.7 + 0.85-1.05 | 63.3-64.3 | | 19.7-19.9 |
+| it018 | 7.58 + 2.59 = 10.17 | 33.4 | 76 | 10.13 |
+| it019-it023 | 10.7-20.8 + 0.86-1.59 | 40.2-72.8 | | 12.2-17.8 |
+
+AICLK min 1337 MHz at it004 and it014, 1343 at it018, no sample under 1200. At it004 the candidate readback fell
+1.26 -> 0.83 and the fine page build 1.64 -> 1.55; busy 6.86 is now fine 4.36 (projection 2.03, page build 1.55,
+host 0.55, read 0.20) and coarse 2.50 (product 1.00, read 0.83, host 0.32, image digest 0.25).
+
 ## Candidate window cut and page-build sleep (8 chips, it004)
 
 `wg2sl.status`: tree A without, tree B with the radix window cut and the sleeping page-build wait, 3 ranks x K=4.
