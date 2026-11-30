@@ -1,12 +1,12 @@
 #!/bin/bash
 # rlx-full3, before a full job: build RELION with the job's patch series (relion-$B: relion-xc's series, rlx-iter's
-# first-iteration and reference-transform patches, rlx-late's slab-list splat), run the host tests, then it001 on all
+# first-iteration and reference-transform patches, rlx-late's slab-list splat and its SSE2 rows), run the host tests, then it001 on all
 # particles on the CPU with that build against full5's it001 (rlx-iter's arm.sh, no chip opened).
-# usage: T=src.<sha> [B=xj] ./prejob.sh        lines: runs/full3.status
-F=$HOME/rlx-full2; S=$F/runs/full3.status; PY=$HOME/fleet/env/bin/python; T=${T:?}; B=${B:-xj}; R=$F/runs
+# usage: T=src.<sha> [B=xk] ./prejob.sh        lines: runs/full3.status
+F=$HOME/rlx-full2; S=$F/runs/full3.status; PY=$HOME/fleet/env/bin/python; T=${T:?}; B=${B:-xk}; R=$F/runs
 say() { echo "$(date -u +%FT%TZ) prejob $*" >> $S; }
-say "build $B start tree $T SUMS_SHARED REF_CACHE SUMS_Z SPLAT_SLAB + sums-chip + cc-coarse + cc-ref + ref-pruned + iter-clock"
-SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1 SPLAT_SLAB=1 JOBS=6 nice -n 19 $F/$T/perf/rlx/build_relion.sh $HOME/rlx/relion 7f45a711105bc6c15976c2e47d087233d643f568 $F/relion-$B /usr/bin/cmake > $R/build_$B.log 2>&1
+say "build $B start tree $T SUMS_SHARED REF_CACHE SUMS_Z SPLAT_SLAB SPLAT_SSE + sums-chip + cc-coarse + cc-ref + ref-pruned + iter-clock"
+SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1 SPLAT_SLAB=1 SPLAT_SSE=1 JOBS=6 nice -n 19 $F/$T/perf/rlx/build_relion.sh $HOME/rlx/relion 7f45a711105bc6c15976c2e47d087233d643f568 $F/relion-$B /usr/bin/cmake > $R/build_$B.log 2>&1
 say "build $B rc=$? $(ls -la $F/relion-$B/build/bin/relion_refine_mpi 2>&1 | cut -c1-90)"
 [ -x $F/relion-$B/build/bin/relion_refine_mpi ] || exit 2
 say "host tests $T: $(cd $F/$T && PYTHONPATH=$F/$T nice -n 19 $PY -m pytest -q tests 2>&1 | tail -1)"

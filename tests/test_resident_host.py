@@ -9,7 +9,7 @@ import pytest
 sys.modules.setdefault("ttnn", types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object))
 for m in ("tt_relion.oz_fused", "tt_relion.proj_lerp"):
     sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None,
-                                                    corner_table=None, T_MAX=16, VP=512))
+                                                    corner_table=None, T_MAX=16, G_MAX=3, VP=512))
 from tt_relion.resident import Resident  # noqa: E402
 
 
@@ -262,12 +262,14 @@ def test_own_form_scores_each_particle_on_its_own_set():
     rs.oz_combine = oz_combine
 
     rng = np.random.default_rng(5)
-    P = 1500
-    x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
-    for N, free in ((5, 1 << 40), (5, 3 * 4 * 13 * 4320 * 96 * 2), (1, 1 << 40)):
+    # 1,500 pixels are two chunks; 285 are part of one, and K then holds only the tiles they fill
+    for P, Kp, N, tight in ((1500, 4320, 5, 0), (1500, 4320, 5, 1), (1500, 4320, 1, 0), (285, 960 if rs.K_PACK else 2400, 5, 1)):
+        x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
+        free = 3 * 4 * 13 * Kp * 96 * 2 if tight else 1 << 40
         r = Resident(None)
         r.free, r.pf, r.geom, r.tab = free, 2, None, None
         r.set_pixels("k", x, y)
+        assert r.Kp == Kp
         on = rng.integers(20, 90, N)
         nt = rng.integers(1, 12, N)
         eul = rng.uniform(-1, 1, (int(on.sum()), 9)).astype(np.float32)
@@ -329,22 +331,22 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
         ref = np.zeros((2, len(e), NC * 1024))
         ref[0, :, :P], ref[1, :, :P] = proj(e, np.arange(P))
-        im = img.a
-        assert (im.ndim == 4) == shift
-        if shift:               # tiles [n, NC, 32, 32 NA]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
-            S = im.shape[3] // 32   # pages per chunk in the tensor, the kernel reads the first 2 T + 1
-            im = im.reshape(-1, NC, 2, 16, S, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, NC, S, 1024)[:, :, :2 * T + 1]
-        im = im.reshape(-1, NC, 2 * T + 1, 1024)
+        u = np.zeros((len(e), len(img), 64), np.int64)
         part = rot.a[:, 6].astype(int)
-        assert fold and (part.max() == len(im) - 1 or shift and part.max() < len(im)) and (np.diff(part) >= 0).all()
-        programs.append(part.max() + 1)
-        gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
-        a = im[part, :, 1:].reshape(len(e), NC, T, 2, 1024)
-        d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
-        u = np.zeros((len(e), 64), np.int64)
-        units = np.round(d2 * 2.0 ** 40).astype(np.int64)
-        u[:, 0:2 * T:2], u[:, 1:2 * T:2] = units & 0xffffffff, units >> 32
-        return T_(u)
+        for g, im in enumerate(t.a for t in img):   # one tensor of pages per group of T translations
+            assert (im.ndim == 4) == shift
+            if shift:           # tiles [n, NC, 32, 32 NA]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
+                S = im.shape[3] // 32   # pages per chunk in the tensor, the kernel reads the first 2 T + 1
+                im = im.reshape(-1, NC, 2, 16, S, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, NC, S, 1024)[:, :, :2 * T + 1]
+            im = im.reshape(-1, NC, 2 * T + 1, 1024)
+            assert fold and (part.max() == len(im) - 1 or shift and part.max() < len(im)) and (np.diff(part) >= 0).all()
+            gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
+            a = im[part, :, 1:].reshape(len(e), NC, T, 2, 1024)
+            d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
+            units = np.round(d2 * 2.0 ** 40).astype(np.int64)
+            u[:, g, 0:2 * T:2], u[:, g, 1:2 * T:2] = units & 0xffffffff, units >> 32
+        programs.append((part.max() + 1, len(img)))
+        return T_(u.reshape(len(e), -1))
     T_ = T
     monkeypatch.setattr(rs, "proj_rot", proj_rot)
     rng = np.random.default_rng(9)
@@ -362,7 +364,11 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         tx, ty = (rng.uniform(-0.2, 0.2, (2, len(pn)))).astype(np.float32)
         programs.clear()
         got = r.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y)
-        assert programs == ([1] if N == 1 else [6, 2, 1] if free == 1 << 40 else [2, 2, 2, 2, 1])
+        # (particles, page groups) per program. On the chip most orientations need 2 groups (nt 21 and 40 carry 249
+        # of 452), so one program projects all six particles for 32 translations and the last 8 go alone.
+        big = free == 1 << 40
+        assert programs == ([(1, 1)] if N == 1 else ([(6, 2), (1, 1)] if big else [(1, 2)] * 6 + [(1, 1)]) if shift
+                            else [(k, 1) for k in ([6, 2, 1] if big else [2, 2, 2, 2, 1])])
         e0, r0 = np.concatenate([[0], np.cumsum(on)]), np.concatenate([[0], np.cumsum(nt)])
         for i in range(N):
             pr, pi = proj(eul[e0[i]:e0[i + 1]].astype(np.float64), np.arange(P))
@@ -532,3 +538,24 @@ def test_wavg_shells_folds_lanes_into_the_pixel_sums(monkeypatch):
         for name, a, b in zip(("parts", "XA", "AA"), got[i], (parts, XA, AA)):
             b = np.bincount(ires[keep], b[keep], shells)
             assert np.abs(a - b).max() < 1e-5 * np.abs(b).max(), (i, name)
+
+
+def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
+    """The sleep before a device wait is SYNC_SLEEP x the shortest of the phase's last SYNC_RECENT runs (0: the
+    shortest ever), per unit, and a shape's first run (its program build) predicts nothing."""
+    from tt_relion import resident as R
+    now, slept = [0.0], []
+    monkeypatch.setattr(R.time, "time", lambda: now[0])
+    monkeypatch.setattr(R.time, "sleep", lambda d: (slept.append(d), now.__setitem__(0, now[0] + d)))
+    monkeypatch.setattr(R, "SYNC_SLEEP", 0.5)
+    for recent, want in ((0, [0.5, 0.5, 0.5]), (2, [0.5, 0.5, 1.0])):
+        monkeypatch.setattr(R, "SYNC_RECENT", recent)
+        r, dev = Resident.__new__(Resident), [0.0]
+        r.dev, r.pred, r.c = None, {}, dict(proj_s=0.0, slept_s=0.0)
+        monkeypatch.setattr(R.ttnn, "synchronize_device", lambda d: now.__setitem__(0, max(now[0], dev[0])), raising=False)
+        del slept[:]
+        for per, unit in ((1, 9.0), (2, 1.0), (1, 2.0), (1, 2.0), (1, 2.0)):      # build, a fast run, three slow ones
+            t0 = now[0]
+            dev[0] = t0 + unit * per
+            assert r._mark("proj_s", t0, ("k",), per) == dev[0]
+        assert np.allclose(slept, want) and np.isclose(r.c["slept_s"], sum(want))

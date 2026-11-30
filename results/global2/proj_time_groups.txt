@@ -1,0 +1,31 @@
+start 15:53:03 load1 38.55
+=== Logical Mesh-Level Graph Adjacency Map ===
+Total nodes: 1
+Degree histogram: {0:1}
+ (topology_solver.tpp:91)
+=== Logical Mesh 0 Internal Graph Adjacency Map ===
+Total nodes: 1
+Degree histogram: {0:1}
+ (topology_solver.tpp:91)
+=== Physical Mesh-Level Graph Adjacency Map ===
+Total nodes: 1
+Degree histogram: {0:1}
+ (topology_solver.tpp:91)
+=== Physical Mesh 0 Internal Graph Adjacency Map ===
+Total nodes: 1
+Degree histogram: {0:1}
+ (topology_solver.tpp:91)
+P 9063 NC 9 model 156 x 311 x 311 particles 24
+O  666 T 16 x 1: program ms mean 18.7 min 18.7, readback 0.2, us per (orientation, chunk) 3, aiclk 1350
+O  666 T 16 x 1: program ms mean 19.0 min 18.9, readback 0.2, us per (orientation, chunk) 3, aiclk 1350
+O  666 T  8 x 1: program ms mean 18.1 min 17.8, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O  666 T  4 x 1: program ms mean 17.8 min 17.4, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O  666 T  2 x 1: program ms mean 17.7 min 17.7, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O  666 T  1 x 1: program ms mean 17.6 min 17.5, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O  666 T 16 x 1: program ms mean 19.0 min 19.0, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O 1332 T 16 x 1: program ms mean 36.7 min 36.7, readback 0.4, us per (orientation, chunk) 3, aiclk 1350
+O  666 T 16 x 2: program ms mean 20.6 min 20.5, readback 0.3, us per (orientation, chunk) 3, aiclk 1350
+O  666 T 16 x 3: program ms mean 23.6 min 23.3, readback 0.4, us per (orientation, chunk) 4, aiclk 1350
+O  333 T 16 x 1: program ms mean 9.7 min 9.7, readback 0.1, us per (orientation, chunk) 3, aiclk 1350
+fit at O 666: ms per program = 17.3 + 0.09 T; 40 translations as 16 + 16 + 8: 55.6, as one program: 21.0
+rc=0 15:53:10 aiclk 800 load1 35.71

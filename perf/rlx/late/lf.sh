@@ -14,7 +14,7 @@ avail() { awk "/MemAvailable/{print int(\$2/1048576)}" /proc/meminfo; }
 mkdir -p $F/runs
 # the subset state: every 8th particle, the model and sampling files as they are
 D=$F/runs/src$IT0
-[ -e $D/run_it${IT0}_optimiser.star ] || $R/$T/perf/rlx/global/subset.sh ${IT:-25} $D >/dev/null || exit 2
+[ -e $D/run_it${IT0}_optimiser.star ] || bash $R/$T/perf/rlx/global/subset.sh ${IT:-25} $D >/dev/null || exit 2
 export RLX_LEASE_DIR=/tmp/tt-bio-device-leases RLX_LEASE_HOST=$(hostname)
 export RELION_BIN=${RBIN:-$R/$B/build/bin/relion_refine_mpi} GLIBC_TUNABLES=glibc.malloc.hugetlb=1 TT_RELION_PROFILE=1 TT_RELION_DIGITS=13
 export PYTHONPATH=$R/$T:$HOME/fleet/env/lib/python3.10/site-packages TT_RELION_PYTHON=$HOME/fleet/env/bin/python

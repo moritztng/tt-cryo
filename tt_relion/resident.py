@@ -22,7 +22,7 @@ import torch
 import ttnn
 
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
-from .proj_lerp import T_MAX, VP, corner_table, proj_rot
+from .proj_lerp import G_MAX, T_MAX, VP, corner_table, proj_rot
 
 KC = 480        # K run of the digit product (oz_fused KR = 15 tiles)
 RBLK = 512      # oz_fused row block
@@ -33,6 +33,7 @@ RUP = 64        # uploaded rows come in whole steps of this: a fine pass has a n
                 # each new shape costs seconds of program builds
 TBLK = 1 << 14  # voxels per block of the table build (1 MB of table)
 TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host that upload a large table at once
+K_PACK = os.environ.get("TT_RELION_K_PACK", "1") not in ("", "0")
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
 # TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
@@ -40,6 +41,10 @@ OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that b
 # keeps one host thread busy for as long as it lasts; a sleep does not, and the cores go to RELION's threads. Default
 # 0.85 (0 turns it off). Below 1 the sleep ends before the chip does unless a phase got faster than it has ever been.
 SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
+# TT_RELION_SYNC_RECENT=<n>: predict from the shortest of a phase's last n runs instead of its shortest ever (0). On
+# a loaded host a phase runs well over its shortest ever, and the wait after the sleep is a spinning thread. A sleep
+# that overshoots is booked as the phase's time, so the prediction comes back down by SYNC_SLEEP a run.
+SYNC_RECENT = int(os.environ.get("TT_RELION_SYNC_RECENT", "0"))
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
@@ -56,6 +61,7 @@ OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
 # form (TT_RELION_CHIP_SHIFT=0) builds every row in float64 and uploads all of them: 84 MB for a fine batch of
 # 21 particles, 250 ms of a busy host per batch against 18 ms on the chip.
 SHIFT = os.environ.get("TT_RELION_CHIP_SHIFT", "1") not in ("", "0")
+GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # page groups a direct program takes; 1 = one program per 16 translations
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
@@ -184,7 +190,7 @@ class Resident:
         self.c = dict(host_s=0.0, dev_s=0.0, proj_s=0.0, refdig_s=0.0, imgdig_s=0.0, prod_s=0.0, read_s=0.0,
                       px_oz_s=0.0, px_comb_s=0.0, pn_oz_s=0.0, pn_comb_s=0.0, p_asm_s=0.0,
                       batches=0, rows=0, rows_padded=0, slept_s=0.0, model_s=0.0)      # model_s: the table, once per model
-        self.pred = {}          # (phase, shapes) -> its shortest wall after the first run (TT_RELION_SYNC_SLEEP)
+        self.pred = {}          # (phase, shapes) -> its walls after the first run that the sleep predicts from
 
     def _mark(self, name, t0, key=None, per=1):
         """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
@@ -192,7 +198,7 @@ class Resident:
         orientations of a batch, a new number every time); the prediction is then the shortest time per unit."""
         if SYNC_SLEEP > 0 and key is not None:
             key = (name,) + tuple(key)
-            d = t0 + SYNC_SLEEP * (self.pred.get(key) or 0.0) * per - time.time()
+            d = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per - time.time()
             if d > 0.003:
                 time.sleep(d)
                 self.c["slept_s"] += d
@@ -202,7 +208,12 @@ class Resident:
         if SYNC_SLEEP > 0 and key is not None:
             # A shape's first run holds its program build, so it predicts nothing: seeded with the build's seconds,
             # the sleeps after it would overshoot and come down by only 1 - SYNC_SLEEP a batch.
-            self.pred[key] = min(self.pred[key] or 1e9, (t1 - t0) / per) if key in self.pred else None
+            p = self.pred.setdefault(key, None)
+            if p is None:
+                self.pred[key] = []
+            else:
+                p.append((t1 - t0) / per)
+                p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
         return t1
 
     def _sub(self, name, t0):
@@ -271,8 +282,15 @@ class Resident:
             self.pixsets[key] = (pix, P, NC)
         self.pix, self.P, self.NC = self.pixsets[key]
         self.pkey = key
-        self.K = self.NC * 2048
+        # A set of one chunk fills only the first tiles of its re and im halves (a coarse pass at 285 pixels: 9 of
+        # 32), and the products pay for every K column: K holds those tiles alone. TT_RELION_K_PACK=0: all 32.
+        self.K = self.NC * 2 * (-(-self.P // 32) * 32 if K_PACK and self.NC == 1 else 1024)
         self.Kp = -(-self.K // KC) * KC
+
+    @property
+    def W(self):
+        """K columns of a chunk's real (and imaginary) half."""
+        return self.K // (2 * self.NC)
 
     def _drop_refs(self):
         for r in self.refs:
@@ -283,11 +301,18 @@ class Resident:
 
     # ---- reference side ------------------------------------------------------------------------------------
     def _kchip(self, re, im):
-        """[n, P] real and imaginary parts -> [n, K] in the chip's K order: per 1024-pixel chunk, re then im."""
+        """[n, P] real and imaginary parts -> [n, K] in the chip's K order: per chunk of pixels, re then im."""
         n = re.shape[0]
-        z = np.zeros((2, n, self.NC * 1024), np.float32)
+        z = np.zeros((2, n, self.NC * self.W), np.float32)
         z[0, :, :self.P], z[1, :, :self.P] = re, im
-        return z.reshape(2, n, self.NC, 1024).transpose(1, 2, 0, 3).reshape(n, self.K)
+        return z.reshape(2, n, self.NC, self.W).transpose(1, 2, 0, 3).reshape(n, self.K)
+
+    def _kref(self, pr, n):
+        """proj_rot's rows [2 n NC, 1024] (re, im per orientation and chunk) -> tiles [n, K]."""
+        if self.W < 1024:
+            pr, full = ttnn.slice(pr, [0, 0], [2 * n, self.W]), pr
+            ttnn.deallocate(full)
+        return ttnn.to_layout(ttnn.reshape(pr, (n, self.K)), ttnn.TILE_LAYOUT)
 
     def _colmax(self, t):
         return ttnn.to_torch(ttnn.max(ttnn.abs(t), dim=0)).double().numpy().reshape(-1)[:self.K]
@@ -306,7 +331,7 @@ class Resident:
             rot[len(e):] = rot[0]               # pad with a real orientation, so the maxima are the set's own
             t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
             pr = proj_rot(self.tab, self.pix, t_rot, self.geom)
-            B = ttnn.to_layout(ttnn.reshape(pr, (Op, self.K)), ttnn.TILE_LAYOUT)
+            B = self._kref(pr, Op)
             ttnn.deallocate(t_rot)
             out.append(dict(O=len(e), B=B, B2=ttnn.multiply(B, B)))
         return out
@@ -446,7 +471,7 @@ class Resident:
         w = w.astype(np.float64)
         xw = (xr + 1j * xi) * w                                                              # [N, P] complex128
         (xu, xj), (yu, yj) = np.unique(x, return_inverse=True), np.unique(y, return_inverse=True)
-        A = np.zeros((n, self.NC, 2, 1024), np.float32)
+        A = np.zeros((n, self.NC, 2, self.W), np.float32)
 
         def rows(a, b):                         # rows a .. b: their own rows of A, so the parts run side by side
             ex = np.exp(1j * tx[a:b, None].astype(np.float64) * xu)                          # [rows, distinct x]
@@ -546,7 +571,7 @@ class Resident:
         t_x, t_y = self.pages[self.pkey]
         cx, cy = np.zeros((2, n, T))
         for j, i in enumerate(ids):
-            k = min(int(r0[i + 1] - r0[i]) - s0, T)
+            k = max(min(int(r0[i + 1] - r0[i]) - s0, T), 0)
             cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
 
         def lin(ca, cb):                        # per page: a = 0 none, then each translation's twice; [n, 1, 1, 32 NA]
@@ -737,14 +762,21 @@ class Resident:
             G = _wide(z.reshape(3, N, self.NC, 1024).transpose(1, 2, 0, 3))             # g, g re X, g im X as tiles [N, NC, 32, 96]
         else:
             A, G, _ = self._operands(xr, xi, g, tx, ty, pn, x, y, sel=np.arange(N))   # g S_t X [R, K], g [N, K]
-            A, G = A.reshape(-1, self.NC, 2, 1024), G.reshape(N, self.NC, 2, 1024)
+            W = self.W
+            A, G = A.reshape(-1, self.NC, 2, W), G.reshape(N, self.NC, 2, W)
         t0 = t1 = self._mark("host_s", t0)
         out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
         c = self.c
-        for s0 in range(0, int(nt.max()), T_MAX):       # translations s0 .. s0 + T of the particles that have them
+        s0 = 0
+        while s0 < nt.max():                            # translations s0 .. s0 + NG T of the particles that have them
             sel = np.flatnonzero(nt > s0)
             T = min(int(nt[sel].max()) - s0, T_MAX)
-            page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096                  # a particle's image tiles
+            # chip pages: one program takes the page groups that at least half of its orientations still need, so
+            # an orientation is projected once for them; a few particles with many more translations go on alone
+            need = -(-(nt[sel] - s0) // T_MAX)
+            NG = max(g for g in range(1, GROUPS + 1) if 2 * on[sel][need >= g].sum() >= on[sel].sum()) if chip else 1
+            T = T_MAX if NG > 1 else T
+            page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096 * NG             # a particle's image tiles
             qmax = max(1, min(self.free // (16 if chip else 2), 1 << 28) // page)     # on the chip: 7 tensors of it at once
             for p0 in range(0, len(sel), qmax):
                 ids = sel[p0:p0 + qmax]
@@ -755,29 +787,31 @@ class Resident:
                 if not chip:
                     img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
                     for j, i in enumerate(ids):
-                        img[j, :, 0] = G[i, :, 0]
-                        a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]              # [<= T, NC, 2, 1024]
-                        img[j, :, 1:1 + 2 * len(a)] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), 1024)
+                        img[j, :, 0, :W] = G[i, :, 0]
+                        a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]              # [<= T, NC, 2, W]
+                        img[j, :, 1:1 + 2 * len(a), :W] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), W)
                 t0 = self._mark("host_s", t0)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
-                t_img = (self._direct_pages(G, min(-(-len(ids) // 8) * 8, qmax), ids, r0, s0, tx, ty, x, y) if chip
-                         else self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT))
+                n = min(-(-len(ids) // 8) * 8, qmax)
+                t_img = ([self._direct_pages(G, n, ids, r0, s0 + g * T_MAX, tx, ty, x, y) for g in range(NG)] if chip
+                         else [self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)])
                 t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD))
-                t0 = self._mark("proj_s", t0, ("own_direct", T, self.NC), len(oi))
+                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC), len(oi))
                 if OWN_FOLD:
-                    u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), 64) & 0xffffffff
-                    assert not u[:, 63].any(), "a lane sum outside the range of the chip's fold"
-                    v = (u[:, 1:2 * T:2] * 4294967296.0 + u[:, 0:2 * T:2]) * 2.0 ** -40
+                    u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), NG, 64) & 0xffffffff
+                    assert not u[:, :, 63].any(), "a lane sum outside the range of the chip's fold"
+                    v = ((u[:, :, 1:2 * T:2] * 4294967296.0 + u[:, :, 0:2 * T:2]) * 2.0 ** -40).reshape(len(oi), NG * T)
                 else:
-                    v = ttnn.to_torch(D).double().numpy().reshape(len(oi), T, 1024).sum(-1)
-                for t in (D, t_img, t_rot):
+                    v = ttnn.to_torch(D).double().numpy().reshape(len(oi), NG * T, 1024).sum(-1)
+                for t in (D, t_rot, *t_img):
                     ttnn.deallocate(t)
                 t0 = self._mark("read_s", t0)
-                for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):          # [on_i, T] each
-                    k = min(int(nt[i]) - s0, T)
+                for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):          # [on_i, NG T] each
+                    k = min(int(nt[i]) - s0, NG * T)
                     out[i][s0:s0 + k] = vi[:, :k].T
-            c["rows_padded"] += len(sel) * T
+            c["rows_padded"] += len(sel) * NG * T
+            s0 += NG * T_MAX
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
         return out
@@ -916,7 +950,7 @@ class Resident:
                 rot[j, :len(e), :6] = e[:, [0, 1, 3, 4, 6, 7]] * self.pf
                 rot[j, len(e):] = rot[j, 0]     # pad with one of its own, so the maxima are the set's
             t_rot = self._put(rot.reshape(q * On, 8), ttnn.ROW_MAJOR_LAYOUT)
-            B = ttnn.to_layout(ttnn.reshape(proj_rot(self.tab, self.pix, t_rot, self.geom), (q * On, self.K)), ttnn.TILE_LAYOUT)
+            B = self._kref(proj_rot(self.tab, self.pix, t_rot, self.geom), q * On)
             ttnn.deallocate(t_rot)
             B2 = ttnn.multiply(B, B)
             t0 = self._mark("proj_s", t0, ("own", q, On, self.NC))

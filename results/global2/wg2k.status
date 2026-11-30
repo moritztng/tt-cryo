@@ -1,0 +1,3 @@
+2026-11-29T23:31:22Z wg2k digests t041 k1 against k0: arg_min equal; d_min equal; n_sig equal; h_sig equal; handled equal; sig_off equal; sig_idx equal; sig_val equal
+2026-11-29T23:31:35Z wg2k digests t042 k1 against k0: arg_min equal; d_min equal; n_sig equal; h_sig equal; handled equal; sig_off equal; sig_idx equal; sig_val equal
+2026-11-29T23:31:35Z wg2k no PASS of the packed legs on src.40cab603, no arms
