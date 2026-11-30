@@ -219,10 +219,11 @@ class Resident:
             key = (name,) + tuple(key)
             due = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per
             d = due - time.time()
-            if d > 0.003 and self.hook is not None:
+            hook = getattr(self, "hook", None)     # (a test may make a Resident without __init__)
+            if d > 0.003 and hook is not None:
                 h0 = time.time()
-                self.hook()
-                self.c["ahead_s"] += time.time() - h0
+                hook()
+                self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
                 d = due - time.time()
             if d > 0.003:
                 time.sleep(d)
