@@ -233,6 +233,37 @@ page build 1.75, candidate readback 1.36, coarse product 1.06, server host 1.05.
 jobs, so the spans do not rank the settings. Whole-rank boundary gaps: 2 with RELION's read, 0 with the patch.
 0 of 13,156 rows differ in any column between all four arms.
 
+### Image reads by the particle threads, on 32 chips
+
+rlx-full3's window, 30 Nov 07:51-08:00 UTC, 9 ranks x K=4, 288 threads a rank, one binary (the job's patch series
+with `relion5-pool-even` and `relion5-read-threads`), `TT_RELION_READ_THREADS=0` against unset, order off, on, on,
+off after a warm-up (raw lines in results/full3/r_status.txt). Whole-rank idle is from `rankgaps.py <log> 4 0.3 1`:
+chip-seconds in which all four chips of a rank stand, before its first batch (head), between two of its batches for
+over 0.3 s (gaps, count in brackets) and after its last (tail).
+
+| arm | read | E-step span s | chip-ms/p | busy | idle | head | gaps | tail | AICLK min MHz | load1 median |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| r04_0 | RELION's | 33.4 | 10.18 | 6.68 | 3.50 | 113 | 147 (26) | 57 | 1337 | 156 |
+| r04_1 | threads | 30.4 | 9.28 | 7.28 | 2.00 | 99 | 0 | 54 | 1337 | 207 |
+| r04_1b | threads | 30.3 | 9.24 | 7.20 | 2.05 | 100 | 0 | 56 | 1337 | 227 |
+| r04_0b | RELION's | 31.5 | 9.61 | 6.65 | 2.96 | 87 | 141 (26) | 36 | 1337 | 126 |
+| r18_0 | RELION's | 36.5 | 11.11 | 6.20 | 4.91 | 108 | 155 (32) | 45 | 1343 | 252 |
+| r18_1 | threads | 34.0 | 10.36 | 6.87 | 3.49 | 78 | 4 (3) | 8 | 1343 | 165 |
+| r18_1b | threads | 35.1 | 10.68 | 6.75 | 3.93 | 117 | 15 (10) | 21 | 1343 | 274 |
+| r18_0b | RELION's | 36.6 | 11.15 | 6.09 | 5.06 | 128 | 193 (35) | 11 | 1343 | 251 |
+
+No AICLK sample under 1200 MHz in any arm. Every on arm gives all 105,247 particles the same orientation as the
+off arm before it (rlx-full3's comparison). The boundary gaps go: 141-147 chip-s at it004 and 155-193 at it018
+become 0-15. A third of that returns as busy time (6.7 -> 7.2 at it004), because the reads now run on the host's
+cores beside the device servers; the span falls 0.94x at it004 and 0.95x at it018. load1 here is mostly RELION's
+own 2,592 threads.
+
+All eight arms hand out shrinking last jobs (`relion5-pool-even`). Against the page-build arms an hour earlier,
+which used RELION's jobs, the tail is 36-57 chip-s at it004 where it was 155-176. That is two windows, not a pair.
+
+The head (87-128 chip-s, about 1 chip-ms a particle) belongs to a one-iteration arm: the ranks open their chips one
+after another before the first E-step. Inside a job it is 6-7 chip-s. Without it the it004 arms read about 8.3.
+
 ## it018 shape on 6 chips
 
 `wg2s.status`: two arms of one tree from the job's it017 state, 3 ranks x K=3. it018 reads 7.60 chip-ms per particle,
