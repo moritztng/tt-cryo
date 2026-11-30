@@ -18,7 +18,7 @@ wait_free() { until { ! inwin && nodes_closed "$@"; }; do
 LIST=${LIST:-16,17,18,19,20,21,22,23}; K=${K:-4}; NODES=$(echo $LIST | tr , "\n" | while read c; do echo $((c + 8)); done | tr "\n" " ")
 say "armed arms [${ARMS:=ld0 ld1 le0 le1}] src $(cat src/SHA 2>/dev/null) xd $(md5sum relion-xd/build/bin/relion_refine_mpi | cut -c1-8)"
 for a in $ARMS; do
-  case $a in le*|lw*|lh*|lj*) it=3;; *) it=25;; esac; it1=$(printf %03d $((it + 1)))
+  case $a in le*|lw*|lh*|lj*|lu*) it=3;; *) it=25;; esac; it1=$(printf %03d $((it + 1)))
   case $a in *0) bin=$HOME/rlx-lsum/relion-xc;; *1) bin=$L/relion-xd;; esac
   case $a in l[vwy]0) bin=$L/relion-xd;; l[vwy]1) bin=$L/relion-xf;; esac                                     # lv (it026) / lw (it004): slab splat scalar / SSE2 rows
   case $a in l[gh]*) bin=$L/relion-xg;; esac                                                              # lg (it026) / lh (it004): relion5-splat-chip off / on, one binary
@@ -28,7 +28,7 @@ for a in $ARMS; do
   case $a in lp*|lq*) bin=$L/relion-xh;; esac; case $a in lp[13]|lq[13]) x=" TT_RELION_WAVG_FUSED=252";; esac    # lp0 lp1 lp3 lp2 (it026): the wavg from the fine pass's shell rows off / on / on / off, tree T=../rlx-late/src.<sha>
   RB=$bin/build/bin/relion_refine_mpi
   case $a in ln*) bin=$HOME/rlx-full2/relion-xk; RB=$bin/relion_refine_mpi_xn;; esac; case $a in ln[13]) x=" TT_RELION_NATIVE=1";; esac   # ln0 ln1 ln3 ln2 (it026): the hand-out in Python / in the bridge / bridge / Python, T=../rlx-full2/src.77d4aa96 (rlx-global2 b4762d05 merged)
-  case $a in lr*) bin=$HOME/rlx-full2/relion-xp; RB=$bin/build/bin/relion_refine_mpi;; esac; case $a in lr[13]) x=" TT_RELION_WAVG_FUSED=252";; esac   # lr0 lr1 lr3 lr2 (it026): the fused wavg off / on / on / off with the hand-out in the bridge, full9's binary, T=../rlx-late/src.<merge sha>
+  case $a in lr*|lu*) bin=$HOME/rlx-full2/relion-xp; RB=$bin/build/bin/relion_refine_mpi;; esac; case $a in lr[13]|lu1) x=" TT_RELION_WAVG_FUSED=252";; esac   # lr0 lr1 lr3 lr2 (it026): the fused wavg off / on / on / off with the hand-out in the bridge, full9's binary, T=../rlx-late/src.<merge sha>
   echo "# RLX-LATE CHIPS $LIST (rlx-late $(date -u +%FT%H:%MZ)): anx ~/rlx-late/la1.sh, RELION arm $a (K=$K, it$it1, <= 7 min) under the lease flock, waits for closed nodes and the end of any window; touch ~/rlx-late/STOP ends it." >> $HOME/fleet/HOLDER
   ran=0
   for try in $(seq 2000); do

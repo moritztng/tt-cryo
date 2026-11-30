@@ -12,7 +12,8 @@ Reading: on 61.1 / 73.5 s, off 90.8 / 70.5 s. The ABBA does not settle it: the q
 after full9 closed) beats the second on arm, and the off arms spread 70.5-90.8 s with the host load (lp0 / lp2
 read 86.9 / 86.1 s at load1 59-66). What the four arms do agree on is the chip side: the wavg requests go
 (461-499 -> 23-24 a run) and the d2 batches get 3-6 chip-ms a particle longer (27.0-31.5 -> 29.9-32.8 busy),
-because the fine pass with shell rows builds its pages on the host. The lr ABBA (bridge hand-out, four arms in
+the fine pass now carrying the shell lanes, one zero image a particle and the row readback (cause of the
+extra time not split further here). The lr ABBA (bridge hand-out, four arms in
 one slot) is the judge.
 
 lq3 against lq0: the same single row as lq1, Pmax 6,935 rows <= 7.3e-4, half maps 1 - corr 0 / 1.60e-12.
