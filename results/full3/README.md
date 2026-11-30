@@ -186,3 +186,46 @@ Three arms at the it026 shape, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, bi
   23,633 thread-seconds of wall in the base arm; with the splat on the chip it took 109 cpu-s inside 22,090.
 
 Raw lines: `h_status.txt`.
+
+## Hand-out window: the bridge's native hand-out and K pack on 32 chips (04:56Z to 05:33Z, 30 Nov)
+
+Eighteen one-iteration arms, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, tree `77d4aa96`, binary relion-xk with
+that tree's bridge linked in (`build_xn.sh`). The hand-out arms differ only in `TT_RELION_NATIVE`, the K pack arms only
+in `TT_RELION_K_PACK` (on by default). The first arm of each shape is a warm-up.
+
+| shape | arm | setting | E-step span s | chip-ms a particle (busy + idle) | busy share | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| it004 | n04_k0 | K pack off | 70.8 | | 0.45 | 1343 | 122 |
+| it004 | n04_p | Python hand-out | 73.2 | 22.31 (8.36 + 13.95) | 0.38 | 1337 | 120 |
+| it004 | n04_n | native | 52.3 | 15.93 (9.88 + 6.05) | 0.62 | 1337 | 134 |
+| it004 | n04_nb | native | 49.3 | | 0.63 | 1337 | 130 |
+| it004 | n04_pb | Python | 75.3 | 22.95 (8.38 + 14.57) | 0.37 | 1337 | 138 |
+| it014 | k14_0 | K pack off | 118.9 | 36.13 (26.99 + 9.14) | 0.75 | 1343 | 118 |
+| it014 | k14_1 | K pack on | 89.2 + 22.4 | 30.58 (21.49 + 9.09) | 0.70 | 1337 | 120 |
+| it014 | k14_1b | K pack on | 90.9 | 27.64 (20.04 + 7.61) | 0.73 | 1337 | 119 |
+| it014 | k14_0b | K pack off | 109.6 | 33.30 (24.98 + 8.32) | 0.75 | 1343 | 132 |
+| it018 | n18_p | Python | 68.0 | 20.72 (5.90 + 14.83) | 0.29 | 1343 | 175 |
+| it018 | n18_n | native | 50.4 | 15.36 (8.86 + 6.49) | 0.58 | 1343 | 135 |
+| it018 | n18_nb | native | 49.6 | 15.13 (9.16 + 5.97) | 0.61 | 1331 | 137 |
+| it018 | n18_pb | Python | 69.3 | 21.09 (5.91 + 15.18) | 0.28 | 1343 | 174 |
+| it026 | n26_p | Python | 194.0 | 29.54 (12.81 + 16.73) | 0.43 | 1343 | 133 |
+| it026 | n26_n | native | 181.1 | 27.57 (13.28 + 14.29) | 0.48 | 1343 | 147 |
+
+- Native hand-out: the E-step span drops 73.2 / 75.3 to 52.3 / 49.3 s at it004 (0.68x), 68.0 / 69.3 to 50.4 / 49.6 s at
+  it018 (0.73x) and 194.0 to 181.1 s at it026 (0.93x, one pair). The chips wait less between batches: idle 14 to 6
+  chip-ms a particle at it004 and it018. Each native arm's log has `native hand-out on (10 lead threads, batch 32)`
+  once per follower, and no arm fell back to the host.
+- Poses: 0 of 105,247 rows differ in Rot, Tilt, Psi and both origins between Python and native at it004 (both pairs),
+  it018 (both pairs) and it026. `_rlnNrOfSignificantSamples` differs by 1 in 2 to 4 rows at it004, as it does between the two
+  Python arms.
+- K pack at it014: span 118.9 / 109.6 s off against 90.9 s on (0.80x), chip-ms a particle 36.1 / 33.3 against 30.6 /
+  27.6. k14_1 split its E-step in two reads (93,304 + 12,040 particles), so its span is not comparable; its chip-ms is.
+  At it004 K pack does nothing (70.8 off, 73.2 / 75.3 on).
+- K pack poses: k14_1 and k14_1b agree with k14_0b in every pose column. k14_0 has one row that differs from all three
+  (Rot 2.8 deg, Tilt 2.4 deg, origin 1.9 A), including from k14_0b, which ran the same settings. That row is rerun
+  noise of the base, not the lever.
+- AICLK was 1331 MHz or more in every arm, no sample under 1200. The host was loaded throughout (load1 65 before the
+  first arm, 86 to 219 during), so the spans are slower than the same shapes in a job; read the arms against each other.
+- Both levers ride the next full job.
+
+Raw lines: `n_status.txt`.
