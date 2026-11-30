@@ -1,0 +1,52 @@
+2026-11-29T16:33:35Z d130 tt-smi -glx_reset rc 0 tree src.295946f7 295946f7 build relion-xc load1 1.55
+2026-11-29T16:33:35Z d130 armed src.295946f7 relion-xc window to 17:05Z load1 1.55
+2026-11-29T16:33:35Z d130 a04_p0 start it004 --j 288 [RELION_BIN=~/rlx-global2/relion-xp/relion_refine_mpi_xp TT_RELION_POOL_EVEN=0] MemAvailable 431 GB load1 1.55
+2026-11-29T16:34:43Z d130 a04_p0 rc=1 wall 1:08.47 done=yes aiclk samples 1568 under1200 0 min 1343 load1 during 1.55-21.91 median 16.14 load1 76.53
+it004 E      43 s  M      0 s
+iterations 1  E 43 s  M 0 s
+estep 1: wall_s 45.4 batches 8868 busy_s 968.5 busy_share 0.667 idle_ms_per_batch 37 tail_idle_s 106.4 slow_batches 4 slow_excess_s 12.2
+estep 1: wall_s 45.4 particles 105026 chip_ms/p 13.83 busy 9.22 idle 4.61 busy_share 0.667
+  P 9188 fine: batches 4409 p/b 23.8 rows/b 947 O/b 662 ms/b 141 | chip_ms/p 5.93: read_req 0.01 host 0.39 proj 3.82 refdig 0.00 imgdig 1.57 prod 0.00 read 0.15 wait 0.01 | slept 2.57 cpu 3.37 dense_chunks 0 reproj_batches 4409
+  P 285 coarse: batches 4459 p/b 23.5 rows/b 494 O/b 4608 ms/b 77 | chip_ms/p 3.29: read_req 0.04 host 0.20 proj 0.02 refdig 0.03 imgdig 0.32 prod 1.92 read 0.75 wait 0.01 | slept 1.26 cpu 2.28 dense_chunks 1708 reproj_batches 32
+2026-11-29T16:34:46Z d130 a04_p1 start it004 --j 288 [RELION_BIN=~/rlx-global2/relion-xp/relion_refine_mpi_xp] MemAvailable 430 GB load1 76.53
+2026-11-29T16:35:57Z d130 a04_p1 rc=1 wall 1:11.62 done=yes aiclk samples 1696 under1200 0 min 1343 load1 during 45.59-76.53 median 54.35 load1 58.91
+it004 E      41 s  M      0 s
+iterations 1  E 41 s  M 0 s
+estep 1: wall_s 48.6 batches 8874 busy_s 964.8 busy_share 0.620 idle_ms_per_batch 47 tail_idle_s 121.6 slow_batches 2 slow_excess_s 4.0
+estep 2: wall_s 1.1 batches 98 busy_s 14.8 busy_share 0.416 idle_ms_per_batch 196 tail_idle_s 0.0 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 48.6 particles 105029 chip_ms/p 14.81 busy 9.19 idle 5.63 busy_share 0.620
+  P 9188 fine: batches 4401 p/b 23.8 rows/b 948 O/b 663 ms/b 141 | chip_ms/p 5.90: read_req 0.01 host 0.38 proj 3.82 refdig 0.00 imgdig 1.55 prod 0.00 read 0.14 wait 0.01 | slept 2.57 cpu 3.34 dense_chunks 0 reproj_batches 4401
+  P 285 coarse: batches 4473 p/b 23.5 rows/b 493 O/b 4608 ms/b 77 | chip_ms/p 3.28: read_req 0.05 host 0.20 proj 0.02 refdig 0.03 imgdig 0.32 prod 1.92 read 0.74 wait 0.01 | slept 1.26 cpu 2.27 dense_chunks 1834 reproj_batches 32
+estep 2: wall_s 1.1 particles 2218 chip_ms/p 16.03 busy 6.68 idle 9.36 busy_share 0.416
+rankgaps a04_p0
+span 45.4 s, 8 ranks x 4 chips, gaps >= 0.3 s
+  rank 0: head 3.6 gaps 3.0 in 2 [12:1.6 23:1.4] tail 5.5 particles 20736
+  rank 1: head 0.0 gaps 2.9 in 2 [12:1.5 22:1.5] tail 6.0 particles 20736
+  rank 2: head 3.4 gaps 4.7 in 3 [12:1.6 21:1.5 29:1.6] tail 8.4 particles 27648
+  rank 3: head 1.5 gaps 4.4 in 4 [10:1.3 19:1.3 27:1.4 34:0.3] tail 9.8 particles 28774
+  rank 4: head 2.3 gaps 4.3 in 4 [11:1.2 21:1.3 28:1.3 35:0.5] tail 0.3 particles 29656
+  rank 5: head 2.1 gaps 3.9 in 3 [11:1.3 20:1.3 28:1.3] tail 10.1 particles 27648
+  rank 6: head 3.1 gaps 4.8 in 3 [15:1.7 26:1.6 34:1.5] tail 0.0 particles 27648
+  rank 7: head 3.0 gaps 3.9 in 3 [11:1.3 23:1.3 30:1.3] tail 0.1 particles 27648
+  whole-rank idle chip-s: head 76 gaps 128 (24) tail 161 of span x chips 1453
+rankgaps a04_p1
+span 48.6 s, 8 ranks x 4 chips, gaps >= 0.3 s
+  rank 0: head 3.2 gaps 4.7 in 4 [11:1.4 20:1.2 27:1.1 34:1.1] tail 0.0 particles 33022
+  rank 1: head 5.0 gaps 3.8 in 3 [17:1.3 27:1.2 34:1.3] tail 7.3 particles 26208
+  rank 2: head 3.9 gaps 2.7 in 2 [16:1.4 26:1.3] tail 14.3 particles 19818
+  rank 3: head 4.3 gaps 3.8 in 3 [12:1.3 21:1.2 28:1.3] tail 13.5 particles 26208
+  rank 4: head 0.0 gaps 5.2 in 4 [8:1.4 16:1.3 24:1.3 34:1.2] tail 7.7 particles 33030
+  rank 5: head 5.0 gaps 2.9 in 2 [12:1.4 23:1.5] tail 10.6 particles 19656
+  rank 6: head 5.1 gaps 2.6 in 2 [13:1.4 23:1.2] tail 12.3 particles 19818
+  rank 7: head 1.8 gaps 5.5 in 4 [9:1.5 17:1.4 25:1.4 34:1.2] tail 0.0 particles 32734
+  whole-rank idle chip-s: head 113 gaps 125 (24) tail 263 of span x chips 1556
+star_cmp a04_p0 a04_p1 it004
+rows 105247 vs 105247
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 1 max 1.34
+_rlnMaxValueProbDistribution differ 3 max 0.179533
+_rlnLogLikeliContribution differ 4 max 3.88936
+_rlnNrOfSignificantSamples differ 3 max 1

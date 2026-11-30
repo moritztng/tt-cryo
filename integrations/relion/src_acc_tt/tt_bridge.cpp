@@ -5,10 +5,18 @@
 #include <Python.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
+#include <thread>
+#include <utility>
 #include <vector>
 
 // One interpreter per process. RELION runs one MPI rank per card, so one interpreter per card.
@@ -137,6 +145,417 @@ namespace
 		std::atexit(&TTBridge::report);  // nothing else calls it, and the no-op trap needs the line
 		return true;
 	}
+
+	// ---- The hand-out (TT_RELION_NATIVE=1, tt_relion.relion.native_config) ----
+	// RELION's --j threads queue their calls here and sleep on a native lock; they never enter the interpreter. A few
+	// threads of the bridge (lead) cut the batches, stack them and make one Python call a batch (native_batch), then
+	// write each particle's answer into RELION's own buffers. The rules are relion.py's: _take for the cut, _idle
+	// (through native_claim) for the chip, and a batch is cut only once it has a chip.
+
+	struct Item
+	{
+		int kind;                               // 0 dense coarse, 1 candidates, 2 fine
+		const float *mdl, *eul, *tx, *ty, *re, *im, *corr, *lo, *lt;
+		long on, tn, tnum;                      // orientations, translations handed over, translation_num
+		uint64_t eh;                            // hash of the orientation set (steers the cut; equality is memcmp)
+		const unsigned long *rot, *tidx;        // fine: the samples asked for
+		long sig;
+		float sum_init;
+		std::vector<float> utx, uty;            // fine: the distinct translations asked for
+		std::vector<uint32_t> tinv;             //       and each sample's place among them
+		float *out;                             // dense coarse [O, T] or fine [sig], added to
+		unsigned long *idx; float *val; long cap;
+		long n = -1; double best = 0.;
+		bool ok = false, done = false;
+		double t_in = 0., t_out = 0.;
+		std::condition_variable cv;
+	};
+
+	struct Group                                // calls that may share a batch: one model, one image geometry, one form
+	{
+		bool cand;
+		long nvox, image_size;
+		int geom[9]; float pf;
+		std::vector<float> sample;              // 1024 evenly spaced model values (relion.py _model_key)
+		std::deque<Item*> q;
+		bool led = false;
+		int running = 0;                        // batches cut and not yet home: the group stays
+		double t_open = 0.;                     // the last cut: the wait for partners runs from here
+	};
+
+	struct Queue
+	{
+		std::mutex mu;
+		std::condition_variable cv;             // the lead threads: a batch may be due, a chip may be free
+		std::vector<std::unique_ptr<Group>> groups;
+		long batch = 0, rows = 0, own_rows = 0, min_ori = 0;
+		double wait = 0.;
+		bool chips = false;
+		PyObject *claim = nullptr, *run = nullptr;
+		double w_queue = 0., w_chip = 0., w_wake = 0.;
+	};
+	Queue &Q = *new Queue;                      // never destroyed: its threads outlive main
+	std::atomic<int> g_native{-1};              // -1 not asked yet, 0 off, 1 on
+	thread_local bool t_small = false;          // TT_RELION_MIN_ORI: the coarse call decides, the fine call asks
+	const long TILE_ROWS = 512;
+
+	double now()
+	{
+		return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+	}
+
+	uint64_t hashFloats(const float *p, long n, uint64_t h)
+	{
+		for (long i = 0; i < n; i++)
+		{
+			uint32_t v;
+			std::memcpy(&v, p + i, 4);
+			h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+			h ^= h >> 29;
+		}
+		return h;
+	}
+
+	// relion.py _take: how many particles from the head of the queue make the next batch, and whether it is full.
+	std::pair<long, bool> take(const Group &g)
+	{
+		const std::deque<Item*> &q = g.q;
+		const bool own = Q.own_rows && q.size() > 1 && (q[0]->eh != q[1]->eh || q[0]->on != q[1]->on);
+		const long cap = own ? Q.own_rows : Q.rows;
+		long n = 0, rows = 0, whole_n = 0;
+		bool full = false;
+		const long top = std::min<long>(Q.batch, (long)q.size());
+		std::vector<long> cum;
+		for (long i = 0; i < top; i++)
+		{
+			if (n && cap && rows + q[i]->tn > cap) { full = true; break; }
+			rows += q[i]->tn;
+			n++;
+			cum.push_back(rows);
+		}
+		full = full || n >= Q.batch || (cap && rows >= cap);
+		if (cap && rows > TILE_ROWS)
+		{
+			const long whole = rows / TILE_ROWS * TILE_ROWS;
+			if (rows < 0.75 * (whole + TILE_ROWS))
+			{
+				for (long c : cum) whole_n += c <= whole;
+				if (whole_n) return {whole_n, full};
+			}
+		}
+		return {n, full};
+	}
+
+	bool claim(bool full, bool peek)
+	{
+		PyGILState_STATE gil = PyGILState_Ensure();
+		PyObject *res = PyObject_CallFunction(Q.claim, "ii", (int)full, (int)peek);
+		const bool got = res != nullptr && PyObject_IsTrue(res) == 1;
+		if (res == nullptr) PyErr_Print();
+		Py_XDECREF(res);
+		PyGILState_Release(gil);
+		return got;
+	}
+
+	// One particle's answer from its float32 [tn, on] block.
+	bool giveDense(Item &it, const Py_buffer &b)
+	{
+		if (b.ndim != 2 || b.itemsize != 4 || b.shape[0] != it.tn || b.shape[1] != it.on || b.strides == nullptr)
+			return false;
+		const char *base = (const char*)b.buf;
+		const Py_ssize_t st = b.strides[0], so = b.strides[1];
+		auto at = [&](long t, long o) { float v; std::memcpy(&v, base + t * st + o * so, 4); return v; };
+		if (it.kind == 2)
+			for (long j = 0; j < it.sig; j++)
+				it.out[j] += at(it.tinv[(size_t)j], (long)it.rot[j]) + it.sum_init;
+		else
+			for (long o = 0; o < it.on; o++)
+				for (long t = 0; t < it.tn; t++)
+					it.out[o * it.tn + t] += at(t, o);
+		return true;
+	}
+
+	// Hands a cut batch to Python and its answers to the callers. Sets ok on the items it served.
+	void runBatch(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2])
+	{
+		const long n = (long)b.size(), S = g.image_size;
+		bool same = true;
+		for (long i = 1; i < n && same; i++)
+			same = b[i]->on == b[0]->on && b[i]->eh == b[0]->eh
+			       && std::memcmp(b[i]->eul, b[0]->eul, (size_t)b[0]->on * 9 * 4) == 0
+			       && (!g.cand || std::memcmp(b[i]->lo, b[0]->lo, (size_t)b[0]->on * 4) == 0);
+		std::vector<float> &eul = buf[0], &lo = buf[1], &tx = buf[2], &ty = buf[3], &lt = buf[4], &ir = buf[5], &ii = buf[6], &w = buf[7];
+		std::vector<long> &on = cnt[0], &tn = cnt[1];
+		for (int k = 0; k < 8; k++) buf[k].clear();
+		on.clear(); tn.clear();
+		long fine = 0;
+		for (long i = 0; i < n; i++)
+		{
+			const Item &it = *b[i];
+			on.push_back(it.on); tn.push_back(it.tn);
+			fine += it.kind == 2;
+			if (i == 0 || !same)
+			{
+				eul.insert(eul.end(), it.eul, it.eul + it.on * 9);
+				if (g.cand) lo.insert(lo.end(), it.lo, it.lo + it.on);
+			}
+			tx.insert(tx.end(), it.tx, it.tx + it.tn);
+			ty.insert(ty.end(), it.ty, it.ty + it.tn);
+			if (g.cand) lt.insert(lt.end(), it.lt, it.lt + it.tn);
+			ir.insert(ir.end(), it.re, it.re + S);
+			ii.insert(ii.end(), it.im, it.im + S);
+			w.insert(w.end(), it.corr, it.corr + S);
+		}
+
+		PyGILState_STATE gil = PyGILState_Ensure();
+		const Py_ssize_t f = 4, l = (Py_ssize_t)sizeof(long);
+		auto view = [&](std::vector<float> &v) { return PyMemoryView_FromMemory((char*)v.data(), (Py_ssize_t)v.size() * f, PyBUF_READ); };
+		PyObject *a[11] = {
+			PyMemoryView_FromMemory((char*)b[0]->mdl, g.nvox * 2 * f, PyBUF_READ),
+			view(eul), view(lo), PyMemoryView_FromMemory((char*)on.data(), n * l, PyBUF_READ),
+			view(tx), view(ty), view(lt), PyMemoryView_FromMemory((char*)tn.data(), n * l, PyBUF_READ),
+			view(ir), view(ii), view(w)};
+		const char *win = std::getenv("TT_RELION_CAND_WINDOW");
+		PyObject *window = g.cand ? PyFloat_FromDouble(std::atof(win ? win : "0")) : (Py_INCREF(Py_None), Py_None);
+		bool all = window != nullptr;
+		for (int k = 0; k < 11; k++) all = all && a[k] != nullptr;
+		PyObject *res = nullptr;
+		if (all)
+			res = PyObject_CallFunction(Q.run, "O(iiiiiiifii)OiOOOOOOOOOOl(ddd)",
+					a[0], g.geom[0], g.geom[1], g.geom[2], g.geom[3], g.geom[4], g.geom[5], g.geom[6],
+					(double)g.pf, g.geom[7], g.geom[8], window, (int)same,
+					a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], fine,
+					Q.w_queue, Q.w_chip, Q.w_wake);
+		for (int k = 0; k < 11; k++) Py_XDECREF(a[k]);
+		Py_XDECREF(window);
+		if (res == nullptr)
+		{
+			PyErr_Print();
+			std::fprintf(stderr, "TTBridge: native_batch raised, %ld calls go back to RELION's kernel\n", n);
+		}
+		else if (g.cand)
+		{
+			Py_buffer r, o, d, be;
+			PyObject *pr, *po, *pd, *pb;
+			int have = 0;
+			if (PyArg_ParseTuple(res, "OOOO", &pr, &po, &pd, &pb)
+			    && PyObject_GetBuffer(pr, &r, PyBUF_C_CONTIGUOUS) == 0 && ++have
+			    && PyObject_GetBuffer(po, &o, PyBUF_C_CONTIGUOUS) == 0 && ++have
+			    && PyObject_GetBuffer(pd, &d, PyBUF_C_CONTIGUOUS) == 0 && ++have
+			    && PyObject_GetBuffer(pb, &be, PyBUF_C_CONTIGUOUS) == 0 && ++have
+			    && r.itemsize == 4 && o.itemsize == 4 && d.itemsize == 4 && be.itemsize == 8
+			    && o.len == r.len && d.len == r.len && be.len == n * 8)
+			{
+				Py_BEGIN_ALLOW_THREADS
+				const int32_t *row = (const int32_t*)r.buf, *ori = (const int32_t*)o.buf;
+				const float *dl = (const float*)d.buf;
+				const long K = (long)(r.len / 4);
+				long k = 0, r0 = 0;
+				std::vector<std::pair<unsigned long, float>> s;
+				for (long i = 0; i < n; i++)
+				{
+					Item &it = *b[i];
+					s.clear();
+					for (; k < K && row[k] < r0 + it.tn; k++)
+						s.emplace_back((unsigned long)ori[k] * (unsigned long)it.tnum + (unsigned long)(row[k] - r0), dl[k]);
+					r0 += it.tn;
+					it.best = ((const double*)be.buf)[i];
+					it.ok = true;
+					if ((long)s.size() > it.cap || !std::isfinite(it.best))
+						continue;               // n stays -1: RELION runs the dense pass for this particle
+					std::stable_sort(s.begin(), s.end(), [](const std::pair<unsigned long, float> &x, const std::pair<unsigned long, float> &y) { return x.first < y.first; });
+					for (size_t j = 0; j < s.size(); j++) { it.idx[j] = s[j].first; it.val[j] = s[j].second; }
+					it.n = (long)s.size();
+				}
+				Py_END_ALLOW_THREADS
+			}
+			else
+			{
+				if (PyErr_Occurred()) PyErr_Print();
+				std::fprintf(stderr, "TTBridge: native_batch returned no candidate arrays\n");
+			}
+			if (have > 0) PyBuffer_Release(&r);
+			if (have > 1) PyBuffer_Release(&o);
+			if (have > 2) PyBuffer_Release(&d);
+			if (have > 3) PyBuffer_Release(&be);
+		}
+		else if (PyList_Check(res) && PyList_GET_SIZE(res) == n)
+		{
+			for (long i = 0; i < n; i++)
+			{
+				Py_buffer v;
+				if (PyObject_GetBuffer(PyList_GET_ITEM(res, i), &v, PyBUF_STRIDES) != 0)
+				{
+					PyErr_Print();
+					continue;
+				}
+				Py_BEGIN_ALLOW_THREADS
+				b[i]->ok = giveDense(*b[i], v);
+				Py_END_ALLOW_THREADS
+				PyBuffer_Release(&v);
+			}
+		}
+		else
+			std::fprintf(stderr, "TTBridge: native_batch returned no block list\n");
+		Py_XDECREF(res);
+		PyGILState_Release(gil);
+	}
+
+	void lead()
+	{
+		std::vector<float> buf[8];
+		std::vector<long> cnt[2];
+		std::vector<Item*> b;
+		// This thread keeps one Python thread state for good: native_claim leaves the chip it booked in a thread-local
+		// for native_batch, and a state made per call would take it along when it goes.
+		PyGILState_Ensure();
+		PyEval_SaveThread();
+		std::unique_lock<std::mutex> lk(Q.mu);
+		for (;;)
+		{
+			// A group with a batch due: full, or its first particle has waited out the partners' time.
+			Group *g = nullptr;
+			double wake = 0.;
+			const double t = now();
+			for (auto &gp : Q.groups)
+			{
+				if (gp->led || gp->q.empty()) continue;
+				const double due = std::max(gp->q.front()->t_in, gp->t_open) + Q.wait;
+				if (due <= t || take(*gp).second) { g = gp.get(); break; }
+				if (wake == 0. || due < wake) wake = due;
+			}
+			if (g == nullptr)
+			{
+				if (wake == 0.) Q.cv.wait(lk);
+				else Q.cv.wait_for(lk, std::chrono::duration<double>(wake - t));
+				continue;
+			}
+			g->led = true;
+			const double t_col = now();
+			if (Q.chips)                        // until a chip is idle, or the batch is full and a chip can queue it
+			{
+				bool waited = false;
+				int graces = 0;
+				for (;;)
+				{
+					const bool full = take(*g).second;
+					const bool grace = waited && graces < 3 && !full && (long)g->q.size() < std::max<long>(2, Q.batch / 4);
+					lk.unlock();
+					const bool got = claim(full, grace);
+					lk.lock();
+					if (!got)
+					{
+						waited = true;
+						Q.cv.wait_for(lk, std::chrono::milliseconds(50));
+					}
+					else if (grace)             // a chip came free for a thin batch: a moment for the particles on their way
+					{
+						graces++;
+						const double end = now() + std::min(Q.wait, 0.025);
+						while (!take(*g).second && now() < end)
+							Q.cv.wait_for(lk, std::chrono::duration<double>(end - now()));
+					}
+					else
+						break;
+				}
+			}
+			const long n = take(*g).first;
+			b.assign(g->q.begin(), g->q.begin() + n);
+			g->q.erase(g->q.begin(), g->q.begin() + n);
+			const double t_cut = now();
+			Q.w_chip += t_cut - t_col;
+			for (Item *it : b) Q.w_queue += t_cut - it->t_in;
+			g->led = false;
+			g->running++;
+			g->t_open = t_cut;
+			if (!g->q.empty()) Q.cv.notify_all();   // the next batch collects while this one runs
+			lk.unlock();
+			runBatch(*g, b, buf, cnt);
+			lk.lock();
+			g->running--;
+			const double t_out = now();
+			for (Item *it : b)
+			{
+				it->t_out = t_out;
+				it->done = true;
+				it->cv.notify_one();
+			}
+			Q.cv.notify_all();                  // a chip is free
+		}
+	}
+
+	bool nativeOn()
+	{
+		int on = g_native.load(std::memory_order_acquire);
+		if (on >= 0) return on == 1;
+		if (!ensureReady()) return false;
+		std::lock_guard<std::mutex> lock(g_init_mutex);
+		if ((on = g_native.load(std::memory_order_acquire)) >= 0) return on == 1;
+		PyGILState_STATE gil = PyGILState_Ensure();
+		PyObject *mod = PyImport_ImportModule("tt_relion.relion");
+		PyObject *cfg = mod ? PyObject_CallMethod(mod, "native_config", nullptr) : nullptr;
+		long threads = 0;
+		int chips = 0;
+		on = 0;
+		if (cfg != nullptr && cfg != Py_None
+		    && PyArg_ParseTuple(cfg, "ldlllli", &Q.batch, &Q.wait, &Q.rows, &Q.own_rows, &threads, &Q.min_ori, &chips))
+		{
+			Q.chips = chips != 0;
+			Q.claim = PyObject_GetAttrString(mod, "native_claim");
+			Q.run = PyObject_GetAttrString(mod, "native_batch");
+			on = Q.claim != nullptr && Q.run != nullptr && threads > 0;
+		}
+		if (cfg != nullptr && PyErr_Occurred()) PyErr_Print();
+		PyErr_Clear();                          // a tt_relion without the entry is not an error
+		Py_XDECREF(cfg);
+		Py_XDECREF(mod);
+		PyGILState_Release(gil);
+		if (on)
+		{
+			for (long i = 0; i < threads; i++) std::thread(lead).detach();
+			std::fprintf(stderr, "TTBridge: native hand-out on (%ld lead threads, batch %ld)\n", threads, Q.batch);
+		}
+		g_native.store(on, std::memory_order_release);
+		return on == 1;
+	}
+
+	// Queues the call with its group and sleeps until its batch is home.
+	void submit(Item &it, const float *mdl, int mdlX, int mdlY, int mdlZ, int mdlInitY, int mdlInitZ,
+	            int maxR, int maxR2_padded, float pf, int imgX, int imgY, long image_size)
+	{
+		const long nvox = (long)mdlX * mdlY * mdlZ, len = nvox * 2, step = std::max<long>(1, len / 1024);
+		float sample[1024];
+		long ns = 0;
+		for (long i = 0; i < len && ns < 1024; i += step) sample[ns++] = mdl[i];
+		const int geom[9] = {mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded, imgX, imgY};
+		it.eh = hashFloats(it.eul, it.on * 9, 0);
+		if (it.kind == 1) it.eh = hashFloats(it.lo, it.on, it.eh);
+		it.t_in = now();
+
+		std::unique_lock<std::mutex> lk(Q.mu);
+		Group *g = nullptr;
+		for (auto &gp : Q.groups)
+			if (gp->cand == (it.kind == 1) && gp->nvox == nvox && gp->image_size == image_size && gp->pf == pf
+			    && std::memcmp(gp->geom, geom, sizeof geom) == 0
+			    && std::memcmp(gp->sample.data(), sample, (size_t)ns * 4) == 0)
+			{ g = gp.get(); break; }
+		if (g == nullptr)
+		{
+			for (size_t i = Q.groups.size(); i-- > 0;)      // an iteration's groups go when the next one's come
+				if (Q.groups[i]->q.empty() && !Q.groups[i]->led && !Q.groups[i]->running && Q.groups.size() > 8)
+					Q.groups.erase(Q.groups.begin() + (long)i);
+			Q.groups.emplace_back(new Group);
+			g = Q.groups.back().get();
+			g->cand = it.kind == 1; g->nvox = nvox; g->image_size = image_size; g->pf = pf;
+			std::memcpy(g->geom, geom, sizeof geom);
+			g->sample.assign(sample, sample + ns);
+		}
+		it.mdl = mdl;
+		g->q.push_back(&it);
+		if (g->q.size() == 1 || take(*g).second) Q.cv.notify_all();
+		it.cv.wait(lk, [&] { return it.done; });
+		Q.w_wake += now() - it.t_out;
+	}
 }
 
 namespace TTBridge
@@ -157,6 +576,18 @@ bool diff2Coarse(
 	{
 		g_declined.fetch_add(1);
 		return false;
+	}
+	if (nativeOn())
+	{
+		Item it;
+		it.kind = 0;
+		it.eul = eulers; it.tx = trans_x; it.ty = trans_y; it.re = Fimg_real; it.im = Fimg_imag; it.corr = corr_img;
+		it.on = orientation_num; it.tn = it.tnum = translation_num; it.out = diff2s;
+		t_small = Q.min_ori && orientation_num < Q.min_ori;
+		if (!t_small)
+			submit(it, mdlComplex, mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded, padding_factor, imgX, imgY, image_size);
+		if (it.ok) g_handled.fetch_add(1); else g_declined.fetch_add(1);
+		return it.ok;
 	}
 
 	PyGILState_STATE gil = PyGILState_Ensure();
@@ -225,6 +656,19 @@ long diff2CoarseCand(
 	PyObject *fn = ensureReady() && !g_check ? g_cand.load(std::memory_order_acquire) : nullptr;
 	if (fn == nullptr || !g_usable.load(std::memory_order_acquire))
 		return -1;
+	if (nativeOn())
+	{
+		Item it;
+		it.kind = 1;
+		it.eul = eulers; it.tx = trans_x; it.ty = trans_y; it.re = Fimg_real; it.im = Fimg_imag; it.corr = corr_img;
+		it.lo = lo; it.lt = lt; it.idx = idx; it.val = val; it.cap = cap;
+		it.on = orientation_num; it.tn = it.tnum = translation_num;
+		t_small = Q.min_ori && orientation_num < Q.min_ori;
+		if (!t_small)
+			submit(it, mdlComplex, mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded, padding_factor, imgX, imgY, image_size);
+		if (it.n >= 0) { *best = it.best; g_cand_handled.fetch_add(1); g_cand_n.fetch_add(it.n); } else g_cand_declined.fetch_add(1);
+		return it.n;
+	}
 
 	PyGILState_STATE gil = PyGILState_Ensure();
 
@@ -295,6 +739,32 @@ bool diff2Fine(
 	{
 		g_fine_declined.fetch_add(1);
 		return false;
+	}
+
+	if (nativeOn())
+	{
+		Item it;
+		it.kind = 2;
+		it.eul = eulers; it.re = Fimg_real; it.im = Fimg_imag; it.corr = corr_img;
+		it.on = orientation_num; it.tnum = translation_num;
+		it.rot = rot_idx; it.tidx = trans_idx; it.sig = significant_num; it.sum_init = sum_init; it.out = diff2s;
+		// The fine pass asks for the children of the significant coarse samples: a handful of the oversampled
+		// translations. Only those are scored, in ascending order, as in RELION's own kernel.
+		std::vector<long> place((size_t)translation_num, -1);
+		for (long j = 0; j < significant_num; j++) place[trans_idx[j]] = 0;
+		for (long t = 0; t < translation_num; t++)
+			if (place[(size_t)t] == 0)
+			{
+				place[(size_t)t] = (long)it.utx.size();
+				it.utx.push_back(trans_x[t]); it.uty.push_back(trans_y[t]);
+			}
+		it.tinv.resize((size_t)significant_num);
+		for (long j = 0; j < significant_num; j++) it.tinv[(size_t)j] = (uint32_t)place[trans_idx[j]];
+		it.tx = it.utx.data(); it.ty = it.uty.data(); it.tn = (long)it.utx.size();
+		if (!t_small)
+			submit(it, mdlComplex, mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded, padding_factor, imgX, imgY, image_size);
+		if (it.ok) g_fine_handled.fetch_add(1); else g_fine_declined.fetch_add(1);
+		return it.ok;
 	}
 
 	// In check mode the answer goes into a private buffer and the call declines, so RELION's own

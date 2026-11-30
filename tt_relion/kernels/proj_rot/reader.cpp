@@ -5,6 +5,9 @@
 // the imaginary corners of Friedel-flipped pixels (xp < 0): exact, since lerp(-a, -b, f) == -lerp(a, b, f) in IEEE.
 // NA > 0 (the direct squared difference): the seventh word of an orientation's row names its particle, and per chunk
 // that particle's NA image pages (sqrt(w), then re, im per translation, already times sqrt(w)) go to compute as well.
+// NG groups of translations come as NG image tensors of one shape (GS = 0) or as one tensor whose S pages per chunk
+// hold them GS pages apart: the first group's pages are read before the gather, the others after it, while compute
+// lerps (cb_a holds two groups, and compute takes none before the corners).
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
@@ -37,10 +40,20 @@ void kernel_main() {
     const auto s_tab = TensorAccessor(tab_args, get_common_arg_val<uint32_t>(0), BRICK);
     const auto s_pix = TensorAccessor(pix_args, get_common_arg_val<uint32_t>(1), PAGE);
     const auto s_rot = TensorAccessor(rot_args, get_common_arg_val<uint32_t>(2), 32);
-    const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3), PAGE);
     const uint32_t o0 = get_arg_val<uint32_t>(0);
     const uint32_t no = get_arg_val<uint32_t>(1);
     const uint32_t NA = DIRECT ? 2 * get_arg_val<uint32_t>(2) + 1 : 0;     // T translations, a runtime argument
+    const uint32_t S = get_arg_val<uint32_t>(3);                           // image pages per chunk in the tensor, >= NA
+    const uint32_t NG = NA ? get_arg_val<uint32_t>(4) : 0;
+    const uint32_t GS = get_arg_val<uint32_t>(5);                          // pages from one group to the next in a chunk
+    const auto images = [&](uint32_t g, uint32_t a0) {
+        const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
+        cb_reserve_back(cb_a, NA);
+        const uint32_t ap = get_write_ptr(cb_a);
+        for (uint32_t j = 0; j < NA; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
+        noc_async_read_barrier();
+        cb_push_back(cb_a, NA);
+    };
 
     const uint32_t stg_l1 = get_write_ptr(cb_stage);
     volatile tt_l1_ptr uint32_t* stg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg_l1);
@@ -67,14 +80,7 @@ void kernel_main() {
             noc_async_read_page(2 * ch + 1, s_pix, xy + PAGE);
             noc_async_read_barrier();
             cb_push_back(cb_xy, 2);
-            if (NA) {
-                cb_reserve_back(cb_a, NA);
-                const uint32_t ap = get_write_ptr(cb_a);
-                const uint32_t a0 = (part * NC + ch) * NA;
-                for (uint32_t j = 0; j < NA; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
-                noc_async_read_barrier();
-                cb_push_back(cb_a, NA);
-            }
+            if (NA) images(0, (part * NC + ch) * S);
 
             cb_wait_front(cb_i, 5);
             volatile tt_l1_ptr uint32_t* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_i));
@@ -111,6 +117,7 @@ void kernel_main() {
                 }
             }
             cb_push_back(cb_v, 16);
+            for (uint32_t g = 1; g < NG; ++g) images(g, (part * NC + ch) * S + g * GS);
         }
     }
 }
