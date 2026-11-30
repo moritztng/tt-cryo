@@ -2,17 +2,19 @@
 and the TTC batch lines. Every stretch >= min_gap s in which none of a rank's K chips works is cut at the job edges into
 drain (job n still running, its last particles on the host), hand-out (job n returned, job n+1 not in hand yet),
 ramp (job n+1 in hand, no batch yet) and in-job (anything else).
-usage: jobgaps.py refine.log K iteration [min_gap_s]   (chips c of follower r: (r - 1) * K <= c < r * K)"""
+usage: jobgaps.py refine.log K iteration [min_gap_s [first_chip]]   (chips c of follower r: (r - 1) * K <= c - first_chip < r * K,
+the order rankgaps.py assumes)"""
 import sys
 from collections import defaultdict
 K, it = int(sys.argv[2]), int(sys.argv[3]); g0 = float(sys.argv[4]) if len(sys.argv) > 4 else 0.3
+c0 = int(sys.argv[5]) if len(sys.argv) > 5 else 0
 jobs, bat = defaultdict(list), defaultdict(list)
 for ln in open(sys.argv[1], errors="replace"):
     f = ln.split()
     if ln.startswith("TTJ ") and len(f) == 7 and int(f[2]) == it:
         jobs[int(f[1])].append((float(f[5]), float(f[6])))
     elif ln.startswith("TTC ") and len(f) == 5:
-        bat[int(f[1]) // K + 1].append((float(f[2]), float(f[2]) + float(f[3])))
+        bat[(int(f[1]) - c0) // K + 1].append((float(f[2]), float(f[2]) + float(f[3])))
 if not jobs: sys.exit(f"no TTJ lines for iteration {it}")
 t0 = min(j[0][0] for j in map(sorted, jobs.values())); t1 = max(j[-1][1] for j in map(sorted, jobs.values()))
 tot = defaultdict(float)
