@@ -1,0 +1,16 @@
+lr ABBA: fused chip wavg (TT_RELION_WAVG_FUSED=252, shell rows of the fine pass, host-built pages), it026, 8 chips (16-23), 3 ranks, K=4,
+--j 288, tree 52b337fd, binary relion-xp (full10's), TT_RELION_WAVG=252. anx ~/rlx-late/runs/late.status, arm dirs runs/lr0..lr3.
+
+arm  fused  time (UTC)  E wall s  chip busy s  busy share  wavg requests  fused batches  AICLK min  under 1200  load1 end
+lr0  off    10:08       57.7      307.8        0.667       417            0              1343       0 of 520    61
+lr1  on     11:41       50.6      371.7        0.918       17             47             1343       0 of 464    53
+lr3  on     11:42       53.0      367.9        0.868       21             48             1350       0 of 488    43
+lr2  off    11:44       59.0      302.4        0.640       420            0              1343       0 of 536    65
+
+on 50.6 / 53.0 s against off 57.7 / 59.0 s: 0.89x, both pairs agree (lq, hours apart under load, did not settle).
+Chip busy rises 302-308 -> 368-372 s (fine pass 65 -> 127 chip-s with the rows), but the 417-420 separate requests go
+and the share rises to 0.87-0.92: on 8 chips the fused path turns idle chip time into work.
+
+Pose against lr0 (13,156 rows): lr1 Rot 2 / Tilt 2 / Psi 3 / OriginY 1 rows, max 0.24 deg, 0.32 A; lr3 3 / 3 / 4 / 1;
+lr2 (off) 0 in every column. MaxValueProbDistribution moves <= 5.8e-4 on ~12k rows (summation order of the weights).
+Half maps 1-c: lr1 6.39e-12 / 5.98e-12, lr3 8.23e-12 / 6.00e-12, lr2 8.9e-15 / 2.0e-12. Gate (<= 1e-3 of rows, 1-c <= 1e-9) holds.
