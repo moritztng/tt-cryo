@@ -90,7 +90,7 @@ def main():
         shm = segs[name]
         if req.get("op") in ("splat", "splat_read"):
             from tt_relion import splat
-            spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap: splat.Chip(dev, r, pf, orientations=cap))
+            spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
             spl_n, spl_s = spl_n + 1, spl_s + time.time() - t0
             mm += time.time() - t0        # the chip is busy with it: counted in busy_s
             if batchlog:
