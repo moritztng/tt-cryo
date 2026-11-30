@@ -437,3 +437,25 @@ chunks a batch, 217-226 dense) and 0.9 at it015, and the coarse product is level
 s13_0 has one sample under 1200 MHz of 696, the last one, as the chips close after the second E-step.
 s13_1 against s13_0 at it014: 0 of 13,156 rows in Rot / Tilt / Psi / OriginX / OriginY / LogLikeli / significant samples,
 3 Pmax rows <= 1.8e-4, half maps 1-corr <= 2.2e-12. The closing A arm is queued.
+
+### The window cut on 32 chips (rlx-full3's arms, 13:00Z-13:11Z)
+
+Tree A `a00196b2` without, tree B `7131300b` with the window cut and the sleeping page-build wait; binary relion-xs,
+9 ranks x K=4, --j 288, native hand-out, `TT_RELION_TRIM=1` in all. Split by `ttsplit.py <log> 32`, first E-step.
+
+| arm | tree | chip-ms/p | busy | idle | coarse read | fine cpu | E-step s | load1 median | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|
+| x14_wa | A | 18.65 | 15.74 | 2.92 | 2.66 | 3.96 | 61.4 | 36 | 1337 |
+| x14_wb | B | 17.23 | 14.72 | 2.51 | 1.79 | 2.99 | 56.7 | 48 | 1337 |
+| x14_a | A | 18.48 | 15.71 | 2.78 | 2.64 | 3.98 | 60.7 | 101 | 1337 |
+| x14_b | B | 17.88 | 14.72 | 3.17 | 1.79 | 3.01 | 58.9 | 58 | 1337 |
+| x14_bb | B | 17.97 | 14.73 | 3.24 | 1.79 | 3.04 | 59.1 | 129 | 1337 |
+| x14_aa | A | 19.60 | 15.72 | 3.88 | 2.65 | 3.99 | 64.5 | 93 | 1337 |
+| x04_a | A | 9.22 | 6.99 | 2.23 | 1.09 | 2.72 | 30.3 | 120 | 1337 |
+| x04_w | B | 8.35 | 6.68 | 1.67 | 0.79 | 2.32 | 27.4 | 174 | 1331 |
+| x04_b | B | 8.90 | 6.62 | 2.28 | 0.76 | 2.31 | 29.2 | 93 | 1337 |
+
+No AICLK sample under 1200 in any arm. Busy falls 1.0 chip-ms a particle at it014 (15.72 to 14.72 in all six) and
+0.3-0.4 at it004; the coarse readback falls 0.86 and 0.31, the coarse product does not move (6.52-6.55, 1.02-1.03).
+Against x14_wa (x04_a at it004): 0 of 105,247 rows in Rot / Tilt / Psi / OriginX / OriginY in all eight, at most 6 Pmax
+rows <= 2.2e-4 and 1 LogLikeli row (A against A: 3-4 Pmax rows).
