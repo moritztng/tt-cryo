@@ -1473,6 +1473,31 @@ def _orient(eul_mv, orientation_num, lo):
     return ent
 
 
+def _batch_line():
+    """The rank's batch line, at batches 1, 2, 4, ... and then every 50."""
+    n = _stats["batches"]
+    if n % 50 and n & (n - 1):
+        return
+    # rank_cpu_s is the whole rank process (RELION's own per-particle work + the bridge), bridge_cpu_s the part spent
+    # in here; calls counts coarse and fine calls done so far. A chip waits for its next batch through lead_s - rt_s
+    # (the leader stacking the batch and copying it to the server, copy_s of it) and share_s (handing the results
+    # out); rt_s is the server's own time. lead_cpu_s is the leader thread's own CPU from the cut to the hand-out:
+    # what is left of lead_s - rt_s + share_s after it is the leader waiting for the interpreter lock or for a core,
+    # not working. wait_s = stand + queue + chip + wake (_waits), idle_s = starve + lead + long (_gaps).
+    print(f"tt_relion: batches={_stats['batches']} particles="
+          f"{_stats['batched']} mean={_stats['batched'] / _stats['batches']:.2f} "
+          f"calls={_stats['handled']}+{_stats['fine_handled']} "
+          f"rank_cpu_s={time.process_time():.1f} bridge_cpu_s={_cpu['C']:.1f}+{_cpu['F']:.1f} "
+          f"lead_s={_stats['lead_s']:.1f} share_s={_stats['share_s']:.1f} "
+          f"copy_s={sum(s_.c.get('copy_s', 0) for s_ in _srv):.1f} "
+          f"rt_s={sum(s_.c.get('rt_s', 0) for s_ in _srv):.1f} "
+          f"lead_cpu_s={_stats['lead_cpu_s']:.1f} "
+          f"wait_s={_waits['stand']:.1f}+{_waits['queue']:.1f}+{_waits['chip']:.1f}+{_waits['wake']:.1f} "
+          f"idle_s={_gaps['starve']:.1f}+{_gaps['lead']:.1f}+{_gaps['long']:.1f} "
+          f"lock_ms={_lock_ms()}",
+          file=sys.stderr, flush=True)
+
+
 def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientation_num, prior=None):
     """Queue this particle with its group. One waiter at a time collects a batch; it hands the lead on when it
     cuts the batch, so batches run side by side on a rank's chips and the queue fills behind a busy chip.
@@ -1588,28 +1613,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                     _stats["lead_s"] = _stats.get("lead_s", 0.0) + t_back - t_lead
                     _stats["share_s"] = _stats.get("share_s", 0.0) + time.time() - t_back
                     _stats["lead_cpu_s"] = _stats.get("lead_cpu_s", 0.0) + time.thread_time() - c_lead
-                    n = _stats["batches"]
-                    if n % 50 == 0 or n & (n - 1) == 0:     # 1, 2, 4, ... then every 50
-                        # rank_cpu_s is the whole rank process (RELION's own per-particle work + the bridge),
-                        # bridge_cpu_s the part spent in here; calls counts coarse and fine calls done so far.
-                        # A chip waits for its next batch through lead_s - rt_s (the leader stacking the batch and
-                        # copying it to the server, copy_s of it) and share_s (handing the results out); rt_s is
-                        # the server's own time. lead_cpu_s is the leader thread's own CPU from the cut to the hand-out:
-                        # what is left of lead_s - rt_s + share_s after it is the leader waiting for the interpreter
-                        # lock or for a core, not working. wait_s = stand + queue + chip + wake (_waits),
-                        # idle_s = starve + lead + long (_gaps).
-                        print(f"tt_relion: batches={_stats['batches']} particles="
-                              f"{_stats['batched']} mean={_stats['batched'] / _stats['batches']:.2f} "
-                              f"calls={_stats['handled']}+{_stats['fine_handled']} "
-                              f"rank_cpu_s={time.process_time():.1f} bridge_cpu_s={_cpu['C']:.1f}+{_cpu['F']:.1f} "
-                              f"lead_s={_stats['lead_s']:.1f} share_s={_stats['share_s']:.1f} "
-                              f"copy_s={sum(s_.c.get('copy_s', 0) for s_ in _srv):.1f} "
-                              f"rt_s={sum(s_.c.get('rt_s', 0) for s_ in _srv):.1f} "
-                              f"lead_cpu_s={_stats['lead_cpu_s']:.1f} "
-                              f"wait_s={_waits['stand']:.1f}+{_waits['queue']:.1f}+{_waits['chip']:.1f}+{_waits['wake']:.1f} "
-                              f"idle_s={_gaps['starve']:.1f}+{_gaps['lead']:.1f}+{_gaps['long']:.1f} "
-                              f"lock_ms={_lock_ms()}",
-                              file=sys.stderr, flush=True)
+                    _batch_line()
                 except Exception as exc:            # every particle of the batch declines
                     for b in batch:
                         b["err"] = exc
@@ -1634,6 +1638,106 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
     if item["err"] is not None:
         raise item["err"]
     return item["out"]
+
+
+# TT_RELION_NATIVE=1: the hand-out runs in tt_bridge.cpp. RELION's --j threads queue their calls there and sleep on a
+# native lock; a few threads of the bridge cut the batches, stack them and make one call a batch into native_batch, so
+# a rank has a handful of threads in the interpreter instead of --j of them. With 72 threads a chip a leader held its
+# reserved chip 61-65 ms a batch for 9.6 ms of work, the rest waiting to run again (8-chip arm j03_j288). Same batches
+# rule (_take), same chip rule (_idle), same kernels. Off with the diagnostics that wrap the per-call entries.
+_NATIVE = os.environ.get("TT_RELION_NATIVE", "") not in ("", "0")
+
+
+def native_config():
+    """-> (batch, wait_s, rows, own_rows, threads, min_ori, chips) for the bridge's hand-out, or None: the calls
+    come through diff2_coarse / diff2_coarse_cand / diff2_fine one by one. chips: a batch waits for native_claim."""
+    if (not _NATIVE or _BATCH <= 1 or _CHECK or _SHAPE or _DUMP or os.environ.get("TT_RELION_RECORD")
+            or _BACKEND in ("nullbase", "null") or _BACKEND == "ttnn" and not (_STAGE and _RESIDENT)):
+        return None
+    chips = len([c for c in os.environ.get("RLX_RANK_CHIPS", "").split(",") if c]) or 1
+    return _BATCH, _BATCH_WAIT, _BATCH_ROWS, _OWN_ROWS, 2 * chips + 2, _MIN_ORI, int(_BACKEND == "ttnn")
+
+
+def native_claim(full, peek):
+    """A chip for this thread's next batch: idle, or for a full batch one with room behind the batch it runs.
+    False: none now. peek: say so without booking it."""
+    if _free is None:
+        _done(_server())                # starts the rank's servers
+    with _gcv:
+        s = _idle(_STAGE_DUE or bool(full))
+        if s is None or peek:
+            return s is not None
+        _reserve(s)
+    _tl.reserved = s
+    return True
+
+
+def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv, lt_mv, tn_mv, ir_mv, ii_mv, w_mv,
+                 fine, waits):
+    """One batch the bridge cut and stacked. on [N] and tn [N]: orientations and translations each particle brought;
+    eul and lo hold one set when the particles brought the same one bit for bit (same), else theirs one after the
+    other. window None: -> the particles' float32 [tn_i, on_i] blocks. Else the candidate form over the batch's rows:
+    (row int32 ascending, orientation int32, delta float32, best float64 [N]). The buffers are the bridge's and are
+    reused: nothing here may keep a view of them. fine: how many of the particles are fine calls; waits: the
+    threads' seconds so far in the queue, waiting for a chip and waking (_waits)."""
+    t_lead, c_lead = time.time(), time.thread_time()
+    try:
+        f32 = lambda mv: np.frombuffer(mv, dtype=np.float32)  # noqa: E731
+        on, tn = (np.frombuffer(mv, dtype=np.int64) for mv in (on_mv, tn_mv))
+        n = len(tn)
+        cuts_t, cuts_o = np.concatenate([[0], np.cumsum(tn)]), np.concatenate([[0], np.cumsum(on)])
+        tx, ty = f32(tx_mv), f32(ty_mv)
+        if same:
+            eul, lo, eh = _orient(eul_mv, int(on[0]), None if window is None else f32(lo_mv))
+            batch = [{"eul": eul, "eh": eh, "tx": tx[a:b]} for a, b in zip(cuts_t, cuts_t[1:])]
+            same = _shared(batch)
+        else:
+            eul = f32(eul_mv).reshape(-1, 9).copy()
+            lo = None if window is None else f32(lo_mv)
+            batch = [{"eul": eul[a:b], "eh": i, "tx": tx[c:d]}
+                     for i, (a, b, c, d) in enumerate(zip(cuts_o, cuts_o[1:], cuts_t, cuts_t[1:]))]
+        lt = None if window is None else f32(lt_mv)
+        cand = window is not None and same
+        own = _use_own(batch, same)
+        res = diff2_coarse_batch(mdl_mv, eul, tx, ty, np.repeat(np.arange(n), tn),
+                                 *(f32(mv).reshape(n, -1) for mv in (ir_mv, ii_mv, w_mv)), *geom, shared=same,
+                                 prior=(lo, lt, window) if cand else None,
+                                 own=[int(v) for v in on] if own else None)
+        t_back = time.time()
+        if not cand:
+            if own:
+                res = list(res)
+            elif same:
+                res = [res[a:b] for a, b in zip(cuts_t, cuts_t[1:])]
+            else:
+                res = [res[a:b, c:d] for a, b, c, d in zip(cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
+            if window is not None:      # own sets: the window is cut per block here
+                ws = [_window(r, lo if len(on) == 1 else lo[c:d], lt[a:b], np.zeros(b - a, np.int64), 1, window)
+                      for r, a, b, c, d in zip(res, cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
+                res = (np.concatenate([w_[0] + np.int32(a) for w_, a in zip(ws, cuts_t)]),
+                       np.concatenate([w_[1] for w_ in ws]), np.concatenate([w_[2] for w_ in ws]),
+                       np.concatenate([w_[3] for w_ in ws]))
+            else:
+                res = [np.asarray(r, np.float32) for r in res]
+        if window is not None:
+            res = (np.ascontiguousarray(res[0], np.int32), np.ascontiguousarray(res[1], np.int32),
+                   np.ascontiguousarray(res[2], np.float32), np.ascontiguousarray(res[3], np.float64))
+        with _cpu_lock:
+            _stats["batches"] = _stats.get("batches", 0) + 1
+            _stats["batched"] = _stats.get("batched", 0) + n
+            _stats["handled"] += n - fine
+            _stats["fine_handled"] += fine
+            _stats["lead_s"] = _stats.get("lead_s", 0.0) + t_back - t_lead
+            _stats["share_s"] = _stats.get("share_s", 0.0) + time.time() - t_back
+            _stats["lead_cpu_s"] = _stats.get("lead_cpu_s", 0.0) + time.thread_time() - c_lead
+            _waits["queue"], _waits["chip"], _waits["wake"] = waits
+            _batch_line()
+        return res
+    finally:
+        _staged()                       # a net: the batch failed before it was sent
+        s = _tl.__dict__.pop("reserved", None)
+        if s is not None:               # the batch failed before it reached the chip
+            _done(s)
 
 
 # TT_RELION_RECORD=<dir>: write the call stream for perf/rlx/bridge/replay.py (tt_relion/record.py).
