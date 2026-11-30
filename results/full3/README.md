@@ -491,4 +491,4 @@ Optimiser file times (s):
 Against full11, it004-it013 runs 0.93x and it014-it017 0.96x; the 0.234 deg and final iterations do not improve
 (583 / 329 against 547 / 324), and the second 0.234 deg iteration costs 199 s against 137-139 for its neighbours.
 RELION's E-step timers sum to 1,819 s over 28 iterations, M 10 s. The last five iterations are 912 s of 2,006 with
-the chips busy 0.57-0.62 of their span. Raw lines: `full12_status.txt`.
+the chips busy 0.57-0.66 of their span. Raw lines: `full12_status.txt`.
