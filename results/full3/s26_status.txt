@@ -1,0 +1,149 @@
+2026-11-30T19:00:37Z d130 s26_w start it026 --j 288 [TT_RELION_WAVG=252 RELION_BIN=~/rlx-full2/relion-xt/build/bin/relion_refine_mpi TT_RELION_NATIVE=1 TT_RELION_TRIM=1 TT_RELION_WAVG_FUSED=252 MEM=330] MemAvailable 404 GB load1 20.17
+2026-11-30T19:03:10Z d130 s26_w rc=1 wall 2:33.00 done=yes aiclk samples 4096 under1200 0 min 1343 load1 during 20.05-89.49 median 67.82 load1 73.35
+it026 E     113 s  M      1 s
+iterations 1  E 113 s  M 1 s
+estep 1: wall_s 131.8 batches 8237 busy_s 2841.9 busy_share 0.674 idle_ms_per_batch 145 tail_idle_s 186.1 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 1.9 batches 10 busy_s 16.4 busy_share 0.268 idle_ms_per_batch 5220 tail_idle_s 5.1 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 131.8 particles 210085 chip_ms/p 20.07 busy 13.53 idle 6.54 busy_share 0.674
+  P 26341 coarse: batches 8237 p/b 25.5 rows/b 220 O/b 2632 ms/b 345 | chip_ms/p 13.53: read_req 0.12 host 2.38 proj 8.21 refdig 0.00 imgdig 2.24 prod 0.00 read 0.47 wait 0.10 | slept 6.62 cpu 6.18 dense_chunks 0 reproj_batches 8237
+estep 2: wall_s 1.9 particles 290 chip_ms/p 210.21 busy 56.41 idle 153.80 busy_share 0.268
+  P 25933 coarse: batches 10 p/b 29.0 rows/b 261 O/b 5143 ms/b 1636 | chip_ms/p 56.41: read_req 38.31 host 1.90 proj 13.19 refdig 0.00 imgdig 2.94 prod 0.00 read 0.05 wait 0.01 | slept 10.62 cpu 42.18 dense_chunks 0 reproj_batches 10
+TTPROF oneParticle                                    38337.4146       552.4795        13824   100.00%
+TTPROF storeWeightedSums                               5129.9332       469.2999        13824    84.94%
+TTPROF oneParticle                                    38470.2762       548.9633        13824   100.00%
+TTPROF storeWeightedSums                               5116.2512       463.3049        13824    84.40%
+cmp full5 s26_w it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90656 max 37
+2026-11-30T19:03:14Z d130 s26_a start it026 --j 288 [TT_RELION_WAVG=252 RELION_BIN=~/rlx-full2/relion-xt/build/bin/relion_refine_mpi TT_RELION_NATIVE=1 TT_RELION_TRIM=1 TT_RELION_WAVG_FUSED=252 MEM=330] MemAvailable 407 GB load1 68.27
+2026-11-30T19:05:43Z d130 s26_a rc=1 wall 2:29.05 done=yes aiclk samples 4032 under1200 0 min 1343 load1 during 56.76-90.58 median 81.77 load1 71.53
+it026 E     111 s  M      0 s
+iterations 1  E 111 s  M 0 s
+estep 1: wall_s 129.3 batches 8226 busy_s 2830.0 busy_share 0.684 idle_ms_per_batch 143 tail_idle_s 171.5 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 1.6 batches 11 busy_s 14.3 busy_share 0.274 idle_ms_per_batch 3969 tail_idle_s 3.4 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 129.3 particles 209975 chip_ms/p 19.71 busy 13.48 idle 6.23 busy_share 0.684
+  P 26341 coarse: batches 8226 p/b 25.5 rows/b 221 O/b 2634 ms/b 344 | chip_ms/p 13.48: read_req 0.12 host 2.35 proj 8.21 refdig 0.00 imgdig 2.22 prod 0.00 read 0.48 wait 0.10 | slept 6.63 cpu 6.11 dense_chunks 0 reproj_batches 8226
+estep 2: wall_s 1.6 particles 172 chip_ms/p 303.65 busy 83.27 idle 220.38 busy_share 0.274
+  P 25933 coarse: batches 11 p/b 15.6 rows/b 141 O/b 2780 ms/b 1302 | chip_ms/p 83.27: read_req 64.66 host 1.89 proj 13.51 refdig 0.00 imgdig 3.13 prod 0.00 read 0.07 wait 0.01 | slept 10.49 cpu 67.54 dense_chunks 0 reproj_batches 11
+TTPROF oneParticle                                    37885.8004       551.0038        13824   100.00%
+TTPROF storeWeightedSums                               5163.2129       466.6717        13824    84.69%
+TTPROF oneParticle                                    37823.0576       544.8309        13824   100.00%
+TTPROF storeWeightedSums                               5168.1512       459.0462        13824    84.25%
+cmp full5 s26_a it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90656 max 37
+2026-11-30T19:05:48Z d130 s26_b1 start it026 --j 288 [TT_RELION_WAVG=252 RELION_BIN=~/rlx-full2/relion-xt/build/bin/relion_refine_mpi TT_RELION_NATIVE=1 TT_RELION_TRIM=1 TT_RELION_WAVG_FUSED=252 MEM=330 TT_RELION_SPLAT_CHIP=252 TT_RELION_SPLAT_CHIP_FLYING=1] MemAvailable 406 GB load1 66.28
+2026-11-30T19:08:33Z d130 s26_b1 rc=1 wall 2:45.08 done=yes aiclk samples 4544 under1200 0 min 1343 load1 during 52.36-83.28 median 75.22 load1 48.63
+it026 E     110 s  M      0 s
+iterations 1  E 110 s  M 0 s
+estep 1: wall_s 130.4 batches 7210 busy_s 2791.6 busy_share 0.669 idle_ms_per_batch 157 tail_idle_s 241.8 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 2.1 batches 41 busy_s 50.7 busy_share 0.752 idle_ms_per_batch 237 tail_idle_s 4.8 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 130.4 particles 209955 chip_ms/p 19.87 busy 13.30 idle 6.58 busy_share 0.669
+  P 26341 coarse: batches 7210 p/b 29.1 rows/b 252 O/b 3006 ms/b 387 | chip_ms/p 13.30: read_req 0.11 host 2.32 proj 8.17 refdig 0.00 imgdig 2.14 prod 0.00 read 0.45 wait 0.10 | slept 6.63 cpu 8.14 dense_chunks 0 reproj_batches 7210
+estep 2: wall_s 2.1 particles 1171 chip_ms/p 57.61 busy 43.34 idle 14.27 busy_share 0.752
+  P 25933 coarse: batches 41 p/b 28.6 rows/b 257 O/b 5078 ms/b 1238 | chip_ms/p 43.34: read_req 27.26 host 1.18 proj 13.12 refdig 0.00 imgdig 1.71 prod 0.00 read 0.06 wait 0.01 | slept 10.77 cpu 126.12 dense_chunks 0 reproj_batches 41
+TTPROF oneParticle                                    36671.5793       454.4647        13824   100.00%
+TTPROF storeWeightedSums                               3898.4294       370.4643        13824    81.52%
+TTPROF oneParticle                                    35665.7868       454.2741        13824   100.00%
+TTPROF storeWeightedSums                               3969.8268       362.5997        13824    79.82%
+cmp full5 s26_b1 it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90656 max 37
+2026-11-30T19:08:37Z d130 s26_b2 start it026 --j 288 [TT_RELION_WAVG=252 RELION_BIN=~/rlx-full2/relion-xt/build/bin/relion_refine_mpi TT_RELION_NATIVE=1 TT_RELION_TRIM=1 TT_RELION_WAVG_FUSED=252 MEM=330 TT_RELION_SPLAT_CHIP=252 TT_RELION_SPLAT_CHIP_FLYING=2] MemAvailable 401 GB load1 45.06
+2026-11-30T19:11:20Z d130 s26_b2 rc=1 wall 2:42.94 done=yes aiclk samples 4896 under1200 0 min 1331 load1 during 45.06-144.11 median 103.96 load1 76.67
+it026 E     110 s  M      0 s
+iterations 1  E 110 s  M 0 s
+estep 1: wall_s 130.2 batches 6896 busy_s 2726.6 busy_share 0.654 idle_ms_per_batch 168 tail_idle_s 244.9 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 2.0 batches 42 busy_s 47.9 busy_share 0.731 idle_ms_per_batch 236 tail_idle_s 5.4 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 130.2 particles 209942 chip_ms/p 19.85 busy 12.99 idle 6.87 busy_share 0.654
+  P 26341 coarse: batches 6896 p/b 30.4 rows/b 263 O/b 3141 ms/b 395 | chip_ms/p 12.99: read_req 0.11 host 2.18 proj 8.15 refdig 0.00 imgdig 2.02 prod 0.00 read 0.43 wait 0.10 | slept 6.65 cpu 8.95 dense_chunks 0 reproj_batches 6896
+estep 2: wall_s 2.0 particles 1065 chip_ms/p 61.52 busy 44.99 idle 16.54 busy_share 0.731
+  P 25933 coarse: batches 42 p/b 25.4 rows/b 228 O/b 4504 ms/b 1141 | chip_ms/p 44.99: read_req 29.05 host 1.10 proj 13.12 refdig 0.00 imgdig 1.63 prod 0.00 read 0.07 wait 0.01 | slept 10.76 cpu 136.80 dense_chunks 0 reproj_batches 42
+TTPROF oneParticle                                    36000.7225       399.7120        13824   100.00%
+TTPROF storeWeightedSums                               3323.3222       312.7129        13824    78.23%
+TTPROF oneParticle                                    36127.1488       382.6338        13824   100.00%
+TTPROF storeWeightedSums                               3315.3400       297.9836        13824    77.88%
+cmp full5 s26_b2 it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90656 max 37
+2026-11-30T19:11:24Z d130 s26_b2b start it026 --j 288 [TT_RELION_WAVG=252 RELION_BIN=~/rlx-full2/relion-xt/build/bin/relion_refine_mpi TT_RELION_NATIVE=1 TT_RELION_TRIM=1 TT_RELION_WAVG_FUSED=252 MEM=330 TT_RELION_SPLAT_CHIP=252 TT_RELION_SPLAT_CHIP_FLYING=2] MemAvailable 403 GB load1 71.65
+2026-11-30T19:14:07Z d130 s26_b2b rc=1 wall 2:42.95 done=yes aiclk samples 4512 under1200 1 min 0 load1 during 47.80-72.04 median 61.90 load1 47.15
+it026 E     108 s  M      1 s
+iterations 1  E 108 s  M 1 s
+estep 1: wall_s 128.7 batches 6897 busy_s 2715.7 busy_share 0.660 idle_ms_per_batch 168 tail_idle_s 247.1 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 2.4 batches 60 busy_s 59.8 busy_share 0.769 idle_ms_per_batch 193 tail_idle_s 4.1 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 128.7 particles 210015 chip_ms/p 19.61 busy 12.93 idle 6.67 busy_share 0.660
+  P 26341 coarse: batches 6897 p/b 30.5 rows/b 263 O/b 3146 ms/b 394 | chip_ms/p 12.93: read_req 0.10 host 2.17 proj 8.16 refdig 0.00 imgdig 1.98 prod 0.00 read 0.42 wait 0.09 | slept 6.66 cpu 8.95 dense_chunks 0 reproj_batches 6897
+estep 2: wall_s 2.4 particles 1897 chip_ms/p 40.96 busy 31.51 idle 9.45 busy_share 0.769
+  P 25933 coarse: batches 60 p/b 31.6 rows/b 282 O/b 5156 ms/b 996 | chip_ms/p 31.51: read_req 16.88 host 1.13 proj 12.03 refdig 0.00 imgdig 1.39 prod 0.00 read 0.06 wait 0.01 | slept 9.94 cpu 81.18 dense_chunks 0 reproj_batches 60
+TTPROF oneParticle                                    36003.2782       386.7082        13824   100.00%
+TTPROF storeWeightedSums                               3427.7874       304.5898        13824    78.76%
+TTPROF oneParticle                                    35757.1132       386.8976        13824   100.00%
+TTPROF storeWeightedSums                               3203.9110       302.2578        13824    78.12%
+cmp full5 s26_b2b it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90656 max 37
+2026-11-30T19:14:12Z d130 s26_b1b start it026 --j 288 [TT_RELION_WAVG=252 RELION_BIN=~/rlx-full2/relion-xt/build/bin/relion_refine_mpi TT_RELION_NATIVE=1 TT_RELION_TRIM=1 TT_RELION_WAVG_FUSED=252 MEM=330 TT_RELION_SPLAT_CHIP=252 TT_RELION_SPLAT_CHIP_FLYING=1] MemAvailable 403 GB load1 47.15
+2026-11-30T19:16:55Z d130 s26_b1b rc=1 wall 2:43.02 done=yes aiclk samples 4480 under1200 0 min 1343 load1 during 43.61-135.65 median 95.66 load1 108.24
+it026 E     110 s  M      0 s
+iterations 1  E 110 s  M 0 s
+estep 1: wall_s 129.8 batches 7205 busy_s 2788.3 busy_share 0.671 idle_ms_per_batch 149 tail_idle_s 253.7 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 2.6 batches 88 busy_s 68.7 busy_share 0.811 idle_ms_per_batch 108 tail_idle_s 4.0 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 129.8 particles 209944 chip_ms/p 19.78 busy 13.28 idle 6.50 busy_share 0.671
+  P 26341 coarse: batches 7205 p/b 29.1 rows/b 252 O/b 3006 ms/b 387 | chip_ms/p 13.28: read_req 0.11 host 2.29 proj 8.17 refdig 0.00 imgdig 2.15 prod 0.00 read 0.46 wait 0.10 | slept 6.64 cpu 8.09 dense_chunks 0 reproj_batches 7205
+estep 2: wall_s 2.6 particles 2751 chip_ms/p 30.78 busy 24.95 idle 5.83 busy_share 0.811
+  P 25933 coarse: batches 88 p/b 31.3 rows/b 273 O/b 4427 ms/b 780 | chip_ms/p 24.95: read_req 11.86 host 1.16 proj 10.51 refdig 0.00 imgdig 1.35 prod 0.00 read 0.06 wait 0.01 | slept 8.68 cpu 55.69 dense_chunks 0 reproj_batches 88
+TTPROF oneParticle                                    31672.7655       384.5119        11264   100.00%
+TTPROF storeWeightedSums                               3432.0427       313.4853        11264    81.53%
+TTPROF oneParticle                                    35946.4338       461.3712        13824   100.00%
+TTPROF storeWeightedSums                               3890.2284       377.2737        13824    81.77%
+cmp full5 s26_b1b it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
+_rlnOriginXAngst differ 105247 max 1.46427
+_rlnOriginYAngst differ 105247 max 0.815044
+_rlnNrOfSignificantSamples differ 90656 max 37
+2026-11-30T19:16:59Z d130 s26_aa start it026 --j 288 [TT_RELION_WAVG=252 RELION_BIN=~/rlx-full2/relion-xt/build/bin/relion_refine_mpi TT_RELION_NATIVE=1 TT_RELION_TRIM=1 TT_RELION_WAVG_FUSED=252 MEM=330] MemAvailable 402 GB load1 100.38
+2026-11-30T19:19:26Z d130 s26_aa rc=1 wall 2:26.98 done=yes aiclk samples 3968 under1200 0 min 1343 load1 during 76.60-100.38 median 90.05 load1 73.91
+it026 E     110 s  M      0 s
+iterations 1  E 110 s  M 0 s
+estep 1: wall_s 129.0 batches 8169 busy_s 2822.2 busy_share 0.684 idle_ms_per_batch 138 tail_idle_s 176.1 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 1.5 batches 5 busy_s 6.6 busy_share 0.136 idle_ms_per_batch 17251 tail_idle_s 4.5 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 129.0 particles 210083 chip_ms/p 19.65 busy 13.43 idle 6.22 busy_share 0.684
+  P 26341 coarse: batches 8169 p/b 25.7 rows/b 222 O/b 2653 ms/b 345 | chip_ms/p 13.43: read_req 0.12 host 2.34 proj 8.19 refdig 0.00 imgdig 2.21 prod 0.00 read 0.47 wait 0.10 | slept 6.62 cpu 6.13 dense_chunks 0 reproj_batches 8169
+TTPROF oneParticle                                    37168.1372       538.5859        13824   100.00%
+TTPROF storeWeightedSums                               4963.9779       449.4966        13824    83.46%
+TTPROF oneParticle                                    37343.6730       551.5032        13824   100.00%
+TTPROF storeWeightedSums                               4858.3610       466.6669        13824    84.62%
+cmp full5 s26_aa it026
+rows 105247 vs 105247
+_rlnAngleRot differ 105247 max 359.878
+_rlnAngleTilt differ 105247 max 1.93095
+_rlnAnglePsi differ 105247 max 359.929
