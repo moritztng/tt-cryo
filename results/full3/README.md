@@ -554,3 +554,36 @@ E step. Four 0.234 deg iterations plus the final one would cost about 60 s a job
 Rot, Tilt, Psi or either origin between every pair (aa / a, b1 / a, b2 / a, b1b / b1, b2b / b2). No sample after all
 chips were up was under 1200 MHz; the `min 0` the window script printed for b2b is its last row, cut short by the
 sampler's exit (32 of 33 fields). Not merged; full13 stays the reference. Raw lines: `s26_status.txt`.
+
+## KPO window: K_FIT, PAGE_HALF and OVERLAP on 32 chips (21:55Z to 22:15Z, 30 Nov)
+
+rlx-global2's three levers (`c8c78b47`, default on, each off with `=0`): K-run sizing (`TT_RELION_K_FIT`), half-phase
+page builds (`TT_RELION_PAGE_HALF`, with `zero` mask for fused wavg) and overlapped host prep (`TT_RELION_OVERLAP`).
+One binary, relion-xs, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, native hand-out, `TRIM=1`; ABBA (warm, off, on,
+on, off) at it004, it014 and it018, plus an off / on pair at it026 with `TT_RELION_WAVG_FUSED=252`. Host started quiet
+(load1 4.09 before `g04_w`, 39 to 160 during from the ranks themselves). AICLK min 1331 to 1343 MHz across all 17 arms,
+0 samples under 1200.
+
+| shape | arm | KPO | E span (s) | RELION E (s) | chip-ms/p (busy + idle) | key terms (chip-ms/p) | AICLK min (MHz) |
+|---|---|---|---|---|---|---|---|
+| it004 | g04_0 / g04_0b | off | 29.2 / 26.9 | 34 / 33 | 8.90 (6.80+2.10) / 8.20 (6.71+1.50) | imgdig 1.56, prod 1.04, host 0.53 | 1337 / 1337 |
+| it004 | g04_1 / g04_1b | on | 26.2 / 28.2 | 34 / 34 | 8.00 (6.09+1.91) / 8.59 (5.89+2.71) | imgdig 0.96, prod 0.87, host 0.37 | 1337 / 1337 |
+| it014 | g14_0 / g14_0b | off | 59.7 / 58.2 | 65 / 64 | 18.14 (14.75+3.39) / 17.69 (14.74+2.95) | prod 6.53, imgdig 2.16, host 0.59 | 1337 / 1337 |
+| it014 | g14_1 / g14_1b | on | 49.5 / 49.6 | 55 / 56 | 15.05 (12.14+2.91) / 15.08 (12.17+2.91) | prod 4.98, imgdig 1.30, host 0.12 | 1331 / 1337 |
+| it018 | g18_0 / g18_0b | off | 33.6 / 32.8 | 40 / 40 | 10.26 (6.31+3.95) / 10.00 (6.42+3.57) | imgdig 2.19, host 1.35 | 1343 / 1343 |
+| it018 | g18_1 / g18_1b | on | 32.0 / 32.4 | 36 / 37 | 9.74 (4.59+5.15) / 9.87 (4.84+5.03) | imgdig 1.10, host 0.86 | 1343 / 1343 |
+| it026 | g26_0 | off | 128.5 | 131 | 19.58 (13.26+6.32) | imgdig 2.18, host 2.37 | 1343 |
+| it026 | g26_1 | on | 120.9 | 124 | 18.41 (11.93+6.48) | imgdig 1.09, host 2.23 | 1343 |
+
+Every shape wins on 32 chips. At it014 (kernel-bound) E span drops 59.0 -> 49.6 s (0.84x, -9.4 s per iteration) and busy
+chip-ms drops 14.75 -> 12.16 (-18 %). At it004 busy chip-ms drops 6.76 -> 5.99 (-11 %, E span 28.1 -> 27.2 s); at it018
+RELION E drops 40 -> 36.5 s and busy chip-ms 6.37 -> 4.72; at it026 with `TT_RELION_WAVG_FUSED=252` E span drops
+128.5 -> 120.9 s (0.94x, -7.6 s per iteration, `imgdig` halved from 2.18 to 1.09).
+
+Pose rows (`star_cmp.py`, arm against arm, 105,247 particles):
+- it004: 0 differ in Rot, Tilt, Psi, OriginX, OriginY for `g04_0` vs `g04_1`, `g04_1b`, `g04_0b` (Pmax <= 2 rows, tighter than base rerun).
+- it014: 0 differ for `g14_0` vs `g14_1` and `g14_0b`. `g14_1b` differs in 1 bistable particle (same 1 row with the same deltas against its identical twin `g14_1` and warm-up `g14_w`, D138).
+- it018: 0 differ in Rot, Tilt, Psi, OriginX, OriginY, LogLikeli, SignificantSamples across all pairs (`g18_0` vs `g18_1`, `g18_1b`, `g18_0b`).
+- it026 (fused wavg on): 1 of 105,247 rows differs (`g26_0` vs `g26_1`: Rot 0.176 deg, Tilt 0.152 deg, OriginY 0.325 A; 0 LogLikeli / SignificantSamples), inside D159.3 (`<= 1e-3`).
+
+All three levers ride `full14` (default on in `e5eb6e5b`), projecting roughly 100 to 115 s saved over full13's per-iteration rates (~1,810 to 1,850 s at 28 iterations). `g04_1b`'s inline `ttsplit.py` raised on one interleaved `TTB` line in `refine.log`; the table reads its cleaned log. Raw lines: `kpo_status.txt`.
