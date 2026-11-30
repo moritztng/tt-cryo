@@ -405,3 +405,16 @@ No sample under 1200 MHz. s03_1b and s03_0b ran two hours after the first pair, 
 another arm (every term doubled, the product too), so it is not a reading. That leaves one B arm between two A arms:
 coarse read 1.06 / 1.32 -> 0.81 and fine cpu 2.43 / 2.74 -> 2.07, the two terms the change touches. The totals do
 not rank. 0 of 13,156 rows differ in any column in all three arms against s03_0, half maps 1-corr <= 2.4e-12.
+
+### The same pair at it014 (8 chips, 10:14Z-10:21Z)
+
+| arm | tree | it014 chip-ms/p | busy | idle | coarse read | coarse cpu | it015 chip-ms/p | it015 coarse read | load1 start-end | cores busy | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| s13_0 | A | 24.03 | 20.58 | 3.46 | 4.75 | 8.64 | 20.69 | 2.81 | 66-102 | 0.59 | 1337 |
+| s13_1 | B | 22.51 | 19.30 | 3.21 | 3.33 | 7.21 | 18.77 | 1.91 | 54-51 | 0.59 | 1337 |
+
+One pair, so it ranks the touched term only: the candidate readback falls 1.4 chip-ms a particle at it014 (9 orientation
+chunks a batch, 217-226 dense) and 0.9 at it015, and the coarse product is level (7.02 / 6.99 and 11.72 / 11.80).
+s13_0 has one sample under 1200 MHz of 696, the last one, as the chips close after the second E-step.
+s13_1 against s13_0 at it014: 0 of 13,156 rows in Rot / Tilt / Psi / OriginX / OriginY / LogLikeli / significant samples,
+3 Pmax rows <= 1.8e-4, half maps 1-corr <= 2.2e-12. The closing A arm is queued.
