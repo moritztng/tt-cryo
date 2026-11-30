@@ -26,13 +26,15 @@ for a in $ARMS; do
   case $a in l[ijm]*) bin=$L/relion-xh;; esac                                                              # li (it026) / lj (it004): the chip splat with the translations summed on the cores, off / on
   case $a in l[ghijm]1) x=" TT_RELION_SPLAT_CHIP=100";; esac
   case $a in lp*|lq*) bin=$L/relion-xh;; esac; case $a in lp[13]|lq[13]) x=" TT_RELION_WAVG_FUSED=252";; esac    # lp0 lp1 lp3 lp2 (it026): the wavg from the fine pass's shell rows off / on / on / off, tree T=../rlx-late/src.<sha>
+  RB=$bin/build/bin/relion_refine_mpi
+  case $a in ln*) bin=$HOME/rlx-full2/relion-xk; RB=$bin/relion_refine_mpi_xn;; esac; case $a in ln[13]) x=" TT_RELION_NATIVE=1";; esac   # ln0 ln1 ln3 ln2 (it026): the hand-out in Python / in the bridge / bridge / Python, T=../rlx-full2/src.77d4aa96 (rlx-global2 b4762d05 merged)
   echo "# RLX-LATE CHIPS $LIST (rlx-late $(date -u +%FT%H:%MZ)): anx ~/rlx-late/la1.sh, RELION arm $a (K=$K, it$it1, <= 7 min) under the lease flock, waits for closed nodes and the end of any window; touch ~/rlx-late/STOP ends it." >> $HOME/fleet/HOLDER
   ran=0
   for try in $(seq 2000); do
     [ -e $L/STOP ] && { say STOP; exit 3; }
     [ -e runs/$a/run_it${it1}_data.star ] && break
     wait_free $NODES; t0=$(date +%s)
-    env END=$END IT=$it LIST=$LIST K=$K J=288 B=$(basename $bin) RBIN=$bin/build/bin/relion_refine_mpi ARMS=$a "ENV_$a=$OWN$x" MAX_S=420 ./lf.sh
+    env END=$END IT=$it LIST=$LIST K=$K J=288 B=$(basename $bin) RBIN=$RB ARMS=$a "ENV_$a=$OWN$x" MAX_S=420 ./lf.sh
     [ -e runs/$a/run_it${it1}_data.star ] && break
     [ $(( $(date +%s) - t0 )) -gt 60 ] && ran=$((ran + 1))
     [ $ran -ge 2 ] && { say "$a failed twice, no more tries"; break; }; sleep 30
