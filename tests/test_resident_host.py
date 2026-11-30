@@ -290,7 +290,7 @@ def test_own_form_scores_each_particle_on_its_own_set():
             assert np.abs(got[i] - d).max() < 2e-6 * np.abs(d).max(), (N, i, np.abs(got[i] - d).max())
 
 
-@pytest.mark.parametrize("shift", [False, True, "half"])
+@pytest.mark.parametrize("shift", [False, True, "half", "half_fma"])
 def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(monkeypatch, shift):
     """The direct d2_own on a stand-in kernel (float64, the fold's output words): every particle's block is the sum
     w |P - S X|^2 over its own orientations and translations, with set sizes that differ by 30x, more translations
@@ -315,11 +315,13 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
     monkeypatch.setattr(rs, "OWN_DIRECT", 1)
     monkeypatch.setattr(rs, "OWN_FOLD", 1)
     monkeypatch.setattr(rs, "SHIFT", shift)
-    monkeypatch.setattr(rs, "HALF", shift == "half")
+    monkeypatch.setattr(rs, "HALF", shift in ("half", "half_fma"))
+    monkeypatch.setattr(rs, "PAGE_FMA", shift == "half_fma")
     val = lambda v: v.a if isinstance(v, T) else v  # noqa: E731
     for name, f in (("multiply", np.multiply), ("add", np.add), ("subtract", np.subtract), ("round", np.rint),
                     ("cos", np.cos), ("sin", np.sin)):
         monkeypatch.setattr(tt, name, lambda *v, f=f: T(f(*map(val, v))), raising=False)
+    monkeypatch.setattr(tt, "addcmul", lambda a, b, c, value=1.0: T(val(a) + value * val(b) * val(c)), raising=False)
     monkeypatch.setattr(tt, "concat", lambda ts, dim: T(np.concatenate([t.a for t in ts], dim)), raising=False)
     monkeypatch.setattr(tt, "to_layout", lambda t, layout: t, raising=False)
     P, programs = 1500, []
@@ -331,7 +333,7 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
 
     def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0, half=False, shells=None):
-        assert half == (shift == "half")
+        assert half == (shift in ("half", "half_fma"))
         NC = pix.a.shape[0] // 2
         e = np.zeros((len(rot.a), 9))
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
