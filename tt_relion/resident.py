@@ -27,8 +27,7 @@ from .proj_lerp import G_MAX, T_MAX, VP, corner_table, proj_rot
 KRUN = 480      # oz_fused's longest K run (15 tiles)
 # TT_RELION_K_FIT=1: the product's runs are sized to K. Padded to whole 480-wide runs, a 576-column product (285
 # pixels) runs 960 columns and a 2,048-column one 2,400; fitted they run 576 (2 runs of 9 tiles) and 2,080 (5 of 13).
-# Off until it has passed the float64 replay on a chip.
-K_FIT = os.environ.get("TT_RELION_K_FIT", "0") not in ("", "0")
+K_FIT = os.environ.get("TT_RELION_K_FIT", "1") not in ("", "0")
 RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
 OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)     # orientations per product. Each chunk is
@@ -68,10 +67,10 @@ SHIFT = os.environ.get("TT_RELION_CHIP_SHIFT", "1") not in ("", "0")
 WIDE = os.environ.get("TT_RELION_PAGE_WIDE", "1") != "0"    # a program's page groups are one tensor, made in one build
 # 1: the page build makes a translation's phase once for its re and im page (half the tiles through the phase ops), and
 # a chunk's pages are the re pages, the im pages, then g
-HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "0") not in ("", "0")
+HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "1") not in ("", "0")
 # While the chip runs a phase the server would sleep (SYNC_SLEEP); with OVERLAP it first makes the host operands of the
 # request waiting behind this one (Resident.hook, set by the server), so that batch's host part is off the chip's time.
-OVERLAP = os.environ.get("TT_RELION_OVERLAP", "0") not in ("", "0")
+OVERLAP = os.environ.get("TT_RELION_OVERLAP", "1") not in ("", "0")
 GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # page groups a direct program takes; 1 = one program per 16 translations
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.

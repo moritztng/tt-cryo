@@ -306,6 +306,8 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
             self.a, self.shape = a, a.shape
     tt = rs.ttnn
     monkeypatch.setattr(tt, "float32", "f", raising=False)
+    monkeypatch.setattr(tt, "uint32", "u", raising=False)
+    monkeypatch.setattr(tt, "DRAM_MEMORY_CONFIG", "d", raising=False)
     monkeypatch.setattr(tt, "from_torch", lambda t, **k: T(t.numpy().astype(np.float64)), raising=False)
     monkeypatch.setattr(tt, "to_torch", lambda x: torch.from_numpy(np.ascontiguousarray(x.a)), raising=False)
     monkeypatch.setattr(tt, "deallocate", lambda x: None, raising=False)
@@ -322,9 +324,10 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
     monkeypatch.setattr(tt, "to_layout", lambda t, layout: t, raising=False)
     P, programs = 1500, []
 
-    def proj(e, pix):
-        ph = e[:, 0:1] * (pix + 1) * 0.37 + e[:, 4:5] * 1.3
-        amp = 1.0 / (1.0 + 0.05 * pix)
+    def proj(e, px, py):
+        p = np.where(px < 1000, px + 40 * (py + 18), 0.0)
+        ph = e[:, 0:1] * (p + 1) * 0.37 + e[:, 4:5] * 1.3
+        amp = np.where(px < 1000, 1.0 / (1.0 + 0.05 * p), 0.0)
         return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
 
     def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0, half=False, shells=None):
@@ -332,8 +335,7 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         NC = pix.a.shape[0] // 2
         e = np.zeros((len(rot.a), 9))
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
-        ref = np.zeros((2, len(e), NC * 1024))
-        ref[0, :, :P], ref[1, :, :P] = proj(e, np.arange(P))
+        ref = np.stack(proj(e, pix.a[0::2].ravel(), pix.a[1::2].ravel()), 0)
         part = rot.a[:, 6].astype(int)
         NG = groups or len(img)
         u = np.zeros((len(e), NG, 64), np.int64)
@@ -354,11 +356,21 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
             assert fold and (part.max() == len(im) - 1 or shift and part.max() < len(im)) and (np.diff(part) >= 0).all()
             gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
             a = im[part, :, 1:].reshape(len(e), NC, T, 2, 1024)
+            if shells is not None:
+                lm, SP = shells
+                lane = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3))    # [O, T, 1024]
+                if g == 0:
+                    us = np.zeros((len(e), NG, T, 2 * SP), np.uint32)
+                for s in range(SP - 1):
+                    v = np.round(lane[:, :, lm.a[0] == s].sum(-1) * 2.0 ** 40).astype(np.uint64)
+                    us[:, g, :, 2 * s] = (v & 0xffffffff).astype(np.uint32)
+                    us[:, g, :, 2 * s + 1] = (v >> 32).astype(np.uint32)
+                continue
             d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
             units = np.round(d2 * 2.0 ** 40).astype(np.int64)
             u[:, g, 0:2 * T:2], u[:, g, 1:2 * T:2] = units & 0xffffffff, units >> 32
         programs.append((part.max() + 1, NG))
-        return T_(u.reshape(len(e), -1))
+        return T_(us.reshape(len(e) * NG * T, 2 * SP)) if shells is not None else T_(u.reshape(len(e), -1))
     T_ = T
     monkeypatch.setattr(rs, "proj_rot", proj_rot)
     rng = np.random.default_rng(9)
@@ -388,12 +400,23 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
             assert all((u == v).all() for u, v in zip(got, again))
         e0, r0 = np.concatenate([[0], np.cumsum(on)]), np.concatenate([[0], np.cumsum(nt)])
         for i in range(N):
-            pr, pi = proj(eul[e0[i]:e0[i + 1]].astype(np.float64), np.arange(P))
+            pr, pi = proj(eul[e0[i]:e0[i + 1]].astype(np.float64), x.astype(np.float64), y.astype(np.float64))
             ph = tx[r0[i]:r0[i + 1], None].astype(np.float64) * x + ty[r0[i]:r0[i + 1], None].astype(np.float64) * y
             sx = (xr[i] + 1j * xi[i]) * np.exp(1j * ph)
             d = (w[i] * np.abs(sx[:, None] - (pr + 1j * pi)[None]) ** 2).sum(-1)        # [T, on]
             assert got[i].shape == d.shape
             assert np.abs(got[i] - d).max() < 2e-6 * np.abs(d).max(), (N, i, np.abs(got[i] - d).max())
+        if shift and big and N == 6:    # shells + zero mask on both standard and PAGE_HALF layouts
+            S = 6
+            ires = (np.arange(P) % S).astype(np.int64)
+            out_s, rows_s = r.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y, ires=ires, shells=S)
+            for i in range(N):
+                # last slot (nt[i]) is the zero image: sum_p w |ref|^2 per shell
+                pr, pi = proj(eul[e0[i]:e0[i + 1]].astype(np.float64), x.astype(np.float64), y.astype(np.float64))
+                ref2 = w[i] * (pr * pr + pi * pi)
+                want0 = np.stack([ref2[:, ires == s].sum(-1) for s in range(S)], -1)
+                assert np.abs(rows_s[i][:, nt[i]] - want0).max() < 2e-6 * np.abs(want0).max(), (shift, i)
+                assert np.abs(rows_s[i][:, :nt[i]].sum(-1).T - out_s[i]).max() < 1e-5 * np.abs(out_s[i]).max(), (shift, i)
 
 
 def test_own_block_from_the_rows_in_use_has_the_bits_of_the_whole_block():
