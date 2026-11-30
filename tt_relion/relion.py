@@ -1063,7 +1063,8 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
                 fine = _fine_kept.pop(eul.tobytes(), None)
             why = []
             got = fine and _wavg_fused(fine, w, g, ires, shells, np.frombuffer(re_mv, dtype=f32), np.frombuffer(im_mv, dtype=f32),
-                                       np.frombuffer(tx_mv, dtype=f32), np.frombuffer(ty_mv, dtype=f32), why)
+                                       np.frombuffer(tx_mv, dtype=f32), np.frombuffer(ty_mv, dtype=f32), why,
+                                       ref0=_origin_voxel(mdl_mv, mdlX, mdlY, mdlInitY, mdlInitZ))
             k = "wavg_fused" if got is not None else "wavg_unfused_" + (why[0] if why else "nofine")
             _stats[k] = n = _stats.get(k, 0) + 1
             if n & (n - 1) == 0:
@@ -1099,7 +1100,15 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
         return False
 
 
-def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None):
+def _origin_voxel(mdl_mv, mdlX, mdlY, mdlInitY, mdlInitZ):
+    """The reference at the Fourier origin: every projection's value at the pixel x = y = 0, whatever the
+    orientation (the trilinear weights of the other seven voxels are 0 there)."""
+    i = 2 * ((-mdlInitZ * mdlY - mdlInitY) * mdlX)
+    v = np.frombuffer(mdl_mv, dtype=np.float32, count=2, offset=4 * i)
+    return complex(float(v[0]), float(v[1]))
+
+
+def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None, ref0=None):
     """A particle's wavg shell sums (parts, XA, AA), float64 [3, shells], from the shell rows of its own fine pass
     (fine: its _collect item), or None when that pass does not carry them.
 
@@ -1107,7 +1116,11 @@ def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None):
     Minvsigma2 / 2 times RELION's wavg term |g ref - S_t Fimg|^2 summed over a shell, and Minvsigma2 is one number a
     shell. It carries them when: every weighted (orientation, translation) was scored there at the same translation;
     its image is this one over g; every pixel of a shell has c > 0 where |g| > 1e-8 and c = 0 where not (there the
-    term is |Fimg|^2, added here); and c / g^2 is one number over a shell to 1e-5."""
+    term is |Fimg|^2, added here); and c / g^2 is one number over a shell to 1e-5.
+
+    The origin pixel is the exception to c > 0: RELION scores with Minvsigma2 = 0 there and puts the shell's value
+    back for these sums (storeWeightedSums). Its term is the same for every orientation and translation, |g ref0 - Fimg|^2 with
+    ref0 the model's origin voxel, and is added here."""
     from tt_relion.resident import Resident
     rows, c = fine["rows"], fine["w"].astype(np.float64)
     t = np.flatnonzero(w.any(0))
@@ -1117,6 +1130,10 @@ def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None):
         return None
     sh = ires > -1
     live = sh & (np.abs(g) > 1e-8)
+    origin = bool(live[0] and c[0] == 0 and ref0 is not None)       # pixel 0 is x = y = 0
+    if origin:
+        live = live.copy()
+        live[0] = False
     if (c[live] <= 0).any() or c[sh & ~live].any():
         why is None or why.append("ctf")
         return None
@@ -1136,6 +1153,11 @@ def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None):
     x2 = re.astype(np.float64) ** 2 + im.astype(np.float64) ** 2
     dead = sh & ~live
     parts, _, AA = Resident.wavg_rows(rows, wf, half, 0)
+    if origin:
+        dead[0] = False
+        a0 = float(g[0]) * ref0
+        parts[ires[0]] += abs(a0 - complex(float(re[0]), float(im[0]))) ** 2 * w.sum()
+        AA[ires[0]] += abs(a0) ** 2 * w.sum()
     parts += np.bincount(ires[dead], x2[dead], shells) * w.sum()
     return parts, (AA + np.bincount(ires[sh], x2[sh], shells) * w.sum() - parts) / 2, AA
 
