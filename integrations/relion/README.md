@@ -220,6 +220,9 @@ step costs 0.16 ms of CPU per particle on the dev cell where it cost 2.0 ms.
 | `TT_RELION_SPLAT_DEFER=0` | RELION's direct splat instead of the log |
 | `TT_RELION_SPLAT_BATCH=<pixels>` | pixels that wait in the log before a batch is applied (default 4,194,304) |
 | `TT_RELION_SPLAT_FLUSHERS=<n>` | threads that may apply a batch at the same time (default 8; 1 = one after another) |
+| `TT_RELION_SPLAT_CHIP=<size>` | experimental, needs `relion5-splat-chip.patch`: from this image size on the chips do the back-projection and the volume is read back once an iteration (unset = off). Same poses, but slower today, see `results/late/arms_lg_lh.txt` |
+| `TT_RELION_SPLAT_CHIP_BATCH=<n>` | orientations sent to a chip at a time (default 2,048), with at most half as many images |
+| `TT_RELION_SPLAT_CHIP_FLYING=<n>` | experimental: while n batches of a rank are with the chips, the host back-projects the next particle itself, so both work (unset = the chips take every particle) |
 | `TT_RELION_PLAN_CACHE=0` | build the orientation list for every particle, as RELION does |
 | `TT_RELION_PLAN_CACHE=2` | build every reused list again and stop if it is not the same bits |
 

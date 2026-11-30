@@ -1,0 +1,5 @@
+One-chip float64 gate of 11f9c9ff (fine pass with shell rows on chip-built pages), chip 20, 48 records, 11:45Z.
+worst over 48: parts_chip 6.31e-08 (RELION fp32 7.09e-08), XA 1.06e-07 (1.08e-07), AA 6.97e-08 (1.27e-07), d2 1.19e-07.
+Baseline host pages (7861be81): parts 5.71e-08, XA 9.39e-08, AA 6.97e-08, d2 1.19e-07. fp32 floor in every column, at or
+under RELION's own. Wall a particle after the first batch: fine 7.39 ms, with shell rows 9.33 ms (host operand build
+included; host pages read 36.15 / 37.29). AICLK 1350. No 8-chip arm yet (lt lost the lease race to rlx-global2 11:46-11:53Z).

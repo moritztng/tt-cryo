@@ -325,7 +325,7 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         amp = 1.0 / (1.0 + 0.05 * pix)
         return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
 
-    def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0):
+    def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0, shells=None):
         NC = pix.a.shape[0] // 2
         e = np.zeros((len(rot.a), 9))
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf

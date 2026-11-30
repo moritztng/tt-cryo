@@ -104,10 +104,10 @@ AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
 T_MAX = 16      # translations per particle in one group of image pages
 G_MAX = 3       # page groups one program takes: an orientation is projected once for G_MAX T_MAX translations
 CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17
-CB_FOLD = 18
+CB_FOLD, CB_MAP = 18, 19
 
 
-def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0):
+def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, shells=None):
     """Full on-chip projection: rot fp32 RM [O, 8] = PF * (e0, e1, e3, e4, e6, e7, 0, 0) per orientation; pix fp32 RM
     [2 NC, 1024] = pixel x, y per 1024-pixel chunk (pad pixels far outside the radius); table as proj_lerp, laid out on the
     padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows.
@@ -124,7 +124,11 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0):
     projection is 90 % of a program at T = 16 (perf/rlx/global/proj_time.py), and this way an orientation is
     projected once for all of them. Out is then [O G T, 1024], row (o, g, t), or with fold [O, 64 G], 64 words per
     group as above. groups = G with one tile tensor: it holds the G groups side by side, [particles, NC, 32, 32 S]
-    with group g's pages S / G g into a chunk's S."""
+    with group g's pages S / G g into a chunk's S.
+    shells = (lane map uint32 RM [1, 1024], SP): the writer adds the lanes per shell instead (lane k is of shell
+    map[k] < SP - 1) and the output is uint32 RM [O G T, 2 SP]: row (o, g, t), words 2 s, 2 s + 1 = shell s in the
+    fold's units, the last word the flag. With pix laid out one resolution shell per run of lanes, these are the
+    shell sums RELION's wavg keeps."""
     import struct
     dev = pix.device()
     O, NC = int(rot.shape[0]), int(pix.shape[0]) // 2
@@ -141,10 +145,13 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0):
     GS = S // NG if len(imgs) < NG else 0       # one tensor for the groups: a chunk's pages shared out among them
     assert T == 0 or (tuple(img.shape)[1:3] == (NC, 32) and (GS or S) >= NA) or (int(img.shape[0]) % (NC * NA) == 0 and int(img.shape[1]) == 1024 and not GS)
     assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
-    assert T or not fold
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([O, 64 * NG] if fold else [O * NG * T if T else 2 * O * NC, 1024]),
+    assert T or not (fold or shells)
+    lane_map, SP = shells or (None, 0)
+    fold = 2 if shells else int(bool(fold))
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([O * NG * T, 2 * SP] if shells else [O, 64 * NG] if fold else [O * NG * T if T else 2 * O * NC, 1024]),
                                          ttnn.uint32 if fold else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
+    lane_map = out if lane_map is None else lane_map    # the writer takes two tensors; without shells the second is never read
     imgs = imgs or [rot]                        # the kernels take four tensors; without T the fourth is never read
     img = imgs[0]
     g = dev.compute_with_storage_grid_size()
@@ -163,7 +170,8 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0):
         cbs += [cb(CB_A, f32, _PAGE, 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T),
                 cb(CB_B, f32, _PAGE, 4)]    # CB_ACC: every group's sums of the last chunk and the one being added to
         cbs[5] = cb(CB_OUT, f32, _PAGE, 2 * T)
-        cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold else []
+        cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
+        cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
     rt = ttnn.RuntimeArgs()
     first = 0
     for group, per in ((cg1, w1), (cg2, w2)):
@@ -185,8 +193,9 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0):
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(out) + [NC, int(T > 0), int(fold)], runtime_args=rt,
-                                   common_runtime_args=[out.buffer_address()], config=ttnn.WriterConfigDescriptor())
+                                   compile_time_args=acc(out) + acc(lane_map) + [NC, int(T > 0), fold, SP], runtime_args=rt,
+                                   common_runtime_args=[out.buffer_address(), lane_map.buffer_address()],
+                                   config=ttnn.WriterConfigDescriptor())
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for i in (CB_V, CB_F, CB_X, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_A, CB_GB, CB_ACC, CB_B):
@@ -194,5 +203,5 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0):
     cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
                                     compile_time_args=[NC, AHEAD, int(T > 0)], runtime_args=rt, config=cfg)
-    ttnn.generic_op([table, pix, rot] + imgs * (T > 0) + [out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
+    ttnn.generic_op([table, pix, rot] + imgs * (T > 0) + ([lane_map] if shells else []) + [out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return out
