@@ -94,7 +94,8 @@ def main():
             spl_n, spl_s = spl_n + 1, spl_s + time.time() - t0
             mm += time.time() - t0        # the chip is busy with it: counted in busy_s
             if batchlog:
-                print("TTSPLAT %.4f %.4f %s %s" % (t0, time.time() - t0, req["op"], " ".join(str(d) for d in req["dims"])),
+                split = " up %.4f run %.4f" % spl.t if req["op"] == "splat" else ""       # the batch's upload and kernel seconds
+                print("TTSPLAT %.4f %.4f %s %s%s" % (t0, time.time() - t0, req["op"], " ".join(str(d) for d in req["dims"]), split),
                       file=sys.stderr, flush=True)
             reply.write("ok\n")
             continue
