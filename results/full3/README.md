@@ -173,7 +173,7 @@ Three arms at the it026 shape, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, bi
 |---|---|---|---|---|---|---|---|
 | p26_h0 | unset | 214 | 251.6 | 38.33 (18.09 + 20.24) | 469 | 1350 | 94.6 |
 | p26_h1 | 252 | 199 | 238.6 | 36.32 (15.14 + 21.18) | 28 (+ 10.8 chip_splat) | 1350 | 70.8 |
-| p26_h0b | unset | 198 | 236.0 | 35.93 (17.51 + 18.42) | about 450 | 1343 | 89.2 |
+| p26_h0b | unset | 198 | 236.0 | 35.93 (17.51 + 18.42) | 440 | 1343 | 89.2 |
 
 - No gain: the on arm sits on the closing base arm, and the two base arms differ by 16 s.
 - The on arm did not finish. The launcher's 40 GB memory guard stopped it after the E-step, before the iteration's
