@@ -135,7 +135,7 @@ def test_candidates_are_the_window_of_each_particle():
     rs.ttnn.deallocate = lambda t: None
     rs.ttnn.float32 = None
 
-    def compact(D, thr, rows, cols):
+    def compact(D, thr, rows, cols, sub=None):
         r, c = np.nonzero(D[:rows, :cols] < thr.reshape(-1)[:rows, None])
         return r * cols + c, D[r, c]
     rs.cand_compact = compact
@@ -169,14 +169,14 @@ def test_candidates_are_the_window_of_each_particle():
     rs.ttnn.to_torch = lambda x: torch.from_numpy(x)
     calls = [0]
 
-    def mixed_compact(D, thr, rows, cols):
+    def mixed_compact(D, thr, rows, cols, sub=None):
         calls[0] += 1
         return compact(D, thr, rows, cols) if calls[0] == 1 else None
 
     for mode, shape_list in (("dense", ((512, 512),)), ("dense", ((512, 512), (300, 512))),
                              ("mixed", ((200, 256), (300, 512), (100, 256)))):
         calls[0] = 0
-        rs.cand_compact = mixed_compact if mode == "mixed" else (lambda D, thr, rows, cols: None)
+        rs.cand_compact = mixed_compact if mode == "mixed" else (lambda D, thr, rows, cols, sub=None: None)
         N = 12
         pn = np.repeat(np.arange(N), 21)
         dr, sel, nb, rows = r._layout(pn, N)
@@ -325,19 +325,23 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         amp = 1.0 / (1.0 + 0.05 * pix)
         return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
 
-    def proj_rot(tab, pix, rot, geom, img, T, fold):
+    def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0):
         NC = pix.a.shape[0] // 2
         e = np.zeros((len(rot.a), 9))
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
         ref = np.zeros((2, len(e), NC * 1024))
         ref[0, :, :P], ref[1, :, :P] = proj(e, np.arange(P))
-        u = np.zeros((len(e), len(img), 64), np.int64)
         part = rot.a[:, 6].astype(int)
-        for g, im in enumerate(t.a for t in img):   # one tensor of pages per group of T translations
+        NG = groups or len(img)
+        u = np.zeros((len(e), NG, 64), np.int64)
+        for g in range(NG):     # a tensor of pages per group of T translations, or one tensor with the groups side by side
+            im = img[g if len(img) == NG else 0].a
             assert (im.ndim == 4) == shift
-            if shift:           # tiles [n, NC, 32, 32 NA]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
-                S = im.shape[3] // 32   # pages per chunk in the tensor, the kernel reads the first 2 T + 1
-                im = im.reshape(-1, NC, 2, 16, S, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, NC, S, 1024)[:, :, :2 * T + 1]
+            if shift:           # tiles [n, NC, 32, 32 S]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
+                S = im.shape[3] // 32   # pages per chunk in the tensor: group g reads 2 T + 1 from page g GS on
+                GS = S // NG if len(img) < NG else 0
+                im = im.reshape(-1, NC, 2, 16, S, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, NC, S, 1024)
+                im = im[:, :, g * GS:g * GS + 2 * T + 1]
             im = im.reshape(-1, NC, 2 * T + 1, 1024)
             assert fold and (part.max() == len(im) - 1 or shift and part.max() < len(im)) and (np.diff(part) >= 0).all()
             gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
@@ -345,7 +349,7 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
             d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
             units = np.round(d2 * 2.0 ** 40).astype(np.int64)
             u[:, g, 0:2 * T:2], u[:, g, 1:2 * T:2] = units & 0xffffffff, units >> 32
-        programs.append((part.max() + 1, len(img)))
+        programs.append((part.max() + 1, NG))
         return T_(u.reshape(len(e), -1))
     T_ = T
     monkeypatch.setattr(rs, "proj_rot", proj_rot)

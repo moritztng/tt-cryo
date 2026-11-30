@@ -20,5 +20,5 @@ for m in run_class001.mrc run_half1_class001_unfil.mrc run_half2_class001_unfil.
 done
 while read l; do say "fscgate $l"; done < $P/tt_${t}_fscgate.out
 ( cd $R/runs && nice -n 19 env OMP_NUM_THREADS=8 $PY $E/postproc/gate4.py $t > $P/tt_${t}_gate4.out 2>&1 )
-say "join $(sed -n 2p $P/tt_${t}_gate4.out)"
+say "join $(grep -m1 "fit c = " $P/tt_${t}_gate4.out)"
 say "done"
