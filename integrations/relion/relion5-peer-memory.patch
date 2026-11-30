@@ -1,3 +1,61 @@
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -26,7 +26,9 @@
+ 
+ #include "src/backprojector.h"
+ 
+-#ifdef TIMING
++// rlx-iter2: reconstruct()'s own timer is kept in every build and printed only when its caller asks (TT_RELION_RECON_TIMES on rank 1).
++#define TT_RECON_TIMER 1
++#if defined(TIMING) || TT_RECON_TIMER
+ 	#define RCTIC(timer,label) (timer.tic(label))
+     #define RCTOC(timer,label) (timer.toc(label))
+ #else
+@@ -1386,7 +1388,7 @@
+                                 bool printTimes,
+                                 Image<RFLOAT>* weight_out)
+ {
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+ 	Timer ReconTimer;
+ 	int ReconS_1 = ReconTimer.setNew(" RcS1_Init ");
+ 	int ReconS_2 = ReconTimer.setNew(" RcS2_Shape&Noise ");
+@@ -1808,7 +1810,7 @@
+ 
+ 	RCTOC(ReconTimer,ReconS_23);
+ 
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+ 	if(printTimes)
+ 		ReconTimer.printTimes(true);
+ #endif
+@@ -2530,7 +2532,7 @@
+ void BackProjector::windowToOridimRealSpace(FourierTransformer &transformer, MultidimArray<RFLOAT> &Mout, bool printTimes)
+ {
+ 
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+ 	Timer OriDimTimer;
+ 	int OriDim1  = OriDimTimer.setNew(" OrD1_getFourier ");
+ 	int OriDim2  = OriDimTimer.setNew(" OrD2_windowFFT ");
+@@ -2607,7 +2609,7 @@
+ 	transformer.setReal(Mout);
+ 	RCTOC(OriDimTimer,OriDim4);
+ 	RCTIC(OriDimTimer,OriDim5);
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+ 	if(printTimes)
+ 		std::cout << std::endl << "FFTrealDims = (" << transformer.fReal->xdim << " , " << transformer.fReal->ydim << " , " << transformer.fReal->zdim << " ) " << std::endl;
+ #endif
+@@ -2665,7 +2667,7 @@
+ 	tt.write("windoworidim_Fnew.spi");
+ #endif
+ 
+-#ifdef TIMING
++#if defined(TIMING) || TT_RECON_TIMER
+     if(printTimes)
+     	OriDimTimer.printTimes(true);
+ #endif
 --- a/src/ml_model.cpp
 +++ b/src/ml_model.cpp
 @@ -1505,10 +1505,10 @@
@@ -432,6 +490,15 @@
  	}
  #else
  	int piece = 0;
+@@ -2496,7 +2664,7 @@
+ 										mymodel.tau2_fudge_factor,
+ 										wsum_model.pdf_class[iclass],
+ 										minres_map,
+-										false);
++										getenv("TT_RELION_RECON_TIMES") != NULL); // rlx-iter2: RELION's own reconstruction timer on rank 1
+ 							}
+ 						}
+ 					}
 @@ -3891,6 +4059,9 @@
  
  		// Nobody can start the next iteration until everyone has finished
