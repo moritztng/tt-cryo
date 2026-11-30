@@ -1,0 +1,152 @@
+diff --git a/src/acc/cpu/cpu_kernels/diff2.h b/src/acc/cpu/cpu_kernels/diff2.h
+--- a/src/acc/cpu/cpu_kernels/diff2.h
++++ b/src/acc/cpu/cpu_kernels/diff2.h
+@@ -5,6 +5,7 @@
+ #include <iostream>
+ #include <fstream>
+ #include <string.h>
++#include <stdlib.h>
+ 
+ #include "src/acc/cpu/cpu_settings.h"
+ #include "src/acc/acc_projector.h"
+@@ -609,7 +610,7 @@
+  *   	CROSS-CORRELATION-BASED KERNELS
+  */
+ template<bool REF3D>
+-inline void diff2_CC_coarse_2D(
++inline void diff2_CC_coarse_2D_stock(
+ 		unsigned long     grid_size,
+ 		XFLOAT *g_eulers,
+ 		XFLOAT *g_imgs_real,
+@@ -740,6 +741,131 @@
+ 		}
+ 	} // for iorient
+ }
++// relion5-cc-coarse (rlx-iter): the same sums as diff2_CC_coarse_2D_stock in a cheaper order. The stock loop shifts the
++// image and takes the norm of the projection again for every (orientation, translation) pair. Here the shifted, weighted
++// image of each translation is made once per call and the norm once per orientation, so an orientation costs one
++// projection and trans_num dot products. TT_RELION_CC_COARSE=0 at run time takes the stock loop.
++template<bool REF3D>
++inline void diff2_CC_coarse_2D(
++		unsigned long     grid_size,
++		XFLOAT *g_eulers,
++		XFLOAT *g_imgs_real,
++		XFLOAT *g_imgs_imag,
++		XFLOAT *g_trans_x,
++		XFLOAT *g_trans_y,
++		AccProjectorKernel &projector,
++		XFLOAT *g_corr_img,
++		XFLOAT  *g_diff2,
++		unsigned long trans_num,
++		unsigned long image_size,
++		XFLOAT   exp_local_sqrtXi2
++		)
++{
++	static const bool stock = getenv("TT_RELION_CC_COARSE") != NULL && atoi(getenv("TT_RELION_CC_COARSE")) == 0;
++	if (stock)
++	{
++		diff2_CC_coarse_2D_stock<REF3D>(grid_size, g_eulers, g_imgs_real, g_imgs_imag, g_trans_x, g_trans_y, projector,
++				g_corr_img, g_diff2, trans_num, image_size, exp_local_sqrtXi2);
++		return;
++	}
++	int xSize = projector.imgX;
++	int ySize = projector.imgY;
++	XFLOAT sin_x[trans_num][xSize], cos_x[trans_num][xSize];
++	XFLOAT sin_y[trans_num][ySize], cos_y[trans_num][ySize];
++
++	computeSincosLookupTable2D(trans_num, g_trans_x, g_trans_y, xSize, ySize,
++			&sin_x[0][0], &cos_x[0][0],
++			&sin_y[0][0], &cos_y[0][0]);
++
++	// The pixels the stock loop visits, in its order
++	std::vector<int> px, py;
++	std::vector<unsigned long> at;
++	for(int iy = 0; iy < ySize; iy++) {
++		int xstart = 0, xend = xSize;
++		int y = iy;
++		if (iy > projector.maxR) {
++			if (iy >= ySize - projector.maxR)
++				y = iy - ySize;
++			else {
++				xstart = projector.maxR;
++				xend   = xstart + 1;
++			}
++		}
++		for(int x = xstart; x < xend; x++) {
++			px.push_back(x);
++			py.push_back(y);
++			at.push_back((unsigned long)iy * (unsigned long)xSize + x);
++		}
++	}
++	const long n = px.size();
++
++	// Shifted image times the pixel weight, per translation
++	std::vector<XFLOAT> corr(n), img_real(trans_num * n), img_imag(trans_num * n), ref_real(n), ref_imag(n);
++	for(long k = 0; k < n; k++)
++		corr[k] = g_corr_img[at[k]];
++	for(unsigned long itrans=0; itrans<trans_num; itrans++) {
++		XFLOAT *tr = &img_real[itrans * n], *ti = &img_imag[itrans * n];
++		for(long k = 0; k < n; k++) {
++			int y = py[k];
++			XFLOAT trans_cos_y = (y < 0) ?  cos_y[itrans][-y] : cos_y[itrans][y];
++			XFLOAT trans_sin_y = (y < 0) ? -sin_y[itrans][-y] : sin_y[itrans][y];
++			XFLOAT ss = sin_x[itrans][px[k]] * trans_cos_y + cos_x[itrans][px[k]] * trans_sin_y;
++			XFLOAT cc = cos_x[itrans][px[k]] * trans_cos_y - sin_x[itrans][px[k]] * trans_sin_y;
++			tr[k] = (cc * g_imgs_real[at[k]] - ss * g_imgs_imag[at[k]]) * corr[k];
++			ti[k] = (cc * g_imgs_imag[at[k]] + ss * g_imgs_real[at[k]]) * corr[k];
++		}
++	}
++
++	for (unsigned long iorient = 0; iorient < grid_size; iorient++) {
++		XFLOAT e0,e1,e3,e4,e6,e7;
++		e0 = g_eulers[iorient*9  ];
++		e1 = g_eulers[iorient*9+1];
++		e3 = g_eulers[iorient*9+3];
++		e4 = g_eulers[iorient*9+4];
++		e6 = g_eulers[iorient*9+6];
++		e7 = g_eulers[iorient*9+7];
++
++#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++		#pragma omp simd simdlen(SIMD_LEN)
++#endif
++		for(long k = 0; k < n; k++) {
++			if(REF3D)
++				projector.project3Dmodel(
++					px[k], py[k],
++					e0, e1, e3, e4, e6, e7,
++					ref_real[k], ref_imag[k]);
++			else
++				projector.project2Dmodel(
++					px[k], py[k],
++					e0, e1, e3, e4,
++					ref_real[k], ref_imag[k]);
++		}
++
++		XFLOAT sum_norm = (XFLOAT)0.0;
++#if _OPENMP >= 201307
++		#pragma omp simd reduction(+:sum_norm)
++#endif
++		for(long k = 0; k < n; k++)
++			sum_norm += (ref_real[k] * ref_real[k] + ref_imag[k] * ref_imag[k]) * corr[k];
++#ifdef RELION_SINGLE_PRECISION
++		sum_norm = sqrtf(sum_norm);
++#else
++		sum_norm = sqrt(sum_norm);
++#endif
++
++		for(unsigned long itrans=0; itrans<trans_num; itrans++) {
++			const XFLOAT *tr = &img_real[itrans * n], *ti = &img_imag[itrans * n];
++			XFLOAT sum_weight = (XFLOAT)0.0;
++#if _OPENMP >= 201307
++			#pragma omp simd reduction(+:sum_weight)
++#endif
++			for(long k = 0; k < n; k++)
++				sum_weight += ref_real[k] * tr[k] + ref_imag[k] * ti[k];
++			g_diff2[(unsigned long)iorient*(unsigned long)trans_num + itrans] += - ( sum_weight / sum_norm);
++		}
++	} // for iorient
++}
++
+ 
+ inline void diff2_CC_coarse_3D(
+ 		unsigned long     grid_size,

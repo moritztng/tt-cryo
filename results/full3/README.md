@@ -30,3 +30,159 @@ The arms do not match full5's own it004 / it026 rows (all rows differ, tilt up t
 - Thread count, nice and pinning do not move the wall. Pinning and nice 19 cut the chips' busy time at it026 from 26.5 to 14.4 ms per particle (the servers' host term falls from 13.0 to 4.5), and the idle time rises by the same amount. The ranks' own CPU work sets the pace at 32 chips, the device servers do not. The job keeps `--j 288` with no pinning.
 - The chip wavg is the first lever that moves the 32-chip late-local iteration: span 240.2 to 194.7 s (0.81x), E 202 to 166 s, with 0 changed pose rows. The host load halves (load1 317 to 114).
 - full5's it026 E was 205 s. The base arms carry the lone-particle gate and the splat levers and read 202 and 210 s, so those two did not move this shape on 32 chips.
+
+## Second window: final shape, image-size arms, chip-made pages (13:40Z to 14:26Z, 29 Nov)
+
+Ten arms on 32 chips, 9 ranks, 4 chips per worker rank, `--j 288`, same RELION build. Raw lines: `d136_status.txt`. The first eight run tree `49aec0e2`, the last two `6538b397` (the fine-pass image pages made on the chip, off and on).
+
+The final-shape arms continue from full5's it026 state and run to RELION's own exit. RELION did not converge at once: each arm ran it027 and it028 as normal iterations and then the final all-data one, so an arm is two late-local iterations plus the final.
+
+| arm | from | wall s | E s | span s | chip-ms busy / idle | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| base | it026, to the end | 987 | 753 (final 374) | 230.8, 226.5 | 26.62 / 8.56, 27.67 / 6.84 | 1350 | 299 |
+| chip wavg | it026, to the end | 830 | 627 (final 317) | 188.7, 182.8 | 14.73 / 14.02, 14.98 / 12.85 | 1350 | 81 |
+| base | it020, one iteration | 139 | 98 | 116.6 | 30.38 / 5.15 | 1343 | 63 |
+| chip wavg | it020 | 163 | 116 | 139.5 | 27.68 / 14.75 | 1343 | 70 |
+| base | it014 | 105 | 71 | 79.1 | 20.71 / 3.41 | 1337 | 102 |
+| chip wavg | it014 | 124 | 83 | 97.9 | 20.25 / 9.54 | 1337 | 115 |
+| base | it003 | 88 | 75 | 68.7 | 14.23 / 6.69 | 1343 | 128 |
+| chip wavg | it003 | 114 | 80 | 89.7 | 12.51 / 14.80 | 1343 | 53 |
+| host-made pages (`TT_RELION_CHIP_SHIFT=0`) | it003 | 91.7 | 59 | 69.8 | 14.23 / 7.01 | 1331 | 74 |
+| chip-made pages | it003 | 68.3 | 54 | 47.1 | 9.21 / 5.13 | 1343 | 47 |
+
+AICLK: no sample under 1200 MHz while the chips were open in any arm. The two final-shape arms log 800 MHz for the 13 to 17 s before the devices come up and for the last second or two as they close; the status line counts the closing rows (40 and 36 samples), and the minimum inside the iterations is 1350.
+
+Pose rows, arm against arm:
+
+- Chip wavg against base, one iteration from the same state: 0 of 105,247 rows in Rot, Tilt, Psi and both origins at it004, it015, it021 and it027. At it027 every column is equal.
+- Final-shape arms after that first iteration: the two runs drift apart as two runs of RELION do once their maps differ in the last bits. it028: 8 to 9 rows in the angles (largest 0.30 deg), 3 in the origins. Final: 61 to 67 rows in the angles (tilt up to 0.37 deg), 23 in the origins. The final maps of the two arms agree: correlation 1.000000 for the full map and both unfiltered half maps, FSC 1.0000 on every shell to Nyquist.
+- Chip-made against host-made pages at it004: 0 rows in Rot, Tilt, Psi. 4 particles differ in an origin by one 1.34 A translation step (2 rows in X, 3 in Y); their MaxValueProb is 0.20 to 0.50 with 6 to 20 significant samples and their log-likelihood is equal to six digits in both arms. MaxValueProb differs on 25,588 rows by at most 4.1e-4.
+
+## Reading of the second window
+
+- The chip wavg wins only at the last image sizes: the it026 state on (sizes 258 and up) and the final iteration, E 374 to 317 s. At sizes 84, 180 to 206 and 228 to 246 it loses 5 to 18 s of E. The job keeps `TT_RELION_WAVG=252`.
+- Chip-made pages cut the it004 E-step span from 69.8 to 47.1 s (0.675x) and the chip time per particle from 21.2 to 14.3 ms. It is the largest single lever read on 32 chips so far, and the 4 origin rows are near-ties, not a different answer. The job carries it; `TT_RELION_CHIP_SHIFT=0` turns it off.
+
+## Third full job, full6 (15:10Z to 15:53Z, 29 Nov)
+
+One `mpirun`, unbroken, rc 0, no fallback or declined request: 2,546 s against full5's 3,787 s (0.67x). 105,247 particles, 32 Blackhole chips, 9 MPI ranks with 4 chips per worker rank, `--j 288`, tree `295946f7`, `TT_RELION_WAVG=252`. Raw lines: `full6_status.txt`.
+
+New since full5: fine-pass image pages made on the chip, weighted averages on the chip from image size 252, the first-iteration cross-correlation patches, the lone-particle gate, the splat levers and the one-thread device server.
+
+Walls are differences of the times RELION wrote each iteration's optimiser file, so they include the time between E-steps.
+
+| phase | full5 s | full6 s |
+|---|---|---|
+| it001 (cross-correlation, host) | 236 | 53 |
+| it002 | 180 | 175 |
+| it003 | 56 | 50 |
+| it004 to it013 (7.5 deg) | 768 | 508 |
+| it014 to it017 (3.75 deg) | 420 | 377 |
+| 1.875 deg, 2 iterations | 161 | 120 |
+| 0.9375 deg | 359 (3 iterations) | 167 (2 iterations) |
+| 0.469 deg, 2 iterations | 253 | 210 |
+| 0.234 deg, 3 iterations | 789 | 545 |
+| final iteration | 565 | 344 |
+| whole job | 3,787 | 2,546 |
+| E-steps (leader's bar) | 2,832 | 1,789 |
+| outside E and M | 938 | 744 |
+
+full6 converged in 27 iterations, full5 in 28: RELION's own rule moved to 0.469 deg after two iterations at 0.9375 deg instead of three. The command line and every convergence setting are the same; the trajectories differ in the last digits, as two runs of RELION do. One 0.9375 deg iteration costs about 84 s at full6's rate, so with full5's count the job would read about 2,630 s.
+
+Accuracy (same gate as full5): masked resolution 3.23758 A (band 3.2266 to 3.2704), B -137.8. FSC against the GPU seed-0 map up to the masked resolution: full map worst shell 0.9973 against the seed pairs' 0.9978 (allowed 0.02 below), both half maps 1.0000. Join fit 0.495 / 0.491, the same as full5. PASS.
+
+AICLK: 1337 MHz minimum over all 32 chips from the moment they were up (66 s in, after the host-only first iteration) to the end; the only rows under 1200 are the last second, when the devices close. load1 2 to 329, peak resident memory 349 GB. Chips were busy 0.582 of the 2,458 s span between the first and last request.
+
+Where the time still is: the three 0.234 deg iterations and the final one are 889 s, a third of the job; it002 did not move (175 s); 744 s pass outside the E and M steps.
+
+## Tail window: equal jobs per follower and the slab-list splat on 32 chips (16:33Z to 16:42Z, 29 Nov)
+
+Four one-iteration arms, 9 ranks, 4 chips per worker rank, `--j 288`, tree `295946f7`. Raw lines: `tail_status.txt`. Each pair runs one binary series off and on: equal jobs per follower of a half set (`relion5-pool-even`, rlx-global2) from full5's it003 state, and the slab-list splat (`relion5-splat-slab`, rlx-late) from its it025 state with `TT_RELION_WAVG=252`.
+
+| arm | from | wall s | E s | span s | chip-ms busy / idle | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| stock jobs (`TT_RELION_POOL_EVEN=0`) | it003 | 68.5 | 43 | 45.4 | 9.22 / 4.61 | 1343 | 16 |
+| equal jobs | it003 | 71.6 | 41 | 48.6 | 9.19 / 5.63 | 1343 | 54 |
+| sorted splat | it025 | 183.3 | 134 | 157.0 | 11.37 / 12.52 | 1331 | 65 |
+| slab-list splat | it025 | 167.0 | 120 | 140.6 | 10.92 / 10.49 | 1343 | 93 |
+
+No AICLK sample under 1200 MHz in any arm.
+
+- Slab-list splat: E 134 to 120 s and the E-step span 157.0 to 140.6 s at the it026 shape. The ranks' backproject timer, summed over the 8 worker ranks, drops from 4,060 to 3,160 s wall (3,499 to 2,776 s cpu). 0 of 105,247 rows differ in any column of the data star, significant-sample counts and log-likelihood included. The next job carries it.
+- Equal jobs: no gain in this pair. The off arm ran first on a quiet box (load1 2 to 22) and reads 13.83 chip-ms per particle; the on arm reads 14.81 at load1 46 to 77, and the same shape read 14.34 two hours earlier at load1 42 to 55. The three readings are inside what order and load move, so the 8-chip gain (idle 2.34 to 1.40) is not shown on 32 chips. Poses: 0 rows in Rot, Tilt, Psi and OriginX, one particle moves one 1.34 A step in OriginY. Not merged; it needs an off / on / on / off set at equal load to be read.
+
+## Page-groups window: grouped fine-pass pages, SSE2 splat rows and the recent-sync switch on 32 chips (22:08Z to 22:28Z, 29 Nov)
+
+Ten one-iteration arms, 9 ranks, 4 chips per worker rank, `--j 288`, `TT_RELION_WAVG=252`, tree `a1948361`, `tt-smi -glx_reset` at the start. Raw lines: `q_status.txt`. Page groups (`TT_RELION_PAGE_GROUPS`, rlx-global2 `084bf9d2`, default 3) ran off / on / on / off from full5's it003 state and warm-up / off / on from its it013 state. The SSE2 splat rows (rlx-late `85849c96`) ran as a binary pair from the it025 state, then the same binary with `TT_RELION_SYNC_RECENT=8`.
+
+| arm | from | wall s | E s | span s | chip-ms busy / idle | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| groups 1 | it003 | 68.3 | 56 | 46.3 | 9.24 / 4.87 | 1343 | 17 |
+| groups 3 (builds the program) | it003 | 62.2 | 39 | 43.5 | 7.19 / 6.05 | 1343 | 21 |
+| groups 3 | it003 | 60.2 | 40 | 40.5 | 7.24 / 5.11 | 1343 | 32 |
+| groups 1 | it003 | 72.4 | 45 | 50.0 | 9.50 / 5.74 | 1343 | 58 |
+| groups 3 (warm-up) | it013 | 114.5 | 85 | 93.9 | 22.70 / 5.85 | 1331 | 44 |
+| groups 1 | it013 | 132.6 | 89 | 112.7 | 25.52 / 8.67 | 1343 | 31 |
+| groups 3 | it013 | 114.7 | 83 | 96.2 | 22.37 / 6.91 | 1343 | 28 |
+| scalar splat rows | it025 | 175.3 | 128 | 151.0 | 11.35 / 11.64 | 1343 | 84 |
+| SSE2 splat rows | it025 | 175.1 | 128 | 149.9 | 11.30 / 11.52 | 1343 | 69 |
+| SSE2 rows, `TT_RELION_SYNC_RECENT=8` | it025 | 175.0 | 128 | 150.9 | 11.32 / 11.66 | 1343 | 59 |
+
+No AICLK sample under 1200 MHz in any arm.
+
+- Page groups: the fine pass's projection time on the chip halves (3.86 to 1.89 chip-ms per particle at it004, 5.91 to 2.89 at it014). The E-step span drops from 46.3 / 50.0 to 43.5 / 40.5 s at the it004 shape and from 112.7 to 93.9 / 96.2 s at it014. 0 of 105,247 rows differ in Rot, Tilt, Psi against the groups-1 arm in all four on-arms; one particle of one it004 arm moves one 1.34 A step in OriginY, 0 origin rows in the other three. It is the default in this tree, so the next job carries it.
+- SSE2 splat rows: 0 of 105,247 rows in every column, and no wall gain that this pair can show (span 151.0 to 149.9 s, E 128 s both). It stays in the build.
+- `TT_RELION_SYNC_RECENT=8`: 0 rows in every column, span 150.9 against 149.9 s. No gain, the default stays 0.
+- The it026 shape read a 140.6 s span for the same splat code in the tail window six hours earlier and reads 150 to 151 s here in three arms. Window-to-window drift at this shape is about 10 s, larger than either lever in this pair, so only arms inside one window are compared.
+- At the it026 shape the chips are busy 0.49 of the span: a batch takes 316 ms on the chip and the chip then waits 303 ms for the next one. The host's weighted sums are 70 to 73 % of the per-particle thread time there, so the last iterations are bound by the host, not by the chips.
+
+## Fourth full job, full7: stopped in the final iteration by the memory guard (00:50Z to 01:28Z, 30 Nov)
+
+Not a full-job wall. full6's command on tree `185b7d29` with relion-xk (slab-list splat, SSE2 rows, pruned reference
+setup, grouped fine-pass pages), `TT_RELION_WAVG=252`. The host had 388 GB available at the start, about 80 GB less
+than for full6, because other jobs held 140 GB in /dev/shm. Available memory fell to 39 GB 54 s into the final
+iteration and the launcher's 40 GB guard stopped the job at 2,251 s (rc=1). `wfull2.sh` now refuses to start under
+420 GB available.
+
+AICLK: 65,888 samples over 32 chips, none under 1200 MHz, min 1337. load1 11.5 to 176. No fallback lines.
+
+What it does show, from the optimiser file times (s), full6 against full7:
+
+| phase | full6 | full7 |
+|---|---|---|
+| it001 | 52 | 50 |
+| it002 | 175 | 136 |
+| it003 | 50 | 50 |
+| it004-it013 | 507 | 507 |
+| it014-it017 | 376 | 351 |
+| it018-it023 | 496 | 465 |
+| written at it023 | 1,656 | 1,559 |
+| 0.234 deg iterations | 545 (three) | 638 (four) |
+| last iteration before the final written at | 2,201 | 2,197 |
+
+full7 converged in 28 iterations as full5 did, full6 in 27; RELION decides that on the same command line. The
+grouped pages gained 6 s per iteration at the it004 shape in the one-iteration arms above and nothing inside the job.
+Raw lines: `full7_status.txt`.
+
+## Chip back-projection window: rlx-late's per-translation form on 32 chips (01:56Z to 02:11Z, 30 Nov)
+
+Three arms at the it026 shape, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, binary relion-xh and rlx-late's tree
+(`0db76d5c`) in all three. Only `TT_RELION_SPLAT_CHIP` differs.
+
+| arm | TT_RELION_SPLAT_CHIP | E s | span s | chip-ms a particle (busy + idle) | rank backproject cpu-s | AICLK min MHz | load1 median |
+|---|---|---|---|---|---|---|---|
+| p26_h0 | unset | 214 | 251.6 | 38.33 (18.09 + 20.24) | 469 | 1350 | 94.6 |
+| p26_h1 | 252 | 199 | 238.6 | 36.32 (15.14 + 21.18) | 28 (+ 10.8 chip_splat) | 1350 | 70.8 |
+| p26_h0b | unset | 198 | 236.0 | 35.93 (17.51 + 18.42) | 440 | 1343 | 89.2 |
+
+- No gain: the on arm sits on the closing base arm, and the two base arms differ by 16 s.
+- The on arm did not finish. The launcher's 40 GB memory guard stopped it after the E-step, before the iteration's
+  files were written, so it has no pose rows to compare. It started with 290 GB available; the base arms fit in that.
+- The two base arms agree in every column: 0 of 105,247 rows differ.
+- The whole window is slow against the page-groups window (E 128 s for the same shape). The host has 64 cores and
+  another project ran about 27 threads on it throughout (load1 27 before the first arm). Read the arms against each
+  other only.
+- Rank CPU is not what the threads wait on at this shape. One follower's `storeWeightedSums` took 559 cpu-s inside
+  23,633 thread-seconds of wall in the base arm; with the splat on the chip it took 109 cpu-s inside 22,090.
+
+Raw lines: `h_status.txt`.

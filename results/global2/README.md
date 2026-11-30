@@ -1,0 +1,290 @@
+# Direct form: image pages made on the chip (wk/rlx-global2)
+
+K=4 RELION arms continued from the full job's it003 state (every 8th particle, 13,156), 8 Blackhole chips,
+3 ranks on 16 cores, 2026-11-29. Chip-ms per particle = E-step span x 8 / particles. AICLK min 1331-1343 MHz
+with 0 samples under 1200 during every arm (h04_0b: one empty sysfs read counted as 0), load1 11-42.
+
+| arm | tree | image pages | it004 | it005 | fine pass it004 | of it: host | page build / upload |
+|---|---|---|---|---|---|---|---|
+| g04_0, g04_0b | d34e5717 | host | 13.60, 13.68 | 11.15, 11.18 | 7.49, 7.50 | 2.22, 2.21 | 1.31, 1.31 |
+| h04_0, h04_0b | 34d78bcc | host | 14.20, 13.71 | 11.08, 11.14 | 7.64, 7.54 | 2.32, 2.23 | 1.32, 1.30 |
+| i04_0 | 727dd07a | host | 14.01 | 10.92 | 7.46 | 2.24 | 1.29 |
+| g04_1, g04_1b | d34e5717 | chip, shape per program | 14.42, 12.78 | 11.51, 9.86 | 7.92, 6.43 | 0.13, 0.12 | 3.88, 2.42 |
+| h04_1 | 34d78bcc | chip, one shape | 13.80 | 11.58 | 6.43 | 0.12 | 2.44 |
+| i04_1 | 727dd07a | chip, one shape, permuted once per batch | 11.95 | 9.65 | 5.66 | 0.32 | 1.47 |
+
+Every chip-pages arm against the host-pages arm of its tree at it004: 0 of 13,156 rows differ in Rot, Tilt, Psi,
+OriginX, OriginY and the significant-sample count; half maps 1 - corr <= 7.8e-13 (host arm against host arm:
+2e-14 to 1e-13). Float64 replay gate of the it004 fine calls on one chip, each tree: 160 of 160 same best
+orientation, 160 of 160 same significant set, largest error 1.06e-3 (host pages 9.4e-4) on scores near 9,000.
+
+Files: `wg2a.status` (replay gates), `wg2c.status` / `wg2d.status` / `wg2e.status` (arms g, h, i),
+`pages_time_*.txt` (`perf/rlx/global/pages_time.py`: wall of one page build by ttnn call; the chip idled at
+800 MHz in that probe, so its chip-side figure is an upper reading).
+
+## 32 chips, it004 of the full job (105,247 particles, 8 ranks x K=4, --j 288)
+
+Run by the full-job row in its 32-chip window, 2026-11-29 14:20Z-14:26Z, merged tree `6538b397`.
+Chip-ms per particle = E-step span x 32 / particles.
+
+| arm | image pages | span s | total | busy | idle | fine host | fine page build / upload | AICLK min | load1 median |
+|---|---|---|---|---|---|---|---|---|---|
+| a04_288c (tree 49aec0e2) | host | 68.7 | 20.92 | 14.23 | 6.69 | | | 1343 | 128 |
+| a04_s0 (`TT_RELION_CHIP_SHIFT=0`) | host | 69.8 | 21.24 | 14.23 | 7.01 | | | 1331 | 74 |
+| a04_s1 | chip | 47.1 | 14.34 | 9.21 | 5.13 | 0.39 | 1.56 | 1343 | 47 |
+
+0 AICLK samples under 1200 MHz in any arm. The two arms did not run at the same host load; the base read
+20.5 to 21.2 over load1 51 to 128 in four arms, so load does not explain the difference. One pair, not an ABBA.
+
+a04_s1 against a04_s0 at it004, all 105,247 rows: 0 differ in Rot, Tilt, Psi. 4 particles moved their best
+translation by one 1.34 A step, 2 changed the significant-sample count by 1. The old tree against a04_s0: 0 pose
+rows. Neither arm matches the full job's own it004 row for row: an arm continues from the it003 files, and a
+continued RELION run draws another sampling perturbation than the job did, so every angle differs. Arms are
+graded against each other.
+
+Where a04_s1's idle 5.13 sits (`perf/rlx/global/idle.py`): first tenth of the span 0.92, the middle 2.30, the
+last two tenths 1.91.
+
+## Equal jobs per follower (relion5-pool-even), 8 chips
+
+5 ranks x K=2 on chips 16-23, one binary, `TT_RELION_POOL_EVEN=0` against the default, order on / off / off / on.
+
+| arm | pool-even | it004 | it004 idle | it005 | it005 idle |
+|---|---|---|---|---|---|
+| p04_1, p04_1b | on | 10.18, 10.19 | 1.40, 1.40 | 7.72, 7.64 | 0.90, 0.80 |
+| p04_0, p04_0b | off | 13.55, 11.24 | 2.34, 2.44 | 8.83, 8.84 | 1.96, 2.00 |
+
+p04_0 had one slow batch (2.2 s) and a slower fine pass; p04_0b is the cleaner base. Busy is level (8.78-8.80,
+6.82-6.88), the gain is idle. AICLK min 1343 MHz, 0 samples under 1200, load1 19-45. Every arm against p04_0 at
+it004: 0 of 13,156 rows differ in any pose column, Pmax or log-likelihood; half maps 1 - corr <= 2.6e-12.
+
+## Equal jobs on 32 chips: no win, and why
+
+Same pair at it004 on 32 chips (8 followers x K=4, --j 288, full-job row's window, 2026-11-29 16:33Z-16:36Z).
+
+| arm | jobs | span s | total | busy | idle | AICLK min | load1 median |
+|---|---|---|---|---|---|---|---|
+| a04_p0 (`TT_RELION_POOL_EVEN=0`) | RELION's | 45.4 | 13.83 | 9.22 | 4.61 | 1343 | 16 |
+| a04_p1 | equal | 48.6 | 14.81 | 9.19 | 5.63 | 1343 | 54 |
+
+0 AICLK samples under 1200 MHz. a04_p0 was the first arm after the chip reset on a quiet host. Busy is level;
+idle is worse with equal jobs. p0 against p1, 105,247 rows: 0 differ in Rot, Tilt, Psi, OriginX; one particle
+moved one 1.34 A step in OriginY.
+
+Followers take jobs first come. With 16 equal jobs per half set the four followers of a half took 5 / 3 / 5 / 3
+and 4 / 4 / 3 / 5, and five of eight ranks ended 7 to 14 s before the span did (`perf/rlx/global/rankgaps.py`).
+Per rank, in chip-ms per particle: time after the last batch 1.5 with RELION's jobs and 2.5 with equal jobs, the
+24 job boundaries 1.2 (1.2 to 1.7 s each where a rank's four chips wait), time before the first batch 0.7 to 1.1.
+With two followers per half set (the 8-chip arms above) equal jobs cannot split 3 / 1, which is why they won there.
+
+The patch now shrinks the last jobs instead: a job is at most what is left of the half set divided by its
+followers, never under one particle per thread. Arms pending.
+
+## One fine program for up to three translation groups (`TT_RELION_PAGE_GROUPS`, default 3)
+
+The fine pass scores each particle on 16 translations per program and projected the reference once per program. One
+program now projects an orientation once and scores up to three groups of 16 translations against it. Off / on in
+ABBA order at it004 of the job (every 8th particle), 6 chips as 3 ranks x K=3 on 16 cores, 2026-11-29 21:35Z-21:39Z.
+
+| arm | groups | it004 | it005 | fine proj it004 | load1 |
+|---|---|---|---|---|---|
+| n04_g3 | 3 | 8.05 | 8.68 | 1.79 | 12.7 |
+| n04_g1 | 1 | 10.87 | 8.54 | 3.78 | 19.1 |
+| n04_g1b | 1 | 10.21 | 8.13 | | 15.2 |
+| n04_g3b | 3 | 8.20 | 6.96 | | 12.6 |
+
+Chip-ms per particle, busy + idle. n04_g3 built the three-group program for it005's pixel set on its first use
+(6 batches over 1 s); n04_g3b is the warm reading. AICLK min 1343 MHz, 0 samples under 1200 in all four. Against
+n04_g1 at it004, both three-group arms: 0 of 13,156 rows differ in any pose column, Pmax, log-likelihood or
+significant samples; half maps 1 - corr <= 2.5e-12. The float64 replay of the job's it004 fine calls reads the same
+with the lever as without (160 / 160 argmin, 160 / 160 sets, err 1.06e-3).
+
+On 32 chips at it004 (four arms in a row, 22:08Z-22:13Z, 9 ranks, K=4, --j 288, chip-ms per particle of span):
+
+| arm | groups | total | busy | idle | span s | load1 median |
+|---|---|---|---|---|---|---|
+| q04_g1 | 1 | 14.11 | 9.24 | 4.87 | 46.3 | 17 |
+| q04_g3 | 3 | 13.24 | 7.19 | 6.05 | 43.5 | 21 |
+| q04_g3b | 3 | 12.34 | 7.24 | 5.11 | 40.5 | 32 |
+| q04_g1b | 1 | 15.25 | 9.50 | 5.75 | 50.0 | 58 |
+
+Mean 14.68 -> 12.79. The fine projection falls from 3.86 to 1.89 as on 6 chips; a third of that returns as idle,
+because the chips now wait longer for the ranks. AICLK min 1343 MHz, 0 samples under 1200 in all four. Against
+q04_g1, of 105,247 rows: q04_g3 0 in Rot, Tilt, Psi and both origins; q04_g3b 0 in Rot, Tilt, Psi, 1 OriginY row
+(one 1.34 A step); q04_g1b (the same setting again) 0 pose rows, 4 Pmax rows.
+
+At it014 (22:13Z-22:19Z, same layout): one group 34.20 (25.52 busy + 8.67 idle, span 112.7 s), three groups 28.55 and
+29.28 (22.4-22.7 busy, 93.9 and 96.2 s). AICLK min 1331-1343 MHz, 0 samples under 1200, load1 median 28-44. Both
+three-group arms against the one-group arm: 0 of 105,247 rows in Rot, Tilt, Psi and both origins. One off arm, so
+this is off / on / on. The coarse product is 13.1 of what is left at it014.
+
+Files: `wg2g.status`, `proj_time_groups.txt`.
+
+`probe6_coarse_subphase.txt`: the coarse product at a late-global shape, split by sub-phase on one chip
+(22 batches, AICLK min 1337 inside the calls): 58 % is the image-side product, 22 % the norm-side product.
+
+Files: `a04_32chip.status`, `a04_pool_32chip.status`, `wg2p.status`.
+
+## Idle chips: shrinking last jobs and guest chips, 6 chips
+
+Both levers leave the batches and kernels alone and only change which chip is fed when. 7 ranks x K=1 on six chips,
+--j 80 --pool 6 (jobs of 480 particles, about fourteen a half set), it004 and it005 continued from the job's it003
+state, off / on in ABBA order. Chip-ms per particle of E-step span, busy + idle:
+
+| lever | arm | it004 | it005 | load1 |
+|---|---|---|---|---|
+| shrinking last jobs (relion5-pool-even) | on q04_1 | 8.03 = 6.76 + 1.27 | 6.46 | 45-57 |
+| | off q04_0 | 8.83 = 6.79 + 2.04 | 6.97 | 54-57 |
+| | off q04_0b | 12.52 = 9.47 + 3.05 | 8.40 | 99-127, not a reading |
+| | on q04_1b | 7.78 = 6.71 + 1.07 | 6.92 | 88-98 |
+| guest chips (TT_RELION_GUEST=1) | on u04_1 | 7.99 = 6.81 + 1.18 | 6.45 | 30-36 |
+| | off u04_0 | 8.54 = 6.75 + 1.79 | 6.99 | 36-69 |
+| | off u04_0b | 8.39 = 6.75 + 1.63 | 6.88 | 53-69 |
+| | on u04_1b | 7.91 = 6.75 + 1.17 | 6.54 | 47-49 |
+
+Busy is level, idle falls 0.5-0.8 with either. q04_0b ran with another job on all cores (cores 0.98 busy), so the
+shrinking-jobs reading is two on arms against one off arm. Guest batches were 123 and 132 of ~2,400 an arm. AICLK min
+1343 MHz, 0 samples under 1200 in all eight. Every arm against the first off arm of its set: 0 of 13,156 rows differ
+in Rot, Tilt, Psi, both origins, Pmax, log-likelihood and significant samples; half maps 1 - corr <= 2.7e-12.
+The two levers aim at the same idle (a rank that ends early), so they are not expected to add up; the pair together
+has its own arms.
+
+Files: `wg2q.status`, `wg2u.status`.
+
+## Product K for a one-chunk pixel set
+
+`TT_RELION_K_PACK` (default 1) builds the coarse product's K from the tiles a pixel set of at most 1,024 pixels
+fills, 576 instead of 2,048 columns at 285 pixels. Replay of two records of the job's it004 on one chip, packed and
+unpacked: every output array is equal between the two (argmin, minimum, significant counts, offsets, indices and
+values). Against float64 both read the same: coarse 16 / 16 and 8 / 8 argmin and sets, fine 15 / 16 and 8 / 8 argmin.
+The one fine miss is in both legs and in a record made of particles whose two best translations tie within the
+kernel's fp32 error. AICLK 1350 MHz inside the calls.
+
+Through RELION on 8 chips, 3 ranks x K=4, one tree, 2026-11-30 00:24Z-01:31Z. Chip-ms per particle, busy + idle:
+
+| state | arm | iteration | next iteration | coarse product | load1 |
+|---|---|---|---|---|---|
+| it014 (36,864 orientations, 285 px) | packed k13_k1 | 18.60 = 15.46 + 3.15 | 20.87 | 6.74 | 59 |
+| | unpacked k13_k0 | 27.99 = 23.95 + 4.04 | 18.32 | 13.70 | 41 |
+| | unpacked k13_k0b | 25.37 = 21.94 + 3.44 | 18.09 | 13.17 | 52 |
+| | packed k13_k1b | 18.21 = 15.06 + 3.15 | 18.19 | 6.55 | 27 |
+| it004 (4,608 orientations, 285 px) | packed k03_k1 | 10.51 = 6.37 + 4.14 | 8.32 | 1.41 | 26 |
+| | unpacked k03_k0b | 10.75 = 7.08 + 3.67 | 9.11 | 1.96 | 65 |
+| | packed k03_k1b | 10.20 = 5.98 + 4.22 | 8.90 | 1.02 | 38 |
+
+At it014 the iteration falls 26.7 -> 18.4 (x0.69) and the product halves. The iteration after it014 runs 1,021
+pixels, where K is unchanged, and reads level. At it004 busy falls 0.7-1.1 and 0.5 of it comes back as idle: at that
+shape the chips already wait for the ranks (see the full-job reading below). The first unpacked it004 arm was cut by a
+window after 5,946 particles (10.38) and is not in the table. AICLK min 1337-1343 MHz, 0 samples under 1200 in all
+seven. Packed against unpacked: 0 of 13,156 rows in Rot, Tilt, Psi and both origins at it014 and it004; Pmax differs
+on 4 rows (1.1e-4) at it014 and on 0-1 rows (5e-6) at it004, as two unpacked arms do (5 rows, 1.8e-4).
+
+Files: `wg2k.status`, `wg2a_kpack.status`, `wg2k14.status`, `wg2kb.status`.
+
+## Candidate readback sized from the recent peak: no gain, removed
+
+Reading back a candidate block of 256 or 1,024 entries a core instead of 4,096 (`e665eba0`, reverted) read level in
+ABBA on the same 8 chips: it014 25.60 / 24.47 sized against 25.99 / 25.30, coarse read 2.39 / 2.11 against 2.26 /
+2.21; it004 11.73 / 15.37 against 11.41 / 10.54. 0 pose rows either way. Files: `wg2r14.status`, `wg2r.status`.
+
+## Page groups inside a full job: the chips got faster, the iterations did not
+
+The fourth full job ran with page groups on (it stopped on host memory in its final iteration, so it has no wall).
+Per E-step on 32 chips against the job before it (`full6.split`, `full7.split`), chip-ms per particle:
+
+| iterations | before: busy + idle | with page groups: busy + idle | E-step span s |
+|---|---|---|---|
+| it004 | 9.33 + 4.11 | 7.49 + 5.92 | 44.1 -> 44.0 |
+| it005-it013 | 8.0-10.2 + 3.7-4.9 | 7.0-8.7 + 5.6-6.3 | 39-50 -> 42-49 |
+| it014 | 25.76 + 9.44 | 22.73 + 5.18 | 115.8 -> 91.9 |
+| it015-it017 | 18.3-20.4 + 2.5-2.6 | 18.9-20.0 + 2.9-3.4 | 69-75 -> 73-75 |
+
+The lever is active in the job: fine projection 3.89 -> 1.94 at it004 and busy falls 1.1-1.8 in every iteration up
+to it013. All of it returns as idle. In those iterations the chips' busy share is 0.49-0.67 in every tenth of the
+span, not only at the end, so the span is set by how fast the ranks hand particles out, and a faster kernel does not
+shorten it. The one-iteration arms read 14.68 -> 12.79 because their off arms ran at 14.11 and 15.25 where the job
+itself ran 13.44 at the same setting; the on arms (13.24, 12.34) are what the job then showed (13.41). At it014,
+where the chips are the bound (busy share 0.81), the gain holds in the job.
+
+## it018 shape on 6 chips
+
+`wg2s.status`: two arms of one tree from the job's it017 state, 3 ranks x K=3. it018 reads 7.60 chip-ms per particle,
+4.12 busy + 3.48 idle (the first arm 8.90, it builds the programs), AICLK min 1343 MHz. A rank spends 6.1 cpu-ms per
+particle and its 160 threads are inside the two weight-pass calls for 0.25 s (coarse) and 0.19 s (fine) per particle
+while a batch takes 26 and 53-71 ms: the chips are idle with every thread waiting in the bridge.
+
+## it004 on 8 chips: where the chips idle, and the batch wait
+
+`wg2j.status`: one tree, 3 ranks x K=4 on chips 16-23, 2026-11-30 02:36Z to 03:07Z. Chip-ms per particle at it004,
+busy + idle. AICLK min 1337-1343 MHz, no sample under 1200, in every arm.
+
+| arm | threads a rank | batch wait ms | chip-ms/p | busy | idle | particles a batch | load1 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| j03_k4 | 160 | 20 | 12.04 | 6.60 | 5.44 | 23 | 52 |
+| j03_j288 | 288 | 20 | 10.37 | 6.41 | 3.96 | 23 | 90 |
+| j03_w5 | 160 | 5 | 17.33 | 8.61 | 8.72 | 13.5 | 76 |
+| j03_j288w5 | 288 | 5 | 20.66 | 9.39 | 11.27 | 18 | 82 |
+
+A shorter batch wait makes smaller batches and more of them, and both busy and idle rise: it stays at 20 ms. The
+batch lines in the file split the idle by cause. At 288 threads a rank the largest part is a chip that is reserved
+while its batch is stacked and written (61-65 ms a batch for 9.6 ms of CPU): the thread doing it waits to run again
+behind the rank's other threads. `TT_RELION_NATIVE=1` moves the hand-out out of the interpreter for that reason.
+
+## The hand-out in the bridge (`TT_RELION_NATIVE=1`), it004 on 8 chips
+
+`wg2n.status`: four arms in the order Python, native, native, Python, 3 ranks x K=4 on chips 16-23, 288 threads a
+rank, from the job's it003 state. Chip-ms per particle is the E-step span x 8 chips / 13,156 particles.
+
+| arm | hand-out | E-step s | chip-ms/p | busy | idle | particles a batch | AICLK min MHz | cores busy | load1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| n03_p | Python | 29.4 | 17.86 | 8.34 | 9.51 | 21.1 | 1337 | 0.69 | 91 |
+| n03_n | bridge | 14.2 | 8.65 | 6.98 | 1.67 | 24.7 | 1343 | 0.64 | 82 |
+| n03_nb | bridge | 13.5 | 8.21 | 7.07 | 1.15 | 24.6 | 1337 | 0.64 | 87 |
+| n03_pb | Python | 42.1 | 25.60 | 11.08 | 14.53 | 19.5 | 1337 | 0.88 | 90 |
+
+No AICLK sample under 1200 MHz in any arm. Other jobs loaded the host more in this window than in the one above,
+where the same Python setting (j03_j288) read 10.37: the Python hand-out slows with host load and the two bridge arms
+between the Python ones did not. Against the best Python arm the gain is 10.37 to 8.2-8.7, and the chips' idle share
+falls from 0.38 to 0.14-0.19.
+
+The three later arms give every one of the 13,156 particles the same row as n03_p in orientation, origin, Pmax,
+log-likelihood and significant-sample count, and the half maps agree to 1-corr <= 2.7e-12. The batches, the chip
+rule and the kernels are the same; only the threads that cut and stack the batches changed.
+
+The same four arms from the job's it017 state (it018, 13,156 particles in two half sets):
+
+| arm | hand-out | E-step s | chip-ms/p | chip busy share | AICLK min MHz | cores busy | load1 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| n17_p | Python | 47.0 | 28.55 | 0.30 | 1343 | 0.90 | 123 |
+| n17_n | bridge | 23.8 | 14.4 | 0.87 / 0.78 | 1343 | 0.93 | 97 |
+| n17_nb | bridge | 22.2 | 13.5 | 0.89 / 0.84 | 1343 | 0.92 | 85 |
+| n17_pb | Python | 38.1 | 23.19 | 0.32 | 1343 | 0.62 | 106 |
+
+Against n17_p no arm moves a particle's orientation or origin. Pmax differs on 173 and 161 rows with the bridge
+hand-out (at most 5.4e-4) and on 227 rows between the two Python arms (4.9e-4), so that is what two runs of one
+setting differ by here. With the chips full the host is the next bound at this shape: card time per particle is
+11.9-12.7 ms busy against 7.5-8.5, most of the rise in the server's host work and the image page build.
+
+## One page build per fine program (8 chips, it004)
+
+`wg2w.status`: the direct form builds a program's translated image pages in one tensor instead of one per group of 16
+translations (`TT_RELION_PAGE_WIDE`, default 1; 0 gives the per-group build). Four arms in the order off, on, on, off,
+bridge hand-out on in all four, 3 ranks x K=4 on chips 16-23, 288 threads a rank, cores 48-63, 30 Nov 03:36-03:42 UTC.
+
+| arm | page build | E-step s | chip-ms/p | busy | idle | page build chip-ms/p | AICLK min MHz | cores busy | load1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| w03_0 | per group | 23.1 | 14.06 | 11.86 | 2.20 | 2.89 | 1343 | 0.68 | 92 |
+| w03_1 | one | 20.3 | 12.33 | 10.54 | 1.79 | 2.49 | 1337 | 0.62 | 108 |
+| w03_1b | one | 20.8 | 12.65 | 10.53 | 2.12 | 2.37 | 1343 | 0.62 | 103 |
+| w03_0b | per group | 24.0 | 14.56 | 11.38 | 3.18 | 3.18 | 1337 | 0.61 | 98 |
+
+No AICLK sample under 1200 MHz in any arm. The host was loaded by other jobs in this window (load1 92-108 on 64
+cores): the same per-group setting read 8.2-8.7 half an hour earlier (n03_n, n03_nb above) at load1 82-87, with the
+candidate readback at 0.95 chip-ms a particle against 1.7-1.9 here. So the table ranks the two settings inside one
+window and is not a reading of the level. Iteration 5 in the same arms: page build 1.91 / 1.99 with one build against
+2.69 / 3.55.
+
+All three later arms give every one of the 13,156 particles the same orientation, origin and significant-sample
+count as w03_0; Pmax and log-likelihood differ on one row of w03_0b (5e-6), none with one build. Half maps agree to
+1-corr <= 2.6e-12. The float64 replay of the recorded fine calls passes the same for both settings: 160 of 160 best
+translations and significant sets, error 1.059e-3.

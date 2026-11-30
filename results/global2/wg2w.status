@@ -1,0 +1,187 @@
+2026-11-30T03:36:35Z wg2w.w03_0 armed cores 48-63 tree src.93348ed0 load1 72.96
+2026-11-30T03:36:35Z w03_0 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=relion-xp/relion_refine_mpi_xn,TT_RELION_NATIVE=1,TT_RELION_PAGE_WIDE=0 MemAvailable 201 GB load1 72.96
+2026-11-30T03:38:05Z w03_0 rc=1 wall 1:30.10 stop_star=yes aiclk samples 528 under1200 0 min 1343 cores_busy 0.68 load1 92.39
+it004 E      25 s  M      1 s
+it005 E      18 s  M      1 s
+iterations 2  E 43 s  M 2 s
+P 285 coarse: batches 1107 particles/batch 23.7 rows/batch 498 tile_fill 0.97 O 4602 s/batch 0.121 total_s 134.0 particles/s/chip-busy 195.9
+P 7364 coarse: batches 12 particles/batch 23.2 rows/batch 930 tile_fill 0.95 O 3025 s/batch 0.271 total_s 3.3 particles/s/chip-busy 85.8
+P 7364 fine: batches 476 particles/batch 27.1 rows/batch 984 tile_fill 0.97 O 527 s/batch 0.233 total_s 111.0 particles/s/chip-busy 116.0
+P 9188 coarse: batches 27 particles/batch 21.3 rows/batch 925 tile_fill 0.96 O 2665 s/batch 0.260 total_s 7.0 particles/s/chip-busy 81.7
+P 9188 fine: batches 506 particles/batch 24.9 rows/batch 986 tile_fill 0.97 O 563 s/batch 0.146 total_s 74.0 particles/s/chip-busy 170.1
+span_s 61.1 chips 8 busy_s 329.3 busy_share 0.674
+estep 1: wall_s 23.1 batches 1087 busy_s 156.1 busy_share 0.844 idle_ms_per_batch 21 tail_idle_s 4.1 slow_batches 8 slow_excess_s 24.2
+estep 2: wall_s 24.6 batches 1041 busy_s 173.2 busy_share 0.879 idle_ms_per_batch 20 tail_idle_s 3.7 slow_batches 11 slow_excess_s 45.5
+estep 1: wall_s 23.1 particles 13156 chip_ms/p 14.06 busy 11.86 idle 2.20 busy_share 0.844
+  P 9188 fine: batches 533 p/b 24.7 rows/b 983 O/b 670 ms/b 152 | chip_ms/p 6.16: read_req 0.01 host 0.89 proj 2.08 refdig 0.00 imgdig 2.89 prod 0.00 read 0.27 wait 0.02 | slept 1.30 cpu 3.89 dense_chunks 0 reproj_batches 533
+  P 285 coarse: batches 554 p/b 23.7 rows/b 498 O/b 4608 ms/b 136 | chip_ms/p 5.71: read_req 0.14 host 0.56 proj 1.44 refdig 0.12 imgdig 0.45 prod 1.25 read 1.73 wait 0.02 | slept 0.32 cpu 3.36 dense_chunks 288 reproj_batches 8
+estep 2: wall_s 24.6 particles 13155 chip_ms/p 14.97 busy 13.17 idle 1.80 busy_share 0.879
+  P 7364 fine: batches 488 p/b 27.0 rows/b 982 O/b 589 ms/b 234 | chip_ms/p 8.69: read_req 0.01 host 0.77 proj 4.95 refdig 0.00 imgdig 2.69 prod 0.00 read 0.24 wait 0.02 | slept 0.83 cpu 3.42 dense_chunks 0 reproj_batches 488
+  P 285 coarse: batches 553 p/b 23.7 rows/b 499 O/b 4596 ms/b 107 | chip_ms/p 4.48: read_req 0.09 host 0.56 proj 0.57 refdig 0.01 imgdig 0.44 prod 1.12 read 1.69 wait 0.02 | slept 0.34 cpu 2.58 dense_chunks 176 reproj_batches 7
+2026-11-30T03:38:05Z wg2w.w03_0 done load1 92.39
+tt_relion: batches=1000 particles=24805 mean=24.80 calls=12480+12325 rank_cpu_s=200.5 bridge_cpu_s=0.0+0.0 lead_s=334.9 share_s=0.0 copy_s=4.7 rt_s=297.2 lead_cpu_s=9.3 wait_s=0.0+4774.6+66.7+122.2 idle_s=0.9+13.3+70.6 lock_ms=0.81/16.5
+tt_relion: batches=1050 particles=25905 mean=24.67 calls=13060+12845 rank_cpu_s=225.7 bridge_cpu_s=0.0+0.0 lead_s=338.7 share_s=0.0 copy_s=4.5 rt_s=302.8 lead_cpu_s=9.7 wait_s=0.0+4520.1+66.0+128.1 idle_s=1.1+12.0+73.9 lock_ms=1.31/24.3
+tt_relion: batches=1024 particles=25426 mean=24.83 calls=12768+12658 rank_cpu_s=203.8 bridge_cpu_s=0.0+0.0 lead_s=340.9 share_s=0.0 copy_s=4.8 rt_s=303.0 lead_cpu_s=9.4 wait_s=0.0+4825.4+67.8+125.4 idle_s=0.9+13.3+70.6 lock_ms=1.44/42.1
+tt_relion: batches=1050 particles=26016 mean=24.78 calls=13008+13008 rank_cpu_s=205.5 bridge_cpu_s=0.0+0.0 lead_s=346.6 share_s=0.0 copy_s=4.8 rt_s=308.4 lead_cpu_s=9.5 wait_s=0.0+4877.4+68.9+129.5 idle_s=1.0+13.3+70.6 lock_ms=0.41/6.9
+2026-11-30T03:38:05Z wg2w.w03_1 armed cores 48-63 tree src.93348ed0 load1 92.39
+2026-11-30T03:38:12Z w03_1 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=relion-xp/relion_refine_mpi_xn,TT_RELION_NATIVE=1 MemAvailable 194 GB load1 83.31
+2026-11-30T03:39:32Z w03_1 rc=1 wall 1:20.01 stop_star=yes aiclk samples 448 under1200 0 min 1337 cores_busy 0.62 load1 107.97
+it004 E      23 s  M      1 s
+it005 E      10 s  M      4 s
+iterations 2  E 33 s  M 5 s
+P 285 coarse: batches 1112 particles/batch 23.6 rows/batch 496 tile_fill 0.97 O 4602 s/batch 0.103 total_s 114.0 particles/s/chip-busy 230.6
+P 7364 coarse: batches 11 particles/batch 23.5 rows/batch 950 tile_fill 0.97 O 3113 s/batch 0.241 total_s 2.7 particles/s/chip-busy 97.6
+P 7364 fine: batches 476 particles/batch 27.0 rows/batch 983 tile_fill 0.97 O 531 s/batch 0.118 total_s 55.9 particles/s/chip-busy 230.1
+P 9188 coarse: batches 22 particles/batch 24.1 rows/batch 999 tile_fill 0.98 O 3207 s/batch 0.307 total_s 6.8 particles/s/chip-busy 78.5
+P 9188 fine: batches 513 particles/batch 24.6 rows/batch 978 tile_fill 0.97 O 558 s/batch 0.139 total_s 71.2 particles/s/chip-busy 177.3
+span_s 51.1 chips 8 busy_s 250.5 busy_share 0.613
+estep 1: wall_s 20.3 batches 1093 busy_s 138.7 busy_share 0.855 idle_ms_per_batch 21 tail_idle_s 3.3 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 17.3 batches 1041 busy_s 111.8 busy_share 0.810 idle_ms_per_batch 21 tail_idle_s 5.5 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 20.3 particles 13156 chip_ms/p 12.33 busy 10.54 idle 1.79 busy_share 0.855
+  P 9188 fine: batches 535 p/b 24.6 rows/b 979 O/b 667 ms/b 146 | chip_ms/p 5.92: read_req 0.01 host 1.00 proj 2.09 refdig 0.00 imgdig 2.49 prod 0.00 read 0.31 wait 0.02 | slept 1.26 cpu 3.43 dense_chunks 0 reproj_batches 535
+  P 285 coarse: batches 558 p/b 23.6 rows/b 495 O/b 4608 ms/b 109 | chip_ms/p 4.62: read_req 0.13 host 0.57 proj 0.06 refdig 0.12 imgdig 0.51 prod 1.30 read 1.90 wait 0.02 | slept 0.32 cpu 3.37 dense_chunks 286 reproj_batches 8
+estep 2: wall_s 17.3 particles 13132 chip_ms/p 10.51 busy 8.51 idle 2.00 busy_share 0.810
+  P 7364 fine: batches 487 p/b 27.0 rows/b 983 O/b 589 ms/b 120 | chip_ms/p 4.46: read_req 0.01 host 0.76 proj 1.50 refdig 0.00 imgdig 1.91 prod 0.00 read 0.26 wait 0.02 | slept 0.84 cpu 2.66 dense_chunks 0 reproj_batches 487
+  P 285 coarse: batches 554 p/b 23.7 rows/b 498 O/b 4596 ms/b 96 | chip_ms/p 4.05: read_req 0.07 host 0.56 proj 0.01 refdig 0.01 imgdig 0.47 prod 1.18 read 1.72 wait 0.02 | slept 0.33 cpu 2.54 dense_chunks 154 reproj_batches 7
+cmp it04 w03_0 w03_1
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 0 max 0
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+w03_1                                    res 20.973913  dOri 11.104727 dOff 3.132439  corr h1 1.000000 (1-c 0.00e+00)  h2 1.000000 (1-c 2.54e-12)
+2026-11-30T03:39:37Z wg2w.w03_1 done load1 102.13
+tt_relion: batches=1000 particles=24604 mean=24.60 calls=12384+12220 rank_cpu_s=204.4 bridge_cpu_s=0.0+0.0 lead_s=246.7 share_s=0.0 copy_s=4.4 rt_s=214.8 lead_cpu_s=8.9 wait_s=0.0+3768.1+49.9+125.2 idle_s=1.4+10.5+75.0 lock_ms=1.09/15.4
+tt_relion: batches=1050 particles=25879 mean=24.65 calls=13060+12819 rank_cpu_s=231.2 bridge_cpu_s=0.0+0.0 lead_s=258.3 share_s=0.0 copy_s=4.7 rt_s=225.5 lead_cpu_s=9.2 wait_s=0.0+3875.0+50.9+127.2 idle_s=0.8+10.3+72.1 lock_ms=1.03/10.4
+tt_relion: batches=1024 particles=25240 mean=24.65 calls=12672+12568 rank_cpu_s=207.4 bridge_cpu_s=0.0+0.0 lead_s=252.5 share_s=0.0 copy_s=4.5 rt_s=220.2 lead_cpu_s=9.1 wait_s=0.0+3810.8+50.6+127.5 idle_s=1.4+10.5+75.0 lock_ms=1.09/18.2
+tt_relion: batches=1050 particles=25909 mean=24.68 calls=12999+12910 rank_cpu_s=209.5 bridge_cpu_s=0.0+0.0 lead_s=256.6 share_s=0.0 copy_s=4.7 rt_s=223.9 lead_cpu_s=9.2 wait_s=0.0+3852.6+51.5+132.6 idle_s=1.4+10.5+75.0 lock_ms=0.84/12.8
+2026-11-30T03:39:37Z wg2w.w03_1b armed cores 48-63 tree src.93348ed0 load1 102.13
+2026-11-30T03:39:37Z w03_1b start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=relion-xp/relion_refine_mpi_xn,TT_RELION_NATIVE=1 MemAvailable 196 GB load1 102.13
+2026-11-30T03:40:57Z w03_1b rc=1 wall 1:20.03 stop_star=yes aiclk samples 448 under1200 0 min 1343 cores_busy 0.62 load1 103.45
+it004 E      23 s  M      1 s
+it005 E      10 s  M      1 s
+iterations 2  E 33 s  M 2 s
+P 285 coarse: batches 1111 particles/batch 23.7 rows/batch 497 tile_fill 0.97 O 4602 s/batch 0.101 total_s 112.2 particles/s/chip-busy 234.2
+P 7364 coarse: batches 11 particles/batch 25.8 rows/batch 1007 tile_fill 0.98 O 3295 s/batch 0.263 total_s 2.9 particles/s/chip-busy 98.0
+P 7364 fine: batches 478 particles/batch 26.9 rows/batch 978 tile_fill 0.97 O 525 s/batch 0.112 total_s 53.7 particles/s/chip-busy 239.0
+P 9188 coarse: batches 31 particles/batch 22.5 rows/batch 974 tile_fill 0.97 O 2642 s/batch 0.271 total_s 8.4 particles/s/chip-busy 83.2
+P 9188 fine: batches 505 particles/batch 24.7 rows/batch 978 tile_fill 0.97 O 545 s/batch 0.137 total_s 69.0 particles/s/chip-busy 180.5
+span_s 50.7 chips 8 busy_s 246.3 busy_share 0.608
+estep 1: wall_s 20.8 batches 1090 busy_s 138.6 busy_share 0.832 idle_ms_per_batch 21 tail_idle_s 3.5 slow_batches 0 slow_excess_s 0.0
+estep 2: wall_s 7.7 batches 556 busy_s 58.3 busy_share 0.950 idle_ms_per_batch 1 tail_idle_s 2.1 slow_batches 0 slow_excess_s 0.0
+estep 3: wall_s 6.7 batches 490 busy_s 49.4 busy_share 0.926 idle_ms_per_batch 1 tail_idle_s 2.1 slow_batches 0 slow_excess_s 0.0
+estep 1: wall_s 20.8 particles 13156 chip_ms/p 12.65 busy 10.53 idle 2.12 busy_share 0.832
+  P 9188 fine: batches 536 p/b 24.5 rows/b 977 O/b 666 ms/b 144 | chip_ms/p 5.89: read_req 0.01 host 1.01 proj 2.16 refdig 0.00 imgdig 2.37 prod 0.00 read 0.31 wait 0.02 | slept 1.28 cpu 3.52 dense_chunks 0 reproj_batches 536
+  P 285 coarse: batches 554 p/b 23.7 rows/b 498 O/b 4608 ms/b 110 | chip_ms/p 4.65: read_req 0.14 host 0.57 proj 0.07 refdig 0.12 imgdig 0.52 prod 1.29 read 1.92 wait 0.03 | slept 0.32 cpu 3.46 dense_chunks 270 reproj_batches 8
+estep 2: wall_s 7.7 particles 6908 chip_ms/p 8.88 busy 8.44 idle 0.44 busy_share 0.950
+  P 7364 fine: batches 264 p/b 26.1 rows/b 981 O/b 564 ms/b 117 | chip_ms/p 4.47: read_req 0.01 host 0.73 proj 1.49 refdig 0.00 imgdig 1.99 prod 0.00 read 0.24 wait 0.02 | slept 0.83 cpu 2.81 dense_chunks 0 reproj_batches 264
+  P 285 coarse: batches 292 p/b 23.7 rows/b 497 O/b 4596 ms/b 94 | chip_ms/p 3.97: read_req 0.14 host 0.54 proj 0.02 refdig 0.02 imgdig 0.45 prod 1.15 read 1.64 wait 0.02 | slept 0.34 cpu 2.52 dense_chunks 88 reproj_batches 7
+estep 3: wall_s 6.7 particles 6244 chip_ms/p 8.55 busy 7.92 idle 0.64 busy_share 0.926
+  P 7364 fine: batches 225 p/b 27.8 rows/b 976 O/b 614 ms/b 115 | chip_ms/p 4.13: read_req 0.01 host 0.74 proj 1.44 refdig 0.00 imgdig 1.68 prod 0.00 read 0.24 wait 0.02 | slept 0.82 cpu 2.43 dense_chunks 0 reproj_batches 225
+  P 285 coarse: batches 265 p/b 23.6 rows/b 495 O/b 4596 ms/b 89 | chip_ms/p 3.79: read_req 0.01 host 0.54 proj 0.00 refdig 0.00 imgdig 0.44 prod 1.15 read 1.62 wait 0.02 | slept 0.35 cpu 2.43 dense_chunks 70 reproj_batches 0
+cmp it04 w03_0 w03_1b
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 0 max 0
+_rlnLogLikeliContribution differ 0 max 0
+_rlnNrOfSignificantSamples differ 0 max 0
+w03_1b                                   res 20.973913  dOri 11.104727 dOff 3.132439  corr h1 1.000000 (1-c 2.55e-12)  h2 1.000000 (1-c 4.63e-14)
+2026-11-30T03:41:00Z wg2w.w03_1b done load1 103.45
+tt_relion: batches=1024 particles=25254 mean=24.66 calls=12676+12578 rank_cpu_s=237.2 bridge_cpu_s=0.0+0.0 lead_s=249.7 share_s=0.0 copy_s=4.7 rt_s=215.0 lead_cpu_s=9.3 wait_s=0.0+3553.1+47.8+127.2 idle_s=1.3+11.4+74.8 lock_ms=1.15/26.8
+tt_relion: batches=1024 particles=25209 mean=24.62 calls=12696+12513 rank_cpu_s=201.3 bridge_cpu_s=0.0+0.0 lead_s=252.2 share_s=0.0 copy_s=4.5 rt_s=218.1 lead_cpu_s=9.1 wait_s=0.0+3829.7+49.6+129.4 idle_s=1.5+11.2+71.7 lock_ms=1.26/17.2
+tt_relion: batches=1050 particles=25920 mean=24.69 calls=13060+12860 rank_cpu_s=239.8 bridge_cpu_s=0.0+0.0 lead_s=254.8 share_s=0.0 copy_s=4.7 rt_s=219.8 lead_cpu_s=9.5 wait_s=0.0+3603.2+48.8+131.2 idle_s=1.3+11.4+74.8 lock_ms=1.28/19.0
+tt_relion: batches=1050 particles=25915 mean=24.68 calls=12960+12955 rank_cpu_s=203.4 bridge_cpu_s=0.0+0.0 lead_s=256.8 share_s=0.0 copy_s=4.6 rt_s=222.5 lead_cpu_s=9.3 wait_s=0.0+3868.4+50.4+132.1 idle_s=1.5+11.2+71.7 lock_ms=0.92/11.8
+2026-11-30T03:41:00Z wg2w.w03_0b armed cores 48-63 tree src.93348ed0 load1 103.45
+2026-11-30T03:41:01Z w03_0b start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=relion-xp/relion_refine_mpi_xn,TT_RELION_NATIVE=1,TT_RELION_PAGE_WIDE=0 MemAvailable 187 GB load1 103.45
+2026-11-30T03:42:25Z w03_0b rc=1 wall 1:24.24 stop_star=yes aiclk samples 496 under1200 0 min 1337 cores_busy 0.61 load1 97.94
+it004 E      23 s  M      0 s
+it005 E      12 s  M      3 s
+iterations 2  E 35 s  M 3 s
+P 285 coarse: batches 1108 particles/batch 23.7 rows/batch 498 tile_fill 0.97 O 4602 s/batch 0.103 total_s 114.0 particles/s/chip-busy 230.6
+P 7364 coarse: batches 11 particles/batch 25.4 rows/batch 1003 tile_fill 0.98 O 3233 s/batch 0.279 total_s 3.1 particles/s/chip-busy 91.0
+P 7364 fine: batches 481 particles/batch 26.8 rows/batch 974 tile_fill 0.97 O 524 s/batch 0.159 total_s 76.4 particles/s/chip-busy 168.5
+P 9188 coarse: batches 28 particles/batch 22.3 rows/batch 957 tile_fill 0.97 O 2758 s/batch 0.388 total_s 10.9 particles/s/chip-busy 57.4
+P 9188 fine: batches 502 particles/batch 25.0 rows/batch 990 tile_fill 0.97 O 558 s/batch 0.155 total_s 77.7 particles/s/chip-busy 161.4
+span_s 56.2 chips 8 busy_s 282.0 busy_share 0.627
+estep 1: wall_s 24.0 batches 1085 busy_s 149.8 busy_share 0.782 idle_ms_per_batch 39 tail_idle_s 0.0 slow_batches 1 slow_excess_s 3.0
+estep 2: wall_s 19.6 batches 1045 busy_s 132.2 busy_share 0.845 idle_ms_per_batch 21 tail_idle_s 3.4 slow_batches 3 slow_excess_s 6.0
+estep 1: wall_s 24.0 particles 13156 chip_ms/p 14.56 busy 11.38 idle 3.18 busy_share 0.782
+  P 9188 fine: batches 530 p/b 24.8 rows/b 988 O/b 674 ms/b 167 | chip_ms/p 6.73: read_req 0.01 host 0.98 proj 2.17 refdig 0.03 imgdig 3.18 prod 0.04 read 0.29 wait 0.02 | slept 1.21 cpu 4.19 dense_chunks 0 reproj_batches 530
+  P 285 coarse: batches 555 p/b 23.7 rows/b 498 O/b 4608 ms/b 110 | chip_ms/p 4.65: read_req 0.18 host 0.59 proj 0.07 refdig 0.10 imgdig 0.50 prod 1.27 read 1.92 wait 0.03 | slept 0.33 cpu 3.43 dense_chunks 296 reproj_batches 8
+estep 2: wall_s 19.6 particles 13156 chip_ms/p 11.89 busy 10.05 idle 1.84 busy_share 0.845
+  P 7364 fine: batches 492 p/b 26.7 rows/b 975 O/b 584 ms/b 162 | chip_ms/p 6.04: read_req 0.01 host 0.73 proj 1.52 refdig 0.00 imgdig 3.55 prod 0.00 read 0.22 wait 0.02 | slept 0.83 cpu 3.25 dense_chunks 0 reproj_batches 492
+  P 285 coarse: batches 553 p/b 23.7 rows/b 499 O/b 4596 ms/b 95 | chip_ms/p 4.01: read_req 0.08 host 0.54 proj 0.12 refdig 0.01 imgdig 0.44 prod 1.15 read 1.66 wait 0.02 | slept 0.34 cpu 2.57 dense_chunks 166 reproj_batches 7
+cmp it04 w03_0 w03_0b
+rows 13156 vs 13156
+_rlnAngleRot differ 0 max 0
+_rlnAngleTilt differ 0 max 0
+_rlnAnglePsi differ 0 max 0
+_rlnOriginXAngst differ 0 max 0
+_rlnOriginYAngst differ 0 max 0
+_rlnMaxValueProbDistribution differ 1 max 5e-06
+_rlnLogLikeliContribution differ 1 max 2.7e-05
+_rlnNrOfSignificantSamples differ 0 max 0
+w03_0b                                   res 20.973913  dOri 11.104727 dOff 3.132439  corr h1 1.000000 (1-c 4.09e-14)  h2 1.000000 (1-c 6.66e-16)
+2026-11-30T03:42:29Z wg2w.w03_0b done load1 92.90
+tt_relion: batches=1024 particles=25198 mean=24.61 calls=12676+12522 rank_cpu_s=220.6 bridge_cpu_s=0.0+0.0 lead_s=281.8 share_s=0.0 copy_s=4.5 rt_s=249.2 lead_cpu_s=9.2 wait_s=0.0+4145.3+56.9+129.8 idle_s=1.1+10.5+78.2 lock_ms=0.75/6.9
+tt_relion: batches=1024 particles=25440 mean=24.84 calls=12768+12672 rank_cpu_s=205.5 bridge_cpu_s=0.0+0.0 lead_s=282.7 share_s=0.0 copy_s=4.9 rt_s=249.5 lead_cpu_s=9.4 wait_s=0.0+4166.9+56.9+127.9 idle_s=0.9+10.9+79.6 lock_ms=0.99/14.4
+tt_relion: batches=1050 particles=25885 mean=24.65 calls=12988+12897 rank_cpu_s=223.5 bridge_cpu_s=0.0+0.0 lead_s=287.2 share_s=0.0 copy_s=4.6 rt_s=254.4 lead_cpu_s=9.4 wait_s=0.0+4190.4+57.8+134.2 idle_s=1.1+10.5+78.2 lock_ms=1.07/14.4
+tt_relion: batches=1050 particles=25994 mean=24.76 calls=13008+12986 rank_cpu_s=208.2 bridge_cpu_s=0.0+0.0 lead_s=288.7 share_s=0.0 copy_s=5.0 rt_s=255.2 lead_cpu_s=9.6 wait_s=0.0+4248.5+58.5+132.2 idle_s=1.1+11.0+79.6 lock_ms=0.66/14.3
+2026-11-30T03:42:29Z wg2w.w17_0 armed cores 48-63 tree src.93348ed0 load1 92.90
+2026-11-30T03:42:29Z w17_0 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=relion-xp/relion_refine_mpi_xn,TT_RELION_NATIVE=1,TT_RELION_PAGE_WIDE=0 MemAvailable 185 GB load1 92.90
+2026-11-30T03:44:12Z w17_0 rc=1 wall 1:42.33 stop_star=yes aiclk samples 592 under1200 0 min 1343 cores_busy 0.70 load1 65.12
+it018 E      31 s  M      1 s
+it019 E      20 s  M      1 s
+iterations 2  E 51 s  M 2 s
+P 1021 coarse: batches 426 particles/batch 30.9 rows/batch 401 tile_fill 0.78 O 5424 s/batch 0.133 total_s 56.8 particles/s/chip-busy 231.7
+P 4003 coarse: batches 420 particles/batch 31.2 rows/batch 406 tile_fill 0.79 O 5529 s/batch 0.198 total_s 83.0 particles/s/chip-busy 158.0
+P 12583 fine: batches 419 particles/batch 31.4 rows/batch 364 tile_fill 0.71 O 309 s/batch 0.251 total_s 105.3 particles/s/chip-busy 125.0
+P 16166 fine: batches 527 particles/batch 25.0 rows/batch 587 tile_fill 0.87 O 315 s/batch 0.288 total_s 151.9 particles/s/chip-busy 86.6
+span_s 72.0 chips 8 busy_s 397.0 busy_share 0.689
+estep 1: wall_s 30.9 batches 953 busy_s 208.6 busy_share 0.843 idle_ms_per_batch 31 tail_idle_s 7.8 slow_batches 16 slow_excess_s 63.3
+estep 2: wall_s 27.7 batches 839 busy_s 188.3 busy_share 0.849 idle_ms_per_batch 31 tail_idle_s 5.6 slow_batches 15 slow_excess_s 68.6
+estep 1: wall_s 30.9 particles 13156 chip_ms/p 18.80 busy 15.86 idle 2.95 busy_share 0.843
+  P 16166 fine: batches 527 p/b 25.0 rows/b 587 O/b 315 ms/b 288 | chip_ms/p 11.54: read_req 0.03 host 2.66 proj 4.08 refdig 0.00 imgdig 4.50 prod 0.00 read 0.23 wait 0.04 | slept 0.84 cpu 4.31 dense_chunks 0 reproj_batches 527
+  P 1021 coarse: batches 426 p/b 30.9 rows/b 401 O/b 5424 ms/b 133 | chip_ms/p 4.32: read_req 0.36 host 0.36 proj 2.57 refdig 0.00 imgdig 0.65 prod 0.00 read 0.34 wait 0.03 | slept 0.39 cpu 1.10 dense_chunks 0 reproj_batches 426
+estep 2: wall_s 27.7 particles 13156 chip_ms/p 16.87 busy 14.31 idle 2.55 busy_share 0.849
+  P 12583 fine: batches 419 p/b 31.4 rows/b 364 O/b 309 ms/b 251 | chip_ms/p 8.00: read_req 0.01 host 1.72 proj 3.97 refdig 0.00 imgdig 2.11 prod 0.00 read 0.16 wait 0.03 | slept 0.44 cpu 2.73 dense_chunks 0 reproj_batches 419
+  P 4003 coarse: batches 420 p/b 31.2 rows/b 406 O/b 5529 ms/b 198 | chip_ms/p 6.31: read_req 0.18 host 0.75 proj 4.26 refdig 0.00 imgdig 0.70 prod 0.00 read 0.39 wait 0.04 | slept 1.58 cpu 1.26 dense_chunks 0 reproj_batches 420
+2026-11-30T03:44:12Z wg2w.w17_0 done load1 65.12
+tt_relion: batches=800 particles=23416 mean=29.27 calls=11772+11644 rank_cpu_s=282.5 bridge_cpu_s=0.0+0.0 lead_s=386.5 share_s=2.6 copy_s=9.9 rt_s=337.2 lead_cpu_s=14.6 wait_s=0.0+3256.1+61.2+183.6 idle_s=1.2+13.5+77.1 lock_ms=1.69/33.0
+tt_relion: batches=850 particles=24784 mean=29.16 calls=12488+12296 rank_cpu_s=278.8 bridge_cpu_s=0.0+0.0 lead_s=393.5 share_s=2.2 copy_s=11.5 rt_s=340.3 lead_cpu_s=15.2 wait_s=0.0+3459.9+52.8+221.4 idle_s=4.4+14.5+70.1 lock_ms=1.27/23.9
+tt_relion: batches=850 particles=25016 mean=29.43 calls=12572+12444 rank_cpu_s=293.8 bridge_cpu_s=0.0+0.0 lead_s=399.8 share_s=2.8 copy_s=10.6 rt_s=348.4 lead_cpu_s=15.4 wait_s=0.0+3311.0+62.1+198.3 idle_s=1.2+13.6+77.1 lock_ms=1.43/35.0
+tt_relion: batches=900 particles=26574 mean=29.53 calls=13287+13287 rank_cpu_s=304.0 bridge_cpu_s=0.0+0.0 lead_s=410.2 share_s=2.9 copy_s=11.0 rt_s=357.5 lead_cpu_s=16.1 wait_s=0.0+3361.9+62.8+215.8 idle_s=1.4+13.7+77.1 lock_ms=1.05/17.1
+2026-11-30T03:44:12Z wg2w.w17_1 armed cores 48-63 tree src.93348ed0 load1 65.12
+2026-11-30T03:44:18Z w17_1 start chips 16,17,18,19,20,21,22,23 x4 ranks 3 --j 288 --pool 12 shift 1 cores 48-63 TT_RELION_OWN_DIRECT=1,TT_RELION_OWN_FOLD=1,TT_RELION_CHIP_TABLE=1,TT_RELION_SPLAT_AHEAD=32,RELION_BIN=relion-xp/relion_refine_mpi_xn,TT_RELION_NATIVE=1 MemAvailable 185 GB load1 62.86
+2026-11-30T03:45:01Z w17_1 stopped early load1 71.17
+2026-11-30T03:45:01Z w17_1 rc=1 wall 0:42.94 stop_star=no aiclk samples 176 under1200 0 min 1343 cores_busy 0.65 load1 71.17
+it018 E      26 s  M    nan s
+iterations 1  E 26 s  M 0 s
+P 1021 coarse: batches 402 particles/batch 31.3 rows/batch 407 tile_fill 0.80 O 5503 s/batch 0.079 total_s 31.7 particles/s/chip-busy 397.4
+P 16166 fine: batches 490 particles/batch 25.0 rows/batch 591 tile_fill 0.88 O 316 s/batch 0.244 total_s 119.4 particles/s/chip-busy 102.7
+span_s 23.1 chips 8 busy_s 151.1 busy_share 0.818
+estep 1: wall_s 23.1 batches 892 busy_s 151.1 busy_share 0.818 idle_ms_per_batch 36 tail_idle_s 1.6 slow_batches 4 slow_excess_s 9.7
+estep 1: wall_s 23.1 particles 12596 chip_ms/p 14.67 busy 12.00 idle 2.67 busy_share 0.818
+  P 16166 fine: batches 490 p/b 25.0 rows/b 591 O/b 316 ms/b 244 | chip_ms/p 9.48: read_req 0.03 host 3.04 proj 1.68 refdig 0.00 imgdig 4.47 prod 0.00 read 0.23 wait 0.04 | slept 0.81 cpu 3.69 dense_chunks 0 reproj_batches 490
+  P 1021 coarse: batches 402 p/b 31.3 rows/b 407 O/b 5503 ms/b 79 | chip_ms/p 2.52: read_req 0.35 host 0.36 proj 0.69 refdig 0.00 imgdig 0.67 prod 0.00 read 0.41 wait 0.04 | slept 0.38 cpu 1.11 dense_chunks 0 reproj_batches 402
+cmp it18 w17_0 w17_1
+Traceback (most recent call last):
+  File "src.93348ed0/perf/rlx/star_cmp.py", line 19, in <module>
+    cb, b = rows(sys.argv[2])
+  File "src.93348ed0/perf/rlx/star_cmp.py", line 12, in rows
+    lines = open(path).read().split("data_particles")[1].splitlines()
+FileNotFoundError: [Errno 2] No such file or directory: 'runs/w17_1/run_it018_data.star'
+FileNotFoundError: [Errno 2] No such file or directory: 'runs/w17_1/run_it018_half1_model.star'
+2026-11-30T03:45:03Z wg2w.w17_1 done load1 71.17
+tt_relion: batches=350 particles=9760 mean=27.89 calls=4992+4768 rank_cpu_s=117.7 bridge_cpu_s=0.0+0.0 lead_s=147.1 share_s=1.2 copy_s=5.9 rt_s=111.4 lead_cpu_s=8.2 wait_s=0.0+2000.7+27.2+82.8 idle_s=0.3+12.5+9.1 lock_ms=1.48/28.1
+tt_relion: batches=350 particles=9856 mean=28.16 calls=5020+4836 rank_cpu_s=132.9 bridge_cpu_s=0.0+0.0 lead_s=139.9 share_s=1.3 copy_s=6.6 rt_s=99.8 lead_cpu_s=8.6 wait_s=0.0+2141.6+25.4+87.7 idle_s=0.8+14.3+8.4 lock_ms=1.50/36.4
+tt_relion: batches=400 particles=11107 mean=27.77 calls=5624+5483 rank_cpu_s=129.5 bridge_cpu_s=0.0+0.0 lead_s=162.6 share_s=1.3 copy_s=6.6 rt_s=124.6 lead_cpu_s=8.9 wait_s=0.0+2103.9+29.4+94.6 idle_s=0.3+12.6+9.1 lock_ms=1.58/35.2
+tt_relion: batches=400 particles=11219 mean=28.05 calls=5692+5527 rank_cpu_s=144.4 bridge_cpu_s=0.0+0.0 lead_s=153.9 share_s=1.4 copy_s=7.3 rt_s=111.9 lead_cpu_s=9.2 wait_s=0.0+2224.9+27.2+97.4 idle_s=0.8+14.3+8.4 lock_ms=1.62/32.6

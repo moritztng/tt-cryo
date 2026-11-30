@@ -24,11 +24,84 @@ xi [N, P], w [N, P], tx [R], ty [R], the particle of each row [R], then out.
 "op": "splat" and "splat_read" are the back-projection on the chip (tt_relion/splat.py serve): batches of weighted
 images go into a volume resident in the chip's DRAM, and one read an iteration returns it as float64.
 EOF on stdin closes the device and exits.
+
+TT_RELION_GUEST=1: the chip also serves the other ranks of the job while its own rank leaves it idle (between two
+of RELION's jobs, and after its last one, when the ranks still working have batches queued). They connect to a
+socket and speak the same protocol, "d2" only and never with a model: a guest whose model is not the one held
+gets "no". The owner's requests always go first. guest_paths() names the socket and the state file guests read.
 """
 import json
 import os
 import sys
 import time
+
+
+def guest_paths(chip):
+    """The socket guests connect to and the state file they read (and flock while they use the chip): float64
+    time the owner's last request ended (inf while any request runs), then the held model's key, 64 bytes."""
+    stem = "tt_relion_%d_chip%s" % (os.getuid(), chip)
+    return "/tmp/%s.sock" % stem, "/dev/shm/%s.state" % stem
+
+
+def _requests(reply, chip, held):
+    """The requests in the order they are served, as (line, say, segs, guest): say writes the reply, segs is that
+    client's shared segments by name. Without TT_RELION_GUEST that is stdin, line by line."""
+    if os.environ.get("TT_RELION_GUEST", "0") in ("", "0"):
+        segs = {}
+        for line in sys.stdin:
+            yield line, reply.write, segs, False
+        return
+    import mmap
+    import selectors
+    import socket
+    import struct
+    sock, state = guest_paths(chip)
+    for f in (sock, state):
+        if os.path.exists(f):
+            os.unlink(f)
+    with open(state, "wb+") as f:
+        f.write(struct.pack("d", float("inf")) + b" " * 64)
+        f.flush()
+        st = mmap.mmap(f.fileno(), 72)
+    ls = socket.socket(socket.AF_UNIX)
+    ls.bind(sock)
+    ls.listen(64)
+    sel = selectors.DefaultSelector()
+    sel.register(0, selectors.EVENT_READ)
+    sel.register(ls, selectors.EVENT_READ)
+    buf, segs, t_own = {0: b""}, {0: {}}, time.time()     # by file descriptor; 0 is the owner
+    try:
+        while True:
+            st[:] = struct.pack("d", t_own) + held().ljust(64).encode()
+            src = next((k for k in [0] + [k for k in buf if k] if b"\n" in buf[k]), None)
+            if src is None:
+                for key, _ in sel.select():
+                    if key.fileobj is ls:
+                        c = ls.accept()[0]
+                        sel.register(c, selectors.EVENT_READ)
+                        buf[c.fileno()], segs[c.fileno()] = b"", {}
+                        continue
+                    k = key.fd
+                    got = os.read(k, 1 << 16)
+                    if got:
+                        buf[k] += got
+                    elif k == 0:
+                        return
+                    else:
+                        sel.unregister(key.fileobj)
+                        key.fileobj.close()
+                        for s_ in segs.pop(k).values():
+                            s_.close()
+                        del buf[k]
+                continue
+            st[:8] = struct.pack("d", float("inf"))
+            line, _, buf[src] = buf[src].partition(b"\n")
+            yield line.decode(), (reply.write if src == 0 else (lambda a, k=src: os.write(k, a.encode()))), segs[src], src != 0
+            if src == 0:
+                t_own = time.time()
+    finally:
+        os.unlink(sock)
+        os.unlink(state)
 
 
 def main():
@@ -43,9 +116,9 @@ def main():
     import ttnn
 
     slots = int(os.environ.get("TT_RELION_OPEN_SLOTS", "4"))
+    cid = os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0]
     if slots > 0:
         import fcntl
-        cid = os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0]
         slot = (int(cid) if cid.isdigit() else os.getpid()) % slots
         with open("/tmp/tt_relion_open_%d_%d.lock" % (os.getuid(), slot), "a+") as lfd:
             fcntl.flock(lfd, fcntl.LOCK_EX)
@@ -60,7 +133,7 @@ def main():
     cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=getattr(ttnn.MathFidelity, sys.argv[1]),
                                           math_approx_mode=False, fp32_dest_acc_en=True,
                                           packer_l1_acc=True)
-    shm, segs = None, {}                # the client's shared segments by name
+    shm = None
     held_key, held = None, None
     res = None                          # the resident diff2 state of this chip, made on first use
     spl, spl_n, spl_s = None, 0, 0.0    # the resident back-projection volume, its requests and the seconds in them
@@ -70,7 +143,7 @@ def main():
     wavg_n, wavg_s = 0, 0.0             # wavg requests and the seconds in them
     up = mm = down = 0.0
     cpu0 = None
-    for line in sys.stdin:
+    for line, say, segs, guest in _requests(reply, cid, lambda: (res.model_key if res is not None else None) or ""):
         req = json.loads(line)
         t0 = time.time()
         if cpu0 is None:
@@ -108,7 +181,7 @@ def main():
             P, shells = req["dims"]
             on, nt = req["on"], req["nt"]
             if res is None or res.model_key != req["model_key"]:
-                reply.write("no\n")
+                say("no\n")
                 continue
             buf = np.ndarray((wavg_wire.words(P, shells, on, nt)[2],), np.float32, shm.buf)
             x, y, ires, eul, w, xr, xi, g, tx, ty, d = wavg_wire.unpack(buf, P, shells, on, nt)
@@ -127,9 +200,12 @@ def main():
                 # then the call's process cpu-s and its seconds in image build, upload, kernel + read, fold
                 print("TTW %.4f %.4f %d %d %d %.4f %s" % (t0, time.time() - t0, O, T, P, time.process_time() - c1,
                                                           " ".join("%.4f" % v for v in res.wavg_phase)), file=sys.stderr, flush=True)
-            reply.write("ok\n")
+            say("ok\n")
             continue
         if req.get("op") == "d2":
+            if guest and (res is None or req.get("model_sent") or req["model"][0] != res.model_key):
+                say("no\n")
+                continue
             if res is None:
                 from tt_relion.resident import Resident
                 # base-4 digits; 13 is at the float32 floor of the operands. TT_RELION_NORM_DIGITS gives the norm
@@ -209,14 +285,17 @@ def main():
                     "%s=%.4f" % (k[:-2] if k.endswith("_s") else k, v - seen.get(k, 0.0))
                     for k, v in ph.items() if v > seen.get(k, 0.0)), file=sys.stderr, flush=True)
                 seen = ph
-            client = req.get("client", client)
+                # whose batch it was (chip, start, wall, N): 32 servers write one log and a TTB line names no chip
+                print("TT%s %s %.4f %.4f %d" % ("CG"[guest], cid, t0, time.time() - t0, N), file=sys.stderr, flush=True)
+            if not guest:
+                client = req.get("client", client)
             calls += 1
             if ncand is None:
-                reply.write("ok\n")
+                say("ok\n")
             elif ovf_name is not None:
-                reply.write("ok %d %s\n" % (ncand, ovf_name))
+                say("ok %d %s\n" % (ncand, ovf_name))
             else:
-                reply.write("ok %d\n" % ncand)
+                say("ok %d\n" % ncand)
             continue
         nc, m, kc, n = req["shape"]
         buf = np.ndarray((nc * m * kc + nc * kc * n + nc * m * n,), np.float32, shm.buf)
@@ -261,9 +340,7 @@ def main():
         up, mm, down = up + t1 - t0, mm + t2 - t1, down + t3 - t2
         client = req.get("client", client)
         calls += 1
-        reply.write("ok\n")
-    for s_ in segs.values():
-        s_.close()
+        say("ok\n")
     # The WALLMAP reads this (perf/rlx/wallmap.py). busy_s = up + mm + down; mm_s is the matmul alone,
     # synchronised; the client fields are the bridge's (round trip incl. the server, shm copies, bytes).
     # Print before close_device so teardown time is excluded from cpu_s and totals flush even if teardown hangs.

@@ -4,11 +4,12 @@ import sys
 import types
 
 import numpy as np
+import pytest
 
 sys.modules.setdefault("ttnn", types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object))
 for m in ("tt_relion.oz_fused", "tt_relion.proj_lerp"):
     sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None,
-                                                    corner_table=None, T_MAX=16, VP=512))
+                                                    corner_table=None, T_MAX=16, G_MAX=3, VP=512))
 from tt_relion.resident import Resident  # noqa: E402
 
 
@@ -134,7 +135,7 @@ def test_candidates_are_the_window_of_each_particle():
     rs.ttnn.deallocate = lambda t: None
     rs.ttnn.float32 = None
 
-    def compact(D, thr, rows, cols):
+    def compact(D, thr, rows, cols, sub=None):
         r, c = np.nonzero(D[:rows, :cols] < thr.reshape(-1)[:rows, None])
         return r * cols + c, D[r, c]
     rs.cand_compact = compact
@@ -168,14 +169,14 @@ def test_candidates_are_the_window_of_each_particle():
     rs.ttnn.to_torch = lambda x: torch.from_numpy(x)
     calls = [0]
 
-    def mixed_compact(D, thr, rows, cols):
+    def mixed_compact(D, thr, rows, cols, sub=None):
         calls[0] += 1
         return compact(D, thr, rows, cols) if calls[0] == 1 else None
 
     for mode, shape_list in (("dense", ((512, 512),)), ("dense", ((512, 512), (300, 512))),
                              ("mixed", ((200, 256), (300, 512), (100, 256)))):
         calls[0] = 0
-        rs.cand_compact = mixed_compact if mode == "mixed" else (lambda D, thr, rows, cols: None)
+        rs.cand_compact = mixed_compact if mode == "mixed" else (lambda D, thr, rows, cols, sub=None: None)
         N = 12
         pn = np.repeat(np.arange(N), 21)
         dr, sel, nb, rows = r._layout(pn, N)
@@ -261,12 +262,14 @@ def test_own_form_scores_each_particle_on_its_own_set():
     rs.oz_combine = oz_combine
 
     rng = np.random.default_rng(5)
-    P = 1500
-    x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
-    for N, free in ((5, 1 << 40), (5, 3 * 4 * 13 * 4320 * 96 * 2), (1, 1 << 40)):
+    # 1,500 pixels are two chunks; 285 are part of one, and K then holds only the tiles they fill
+    for P, Kp, N, tight in ((1500, 4320, 5, 0), (1500, 4320, 5, 1), (1500, 4320, 1, 0), (285, 960 if rs.K_PACK else 2400, 5, 1)):
+        x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
+        free = 3 * 4 * 13 * Kp * 96 * 2 if tight else 1 << 40
         r = Resident(None)
         r.free, r.pf, r.geom, r.tab = free, 2, None, None
         r.set_pixels("k", x, y)
+        assert r.Kp == Kp
         on = rng.integers(20, 90, N)
         nt = rng.integers(1, 12, N)
         eul = rng.uniform(-1, 1, (int(on.sum()), 9)).astype(np.float32)
@@ -287,10 +290,12 @@ def test_own_form_scores_each_particle_on_its_own_set():
             assert np.abs(got[i] - d).max() < 2e-6 * np.abs(d).max(), (N, i, np.abs(got[i] - d).max())
 
 
-def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(monkeypatch):
+@pytest.mark.parametrize("shift", [False, True])
+def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(monkeypatch, shift):
     """The direct d2_own on a stand-in kernel (float64, the fold's output words): every particle's block is the sum
     w |P - S X|^2 over its own orientations and translations, with set sizes that differ by 30x, more translations
-    than a program takes, and a memory budget that cuts the batch into several programs."""
+    than a program takes, and a memory budget that cuts the batch into several programs. shift: the image pages
+    are made by stand-in chip ops from the unshifted particle (tiles in the kernel's page order), not uploaded."""
     import torch
 
     import tt_relion.resident as rs
@@ -306,6 +311,13 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
     monkeypatch.setattr(tt, "synchronize_device", lambda d: None, raising=False)
     monkeypatch.setattr(rs, "OWN_DIRECT", 1)
     monkeypatch.setattr(rs, "OWN_FOLD", 1)
+    monkeypatch.setattr(rs, "SHIFT", shift)
+    val = lambda v: v.a if isinstance(v, T) else v  # noqa: E731
+    for name, f in (("multiply", np.multiply), ("add", np.add), ("subtract", np.subtract), ("round", np.rint),
+                    ("cos", np.cos), ("sin", np.sin)):
+        monkeypatch.setattr(tt, name, lambda *v, f=f: T(f(*map(val, v))), raising=False)
+    monkeypatch.setattr(tt, "concat", lambda ts, dim: T(np.concatenate([t.a for t in ts], dim)), raising=False)
+    monkeypatch.setattr(tt, "to_layout", lambda t, layout: t, raising=False)
     P, programs = 1500, []
 
     def proj(e, pix):
@@ -313,30 +325,39 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         amp = 1.0 / (1.0 + 0.05 * pix)
         return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
 
-    def proj_rot(tab, pix, rot, geom, img, T, fold):
+    def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0, shells=None):
         NC = pix.a.shape[0] // 2
         e = np.zeros((len(rot.a), 9))
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
         ref = np.zeros((2, len(e), NC * 1024))
         ref[0, :, :P], ref[1, :, :P] = proj(e, np.arange(P))
-        im = img.a.reshape(-1, NC, 2 * T + 1, 1024)
         part = rot.a[:, 6].astype(int)
-        assert fold and part.max() == len(im) - 1 and (np.diff(part) >= 0).all()
-        programs.append(len(im))
-        gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
-        a = im[part, :, 1:].reshape(len(e), NC, T, 2, 1024)
-        d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
-        u = np.zeros((len(e), 64), np.int64)
-        units = np.round(d2 * 2.0 ** 40).astype(np.int64)
-        u[:, 0:2 * T:2], u[:, 1:2 * T:2] = units & 0xffffffff, units >> 32
-        return T_(u)
+        NG = groups or len(img)
+        u = np.zeros((len(e), NG, 64), np.int64)
+        for g in range(NG):     # a tensor of pages per group of T translations, or one tensor with the groups side by side
+            im = img[g if len(img) == NG else 0].a
+            assert (im.ndim == 4) == shift
+            if shift:           # tiles [n, NC, 32, 32 S]: tile (n, chunk, a) is page a of the chunk, four 16 x 16 faces
+                S = im.shape[3] // 32   # pages per chunk in the tensor: group g reads 2 T + 1 from page g GS on
+                GS = S // NG if len(img) < NG else 0
+                im = im.reshape(-1, NC, 2, 16, S, 2, 16).transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, NC, S, 1024)
+                im = im[:, :, g * GS:g * GS + 2 * T + 1]
+            im = im.reshape(-1, NC, 2 * T + 1, 1024)
+            assert fold and (part.max() == len(im) - 1 or shift and part.max() < len(im)) and (np.diff(part) >= 0).all()
+            gr = ref.reshape(2, len(e), NC, 1024) * im[part, :, 0][None]            # g ref [2, O, NC, 1024]
+            a = im[part, :, 1:].reshape(len(e), NC, T, 2, 1024)
+            d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
+            units = np.round(d2 * 2.0 ** 40).astype(np.int64)
+            u[:, g, 0:2 * T:2], u[:, g, 1:2 * T:2] = units & 0xffffffff, units >> 32
+        programs.append((part.max() + 1, NG))
+        return T_(u.reshape(len(e), -1))
     T_ = T
     monkeypatch.setattr(rs, "proj_rot", proj_rot)
     rng = np.random.default_rng(9)
     x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
     for N, free in ((6, 1 << 40), (6, 2 * 2 * 33 * 4096 * 2), (1, 1 << 40)):
         r = Resident(None)
-        r.free, r.pf, r.geom, r.tab = free, 2, None, None
+        r.free, r.pf, r.geom, r.tab = free * (8 if shift else 1), 2, None, None     # the chip pages take 8x the budget
         r.set_pixels("k", x, y)
         on = np.array([8, 240, 31, 64, 9, 100])[:N]
         nt = np.array([4, 21, 16, 1, 40, 8])[:N]
@@ -347,7 +368,11 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         tx, ty = (rng.uniform(-0.2, 0.2, (2, len(pn)))).astype(np.float32)
         programs.clear()
         got = r.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y)
-        assert programs == ([1] if N == 1 else [6, 2, 1] if free == 1 << 40 else [2, 2, 2, 2, 1])
+        # (particles, page groups) per program. On the chip most orientations need 2 groups (nt 21 and 40 carry 249
+        # of 452), so one program projects all six particles for 32 translations and the last 8 go alone.
+        big = free == 1 << 40
+        assert programs == ([(1, 1)] if N == 1 else ([(6, 2), (1, 1)] if big else [(1, 2)] * 6 + [(1, 1)]) if shift
+                            else [(k, 1) for k in ([6, 2, 1] if big else [2, 2, 2, 2, 1])])
         e0, r0 = np.concatenate([[0], np.cumsum(on)]), np.concatenate([[0], np.cumsum(nt)])
         for i in range(N):
             pr, pi = proj(eul[e0[i]:e0[i + 1]].astype(np.float64), np.arange(P))

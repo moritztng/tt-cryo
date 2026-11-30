@@ -1,0 +1,185 @@
+diff --git a/src/projector.cpp b/src/projector.cpp
+--- a/src/projector.cpp
++++ b/src/projector.cpp
+@@ -113,6 +113,129 @@
+ 
+ 
+ // Fill data array with oversampled Fourier transform, and calculate its power spectrum
++// relion5-ref-pruned: the reference transform of computeFourierTransformMap without the padded volume. The stock path zero-pads
++// the map to N^3 (N = padding * box), transforms all of it and keeps the coefficients within max_r2; with the ranks of a job
++// doing that at once it is 6 GB of memory traffic per rank and iteration. The same coefficients come from 1D transforms along
++// x, y and z over the lines that are neither all zero on the way in nor outside the kept radius on the way out. Values differ
++// from the stock transform by double rounding only; the power spectrum is summed in the stock order.
++// TT_RELION_REF_PRUNED=0 takes the stock path.
++#ifdef RELION_SINGLE_PRECISION
++#define REFFT(x) fftwf_##x
++#else
++#define REFFT(x) fftw_##x
++#endif
++static void prunedTransform(const MultidimArray<RFLOAT> &vol, int N, int max_r2, int min_r2, RFLOAT normfft, RFLOAT padding_factor,
++		const MultidimArray<RFLOAT> *fourier_mask, MultidimArray<Complex> &data,
++		MultidimArray<RFLOAT> &power_spectrum, MultidimArray<RFLOAT> &counter)
++{
++	const long int n = XSIZE(vol), off = N / 2 - n / 2;
++	std::vector<int> idx, freq; // rows of the stock transform within the radius, in memory order, and their frequencies
++	for (int m = 0; m < N; m++)
++	{
++		const int f = (m <= N / 2) ? m : m - N;
++		if (f * f <= max_r2) { idx.push_back(m); freq.push_back(f); }
++	}
++	long int Kx = 0;
++	while (Kx <= N / 2 && Kx * Kx <= max_r2) Kx++;
++	const long int M = idx.size();
++	const unsigned long int size = (unsigned long int)N * N * N;
++	const bool do_fourier_mask = (fourier_mask != NULL);
++
++	Complex *T1 = (Complex*)malloc(sizeof(Complex) * n * n * Kx), *T2 = (Complex*)malloc(sizeof(Complex) * n * M * Kx);
++	RFLOAT *rin = (RFLOAT*)REFFT(malloc)(sizeof(RFLOAT) * N);
++	REFFT(complex) *pin = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
++	REFFT(complex) *pout = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
++	if (T1 == NULL || T2 == NULL || rin == NULL || pin == NULL || pout == NULL)
++		REPORT_ERROR("prunedTransform: out of memory");
++	REFFT(plan) px, pc;
++	#pragma omp critical(FourierTransformer_fftw_plan)
++	{
++		px = REFFT(plan_dft_r2c_1d)(N, rin, pout, FFTW_ESTIMATE);
++		pc = REFFT(plan_dft_1d)(N, pin, pout, FFTW_FORWARD, FFTW_ESTIMATE);
++	}
++
++	#pragma omp parallel num_threads(bigArrayThreads())
++	{
++		RFLOAT *in = (RFLOAT*)REFFT(malloc)(sizeof(RFLOAT) * N);
++		REFFT(complex) *a = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
++		REFFT(complex) *b = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
++		memset(in, 0, sizeof(RFLOAT) * N);
++		memset(a, 0, sizeof(REFFT(complex)) * N);
++
++		#pragma omp for
++		for (long int zy = 0; zy < n * n; zy++)
++		{
++			memcpy(in + off, MULTIDIM_ARRAY(vol) + zy * n, sizeof(RFLOAT) * n);
++			REFFT(execute_dft_r2c)(px, in, b);
++			memcpy(T1 + zy * Kx, b, sizeof(Complex) * Kx);
++		}
++
++		#pragma omp for collapse(2)
++		for (long int z = 0; z < n; z++)
++		for (long int j = 0; j < Kx; j++)
++		{
++			for (long int y = 0; y < n; y++)
++				memcpy(a + off + y, T1 + (z * n + y) * Kx + j, sizeof(Complex));
++			REFFT(execute_dft)(pc, a, b);
++			for (long int mi = 0; mi < M; mi++)
++				memcpy(T2 + (z * M + mi) * Kx + j, b + idx[mi], sizeof(Complex));
++		}
++
++		#pragma omp for collapse(2) schedule(dynamic, 64)
++		for (long int mi = 0; mi < M; mi++)
++		for (long int j = 0; j < Kx; j++)
++		{
++			const int ip = freq[mi], jp = j;
++			if (ip * ip + jp * jp > max_r2)
++				continue;
++			for (long int z = 0; z < n; z++)
++				memcpy(a + off + z, T2 + (z * M + mi) * Kx + j, sizeof(Complex));
++			REFFT(execute_dft)(pc, a, b);
++			for (long int mk = 0; mk < M; mk++)
++			{
++				const int kp = freq[mk];
++				if (kp * kp + ip * ip + jp * jp > max_r2)
++					continue;
++				// As the stock path: normalise, centre by sign, then weight and scale
++				Complex v(b[idx[mk]][0], b[idx[mk]][1]);
++				v /= size;
++				if (((idx[mk] ^ idx[mi] ^ jp) & 1) != 0)
++					v *= -1;
++				RFLOAT weight = 1.;
++				if (do_fourier_mask) weight = FFTW_ELEM(*fourier_mask, ROUND(kp/padding_factor), ROUND(ip/padding_factor), ROUND(jp/padding_factor));
++				A3D_ELEM(data, kp, ip, jp) = weight * v * normfft;
++			}
++		}
++		REFFT(free)(in); REFFT(free)(a); REFFT(free)(b);
++	}
++	#pragma omp critical(FourierTransformer_fftw_plan)
++	{
++		REFFT(destroy_plan)(px);
++		REFFT(destroy_plan)(pc);
++	}
++	REFFT(free)(rin); REFFT(free)(pin); REFFT(free)(pout);
++	free(T1); free(T2);
++
++	// Power spectrum and high-pass filter, in the order of the stock loop
++	for (long int mk = 0; mk < M; mk++)
++	for (long int mi = 0; mi < M; mi++)
++	for (long int j = 0; j < Kx; j++)
++	{
++		const int kp = freq[mk], ip = freq[mi], jp = j;
++		const int r2 = kp*kp + ip*ip + jp*jp;
++		if (r2 <= max_r2)
++		{
++			RFLOAT weight = 1.;
++			if (do_fourier_mask) weight = FFTW_ELEM(*fourier_mask, ROUND(kp/padding_factor), ROUND(ip/padding_factor), ROUND(jp/padding_factor));
++			int ires = ROUND( sqrt((RFLOAT)r2) / padding_factor );
++			DIRECT_A1D_ELEM(power_spectrum, ires) += norm(A3D_ELEM(data, kp, ip, jp)) / 2.;
++			DIRECT_A1D_ELEM(counter, ires) += weight;
++			if (r2 <= min_r2)
++				A3D_ELEM(data, kp, ip, jp) = 0;
++		}
++	}
++}
++
+ void Projector::computeFourierTransformMap(
+ 		MultidimArray<RFLOAT> &vol_in, MultidimArray<RFLOAT> &power_spectrum,
+ 		int current_size, int nr_threads, bool do_gridding, bool do_heavy, int min_ires,
+@@ -138,6 +261,11 @@
+ 
+ 	bool do_fourier_mask = (fourier_mask != NULL);
+ 
++	// relion5-ref-pruned
++	const char *pruned_env = getenv("TT_RELION_REF_PRUNED");
++	const bool pruned = !(pruned_env != NULL && atoi(pruned_env) == 0) && do_heavy && !do_gpu && ref_dim == 3 &&
++	                    XSIZE(vol_in) == YSIZE(vol_in) && XSIZE(vol_in) == ZSIZE(vol_in) && XSIZE(vol_in) <= padoridim;
++
+ 	// Make Mpad
+ 	switch (ref_dim)
+ 	{
+@@ -152,8 +280,10 @@
+ 			normfft = (RFLOAT)(padding_factor * padding_factor * ori_size);
+ 		break;
+ 	case 3:
+-		if(do_heavy)
++		if(do_heavy && !pruned)
+ 			Mpad.initZeros(padoridim, padoridim, padoridim);
++		else if (pruned)
++			;
+ 		else
+ 			Mpad.reshape(padoridim, padoridim, padoridim);
+ 		if (data_dim == 3)
+@@ -321,7 +451,7 @@
+ 	// Pad translated map with zeros
+ 	vol_in.setXmippOrigin();
+ 	Mpad.setXmippOrigin();
+-	if(do_heavy)
++	if(do_heavy && !pruned)
+ 	{
+ #if defined _CUDA_ENABLED || defined _HIP_ENABLED
+ 		if(do_gpu)
+@@ -423,7 +553,7 @@
+ 		}
+ 		else
+ #endif
+-		transformer.FourierTransform(Mpad, Faux, false);
++		if (!pruned) transformer.FourierTransform(Mpad, Faux, false);
+ 	TIMING_TOC(TIMING_TRANS);
+ 
+ 	TIMING_TIC(TIMING_CENTER);
+@@ -507,6 +637,9 @@
+ 		}
+ 		else
+ #endif
++		if (pruned)
++			prunedTransform(vol_in, padoridim, max_r2, min_r2, normfft, padding_factor, fourier_mask, data, power_spectrum, counter);
++		else
+ 		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(Faux) // This will also work for 2D
+ 		{
+ 			int r2 = kp*kp + ip*ip + jp*jp;
