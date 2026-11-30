@@ -19,6 +19,7 @@ os.environ.setdefault("TT_RELION_BATCH_WAIT_MS", "50")
 os.environ.setdefault("TT_RELION_OWN_FORM", "1")
 os.environ.setdefault("TT_RELION_OWN_DIRECT", "1")
 os.environ.setdefault("TT_RELION_PROFILE", "1")
+os.environ.setdefault("TT_RELION_CAND_WINDOW", "40")
 from tt_relion import relion  # noqa: E402
 
 J, K, SECS = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
@@ -83,21 +84,28 @@ done, stop = [0] * J, []
 
 
 def worker(i):
+    """One particle after the other through RELION's two entry points, with buffers shaped like RELION's."""
     rng = np.random.default_rng(i)
     ic, wc = rng.random((2, 420), np.float32), np.ones(420, np.float32)
     im, wf = rng.random((2, 11704), np.float32), np.ones(11704, np.float32)
     wc[::4] = 0
     wf[::5] = 0
     txc, lt = rng.random((2, 21), np.float32), np.zeros(21, np.float32)
-    txf = rng.random((2, 40), np.float32)
+    txf = rng.random((2, 148), np.float32)
+    idx, val = np.zeros(4608 * 21, np.uint64), np.zeros(4608 * 21, np.float32)
     while not stop:
         time.sleep(THINK)                       # RELION's own work on the particle, outside the interpreter
         hold()
-        relion._collect(mdl, eul_c, txc[0], txc[1], ic[0], ic[1], wc, geom_c, 4608, prior=(lo, lt, 40.0))
+        relion.diff2_coarse_cand(mdl, eul_c, txc[0], txc[1], ic[0], ic[1], wc, lo, lt, idx, val, *geom_c, 4608, 21, 420)
         hold()
         eul_f = rng.random((27, 9), np.float32)
+        trans = rng.choice(148, 40, replace=False).astype(np.uint64)
+        rot_idx, trans_idx = rng.integers(0, 27, 270).astype(np.uint64), trans[rng.integers(0, 40, 270)]
+        trans_idx[:40] = trans
+        out = np.zeros(270, np.float32)
         hold()
-        relion._collect(mdl, eul_f, txf[0], txf[1], im[0], im[1], wf, geom_f, 27)
+        relion.diff2_fine(mdl, eul_f, txf[0], txf[1], im[0], im[1], wf, rot_idx, trans_idx, out, *geom_f, 0.0,
+                          27, 148, 270, 11704, 27)
         hold()
         done[i] += 1
 
@@ -121,7 +129,7 @@ busy = sum(s.busy_s for s in relion._srv)
 w, st = relion._waits, relion._stats
 print(f"lock_ms {LOCK * 2e3:.2f} threads {J} chips {K} yield_ms {relion._YIELD * 1e3:.0f} switch_ms {sys.getswitchinterval() * 1e3:.0f}: "
       f"{n / span:.0f} particles/s, chip busy share {busy / (K * span):.2f}, in flight {J * span / max(n, 1):.2f} s a particle, "
-      f"process cpu {cpu / span:.2f} cores, batches {st.get('batches', 0)} mean {st.get('batched', 0) / max(1, st.get('batches', 0)):.1f}, "
+      f"process cpu {cpu / span:.2f} cores ({1e3 * cpu / max(n, 1):.2f} cpu-ms a particle), batches {st.get('batches', 0)} mean {st.get('batched', 0) / max(1, st.get('batches', 0)):.1f}, "
       f"lead - rt {(st.get('lead_s', 0) - sum(s.c['rt_s'] for s in relion._srv)) / max(1, st.get('batches', 0)) * 1e3:.1f} ms a batch, "
       f"wait thread-s a particle: stand {w['stand'] / max(n, 1):.3f} queue {w['queue'] / max(n, 1):.3f} "
       f"chip {w['chip'] / max(n, 1):.3f} wake {w['wake'] / max(n, 1):.3f}", flush=True)
