@@ -532,3 +532,25 @@ The fused average pays where it applies: the final iteration runs 0.86x of full1
 than full12 (37 s by it023), within what full10 to full12 vary run to run. Chips are busy 48,707 chip-s over a
 1,972 s span (0.772) against full12's 42,805 (0.692): the average now runs on the chip. Raw lines:
 `full13_status.txt`.
+
+## Split back-projection window: host/chip splat at it026 (19:00Z to 19:19Z, 30 Nov)
+
+rlx-late's host/chip splat split (`d4ed5fe2`, `TT_RELION_SPLAT_CHIP=252`, `TT_RELION_SPLAT_CHIP_FLYING=1` or `2`),
+built into relion-xt on full13's tree `d9da0896` and full13's environment (fused average on), one 0.234 deg
+iteration (it026) on 32 chips, arms in ABBA order: warm-up, a, b1, b2, b2b, b1b, aa.
+
+| arm | splat | E (s) | it025 to it026 files (s) | arm wall (s) | AICLK min (MHz) | load1 median |
+|---|---|---|---|---|---|---|
+| a | host | 111 | 142 | 149.1 | 1343 | 82 |
+| b1 | chip, 1 in flight | 110 | 155 | 165.1 | 1343 | 75 |
+| b2 | chip, 2 in flight | 110 | 155 | 162.9 | 1331 | 104 |
+| b2b | chip, 2 in flight | 108 | 155 | 163.0 | 1350 (see below) | 62 |
+| b1b | chip, 1 in flight | 110 | 154 | 163.0 | 1343 | 96 |
+| aa | host | 110 | 140 | 147.0 | 1343 | 90 |
+
+The split does not pay. The E step is the same (108 to 110 s against 110 to 111), and each chip arm spends 13 to
+15 s more on the iteration: the volumes come back from the chips with `splat_read` calls of about 3 s each after the
+E step. Four 0.234 deg iterations plus the final one would cost about 60 s a job. Pose rows: 0 of 105,247 differ in
+Rot, Tilt, Psi or either origin between every pair (aa / a, b1 / a, b2 / a, b1b / b1, b2b / b2). No sample after all
+chips were up was under 1200 MHz; the `min 0` the window script printed for b2b is its last row, cut short by the
+sampler's exit (32 of 33 fields). Not merged; full13 stays the reference. Raw lines: `s26_status.txt`.
