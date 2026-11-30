@@ -4,15 +4,28 @@
 // 64-bit integer in units of 2^-40 (32-bit halves; the lanes are non-negative float32), and orientation o is one
 // 256 B page of the uint32 [O, 64] output: words 2 t, 2 t + 1 = low, high half, word 63 != 0 if a lane was negative,
 // not finite or 8,192 and more (the sum would not fit).
+// FOLD = 2: the lanes are added per group instead (lane k belongs to group map[k] < SP - 1, the uint32 [1, 1024] second
+// tensor; with a shell per run of lanes these are the shell sums RELION's wavg keeps), and (o, t) is one page of the
+// uint32 [O T, 2 SP] output: words 2 s, 2 s + 1 = group s, the last word the same flag.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
     constexpr auto o_args = TensorAccessorArgs<0>();
-    constexpr uint32_t NC = get_compile_time_arg_val(o_args.next_compile_time_args_offset());
-    constexpr uint32_t DIRECT = get_compile_time_arg_val(o_args.next_compile_time_args_offset() + 1);
-    constexpr uint32_t FOLD = get_compile_time_arg_val(o_args.next_compile_time_args_offset() + 2);
-    constexpr uint32_t cb_out = 16, cb_fold = 18, PAGE = 4096;
-    const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0), FOLD ? 256 : PAGE);
+    constexpr auto m_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
+    constexpr uint32_t base = m_args.next_compile_time_args_offset();
+    constexpr uint32_t NC = get_compile_time_arg_val(base);
+    constexpr uint32_t DIRECT = get_compile_time_arg_val(base + 1);
+    constexpr uint32_t FOLD = get_compile_time_arg_val(base + 2);
+    constexpr uint32_t SP = get_compile_time_arg_val(base + 3);
+    constexpr uint32_t cb_out = 16, cb_fold = 18, cb_map = 19, PAGE = 4096, ROW = 8 * SP;
+    const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0), FOLD == 2 ? ROW : FOLD ? 256 : PAGE);
+    volatile tt_l1_ptr uint32_t* map = nullptr;
+    if (FOLD == 2) {
+        const uint32_t ml1 = get_write_ptr(cb_map);
+        noc_async_read_page(0, TensorAccessor(m_args, get_common_arg_val<uint32_t>(1), PAGE), ml1);
+        noc_async_read_barrier();
+        map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ml1);
+    }
     const uint32_t o0 = get_arg_val<uint32_t>(0);
     const uint32_t no = get_arg_val<uint32_t>(1);
     const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
@@ -25,6 +38,8 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fl1);
             uint32_t bad = 0;
             for (uint32_t t = 0; t < T; ++t) {
+                volatile tt_l1_ptr uint32_t* a = FOLD == 2 ? f + t * 2 * SP : f + 2 * t;    // group s of this row: a[2 s], a[2 s + 1]
+                for (uint32_t s = 0; FOLD == 2 && s < 2 * SP; ++s) a[s] = 0;
                 uint32_t lo = 0, hi = 0;
                 for (uint32_t k = 0; k < 1024; ++k) {
                     const uint32_t b = in[t * 1024 + k];
@@ -35,22 +50,39 @@ void kernel_main() {
                         continue;
                     }
                     const uint32_t m = (b & 0x7fffffu) | 0x800000u;     // value = m 2^(e - 150) = m 2^(e - 110) units
+                    uint32_t al, ah = 0;
                     if (e >= 110) {
                         const uint32_t sh = e - 110;                    // 0 .. 29
-                        const uint32_t al = m << sh;
-                        lo += al;
-                        hi += (sh > 8 ? m >> (32 - sh) : 0) + (lo < al ? 1 : 0);
+                        al = m << sh;
+                        ah = sh > 8 ? m >> (32 - sh) : 0;
                     } else if (e > 86) {
-                        const uint32_t al = m >> (110 - e);
+                        al = m >> (110 - e);
+                    } else {
+                        continue;
+                    }
+                    if (FOLD == 2) {
+                        const uint32_t s = 2 * map[k];
+                        const uint32_t l = a[s] + al;
+                        a[s] = l;
+                        a[s + 1] = a[s + 1] + ah + (l < al ? 1 : 0);
+                    } else {
                         lo += al;
-                        hi += lo < al ? 1 : 0;
+                        hi += ah + (lo < al ? 1 : 0);
                     }
                 }
-                f[2 * t] = lo;
-                f[2 * t + 1] = hi;
+                if (FOLD != 2) {
+                    a[0] = lo;
+                    a[1] = hi;
+                }
+                if (FOLD == 2) {
+                    a[2 * SP - 1] = bad;
+                    noc_async_write_page(o * T + t, so, fl1 + t * ROW);
+                }
             }
-            f[63] = bad;
-            noc_async_write_page(o, so, fl1);
+            if (FOLD != 2) {
+                f[63] = bad;
+                noc_async_write_page(o, so, fl1);
+            }
         } else {
             for (uint32_t t = 0; t < T; ++t) noc_async_write_page(o * T + t, so, rd + t * PAGE);
         }
