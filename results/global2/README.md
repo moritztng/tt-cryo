@@ -228,5 +228,25 @@ busy + idle. AICLK min 1337-1343 MHz, no sample under 1200, in every arm.
 A shorter batch wait makes smaller batches and more of them, and both busy and idle rise: it stays at 20 ms. The
 batch lines in the file split the idle by cause. At 288 threads a rank the largest part is a chip that is reserved
 while its batch is stacked and written (61-65 ms a batch for 9.6 ms of CPU): the thread doing it waits to run again
-behind the rank's other threads. `TT_RELION_NATIVE=1` moves the hand-out out of the interpreter for that reason; its
-arms are not in this file.
+behind the rank's other threads. `TT_RELION_NATIVE=1` moves the hand-out out of the interpreter for that reason.
+
+## The hand-out in the bridge (`TT_RELION_NATIVE=1`), it004 on 8 chips
+
+`wg2n.status`: four arms in the order Python, native, native, Python, 3 ranks x K=4 on chips 16-23, 288 threads a
+rank, from the job's it003 state. Chip-ms per particle is the E-step span x 8 chips / 13,156 particles.
+
+| arm | hand-out | E-step s | chip-ms/p | busy | idle | particles a batch | AICLK min MHz | cores busy | load1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| n03_p | Python | 29.4 | 17.86 | 8.34 | 9.51 | 21.1 | 1337 | 0.69 | 91 |
+| n03_n | bridge | 14.2 | 8.65 | 6.98 | 1.67 | 24.7 | 1343 | 0.64 | 82 |
+| n03_nb | bridge | 13.5 | 8.21 | 7.07 | 1.15 | 24.6 | 1337 | 0.64 | 87 |
+| n03_pb | Python | 42.1 | 25.60 | 11.08 | 14.53 | 19.5 | 1337 | 0.88 | 90 |
+
+No AICLK sample under 1200 MHz in any arm. Other jobs loaded the host more in this window than in the one above,
+where the same Python setting (j03_j288) read 10.37: the Python hand-out slows with host load and the two bridge arms
+between the Python ones did not. Against the best Python arm the gain is 10.37 to 8.2-8.7, and the chips' idle share
+falls from 0.38 to 0.14-0.19.
+
+The three later arms give every one of the 13,156 particles the same row as n03_p in orientation, origin, Pmax,
+log-likelihood and significant-sample count, and the half maps agree to 1-corr <= 2.7e-12. The batches, the chip
+rule and the kernels are the same; only the threads that cut and stack the batches changed.
