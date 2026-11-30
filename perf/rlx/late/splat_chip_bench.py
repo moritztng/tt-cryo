@@ -24,6 +24,7 @@ from tt_relion import splat  # noqa: E402
 
 SIZE = int(sys.argv[1]) if len(sys.argv) > 1 else 258
 O = int(sys.argv[2]) if len(sys.argv) > 2 else 2048
+PROCS = int(sys.argv[3]) if len(sys.argv) > 3 else 1         # dataflow processors a tile
 r, pf, PO, PT = SIZE // 2, 2, 17, 6                         # orientations and shifted images a particle
 NP = O // PO
 pad = 2 * pf * r + 3
@@ -48,7 +49,7 @@ def batch_data():
 
 dev, nodes = open_dev()
 t0 = time.perf_counter()
-chip = splat.Chip(dev, r, pf, planes=NP * PO, images=NP * (1 + PT))
+chip = splat.Chip(dev, r, pf, planes=NP * PO, images=NP * (1 + PT), procs=PROCS)
 t_init = time.perf_counter() - t0
 host = splat.Host(r, pf)
 empty = chip.read(shape, init)                              # builds the read program
@@ -63,7 +64,7 @@ for i in range(2):
     t_host = time.perf_counter() - t0
 lo, med = clk.stop()
 words = chip.words()
-print(json.dumps(dict(check="chip batch", size=SIZE, cube=splat.CUBE, cores=len(chip.cores), cubes=len(chip.org), particles=NP, orientations=NP * PO, images=NP * (1 + PT), batches=2,
+print(json.dumps(dict(check="chip batch", procs=PROCS, size=SIZE, cube=splat.CUBE, cores=len(chip.cores), cubes=len(chip.org), particles=NP, orientations=NP * PO, images=NP * (1 + PT), batches=2,
                       pixels_a_batch=px, words=int(words.size), words_nonzero=int((words != 0).sum()),
                       words_differ=int((words != host.sums).sum()), s_init=round(t_init, 3), s_upload=round(ts[1][0], 4),
                       s_chip=round(ts[1][1], 4), s_chip_first=round(ts[0][1], 4), s_host_threads=round(t_host, 3),
