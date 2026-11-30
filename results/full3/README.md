@@ -261,3 +261,40 @@ Ten one-iteration arms, 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, `TT_RELIO
 - The chip-ms cells of p04_1b and p04_0b are empty because `ttsplit.py` stopped on a line of their logs; the span
   lines come from the bridge's own E-step lines.
 - Page-wide rides the full job booked for 06:46Z (tree `404f862e`).
+
+## Fifth full job, full9: 2,711 s on a loaded host (06:46Z to 07:32Z, 30 Nov)
+
+Not a wall of record. full6's command on tree `404f862e` with relion-xp: the bridge's native hand-out, K pack, peer
+memory and one page build per fine program, `TT_RELION_WAVG=252 TT_RELION_NATIVE=1 TT_RELION_ITER_CLOCK=1`. One
+mpirun, rc=0, 45:11.47 = 2,711 s, 28 iterations. Another project's OpenFOAM reference run held 8 cores at 99 % from
+14 min before the start, a second container and a chip job joined later: load1 27 to 324, CPU pressure (some, 60 s
+average) 35 % near the end. full7 ran at load1 50 to 94. The job is repeated on a quiet host as full10.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -137.466; full map FSC worst shell 0.9975 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.496 / 0.491. PASS.
+
+AICLK: 75,232 samples over 32 chips. From 100 s to 2,700 s the minimum is 1337 MHz. The 800 MHz rows are the first
+~66 s (iteration 1 runs on the host, the chips are not up) and the two closing seconds.
+
+Optimiser file times (s), full7 against full9:
+
+| phase | full7 | full9 (loaded) |
+|---|---|---|
+| it001 | 50 | 65 |
+| it002 | 136 | 139 |
+| it003 | 50 | 45 |
+| it004-it013 | 507 | 459 |
+| it014-it017 | 351 | 360 |
+| it018-it023 | 465 | 468 |
+| written at it023 | 1,559 | 1,536 |
+| 0.234 deg iterations (four) | 638 | 782 |
+| last iteration before the final written at | 2,197 | 2,318 |
+| final iteration | stopped | 393 |
+
+The early iterations are 5 s each faster than full7's (the one-iteration arms read 0.68x of the E span there, the job
+shows 0.9x). From the first 0.234 deg iteration on the chips are busy half the time (share 0.48 to 0.56, 255 to 765 ms
+idle a batch) and the host load costs the most: those five iterations take 1,175 s of the 2,711.
+
+Host memory: 399 GB available at the start, 83 GB at the lowest. In the final iteration the 9 ranks hold 284 GB
+(up to 37 GB each) and the 32 chip servers 86 GB (12 GB at the start of the job, 46 GB before the 0.234 deg
+iterations). The job does not fit in 300 GB as it is. Raw lines: `full9_status.txt`.
