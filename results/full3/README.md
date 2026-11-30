@@ -424,3 +424,32 @@ Optimiser file times (s):
 Where the phases compare one to one, full11 runs 0.89x (it004-it013), 0.93x (it014-it017), 0.90x (0.234 deg) and
 0.93x (final) of full10. RELION's E-step timers over it002 to the last iteration sum to 1,581 s across 28 iterations
 (full10: 1,595 across 26). Raw lines: `full11_status.txt`.
+
+## Window-cut window: the levers full12 carries, on 32 chips (13:00Z to 13:29Z, 30 Nov)
+
+One binary in every arm (relion-xs), 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, native hand-out. Tree A is
+full11's `a00196b2`, tree B is `7131300b` (rlx-global2's window cut `388f644f` plus rlx-iter2's levers 3 and 4).
+Arms run one after the other, so read arm against arm.
+
+| arm | iteration | tree | wall (s) | RELION E (s) |
+|---|---|---|---|---|
+| x14_wa / x14_wb | it014 | A / B | 82.3 / 74.4 | 71 / 63 |
+| x14_a / x14_b | it014 | A / B | 80.4 / 76.3 | 68 / 64 |
+| x14_bb / x14_aa | it014 | B / A | 76.4 / 83.4 | 66 / 70 |
+| x04_a / x04_b | it004 | A / B | 46.3 / 44.2 | 33 / 32 |
+
+B is faster in all four pairs: 0.93x of A's wall at it014 on average, 0.96x at it004. rlx-global2's split of the
+same logs: chip busy 15.72 -> 14.72 chip-ms a particle at it014, 6.99 -> 6.62-6.68 at it004. 0 of 105,247
+Rot / Tilt / Psi rows differ B against A in all pairs (the `cmp full5` lines in the raw file compare against a
+different run and differ in every row by construction).
+
+One trim against two at it026 on tree B (`TT_RELION_TRIM=1` / unset): E span 137.8 / 135.3 s, RELION E 143 / 142 s,
+both started with ~410 GB available. No gain, so full12 keeps `TT_RELION_TRIM=1`.
+
+rlx-late's fused chip wavg (tree `d9da0896` = B plus the fused path, `TT_RELION_WAVG_FUSED=252`) at it026: E span
+136.5 / 135.3 off -> 126.6 / 127.1 on (0.93x), 5 of 105,247 pose rows differ (max 0.234 deg, one angular step at
+this sampling), off against off bit-equal. It does not ride full12: it changes pose rows, so its acceptance is a
+full-job grade of its own.
+
+AICLK min 1331-1343 MHz in every arm, 0 samples under 1200. load1 median 36-174 (the arms themselves): arm against
+arm only. Raw lines: `x_status.txt`.
