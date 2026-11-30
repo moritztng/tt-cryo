@@ -1318,6 +1318,28 @@ _staging = [0]                      # leaders between a chip reserved and their 
 # not yet running). Printed with the batch line: what the threads did while a chip was idle.
 _waits = {"stand": 0.0, "queue": 0.0, "chip": 0.0, "wake": 0.0}
 _calm = threading.Condition(threading.Lock())
+# TT_RELION_PROFILE: one thread of the rank sleeps 5 ms at a time and books how much later than that it runs again,
+# which is how long a thread that wants the interpreter lock (and a core) waits for it. Printed with the batch line
+# as lock_ms = mean/max since the line before. All of a rank's --j threads share that one lock.
+_lock_wait = [0.0, 0, 0.0]
+
+
+def _lock_probe():
+    while True:
+        t = time.perf_counter()
+        time.sleep(0.005)
+        d = time.perf_counter() - t - 0.005
+        _lock_wait[:] = [_lock_wait[0] + d, _lock_wait[1] + 1, max(_lock_wait[2], d)]
+
+
+def _lock_ms():
+    s, n, m = _lock_wait
+    _lock_wait[:] = [0.0, 0, 0.0]
+    return "%.2f/%.1f" % (1e3 * s / max(n, 1), 1e3 * m)
+
+
+if os.environ.get("TT_RELION_PROFILE"):
+    threading.Thread(target=_lock_probe, daemon=True).start()
 
 
 def _stage(d):
@@ -1559,7 +1581,8 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                               f"copy_s={sum(s_.c.get('copy_s', 0) for s_ in _srv):.1f} "
                               f"rt_s={sum(s_.c.get('rt_s', 0) for s_ in _srv):.1f} "
                               f"lead_cpu_s={_stats['lead_cpu_s']:.1f} "
-                              f"wait_s={_waits['stand']:.1f}+{_waits['queue']:.1f}+{_waits['chip']:.1f}+{_waits['wake']:.1f}",
+                              f"wait_s={_waits['stand']:.1f}+{_waits['queue']:.1f}+{_waits['chip']:.1f}+{_waits['wake']:.1f} "
+                              f"lock_ms={_lock_ms()}",
                               file=sys.stderr, flush=True)
                 except Exception as exc:            # every particle of the batch declines
                     for b in batch:
