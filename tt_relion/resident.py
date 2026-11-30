@@ -661,7 +661,43 @@ class Resident:
             return _rep(t, NG, 3)
         return self._turn_rows(cx.ravel(), cy.ravel(), lin, pages(g, (re, im)), pages(np.zeros_like(g), (-im, re)))
 
-    def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None):
+    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y):
+        """d2's host part: the row layout, then the particle side (U, V, M, A2 when the chip makes the rows, else
+        A, A2) and the norms as float32 hi + lo halves."""
+        dr, sel, nb, rows = self._layout(pn, len(xr))
+        # the chip makes the rows itself where its two images per norm row are a small upload beside the rows
+        ops = self._shift_operands(xr, xi, w, x, y, sel) if SHIFT and 4 * nb <= rows else None
+        A0 = None
+        if ops is None:
+            up = min(-(-(int(dr.max()) + 1) // RUP) * RUP, rows)
+            A0, A20, nx = self._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, up)
+        else:
+            *ops, A20, nx = ops
+        nxh = (nx / 2).astype(np.float32)
+        return dr, sel, nb, rows, ops and ops + [A20], A0, A20, nxh, (nx / 2 - nxh).astype(np.float32)
+
+    @contextlib.contextmanager
+    def _on(self, pkey):
+        """The pixel set pkey (already on the chip) as the current one for host work, then back."""
+        was = self.pix, self.P, self.NC, self.pkey, self.K, self.Kp
+        self.pix, self.P, self.NC = self.pixsets[pkey]
+        self.pkey = pkey
+        self.K = self.NC * 2 * (-(-self.P // 32) * 32 if K_PACK and self.NC == 1 else 1024)
+        self.Kp = k_pad(self.K)
+        try:
+            yield
+        finally:
+            self.pix, self.P, self.NC, self.pkey, self.K, self.Kp = was
+
+    def prep_d2(self, pkey, xr, xi, w, tx, ty, pn, x, y):
+        """d2's host operands for a later call on pixel set pkey, made now (OVERLAP); None where that call makes
+        them itself (pixel set or its phase table not on the chip yet)."""
+        if pkey not in self.pixsets or (SHIFT and pkey not in self.phase) or self.pixsets[pkey][1] != len(x):
+            return None
+        with self._on(pkey):
+            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y)
+
+    def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None):
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
         (tx[r], ty[r]) (phase = x tx + y ty, RELION's units), so particles may bring different numbers of translations.
 
@@ -676,16 +712,9 @@ class Resident:
         """
         R = len(tx)
         t0 = time.time()
-        dr, sel, nb, rows = self._layout(pn, len(xr))
-        # the chip makes the rows itself where its two images per norm row are a small upload beside the rows
-        ops = self._shift_operands(xr, xi, w, x, y, sel) if SHIFT and 4 * nb <= rows else None
-        if ops is None:
-            up = min(-(-(int(dr.max()) + 1) // RUP) * RUP, rows)
-            A0, A20, nx = self._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, up)
-        else:
-            U0, V0, M0, A20, nx = ops
-        nxh = (nx / 2).astype(np.float32)
-        nxl = (nx / 2 - nxh).astype(np.float32)
+        dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y) if pre is None else pre
+        if ops is not None:
+            U0, V0, M0, A20 = ops
         pad = lambda v: np.pad(v, (0, nb - len(v)))[:, None]    # noqa: E731
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
         if prior is None:
@@ -820,17 +849,11 @@ class Resident:
     def prep_own(self, pkey, xr, xi, w, x, y):
         """_d2_own_direct's host operands for a later call on pixel set pkey, made now (OVERLAP), or None where that
         call makes them itself (pixel set not on the chip yet, or no chip pages)."""
-        if not (OWN_DIRECT and SHIFT) or pkey not in self.pixsets or self.phase.get(pkey) is None:
+        if (not (OWN_DIRECT and SHIFT) or pkey not in self.pixsets or self.phase.get(pkey) is None
+                or self.pixsets[pkey][1] != len(x)):
             return None
-        _, P, NC = self.pixsets[pkey]
-        if P != len(x):
-            return None
-        P0, NC0 = self.P, self.NC
-        self.P, self.NC = P, NC
-        try:
+        with self._on(pkey):
             return self._direct_operands(xr, xi, w)
-        finally:
-            self.P, self.NC = P0, NC0
 
     def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=None):
         """d2_own as one program for the whole batch: the core that projects an orientation also takes its squared

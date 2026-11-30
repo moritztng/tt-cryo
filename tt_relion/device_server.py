@@ -161,7 +161,7 @@ def _ahead(res, ahead, segs, np):
         r = json.loads(line)
     except ValueError:
         return
-    if (r.get("op") != "d2" or not r.get("own") or r.get("prior") or r.get("model_sent") or not r.get("staged")
+    if (r.get("op") != "d2" or not (r.get("own") or r.get("prior")) or r.get("model_sent") or not r.get("staged")
             or r["model"][0] != res.model_key):
         return
     name = r["shm"].lstrip("/")
@@ -170,8 +170,10 @@ def _ahead(res, ahead, segs, np):
         segs[name] = shared_memory.SharedMemory(name=r["shm"])
         segs[name].unlink()
     N, R, O, P = r["dims"]
-    _, (mdl, eul, x, y, xr, xi, w, *_rest) = _d2_views(r, segs[name], np)
-    ahead[1] = res.prep_own((P, x.tobytes(), y.tobytes()), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), x, y)
+    _, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *_rest) = _d2_views(r, segs[name], np)
+    args = (P, x.tobytes(), y.tobytes()), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P)
+    ahead[1] = (res.prep_own(*args, x, y) if r.get("own") else
+                res.prep_d2(*args, tx, ty, pn.astype(np.int64), x, y))
 
 
 def main():
@@ -286,11 +288,13 @@ def main():
             res.set_pixels((P, x.tobytes(), y.tobytes()), x, y)
             t1 = time.time()
             ncand, ovf_name = None, None
+            pre = ahead[1] if ahead[0] == line else None
+            ahead[:] = None, None
             if pr:
                 cap = int(pr[1])
                 rr, oo, dl, best = res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                           pn.astype(np.int64), x, y, req.get("ref_key"),
-                                          prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])))
+                                          prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])), pre=pre)
                 ncand = len(rr)
                 if ncand <= cap:
                     out[:ncand].view(np.int32)[:] = rr
@@ -312,8 +316,6 @@ def main():
                     ovf_name = ovf.name
                     ovf.close()
             elif own:
-                pre = ahead[1] if ahead[0] == line else None
-                ahead[:] = None, None
                 out[:] = np.concatenate([b.ravel() for b in res.d2_own(
                     eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty, pn.astype(np.int64), x, y,
                     pre)])

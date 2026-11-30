@@ -576,3 +576,36 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
             dev[0] = t0 + unit * per
             assert r._mark("proj_s", t0, ("k",), per) == dev[0]
         assert np.allclose(slept, want) and np.isclose(r.c["slept_s"], sum(want))
+
+
+@pytest.mark.parametrize("shift", [False, True])
+def test_d2_operands_made_ahead_on_another_pixel_set_are_the_call_own(monkeypatch, shift):
+    """TT_RELION_OVERLAP: prep_d2 makes a coarse call's host operands while another pixel set is current; they equal
+    what the call makes itself with its own set current, and the current set is back afterwards."""
+    import tt_relion.resident as rs
+    monkeypatch.setattr(rs.ttnn, "from_torch", lambda t, **k: t.numpy(), raising=False)
+    monkeypatch.setattr(rs.ttnn, "float32", None, raising=False)
+    monkeypatch.setattr(rs, "SHIFT", shift)
+    rng = np.random.default_rng(5)
+    r = Resident(None)
+    sets = {}
+    for k, P in (("coarse", 285), ("fine", 1500)):
+        x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
+        r.set_pixels(k, x, y)
+        r._turns_ok(x, y)
+        sets[k] = x, y
+    x, y = sets["coarse"]
+    N, P = 7, 285
+    pn = np.repeat(np.arange(N), [3, 9, 1, 4, 4, 2, 8])
+    xr, xi = rng.standard_normal((2, N, P)).astype(np.float32)
+    w = rng.uniform(0.5, 2, (N, P)).astype(np.float32)
+    tx, ty = rng.uniform(-3, 3, (2, len(pn))).round().astype(np.float32)
+    assert r.pkey == "fine"
+    pre = r.prep_d2("coarse", xr, xi, w, tx, ty, pn, x, y)
+    assert r.pkey == "fine" and r.P == 1500 and r.prep_d2("none", xr, xi, w, tx, ty, pn, x, y) is None
+    r.set_pixels("coarse", x, y)
+    own = r._d2_operands(xr, xi, w, tx, ty, pn, x, y)
+    flat = lambda v: [a for b in v for a in (b if isinstance(b, list) else [b])]  # noqa: E731
+    assert (pre[4] is None) == (own[4] is None) == (not shift)
+    for a, b in zip(flat(pre), flat(own)):
+        assert (a is None and b is None) or np.array_equal(np.asarray(a), np.asarray(b))
