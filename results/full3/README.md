@@ -383,3 +383,44 @@ Host memory: 422 GB available at the start, 103 GB at the lowest, peak RSS sum 3
 The grade's join line printed a warning instead of the fit: shell 0 holds one voxel, its 2 x 2 system is singular,
 and here the determinant came out exactly 0. The fit of every other shell is unchanged; `grade.sh` now reads the
 fit line by name. Raw lines: `full10_status.txt`.
+
+## Seventh full job, full11: 2,134 s (11:05Z to 11:41Z, 30 Nov)
+
+full10's levers plus two read on 32 chips at 07:50Z with 0 pose rows: image reads by the particle threads and
+shrinking jobs (tree `a00196b2`, build relion-xr, same command line). One mpirun, rc=0, 35:34.06 = 2,134 s, 30
+iterations, unbroken. Against full10 (2,175 s, 28 iterations) that is 0.98x, against full5 (3,787 s) 0.56x. Under
+the 2,000 s target: no.
+
+The two extra iterations are RELION's convergence rule on the same command line: full11 runs five iterations at
+0.9375 deg where full10 ran three, then two at 0.469 deg and four at 0.234 deg as full10. Each of those costs about
+65 s, so the per-iteration gain (below) is mostly spent on them.
+
+Host: load1 21.8 before the start, 409 GB available. Everything that is not RELION or a chip server used 1.1 to 7.2
+cores in the 36 samples (60 s apart), the peak from OpenFOAM tutorial runs at 11:31Z and 11:39Z. That is under the
+8-core loaded line, but closer to it than full10's 2.4. load1 21.6 to 305. Lowest MemAvailable 96 GB, peak RSS sum
+373 GB.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -129.525; full map FSC worst shell 0.9975 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.495 / 0.491. PASS.
+
+AICLK: 1,956 rows over 32 chips at 1 Hz. All 32 are up from 54 s. From 60 s after that to 3 s before the end the
+minimum is 1337 MHz, the median 1350, and no sample is under 1200 MHz.
+
+Optimiser file times (s):
+
+| phase | full10 | full11 |
+|---|---|---|
+| it001 | 52 | 45 |
+| it002 | 110 | 108 |
+| it003 | 34 | 31 |
+| it004-it013 | 361 | 321 |
+| it014-it017 | 307 | 285 |
+| it018 to the last one before 0.234 deg | 357 (six) | 473 (eight) |
+| first 0.234 deg iteration starts at | 1,221 | 1,263 |
+| 0.234 deg iterations | 607 (four) | 547 (four) |
+| final iteration | 347 | 324 |
+| wall | 2,175 | 2,134 |
+
+Where the phases compare one to one, full11 runs 0.89x (it004-it013), 0.93x (it014-it017), 0.90x (0.234 deg) and
+0.93x (final) of full10. RELION's E-step timers over it002 to the last iteration sum to 1,581 s across 28 iterations
+(full10: 1,595 across 26). Raw lines: `full11_status.txt`.
