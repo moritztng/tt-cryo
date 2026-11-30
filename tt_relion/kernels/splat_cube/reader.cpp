@@ -214,7 +214,10 @@ void kernel_main() {
     constexpr uint32_t MODE = get_compile_time_arg_val(base + 2);
     constexpr int32_t R = get_compile_time_arg_val(base + 3);                           // MODE 2: the image is 2 R + 1 rows of R + 1 pixels
     constexpr uint32_t NB = get_compile_time_arg_val(base + 4), OB = get_compile_time_arg_val(base + 5);   // MODE 2: bytes of normals, of the deal
-    constexpr uint32_t CB = S * S * S * 36, FB = S * S * S * 24, PB = MODE == 3 ? FB : MODE == 2 ? (R + 1) * 8 : PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1, cb_h = 2, cb_n = 3, cb_o = 4;
+    // Q: this processor's first buffer. Both dataflow processors of a tile run this kernel, each on its own cube
+    // (Q = 0 and 5) and its own share of the deal; the normals and the deal are one copy that both of them load.
+    constexpr uint32_t Q = get_compile_time_arg_val(base + 6);
+    constexpr uint32_t CB = S * S * S * 36, FB = S * S * S * 24, PB = MODE == 3 ? FB : MODE == 2 ? (R + 1) * 8 : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
     cb_reserve_back(cb_c, 1); cb_reserve_back(cb_p, 1);

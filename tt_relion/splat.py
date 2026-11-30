@@ -184,7 +184,7 @@ class Chip:
     stays in the chip's DRAM from batch to batch; a batch holds up to `planes` planes (nplanes()) and `images` images
     (fewer cost no rebuild)."""
 
-    def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024):
+    def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024, procs=1):
         import ttnn
         from tt_bio import core_split
 
@@ -196,7 +196,8 @@ class Chip:
                       for x in range(cr.start.x, cr.end.x + 1) for y in range(cr.start.y, cr.end.y + 1)]
         assert len(self.cores) == ncores
         self.org = cubes(r, pf, C)
-        tab, self.share, _ = deal(self.org, ncores, C)
+        self.procs = procs                                  # 2: both dataflow processors of a tile, a cube each
+        tab, self.share, _ = deal(self.org, ncores * procs, C)
         self.tab = self._put(tab.reshape(1, -1))
         self.vol = self._put(np.zeros((len(self.org), self.S**3 * 9), np.uint32))
         self.out = self._put(np.zeros((len(self.org), self.S**3 * 6), np.uint32))
@@ -212,23 +213,29 @@ class Chip:
 
     def _run(self, mode, nh, second):
         ttnn = self.ttnn
-        rt = ttnn.RuntimeArgs()
-        for (x, y), (first, n) in zip(self.cores, self.share):
-            rt[x][y] = [first, n, nh]
         io = [self.vol, second, self.head, self.norm, self.tab]
         ob = int(self.tab.shape[-1]) * 4
         args = sum((list(ttnn.TensorAccessorArgs(t).get_compile_time_args()) for t in io), [])
-        k = ttnn.KernelDescriptor(kernel_source=self.src, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=self.grid,
-                                  compile_time_args=args + [self.S, 8, mode, self.r, self.O * 12, ob], runtime_args=rt,
-                                  common_runtime_args=[t.buffer_address() for t in io], config=ttnn.ReaderConfigDescriptor())
+
+        def kernel(p):                                      # processor p takes shares p, p + procs, ... and buffers 5 p ..
+            rt = ttnn.RuntimeArgs()
+            for (x, y), (first, n) in zip(self.cores, self.share[p::self.procs]):
+                rt[x][y] = [first, n, nh]
+            return ttnn.KernelDescriptor(
+                kernel_source=self.src, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=self.grid,
+                compile_time_args=args + [self.S, 8, mode, self.r, self.O * 12, ob, 5 * p], runtime_args=rt,
+                common_runtime_args=[t.buffer_address() for t in io],
+                config=(ttnn.ReaderConfigDescriptor, ttnn.WriterConfigDescriptor)[p]())
 
         def cb(i, page):
             fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=page)
             return ttnn.CBDescriptor(total_size=page, core_ranges=self.grid, format_descriptors=[fmt])
 
         row = ((self.r + 1) * 8 + 127) & ~63                 # a source's row in L1 (reader.cpp SB); a plane reads TM + 1 at once
-        cbs = [cb(0, self.S**3 * 36), cb(1, (TM + 1) * row), cb(2, HW * 4), cb(3, self.O * 12), cb(4, ob)]
-        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
+        cbs = [cb(3, self.O * 12), cb(4, ob)]
+        for p in range(self.procs):
+            cbs += [cb(5 * p, self.S**3 * 36), cb(5 * p + 1, (TM + 1) * row), cb(5 * p + 2, HW * 4)]
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel(p) for p in range(self.procs)], semaphores=[], cbs=cbs))
         ttnn.synchronize_device(self.dev)
 
     def batch(self, eul, wimg, cnt, timg, tw, rows):
