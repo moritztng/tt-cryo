@@ -25,7 +25,7 @@ for a in $ARMS; do
   x=""; case $a in ls*) bin=$L/relion-xd; x=" TT_RELION_SYNC_RECENT=$(( ${a#ls} * 8 ))";; esac     # ls0 / ls1: the sleep predicted from the shortest ever / of the last 8
   case $a in l[ijm]*) bin=$L/relion-xh;; esac                                                              # li (it026) / lj (it004): the chip splat with the translations summed on the cores, off / on
   case $a in l[ghijm]1) x=" TT_RELION_SPLAT_CHIP=100";; esac
-  case $a in lp*|lq*) bin=$L/relion-xh;; esac; case $a in lp[13]|lq1) x=" TT_RELION_WAVG_FUSED=252";; esac    # lp0 lp1 lp3 lp2 (it026): the wavg from the fine pass's shell rows off / on / on / off, tree T=../rlx-late/src.<sha>
+  case $a in lp*|lq*) bin=$L/relion-xh;; esac; case $a in lp[13]|lq[13]) x=" TT_RELION_WAVG_FUSED=252";; esac    # lp0 lp1 lp3 lp2 (it026): the wavg from the fine pass's shell rows off / on / on / off, tree T=../rlx-late/src.<sha>
   echo "# RLX-LATE CHIPS $LIST (rlx-late $(date -u +%FT%H:%MZ)): anx ~/rlx-late/la1.sh, RELION arm $a (K=$K, it$it1, <= 7 min) under the lease flock, waits for closed nodes and the end of any window; touch ~/rlx-late/STOP ends it." >> $HOME/fleet/HOLDER
   ran=0
   for try in $(seq 2000); do
