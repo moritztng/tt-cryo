@@ -290,7 +290,7 @@
  void MlOptimiserMpi::expectation()
  {
  #ifdef TIMING
-@@ -1030,6 +1151,24 @@
+@@ -1030,12 +1151,38 @@
  #endif
  	if (!node->isLeader())
  	{
@@ -315,7 +315,37 @@
  		MlOptimiser::expectationSetup();
  
  		mydata.MDimg.clear();
-@@ -2063,8 +2202,9 @@
+ 
+ #if !defined(__APPLE__)
+-		malloc_trim(0);
++		// relion5-peer-memory: only the first trim of a run frees memory that stays freed (MDimg). The later ones walk the heap
++		// on every follower at once and the E-step faults the pages back in. TT_RELION_TRIM=1 keeps them all.
++		static const bool always = getenv("TT_RELION_TRIM") != NULL && atoi(getenv("TT_RELION_TRIM")) != 0;
++		static bool trimmed = false;
++		if (always || !trimmed)
++		{
++			malloc_trim(0);
++			trimmed = true;
++		}
+ #endif
+ 	}
+ 
+@@ -1868,12 +2015,14 @@
+ 
+ 					b->backprojectors[j].clear();
+ 				}
++				TTIT("c_sums");
+ 
+ 				for (int j = 0; j < b->coarseProjectionPlans.size(); j++)
+ 					b->coarseProjectionPlans[j].clear();
+ 
+ 				delete b;
+ 				accDataBundles.clear();
++				TTIT("c_bundle");
+ 
+ 				// Now clean up
+ 				unsigned nr_classes = mymodel.nr_classes;
+@@ -2063,8 +2212,9 @@
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -327,7 +357,7 @@
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2076,7 +2216,13 @@
+@@ -2076,7 +2226,13 @@
   #endif
  
  			Mpack.clear();
@@ -342,7 +372,7 @@
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
-@@ -2270,28 +2416,38 @@
+@@ -2270,28 +2426,38 @@
  	// The leader does not have a wsum_model!
  	if (!node->isLeader())
  	{
@@ -386,7 +416,7 @@
  	}
  #else
  	int piece = 0;
-@@ -3891,6 +4047,9 @@
+@@ -3891,6 +4057,9 @@
  
  		// Nobody can start the next iteration until everyone has finished
  		TTIT("top");
