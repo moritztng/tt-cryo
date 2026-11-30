@@ -20,6 +20,9 @@ returns d2 [R, O] for R (particle, translation) rows of N particles, "dims" = [N
 float32 and back to back: the model [nvox, 2] (only when "model_sent"), eul [O, 9], x [P], y [P], xr [N, P],
 xi [N, P], w [N, P], tx [R], ty [R], the particle of each row [R], then out.
 "model" = [key, X, Y, Z, initY, initZ, maxR2, pf, nvox]; "ref_key" marks an orientation set to keep on the chip.
+
+"op": "splat" and "splat_read" are the back-projection on the chip (tt_relion/splat.py serve): batches of weighted
+images go into a volume resident in the chip's DRAM, and one read an iteration returns it as float64.
 EOF on stdin closes the device and exits.
 
 TT_RELION_GUEST=1: the chip also serves the other ranks of the job while its own rank leaves it idle (between two
@@ -133,7 +136,7 @@ def _requests(reply, chip, held):
 
 
 def _d2_views(req, shm, np):
-    """A d2 request's segment and its parts: model, eul, x, y, xr, xi, w, tx, ty, pn, [prior parts], out."""
+    """A d2 request's segment, its part sizes, and its parts: model, eul, x, y, xr, xi, w, tx, ty, pn, [prior/shells], out."""
     N, R, O, P = req["dims"]
     nvox = req["model"][8]
     # "prior": [window, cap]: the candidate form. The segment then carries -log of the orientation prior [O]
@@ -144,10 +147,13 @@ def _d2_views(req, shm, np):
     # "own": [on_1 .. on_N]: every particle against its own orientations (Resident.d2_own). eul then holds the
     # sets one after the other, O their sum, and the reply the particles' [T_i, on_i] blocks one after the other;
     # "own_out" is the length of that.
-    own = req.get("own")
-    sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [int(req["own_out"]) if own else R * O]
+    # "shells": S with "own": each pixel's shell [P] follows pn, and after the blocks, on an even word, come
+    # the sums by shell as float64, "rows_out" of them ([on_i, T_i + 1, S] per particle).
+    own, nsh, nrow = req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
+    sizes += [P] if nsh else []
+    sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [(int(req["own_out"]) if own else R * O) + (1 + 2 * nrow if nsh else 0)]
     buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
-    return buf, np.split(buf, np.cumsum(sizes)[:-1])
+    return buf, sizes, np.split(buf, np.cumsum(sizes)[:-1])
 
 
 def _ahead(res, ahead, segs, np):
@@ -162,7 +168,7 @@ def _ahead(res, ahead, segs, np):
     except ValueError:
         return
     if (r.get("op") != "d2" or not (r.get("own") or r.get("prior")) or r.get("model_sent") or not r.get("staged")
-            or r["model"][0] != res.model_key):
+            or r.get("shells") or r["model"][0] != res.model_key):
         return
     name = r["shm"].lstrip("/")
     if name not in segs:                # attached as the loop would (a staged client: nothing is closed)
@@ -170,7 +176,7 @@ def _ahead(res, ahead, segs, np):
         segs[name] = shared_memory.SharedMemory(name=r["shm"])
         segs[name].unlink()
     N, R, O, P = r["dims"]
-    _, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *_rest) = _d2_views(r, segs[name], np)
+    _, _, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *_rest) = _d2_views(r, segs[name], np)
     args = (P, x.tobytes(), y.tobytes()), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P)
     ahead[1] = (res.prep_own(*args, x, y) if r.get("own") else
                 res.prep_d2(*args, tx, ty, pn.astype(np.int64), x, y))
@@ -208,6 +214,7 @@ def main():
     shm = None
     held_key, held = None, None
     res = None                          # the resident diff2 state of this chip, made on first use
+    spl, spl_n, spl_s = None, 0, 0.0    # the resident back-projection volume, its requests and the seconds in them
     batchlog = os.environ.get("TT_RELION_BATCHLOG", "") not in ("", "0")
     seen = {}                           # the op's phase seconds at the last batch line
     t_open, calls, client = time.time(), 0, {}
@@ -234,6 +241,17 @@ def main():
             if s_ is not None:
                 s_.close()
         shm = segs[name]
+        if req.get("op") in ("splat", "splat_read"):
+            from tt_relion import splat
+            spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
+            spl_n, spl_s = spl_n + 1, spl_s + time.time() - t0
+            mm += time.time() - t0        # the chip is busy with it: counted in busy_s
+            if batchlog:
+                split = " up %.4f run %.4f" % spl.t if req["op"] == "splat" else ""       # the batch's upload and kernel seconds
+                print("TTSPLAT %.4f %.4f %s %s%s" % (t0, time.time() - t0, req["op"], " ".join(str(d) for d in req["dims"]), split),
+                      file=sys.stderr, flush=True)
+            reply.write("ok\n")
+            continue
         if req.get("op") == "wavg":
             # RELION's wavg sums of N particles as shell sums (Resident.wavg_shells). The segment (wavg_wire): float64 w [O, T]
             # (normalised, 0 where not significant) and out [3, shells] (parts, XA, AA), then float32 eul [O, 9],
@@ -280,8 +298,8 @@ def main():
                     res.hook = lambda: _ahead(res, ahead, segs, np)
             N, R, O, P = req["dims"]
             key, X, Y, Z, initY, initZ, maxR2, pf, nvox = req["model"]
-            pr, own = req.get("prior"), req.get("own")
-            buf, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out) = _d2_views(req, shm, np)
+            pr, own, nsh, nrow = req.get("prior"), req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
+            buf, sizes, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out) = _d2_views(req, shm, np)
             if req.get("model_sent"):
                 res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
             res.set_radius(maxR2)       # the pass's, not the model's: coarse and fine cut one model at two radii
@@ -316,9 +334,14 @@ def main():
                     ovf_name = ovf.name
                     ovf.close()
             elif own:
-                out[:] = np.concatenate([b.ravel() for b in res.d2_own(
-                    eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty, pn.astype(np.int64), x, y,
-                    pre)])
+                got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
+                                 pn.astype(np.int64), x, y,
+                                 **(dict(ires=pri[0].astype(np.int64), shells=nsh) if nsh else dict(pre=pre)))
+                if nsh:
+                    got, rows = got
+                    at = (sum(sizes[:-1]) + int(req["own_out"]) + 1) & ~1
+                    buf[at:at + 2 * nrow].view(np.float64)[:] = np.concatenate([r.ravel() for r in rows])
+                out[:int(req["own_out"])] = np.concatenate([b.ravel() for b in got])
             else:
                 res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                        pn.astype(np.int64), x, y, req.get("ref_key"), out.reshape(R, O))
@@ -394,6 +417,8 @@ def main():
     # The WALLMAP reads this (perf/rlx/wallmap.py). busy_s = up + mm + down; mm_s is the matmul alone,
     # synchronised; the client fields are the bridge's (round trip incl. the server, shm copies, bytes).
     # Print before close_device so teardown time is excluded from cpu_s and totals flush even if teardown hangs.
+    if spl_n:
+        print("TTSPLATS chip=%s calls=%d s=%.3f" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), spl_n, spl_s), file=sys.stderr, flush=True)
     if wavg_n:
         print("TTWAVG chip=%s calls=%d s=%.3f" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), wavg_n, wavg_s), file=sys.stderr, flush=True)
     print("TTDEV chip=%s calls=%d busy_s=%.3f up_s=%.3f mm_s=%.3f down_s=%.3f life_s=%.3f client=%s"

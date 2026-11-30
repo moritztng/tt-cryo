@@ -1,10 +1,13 @@
 // splat_cube: RELION's trilinear back-projection splat on a core, in integers (the RISC-V cores have no FPU).
 // A core owns one cube of C^3 voxels (+1 halo on the upper faces) in L1, three sums per voxel, 96 bits each
 // (uint32 lo, mid, hi; two's complement). A pixel is 10 words: the voxel of its lower corner inside the cube
-// ((z * S + y) * S + x, S = C + 1), the fractions fx, fy, fz in Q24, and real, imag, weight as int64 (lo, hi).
+// ((z * S + y) * S + x, S = C + 1), the fractions fx, fy, fz in Q30, and real, imag, weight as int64 (lo, hi).
 // Corner weights are rounded to Q31 as perf/rlx/late/splat_bench.cpp fix_add does; products and sums are exact.
 // This is the timing and parity screen: core j loads row j of CUBE, adds NR pages of PP pixels from PIX and stores
 // the cube. MODE 1 reads only the first page and adds it NR times (the adds without the NoC reads).
+// MODE 2 is the splat itself: the volume is the cube tensor, a core walks its share of the cubes and for each one
+// takes the batch's half planes that pass it (near), finds their pixels in the cube (row), reads those runs of the
+// plane's image rows from PIX, sums them with the plane's weights (blend) and adds the result (place + pixel).
 #include <cstdint>
 
 namespace splat_cube {
@@ -23,14 +26,14 @@ inline void add96(uint32_t* acc, uint32_t g, uint32_t vlo, uint32_t vhi) {
 
 // one pixel into the cube at `v` (9 words a voxel), S voxels a side
 inline void pixel(uint32_t* v, const uint32_t* p, uint32_t S) {
-    const uint32_t one = 1u << 24, fx = p[1], fy = p[2], fz = p[3];
+    const uint32_t one = 1u << 30, fx = p[1], fy = p[2], fz = p[3];
     uint32_t* q = v + 9 * p[0];
     for (uint32_t dz = 0; dz < 2; ++dz) {
         for (uint32_t dy = 0; dy < 2; ++dy) {
-            const uint64_t zy = ((uint64_t)(dz ? fz : one - fz) * (dy ? fy : one - fy) + (1u << 16)) >> 17;   // Q31
+            const uint64_t zy = ((uint64_t)(dz ? fz : one - fz) * (dy ? fy : one - fy) + (1u << 28)) >> 29;   // Q31
             uint32_t* c = q + 9 * ((dz * S + dy) * S);
             for (uint32_t dx = 0; dx < 2; ++dx, c += 9) {
-                const uint32_t g = (uint32_t)((zy * (dx ? fx : one - fx) + (1u << 23)) >> 24);                 // Q31
+                const uint32_t g = (uint32_t)((zy * (dx ? fx : one - fx) + (1u << 29)) >> 30);                 // Q31
                 add96(c, g, p[4], p[5]);
                 add96(c + 3, g, p[6], p[7]);
                 add96(c + 6, g, p[8], p[9]);
@@ -39,7 +42,7 @@ inline void pixel(uint32_t* v, const uint32_t* p, uint32_t S) {
     }
 }
 
-// ---- the core finds its own pixels (perf/rlx/late/splat_raster_test.cpp; not yet called by kernel_main) ----
+// ---- the core finds its own pixels (perf/rlx/late/splat_raster_test.cpp, splat_plane_test.cpp) ----
 // An orientation is a plane p' = a0 x + a1 y (x, y the image pixel, a the first two matrix columns times the
 // padding, Q40) and its mirror -a (RELION negates a point with x' < 0). The cores have no 64-bit divide, so the
 // host sends 1 / |a0[i]| ~ m 2^-e with m in [2^31, 2^32).
@@ -76,15 +79,124 @@ inline bool row(const int64_t* a0, const int64_t* a1, const uint32_t* m, const u
 }
 
 // Pixel x of row y as pixel() wants it: p[0] its lower corner voxel inside the cube at lo (S = C + 1 a side),
-// p[1..3] the fractions, Q40 rounded to Q24 (a fraction of 2^24 puts the whole pixel on the upper voxel, in the halo).
+// p[1..3] the fractions, Q40 rounded to Q30 (a fraction of 2^30 puts the whole pixel on the upper voxel, in the halo).
 inline void place(const int64_t* a0, const int64_t* a1, const int32_t* lo, uint32_t S, int32_t x, int32_t y, uint32_t* p) {
     uint32_t c[3];
     for (uint32_t i = 0; i < 3; ++i) {
         const int64_t X = a0[i] * x + a1[i] * y;
         c[i] = (uint32_t)((int32_t)(X >> 40) - lo[i]);
-        p[1 + i] = (uint32_t)(((X & ((1ll << 40) - 1)) + (1 << 15)) >> 16);
+        p[1 + i] = (uint32_t)(((X & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
     }
     p[0] = (c[2] * S + c[1]) * S + c[0];
+}
+
+// An fp32 value (its bits) as an integer in units of 2^-24, rounded to nearest, ties away from zero; |v| < 2^39.
+// The splat's sums are exact in these units, and the weighted images come from the host as fp32.
+inline int64_t fix(uint32_t b) {
+    const int32_t e = (int32_t)((b >> 23) & 0xff), s = (e ? e : 1) - 126;      // v = m 2^(s - 24)
+    const int64_t m = (b & 0x7fffff) | (e ? 0x800000 : 0);
+    const int64_t q = s >= 0 ? m << s : s < -25 ? 0 : (m + ((int64_t)1 << (-s - 1))) >> -s;
+    return b >> 31 ? -q : q;
+}
+
+// A 96-bit sum (two's complement, units of 2^-55: values at 2^-24 times Q31 weights) as the bits of the nearest
+// float64, ties to even. The volume goes back to the host in this form: 8 B a sum instead of 12, and the host only adds.
+inline uint64_t flt(const uint32_t* acc) {
+    uint32_t w0 = acc[0], w1 = acc[1], w2 = acc[2];
+    const uint64_t sign = (uint64_t)(w2 >> 31) << 63;
+    if (sign) {
+        w0 = ~w0 + 1; w1 = ~w1 + (w0 == 0); w2 = ~w2 + (w0 == 0 && w1 == 0);
+    }
+    if (!(w0 | w1 | w2)) return 0;
+    const int32_t p = w2 ? 95 - __builtin_clz(w2) : w1 ? 63 - __builtin_clz(w1) : 31 - __builtin_clz(w0);   // top bit
+    const uint64_t lo = ((uint64_t)w1 << 32) | w0;
+    uint64_t m;                                              // 53 bits, the top one at bit 52
+    int32_t e = p - 55 + 1023;
+    if (p <= 52) m = lo << (52 - p);
+    else {
+        const uint32_t sh = (uint32_t)p - 52;                // 1..43
+        m = (lo >> sh) | ((uint64_t)w2 << (64 - sh));
+        const uint64_t rem = lo & (((uint64_t)1 << sh) - 1), half = (uint64_t)1 << (sh - 1);
+        if (rem > half || (rem == half && (m & 1))) ++m;
+        if (m >> 53) { m >>= 1; ++e; }
+    }
+    return sign | ((uint64_t)e << 52) | (m & (((uint64_t)1 << 52) - 1));
+}
+
+// xm[|y|] = floor(sqrt(r^2 - y^2)): the last pixel of image row y inside the circle of radius r
+inline void circle(int32_t r, int32_t* xm) {
+    int32_t x = r;
+    for (int32_t y = 0; y <= r; ++y) {
+        while (x * x + y * y > r * r) --x;
+        xm[y] = x;
+    }
+}
+
+// Whether the plane with unit normal n (Q30) passes within the half diagonal of the cube at lo (C a side). A core
+// asks this of every orientation of a batch for every cube, so it reads three words, not the plane's header.
+inline bool near(const int32_t* n, const int32_t* lo, int32_t C) {
+    int64_t d = 0;                                          // twice the distance of the centre, Q30
+    for (uint32_t i = 0; i < 3; ++i) d += (int64_t)n[i] * (2 * lo[i] + C);
+    if (d < 0) d = -d;
+    return d <= ((int64_t)(7 * C / 4 + 3) << 30);           // sqrt(3) C < 7 C / 4
+}
+
+// The 96-bit sum acc (two's complement) over 2^sh, 31 <= sh <= 55, rounded to nearest, ties up; the result fits int64.
+inline int64_t rnd(const uint32_t* acc, uint32_t sh) {
+    const uint64_t lo = (uint64_t)acc[1] << 32 | acc[0], l2 = lo + ((uint64_t)1 << (sh - 1));
+    return (int64_t)((l2 >> sh) | ((uint64_t)(int64_t)(int32_t)(acc[2] + (l2 < lo)) << (64 - sh)));
+}
+
+// One half plane into the cube at lo; returns the pixels added. h is HW words: a0[3], a1[3] (int64 as lo, hi),
+// m[3], e[3], flags (bit 0: the mirror half, x' > 0 only and the values conjugated), the page of row -r of the
+// particle's weight image W, T <= TM in the low byte with a shift s above it, then T terms (the page of row -r of
+// a shifted image A_t, its weight w_t in units of 2^-(31 + s): the host picks s so that the plane's largest weight
+// fills the word). An image is rows of pixels of two fp32 words (A: real, imag; W: the weight, unused). The plane's pixel is
+// sum_t w_t A_t and (sum_t w_t) W, rounded to units of 2^-24; a pixel with W <= 0 adds nothing, as in RELION.
+// Padding 2 (|a0| = |a1| = 2): only the image rows within the cube's half diagonal of its centre's own row are cut.
+// run(page, x0, n, k) starts the read of n pixels of that row from x0 as source k and says where they will be;
+// sync() waits for the sources asked for.
+constexpr uint32_t HW = 48, TM = (HW - 21) / 2;
+template <class Run, class Sync>
+inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_t S, int32_t r, const int32_t* xm, Run&& run, Sync&& sync) {
+    int64_t a0[3], a1[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        a0[i] = (int64_t)(((uint64_t)h[2 * i + 1] << 32) | h[2 * i]);
+        a1[i] = (int64_t)(((uint64_t)h[2 * i + 7] << 32) | h[2 * i + 6]);
+    }
+    const bool strict = h[18] & 1;
+    const uint32_t T = h[20] & 0xff, sh = 31 + (h[20] >> 8);
+    const int32_t C = (int32_t)S - 1;
+    int64_t yc = 0;                                         // the row of twice the centre, Q43
+    for (uint32_t i = 0; i < 3; ++i) yc += a1[i] * (2 * lo[i] + C);
+    const int32_t ym = (int32_t)(yc >> 43), dy = 7 * C / 16 + 2;   // sqrt(3) C / 4 pixels
+    uint32_t n = 0;
+    for (int32_t y = ym - dy < -r ? -r : ym - dy, y1 = ym + dy + 1 > r ? r : ym + dy + 1; y <= y1; ++y) {
+        int32_t x0, x1;
+        if (!row(a0, a1, h + 12, h + 15, strict, lo, C, y, xm[y < 0 ? -y : y], x0, x1)) continue;
+        const uint32_t len = (uint32_t)(x1 - x0 + 1), yr = (uint32_t)(y + r);
+        const uint32_t* s[TM];
+        for (uint32_t k = 0; k < T; ++k) s[k] = run(h[21 + 2 * k] + yr, (uint32_t)x0, len, k);
+        const uint32_t* w = run(h[19] + yr, (uint32_t)x0, len, T);
+        sync();
+        for (uint32_t i = 0; i < len; ++i) {
+            if ((int32_t)w[2 * i] <= 0) continue;           // fp32 bits: zero or negative
+            uint32_t acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, p[10];
+            const int64_t fw = fix(w[2 * i]);
+            for (uint32_t k = 0; k < T; ++k) {
+                const int64_t re = fix(s[k][2 * i]), im = fix(s[k][2 * i + 1]);
+                add96(acc, h[22 + 2 * k], (uint32_t)re, (uint32_t)(re >> 32));
+                add96(acc + 3, h[22 + 2 * k], (uint32_t)im, (uint32_t)(im >> 32));
+                add96(acc + 6, h[22 + 2 * k], (uint32_t)fw, (uint32_t)(fw >> 32));
+            }
+            const int64_t f[3] = {rnd(acc, sh), strict ? -rnd(acc + 3, sh) : rnd(acc + 3, sh), rnd(acc + 6, sh)};
+            place(a0, a1, lo, S, x0 + (int32_t)i, y, p);
+            for (uint32_t k = 0; k < 3; ++k) { p[4 + 2 * k] = (uint32_t)f[k]; p[5 + 2 * k] = (uint32_t)(f[k] >> 32); }
+            pixel(v, p, S);
+            ++n;
+        }
+    }
+    return n;
 }
 }  // namespace splat_cube
 
@@ -94,19 +206,95 @@ inline void place(const int64_t* a0, const int64_t* a1, const int32_t* lo, uint3
 void kernel_main() {
     constexpr auto c_args = TensorAccessorArgs<0>();
     constexpr auto p_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
-    constexpr uint32_t base = p_args.next_compile_time_args_offset();
+    constexpr auto h_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
+    constexpr auto n_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
+    constexpr auto o_args = TensorAccessorArgs<n_args.next_compile_time_args_offset()>();
+    constexpr uint32_t base = o_args.next_compile_time_args_offset();
     constexpr uint32_t S = get_compile_time_arg_val(base + 0), PP = get_compile_time_arg_val(base + 1);
     constexpr uint32_t MODE = get_compile_time_arg_val(base + 2);
-    constexpr uint32_t CB = S * S * S * 36, PB = PP * 40, CHUNK = 8192, cb_c = 0, cb_p = 1;
+    constexpr int32_t R = get_compile_time_arg_val(base + 3);                           // MODE 2: the image is 2 R + 1 rows of R + 1 pixels
+    constexpr uint32_t NB = get_compile_time_arg_val(base + 4), OB = get_compile_time_arg_val(base + 5);   // MODE 2: bytes of normals, of the deal
+    // Q: this processor's first buffer. Both dataflow processors of a tile run this kernel, each on its own cube
+    // (Q = 0 and 5) and its own share of the deal; the normals and the deal are one copy that both of them load.
+    constexpr uint32_t Q = get_compile_time_arg_val(base + 6);
+    constexpr uint32_t CB = S * S * S * 36, FB = S * S * S * 24, PB = MODE == 3 ? FB : MODE == 2 ? (R + 1) * 8 : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
-    const uint32_t core = get_arg_val<uint32_t>(0), page0 = get_arg_val<uint32_t>(1), nr = get_arg_val<uint32_t>(2);
     cb_reserve_back(cb_c, 1); cb_reserve_back(cb_p, 1);
     const uint32_t lc = get_write_ptr(cb_c), lp = get_write_ptr(cb_p);
-    for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_read(sc.get_noc_addr(core, o), lc + o, CB - o < CHUNK ? CB - o : CHUNK);
-    noc_async_read_barrier();
     uint32_t* v = reinterpret_cast<uint32_t*>(lc);
     const uint32_t* px = reinterpret_cast<const uint32_t*>(lp);
+    constexpr uint32_t SB = ((R + 1) * 8 + 127) & ~63u;                                 // MODE 2: a source's row in L1
+    const auto load = [&](uint32_t c) {
+        for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_read(sc.get_noc_addr(c, o), lc + o, CB - o < CHUNK ? CB - o : CHUNK);
+        noc_async_read_barrier();
+    };
+    const auto store = [&](uint32_t c) {
+        for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_write(lc + o, sc.get_noc_addr(c, o), CB - o < CHUNK ? CB - o : CHUNK);
+        noc_async_write_barrier();
+    };
+    if (MODE == 3) {
+        // The volume back to the host: this core's cubes of the deal, every sum as float64 bits (flt), cube page c
+        // of the second tensor. Halo voxels go as they are; the host adds them to their neighbours. The cube is
+        // left zero: the next iteration starts from an empty volume without an upload.
+        const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(4), OB);
+        const uint32_t first = get_arg_val<uint32_t>(0), n = get_arg_val<uint32_t>(1);
+        cb_reserve_back(cb_o, 1);
+        const uint32_t lo_ = get_write_ptr(cb_o);
+        for (uint32_t o = 0; o < OB; o += CHUNK) noc_async_read(so.get_noc_addr(0, o), lo_ + o, OB - o < CHUNK ? OB - o : CHUNK);
+        noc_async_read_barrier();
+        const int32_t* deal = reinterpret_cast<const int32_t*>(lo_) + 4 * first;
+        for (uint32_t i = 0; i < n; ++i, deal += 4) {
+            const uint32_t c = (uint32_t)deal[0];
+            load(c);
+            for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to 2 j..
+                const uint64_t f = splat_cube::flt(v + 3 * j);
+                v[2 * j] = (uint32_t)f; v[2 * j + 1] = (uint32_t)(f >> 32);
+            }
+            for (uint32_t o = 0; o < FB; o += CHUNK) noc_async_write(lc + o, sp.get_noc_addr(c, o), FB - o < CHUNK ? FB - o : CHUNK);
+            noc_async_write_barrier();
+            for (uint32_t j = 0; j < CB / 4; ++j) v[j] = 0;
+            store(c);
+        }
+        return;
+    }
+    if (MODE == 2) {
+        // The job's form. The volume is the cube tensor, a page a cube. The host deals the cubes (four words each:
+        // page, origin) so that the cores get alike; this core takes n of them from `first` and adds the batch's nh
+        // half planes to each (half planes 2 o, 2 o + 1 are orientation o).
+        const auto sh = TensorAccessor(h_args, get_common_arg_val<uint32_t>(2), splat_cube::HW * 4);
+        const auto sn = TensorAccessor(n_args, get_common_arg_val<uint32_t>(3), NB);
+        const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(4), OB);
+        const uint32_t first = get_arg_val<uint32_t>(0), n = get_arg_val<uint32_t>(1), nh = get_arg_val<uint32_t>(2);
+        cb_reserve_back(cb_h, 1); cb_reserve_back(cb_n, 1); cb_reserve_back(cb_o, 1);
+        const uint32_t lh = get_write_ptr(cb_h), ln = get_write_ptr(cb_n), lo_ = get_write_ptr(cb_o);
+        for (uint32_t o = 0; o < NB; o += CHUNK) noc_async_read(sn.get_noc_addr(0, o), ln + o, NB - o < CHUNK ? NB - o : CHUNK);
+        for (uint32_t o = 0; o < OB; o += CHUNK) noc_async_read(so.get_noc_addr(0, o), lo_ + o, OB - o < CHUNK ? OB - o : CHUNK);
+        noc_async_read_barrier();
+        const int32_t* nrm = reinterpret_cast<const int32_t*>(ln);
+        const int32_t* deal = reinterpret_cast<const int32_t*>(lo_) + 4 * first;
+        int32_t xm[R + 1];
+        splat_cube::circle(R, xm);
+        for (uint32_t i = 0; i < n; ++i, deal += 4) {
+            const uint32_t c = (uint32_t)deal[0];
+            const int32_t* lo = deal + 1;
+            load(c);
+            for (uint32_t r = 0; r < nh; ++r) {
+                if (!splat_cube::near(nrm + 3 * (r / 2), lo, S - 1)) continue;
+                noc_async_read_page(r, sh, lh);
+                noc_async_read_barrier();
+                splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k) {
+                    const uint32_t off = x0 * 8, al = off & ~63u, at = lp + k * SB;   // DRAM reads start on a 64-byte boundary
+                    noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * 8);
+                    return reinterpret_cast<const uint32_t*>(at) + (off - al) / 4;
+                }, [] { noc_async_read_barrier(); });
+            }
+            store(c);
+        }
+        return;
+    }
+    const uint32_t core = get_arg_val<uint32_t>(0), page0 = get_arg_val<uint32_t>(1), nr = get_arg_val<uint32_t>(2);
+    load(core);
     for (uint32_t r = 0; r < nr; ++r) {
         if (r == 0 || MODE == 0) {
             noc_async_read_page(page0 + r, sp, lp);
@@ -114,7 +302,6 @@ void kernel_main() {
         }
         for (uint32_t i = 0; i < PP; ++i) splat_cube::pixel(v, px + 10 * i, S);
     }
-    for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_write(lc + o, sc.get_noc_addr(core, o), CB - o < CHUNK ? CB - o : CHUNK);
-    noc_async_write_barrier();
+    store(core);
 }
 #endif

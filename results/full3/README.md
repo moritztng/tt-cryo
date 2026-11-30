@@ -383,3 +383,174 @@ Host memory: 422 GB available at the start, 103 GB at the lowest, peak RSS sum 3
 The grade's join line printed a warning instead of the fit: shell 0 holds one voxel, its 2 x 2 system is singular,
 and here the determinant came out exactly 0. The fit of every other shell is unchanged; `grade.sh` now reads the
 fit line by name. Raw lines: `full10_status.txt`.
+
+## Seventh full job, full11: 2,134 s (11:05Z to 11:41Z, 30 Nov)
+
+full10's levers plus two read on 32 chips at 07:50Z with 0 pose rows: image reads by the particle threads and
+shrinking jobs (tree `a00196b2`, build relion-xr, same command line). One mpirun, rc=0, 35:34.06 = 2,134 s, 30
+iterations, unbroken. Against full10 (2,175 s, 28 iterations) that is 0.98x, against full5 (3,787 s) 0.56x. Under
+the 2,000 s target: no.
+
+The two extra iterations are RELION's convergence rule on the same command line: full11 runs five iterations at
+0.9375 deg where full10 ran three, then two at 0.469 deg and four at 0.234 deg as full10. Each of those costs about
+65 s, so the per-iteration gain (below) is mostly spent on them.
+
+Host: load1 21.8 before the start, 409 GB available. Everything that is not RELION or a chip server used 1.1 to 7.2
+cores in the 36 samples (60 s apart), the peak from OpenFOAM tutorial runs at 11:31Z and 11:39Z. That is under the
+8-core loaded line, but closer to it than full10's 2.4. load1 21.6 to 305. Lowest MemAvailable 96 GB, peak RSS sum
+373 GB.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -129.525; full map FSC worst shell 0.9975 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.495 / 0.491. PASS.
+
+AICLK: 1,956 rows over 32 chips at 1 Hz. All 32 are up from 54 s. From 60 s after that to 3 s before the end the
+minimum is 1337 MHz, the median 1350, and no sample is under 1200 MHz.
+
+Optimiser file times (s):
+
+| phase | full10 | full11 |
+|---|---|---|
+| it001 | 52 | 45 |
+| it002 | 110 | 108 |
+| it003 | 34 | 31 |
+| it004-it013 | 361 | 321 |
+| it014-it017 | 307 | 285 |
+| it018 to the last one before 0.234 deg | 357 (six) | 473 (eight) |
+| first 0.234 deg iteration starts at | 1,221 | 1,263 |
+| 0.234 deg iterations | 607 (four) | 547 (four) |
+| final iteration | 347 | 324 |
+| wall | 2,175 | 2,134 |
+
+Where the phases compare one to one, full11 runs 0.89x (it004-it013), 0.93x (it014-it017), 0.90x (0.234 deg) and
+0.93x (final) of full10. RELION's E-step timers over it002 to the last iteration sum to 1,581 s across 28 iterations
+(full10: 1,595 across 26). Raw lines: `full11_status.txt`.
+
+## Window-cut window: the levers full12 carries, on 32 chips (13:00Z to 13:29Z, 30 Nov)
+
+One binary in every arm (relion-xs), 9 ranks, K=4, `--j 288`, `TT_RELION_WAVG=252`, native hand-out. Tree A is
+full11's `a00196b2`, tree B is `7131300b` (rlx-global2's window cut `388f644f` plus rlx-iter2's levers 3 and 4).
+Arms run one after the other, so read arm against arm.
+
+| arm | iteration | tree | wall (s) | RELION E (s) |
+|---|---|---|---|---|
+| x14_wa / x14_wb | it014 | A / B | 82.3 / 74.4 | 71 / 63 |
+| x14_a / x14_b | it014 | A / B | 80.4 / 76.3 | 68 / 64 |
+| x14_bb / x14_aa | it014 | B / A | 76.4 / 83.4 | 66 / 70 |
+| x04_a / x04_b | it004 | A / B | 46.3 / 44.2 | 33 / 32 |
+
+B is faster in all four pairs: 0.93x of A's wall at it014 on average, 0.96x at it004. rlx-global2's split of the
+same logs: chip busy 15.72 -> 14.72 chip-ms a particle at it014, 6.99 -> 6.62-6.68 at it004. 0 of 105,247
+Rot / Tilt / Psi rows differ B against A in all pairs (the `cmp full5` lines in the raw file compare against a
+different run and differ in every row by construction).
+
+One trim against two at it026 on tree B (`TT_RELION_TRIM=1` / unset): E span 137.8 / 135.3 s, RELION E 143 / 142 s,
+both started with ~410 GB available. No gain, so full12 keeps `TT_RELION_TRIM=1`.
+
+rlx-late's fused chip wavg (tree `d9da0896` = B plus the fused path, `TT_RELION_WAVG_FUSED=252`) at it026: E span
+136.5 / 135.3 off -> 126.6 / 127.1 on (0.93x), 5 of 105,247 pose rows differ (max 0.234 deg, one angular step at
+this sampling), off against off bit-equal. It does not ride full12: it changes pose rows, so its acceptance is a
+full-job grade of its own.
+
+AICLK min 1331-1343 MHz in every arm, 0 samples under 1200. load1 median 36-174 (the arms themselves): arm against
+arm only. Raw lines: `x_status.txt`.
+
+## Eighth full job, full12: 2,006 s (13:55Z to 14:29Z, 30 Nov)
+
+full11's levers plus the two read in the window above: rlx-global2's window cut and rlx-iter2's reference transform on
+a second follower (tree `7131300b`, build relion-xs, `TT_RELION_TRIM=1`, otherwise full11's command line). One
+mpirun, rc=0, 33:26.47 = 2,006 s, 28 iterations, unbroken. Against full11 (2,134 s, 30 iterations) that is 0.94x,
+against full10 (2,175 s, also 28 iterations) 0.92x, against full5 (3,787 s) 0.53x. Under the 2,000 s target: no, by
+6 s.
+
+Host: load1 22.3 before the start, 407 GB available. Everything that is not RELION or a chip server used 0.1 to 3.4
+cores in the samples taken during the job (60 s apart). load1 23 to 332. Lowest MemAvailable 78 GB, peak RSS sum
+371 GB.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -140.215; full map FSC worst shell 0.9975 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.495 / 0.491. PASS.
+
+AICLK: 1,838 rows over 32 chips at 1 Hz. All 32 are up from 53 s. From 60 s after that to 3 s before the end the
+minimum is 1337 MHz, the median 1350, and no sample is under 1200 MHz. The 32 samples under 1200 in the status
+line are the first and last rows (800 MHz, chips idle).
+
+Optimiser file times (s):
+
+| phase | full10 | full11 | full12 |
+|---|---|---|---|
+| it001 | 52 | 45 | 45 |
+| it002 | 110 | 108 | 102 |
+| it003 | 34 | 31 | 27 |
+| it004-it013 | 361 | 321 | 299 |
+| it014-it017 | 307 | 285 | 275 |
+| it018 to the last one before 0.234 deg | 357 (six) | 473 (eight) | 339 (six) |
+| first 0.234 deg iteration starts at | 1,221 | 1,263 | 1,087 |
+| 0.234 deg iterations | 607 (four) | 547 (four) | 583 (four: 108 / 199 / 139 / 137) |
+| final iteration | 347 | 324 | 329 |
+| wall | 2,175 | 2,134 | 2,006 |
+
+Against full11, it004-it013 runs 0.93x and it014-it017 0.96x; the 0.234 deg and final iterations do not improve
+(583 / 329 against 547 / 324), and the second 0.234 deg iteration costs 199 s against 137-139 for its neighbours.
+RELION's E-step timers sum to 1,819 s over 28 iterations, M 10 s. The last five iterations are 912 s of 2,006 with
+the chips busy 0.57-0.66 of their span. Raw lines: `full12_status.txt`.
+
+## Ninth full job, full13: 2,043 s (17:15Z to 17:49Z, 30 Nov)
+
+full12 plus rlx-late's fused chip weighted average (`TT_RELION_WAVG_FUSED=252`, tree `d9da0896`, build relion-xs,
+otherwise full12's command line). This lever moved 5 of 105,247 pose rows by one sampling step on 32 chips, so it
+was graded on the whole job against full12. One mpirun, rc=0, 34:03.07 = 2,043 s, 29 iterations, unbroken. Against
+full12 (2,006 s, 28 iterations) that is 1.02x. RELION's own convergence rule ran three 0.9375 deg psi-step
+iterations where full12 ran two; that extra iteration costs about 80 s.
+
+Host: load1 20.3 before the start, 412 GB available. Everything that is not RELION or a chip server used at most 2.5
+cores in the samples taken during the job (60 s apart). load1 20 to 320. Lowest MemAvailable 113 GB, peak RSS sum
+360 GB.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -139.066; full map FSC worst shell 0.9975 against the GPU seeds'
+0.9978 (allowed 0.02 below), half maps 1.0000; join 0.495 / 0.491. PASS, the same masked resolution and worst shell
+as full12.
+
+AICLK: 1,862 rows over 32 chips at 1 Hz. All 32 are up from 55 s. From 60 s after that to 3 s before the end the
+minimum is 1337 MHz, the median 1350, and no sample is under 1200 MHz.
+
+Optimiser file times (s):
+
+| phase | full11 | full12 | full13 |
+|---|---|---|---|
+| it001 | 45 | 45 | 46 |
+| it002 | 108 | 102 | 102 |
+| it003 | 31 | 27 | 31 |
+| it004-it013 | 321 | 299 | 312 |
+| it014-it017 | 285 | 275 | 280 |
+| it018 to the last one before 0.234 deg | 473 (eight) | 339 (six) | 434 (seven) |
+| first 0.234 deg iteration starts at | 1,263 | 1,087 | 1,205 |
+| 0.234 deg iterations | 547 (four) | 583 (four: 108 / 199 / 139 / 137) | 548 (four: 93 / 196 / 135 / 125) |
+| final iteration | 324 | 329 | 284 |
+| wall | 2,134 | 2,006 | 2,043 |
+
+The fused average pays where it applies: the final iteration runs 0.86x of full12 and the four 0.234 deg iterations
+0.94x, about 80 s together. The extra 0.9375 deg iteration takes that back, and the phases before it run 1-4 % slower
+than full12 (37 s by it023), within what full10 to full12 vary run to run. Chips are busy 48,707 chip-s over a
+1,972 s span (0.772) against full12's 42,805 (0.692): the average now runs on the chip. Raw lines:
+`full13_status.txt`.
+
+## Split back-projection window: host/chip splat at it026 (19:00Z to 19:19Z, 30 Nov)
+
+rlx-late's host/chip splat split (`d4ed5fe2`, `TT_RELION_SPLAT_CHIP=252`, `TT_RELION_SPLAT_CHIP_FLYING=1` or `2`),
+built into relion-xt on full13's tree `d9da0896` and full13's environment (fused average on), one 0.234 deg
+iteration (it026) on 32 chips, arms in ABBA order: warm-up, a, b1, b2, b2b, b1b, aa.
+
+| arm | splat | E (s) | it025 to it026 files (s) | arm wall (s) | AICLK min (MHz) | load1 median |
+|---|---|---|---|---|---|---|
+| a | host | 111 | 142 | 149.1 | 1343 | 82 |
+| b1 | chip, 1 in flight | 110 | 155 | 165.1 | 1343 | 75 |
+| b2 | chip, 2 in flight | 110 | 155 | 162.9 | 1331 | 104 |
+| b2b | chip, 2 in flight | 108 | 155 | 163.0 | 1350 (see below) | 62 |
+| b1b | chip, 1 in flight | 110 | 154 | 163.0 | 1343 | 96 |
+| aa | host | 110 | 140 | 147.0 | 1343 | 90 |
+
+The split does not pay. The E step is the same (108 to 110 s against 110 to 111), and each chip arm spends 13 to
+15 s more on the iteration: the volumes come back from the chips with `splat_read` calls of about 3 s each after the
+E step. Four 0.234 deg iterations plus the final one would cost about 60 s a job. Pose rows: 0 of 105,247 differ in
+Rot, Tilt, Psi or either origin between every pair (aa / a, b1 / a, b2 / a, b1b / b1, b2b / b2). No sample after all
+chips were up was under 1200 MHz; the `min 0` the window script printed for b2b is its last row, cut short by the
+sampler's exit (32 of 33 fields). Not merged; full13 stays the reference. Raw lines: `s26_status.txt`.

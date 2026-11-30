@@ -1,0 +1,22 @@
+# rlx-late lc2: splat_cube whole half planes on one chip (chip 20, src 75a3ba93, 2026-11-29T21:34Z-21:35Z; perf/rlx/late/splat_cube_bench.py 24 8)
+2026-11-29T21:34:13Z lc2 splat_cube C=24 start src 75a3ba93 load1 11.10
+2026-11-29T21:35:15Z lc2 splat_cube C=24 rc=0
+{"check": "parity", "cores": 120, "cube": 24, "pixels_a_core": 128, "cores_checked": 4, "words_differ": 0}
+{"mode": "read every page", "cores": 120, "cube": 24, "pixels_a_page": 8, "cube_load_store_s": 0.0007, "s_512": 0.0054, "s_2048": 0.0196, "us_a_pixel_a_core": 1.16, "us_a_page": 9.28, "aiclk_min": 1350, "aiclk_med": 1350, "load1": "10.89"}
+{"mode": "adds only", "cores": 120, "cube": 24, "pixels_a_page": 8, "cube_load_store_s": 0.0007, "s_512": 0.0051, "s_2048": 0.0189, "us_a_pixel_a_core": 1.12, "us_a_page": 8.96, "aiclk_min": 1350, "aiclk_med": 1350, "load1": "10.89"}
+{"check": "parity planes", "size": 258, "cube": 24, "half_planes": 64, "cores_checked": 4, "pixels": 4598, "words_nonzero_chip": 200683, "words_nonzero_want": 200683, "words_differ": 0}
+{"mode": "planes", "size": 258, "cube": 24, "cores": 120, "half_planes": 4096, "s_0": 0.0007, "s_far": 0.0008, "s_all": 0.0944, "pixels_mean_core": 19556.3, "pixels_max_core": 69534, "planes_hit_mean_core": 212.7, "planes_hit_max_core": 798, "us_a_half_plane_dropped": 0.018, "us_a_pixel_slowest_core": 1.346, "aiclk_min": 1350, "aiclk_med": 1350, "load1": "7.84"}
+2026-11-29T21:35:15Z lc2 done
+# Reading (AICLK min 1350 MHz during, load1 8-11, one chip, 120 cores, cube 24, image size 258 at padding 2):
+# - Parity: 64 half planes, the four cores with the most pixels (4,598 pixels): 0 of 200,683 nonzero words differ from the brute force in Python integers.
+# - A plane that passes the cube by costs (s_far - s_0) / 4,096 = under 0.05 us (the two walls differ by the 0.1 ms the timer resolves): three products on a normal held in L1, no NoC read.
+# - 4,096 half planes against a random cube a core: 94.4 ms wall. The fullest core has 69,534 pixels in 798 planes: 1.35 us a pixel with headers, row cuts, run reads and adds all in (an upper bound: the wall is the slowest core's).
+# - Per particle at the it026 shape (440k pixels, 17 orientations, batch of 250 particles, 5,324 cubes): pixels 440k x 1.35 us / 120 = 4.9 chip-ms; asking 5,324 x 34 x 0.05 us / 120 = 0.08; cube load + store 5,324 x 0.7 ms / 250 / 120 = 0.12. About 5.1 chip-ms per particle.
+# - The first run of whole planes (21:11Z, src b891fc98) did not match (17,215 words differ over 312 pixels) and took 56 us a half plane with no reject. Cause: the run read started x0 * 24 bytes into a DRAM page, off the 64-byte boundary. The read now starts on the boundary below and the pixels are taken at the offset.
+
+## lc2 at 52d32a9c, chip 20, 22:3xZ (AICLK min 1350, load1 14): the volume batch, second batch timed
+volume: 3,160 cubes (1,778 MB), 4,096 half planes = 53,776,384 pixels, 448,136 a core (max 473,141), 0 words differ
+(4 cubes, 11,891 pixels). s_batch 0.6858 (first 0.6857) = 5.69 chip-ms a particle, 1.413 us a pixel on the slowest core.
+volume as float64: convert on the cores 0.0319 s, read to host 1.598 s (1,185 MB). Its parity line (bits_differ = every
+nonzero sum) is the bench's mistake: the convert zeroes what it reads and the bench checked the second of two runs.
+Fixed in 386787d6 (first run checked, second timed); not rerun yet.
