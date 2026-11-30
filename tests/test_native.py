@@ -26,6 +26,20 @@ def build(tmp):
     return lib
 
 
+def load(lib_path):
+    """-> the bridge's diff2Coarse, diff2CoarseCand and diff2Fine with RELION's signatures."""
+    lib = ctypes.CDLL(lib_path)
+    names = subprocess.run(["nm", "-D", lib_path], capture_output=True, text=True).stdout.split()
+    coarse, cand, fine = (getattr(lib, next(s for s in names if "TTBridge" in s and k in s))
+                          for k in ("11diff2Coarse", "15diff2CoarseCand", "9diff2Fine"))
+    P_, I, L, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_float
+    head = [P_, I, I, I, I, I, I, I, F, I, I, P_, P_, P_, P_, P_, P_]
+    coarse.argtypes, coarse.restype = head + [P_, L, L, L], ctypes.c_bool
+    cand.argtypes, cand.restype = head + [P_, P_, P_, P_, L, P_, L, L, L], L
+    fine.argtypes, fine.restype = head + [P_, P_, P_, F, L, L, L, L, L], ctypes.c_bool
+    return coarse, cand, fine
+
+
 def test_native_handout(tmp_path):
     import pytest
     if shutil.which("g++") is None or not os.path.exists(os.path.join(sysconfig.get_paths()["include"], "Python.h")):
@@ -44,16 +58,7 @@ def _main(lib_path):
     from tt_relion import relion
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from test_batch import _case
-    lib = ctypes.CDLL(lib_path)
-    sym = {k: getattr(lib, [s for s in subprocess.run(["nm", "-D", lib_path], capture_output=True, text=True)
-                            .stdout.split() if "TTBridge" in s and k in s][0])
-           for k in ("11diff2Coarse", "15diff2CoarseCand", "9diff2Fine")}
-    P_, I, L, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_float
-    head = [P_, I, I, I, I, I, I, I, F, I, I, P_, P_, P_, P_, P_, P_]
-    coarse, cand, fine = sym["11diff2Coarse"], sym["15diff2CoarseCand"], sym["9diff2Fine"]
-    coarse.argtypes, coarse.restype = head + [P_, L, L, L], ctypes.c_bool
-    cand.argtypes, cand.restype = head + [P_, P_, P_, P_, L, P_, L, L, L], L
-    fine.argtypes, fine.restype = head + [P_, P_, P_, F, L, L, L, L, L], ctypes.c_bool
+    coarse, cand, fine = load(lib_path)
     p = lambda a: a.ctypes.data  # noqa: E731
 
     mdl, eul, tx, ty, ir, ii, corr, g, P = _case(seed=3, n=11, O=40, T=7)

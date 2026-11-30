@@ -6,6 +6,7 @@
 # usage: loop_bench.py threads chips seconds [think_ms] [coarse_ms] [fine_ms]
 # LOCK_MS=<ms>: each call also holds the interpreter lock that long (pure Python), half before and half after the batch.
 # BURN_MS=<ms>: each particle also burns that much CPU outside the lock (RELION's own work), so the cores are contended.
+# NATIVE=1: the threads call the bridge itself (tt_bridge.cpp built as a library, TT_RELION_NATIVE=1), as RELION's do.
 import hashlib
 import json
 import os
@@ -22,6 +23,9 @@ os.environ.setdefault("TT_RELION_OWN_FORM", "1")
 os.environ.setdefault("TT_RELION_OWN_DIRECT", "1")
 os.environ.setdefault("TT_RELION_PROFILE", "1")
 os.environ.setdefault("TT_RELION_CAND_WINDOW", "40")
+NATIVE = os.environ.get("NATIVE", "") not in ("", "0")
+if NATIVE:
+    os.environ["TT_RELION_NATIVE"] = "1"
 from tt_relion import relion  # noqa: E402
 
 J, K, SECS = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
@@ -90,6 +94,13 @@ mdl = np.random.rand(1 << 20).astype(np.float32)
 eul_c = np.random.rand(4608, 9).astype(np.float32)
 lo, geom_c, geom_f = np.zeros(4608, np.float32), (64, 64, 33, 0, 0, 14, 196, 2, 15, 28), (64, 64, 33, 0, 0, 76, 5776, 2, 77, 152)
 done, stop = [0] * J, []
+if NATIVE:
+    import ctypes
+    import tempfile
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests"))
+    import test_native
+    n_coarse, n_cand, n_fine = test_native.load(test_native.build(tempfile.mkdtemp()))
+    p = lambda a: a.ctypes.data  # noqa: E731
 
 
 def worker(i):
@@ -106,7 +117,12 @@ def worker(i):
         time.sleep(THINK)                       # RELION's own work on the particle, outside the interpreter
         burn()
         hold()
-        relion.diff2_coarse_cand(mdl, eul_c, txc[0], txc[1], ic[0], ic[1], wc, lo, lt, idx, val, *geom_c, 4608, 21, 420)
+        if NATIVE:
+            best = ctypes.c_double()
+            n_cand(p(mdl), *geom_c, p(eul_c), p(txc[0]), p(txc[1]), p(ic[0]), p(ic[1]), p(wc), p(lo), p(lt), p(idx), p(val),
+                   idx.size, ctypes.byref(best), 4608, 21, 420)
+        else:
+            relion.diff2_coarse_cand(mdl, eul_c, txc[0], txc[1], ic[0], ic[1], wc, lo, lt, idx, val, *geom_c, 4608, 21, 420)
         hold()
         eul_f = rng.random((27, 9), np.float32)
         trans = rng.choice(148, 40, replace=False).astype(np.uint64)
@@ -114,8 +130,12 @@ def worker(i):
         trans_idx[:40] = trans
         out = np.zeros(270, np.float32)
         hold()
-        relion.diff2_fine(mdl, eul_f, txf[0], txf[1], im[0], im[1], wf, rot_idx, trans_idx, out, *geom_f, 0.0,
-                          27, 148, 270, 11704, 27)
+        if NATIVE:
+            n_fine(p(mdl), *geom_f, p(eul_f), p(txf[0]), p(txf[1]), p(im[0]), p(im[1]), p(wf), p(rot_idx), p(trans_idx), p(out),
+                   0.0, 27, 148, 270, 11704, 27)
+        else:
+            relion.diff2_fine(mdl, eul_f, txf[0], txf[1], im[0], im[1], wf, rot_idx, trans_idx, out, *geom_f, 0.0,
+                              27, 148, 270, 11704, 27)
         hold()
         done[i] += 1
 

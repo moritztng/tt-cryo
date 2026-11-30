@@ -1654,7 +1654,7 @@ def native_config():
     if (not _NATIVE or _BATCH <= 1 or _CHECK or _SHAPE or _DUMP or os.environ.get("TT_RELION_RECORD")
             or _BACKEND in ("nullbase", "null") or _BACKEND == "ttnn" and not (_STAGE and _RESIDENT)):
         return None
-    chips = len([c for c in os.environ.get("RLX_RANK_CHIPS", "").split(",") if c]) or 1
+    chips = len(_srv) or len([c for c in os.environ.get("RLX_RANK_CHIPS", "").split(",") if c]) or 1
     return _BATCH, _BATCH_WAIT, _BATCH_ROWS, _OWN_ROWS, 2 * chips + 2, _MIN_ORI, int(_BACKEND == "ttnn")
 
 
