@@ -477,3 +477,47 @@ No AICLK sample under 1200 in any arm. Busy falls 1.0 chip-ms a particle at it01
 0.3-0.4 at it004; the coarse readback falls 0.86 and 0.31, the coarse product does not move (6.52-6.55, 1.02-1.03).
 Against x14_wa (x04_a at it004): 0 of 105,247 rows in Rot / Tilt / Psi / OriginX / OriginY in all eight, at most 6 Pmax
 rows <= 2.2e-4 and 1 LogLikeli row (A against A: 3-4 Pmax rows).
+
+## Product K fit, half page build, and host-operand overlap (8 chips, chain39)
+
+One tree (`9d5b6e7b`, all three switches default off), 3 ranks x K=4, --j 288, native hand-out, 1/8 job subset (13,156 particles). First runs on a new shape carry kernel compiles (`k03_0`, `k13_0`, `o17_0`, and `k13_1` estep 2); warm arms set the rates.
+
+### K runs sized to K (`TT_RELION_K_FIT=1`)
+
+| arm | K_FIT | iter | chip-ms/p | busy | idle | coarse prod | load1 start-end | cores busy | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|
+| k03_1 | 1 (cold P 285) | it004 / it005 | 10.88 / 7.49 | 9.01 / 6.94 | 1.87 / 0.55 | 1.24 / 0.87 | 53-72 | 0.66 | 1337 |
+| k03_1b | 1 (warm) | it004 / it005 | 9.71 / 7.37 | 8.57 / 7.03 | 1.15 / 0.34 | 1.01 / 0.91 | 44-75 | 0.68 | 1337 |
+| k03_0b | 0 (warm) | it004 / it005 | 10.01 / 7.67 | 8.88 / 7.31 | 1.13 / 0.36 | 1.22 / 1.11 | 45-49 | 0.68 | 1343 |
+| k13_1 | 1 (warm it014) | it014 / it015 | 20.04 / 22.79 | 16.93 / 20.38 | 3.10 / 2.40 | 5.25 / 13.03 | 62-79 | 0.62 | 1337 |
+| k13_1b | 1 (warm) | it014 / it015 | 20.18 / 18.08 | 17.17 / 16.77 | 3.01 / 1.31 | 5.26 / 10.65 | 69-60 | 0.60 | 1337 |
+| k13_0b | 0 (warm) | it014 / it015 | 21.53 / 18.51 | 18.56 / 18.02 | 2.96 / 0.49 | 6.92 / 11.75 | 69-47 | 0.58 | 1337 |
+
+No AICLK sample under 1200 MHz in any arm. Warm coarse product falls 1.22 -> 1.01 at it004, 1.11 -> 0.87-0.91 at it005, 6.92 -> 5.25-5.26 at it014 (-24 %), and 11.75 -> 10.65 at it015. Accuracy against `k03_0` / `k13_0`: 0 of 13,156 rows differ in Rot / Tilt / Psi / OriginX / OriginY in all arms (at it004: 0 in every column; at it014 `k13_1` 0 in every column, `k13_1b` 1 Pmax row 3.1e-5, 1 significant count, half maps 1-corr <= 2.6e-12).
+
+### Half-width page build (`TT_RELION_PAGE_HALF=1`)
+
+Float64 replay gate at it004 (160 fine calls): PASS 160/160 argmin, 160/160 sets, err 1.059e-3 (identical to off), AICLK min 1343 MHz inside calls.
+
+| arm | PAGE_HALF | iter | chip-ms/p | busy | idle | fine page build | fine cpu | load1 start-end | cores busy | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|---|
+| h03_1 | 1 | it004 / it005 | 6.70 / 5.67 | 5.83 / 5.29 | 0.87 / 0.38 | 0.96 / 0.85 | 1.60 / 1.36 | 20-35 | 0.61 | 1343 |
+| h03_1b | 1 | it004 / it005 | 9.69 / 7.38 | 8.44 / 6.98 | 1.25 / 0.40 | 1.40 / 1.17 | 2.47 / 1.90 | 32-94 | 0.69 | 1343 |
+| h03_0b | 0 | it004 / it005 | 9.39 / 7.70 | 8.96 / 7.31 | 0.43 / 0.39 | 2.17 / 1.81 | 2.84 / 2.27 | 35-46 | 0.67 | 1343 |
+
+No AICLK sample under 1200 MHz. `h03_0` was cut short before its star file by a scheduled whole-box window. At matched cores_busy (`h03_1b` vs `h03_0b`), fine page build falls 2.17 -> 1.40 at it004 and 1.81 -> 1.17 at it005 (-35 %); fine server CPU falls 2.84 -> 2.47 and 2.27 -> 1.90. Accuracy against `h03_0b`: 0 of 13,156 rows differ in Rot / Tilt / Psi / OriginX / OriginY / Pmax / LogLikeli in both `h03_1` and `h03_1b` (1 significant count row in `h03_1`, 0 in `h03_1b`).
+
+### Host-operand overlap (`TT_RELION_OVERLAP=1`)
+
+| arm | OVERLAP | iter | chip-ms/p | busy | idle | fine host | fine page build | load1 start-end | cores busy | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|---|
+| o03_0 | 0 | it004 / it005 | 10.15 / 7.65 | 8.82 / 7.26 | 1.33 / 0.39 | 0.79 / 0.64 | 2.08 / 1.75 | 33-64 | 0.68 | 1337 |
+| o03_1 | 1 | it004 / it005 | 9.64 / 7.35 | 8.70 / 6.93 | 0.94 / 0.42 | 0.36 / 0.26 | 2.32 / 1.82 | 42-84 | 0.69 | 1343 |
+| o03_1b | 1 | it004 / it005 | 9.14 / 7.58 | 8.73 / 7.14 | 0.41 / 0.44 | 0.39 / 0.31 | 2.24 / 1.89 | 52-79 | 0.68 | 1343 |
+| o03_0b | 0 | it004 / it005 | 11.02 / 7.66 | 9.06 / 7.22 | 1.95 / 0.44 | 0.83 / 0.64 | 2.10 / 1.73 | 47-72 | 0.66 | 1343 |
+| o17_1 | 1 (warm) | it018 / it019 | 10.71 / 7.94 | 8.10 / 7.27 | 2.61 / 0.68 | 0.96 / 0.83 | 3.06 / 1.78 | 31-66 | 0.71 | 1343 |
+| o17_1b | 1 (warm) | it018 / it019 | 10.48 / 8.41 | 8.78 / 7.64 | 1.69 / 0.77 | 1.06 / 0.88 | 3.44 / 1.99 | 41-65 | 0.71 | 1343 |
+| o17_0b | 0 (warm) | it018 / it019 | 10.72 / 8.32 | 8.74 / 7.78 | 1.97 / 0.54 | 2.10 / 1.39 | 2.83 / 1.66 | 42-76 | 0.70 | 1343 |
+
+No AICLK sample under 1200 MHz. At it004/it005, fine host drops 0.81 -> 0.38 and 0.64 -> 0.28 while page build absorbs ~0.18 of overshoot, leaving a net -0.22 busy (-0.4 to -1.2 total in ABBA). Accuracy: 0 of 13,156 rows differ in every column at it004 (`o03_1`, `o03_1b` vs `o03_0`, half maps 1-corr <= 1.2e-13); 0 pose and origin rows at it018 (15 Pmax rows <= 2.3e-4, inside the 17 Pmax rows of `o17_0b` vs `o17_0`). All three levers are now default on.
+
