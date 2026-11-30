@@ -330,7 +330,15 @@
  #endif
  	}
  
-@@ -1859,6 +2006,7 @@
+@@ -1690,6 +1837,7 @@
+ 					timer.toc(TIMING_MPISLAVEWAIT2);
+ 					timer.tic(TIMING_MPISLAVEWORK);
+ #endif
++					{ static int marked = -1; if (marked != iter) { marked = iter; TTIT("j_first"); } } // first job in hand
+ 					expectationSomeParticles(JOB_FIRST, JOB_LAST);
+ #ifdef TIMING
+ 					timer.toc(TIMING_MPISLAVEWORK);
+@@ -1859,6 +2007,7 @@
  
  					b->backprojectors[j].getMdlDataPtrs(reals, imags, weights);
  
@@ -338,7 +346,7 @@
  					for (unsigned long n = 0; n < s; n++)
  					{
  						wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[3 * n];
-@@ -1868,12 +2016,14 @@
+@@ -1868,12 +2017,14 @@
  
  					b->backprojectors[j].clear();
  				}
@@ -353,7 +361,7 @@
  
  				// Now clean up
  				unsigned nr_classes = mymodel.nr_classes;
-@@ -2063,8 +2213,9 @@
+@@ -2063,8 +2214,9 @@
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -365,7 +373,7 @@
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2076,7 +2227,13 @@
+@@ -2076,7 +2228,13 @@
   #endif
  
  			Mpack.clear();
@@ -380,7 +388,7 @@
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
-@@ -2270,28 +2427,38 @@
+@@ -2270,28 +2428,38 @@
  	// The leader does not have a wsum_model!
  	if (!node->isLeader())
  	{
@@ -424,7 +432,7 @@
  	}
  #else
  	int piece = 0;
-@@ -3891,6 +4058,9 @@
+@@ -3891,6 +4059,9 @@
  
  		// Nobody can start the next iteration until everyone has finished
  		TTIT("top");
