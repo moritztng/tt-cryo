@@ -221,7 +221,17 @@
  #include "src/ml_optimiser.h"
  #ifdef _CUDA_ENABLED
  	#include "src/acc/cuda/cuda_ml_optimiser.h"
-@@ -998,6 +999,126 @@
+@@ -48,6 +49,9 @@
+ 	fprintf(stderr, "TTIT %d %d %s %.3f\n", rank, iter, phase, tv.tv_sec + 1e-6 * tv.tv_usec);
+ }
+ #define TTIT(phase) ttit(node->rank, iter, phase)
++// "TTJ <rank> <iteration> <first> <last> <in s> <out s>" per job of a follower (same switch): when the job was in hand and when
++// expectationSomeParticles returned. With the TTC batch lines it splits a rank's idle chips into hand-out, drain and in-job.
++static double ttnow() { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec + 1e-6 * tv.tv_usec; }
+ 
+ //#define PRINT_GPU_MEM_INFO
+ //#define DEBUG
+@@ -998,6 +1002,126 @@
  #endif
  }
  
@@ -348,7 +358,7 @@
  void MlOptimiserMpi::expectation()
  {
  #ifdef TIMING
-@@ -1030,12 +1151,38 @@
+@@ -1030,12 +1154,38 @@
  #endif
  	if (!node->isLeader())
  	{
@@ -388,15 +398,22 @@
  #endif
  	}
  
-@@ -1690,6 +1837,7 @@
+@@ -1690,7 +1840,13 @@
  					timer.toc(TIMING_MPISLAVEWAIT2);
  					timer.tic(TIMING_MPISLAVEWORK);
  #endif
+-					expectationSomeParticles(JOB_FIRST, JOB_LAST);
 +					{ static int marked = -1; if (marked != iter) { marked = iter; TTIT("j_first"); } } // first job in hand
- 					expectationSomeParticles(JOB_FIRST, JOB_LAST);
++					{
++						static const bool ttj = getenv("TT_RELION_ITER_CLOCK") != NULL;
++						const double tj = ttj ? ttnow() : 0.;
++						expectationSomeParticles(JOB_FIRST, JOB_LAST);
++						if (ttj) fprintf(stderr, "TTJ %d %d %ld %ld %.3f %.3f\n", node->rank, iter, (long)JOB_FIRST, (long)JOB_LAST, tj, ttnow());
++					}
  #ifdef TIMING
  					timer.toc(TIMING_MPISLAVEWORK);
-@@ -1859,6 +2007,7 @@
+ 					timer.tic(TIMING_MPISLAVEWAIT3);
+@@ -1859,6 +2015,7 @@
  
  					b->backprojectors[j].getMdlDataPtrs(reals, imags, weights);
  
@@ -404,7 +421,7 @@
  					for (unsigned long n = 0; n < s; n++)
  					{
  						wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[3 * n];
-@@ -1868,12 +2017,14 @@
+@@ -1868,12 +2025,14 @@
  
  					b->backprojectors[j].clear();
  				}
@@ -419,7 +436,7 @@
  
  				// Now clean up
  				unsigned nr_classes = mymodel.nr_classes;
-@@ -2063,8 +2214,9 @@
+@@ -2063,8 +2222,9 @@
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -431,7 +448,7 @@
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2076,7 +2228,13 @@
+@@ -2076,7 +2236,13 @@
   #endif
  
  			Mpack.clear();
@@ -446,7 +463,7 @@
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
-@@ -2270,28 +2428,38 @@
+@@ -2270,28 +2436,38 @@
  	// The leader does not have a wsum_model!
  	if (!node->isLeader())
  	{
@@ -490,7 +507,7 @@
  	}
  #else
  	int piece = 0;
-@@ -2496,7 +2664,7 @@
+@@ -2496,7 +2672,7 @@
  										mymodel.tau2_fudge_factor,
  										wsum_model.pdf_class[iclass],
  										minres_map,
@@ -499,7 +516,7 @@
  							}
  						}
  					}
-@@ -3891,6 +4059,9 @@
+@@ -3891,6 +4067,9 @@
  
  		// Nobody can start the next iteration until everyone has finished
  		TTIT("top");
