@@ -445,18 +445,19 @@ class _Server:
             raise RuntimeError("device server died, rc=%s" % self.p.poll())
         return shm.buf
 
-    def splat(self, eul, rows, r, pf, cap):
-        """A batch of the back-projection into this chip's resident volume (device_server "splat", splat.serve):
-        eul [n, 9], rows [n, 2 r + 1, r + 1, 3] (real, imag, weight), n <= cap."""
+    def splat(self, arrays, r, pf, cap, icap):
+        """A batch of the back-projection into this chip's resident volume (device_server "splat"): arrays as
+        splat.Host.batch takes them (eul, wimg, cnt, timg, tw, rows), cap / icap the planes and images a chip holds
+        at once."""
         from tt_relion import splat
-        n = np.size(eul) // 9
+        dims = (len(arrays[0]), len(arrays[3]), len(arrays[5]), r)
 
         def fill(mem):
-            buf = np.ndarray((splat.words(n, r),), np.float32, mem)
-            buf[:9 * n], buf[9 * n:] = np.asarray(eul, np.float32).reshape(-1), np.asarray(rows, np.float32).reshape(-1)
+            for v, a in zip(splat.views(mem, *dims), arrays):
+                v[:] = a
 
         with self.lock:
-            self._alone({"op": "splat", "dims": [n, r, pf, cap]}, 4 * splat.words(n, r), fill)
+            self._alone({"op": "splat", "dims": [*dims, pf, cap, icap]}, 4 * splat.words(*dims), fill)
 
     def splat_read(self, shape, init):
         """This chip's back-projection volume, float64 [Z, Y, X, 3] in RELION's layout; the chip starts again from zero."""
@@ -526,17 +527,20 @@ def _done(s):
         _free.put(s)
 
 
-_SPLAT_BATCH = int(os.environ.get("TT_RELION_SPLAT_CHIP_BATCH", "2048"))         # orientations a chip takes in one batch
+_SPLAT_BATCH = int(os.environ.get("TT_RELION_SPLAT_CHIP_BATCH", "2048"))         # planes a chip takes in one batch (splat.nplanes), and half as many images
 
 
-def splat_batch(eul_mv, rows_mv, n, r, pf):
-    """The back-projection of n <= TT_RELION_SPLAT_CHIP_BATCH orientations on a chip of this rank (whichever is free; every
-    chip keeps a volume of its own): eul float32 [n, 9] RELION's matrices, rows float32 [n, 2 r + 1, r + 1, 3] the
-    weighted image of each (row y + r, pixel x; real, imag, weight; zero where RELION splats nothing)."""
+def splat_batch(eul, wimg, cnt, timg, tw, rows, O, K, n, r, pf):
+    """The back-projection of O orientations with K terms over n images on a chip of this rank (whichever is free;
+    every chip keeps a volume of its own). The first six are buffers of 32-bit words, splat.fields(O, K, n, r):
+    RELION's matrices, each orientation's weight image and term count, each term's shifted image and weight (<= 1),
+    then the images (row y + r, pixel x, two words). At most TT_RELION_SPLAT_CHIP_BATCH planes (splat.nplanes) and
+    half as many images."""
     from tt_relion import splat
+    arrays = [np.frombuffer(b, dtype, int(np.prod(shape))).reshape(shape) for b, (_, dtype, shape) in zip((eul, wimg, cnt, timg, tw, rows), splat.fields(O, K, n, r))]
     s = _server()
     try:
-        s.splat(np.frombuffer(eul_mv, np.float32, 9 * n), np.frombuffer(rows_mv, np.float32, splat.words(n, r) - 9 * n), r, int(pf), _SPLAT_BATCH)
+        s.splat(arrays, r, int(pf), _SPLAT_BATCH, _SPLAT_BATCH // 2)
         s.splats = True
     finally:
         _done(s)

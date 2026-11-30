@@ -1,10 +1,14 @@
 """Host side of the chip back-projection (kernels/splat_cube).
 
 The volume lives on the chip as cubes of C^3 voxels (+1 halo on the upper faces), three exact integer sums a voxel.
-A batch is a set of orientations, each RELION's rotation matrix and its weighted image (real, imag, weight a pixel,
-fp32, rows y = -r..r of r + 1 pixels). The cores find each plane's pixels in their cubes themselves, so the host
-sends only what is below: 20 words a half plane and a unit normal an orientation. At the end of an iteration the
-cores turn the sums into float64 and volume() lays the cubes back into RELION's array.
+A batch is a set of orientations and a set of images (fp32, rows y = -r..r of r + 1 pixels, two words a pixel). A
+particle sends its shifted images A_t = (data gain) x image x phase_t (real, imag) once for each translation that
+carries weight, and one image W = (data gain) x ctf (the weight, a zero word). An orientation is RELION's rotation
+matrix, the particle's W and its terms (t, w_t): the cores form sum_t w_t A_t and (sum_t w_t) W themselves, so the
+weighted image of an orientation is never built or sent. A pixel with W <= 0 adds nothing (zero it where RELION
+drops the pixel). The cores also find each plane's pixels in their cubes, so the host sends HW words a half plane
+and a unit normal a plane. At the end of an iteration the cores turn the sums into float64 and volume() lays the
+cubes back into RELION's array.
 """
 import ctypes
 import subprocess
@@ -13,27 +17,51 @@ from pathlib import Path
 import numpy as np
 
 CUBE = 24
+HW = 48                                                     # words of a half plane's header (reader.cpp)
+TM = (HW - 21) // 2                                         # terms it holds; an orientation with more is sent as several planes
 
 
-def planes(eul, pf, page):
-    """eul [O, 9] RELION's matrices (fp32), pf the padding factor, page [O] the first image row of each orientation
-    -> (hdr uint32 [2 O, 20], nrm uint32 [O, 3]). Half plane 2 o is orientation o where x' >= 0, 2 o + 1 its mirror
-    (x' > 0 after negation, values conjugated). hdr: a0[3], a1[3] = pf times the matrix's first two columns in Q40
-    (int64 as lo, hi), 1 / |a0[i]| as m 2^-e (the cores have no divide), the mirror flag, the page."""
-    e = np.asarray(eul, np.float64).reshape(-1, 9)
+def planes(eul, pf, wpage, cnt, tpage, tw):
+    """eul [O, 9] RELION's matrices (fp32), pf the padding factor, wpage [O] the first row of each orientation's W
+    image, cnt [O] its number of terms, tpage / tw [sum cnt] each term's first image row and weight (<= 1)
+    -> (hdr uint32 [2 P, HW], nrm uint32 [P, 3]), P >= O planes (the splat is linear in the terms, so an orientation
+    with more than TM of them is several planes of the same matrix). Half plane 2 p is plane p where x' >= 0,
+    2 p + 1 its mirror (x' > 0 after negation, values conjugated). hdr: a0[3], a1[3] = pf times the matrix's first
+    two columns in Q40 (int64 as lo, hi), 1 / |a0[i]| as m 2^-e (the cores have no divide), the mirror flag, the W
+    page, the number of terms + 256 s, then (page, weight in units of 2^-(31 + s)) a term; s <= 24 is the plane's own,
+    so that its largest weight fills the word."""
+    cnt = np.asarray(cnt, np.int64)
+    pieces = -(-cnt // TM)
+    o = np.repeat(np.arange(len(cnt)), pieces)              # the orientation of each plane
+    first = np.repeat(np.cumsum(cnt) - cnt, pieces) + TM * (np.arange(len(o)) - np.repeat(np.cumsum(pieces) - pieces, pieces))
+    T = np.minimum(TM, np.repeat(np.cumsum(cnt), pieces) - first)
+    e = np.asarray(eul, np.float64).reshape(-1, 9)[o]
     a = np.rint(e[:, [0, 3, 6, 1, 4, 7]] * (pf * 2.0**40)).astype(np.int64)
     a = np.stack([a, -a], 1).reshape(-1, 6)
-    hdr = np.zeros((len(a), 20), np.uint32)
+    hdr = np.zeros((len(a), HW), np.uint32)
     hdr[:, 0:12:2] = a & 0xffffffff
     hdr[:, 1:12:2] = (a >> 32) & 0xffffffff
     fr, ex = np.frexp(1.0 / np.maximum(1, np.abs(a[:, :3])))
     hdr[:, 12:15] = np.minimum(2.0**32 - 1, np.floor(fr * 2.0**32))
     hdr[:, 15:18] = 32 - ex
     hdr[1::2, 18] = 1
-    hdr[:, 19] = np.repeat(np.asarray(page, np.int64), 2)
+    hdr[:, 19] = np.repeat(np.asarray(wpage, np.int64)[o], 2)
+    tpage, tw = np.asarray(tpage, np.int64), np.asarray(tw, np.float64)
+    assert not len(tw) or tw.max() <= 1
+    sh = np.clip(1 - np.frexp(np.maximum.reduceat(tw, first))[1], 0, 24) if len(first) else first
+    hdr[:, 20] = np.repeat(T + 256 * sh, 2)
+    for k in range(TM):
+        has = T > k
+        hdr[np.repeat(has, 2), 21 + 2 * k] = np.repeat(tpage[first[has] + k], 2)
+        hdr[np.repeat(has, 2), 22 + 2 * k] = np.repeat(np.rint(tw[first[has] + k] * 2.0 ** (31 + sh[has])).astype(np.int64), 2)
     n = np.cross(e[:, [0, 3, 6]], e[:, [1, 4, 7]])
     n /= np.linalg.norm(n, axis=1, keepdims=True)
     return hdr, (np.rint(n * 2.0**30).astype(np.int64) & 0xffffffff).astype(np.uint32)
+
+
+def nplanes(cnt):
+    """Planes a batch with these term counts takes of a chip's capacity."""
+    return int((-(-np.asarray(cnt, np.int64) // TM)).sum())
 
 
 def cubes(r, pf=2, C=CUBE):
@@ -75,22 +103,37 @@ def volume(sums, org, shape, init, C=CUBE):
     return out
 
 
-def words(n, r):
-    """float32 words of a "splat" request: eul [n, 9], then rows [n, 2 r + 1, r + 1, 3]."""
-    return n * 9 + n * (2 * r + 1) * (r + 1) * 3
+def fields(O, K, n, r):
+    """The 32-bit words of a "splat" request as (name, dtype, shape) in order: eul, the image of each orientation's
+    W, its number of terms, each term's image and weight, then the n images."""
+    return (("eul", np.float32, (O, 9)), ("wimg", np.int32, (O,)), ("cnt", np.int32, (O,)), ("timg", np.int32, (K,)),
+            ("tw", np.float32, (K,)), ("rows", np.float32, (n, 2 * r + 1, r + 1, 2)))
+
+
+def words(O, K, n, r):
+    return sum(int(np.prod(shape)) for _, _, shape in fields(O, K, n, r))
+
+
+def views(mem, O, K, n, r):
+    """The request's arrays on its memory, in fields() order."""
+    out, at = [], 0
+    for _, dtype, shape in fields(O, K, n, r):
+        out.append(np.ndarray(shape, dtype, mem, 4 * at))
+        at += int(np.prod(shape))
+    return out
 
 
 def serve(vol, req, mem, make):
-    """device_server's two ops on the request's shared memory `mem`. "splat", dims [n, r, pf, capacity]: a batch into
-    the resident volume. "splat_read", dims [Z, Y, X, init z, init y]: the volume as float64 [Z, Y, X, 3] into the
-    segment, and the resident volume starts again from zero. vol is the Chip (or Host) so far; make(r, pf, capacity)
-    builds one on the first batch of a radius. Returns vol."""
+    """device_server's two ops on the request's shared memory `mem`. "splat", dims [O, K, n, r, pf, planes, images]
+    (fields(); the last two are the chip's capacity): a batch into the resident volume. "splat_read", dims [Z, Y, X,
+    init z, init y]: the volume as float64 [Z, Y, X, 3] into the segment, and the resident volume starts again from
+    zero. vol is the Chip (or Host) so far; make(r, pf, planes, images) builds one on the first batch of a radius.
+    Returns vol."""
     if req["op"] == "splat":
-        n, r, pf, cap = req["dims"]
+        O, K, n, r, pf, cap, icap = req["dims"]
         if vol is None or (vol.r, vol.pf) != (r, pf):
-            vol = make(r, pf, cap)
-        buf = np.ndarray((words(n, r),), np.float32, mem)
-        vol.batch(buf[:9 * n].reshape(n, 9), buf[9 * n:].reshape(n, 2 * r + 1, r + 1, 3))
+            vol = make(r, pf, cap, icap)
+        vol.batch(*views(mem, O, K, n, r))
     else:
         Z, Y, X, iz, iy = req["dims"]
         out = np.ndarray((Z, Y, X, 3), np.float64, mem)
@@ -110,20 +153,22 @@ class Host:
         if not so.exists() or so.stat().st_mtime < max((src / f).stat().st_mtime for f in ("host.cpp", "reader.cpp")):
             subprocess.run(["g++", "-O2", "-std=c++17", "-fopenmp", "-shared", "-fPIC", str(src / "host.cpp"), "-o", str(so)], check=True)
         self.lib = ctypes.CDLL(str(so))
+        assert self.lib.splat_cube_hw() == HW
         self.r, self.pf, self.C, self.S = r, pf, C, C + 1
         self.org = cubes(r, pf, C)
         self.tab = np.ascontiguousarray(deal(self.org, 1, C)[0])
         self.sums = np.zeros((len(self.org), self.S**3 * 9), np.uint32)
 
-    def batch(self, eul, rows):
-        """eul [O, 9] fp32, rows fp32 [O, 2 r + 1, r + 1, 3] (y = -r..r; real, imag, weight)."""
-        O, W = len(eul), self.r + 1
-        hdr, nrm = planes(eul, self.pf, np.arange(O) * (2 * self.r + 1))
+    def batch(self, eul, wimg, cnt, timg, tw, rows):
+        """eul [O, 9] fp32; wimg [O], cnt [O], timg / tw [sum cnt] as planes() takes them, in images; rows fp32
+        [n, 2 r + 1, r + 1, 2] the images (y = -r..r)."""
+        R, W = 2 * self.r + 1, self.r + 1
+        hdr, nrm = planes(eul, self.pf, np.asarray(wimg, np.int64) * R, cnt, np.asarray(timg, np.int64) * R, tw)
         rows = np.ascontiguousarray(rows, np.float32)
-        assert rows.shape == (O, 2 * self.r + 1, W, 3)
+        assert rows.shape[1:] == (R, W, 2)
         p = lambda a: a.ctypes.data_as(ctypes.c_void_p)  # noqa: E731
         hdr, nrm = np.ascontiguousarray(hdr), np.ascontiguousarray(nrm)
-        self.lib.splat_cube_batch(p(self.sums), p(self.tab), ctypes.c_uint32(len(self.org)), p(hdr), p(nrm), ctypes.c_uint32(2 * O),
+        self.lib.splat_cube_batch(p(self.sums), p(self.tab), ctypes.c_uint32(len(self.org)), p(hdr), p(nrm), ctypes.c_uint32(len(hdr)),
                                   p(rows), ctypes.c_uint32(W), ctypes.c_uint32(self.S), ctypes.c_int32(self.r))
 
     def read(self, shape, init):
@@ -136,14 +181,15 @@ class Host:
 
 class Chip:
     """The two programs on a chip (kernels/splat_cube/reader.cpp, MODE 2 and 3), the interface of Host. The volume
-    stays in the chip's DRAM from batch to batch; a batch holds up to `orientations` (fewer cost no rebuild)."""
+    stays in the chip's DRAM from batch to batch; a batch holds up to `planes` planes (nplanes()) and `images` images
+    (fewer cost no rebuild)."""
 
-    def __init__(self, dev, r, pf=2, C=CUBE, orientations=2048):
+    def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024):
         import ttnn
         from tt_bio import core_split
 
         from tt_relion.kdir import kernel_dir
-        self.ttnn, self.dev, self.r, self.pf, self.C, self.S, self.O = ttnn, dev, r, pf, C, C + 1, orientations
+        self.ttnn, self.dev, self.r, self.pf, self.C, self.S, self.O, self.I = ttnn, dev, r, pf, C, C + 1, planes, images
         g = dev.compute_with_storage_grid_size()
         ncores, self.grid, cg1, cg2, _, _ = core_split.split_work_to_cores(g, g.x * g.y, 0)
         self.cores = [(x, y) for group in (cg1, cg2) for cr in group.ranges()
@@ -154,7 +200,7 @@ class Chip:
         self.tab = self._put(tab.reshape(1, -1))
         self.vol = self._put(np.zeros((len(self.org), self.S**3 * 9), np.uint32))
         self.out = self._put(np.zeros((len(self.org), self.S**3 * 6), np.uint32))
-        self.head, self.norm = self._put(np.zeros((2 * orientations, 20), np.uint32)), self._put(np.zeros((1, orientations * 3), np.uint32))
+        self.head, self.norm = self._put(np.zeros((2 * planes, HW), np.uint32)), self._put(np.zeros((1, planes * 3), np.uint32))
         self.src = str(kernel_dir("splat_cube") / "reader.cpp")
         self.t = (0.0, 0.0)                                 # the last batch's upload and run seconds
 
@@ -180,24 +226,27 @@ class Chip:
             fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=page)
             return ttnn.CBDescriptor(total_size=page, core_ranges=self.grid, format_descriptors=[fmt])
 
-        cbs = [cb(0, self.S**3 * 36), cb(1, (self.r + 1) * 12 + 64), cb(2, 80), cb(3, self.O * 12), cb(4, ob)]
+        row = ((self.r + 1) * 8 + 127) & ~63                 # a source's row in L1 (reader.cpp SB); a plane reads TM + 1 at once
+        cbs = [cb(0, self.S**3 * 36), cb(1, (TM + 1) * row), cb(2, HW * 4), cb(3, self.O * 12), cb(4, ob)]
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
         ttnn.synchronize_device(self.dev)
 
-    def batch(self, eul, rows):
-        """eul [n, 9] fp32, rows fp32 [n, 2 r + 1, r + 1, 3] (y = -r..r; real, imag, weight), n <= orientations."""
+    def batch(self, eul, wimg, cnt, timg, tw, rows):
+        """Host.batch's arguments; nplanes(cnt) <= planes and len(rows) <= images."""
         import time
-        n, R, W = len(eul), 2 * self.r + 1, self.r + 1
-        assert n <= self.O and np.shape(rows) == (n, R, W, 3)
+        n, R, W = len(rows), 2 * self.r + 1, self.r + 1
+        assert n <= self.I and np.shape(rows)[1:] == (R, W, 2)
         t0 = time.perf_counter()
-        hdr, nrm = np.zeros((2 * self.O, 20), np.uint32), np.zeros((1, self.O * 3), np.uint32)
-        hdr[:2 * n], nrm[0, :3 * n] = (a.reshape(b) for a, b in zip(planes(eul, self.pf, np.arange(n) * R), ((2 * n, 20), (3 * n,))))
-        img = np.asarray(rows, np.float32).reshape(n * R, W * 3)
-        if n < self.O:                                      # the program is built for O images: a short batch is padded
-            img = np.concatenate([img, np.zeros(((self.O - n) * R, W * 3), np.float32)])
+        h, m = planes(eul, self.pf, np.asarray(wimg, np.int64) * R, cnt, np.asarray(timg, np.int64) * R, tw)
+        assert len(m) <= self.O
+        hdr, nrm = np.zeros((2 * self.O, HW), np.uint32), np.zeros((1, self.O * 3), np.uint32)
+        hdr[:len(h)], nrm[0, :m.size] = h, m.reshape(-1)
+        img = np.asarray(rows, np.float32).reshape(n * R, W * 2)
+        if n < self.I:                                      # the program is built for `images` images: a short batch is padded
+            img = np.concatenate([img, np.zeros(((self.I - n) * R, W * 2), np.float32)])
         self.head, self.norm, img = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
         t1 = time.perf_counter()
-        self._run(2, 2 * n, img)
+        self._run(2, len(h), img)
         self.t = (t1 - t0, time.perf_counter() - t1)
 
     def words(self):
