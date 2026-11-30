@@ -36,7 +36,7 @@ void kernel_main() {
         cb_wait_front(cb_out, T);
         const uint32_t rd = get_read_ptr(cb_out);
         if (FOLD) {
-            volatile tt_l1_ptr uint32_t* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd);
+            const uint32_t* __restrict__ in = reinterpret_cast<const uint32_t*>(rd);
             const uint32_t fl1 = get_write_ptr(cb_fold) + (FOLD == 2 ? 0 : 256 * g);
             volatile tt_l1_ptr uint32_t* f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fl1);
             uint32_t bad = 0;
