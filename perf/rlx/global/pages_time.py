@@ -10,6 +10,7 @@ import ttnn
 from tt_relion import resident as rs
 
 n, P, R = int(sys.argv[1]) if len(sys.argv) > 1 else 24, 9188, 12
+NG = int(sys.argv[2]) if len(sys.argv) > 2 else 1        # groups of 16 translations in one build
 dev = ttnn.open_device(device_id=0)
 r = rs.Resident(dev)
 rng = np.random.default_rng(0)
@@ -44,7 +45,7 @@ for i in range(R + 2):
         acc.clear(), cnt.clear()
         tot = sync = 0.0
     t0 = time.time()
-    t = r._direct_pages(G, n, np.arange(n), r0, 16 * (i % 2), tx, ty, x, y)
+    t = r._direct_pages(G, n, np.arange(n), r0, 0 if NG > 1 else 16 * (i % 2), tx, ty, x, y, NG)
     t1 = time.time()
     ttnn.synchronize_device(dev)
     float(ttnn.to_torch(ttnn.max(t)).max())
