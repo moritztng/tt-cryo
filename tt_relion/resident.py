@@ -811,7 +811,9 @@ class Resident:
                 t_img = ([self._direct_pages(G, n, ids, r0, s0, tx, ty, x, y, NG)] if chip and WIDE else
                          [self._direct_pages(G, n, ids, r0, s0 + g * T_MAX, tx, ty, x, y) for g in range(NG)] if chip
                          else [self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)])
-                t0 = self._mark("imgdig_s", t0)     # the image upload, where the digit path books its image digits
+                # the image upload, where the digit path books its image digits; the chip's part of a page build is
+                # slept through like the other phases instead of spun through
+                t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, NG) if chip else None)
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG)
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC), len(oi))
                 if OWN_FOLD:
