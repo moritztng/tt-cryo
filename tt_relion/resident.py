@@ -428,14 +428,18 @@ class Resident:
             best = np.full(N, np.inf)
             np.minimum.at(best, pn, 2.0 * d_full.min(axis=1).astype(np.float64) + plt)
             assert np.isfinite(best).all(), "a particle's window missed its own best sample"
-            cut = (best[pn] + window - plt) * 0.5
-            cut_f = cut.astype(np.float32)
-            pre = cut_f + np.maximum(np.abs(cut_f) * np.float32(1e-5), np.float32(1e-3))
-            r_, c_ = np.nonzero(d_full < pre[:, None])
-            dl = 2.0 * d_full[r_, c_].astype(np.float64) + plt[r_] - best[pn[r_]]
+            bp = best[pn]
+            cut_f = ((bp + window - plt) * 0.5).astype(np.float32)
+            m = d_full < (cut_f + np.maximum(np.abs(cut_f) * np.float32(1e-5), np.float32(1e-3)))[:, None]
+            i, n = np.flatnonzero(m), np.count_nonzero(m, axis=1)      # flat and per row: no 2-D gather, no row list
+            dl = d_full.reshape(-1)[i].astype(np.float64)
+            dl *= 2.0
+            dl += np.repeat(plt, n)
+            dl -= np.repeat(bp, n)
             k = np.flatnonzero(dl < window)
+            r_ = i[k] // total_O
             self.c["cand"] = self.c.get("cand", 0) + len(k)
-            return r_[k].astype(np.int32), c_[k].astype(np.int32), dl[k].astype(np.float32), best
+            return r_.astype(np.int32), (i[k] - r_ * total_O).astype(np.int32), dl[k].astype(np.float32), best
         rr = np.concatenate(rr)
         oo = np.concatenate(oo)
         vv = 2.0 * np.concatenate(vv).astype(np.float64) + plt[rr]
@@ -445,7 +449,11 @@ class Resident:
         assert np.isfinite(best).all(), "a particle's window missed its own best sample"
         dl = vv - best[pn[rr]]
         k = np.flatnonzero(dl < window)
-        k = k[np.argsort(rr[k].astype(np.int64) * total_O + oo[k], kind="quicksort")]
+        if len(pn) <= 65536 and total_O <= 65536:   # (row, orientation) order by two radix passes: numpy's stable sort
+            k = k[np.argsort(oo[k].astype(np.uint16), kind="stable")]                   # of 16-bit keys is one
+            k = k[np.argsort(rr[k].astype(np.uint16), kind="stable")]
+        else:
+            k = k[np.argsort(rr[k].astype(np.int64) * total_O + oo[k], kind="quicksort")]
         self.c["cand"] = self.c.get("cand", 0) + len(k)
         return rr[k].astype(np.int32), oo[k].astype(np.int32), dl[k].astype(np.float32), best
 
