@@ -34,7 +34,7 @@ RUP = 64        # uploaded rows come in whole steps of this: a fine pass has a n
 TBLK = 1 << 14  # voxels per block of the table build (1 MB of table)
 TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host that upload a large table at once
 K_PACK = os.environ.get("TT_RELION_K_PACK", "1") not in ("", "0")
-SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s (a device sync per step: a profile, not a rate)
+SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s and read_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
 # TT_RELION_SYNC_SLEEP=<f>: before it waits for the chip at a phase mark, the server sleeps f times the shortest time
 # that phase has taken at the same shapes (the first run aside: it holds the program build). A wait on the device
@@ -190,6 +190,7 @@ class Resident:
         # the device synchronised at each mark), and how full the row tile was (rows used of rows computed)
         self.c = dict(host_s=0.0, dev_s=0.0, proj_s=0.0, refdig_s=0.0, imgdig_s=0.0, prod_s=0.0, read_s=0.0,
                       px_oz_s=0.0, px_comb_s=0.0, pn_oz_s=0.0, pn_comb_s=0.0, p_asm_s=0.0,
+                      rd_min_s=0.0, rd_thr_s=0.0, rd_scan_s=0.0, rd_cnt_s=0.0, rd_out_s=0.0, rd_dense_s=0.0, rd_post_s=0.0,
                       batches=0, rows=0, rows_padded=0, slept_s=0.0, model_s=0.0)      # model_s: the table, once per model
         self.pred = {}          # (phase, shapes) -> its walls after the first run that the sleep predicts from
 
@@ -386,6 +387,7 @@ class Resident:
         """The samples within window of each particle's best, from the matrices kept on the chip (value = d2 / 2 +
         orientation prior / 2). rmin [R]: each row's minimum as the chip reduced it, which is not exact (measured
         bf16-class in the cell), so the chip window is wider by that much and the exact window is cut here."""
+        ts = time.time()
         best = np.full(N, np.inf)
         np.minimum.at(best, pn, 2.0 * rmin + plt)
         marg = 1.0 + float(np.abs(rmin[np.abs(rmin) < FARP / 2]).max()) * 2.0 ** -6
@@ -393,13 +395,15 @@ class Resident:
         thr[dr] = (best[pn] + window - plt) / 2 + marg
         t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)), dtype=ttnn.float32,
                                 layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+        ts = self._sub("rd_thr_s", ts)
         row_of = np.full(rows, -1, np.int64)
         row_of[dr] = np.arange(len(dr))
         rr, oo, vv = [], [], []
         total_O = sum(O for _, _, O in kept)
         d_full = None
         for D, o0, O in kept:
-            res = None if d_full is not None else cand_compact(D, t_thr, rows, O)
+            res = None if d_full is not None else cand_compact(D, t_thr, rows, O, sub=self._sub)
+            ts = time.time()
             if res is None:                     # dense fallback: read all remaining chunks into [R, total_O] (already sorted)
                 if d_full is None:
                     d_full = np.full((len(dr), total_O), np.inf, np.float32)
@@ -408,11 +412,18 @@ class Resident:
                     rr.clear(); oo.clear(); vv.clear()
                 d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
                 self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+                ts = self._sub("rd_dense_s", ts)
             else:
                 r_, c_ = np.divmod(res[0], O)
                 rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
             ttnn.deallocate(D)
         ttnn.deallocate(t_thr)
+        out = self._window_cut(d_full, rr, oo, vv, plt, window, pn, N, total_O)
+        self._sub("rd_post_s", ts)
+        return out
+
+    def _window_cut(self, d_full, rr, oo, vv, plt, window, pn, N, total_O):
+        """The exact window over what came back: the dense matrix if a chunk overflowed, else the compacted lists."""
         if d_full is not None:
             best = np.full(N, np.inf)
             np.minimum.at(best, pn, 2.0 * d_full.min(axis=1).astype(np.float64) + plt)
@@ -706,6 +717,7 @@ class Resident:
                     rmin.append(ttnn.to_torch(m).double().numpy().reshape(-1)[dr])
                     ttnn.deallocate(m)
                     kept.append((D, oo, r["O"]))
+                    self._sub("rd_min_s", t0)
                 t0 = self._mark("read_s", t0)
                 oo += r["O"]
                 for t in (Ch, Cl, sh, lo) + ((D,) if prior is None else ()):
