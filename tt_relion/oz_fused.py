@@ -1,7 +1,8 @@
 """Fused Ozaki digit-pair matmul: S_k = sum_{i<=k} A_i @ B_{k-i} for k < n, exact integers, one Tensix program.
 
 A: bf16 TILE [n, R, K] digits in [-2, 2]; B: bf16 TILE [n, K, O]; S: fp32 TILE [n, R, O]. R a multiple of 32 RB, O of
-32 NB, K of 32 KR (KR = 15 tiles = the 480-wide run whose FPU partials stay below 2^11, exact). The run partials are
+32 NB, K of 32 tiles times a whole number that splits into the fewest equal runs of at most KR = 15 tiles (the
+480-wide run whose FPU partials stay below 2^11, exact). The run partials are
 added on the SFPU into an fp32 accumulator in L1, so nothing but S goes back to DRAM (ttnn.matmul + ttnn.add wrote and
 re-read an fp32 [R, O] partial per run and pair: DRAM-bound at 8.4 TFLOP/s, results/global_pass_s50_prod_shape.jsonl).
 """
@@ -20,7 +21,6 @@ RB, NB, KR = 16, 8, 15
 # the mean work (2n / (n + 1)) and set the wall. The zigzag order pairs digit k with n - 1 - k. Same sums, same output.
 ZIG = int(os.environ.get("TT_RELION_OZ_ZIG", "1") not in ("", "0"))
 
-
 def oz_fused(A, B, n, rb=RB, nb=NB, bt=False, q=1, adm=False, bdm=False):
     """bt: B is [n, O, K] (row-major digits of the reference, no transpose needed); the unpacker transposes each tile.
     q: independent batches in one program (local passes: one small product per pooled orientation set). A is
@@ -31,9 +31,11 @@ def oz_fused(A, B, n, rb=RB, nb=NB, bt=False, q=1, adm=False, bdm=False):
     dev = A.device()
     R, K = int(A.shape[-2]), int(A.shape[-1])
     O = int(B.shape[-2]) if bt else int(B.shape[-1])
-    assert R % (32 * rb) == 0 and O % (32 * nb) == 0 and K % (32 * KR) == 0 and int(B.shape[-1 if bt else -2]) == K
-    RT, OT, KT = R // 32, O // 32, K // 32
-    NRB, NCB, NRUN = RT // rb, OT // nb, KT // KR
+    NRUN = -(-K // (32 * KR))
+    kr = K // (32 * NRUN)                    # tiles a run
+    assert R % (32 * rb) == 0 and O % (32 * nb) == 0 and K == 32 * kr * NRUN and int(B.shape[-1 if bt else -2]) == K
+    RT, OT = R // 32, O // 32
+    NRB, NCB = RT // rb, OT // nb
     assert int(A.shape[0]) == q * n and int(B.shape[0]) == q * n
     S = ttnn.allocate_tensor_on_device(ttnn.Shape([q * n, R, O]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     units = q * n * NRB * NCB
@@ -44,7 +46,7 @@ def oz_fused(A, B, n, rb=RB, nb=NB, bt=False, q=1, adm=False, bdm=False):
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
         return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
 
-    cbs = [cb(0, ttnn.bfloat16, 2048, 2 * KR), cb(1, ttnn.bfloat16, 2048, 2 * KR * nb),
+    cbs = [cb(0, ttnn.bfloat16, 2048, 2 * kr), cb(1, ttnn.bfloat16, 2048, 2 * kr * nb),
            cb(24, ttnn.float32, 4096, rb * nb), cb(25, ttnn.float32, 32, 1), cb(26, ttnn.float32, 32, 1),
            cb(16, ttnn.float32, 4096, 2)]
     rt = ttnn.RuntimeArgs()
@@ -59,7 +61,7 @@ def oz_fused(A, B, n, rb=RB, nb=NB, bt=False, q=1, adm=False, bdm=False):
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(A) + acc(B) + [rb, nb, KR, NRUN, RT, OT, NRB, NCB, int(bt), n, int(adm), q, int(bdm), ZIG],
+                                   compile_time_args=acc(A) + acc(B) + [rb, nb, kr, NRUN, RT, OT, NRB, NCB, int(bt), n, int(adm), q, int(bdm), ZIG],
                                    runtime_args=rt, common_runtime_args=[A.buffer_address(), B.buffer_address()],
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=str(KDIR / "writer.cpp"), source_type=path, core_ranges=grid,
@@ -70,7 +72,7 @@ def oz_fused(A, B, n, rb=RB, nb=NB, bt=False, q=1, adm=False, bdm=False):
     modes[24] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(kernel_source=str(KDIR / "compute.cpp"), source_type=path, core_ranges=grid,
-                                    compile_time_args=[rb, nb, KR, NRUN, NRB, NCB, int(bt), n, ZIG], runtime_args=rt, config=cfg)
+                                    compile_time_args=[rb, nb, kr, NRUN, NRB, NCB, int(bt), n, ZIG], runtime_args=rt, config=cfg)
     ttnn.generic_op([A, B, S], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return S
 

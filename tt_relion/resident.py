@@ -24,7 +24,11 @@ import ttnn
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, proj_rot
 
-KC = 480        # K run of the digit product (oz_fused KR = 15 tiles)
+KRUN = 480      # oz_fused's longest K run (15 tiles)
+# TT_RELION_K_FIT=1: the product's runs are sized to K. Padded to whole 480-wide runs, a 576-column product (285
+# pixels) runs 960 columns and a 2,048-column one 2,400; fitted they run 576 (2 runs of 9 tiles) and 2,080 (5 of 13).
+# Off until it has passed the float64 replay on a chip.
+K_FIT = os.environ.get("TT_RELION_K_FIT", "0") not in ("", "0")
 RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
 OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)     # orientations per product. Each chunk is
@@ -86,6 +90,12 @@ def _pool(p=[]):
 def _amax(a, axis):
     """max |a| along an axis, without the |a| temporary."""
     return np.maximum(a.max(axis), -a.min(axis)).astype(np.float64)
+
+
+def k_pad(K):
+    """K rounded up to the fewest equal runs oz_fused takes."""
+    nrun = -(-K // KRUN)
+    return nrun * (-(-K // (32 * nrun)) * 32 if K_FIT else KRUN)
 
 
 def _exp(m):
@@ -287,7 +297,7 @@ class Resident:
         # A set of one chunk fills only the first tiles of its re and im halves (a coarse pass at 285 pixels: 9 of
         # 32), and the products pay for every K column: K holds those tiles alone. TT_RELION_K_PACK=0: all 32.
         self.K = self.NC * 2 * (-(-self.P // 32) * 32 if K_PACK and self.NC == 1 else 1024)
-        self.Kp = -(-self.K // KC) * KC
+        self.Kp = k_pad(self.K)
 
     @property
     def W(self):
