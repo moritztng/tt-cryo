@@ -212,3 +212,21 @@ where the chips are the bound (busy share 0.81), the gain holds in the job.
 4.12 busy + 3.48 idle (the first arm 8.90, it builds the programs), AICLK min 1343 MHz. A rank spends 6.1 cpu-ms per
 particle and its 160 threads are inside the two weight-pass calls for 0.25 s (coarse) and 0.19 s (fine) per particle
 while a batch takes 26 and 53-71 ms: the chips are idle with every thread waiting in the bridge.
+
+## it004 on 8 chips: where the chips idle, and the batch wait
+
+`wg2j.status`: one tree, 3 ranks x K=4 on chips 16-23, 2026-11-30 02:36Z to 03:07Z. Chip-ms per particle at it004,
+busy + idle. AICLK min 1337-1343 MHz, no sample under 1200, in every arm.
+
+| arm | threads a rank | batch wait ms | chip-ms/p | busy | idle | particles a batch | load1 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| j03_k4 | 160 | 20 | 12.04 | 6.60 | 5.44 | 23 | 52 |
+| j03_j288 | 288 | 20 | 10.37 | 6.41 | 3.96 | 23 | 90 |
+| j03_w5 | 160 | 5 | 17.33 | 8.61 | 8.72 | 13.5 | 76 |
+| j03_j288w5 | 288 | 5 | 20.66 | 9.39 | 11.27 | 18 | 82 |
+
+A shorter batch wait makes smaller batches and more of them, and both busy and idle rise: it stays at 20 ms. The
+batch lines in the file split the idle by cause. At 288 threads a rank the largest part is a chip that is reserved
+while its batch is stacked and written (61-65 ms a batch for 9.6 ms of CPU): the thread doing it waits to run again
+behind the rank's other threads. `TT_RELION_NATIVE=1` moves the hand-out out of the interpreter for that reason; its
+arms are not in this file.
