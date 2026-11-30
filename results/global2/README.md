@@ -206,6 +206,33 @@ shorten it. The one-iteration arms read 14.68 -> 12.79 because their off arms ra
 itself ran 13.44 at the same setting; the on arms (13.24, 12.34) are what the job then showed (13.41). At it014,
 where the chips are the bound (busy share 0.81), the gain holds in the job.
 
+## The job with the hand-out in the bridge, packed K and one page build a program
+
+The fifth full job (`full9.split`) carried the three levers read since. It ran beside another group's 8-rank CPU
+solver, load1 78-198 through these iterations, so its wall is a loaded reading. Per E-step on 32 chips, chip-ms per
+particle, against the third job (`full6.split`, load1 37-118):
+
+| iterations | third job: busy + idle | this job: busy + idle | E-step span s |
+|---|---|---|---|
+| it004 | 9.33 + 4.11 | 8.18 + 3.41 | 44.1 -> 38.0 |
+| it005-it013 | 8.0-10.2 + 3.7-4.9 | 7.8-10.2 + 2.9-3.3 | 39-50 -> 36-43 |
+| it014 | 25.76 + 9.44 | 18.57 + 6.42 | 115.8 -> 82.3 |
+| it015-it017 | 18.3-20.4 + 2.5-2.6 | 20.8-22.4 + 2.8-3.4 | 69-75 -> 79-83 |
+| it018 | 6.30 + 7.77 | 9.87 + 4.04 | 46.2 -> 45.7 |
+
+AICLK min 1337 MHz inside the it004 and it014 spans and 1343 at it018, no sample under 1200 (`aiclk_estep.py`).
+The job passed the map gate (FSC against the seed runs to the reported 3.24 A).
+
+At it004 the idle that is left is whole ranks waiting: 24 job boundaries of 1.4-2.4 s where a rank's four chips
+all stand (171 chip-s, 1.63 chip-ms a particle) and ranks that finish 2-5 s before the span ends (138 chip-s,
+1.31). Together 3.0 of the 3.41. The boundaries are RELION reading the next job's images in one thread
+(`relion5-read-threads.patch` moves that read into the particle threads). Busy at it004 is fine projection 2.10,
+page build 1.75, candidate readback 1.36, coarse product 1.06, server host 1.05.
+
+`wg2rt.status` is the first 8-chip ABBA of the read patch at it004. The four arms ran at load1 67-264 beside other
+jobs, so the spans do not rank the settings. Whole-rank boundary gaps: 2 with RELION's read, 0 with the patch.
+0 of 13,156 rows differ in any column between all four arms.
+
 ## it018 shape on 6 chips
 
 `wg2s.status`: two arms of one tree from the job's it017 state, 3 ranks x K=3. it018 reads 7.60 chip-ms per particle,
