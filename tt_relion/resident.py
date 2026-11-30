@@ -705,9 +705,11 @@ class Resident:
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=groups and groups[:2])
                 t0 = self._mark("proj_s", t0, ("own_direct", T, self.NC, groups is not None), len(oi))
                 if groups:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
-                    u = (ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), T, -1) & 0xffffffff).astype(np.uint64)
+                    u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
+                    assert u.itemsize == 4, "the writer's words are 32 bits"
+                    u = u.view(np.uint32).reshape(len(oi), T, -1)
                     assert not u[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
-                    u = (u[:, :, 1::2] << np.uint64(32)) + u[:, :, 0::2]
+                    u = u.view("<u8")           # (low, high) words: no pass over the 256 words an (orientation, image) brings
                     v, sh = u.sum(-1) * 2.0 ** -40, u[:, :, :groups[2]] * 2.0 ** -40
                 elif OWN_FOLD:
                     u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), 64) & 0xffffffff
