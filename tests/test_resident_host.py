@@ -327,7 +327,7 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         amp = 1.0 / (1.0 + 0.05 * pix)
         return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
 
-    def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0, half=False):
+    def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0, half=False, shells=None):
         assert half == (shift == "half")
         NC = pix.a.shape[0] // 2
         e = np.zeros((len(rot.a), 9))
@@ -384,7 +384,7 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         if shift:   # TT_RELION_OVERLAP: the host operands made ahead give the same bits
             pre = r.prep_own("k", xr, xi, w, x, y)
             assert pre is not None and r.prep_own("other", xr, xi, w, x, y) is None
-            again = r.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y, pre)
+            again = r.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y, pre=pre)
             assert all((u == v).all() for u, v in zip(got, again))
         e0, r0 = np.concatenate([[0], np.cumsum(on)]), np.concatenate([[0], np.cumsum(nt)])
         for i in range(N):

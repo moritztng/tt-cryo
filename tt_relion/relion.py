@@ -266,7 +266,7 @@ class _Server:
         return out
 
 
-    def d2(self, mdl_mv, model, eul, x, y, xr, xi, w, tx, ty, pn, ref_key, prior=None, own=None):
+    def d2(self, mdl_mv, model, eul, x, y, xr, xi, w, tx, ty, pn, ref_key, prior=None, own=None, shells=None):
         """Resident diff2 on this chip (device_server "d2"): float32 [R, O], row r = particle pn[r] at translation
         (tx[r], ty[r]). model = [key, X, Y, Z, initY, initZ, maxR2, pf, nvox]; the volume is shipped only when this
         chip does not hold that key.
@@ -276,7 +276,10 @@ class _Server:
         or None when there are more than cap of them (the caller asks for the dense matrix instead).
 
         own = [on_1 .. on_N]: eul holds the particles' own orientation sets one after the other, and the result is the
-        list of their float32 [T_i, on_i] blocks: each particle is scored on its own set only."""
+        list of their float32 [T_i, on_i] blocks: each particle is scored on its own set only.
+
+        shells = (ires float32 [P], S) with own: each pixel's resolution shell (-1: in none, w is 0 there). Returns
+        (blocks, rows), rows[i] float64 [on_i, T_i + 1, S]: the same sums by shell, as Resident.d2_own says."""
         N, R = xr.shape[0], tx.size
         O, P = eul.shape[0], x.shape[0]
         # Staged: the request is written while the chip may still run the batch before it, into the slot's own
@@ -305,7 +308,12 @@ class _Server:
             if own is not None:
                 nt = np.bincount(pn.astype(np.int64), minlength=N)
                 nout = int((nt * np.asarray(own)).sum())
-            need = 4 * (sum(a.size for a in parts) + ((R * O if own is None else nout) if prior is None else 3 * cap + 2 * N))
+            nrow = 0
+            if shells is not None:
+                parts.append(shells[0])
+                nrow = int(((nt + 1) * np.asarray(own)).sum()) * shells[1]      # float64, on an even word after the blocks
+            need = 4 * (sum(a.size for a in parts) + ((R * O if own is None else nout) if prior is None else 3 * cap + 2 * N)
+                        + (1 + 2 * nrow if nrow else 0))
             t0 = time.time()
             buf = self._segment(need, k)
             o = 0
@@ -322,6 +330,8 @@ class _Server:
                 req["prior"] = [float(prior[2]), cap]
             if own is not None:
                 req["own"], req["own_out"] = [int(v) for v in own], nout
+            if nrow:
+                req["shells"], req["rows_out"] = int(shells[1]), nrow
             if k is not None:
                 req["staged"] = 1
                 if self.drop:
@@ -351,6 +361,11 @@ class _Server:
             if own is not None:
                 cut = np.cumsum(nt * np.asarray(own))[:-1]
                 out = [b.reshape(t_, -1) for b, t_ in zip(np.split(buf[o:o + nout].copy(), cut), nt)]
+                if nrow:
+                    at = (o + nout + 1) & ~1
+                    cut = np.cumsum((nt + 1) * np.asarray(own) * shells[1])[:-1]
+                    out = (out, [b.reshape(n_, t_ + 1, -1) for b, n_, t_ in
+                                 zip(np.split(buf[at:at + 2 * nrow].view(np.float64).copy(), cut), own, nt)])
             elif prior is None:
                 out = buf[o:o + R * O].reshape(R, O).copy()
             elif int(ans[1]) < 0:
@@ -425,6 +440,48 @@ class _Server:
             if ans[:1] not in (["ok"], ["no"]):
                 raise RuntimeError("device server died, rc=%s" % self.p.poll())
         return out
+
+
+    def _alone(self, req, need, fill):
+        """One request outside the staged hand-over, in a segment of its own kind: waits for the staged replies before
+        it, holds the lock until its own is read. fill(mem) writes the request; returns the segment's memory."""
+        from multiprocessing import resource_tracker, shared_memory
+        with self.turn:
+            while self.got != self.sent:
+                self.turn.wait()
+        shm = getattr(self, "sshm", None)
+        if shm is None or shm.size < need:
+            if shm is not None:
+                req["drop"] = [shm.name]
+                shm.close()
+            shm = self.sshm = shared_memory.SharedMemory(create=True, size=need)
+            resource_tracker.unregister(shm._name, "shared_memory")
+        fill(shm.buf)
+        self.p.stdin.write(json.dumps(dict(req, shm=shm.name, staged=1), separators=(",", ":")) + "\n")
+        self.p.stdin.flush()
+        if self.p.stdout.readline().split()[:1] != ["ok"]:
+            raise RuntimeError("device server died, rc=%s" % self.p.poll())
+        return shm.buf
+
+    def splat(self, arrays, r, pf, cap, icap):
+        """A batch of the back-projection into this chip's resident volume (device_server "splat"): arrays as
+        splat.Host.batch takes them (eul, wimg, cnt, timg, tw, rows), cap / icap the planes and images a chip holds
+        at once."""
+        from tt_relion import splat
+        dims = (len(arrays[0]), len(arrays[3]), len(arrays[5]), r)
+
+        def fill(mem):
+            for v, a in zip(splat.views(mem, *dims), arrays):
+                v[:] = a
+
+        with self.lock:
+            self._alone({"op": "splat", "dims": [*dims, pf, cap, icap]}, 4 * splat.words(*dims), fill)
+
+    def splat_read(self, shape, init):
+        """This chip's back-projection volume, float64 [Z, Y, X, 3] in RELION's layout; the chip starts again from zero."""
+        with self.lock:
+            mem = self._alone({"op": "splat_read", "dims": [*shape, *init]}, 8 * 3 * int(np.prod(shape)), lambda mem: None)
+            return np.ndarray((*shape, 3), np.float64, mem).copy()
 
 
 class _NotHeld(Exception):
@@ -595,6 +652,35 @@ def _done(s):
         _free.put(s)
 
 
+_SPLAT_BATCH = int(os.environ.get("TT_RELION_SPLAT_CHIP_BATCH", "2048"))         # planes a chip takes in one batch (splat.nplanes), and half as many images
+
+
+def splat_batch(eul, wimg, cnt, timg, tw, rows, O, K, n, r, pf):
+    """The back-projection of O orientations with K terms over n images on a chip of this rank (whichever is free;
+    every chip keeps a volume of its own). The first six are buffers of 32-bit words, splat.fields(O, K, n, r):
+    RELION's matrices, each orientation's weight image and term count, each term's shifted image and weight (<= 1),
+    then the images (row y + r, pixel x, two words). At most TT_RELION_SPLAT_CHIP_BATCH planes (splat.nplanes) and
+    half as many images."""
+    from tt_relion import splat
+    arrays = [np.frombuffer(b, dtype, int(np.prod(shape))).reshape(shape) for b, (_, dtype, shape) in zip((eul, wimg, cnt, timg, tw, rows), splat.fields(O, K, n, r))]
+    s = _server()
+    try:
+        s.splat(arrays, r, int(pf), _SPLAT_BATCH, _SPLAT_BATCH // 2)
+        s.splats = True
+    finally:
+        _done(s)
+
+
+def splat_volume(out_mv, Z, Y, X, init_z, init_y):
+    """Adds the volumes of this rank's chips to out, float64 [Z, Y, X, 3] (voxel (x, y, z) at [z - init_z, y - init_y,
+    x]; real, imag, weight). The chips start again from zero."""
+    out = np.frombuffer(out_mv, np.float64, Z * Y * X * 3).reshape(Z, Y, X, 3)
+    for s in _srv:
+        if getattr(s, "splats", False):
+            out += s.splat_read((Z, Y, X), (init_z, init_y))
+            s.splats = False
+
+
 def _matmul(lhs, rhs, lhs_key=None, sum0=False):
     """On whichever of this rank's chips is idle."""
     s = _server(own=True)
@@ -713,10 +799,11 @@ def _eul_hex(eul):
     return hx
 
 
-def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared, prior=None, own=None):
+def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared, prior=None, own=None, shells=None):
     """diff2 [R, O] from the resident chip op, row r = particle pn[r] at (tx[r], ty[r]). shared: the orientation set
     is the iteration's (a global coarse pass), so the chip keeps its projections; otherwise it is this call's own and
-    is used once."""
+    is used once. shells = (ires [P], S) with own: -> (blocks, rows by shell or None); None when a pixel outside every
+    shell carries weight (the shell rows would not add up to d2)."""
     import hashlib
     mdlX, mdlY, mdlZ = geom[:3]
     model = [hashlib.sha256(repr(_model_key(mdl_mv)).encode()).hexdigest(), *geom, mdlX * mdlY * mdlZ]
@@ -725,21 +812,26 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
     if keep is not None:
         x, y = x[keep], y[keep]
         img_r, img_i, corr = (np.asarray(a).reshape(-1, a.shape[-1])[:, keep] for a in (img_r, img_i, corr))
+    rows = shells is not None
+    if rows:
+        ires = shells[0] if keep is None else shells[0][keep]
+        shells = None if np.asarray(corr)[:, ires < 0].any() else (f32(ires), shells[1])
     args = (mdl_mv, model, eul, x, y, f32(img_r), f32(img_i), f32(corr) * 0.5, f32(tx), f32(ty), f32(pn),
             "%s.%s.%d.%s.%d" % (model[0], _eul_hex(eul), x.size,
                                 hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16], geom[5]) if shared else None,
-            None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP), own)
+            None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP), own) + ((shells,) if shells is not None else ())
+    wrap = (lambda got: (got, None)) if rows and shells is None else (lambda got: got)
     s = _server()
     try:
         if getattr(s, "guest", False):
             try:
                 if s.model_key != model[0]:
                     raise _NotHeld
-                return s.d2(*args)
+                return wrap(s.d2(*args))
             except _NotHeld:        # the model changed since the chip was picked: one of the rank's own
                 _done(s)
                 s = _server(own=True)
-        return s.d2(*args)
+        return wrap(s.d2(*args))
     finally:
         _done(s)
 
@@ -1001,7 +1093,12 @@ def diff2_fine(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv,
         tx, ty = (np.frombuffer(mv, dtype=np.float32)[trans] for mv in (tx_mv, ty_mv))
         out = np.frombuffer(out_mv, dtype=np.float32)
         if _BATCH > 1:              # [T, O], this thread's rows of the batch result
-            acc = _collect(mdl_mv, eul_mv, tx, ty, re_mv, im_mv, corr_mv, geom, orientation_num)
+            grid = _fine_grid.get((image_size, imgX, imgY)) if _WAVG_FUSED and _OWN_DIRECT else None
+            acc = _collect(mdl_mv, eul_mv, tx, ty, re_mv, im_mv, corr_mv, geom, orientation_num, shells=grid)
+            if grid is not None:
+                item, acc = acc, acc["out"]
+                if item["rows"] is not None:
+                    _keep_fine([item])
             _book("F_s", time.time() - t0)
             out += acc[trans_idx, rot_idx.astype(np.intp)] + np.float32(sum_init)
         else:
@@ -1035,8 +1132,10 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
     the shell sums of the three per-pixel outputs, so that is what the chip returns (Resident.wavg_shells), and they
     are handed back in RELION's per-pixel arrays: a shell's sum sits on the shell's first pixel, the float32 rounding
     of it on the second, zero on the rest, so RELION's own fold over the pixels of a shell reads the float64 sum.
-    False (RELION runs its kernel) when off, when no chip of the rank holds the model, or on any failure."""
-    if not _WAVG or 2 * (shells - 1) < _WAVG or _BACKEND in ("nullbase", "null"):
+    False (RELION runs its kernel) when off, when no chip of the rank holds the model, or on any failure.
+    With TT_RELION_WAVG_FUSED the sums come from the shell rows of the particle's fine pass and no chip is asked."""
+    on, fused = (bool(n) and 2 * (shells - 1) >= n for n in (_WAVG, _WAVG_FUSED))
+    if not (on or fused) or _BACKEND in ("nullbase", "null"):
         return False
     try:
         import hashlib
@@ -1051,7 +1150,8 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
             for a in outs:
                 a[:] = 0
             return True
-        t = np.flatnonzero(w[o].any(0))
+        if fused:
+            _fine_grid.setdefault((P, imgX, imgY), (ires.copy(), shells))
         f32 = np.float32
         key = (P, shells, imgX, imgY, maxR, hash(ires.tobytes()))
         with _lock:
@@ -1071,9 +1171,25 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
                 _wavg_grid[key] = grid
         x, y, iresf, first, second = grid
         g = np.frombuffer(ctf_mv, dtype=f32) if refs_ctf else np.full(P, part_scale, f32)
+        eul = np.frombuffer(eul_mv, dtype=f32).reshape(O, 9)
+        got = None
+        if fused:
+            with _lock:
+                fine = _fine_kept.pop(eul.tobytes(), None)
+            why = []
+            got = fine and _wavg_fused(fine, w, g, ires, shells, np.frombuffer(re_mv, dtype=f32), np.frombuffer(im_mv, dtype=f32),
+                                       np.frombuffer(tx_mv, dtype=f32), np.frombuffer(ty_mv, dtype=f32), why,
+                                       ref0=_origin_voxel(mdl_mv, mdlX, mdlY, mdlInitY, mdlInitZ))
+            k = "wavg_fused" if got is not None else "wavg_unfused_" + (why[0] if why else "nofine")
+            _stats[k] = n = _stats.get(k, 0) + 1
+            if n & (n - 1) == 0:
+                print("tt_relion.relion: wavg pid %d %s" % (os.getpid(), {k: v for k, v in _stats.items() if k.startswith("wavg")}), flush=True)
+        if got is None and not on:
+            return False
+        t = np.flatnonzero(w[o].any(0))
         mkey = hashlib.sha256(repr(_model_key(mdl_mv)).encode()).hexdigest()
-        got = _wavg_join((mkey, maxR2_padded) + key, x, y, iresf, shells,
-                         (np.frombuffer(eul_mv, dtype=f32).reshape(O, 9)[o], np.frombuffer(re_mv, dtype=f32),
+        got = got if got is not None else _wavg_join((mkey, maxR2_padded) + key, x, y, iresf, shells,
+                         (eul[o], np.frombuffer(re_mv, dtype=f32),
                           np.frombuffer(im_mv, dtype=f32), g, np.frombuffer(tx_mv, dtype=f32)[t],
                           np.frombuffer(ty_mv, dtype=f32)[t], w[o][:, t]))
         if got is None:
@@ -1099,6 +1215,84 @@ def wavg_shells(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, w_mv, ctf_mv, ires_m
         return False
 
 
+def _origin_voxel(mdl_mv, mdlX, mdlY, mdlInitY, mdlInitZ):
+    """The reference at the Fourier origin: every projection's value at the pixel x = y = 0, whatever the
+    orientation (the trilinear weights of the other seven voxels are 0 there)."""
+    i = 2 * ((-mdlInitZ * mdlY - mdlInitY) * mdlX)
+    v = np.frombuffer(mdl_mv, dtype=np.float32, count=2, offset=4 * i)
+    return complex(float(v[0]), float(v[1]))
+
+
+def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None, ref0=None):
+    """A particle's wavg shell sums (parts, XA, AA), float64 [3, shells], from the shell rows of its own fine pass
+    (fine: its _collect item), or None when that pass does not carry them.
+
+    The fine pass scored X = Fimg / g with the weight c = Minvsigma2 g^2 / 2 per pixel, so a row is
+    Minvsigma2 / 2 times RELION's wavg term |g ref - S_t Fimg|^2 summed over a shell, and Minvsigma2 is one number a
+    shell. It carries them when: every weighted (orientation, translation) was scored there at the same translation;
+    its image is this one over g; every pixel of a shell has c > 0 where |g| > 1e-8 and c = 0 where not (there the
+    term is |Fimg|^2, added here); and c / g^2 is one number over a shell to 1e-5.
+
+    The origin pixel is the exception to c > 0: RELION scores with Minvsigma2 = 0 there and puts the shell's value
+    back for these sums (storeWeightedSums). Its term is the same for every orientation and translation, |g ref0 - Fimg|^2 with
+    ref0 the model's origin voxel, and is added here."""
+    from tt_relion.resident import Resident
+    rows, c = fine["rows"], fine["w"].astype(np.float64)
+    t = np.flatnonzero(w.any(0))
+    where = {k: j for j, k in enumerate(zip(fine["tx"].tolist(), fine["ty"].tolist()))}
+    at = [where.get(k) for k in zip(tx[t].tolist(), ty[t].tolist())]    # the fine pass's row of each weighted translation
+    if None in at:
+        why is None or why.append("trans")
+        return None
+    sh = ires > -1
+    live = sh & (np.abs(g) > 1e-8)
+    origin = bool(live[0] and c[0] == 0 and ref0 is not None)       # pixel 0 is x = y = 0
+    if origin:
+        live = live.copy()
+        live[0] = False
+    if (c[live] <= 0).any() or c[sh & ~live].any():
+        why is None or why.append("ctf")
+        return None
+    gl, il = g[live].astype(np.float64), ires[live]
+    if np.abs(fine["ir"][live] * gl - re[live]).max() > 1e-5 * np.abs(re[live]).max() or \
+            np.abs(fine["ii"][live] * gl - im[live]).max() > 1e-5 * np.abs(im[live]).max():
+        why is None or why.append("image")
+        return None
+    q = c[live] / (2 * gl * gl)                 # Minvsigma2 / 2 of the pixel's shell: what its row carries
+    n = np.bincount(il, minlength=shells)
+    half = np.where(n > 0, np.bincount(il, q, shells) / np.maximum(n, 1), 1)
+    if (np.abs(q - half[il]) > 1e-5 * half[il]).any():
+        why is None or why.append("minv")
+        return None
+    wf = np.zeros((w.shape[0], len(fine["tx"])))
+    np.add.at(wf, (slice(None), at), w[:, t])
+    x2 = re.astype(np.float64) ** 2 + im.astype(np.float64) ** 2
+    dead = sh & ~live
+    parts, _, AA = Resident.wavg_rows(rows, wf, half, 0)
+    if origin:
+        dead[0] = False
+        a0 = float(g[0]) * ref0
+        parts[ires[0]] += abs(a0 - complex(float(re[0]), float(im[0]))) ** 2 * w.sum()
+        AA[ires[0]] += abs(a0) ** 2 * w.sum()
+    parts += np.bincount(ires[dead], x2[dead], shells) * w.sum()
+    return parts, (AA + np.bincount(ires[sh], x2[sh], shells) * w.sum() - parts) / 2, AA
+
+
+# TT_RELION_WAVG_FUSED=<n>: at image sizes of at least n the fine pass returns its sums by resolution shell as well
+# (TT_RELION_OWN_DIRECT only) and the wavg sums are made from them on the host: no wavg request, no second projection.
+# A particle whose fine pass does not carry them (_wavg_fused) goes the TT_RELION_WAVG way, or to RELION's kernel.
+_WAVG_FUSED = int(os.environ.get("TT_RELION_WAVG_FUSED", "") or 0)
+_fine_grid = {}      # (image_size, imgX, imgY) -> (ires [P], shells), from the first wavg call on that grid
+_fine_kept = {}      # a particle's orientation set (bytes) -> its fine pass's item, until its wavg takes it
+
+
+def _keep_fine(items):
+    """Keeps fine-pass items (eul, tx, ty, ir, ii, w, rows) for their particles' wavg, which finds them by orientations."""
+    with _lock:
+        for item in items:
+            _fine_kept[item["eul"].tobytes()] = item
+        while len(_fine_kept) > 1024:
+            del _fine_kept[next(iter(_fine_kept))]
 _wavg_grid = {}
 _WAVG_BATCH = int(os.environ.get("TT_RELION_WAVG_BATCH", "32"))            # particles that close a chip wavg request
 _WAVG_WAIT = float(os.environ.get("TT_RELION_WAVG_WAIT_MS", "100")) / 1e3   # or this long after its first particle
@@ -1190,7 +1384,7 @@ def _shared_refs(t, mdl_mv, eul, x, y, geom, keep=True):
 
 def diff2_coarse_batch(mdl, eul, tx, ty, pn, img_r, img_i, corr,
                        mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded,
-                       padding_factor, imgX, imgY, shared=True, prior=None, own=None):
+                       padding_factor, imgX, imgY, shared=True, prior=None, own=None, shells=None):
     """diff2 for N particles over one orientation set: float32 [R, O], one row per (particle, translation).
 
     prior = (lo [O], lt [R], window), -log of RELION's orientation and offset priors: the candidate form instead,
@@ -1200,7 +1394,8 @@ def diff2_coarse_batch(mdl, eul, tx, ty, pn, img_r, img_i, corr,
     batch. A batch of particles with their own orientations passes the union of them and shared=False.
 
     own = [on_1 .. on_N] (resident chip op only): eul is the particles' own sets one after the other, and the result
-    is the list of float32 [T_i, on_i] blocks, each particle scored on its own set alone.
+    is the list of float32 [T_i, on_i] blocks, each particle scored on its own set alone. shells = (ires [P], S)
+    with own: (blocks, rows), the sums by resolution shell as well (_Server.d2), rows None when they cannot be had.
 
     img_r/img_i/corr are [N, image_size]; tx, ty and pn are [R]: row r is particle pn[r] at its own offset
     (tx[r], ty[r]), so particles may bring different numbers of translations. eul is [O, 9]. The cross term is
@@ -1220,7 +1415,7 @@ def diff2_coarse_batch(mdl, eul, tx, ty, pn, img_r, img_i, corr,
         args = (mdl, eul.numpy(), x.numpy(), y.numpy(), img_r, img_i, corr, tx, ty, pn,
                 (mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR2_padded, padding_factor))
         if own is not None:
-            return _resident_d2(*args, shared=False, own=own)
+            return _resident_d2(*args, shared=False, own=own, shells=shells)
         got = _resident_d2(*args, shared=shared, prior=prior)
         if got is None:                         # more candidates than the segment holds: the dense matrix, cut here
             got = _window(_resident_d2(*args, shared=shared), prior[0], prior[1], pn, len(img_r), prior[2])
@@ -1498,22 +1693,25 @@ def _batch_line():
           file=sys.stderr, flush=True)
 
 
-def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientation_num, prior=None):
+def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientation_num, prior=None, shells=None):
     """Queue this particle with its group. One waiter at a time collects a batch; it hands the lead on when it
     cuts the batch, so batches run side by side on a rank's chips and the queue fills behind a busy chip.
 
     prior = (lo [O], lt [T], window): the candidate form. The particle then gets (orientation int32, translation
-    int32, delta float32, best) for its samples within window of its best instead of its [T, O] rows."""
+    int32, delta float32, best) for its samples within window of its best instead of its [T, O] rows.
+
+    shells = (ires [P], S), the pixel grid's resolution shells: the particle gets its item back, "out" as above and
+    "rows" float64 [O, T + 1, S], the same sums by shell (None when its batch could not have them)."""
     _stand_back()
     eul, lo, eh = _orient(eul_mv, orientation_num, None if prior is None else prior[0])
-    key = (_model_key(mdl_mv), geom, None if prior is None else float(prior[2]))
+    key = (_model_key(mdl_mv), geom, None if prior is None else float(prior[2]), shells is not None)
     lt = None if prior is None else np.array(prior[1], np.float32)
     item = {"eul": eul, "eh": eh, "lo": lo, "lt": lt,
             "tx": np.frombuffer(tx_mv, dtype=np.float32).copy(),
             "ty": np.frombuffer(ty_mv, dtype=np.float32).copy(),
             "ir": np.frombuffer(re_mv, dtype=np.float32).copy(),
             "ii": np.frombuffer(im_mv, dtype=np.float32).copy(),
-            "w": np.frombuffer(corr_mv, dtype=np.float32).copy(), "out": None, "err": None, "cut": False,
+            "w": np.frombuffer(corr_mv, dtype=np.float32).copy(), "out": None, "rows": None, "err": None, "cut": False,
             "cv": threading.Condition(_glock), "leads": False, "t_in": time.time()}
     with _glock:
         g = _groups.setdefault(key, {"q": [], "led": False})
@@ -1589,7 +1787,12 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                                              np.repeat(np.arange(len(batch)), [b["tx"].size for b in batch]),
                                              st("ir"), st("ii"), st("w"), *geom, shared=same,
                                              prior=(batch[0]["lo"], cat("lt"), prior[2]) if cand else None,
-                                             own=[len(b["eul"]) for b in batch] if own else None)
+                                             own=[len(b["eul"]) for b in batch] if own else None,
+                                             **({"shells": shells} if own and shells is not None else {}))
+                    if own and shells is not None:
+                        res, rows = res
+                        for b, r in zip(batch, rows or ()):
+                            b["rows"] = r
                     t_back = time.time()
                     r0 = o = 0
                     for i, b in enumerate(batch):
@@ -1637,7 +1840,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
     _be_nice()
     if item["err"] is not None:
         raise item["err"]
-    return item["out"]
+    return item["out"] if shells is None else item
 
 
 # TT_RELION_NATIVE (default 1): the hand-out runs in tt_bridge.cpp. RELION's --j threads queue their calls there and
@@ -1701,10 +1904,17 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
         lt = None if window is None else f32(lt_mv)
         cand = window is not None and same
         own = _use_own(batch, same)
-        res = diff2_coarse_batch(mdl_mv, eul, tx, ty, np.repeat(np.arange(n), tn),
-                                 *(f32(mv).reshape(n, -1) for mv in (ir_mv, ii_mv, w_mv)), *geom, shared=same,
+        ir, ii, w = (f32(mv).reshape(n, -1) for mv in (ir_mv, ii_mv, w_mv))
+        # a batch of fine calls on their own sets: the shell rows for the particles' wavg come with it (_wavg_fused)
+        grid = _fine_grid.get((ir.shape[1], geom[8], geom[9])) if _WAVG_FUSED and _OWN_DIRECT and own and fine == n else None
+        res = diff2_coarse_batch(mdl_mv, eul, tx, ty, np.repeat(np.arange(n), tn), ir, ii, w, *geom, shared=same,
                                  prior=(lo, lt, window) if cand else None,
-                                 own=[int(v) for v in on] if own else None)
+                                 own=[int(v) for v in on] if own else None, **({"shells": grid} if grid is not None else {}))
+        if grid is not None:
+            res, rows = res
+            _keep_fine([{"eul": b["eul"], "tx": b["tx"].copy(), "ty": ty[c:d].copy(), "ir": ir[i].copy(), "ii": ii[i].copy(),
+                         "w": w[i].copy(), "rows": r}
+                        for i, (b, r, c, d) in enumerate(zip(batch, rows or (), cuts_t, cuts_t[1:]))])
         t_back = time.time()
         if not cand:
             if own:

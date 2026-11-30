@@ -1,0 +1,28 @@
+Fused chip wavg (TT_RELION_WAVG_FUSED=252) on 32 chips, it026, all 105,247 particles.
+rlx-full3's window 2026-11-30 13:19Z-13:29Z, tree d9da0896, binary relion-xs, 9 ranks K=4, --j 288,
+TT_RELION_WAVG=252 NATIVE=1 TRIM=1. Order fa (off), f1 / f2 (on), fb (off).
+
+arm   fused  E (log)  E span (chip log)  busy_share  chip ms/particle-pass busy / wall  AICLK min  under 1200  load1 median
+fa    off    142 s    136.5 s            0.556       11.56 / 20.78                     1337       0 of 4224   72.6
+f1    252    130 s    126.6 s            0.701       13.53 / 19.30                     1343       0 of 3840   81.1
+f2    252    133 s    127.1 s            0.696       13.48 / 19.37                     1343       0 of 3904   91.8
+fb    off    134 s    135.3 s            0.556       11.48 / 20.63                     1343       0 of 4256   68.7
+
+On / off: E 131.5 / 138 s (0.95x); E span 126.9 / 135.9 s (0.93x). Both pairs agree on the span
+(-9.9 s, -8.2 s); by the log's E the second pair is 133 vs 134. storeWeightedSums on a follower
+14,248 -> 4,705 ms (oneParticle 38,178 -> 35,227 ms). Chips go from 0.556 to 0.70 busy: the
+request moved into the d2 pass, so the chips now carry the wavg and the host gives it back.
+
+Pose rows (star_cmp against fa, 105,247 rows):
+  fa vs f1: Rot 5 / Tilt 5 / Psi 5 (max 0.234 deg), OriginX 3 / Y 1 (max 0.325 A), NrSignificant 0,
+            MaxValueProb 56,847 (max abs 0.00097), LogLikeli 69 (max 0.1)
+  fa vs f2: same 5 / 5 / 5 / 3 / 1 rows, MaxValueProb 56,798
+  fa vs fb: 0 in every column (off / off is bit-equal)
+Half-set model files (numbers that differ, of 202k): fb 33 / 34 (max rel 9.8e-06), f1 52,867 / 52,358,
+almost all in data_model_pdf_orient (196,608 directions): rel L2 1.81e-05 / 1.81e-05, max abs 1.65e-08
+against entries up to 7.5e-03, sums equal to 1e-6. Spectra (model_class_1) max rel 7.8e-05.
+Half maps not kept by the window script; 8-chip lt ABBA (same code) half maps 1-c <= 1.81e-12.
+
+8-chip ABBA on tree 11f9c9ff (chips 16-23, 3 ranks, relion-xp, it026, 12:06Z-12:24Z):
+  lt0 off 66.1 s, lt1 on 54.8 s, lt3 on 52.6 s, lt2 off 65.0 s (0.82x); busy share 0.60 -> 0.87-0.89;
+  pose rows vs lt0: on 1 / 1 / 2 of 13,156 (max 0.234 deg), off 0; AICLK min 1343, 0 under 1200.
