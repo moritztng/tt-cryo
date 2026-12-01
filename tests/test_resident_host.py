@@ -199,6 +199,39 @@ def test_candidates_are_the_window_of_each_particle():
         assert np.array_equal(rr, want_r) and np.array_equal(oo, want_o) and np.array_equal(best, b)
         assert np.abs(dl - (E - b[pn][:, None])[want_r, want_o]).max() < 1e-4
 
+    # Small-chunk direct read: when rows * O <= 2 * ncores * 4096, _candidates skips cand_compact and filters D directly.
+    dev = types.SimpleNamespace(compute_with_storage_grid_size=lambda: types.SimpleNamespace(x=12, y=10))
+    r_small = Resident(dev)
+    r_small.c = {}
+    calls[0] = 0
+
+    def track_compact(D, thr, rows, cols, sub=None):
+        calls[0] += 1
+        return compact(D, thr, rows, cols)
+    rs.cand_compact = track_compact
+    N = 12
+    pn = np.repeat(np.arange(N), 21)
+    dr, sel, nb, rows = r_small._layout(pn, N)
+    plt = rng.uniform(0, 6, len(pn))
+    chunks, kept, rmin, o0 = [], [], [], 0
+    for O, Op in ((4096, 4096), (512, 512)):
+        half = (rng.gamma(2.0, 30.0, (len(pn), O)) + 500).astype(np.float32)
+        D = np.zeros((rows, Op), np.float32)
+        D[dr, :O] = half
+        D[:, O:] = 1e30
+        kept.append((D, o0, O))
+        chunks.append(half)
+        rmin.append(half.min(1).astype(np.float64))
+        o0 += O
+    rr, oo, dl, best = r_small._candidates(kept, np.min(rmin, 0), plt, 40.0, dr, pn, N, rows)
+    assert calls[0] == 1  # only the 4096-wide chunk ran cand_compact; 512-wide chunk read directly
+    E = 2.0 * np.concatenate(chunks, 1).astype(np.float64) + plt[:, None]
+    b = np.full(N, np.inf)
+    np.minimum.at(b, pn, E.min(1))
+    want_r, want_o = np.nonzero(E - b[pn][:, None] < 40.0)
+    assert np.array_equal(rr, want_r) and np.array_equal(oo, want_o) and np.array_equal(best, b)
+    assert np.abs(dl - (E - b[pn][:, None])[want_r, want_o]).max() < 1e-4
+
 
 def test_own_form_scores_each_particle_on_its_own_set():
     """d2_own on stand-in chip pieces (float64 products, one 'digit'): every particle's block is the direct sum
