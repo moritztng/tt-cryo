@@ -49,22 +49,6 @@ void kernel_main() {
     const uint32_t NG = NA ? get_arg_val<uint32_t>(4) : 0;
     const uint32_t GS = get_arg_val<uint32_t>(5);                          // pages from one group to the next in a chunk
     const uint32_t TL = NA ? get_arg_val<uint32_t>(6) : 0;                 // translations per group in the tensor, or 0
-    const auto images = [&](uint32_t g, uint32_t a0) {
-        const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
-        cb_reserve_back(cb_a, NA);
-        const uint32_t ap = get_write_ptr(cb_a);
-        if (TL) {
-            if (g == 0) noc_async_read_page(a0 + 2 * NG * TL, s_img, ap);
-            for (uint32_t t = 0; 2 * t + 1 < NA; ++t) {
-                noc_async_read_page(a0 + g * TL + t, s_img, ap + (2 * t + 1) * PAGE);
-                noc_async_read_page(a0 + (NG + g) * TL + t, s_img, ap + (2 * t + 2) * PAGE);
-            }
-        } else {
-            for (uint32_t j = (g ? 1 : 0); j < NA; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_a, NA);
-    };
 
     const uint32_t stg_l1 = get_write_ptr(cb_stage);
     const uint32_t* stg_p = reinterpret_cast<const uint32_t*>(stg_l1);
@@ -76,6 +60,32 @@ void kernel_main() {
     uint32_t seq = 0;
     // per pixel: 0 = normal, 1 = Friedel-flipped, 2 = outside the radius (L1 scratch CB, not the small RISC-V stack)
     uint8_t* flag = reinterpret_cast<uint8_t*>(get_write_ptr(cb_flag));
+
+    const auto images = [&](uint32_t g, uint32_t a0) {
+        const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
+        cb_reserve_back(cb_a, NA);
+        const uint32_t ap = get_write_ptr(cb_a);
+        mbox[0] = ap;
+        mbox[1] = a0;
+        asm volatile("" ::: "memory");
+        *sem_go = ++seq;
+        if (TL) {
+            const uint32_t half = (NA >> 1) >> 1;
+            if (g == 0) noc_async_read_page(a0 + 2 * NG * TL, s_img, ap);
+            for (uint32_t t = 0; t < half; ++t) {
+                noc_async_read_page(a0 + g * TL + t, s_img, ap + (2 * t + 1) * PAGE);
+                noc_async_read_page(a0 + (NG + g) * TL + t, s_img, ap + (2 * t + 2) * PAGE);
+            }
+        } else {
+            const uint32_t j0 = g ? 1 : 0;
+            const uint32_t mid = j0 + ((NA - j0) >> 1);
+            for (uint32_t j = j0; j < mid; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
+        }
+        noc_async_read_barrier();
+        while (*sem_done != seq) {}
+        asm volatile("" ::: "memory");
+        cb_push_back(cb_a, NA);
+    };
 
     for (uint32_t o = o0; o < o0 + no; ++o) {
         noc_async_read_page(o, s_rot, rot_l1);
