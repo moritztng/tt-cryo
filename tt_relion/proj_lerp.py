@@ -106,6 +106,8 @@ PROJ_OB = int(os.environ.get("TT_RELION_PROJ_OB", "12"))
 PROJ_OB_PIPE = int(os.environ.get("TT_RELION_PROJ_OB_PIPE", "1"))
 PROJ_OB_SHELLS = int(os.environ.get("TT_RELION_PROJ_OB_SHELLS", "1"))
 PROJ_OB_G2 = int(os.environ.get("TT_RELION_PROJ_OB_G2", "4"))
+PROJ_OB_G3 = int(os.environ.get("TT_RELION_PROJ_OB_G3", "2"))
+PROJ_OB_T11 = int(os.environ.get("TT_RELION_PROJ_OB_T11", "4"))
 PROJ_OB_MIN_W1 = int(os.environ.get("TT_RELION_PROJ_OB_MIN_W1", "2"))
 T_MAX = 16      # translations per particle in one group of image pages
 G_MAX = 3       # page groups one program takes: an orientation is projected once for G_MAX T_MAX translations
@@ -249,17 +251,23 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
 
     # Choose orientation-group size OB (same-particle reuse of cb_xy + cb_a per chunk) within L1 budget.
     cb_a_depth = NG * NA
-    if T and part_counts is not None and not AHEAD and (not shells or PROJ_OB_SHELLS) and PROJ_OB > 1 and NG <= 2 and w1 >= PROJ_OB_MIN_W1:
+    if T and part_counts is not None and not AHEAD and (not shells or PROJ_OB_SHELLS) and PROJ_OB > 1 and NG <= 3 and w1 >= PROJ_OB_MIN_W1:
         if NG == 1:
-            ob_cap = 12 if T <= 10 else 4
-        else:
+            ob_cap = 12 if T <= 10 else PROJ_OB_T11
+        elif NG == 2:
             ob_cap = PROJ_OB_G2 if w1 >= 4 else min(PROJ_OB_G2, 3)
+        else:
+            ob_cap = PROJ_OB_G3
         OB = min(PROJ_OB, ob_cap)
         # Keep total CB L1 under 1,420 KB (BH usable ~1,464 KB) for any T/NG/SP.
         fold_b = (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
         fixed_b = (80 + 2 * T + NG * NA + T) * _PAGE + fold_b + 1088
         while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
             OB -= 1
+        # Trade 1 OB slot when it unlocks double-buffered cb_a prefetch (e.g. NG=1, T=13: OB=9+pre vs OB=10).
+        if OB > 3 and fixed_b + (6 + NG * T) * OB * _PAGE + NG * NA * _PAGE > 1420 * 1024:
+            if fixed_b + (6 + NG * T) * (OB - 1) * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
+                OB -= 1
         if OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
             cb_a_depth = 2 * NG * NA
     else:
