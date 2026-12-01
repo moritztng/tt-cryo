@@ -99,8 +99,10 @@ def corner_table(pages, table, X, Y):
 
 
 ROT_DIR = kernel_dir("proj_rot")
-# 1: the SFPU makes the next chunk's coordinates before this chunk's lerps, so the reader's gather and the lerps overlap
-AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
+# 1: the SFPU makes the next chunk's coordinates before this chunk's lerps, so the reader's gather and the lerps overlap.
+# Default: 1 for direct mode (T > 0 and NC >= 4: 1.25x faster), 0 for non-direct (T == 0: global2 Lever 17 regressed T == 0).
+_AHEAD_ENV = os.environ.get("TT_RELION_PROJ_AHEAD", "")
+AHEAD = int(_AHEAD_ENV) if _AHEAD_ENV != "" else None
 T_MAX = 16      # translations per particle in one group of image pages
 G_MAX = 3       # page groups one program takes: an orientation is projected once for G_MAX T_MAX translations
 CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17
@@ -206,8 +208,9 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     for i in (CB_V, CB_F, CB_X, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_A, CB_GB, CB_ACC, CB_B):
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
+    ahead = AHEAD if AHEAD is not None else int(T > 0 and NC >= 4)
     compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
-                                    compile_time_args=[NC, AHEAD, int(T > 0)], runtime_args=rt, config=cfg)
+                                    compile_time_args=[NC, ahead, int(T > 0)], runtime_args=rt, config=cfg)
     sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
             ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0)]
     ttnn.generic_op([table, pix, rot] + imgs * (T > 0) + ([lane_map] if shells else []) + [out],

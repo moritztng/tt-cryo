@@ -15,9 +15,14 @@ namespace {
 inline int32_t f2i(uint32_t b) {
     const uint32_t a = b & 0x7fffffffu;
     if (a < 0x3f800000u) return 0;
-    const int32_t e = int32_t(a >> 23) - 127;
-    const int32_t m = int32_t((a & 0x7fffffu) | 0x800000u) >> (23 - e);
+    const uint32_t e = (a >> 23) - 127u;
+    const int32_t m = int32_t(((a & 0x7fffffu) | 0x800000u) >> (23u - e));
     return (b >> 31) ? -m : m;
+}
+inline int32_t f2u(uint32_t b) {
+    if (b < 0x3f800000u) return 0;
+    const uint32_t e = (b >> 23) - 127u;
+    return int32_t(((b & 0x7fffffu) | 0x800000u) >> (23u - e));
 }
 }  // namespace
 
@@ -47,7 +52,12 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* sem_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
     uint8_t* flag = reinterpret_cast<uint8_t*>(get_write_ptr(cb_flag));
+    const uint32_t* flag4 = reinterpret_cast<const uint32_t*>(flag);
     uint32_t seq = 0;
+    uint64_t bank_base[8];
+    for (uint32_t b = 0; b < 8; ++b) bank_base[b] = s_tab.get_noc_addr(b);
+    const bool fast_bank =
+        (s_tab.get_noc_addr(8) == bank_base[0] + BRICK) && (s_tab.get_noc_addr(15) == bank_base[7] + BRICK);
 
     const uint32_t* map = nullptr;
     if (FOLD == 2) {
@@ -81,46 +91,63 @@ void kernel_main() {
                     flag[k] = 2;
                     continue;
                 }
-                const uint32_t xb = in3[k];
-                flag[k] = ((xb >> 31) && (xb & 0x7fffffffu)) ? 1 : 0;
-                int32_t xi = f2i(in0[k]), yi = f2i(in1[k]) + IY, zi = f2i(in2[k]) + IZ;
-                xi = xi < 0 ? 0 : (xi > XS - 2 ? XS - 2 : xi);
-                yi = yi < 0 ? 0 : (yi > YS - 2 ? YS - 2 : yi);
-                zi = zi < 0 ? 0 : (zi > ZS - 2 ? ZS - 2 : zi);
-                noc_async_read(s_tab.get_noc_addr(uint32_t((zi * YS + yi) * XS + xi)), sp, BRICK);
+                flag[k] = (in3[k] > 0x80000000u) ? 1 : 0;
+                int32_t xi = f2u(in0[k]), yi = f2i(in1[k]) + IY, zi = f2i(in2[k]) + IZ;
+                if (xi > XS - 2) xi = XS - 2;
+                if (yi < 0) yi = 0; else if (yi > YS - 2) yi = YS - 2;
+                if (zi < 0) zi = 0; else if (zi > ZS - 2) zi = ZS - 2;
+                const uint32_t page = uint32_t((zi * YS + yi) * XS + xi);
+                const uint64_t addr = fast_bank ? (bank_base[page & 7u] + ((uint64_t)(page >> 3) << 6)) : s_tab.get_noc_addr(page);
+                noc_async_read(addr, sp, BRICK);
             }
             noc_async_read_barrier();
             asm volatile("" ::: "memory");
             uint32_t* v0 = reinterpret_cast<uint32_t*>(wr_v);
-            for (uint32_t k = 512; k < 1024; ++k) {
-                const uint8_t f = flag[k];
-                uint32_t* p = v0 + k;
-                if (f == 0) {
-                    const uint32_t* b = stg_p + (k << 4);
-                    uint32_t b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
-                    uint32_t b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7];
-                    *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
-                    *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7; p += 1024;
-                    b0 = b[8]; b1 = b[9]; b2 = b[10]; b3 = b[11];
-                    b4 = b[12]; b5 = b[13]; b6 = b[14]; b7 = b[15];
-                    *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
-                    *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7;
-                } else if (f == 1) {
-                    const uint32_t* b = stg_p + (k << 4);
-                    const uint32_t sgn = 0x80000000u;
-                    uint32_t b0 = b[0], b1 = b[1] ^ sgn, b2 = b[2], b3 = b[3] ^ sgn;
-                    uint32_t b4 = b[4], b5 = b[5] ^ sgn, b6 = b[6], b7 = b[7] ^ sgn;
-                    *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
-                    *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7; p += 1024;
-                    b0 = b[8]; b1 = b[9] ^ sgn; b2 = b[10]; b3 = b[11] ^ sgn;
-                    b4 = b[12]; b5 = b[13] ^ sgn; b6 = b[14]; b7 = b[15] ^ sgn;
-                    *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
-                    *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7;
+            constexpr uint32_t sgn = 0x80000000u;
+            for (uint32_t k = 512; k < 1024; k += 8) {
+                const uint32_t f4a = flag4[k >> 2], f4b = flag4[(k >> 2) + 1];
+                if (f4a == 0u && f4b == 0u) {
+                    const uint32_t* b0 = stg_p + (k << 4);
+                    uint32_t* p = v0 + k;
+                    for (uint32_t jj = 0; jj < 16; ++jj) {
+                        const uint32_t j = (jj + 8u) & 15u;
+                        uint32_t* pj = p + (j << 10);
+                        pj[0] = b0[j]; pj[1] = b0[j + 16]; pj[2] = b0[j + 32]; pj[3] = b0[j + 48];
+                        pj[4] = b0[j + 64]; pj[5] = b0[j + 80]; pj[6] = b0[j + 96]; pj[7] = b0[j + 112];
+                    }
+                } else if (f4a == 0x01010101u && f4b == 0x01010101u) {
+                    const uint32_t* b0 = stg_p + (k << 4);
+                    uint32_t* p = v0 + k;
+                    for (uint32_t jj = 0; jj < 16; jj += 2) {
+                        const uint32_t j = (jj + 8u) & 15u;
+                        uint32_t* pj = p + (j << 10);
+                        pj[0] = b0[j]; pj[1] = b0[j + 16]; pj[2] = b0[j + 32]; pj[3] = b0[j + 48];
+                        pj[4] = b0[j + 64]; pj[5] = b0[j + 80]; pj[6] = b0[j + 96]; pj[7] = b0[j + 112];
+                        pj[1024] = b0[j + 1] ^ sgn; pj[1025] = b0[j + 17] ^ sgn; pj[1026] = b0[j + 33] ^ sgn; pj[1027] = b0[j + 49] ^ sgn;
+                        pj[1028] = b0[j + 65] ^ sgn; pj[1029] = b0[j + 81] ^ sgn; pj[1030] = b0[j + 97] ^ sgn; pj[1031] = b0[j + 113] ^ sgn;
+                    }
+                } else if (f4a == 0x02020202u && f4b == 0x02020202u) {
+                    uint32_t* p = v0 + k;
+                    for (uint32_t j = 0; j < 16; ++j, p += 1024) {
+                        p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0;
+                        p[4] = 0; p[5] = 0; p[6] = 0; p[7] = 0;
+                    }
                 } else {
-                    *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024;
-                    *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024;
-                    *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024;
-                    *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0;
+                    for (uint32_t q = 0; q < 8; ++q) {
+                        const uint8_t f = flag[k + q];
+                        uint32_t* pq = v0 + k + q;
+                        if (f == 0) {
+                            const uint32_t* b = stg_p + ((k + q) << 4);
+                            for (uint32_t j = 0; j < 16; ++j, pq += 1024) *pq = b[j];
+                        } else if (f == 1) {
+                            const uint32_t* b = stg_p + ((k + q) << 4);
+                            for (uint32_t j = 0; j < 16; j += 2, pq += 2048) {
+                                *pq = b[j]; pq[1024] = b[j + 1] ^ sgn;
+                            }
+                        } else {
+                            for (uint32_t j = 0; j < 16; ++j, pq += 1024) *pq = 0;
+                        }
+                    }
                 }
             }
             asm volatile("" ::: "memory");
