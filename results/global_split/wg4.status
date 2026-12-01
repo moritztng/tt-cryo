@@ -49,7 +49,7 @@ estep 3: wall_s 2.7 particles 689 chip_ms/p 31.59 busy 26.19 idle 5.39 busy_shar
 iterations 0  E 0 s  M 0 s
 no TTB lines
 Traceback (most recent call last):
-  File "/home/ttuser/rlx-global/src/perf/rlx/ttsplit.py", line 29, in <module>
+  File "<work>/rlx-global/src/perf/rlx/ttsplit.py", line 29, in <module>
     cuts, act, last = [ev[0][0]], 0, ev[0][0]
 IndexError: list index out of range
 2026-11-29T00:58:38Z c04_1b skipped: stop load1 56.53
@@ -66,19 +66,19 @@ _rlnNrOfSignificantSamples differ 0 max 0
 c04_1                                    res 24.120000  dOri 9.691660 dOff 3.060702  corr h1 1.000000 (1-c 4.92e-13)  h2 1.000000 (1-c 5.94e-13)
 cmp it04 c04_0 c04_0b
 Traceback (most recent call last):
-  File "/home/ttuser/rlx-global/src/perf/rlx/star_cmp.py", line 19, in <module>
+  File "<work>/rlx-global/src/perf/rlx/star_cmp.py", line 19, in <module>
     cb, b = rows(sys.argv[2])
-  File "/home/ttuser/rlx-global/src/perf/rlx/star_cmp.py", line 12, in rows
+  File "<work>/rlx-global/src/perf/rlx/star_cmp.py", line 12, in rows
     lines = open(path).read().split("data_particles")[1].splitlines()
-FileNotFoundError: [Errno 2] No such file or directory: '/home/ttuser/rlx-global/runs/c04_0b/run_it004_data.star'
-FileNotFoundError: [Errno 2] No such file or directory: '/home/ttuser/rlx-global/runs/c04_0b/run_it004_half1_model.star'
+FileNotFoundError: [Errno 2] No such file or directory: '<work>/rlx-global/runs/c04_0b/run_it004_data.star'
+FileNotFoundError: [Errno 2] No such file or directory: '<work>/rlx-global/runs/c04_0b/run_it004_half1_model.star'
 cmp it04 c04_0 c04_1b
 Traceback (most recent call last):
-  File "/home/ttuser/rlx-global/src/perf/rlx/star_cmp.py", line 19, in <module>
+  File "<work>/rlx-global/src/perf/rlx/star_cmp.py", line 19, in <module>
     cb, b = rows(sys.argv[2])
-  File "/home/ttuser/rlx-global/src/perf/rlx/star_cmp.py", line 12, in rows
+  File "<work>/rlx-global/src/perf/rlx/star_cmp.py", line 12, in rows
     lines = open(path).read().split("data_particles")[1].splitlines()
-FileNotFoundError: [Errno 2] No such file or directory: '/home/ttuser/rlx-global/runs/c04_1b/run_it004_data.star'
-FileNotFoundError: [Errno 2] No such file or directory: '/home/ttuser/rlx-global/runs/c04_1b/run_it004_half1_model.star'
+FileNotFoundError: [Errno 2] No such file or directory: '<work>/rlx-global/runs/c04_1b/run_it004_data.star'
+FileNotFoundError: [Errno 2] No such file or directory: '<work>/rlx-global/runs/c04_1b/run_it004_half1_model.star'
 2026-11-29T00:58:43Z r04 skipped: stop load1 55.36
 2026-11-29T00:58:43Z wg4 done rec 4.0K 0 files load1 55.36
