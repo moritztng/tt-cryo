@@ -587,3 +587,48 @@ Pose rows (`star_cmp.py`, arm against arm, 105,247 particles):
 - it026 (fused wavg on): 1 of 105,247 rows differs (`g26_0` vs `g26_1`: Rot 0.176 deg, Tilt 0.152 deg, OriginY 0.325 A; 0 LogLikeli / SignificantSamples), inside D159.3 (`<= 1e-3`).
 
 All three levers ride `full14` (default on in `e5eb6e5b`), projecting roughly 100 to 115 s saved over full13's per-iteration rates (~1,810 to 1,850 s at 28 iterations). `g04_1b`'s inline `ttsplit.py` raised on one interleaved `TTB` line in `refine.log`; the table reads its cleaned log. Raw lines: `kpo_status.txt`.
+
+## Tenth full job, full14: 1,802 s (00:06Z to 00:36Z, 1 Dec)
+
+full13 plus rlx-global2's KPO levers (`c8c78b47`: `TT_RELION_K_FIT`, `TT_RELION_PAGE_HALF`, `TT_RELION_OVERLAP`, all
+default on) and rlx-iter2's levers 6 and 8 (`3f3c9f0d`: parallel follower close-out volume sum, parallel MlDataBundle
+reference copy and `AccBackprojector::initMdl` zeroFill), tree `e5eb6e5b`, build relion-xu, 9 ranks, K=4, `--j 288`,
+`TT_RELION_WAVG=252`, `TT_RELION_WAVG_FUSED=252`, `TT_RELION_NATIVE=1`, `TT_RELION_TRIM=1`. One mpirun, rc=0,
+30:02.13 = 1,802 s, 28 iterations, unbroken. Against full5 (3,787 s, 28 iterations) that is 0.476x; against full12
+(2,006 s, 28 iterations) 0.898x; against the 8x-A100 screen (1,022.5 s) RATIO_A100 0.567. Under the 2,000 s target.
+
+Host: load1 1.60 before the start, 464 GB available. Foreign CPU stayed between 0.0 and 1.8 cores across all 60 s
+samples during the job (quiet host by D170). load1 2.19 to 330.01. Lowest MemAvailable 141 GB, peak RSS sum 365 GB
+(37.2 GB per rank, 5.2 GB per chip server).
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -135.857; full map FSC worst shell 1.0000 against the GPU seeds'
+1.0000 (corr 0.999537, margin +0.0000, allowed -0.02), half maps 1.0000 (corr 0.996100 / 0.996099); join 0.494 /
+0.492. PASS. (The GPU seed reference maps were restored before running `fsc.py --floor` after disk pruning removed
+their prior copies.)
+
+AICLK: 1,624 rows over 32 chips at 1 Hz. All 32 are up from row 46 through row 1621 (1,576 rows, 50,432 samples):
+minimum 1331 MHz, median 1350 MHz, 0 samples under 1200 MHz. The 36 samples under 1200 in the status line are the
+two closing rows after `run_class001.mrc` was written.
+
+Optimiser file times (s):
+
+| phase | full5 | full12 | full13 | full14 |
+|---|---|---|---|---|
+| it001 | 235 | 45 | 46 | 45 |
+| it002 | 180 | 102 | 102 | 104 |
+| it003 | 55 | 27 | 31 | 33 |
+| it004-it013 | 770 | 299 | 312 | 315 |
+| it014-it017 | 421 | 275 | 280 | 188 |
+| it018 to the last one before 0.234 deg | 773 (seven) | 339 (six) | 434 (seven) | 308 (six) |
+| first 0.234 deg iteration starts at | 2,433 | 1,087 | 1,205 | 993 |
+| 0.234 deg iterations | 788 (three) | 583 (four: 108 / 199 / 139 / 137) | 548 (four: 93 / 196 / 135 / 125) | 543 (four: 78 / 202 / 132 / 131) |
+| final iteration | 566 | 329 | 284 | 267 |
+| wall | 3,787 | 2,006 | 2,043 | 1,802 |
+
+Every mark beats full12 and full13. `it014-it017` drops 280 -> 188 s (0.67x of full13, KPO on the kernel-bound
+global iterations); `it013` stepped to order 3 one iteration earlier (47 s, while `it004-it012` averaged 30 s each);
+`it018-it023` drops 339 -> 308 s; the first 0.234 deg iteration starts at 993 s (under 1,000 s for the first time);
+the final iteration drops 284 -> 267 s (levers 6 and 8 plus KPO). RELION's E-step timers sum to 1,320 s over 28
+iterations, M 10 s, outside E and M 472 s (full5: 2,832 / 17 / 938). Chips are busy 37,983 chip-s over a 1,731 s
+span (0.686). Raw lines: `full14_status.txt`.
+

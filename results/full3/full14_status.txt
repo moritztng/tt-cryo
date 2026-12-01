@@ -1,0 +1,111 @@
+2026-12-01T00:06:37Z tt-smi -glx_reset rc 0 load1 1.60
+2026-12-01T00:06:37Z full job full14: src.e5eb6e5b  relion-xu, 32 chips x4 per rank, ranks 9 --j 288, pool 12 batch 32 rows 1024 cand 40 digits 13 table turns 4, prep 1 oz_zig 1 sync_sleep 0.85 kcache 1 stage 1 own_form 1500, direct fold on proj_ahead 0, extra [TT_RELION_CHIP_TABLE=1 TT_RELION_PROJ_AHEAD=0 TT_RELION_SPLAT_AHEAD=32 TT_RELION_WAVG=252 TT_RELION_NATIVE=1 TT_RELION_ITER_CLOCK=1 TT_RELION_TRIM=1 TT_RELION_WAVG_FUSED=252 TT_RELION_RECON_TIMES=1], no preread, hugetlb, profile on, from start, MemAvailable 464 GB, psm 395 load1 1.60
+2026-12-01T00:36:39Z full job rc=0 wall 30:02.13 last run_it027_data.star;  Auto-refine: + Final resolution (without masking) is: 3.9541 load1 100.54
+2026-12-01T00:36:39Z peak rss GB by comm: relion_refine_m 37.2 python 5.2 ; sum of rss peak 365 GB; min MemAvailable 141 GB; load1 2.19-330.01; psm 395 load1 100.54
+2026-12-01T00:36:39Z aiclk all 32 nodes, from the first sample with all up: samples 50496 under1200 36 min 800 load1 100.54
+it001 E      28 s  M      0 s
+it002 E      71 s  M      0 s
+it003 E      21 s  M      0 s
+it004 E      21 s  M      0 s
+it005 E      25 s  M      0 s
+it006 E      19 s  M      0 s
+it007 E      23 s  M      0 s
+it008 E      21 s  M      0 s
+it009 E      21 s  M      0 s
+it010 E      21 s  M      0 s
+it011 E      20 s  M      0 s
+it012 E      20 s  M      0 s
+it013 E      32 s  M      0 s
+it014 E      32 s  M      1 s
+it015 E      34 s  M      0 s
+it016 E      34 s  M      1 s
+it017 E      31 s  M      0 s
+it018 E      27 s  M      0 s
+it019 E      32 s  M      0 s
+it020 E      30 s  M      0 s
+it021 E      36 s  M      0 s
+it022 E      45 s  M      0 s
+it023 E      56 s  M      0 s
+it024 E      59 s  M      0 s
+it025 E     163 s  M      1 s
+it026 E     101 s  M      1 s
+it027 E     101 s  M      0 s
+it028 E     197 s  M      6 s
+iterations 28  E 1320 s  M 10 s
+P 285 coarse: batches 52119 particles/batch 24.2 rows/batch 492 tile_fill 0.96 O 6704 s/batch 0.071 total_s 3703.1 particles/s/chip-busy 340.3
+P 1021 coarse: batches 18311 particles/batch 28.7 rows/batch 556 tile_fill 0.86 O 27249 s/batch 0.220 total_s 4028.8 particles/s/chip-busy 130.3
+P 2834 coarse: batches 1163 particles/batch 16.1 rows/batch 978 tile_fill 0.97 O 2742 s/batch 0.105 total_s 122.2 particles/s/chip-busy 152.8
+P 2834 fine: batches 4036 particles/batch 21.4 rows/batch 989 tile_fill 0.97 O 611 s/batch 0.067 total_s 269.9 particles/s/chip-busy 319.5
+P 4003 coarse: batches 13123 particles/batch 24.0 rows/batch 921 tile_fill 0.91 O 4260 s/batch 0.108 total_s 1413.0 particles/s/chip-busy 223.1
+P 4493 coarse: batches 8021 particles/batch 12.3 rows/batch 977 tile_fill 0.96 O 4986 s/batch 0.228 total_s 1829.1 particles/s/chip-busy 53.8
+P 4493 fine: batches 509 particles/batch 13.3 rows/batch 964 tile_fill 0.96 O 671 s/batch 0.076 total_s 38.9 particles/s/chip-busy 174.1
+P 9188 coarse: batches 313 particles/batch 17.9 rows/batch 952 tile_fill 0.96 O 2818 s/batch 0.220 total_s 68.8 particles/s/chip-busy 81.6
+P 9188 fine: batches 3957 particles/batch 25.1 rows/batch 971 tile_fill 0.96 O 527 s/batch 0.077 total_s 304.9 particles/s/chip-busy 326.0
+P 10435 coarse: batches 206 particles/batch 19.8 rows/batch 959 tile_fill 0.96 O 2342 s/batch 0.218 total_s 44.9 particles/s/chip-busy 90.6
+P 10435 fine: batches 7700 particles/batch 26.7 rows/batch 943 tile_fill 0.95 O 470 s/batch 0.098 total_s 754.8 particles/s/chip-busy 272.7
+P 11481 coarse: batches 59 particles/batch 19.9 rows/batch 944 tile_fill 0.96 O 2410 s/batch 0.244 total_s 14.4 particles/s/chip-busy 81.6
+P 11481 fine: batches 3836 particles/batch 27.1 rows/batch 935 tile_fill 0.95 O 429 s/batch 0.115 total_s 442.4 particles/s/chip-busy 234.8
+P 11753 coarse: batches 47 particles/batch 19.2 rows/batch 906 tile_fill 0.95 O 2242 s/batch 0.229 total_s 10.8 particles/s/chip-busy 83.8
+P 11753 fine: batches 3787 particles/batch 27.5 rows/batch 921 tile_fill 0.94 O 423 s/batch 0.093 total_s 350.3 particles/s/chip-busy 297.2
+P 12023 coarse: batches 35 particles/batch 20.9 rows/batch 953 tile_fill 0.96 O 2147 s/batch 0.229 total_s 8.0 particles/s/chip-busy 91.4
+P 12023 fine: batches 3830 particles/batch 27.2 rows/batch 929 tile_fill 0.94 O 401 s/batch 0.092 total_s 353.3 particles/s/chip-busy 295.1
+P 12291 coarse: batches 36 particles/batch 21.4 rows/batch 940 tile_fill 0.96 O 2300 s/batch 0.256 total_s 9.2 particles/s/chip-busy 83.8
+P 12291 fine: batches 3815 particles/batch 27.3 rows/batch 910 tile_fill 0.94 O 387 s/batch 0.091 total_s 346.3 particles/s/chip-busy 301.0
+P 12583 coarse: batches 271 particles/batch 20.6 rows/batch 886 tile_fill 0.94 O 3781 s/batch 0.347 total_s 94.0 particles/s/chip-busy 59.4
+P 12583 fine: batches 11219 particles/batch 27.6 rows/batch 934 tile_fill 0.95 O 482 s/batch 0.093 total_s 1043.7 particles/s/chip-busy 296.4
+P 15549 coarse: batches 6850 particles/batch 30.7 rows/batch 521 tile_fill 0.69 O 5411 s/batch 0.336 total_s 2298.4 particles/s/chip-busy 91.4
+P 16166 coarse: batches 1 particles/batch 1.0 rows/batch 136 tile_fill 0.27 O 80 s/batch 0.065 total_s 0.1 particles/s/chip-busy 15.3
+P 16166 fine: batches 6928 particles/batch 30.3 rows/batch 624 tile_fill 0.84 O 350 s/batch 0.097 total_s 669.0 particles/s/chip-busy 313.7
+P 16498 fine: batches 10049 particles/batch 31.3 rows/batch 373 tile_fill 0.73 O 312 s/batch 0.073 total_s 729.5 particles/s/chip-busy 431.6
+P 20954 fine: batches 10397 particles/batch 30.3 rows/batch 387 tile_fill 0.76 O 334 s/batch 0.157 total_s 1633.5 particles/s/chip-busy 192.9
+P 22800 fine: batches 6762 particles/batch 31.1 rows/batch 262 tile_fill 0.51 O 414 s/batch 0.187 total_s 1262.9 particles/s/chip-busy 166.4
+P 24345 coarse: batches 12178 particles/batch 17.3 rows/batch 156 tile_fill 0.30 O 3064 s/batch 0.303 total_s 3686.5 particles/s/chip-busy 57.1
+P 24345 fine: batches 10105 particles/batch 20.8 rows/batch 177 tile_fill 0.35 O 483 s/batch 0.161 total_s 1626.9 particles/s/chip-busy 129.1
+P 25539 coarse: batches 4760 particles/batch 22.1 rows/batch 199 tile_fill 0.39 O 3941 s/batch 0.343 total_s 1633.2 particles/s/chip-busy 64.3
+P 25539 fine: batches 3811 particles/batch 27.6 rows/batch 229 tile_fill 0.45 O 795 s/batch 0.238 total_s 905.7 particles/s/chip-busy 116.1
+P 25933 coarse: batches 4784 particles/batch 22.0 rows/batch 198 tile_fill 0.39 O 3900 s/batch 0.335 total_s 1601.1 particles/s/chip-busy 65.6
+P 25933 fine: batches 3831 particles/batch 27.4 rows/batch 196 tile_fill 0.38 O 811 s/batch 0.236 total_s 904.4 particles/s/chip-busy 116.2
+P 51177 coarse: batches 4263 particles/batch 24.6 rows/batch 222 tile_fill 0.43 O 4367 s/batch 0.807 total_s 3438.3 particles/s/chip-busy 30.5
+P 51177 fine: batches 3715 particles/batch 28.3 rows/batch 231 tile_fill 0.45 O 812 s/batch 0.631 total_s 2342.7 particles/s/chip-busy 44.9
+span_s 1731.2 chips 32 busy_s 37983.1 busy_share 0.686
+estep 1: wall_s 92.1 batches 13040 busy_s 2340.6 busy_share 0.794 idle_ms_per_batch 28 tail_idle_s 205.7 slow_batches 6 slow_excess_s 18.3
+estep 2: wall_s 27.5 batches 9615 busy_s 661.0 busy_share 0.752 idle_ms_per_batch 14 tail_idle_s 78.9 slow_batches 34 slow_excess_s 114.7
+estep 3: wall_s 25.3 batches 8694 busy_s 636.4 busy_share 0.787 idle_ms_per_batch 13 tail_idle_s 65.2 slow_batches 0 slow_excess_s 0.0
+estep 4: wall_s 27.8 batches 8394 busy_s 740.5 busy_share 0.834 idle_ms_per_batch 10 tail_idle_s 65.4 slow_batches 32 slow_excess_s 105.9
+estep 5: wall_s 23.0 batches 8364 busy_s 583.6 busy_share 0.794 idle_ms_per_batch 12 tail_idle_s 51.9 slow_batches 0 slow_excess_s 0.0
+estep 6: wall_s 27.4 batches 8314 busy_s 720.0 busy_share 0.822 idle_ms_per_batch 12 tail_idle_s 61.6 slow_batches 32 slow_excess_s 105.0
+estep 7: wall_s 24.6 batches 8254 busy_s 629.4 busy_share 0.798 idle_ms_per_batch 14 tail_idle_s 51.1 slow_batches 0 slow_excess_s 0.0
+estep 8: wall_s 24.4 batches 8294 busy_s 630.2 busy_share 0.806 idle_ms_per_batch 14 tail_idle_s 45.6 slow_batches 0 slow_excess_s 0.0
+estep 9: wall_s 25.0 batches 8263 busy_s 635.9 busy_share 0.796 idle_ms_per_batch 14 tail_idle_s 54.8 slow_batches 0 slow_excess_s 0.0
+estep 10: wall_s 24.6 batches 8272 busy_s 617.2 busy_share 0.784 idle_ms_per_batch 15 tail_idle_s 49.5 slow_batches 0 slow_excess_s 0.0
+estep 11: wall_s 24.6 batches 8250 busy_s 606.2 busy_share 0.770 idle_ms_per_batch 17 tail_idle_s 49.2 slow_batches 0 slow_excess_s 0.0
+estep 12: wall_s 42.0 batches 7205 busy_s 1008.2 busy_share 0.750 idle_ms_per_batch 30 tail_idle_s 124.4 slow_batches 34 slow_excess_s 98.7
+estep 13: wall_s 39.3 batches 6709 busy_s 1136.4 busy_share 0.904 idle_ms_per_batch 12 tail_idle_s 48.4 slow_batches 27 slow_excess_s 73.2
+estep 14: wall_s 41.7 batches 6712 busy_s 1221.7 busy_share 0.915 idle_ms_per_batch 11 tail_idle_s 45.1 slow_batches 48 slow_excess_s 153.8
+estep 15: wall_s 40.8 batches 6727 busy_s 1172.0 busy_share 0.897 idle_ms_per_batch 12 tail_idle_s 51.3 slow_batches 32 slow_excess_s 124.9
+estep 16: wall_s 39.8 batches 6702 busy_s 1144.9 busy_share 0.900 idle_ms_per_batch 11 tail_idle_s 48.0 slow_batches 32 slow_excess_s 122.2
+estep 17: wall_s 32.6 batches 8439 busy_s 752.4 busy_share 0.721 idle_ms_per_batch 32 tail_idle_s 49.2 slow_batches 0 slow_excess_s 0.0
+estep 18: wall_s 38.7 batches 8248 busy_s 978.1 busy_share 0.789 idle_ms_per_batch 28 tail_idle_s 53.0 slow_batches 0 slow_excess_s 0.0
+estep 19: wall_s 37.8 batches 8246 busy_s 924.9 busy_share 0.765 idle_ms_per_batch 31 tail_idle_s 48.7 slow_batches 0 slow_excess_s 0.0
+estep 20: wall_s 44.0 batches 7026 busy_s 1143.6 busy_share 0.812 idle_ms_per_batch 31 tail_idle_s 58.6 slow_batches 2 slow_excess_s 8.5
+estep 21: wall_s 54.6 batches 6753 busy_s 1606.0 busy_share 0.919 idle_ms_per_batch 13 tail_idle_s 58.0 slow_batches 48 slow_excess_s 167.3
+estep 22: wall_s 69.5 batches 6859 busy_s 1955.3 busy_share 0.879 idle_ms_per_batch 28 tail_idle_s 90.9 slow_batches 0 slow_excess_s 0.0
+estep 23: wall_s 71.8 batches 6796 busy_s 2080.5 busy_share 0.905 idle_ms_per_batch 23 tail_idle_s 76.9 slow_batches 32 slow_excess_s 130.1
+estep 24: wall_s 195.9 batches 15487 busy_s 3232.9 busy_share 0.516 idle_ms_per_batch 192 tail_idle_s 350.2 slow_batches 1 slow_excess_s 3.0
+estep 25: wall_s 124.8 batches 8615 busy_s 2505.5 busy_share 0.627 idle_ms_per_batch 162 tail_idle_s 194.6 slow_batches 1 slow_excess_s 1.6
+estep 26: wall_s 124.4 batches 8571 busy_s 2538.9 busy_share 0.638 idle_ms_per_batch 161 tail_idle_s 179.7 slow_batches 52 slow_excess_s 162.2
+estep 27: wall_s 240.8 batches 7978 busy_s 5781.0 busy_share 0.750 idle_ms_per_batch 225 tail_idle_s 285.7 slow_batches 41 slow_excess_s 197.0
+2026-12-01T00:36:42Z fsc run_class001.mrc vs ref_gpu_full_s0 (no verdict here: the PROTOCOL gate is fsc.py --floor S1 S2 --res=<masked resolution>, after postprocess): FileNotFoundError: [Errno 2] No such file or directory: '$HOME/rlx-e2e/runs/ref_gpu_full_s0/run_class001.mrc' load1 92.65
+2026-12-01T00:36:42Z fsc run_half1_class001_unfil.mrc vs ref_gpu_full_s0 (no verdict here: the PROTOCOL gate is fsc.py --floor S1 S2 --res=<masked resolution>, after postprocess): FileNotFoundError: [Errno 2] No such file or directory: '$HOME/rlx-e2e/runs/ref_gpu_full_s0/run_half1_class001_unfil.mrc' load1 92.65
+2026-12-01T00:36:42Z fsc run_half2_class001_unfil.mrc vs ref_gpu_full_s0 (no verdict here: the PROTOCOL gate is fsc.py --floor S1 S2 --res=<masked resolution>, after postprocess): FileNotFoundError: [Errno 2] No such file or directory: '$HOME/rlx-e2e/runs/ref_gpu_full_s0/run_half2_class001_unfil.mrc' load1 92.65
+2026-12-01T00:36:42Z wfull2 done (full14) load1 92.65
+2026-12-01T00:36:56Z grade full14: self-check postprocess of full4_L3: 3.23758 A (recorded 3.23758)
+2026-12-01T00:37:09Z grade full14: masked resolution 3.23758 A, B -135.857; band [3.2266, 3.2704]: PASS
+2026-12-01T00:37:09Z grade full14: fscgate run_class001.mrc Traceback (most recent call last):   File "$HOME/rlx-full2/src.e5eb6e5b/perf/rlx/fsc.py", line 67, in <module>     main()   File "$HOME/rlx-full2/src.e5eb6e5b/perf/rlx/fsc.py", line 45, in main     a, px = read(args[0])   File "$HOME/rlx-full2/src.e5eb6e5b/perf/rlx/fsc.py", line 17, in read     h = np.fromfile(p, np.int32, 256) FileNotFoundError: [Errno 2] No such file or directory: '$HOME/rlx-e2e/runs/ref_gpu_full_s0/run_class001.mrc'
+2026-12-01T00:37:09Z grade full14: fscgate run_half1_class001_unfil.mrc Traceback (most recent call last):   File "$HOME/rlx-full2/src.e5eb6e5b/perf/rlx/fsc.py", line 67, in <module>     main()   File "$HOME/rlx-full2/src.e5eb6e5b/perf/rlx/fsc.py", line 45, in main     a, px = read(args[0])   File "$HOME/rlx-full2/src.e5eb6e5b/perf/rlx/fsc.py", line 17, in read     h = np.fromfile(p, np.int32, 256) FileNotFoundError: [Errno 2] No such file or directory: '$HOME/rlx-e2e/runs/ref_gpu_full_s0/run_half1_class001_unfil.mrc'
+2026-12-01T00:37:09Z grade full14: fscgate run_half2_class001_unfil.mrc Traceback (most recent call last):   File "$HOME/rlx-full2/src.e5eb6e5b/perf/rlx/fsc.py", line 67, in <module>     main()   File "$HOME/rlx-full2/src.e5eb6e5b/perf/rlx/fsc.py", line 45, in main     a, px = read(args[0])   File "$HOME/rlx-full2/src.e5eb6e5b/perf/rlx/fsc.py", line 17, in read     h = np.fromfile(p, np.int32, 256) FileNotFoundError: [Errno 2] No such file or directory: '$HOME/rlx-e2e/runs/ref_gpu_full_s0/run_half2_class001_unfil.mrc'
+2026-12-01T00:37:23Z grade full14: join    fit c = a*h1 + b*h2: s30 a 0.494 b 0.492 s60 a 0.452 b 0.451 s120 a 0.235 b 0.234 s179 a 0.020 b 0.020
+2026-12-01T00:37:23Z grade full14: done
+2026-12-01T00:51:39Z grade full14: fscgate run_class001.mrc px 1.3400 A  corr 0.999537  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 0.6537 gate to 3.24 A (shell 149, reported resolution): worst shell 1 (482.40 A): 1.0000 against the seeds' 1.0000, margin +0.0000. PASS
+2026-12-01T00:51:39Z grade full14: fscgate run_half1_class001_unfil.mrc px 1.3400 A  corr 0.996100  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 0.6607 gate to 3.24 A (shell 149, reported resolution): worst shell 1 (482.40 A): 1.0000 against the seeds' 1.0000, margin +0.0000. PASS
+2026-12-01T00:51:39Z grade full14: fscgate run_half2_class001_unfil.mrc px 1.3400 A  corr 0.996099  FSC=0.5 at 2.68 A  FSC=0.143 at 2.68 A  min FSC to Nyquist 0.6636 gate to 3.24 A (shell 149, reported resolution): worst shell 1 (482.40 A): 1.0000 against the seeds' 1.0000, margin +0.0000. PASS
