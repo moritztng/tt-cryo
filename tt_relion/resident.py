@@ -33,6 +33,9 @@ K_FIT = os.environ.get("TT_RELION_K_FIT", "1") not in ("", "0")
 # TT_RELION_OZ_ALL=1: fused all-diagonals Ozaki product + oz_combine epilogue (no S tensor in DRAM, 1 pass over A/B
 # per K-run). Default 1 after 1-chip bit-exact check, float64 replay gate (160/160), and 8-chip ABBA.
 OZ_ALL = os.environ.get("TT_RELION_OZ_ALL", "1") not in ("", "0")
+# TT_RELION_COARSE_HIFI4: 0=off (Ozaki), 1=single-pass HiFi4 fp32_dest_acc matmul for coarse cross+norm,
+# 2=HiFi4 matmul for coarse cross + Ozaki for coarse norm (zero same-sign bias on norm).
+COARSE_HIFI4 = int(os.environ.get("TT_RELION_COARSE_HIFI4", "0"))
 RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
 OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)     # orientations per product. Each chunk is
@@ -382,7 +385,20 @@ class Resident:
             ttnn.deallocate(Xp)
         return d
 
-    def _balance(self, refs, ma, ma2, n=None, n2=None):
+    def _hifi4_cfg(self):
+        cfg = getattr(self, "_hifi4_ckc", None)
+        if cfg is None:
+            cfg = ttnn.init_device_compute_kernel_config(
+                self.dev.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+            self._hifi4_ckc = cfg
+        return cfg
+
+    def _balance(self, refs, ma, ma2, n=None, n2=None, hifi4=0):
         """Exact power-of-two rebalance along K, A diag(d) and diag(1/d) B: the weights peak at high frequency and
         the reference at low, so without it the digits are spent on the mismatch. Cuts the reference digits and
         returns diag(d) for both products."""
@@ -397,10 +413,14 @@ class Resident:
             for name, ee in (("B", e), ("B2", e2)):
                 s = self._put(np.ldexp(1.0, -ee).reshape(1, -1))
                 Xb = ttnn.multiply(r[name], s)
-                eb = _exp(self._rowmax(Xb))
-                r[name + "d"], r[name + "e"] = self._digits(Xb, eb, Op, n2 if name == "B2" else n), eb
-                for t in (s, Xb, r[name]):
-                    ttnn.deallocate(t)
+                if hifi4 == 1 or (hifi4 == 2 and name == "B"):
+                    r[name + "b"] = Xb
+                    ttnn.deallocate(s); ttnn.deallocate(r[name])
+                else:
+                    eb = _exp(self._rowmax(Xb))
+                    r[name + "d"], r[name + "e"] = self._digits(Xb, eb, Op, n2 if name == "B2" else n), eb
+                    for t in (s, Xb, r[name]):
+                        ttnn.deallocate(t)
                 del r[name]
         # the image side of the balance. A pixel no reference of the set reaches (outside the projection's radius)
         # adds nothing to either product, but left in, unbalanced, it sets the row's exponent: zero it
@@ -879,8 +899,10 @@ class Resident:
         # table left. At full image size that is about 1,000 orientations and a call brings more: it is then
         # projected, scored and dropped a piece at a time, each piece with its own balance, and never held.
         n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
-        rkey = (ref_key, n, n2) if ref_key is not None else None
-        omax = max(OBLK, self.free // 3 // (2 * (n + n2) * self.Kp) // OBLK * OBLK)
+        hifi4 = COARSE_HIFI4 if prior is not None else 0
+        rkey = (ref_key, n, n2, hifi4) if ref_key is not None else None
+        ref_bytes = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
+        omax = max(OBLK, self.free // 3 // ref_bytes // OBLK * OBLK)
         if len(eul) > omax:
             rkey = None
         held = rkey is not None and rkey == self.ref_key
@@ -895,7 +917,7 @@ class Resident:
                 refs = self._project(eul[o0:o0 + omax])
                 nblk = -(-ne // OBLK)
                 t0 = self._mark("proj_s", t0, (self.NC,), nblk)
-                s, s2 = self._balance(refs, ma, ma2, n, n2)
+                s, s2 = self._balance(refs, ma, ma2, n, n2, hifi4=hifi4)
                 t0 = self._mark("refdig_s", t0, (self.Kp,), nblk)
                 if rkey is not None:
                     self._drop_refs()
@@ -904,51 +926,130 @@ class Resident:
             A2 = A20 * s2                       # powers of two: exact in fp32
             if ops is None:
                 A = np.multiply(A0, s, out=A0 if last else None)
-                ea, tA = _exp(_amax(A, 1)), self._put(A)
+                ea = None if hifi4 else _exp(_amax(A, 1))
+                tA = self._put(A)
             else:                               # a row's exponent from its particle's bound: cos^2 + sin^2 = 1 to 1e-6 there
-                ea = np.zeros((rows // nb, nb), np.int32)
-                ea[:, :len(M0)] = _exp((M0 * s).max(1) * (1 + 1e-5))
-                ea, tA = ea.reshape(-1), self._shift(U0 * s, V0 * s, tx, ty, dr, nb, rows)
-            ea2 = _exp(_amax(A2, 1))
+                if hifi4:
+                    ea = None
+                else:
+                    ea = np.zeros((rows // nb, nb), np.int32)
+                    ea[:, :len(M0)] = _exp((M0 * s).max(1) * (1 + 1e-5))
+                    ea = ea.reshape(-1)
+                tA = self._shift(U0 * s, V0 * s, tx, ty, dr, nb, rows)
             tA2 = self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))))
-            Ad, A2d = self._digits(tA, ea, rows, n), self._digits(tA2, ea2, nb, n2)
+            if hifi4:
+                pr_a = rows - int(tA.shape[0])
+                tAp = ttnn.pad(tA, [(0, pr_a), (0, 0)], 0.0) if pr_a else tA
+                if hifi4 == 1:
+                    pr_a2 = nb - int(tA2.shape[0])
+                    tA2p = ttnn.pad(tA2, [(0, pr_a2), (0, 0)], 0.0) if pr_a2 else tA2
+                    Ad = A2d = ea2 = None
+                else:
+                    ea2 = _exp(_amax(A2, 1))
+                    A2d = self._digits(tA2, ea2, nb, n2)
+                    Ad = tA2p = None
+            else:
+                ea2 = _exp(_amax(A2, 1))
+                Ad, A2d = self._digits(tA, ea, rows, n), self._digits(tA2, ea2, nb, n2)
+                tAp = tA2p = None
             t0 = self._mark("imgdig_s", t0, (rows, nb, self.Kp))
             oo = o0
             for r in refs:
-                Ch, Cl = self._product(Ad, ea, rows, r, "B", n)
-                Nh, Nl = self._product(A2d, ea2, nb, r, "B2", n2)
-                ts = time.time()
-                # d2 / 2 = (sum w|X|^2 + sum w|P|^2) / 2 - cross, rounded once at the end. The first term is the
-                # particle's alone: summed on the norm rows, then copied over the particle's translation slots.
-                sh, se = tsum(ttnn.multiply(Nh, 0.5), ttnn.add(ttnn.multiply(Nh, 0.0), t_nxh))
-                lo = ttnn.add(ttnn.add(se, ttnn.multiply(Nl, 0.5)), t_nxl)
-                for t in (Nh, Nl):
-                    ttnn.deallocate(t)
-                if prior is not None:           # the orientation prior belongs to the column: one more TwoSum here
-                    Op = int(sh.shape[1])
-                    p_chunk = plo[oo:oo + r["O"]]
-                    if r["O"] < Op or p_chunk.any():
-                        if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
-                            t_ph, t_pl = r["_tph"], r["_tpl"]
-                        else:
-                            ph = np.full(Op, FARP, np.float32)
-                            ph[:r["O"]] = p_chunk
-                            pl = np.zeros(Op, np.float32)
-                            pl[:r["O"]] = p_chunk - ph[:r["O"]].astype(np.float64)
-                            t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
-                            if rkey is not None:
-                                for old_k in ("_tph", "_tpl"):
-                                    if old_k in r:
-                                        ttnn.deallocate(r[old_k])
-                                r["_p"], r["_tph"], r["_tpl"] = p_chunk.copy(), t_ph, t_pl
-                        sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
-                        lo = ttnn.add(ttnn.add(lo, sp), t_pl)
-                        if rkey is None:
-                            for t in (t_ph, t_pl):
-                                ttnn.deallocate(t)
-                sh, lo = _rep(sh, rows // nb), _rep(lo, rows // nb)
-                dh, de = tsum(sh, ttnn.neg(Ch))
-                D = ttnn.add(dh, ttnn.subtract(ttnn.add(de, lo), Cl))
+                if hifi4:
+                    cfg = self._hifi4_cfg()
+                    ts = time.time()
+                    Ch = ttnn.matmul(tAp, r["Bb"], transpose_b=True, dtype=ttnn.float32, compute_kernel_config=cfg)
+                    ts = self._sub("px_oz_s", ts)
+                    if hifi4 == 1:
+                        Nh = ttnn.matmul(tA2p, r["B2b"], transpose_b=True, dtype=ttnn.float32, compute_kernel_config=cfg)
+                        ts = self._sub("pn_oz_s", ts)
+                        sh = ttnn.add(ttnn.multiply(Nh, 0.5), t_nxh)
+                        ttnn.deallocate(Nh)
+                        Op = int(sh.shape[1])
+                        p_chunk = plo[oo:oo + r["O"]]
+                        if r["O"] < Op or p_chunk.any():
+                            if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
+                                t_ph = r["_tph"]
+                            else:
+                                ph = np.full(Op, FARP, np.float32)
+                                ph[:r["O"]] = p_chunk
+                                t_ph = self._put(ph[None])
+                                if rkey is not None:
+                                    if "_tph" in r:
+                                        ttnn.deallocate(r["_tph"])
+                                    r["_p"], r["_tph"] = p_chunk.copy(), t_ph
+                            sh = ttnn.add(sh, t_ph)
+                            if rkey is None:
+                                ttnn.deallocate(t_ph)
+                        sh = _rep(sh, rows // nb)
+                        D = ttnn.subtract(sh, Ch)
+                        Cl = lo = None
+                    else:
+                        Nh, Nl = self._product(A2d, ea2, nb, r, "B2", n2)
+                        ts = time.time()
+                        sh, se = tsum(ttnn.multiply(Nh, 0.5), ttnn.add(ttnn.multiply(Nh, 0.0), t_nxh))
+                        lo = ttnn.add(ttnn.add(se, ttnn.multiply(Nl, 0.5)), t_nxl)
+                        for t in (Nh, Nl):
+                            ttnn.deallocate(t)
+                        Op = int(sh.shape[1])
+                        p_chunk = plo[oo:oo + r["O"]]
+                        if r["O"] < Op or p_chunk.any():
+                            if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
+                                t_ph, t_pl = r["_tph"], r["_tpl"]
+                            else:
+                                ph = np.full(Op, FARP, np.float32)
+                                ph[:r["O"]] = p_chunk
+                                pl = np.zeros(Op, np.float32)
+                                pl[:r["O"]] = p_chunk - ph[:r["O"]].astype(np.float64)
+                                t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
+                                if rkey is not None:
+                                    for old_k in ("_tph", "_tpl"):
+                                        if old_k in r:
+                                            ttnn.deallocate(r[old_k])
+                                    r["_p"], r["_tph"], r["_tpl"] = p_chunk.copy(), t_ph, t_pl
+                            sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
+                            lo = ttnn.add(ttnn.add(lo, sp), t_pl)
+                            if rkey is None:
+                                for t in (t_ph, t_pl):
+                                    ttnn.deallocate(t)
+                        sh, lo = _rep(sh, rows // nb), _rep(lo, rows // nb)
+                        D = ttnn.subtract(ttnn.add(sh, lo), Ch)
+                        Cl = None
+                else:
+                    Ch, Cl = self._product(Ad, ea, rows, r, "B", n)
+                    Nh, Nl = self._product(A2d, ea2, nb, r, "B2", n2)
+                    ts = time.time()
+                    # d2 / 2 = (sum w|X|^2 + sum w|P|^2) / 2 - cross, rounded once at the end. The first term is the
+                    # particle's alone: summed on the norm rows, then copied over the particle's translation slots.
+                    sh, se = tsum(ttnn.multiply(Nh, 0.5), ttnn.add(ttnn.multiply(Nh, 0.0), t_nxh))
+                    lo = ttnn.add(ttnn.add(se, ttnn.multiply(Nl, 0.5)), t_nxl)
+                    for t in (Nh, Nl):
+                        ttnn.deallocate(t)
+                    if prior is not None:           # the orientation prior belongs to the column: one more TwoSum here
+                        Op = int(sh.shape[1])
+                        p_chunk = plo[oo:oo + r["O"]]
+                        if r["O"] < Op or p_chunk.any():
+                            if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
+                                t_ph, t_pl = r["_tph"], r["_tpl"]
+                            else:
+                                ph = np.full(Op, FARP, np.float32)
+                                ph[:r["O"]] = p_chunk
+                                pl = np.zeros(Op, np.float32)
+                                pl[:r["O"]] = p_chunk - ph[:r["O"]].astype(np.float64)
+                                t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
+                                if rkey is not None:
+                                    for old_k in ("_tph", "_tpl"):
+                                        if old_k in r:
+                                            ttnn.deallocate(r[old_k])
+                                    r["_p"], r["_tph"], r["_tpl"] = p_chunk.copy(), t_ph, t_pl
+                            sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
+                            lo = ttnn.add(ttnn.add(lo, sp), t_pl)
+                            if rkey is None:
+                                for t in (t_ph, t_pl):
+                                    ttnn.deallocate(t)
+                    sh, lo = _rep(sh, rows // nb), _rep(lo, rows // nb)
+                    dh, de = tsum(sh, ttnn.neg(Ch))
+                    D = ttnn.add(dh, ttnn.subtract(ttnn.add(de, lo), Cl))
                 self._sub("p_asm_s", ts)
                 t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, -(-r["O"] // OBLK), prior is not None))
                 if prior is None:
@@ -970,9 +1071,11 @@ class Resident:
                 t0 = self._mark("read_s", t0)
                 oo += r["O"]
                 for t in (Ch, Cl, sh, lo) + ((D,) if prior is None else ()):
+                    if t is not None:
+                        ttnn.deallocate(t)
+            for t in (tAp if tAp is not tA else None, tA2p if tA2p is not tA2 else None, tA, tA2, Ad, A2d):
+                if t is not None:
                     ttnn.deallocate(t)
-            for t in (tA, tA2, Ad, A2d):
-                ttnn.deallocate(t)
             if rkey is None:
                 for r in refs:
                     for v in r.values():
