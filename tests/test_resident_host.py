@@ -434,9 +434,9 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
             u[:, g, 0:2 * T:2], u[:, g, 1:2 * T:2] = units & 0xffffffff, units >> 32
         programs.append((part.max() + 1, NG))
         return T_(us.reshape(len(e) * NG * T, 2 * SP)) if shells is not None else T_(u.reshape(len(e), -1))
-        proj_rot.last_variant = 0
-        T_ = T
-        monkeypatch.setattr(rs, "proj_rot", proj_rot)
+    proj_rot.last_variant = 0
+    T_ = T
+    monkeypatch.setattr(rs, "proj_rot", proj_rot)
     rng = np.random.default_rng(9)
     x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
     for N, free in ((6, 1 << 40), (6, 2 * 2 * 33 * 4096 * 2), (1, 1 << 40)):
