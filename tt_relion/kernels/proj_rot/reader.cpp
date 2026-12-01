@@ -96,7 +96,6 @@ void kernel_main() {
             noc_async_read_page(2 * ch + 1, s_pix, xy + PAGE);
             noc_async_read_barrier();
             cb_push_back(cb_xy, 2);
-            if (NA) images(0, (part * NC + ch) * S);
 
             cb_wait_front(cb_i, 5);
             const uint32_t* __restrict__ in = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_i));
@@ -141,7 +140,7 @@ void kernel_main() {
                 }
             }
             cb_push_back(cb_v, 16);
-            for (uint32_t g = 1; g < NG; ++g) images(g, (part * NC + ch) * S + g * GS);
+            for (uint32_t g = 0; g < NG; ++g) images(g, (part * NC + ch) * S + g * GS);
         }
     }
 }
