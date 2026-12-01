@@ -103,39 +103,21 @@ void kernel_main() {
             asm volatile("" ::: "memory");
             cb_push_back(cb_c, 6 * OB);
 
-            if (OB == 1) {
-                cb_reserve_back(cb_xy, 2);
-                const uint32_t xy0 = get_write_ptr(cb_xy);
-                noc_async_read_page(0, s_pix, xy0);
-                noc_async_read_page(1, s_pix, xy0 + PAGE);
-                noc_async_read_barrier();
-                cb_push_back(cb_xy, 2);
-            }
+            cb_reserve_back(cb_xy, 2);
+            const uint32_t xy0 = get_write_ptr(cb_xy);
+            noc_async_read_page(0, s_pix, xy0);
+            noc_async_read_page(1, s_pix, xy0 + PAGE);
+            noc_async_read_barrier();
+            cb_push_back(cb_xy, 2);
 
             for (uint32_t ch = 0; ch < NC; ++ch) {
-                if (OB == 1) {
-                    if (ch + 1 < NC) {
-                        cb_reserve_back(cb_xy, 2);
-                        const uint32_t xy = get_write_ptr(cb_xy);
-                        noc_async_read_page(2 * (ch + 1), s_pix, xy);
-                        noc_async_read_page(2 * (ch + 1) + 1, s_pix, xy + PAGE);
-                        noc_async_read_barrier();
-                        cb_push_back(cb_xy, 2);
-                    }
-                } else {
+                if (ch + 1 < NC) {
                     cb_reserve_back(cb_xy, 2);
                     const uint32_t xy = get_write_ptr(cb_xy);
-                    noc_async_read_page(2 * ch, s_pix, xy);
-                    noc_async_read_page(2 * ch + 1, s_pix, xy + PAGE);
-                    if (NG) {
-                        cb_reserve_back(cb_a, NG * NA);
-                        const uint32_t ap0 = get_write_ptr(cb_a);
-                        for (uint32_t g = 0; g < NG; ++g)
-                            issue_images_at(g, (part * NC + ch) * S + g * GS, ap0 + g * NA * PAGE);
-                    }
+                    noc_async_read_page(2 * (ch + 1), s_pix, xy);
+                    noc_async_read_page(2 * (ch + 1) + 1, s_pix, xy + PAGE);
                     noc_async_read_barrier();
                     cb_push_back(cb_xy, 2);
-                    if (NG) cb_push_back(cb_a, NG * NA);
                 }
 
                 for (uint32_t b = 0; b < nb; ++b) {
@@ -214,6 +196,13 @@ void kernel_main() {
                             noc_async_read_barrier();
                             cb_push_back(cb_a, NA);
                         }
+                    } else if (b == 0 && NG) {
+                        cb_reserve_back(cb_a, NG * NA);
+                        const uint32_t ap0 = get_write_ptr(cb_a);
+                        for (uint32_t g = 0; g < NG; ++g)
+                            issue_images_at(g, (part * NC + ch) * S + g * GS, ap0 + g * NA * PAGE);
+                        noc_async_read_barrier();
+                        cb_push_back(cb_a, NG * NA);
                     }
                 }
             }

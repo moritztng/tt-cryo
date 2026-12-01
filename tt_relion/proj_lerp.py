@@ -104,6 +104,9 @@ AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
 # Max same-particle orientations grouped per chunk when direct mode runs with part_counts (0 disables -> OB=1).
 PROJ_OB = int(os.environ.get("TT_RELION_PROJ_OB", "6"))
 PROJ_OB_PIPE = int(os.environ.get("TT_RELION_PROJ_OB_PIPE", "1"))
+PROJ_OB_SHELLS = int(os.environ.get("TT_RELION_PROJ_OB_SHELLS", "1"))
+PROJ_OB_G2 = int(os.environ.get("TT_RELION_PROJ_OB_G2", "4"))
+PROJ_OB_MIN_W1 = int(os.environ.get("TT_RELION_PROJ_OB_MIN_W1", "2"))
 T_MAX = 16      # translations per particle in one group of image pages
 G_MAX = 3       # page groups one program takes: an orientation is projected once for G_MAX T_MAX translations
 CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17
@@ -193,13 +196,17 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
         return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
 
     # Choose orientation-group size OB (same-particle reuse of cb_xy + cb_a per chunk) within L1 budget.
-    # Skip shells (FOLD==2) and low-w1 fine passes where emit_direct stalls and small nb loses double-buffering.
-    if T and part_counts is not None and not AHEAD and not shells and PROJ_OB > 1 and NG <= 2 and w1 >= 8:
+    if T and part_counts is not None and not AHEAD and (not shells or PROJ_OB_SHELLS) and PROJ_OB > 1 and NG <= 2 and w1 >= PROJ_OB_MIN_W1:
         if NG == 1:
             ob_cap = 6 if T <= 10 else 4
         else:
-            ob_cap = 2
+            ob_cap = PROJ_OB_G2 if w1 >= 4 else min(PROJ_OB_G2, 3)
         OB = min(PROJ_OB, ob_cap)
+        # Keep total CB L1 under 1,420 KB (BH usable ~1,464 KB) for any T/NG/SP.
+        fold_b = (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
+        fixed_b = (80 + 2 * T + NG * NA + T) * _PAGE + fold_b + 1088
+        while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
+            OB -= 1
     else:
         OB = 1
     p_ends = None
@@ -234,7 +241,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     if OB > 1:
         cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1),
                cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
-               cb(CB_XY, f32, _PAGE, 2), cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1),
+               cb(CB_XY, f32, _PAGE, 4), cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1),
                cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_FLAG, ttnn.uint32, 1024, 1),
                cb(CB_A, f32, _PAGE, NG * NA), cb(CB_GB, f32, _PAGE, 2),
                cb(CB_ACC, f32, _PAGE, (OB * NG + 1) * T), cb(CB_B, f32, _PAGE, 2)]
