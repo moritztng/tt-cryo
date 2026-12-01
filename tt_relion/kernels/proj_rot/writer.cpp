@@ -19,12 +19,13 @@ void kernel_main() {
     constexpr uint32_t FOLD = get_compile_time_arg_val(base + 2);
     constexpr uint32_t SP = get_compile_time_arg_val(base + 3);
     constexpr uint32_t cb_out = 16, cb_fold = 18, cb_map = 19, PAGE = 4096, ROW = 8 * SP;
-    volatile tt_l1_ptr uint32_t* map = nullptr;
+    const uint32_t* map = nullptr;
     if (FOLD == 2) {
         const uint32_t ml1 = get_write_ptr(cb_map);
         noc_async_read_page(0, TensorAccessor(m_args, get_common_arg_val<uint32_t>(1), PAGE), ml1);
         noc_async_read_barrier();
-        map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ml1);
+        asm volatile("" ::: "memory");
+        map = reinterpret_cast<const uint32_t*>(ml1);
     }
     const uint32_t o0 = get_arg_val<uint32_t>(0);
     const uint32_t no = get_arg_val<uint32_t>(1);
@@ -36,16 +37,18 @@ void kernel_main() {
         cb_wait_front(cb_out, T);
         const uint32_t rd = get_read_ptr(cb_out);
         if (FOLD) {
-            volatile tt_l1_ptr uint32_t* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd);
+            asm volatile("" ::: "memory");
+            const uint32_t* in = reinterpret_cast<const uint32_t*>(rd);
             const uint32_t fl1 = get_write_ptr(cb_fold) + (FOLD == 2 ? 0 : 256 * g);
-            volatile tt_l1_ptr uint32_t* f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fl1);
+            uint32_t* f = reinterpret_cast<uint32_t*>(fl1);
             uint32_t bad = 0;
             for (uint32_t t = 0; t < T; ++t) {
-                volatile tt_l1_ptr uint32_t* a = FOLD == 2 ? f + t * 2 * SP : f + 2 * t;    // shell s of this row: a[2 s], a[2 s + 1]
+                uint32_t* a = FOLD == 2 ? f + t * 2 * SP : f + 2 * t;    // shell s of this row: a[2 s], a[2 s + 1]
                 for (uint32_t s = 0; FOLD == 2 && s < 2 * SP; ++s) a[s] = 0;
                 uint32_t lo = 0, hi = 0;
+                const uint32_t* in_t = in + (t << 10);
                 for (uint32_t k = 0; k < 1024; ++k) {
-                    const uint32_t b = in[t * 1024 + k];
+                    const uint32_t b = in_t[k];
                     if ((b << 1) == 0) continue;
                     const uint32_t e = b >> 23;     // with the sign bit: a negative lane reads 256 and more
                     if (e > 139) {
@@ -64,7 +67,7 @@ void kernel_main() {
                         continue;
                     }
                     if (FOLD == 2) {
-                        const uint32_t s = 2 * map[k];
+                        const uint32_t s = map[k] << 1;
                         const uint32_t l = a[s] + al;
                         a[s] = l;
                         a[s + 1] = a[s + 1] + ah + (l < al ? 1 : 0);
@@ -75,6 +78,7 @@ void kernel_main() {
                 }
                 if (FOLD == 2) {
                     a[2 * SP - 1] = bad;
+                    asm volatile("" ::: "memory");
                     noc_async_write_page(u * T + t, so, fl1 + t * ROW);
                 } else {
                     a[0] = lo;
@@ -83,6 +87,7 @@ void kernel_main() {
             }
             if (FOLD != 2) {
                 f[63] = bad;
+                asm volatile("" ::: "memory");
                 if (g + 1 == NG) noc_async_write_page(o, so, get_write_ptr(cb_fold));
             }
         } else {
