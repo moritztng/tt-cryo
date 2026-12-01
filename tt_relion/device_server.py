@@ -168,7 +168,7 @@ def _ahead(res, ahead, segs, np):
     except ValueError:
         return
     if (r.get("op") != "d2" or not (r.get("own") or r.get("prior")) or r.get("model_sent") or not r.get("staged")
-            or r.get("shells") or r["model"][0] != res.model_key):
+            or r["model"][0] != res.model_key):
         return
     name = r["shm"].lstrip("/")
     if name not in segs:                # attached as the loop would (a staged client: nothing is closed)
@@ -178,7 +178,9 @@ def _ahead(res, ahead, segs, np):
     N, R, O, P = r["dims"]
     _, _, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *_rest) = _d2_views(r, segs[name], np)
     args = (P, x.tobytes(), y.tobytes()), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P)
-    ahead[1] = (res.prep_own(*args, x, y) if r.get("own") else
+    nsh = int(r.get("shells", 0))
+    ahead[1] = (res.prep_own_shells(*args, x, y, _rest[0].astype(np.int64), nsh) if (r.get("own") and nsh) else
+                res.prep_own(*args, x, y) if r.get("own") else
                 res.prep_d2(*args, tx, ty, pn.astype(np.int64), x, y))
 
 
@@ -334,13 +336,16 @@ def main():
                     ovf_name = ovf.name
                     ovf.close()
             elif own:
+                at = (sum(sizes[:-1]) + int(req["own_out"]) + 1) & ~1
+                out_rows = buf[at:at + 2 * nrow].view(np.float64) if nsh else None
                 got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                  pn.astype(np.int64), x, y,
-                                 **(dict(ires=pri[0].astype(np.int64), shells=nsh) if nsh else dict(pre=pre)))
+                                 **(dict(ires=pri[0].astype(np.int64), shells=nsh, pre=pre, out_rows=out_rows) if nsh else dict(pre=pre)))
                 if nsh:
                     got, rows = got
-                    at = (sum(sizes[:-1]) + int(req["own_out"]) + 1) & ~1
-                    buf[at:at + 2 * nrow].view(np.float64)[:] = np.concatenate([r.ravel() for r in rows])
+                    if rows is not None:
+                        out_rows[:] = np.concatenate([r.ravel() for r in rows])
+                del out_rows
                 out[:int(req["own_out"])] = np.concatenate([b.ravel() for b in got])
             else:
                 res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
