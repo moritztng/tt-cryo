@@ -5,5 +5,5 @@
 # usage: START=<epoch> END=<epoch> T=src.<sha> [TAG=full6] [B=relion-xc] [J=288] [EXTRA="K=V K=V"] [FROM=...] ./wfull3.sh
 : ${T:?tree dir under ~/rlx-full2}
 export T S=${S:-$HOME/rlx-full2/runs/full3.status} SLUG=${SLUG:-rlx-full3} TAG=${TAG:-full6} B=${B:-relion-xc}
-export EXTRA="TT_RELION_CHIP_TABLE=1 TT_RELION_PROJ_AHEAD=0 TT_RELION_SPLAT_AHEAD=32 ${EXTRA:-}"
+export EXTRA="TT_RELION_CHIP_TABLE=1 TT_RELION_SPLAT_AHEAD=32 ${EXTRA:-}"
 exec $(dirname $0)/../full2/wfull2.sh
