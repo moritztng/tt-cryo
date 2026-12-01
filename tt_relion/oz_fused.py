@@ -77,6 +77,105 @@ def oz_fused(A, B, n, rb=RB, nb=NB, bt=False, q=1, adm=False, bdm=False):
     return S
 
 
+ADIR = kernel_dir("oz_all")
+
+
+def oz_all(A, B, ea, eb, n, rb=None, nb=None):
+    """Fused all-diagonals Ozaki product + oz_combine epilogue: returns (hi, lo) fp32 TILE [R, O] directly with
+    no intermediate S tensor in DRAM. A: bf16 TILE [n, R, K], B: bf16 TILE [n, O, K] (bt=True), ea: int32 RM
+    [R/32, 32], eb: int32 RM [O/32, 32]. Returns None if no (rb, nb) block fits L1 (caller falls back to
+    oz_fused + oz_combine)."""
+    dev = A.device()
+    R, K = int(A.shape[-2]), int(A.shape[-1])
+    O = int(B.shape[-2])
+    NRUN = -(-K // (32 * KR))
+    kr = K // (32 * NRUN)
+    RT, OT = R // 32, O // 32
+    assert K == 32 * kr * NRUN and int(B.shape[-1]) == K and int(A.shape[0]) == n and int(B.shape[0]) == n
+    g = dev.compute_with_storage_grid_size()
+    ncores = int(g.x) * int(g.y)
+
+    # Pick largest (rb, nb) that divides (RT, OT), keeps cores busy, and fits L1 (~1.36 MB usable CB budget).
+    L1_BUDGET = 1_380_000
+    b_depth = 2
+    if rb is None or nb is None:
+        chosen = None
+        # Prefer larger (rb, nb) for fewer DRAM passes, while keeping enough units to fill the grid.
+        cands = [(2, 4), (2, 2), (1, 4), (1, 2), (1, 1)]
+        for r_c, n_c in cands:
+            if RT % r_c or OT % n_c:
+                continue
+            units = (RT // r_c) * (OT // n_c)
+            if units < 64 and (r_c > 1 or n_c > 1):
+                continue
+            for bd in (2, 1):
+                l1 = n * r_c * n_c * 4096 + n * r_c * kr * 2048 + bd * kr * n_c * 2048 + 32768
+                if l1 <= L1_BUDGET:
+                    chosen = (r_c, n_c, bd)
+                    break
+            if chosen is not None:
+                break
+        if chosen is None:
+            return None
+        rb, nb, b_depth = chosen
+    else:
+        l1_2 = n * rb * nb * 4096 + n * rb * kr * 2048 + 2 * kr * nb * 2048 + 32768
+        l1_1 = n * rb * nb * 4096 + n * rb * kr * 2048 + 1 * kr * nb * 2048 + 32768
+        if l1_2 <= L1_BUDGET:
+            b_depth = 2
+        elif l1_1 <= L1_BUDGET:
+            b_depth = 1
+        else:
+            return None
+
+    NRB, NCB = RT // rb, OT // nb
+    units = NRB * NCB
+    hi = ttnn.allocate_tensor_on_device(ttnn.Shape([R, O]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    lo = ttnn.allocate_tensor_on_device(ttnn.Shape([R, O]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
+
+    def cb(i, dt, page, depth):
+        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
+        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
+
+    cbs = [cb(0, ttnn.bfloat16, 2048, n * rb * kr),
+           cb(1, ttnn.bfloat16, 2048, b_depth * kr * nb),
+           cb(2, ttnn.float32, 4096, 2),
+           cb(3, ttnn.int32, 128, rb + nb),
+           cb(24, ttnn.float32, 4096, n * rb * nb),
+           cb(16, ttnn.float32, 4096, 2),
+           cb(17, ttnn.float32, 4096, 2)]
+    rt = ttnn.RuntimeArgs()
+    first = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx in range(cr.start.x, cr.end.x + 1):
+                for cy in range(cr.start.y, cr.end.y + 1):
+                    rt[cx][cy] = [first, per]
+                    first += per
+    assert first == units
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    reader = ttnn.KernelDescriptor(kernel_source=str(ADIR / "reader.cpp"), source_type=path, core_ranges=grid,
+                                   compile_time_args=acc(A) + acc(B) + acc(ea) + acc(eb) + [rb, nb, kr, NRUN, RT, OT, NCB, n],
+                                   runtime_args=rt,
+                                   common_runtime_args=[A.buffer_address(), B.buffer_address(), ea.buffer_address(), eb.buffer_address()],
+                                   config=ttnn.ReaderConfigDescriptor())
+    writer = ttnn.KernelDescriptor(kernel_source=str(ADIR / "writer.cpp"), source_type=path, core_ranges=grid,
+                                   compile_time_args=acc(hi) + acc(lo) + [rb, nb, OT, NCB],
+                                   runtime_args=rt, common_runtime_args=[hi.buffer_address(), lo.buffer_address()],
+                                   config=ttnn.WriterConfigDescriptor())
+    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    modes[24] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    compute = ttnn.KernelDescriptor(kernel_source=str(ADIR / "compute.cpp"), source_type=path, core_ranges=grid,
+                                    compile_time_args=[rb, nb, kr, NRUN, n], runtime_args=rt, config=cfg)
+    ttnn.generic_op([A, B, ea, eb, hi, lo], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
+    return hi, lo
+
+
 CDIR = kernel_dir("oz_combine")
 
 
