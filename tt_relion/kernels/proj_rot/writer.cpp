@@ -75,44 +75,78 @@ void kernel_main() {
                 uint32_t* f = reinterpret_cast<uint32_t*>(fl1);
                 uint32_t bad = 0;
                 for (uint32_t t = 0; t < T; ++t) {
-                    uint32_t* a = FOLD == 2 ? f + t * 2 * SP : f + 2 * t;
-                    for (uint32_t s = 0; FOLD == 2 && s < 2 * SP; ++s) a[s] = 0;
-                    uint32_t lo = 0, hi = 0;
                     const uint32_t* in_t = in + (t << 10);
-                    for (uint32_t k = 0; k < 1024; ++k) {
-                        const uint32_t b = in_t[k];
-                        if ((b << 1) == 0) continue;
-                        const uint32_t e = b >> 23;
-                        if (e > 139) {
-                            bad = 1;
-                            continue;
-                        }
-                        const uint32_t m = (b & 0x7fffffu) | 0x800000u;
-                        uint32_t al, ah = 0;
-                        if (e >= 110) {
-                            const uint32_t sh = e - 110;
-                            al = m << sh;
-                            ah = sh > 8 ? m >> (32 - sh) : 0;
-                        } else if (e > 86) {
-                            al = m >> (110 - e);
-                        } else {
-                            continue;
-                        }
-                        if (FOLD == 2) {
+                    if constexpr (FOLD == 2) {
+                        uint32_t* a = f + t * 2 * SP;
+                        for (uint32_t s = 0; s < 2 * SP; ++s) a[s] = 0;
+                        uint32_t cur_s = map[0] << 1;
+                        uint32_t slo = 0, shi = 0;
+                        for (uint32_t k = 0; k < 1024; ++k) {
                             const uint32_t s = map[k] << 1;
-                            const uint32_t l = a[s] + al;
-                            a[s] = l;
-                            a[s + 1] = a[s + 1] + ah + (l < al ? 1 : 0);
-                        } else {
-                            lo += al;
-                            hi += ah + (lo < al ? 1 : 0);
+                            if (s != cur_s) {
+                                if (slo | shi) {
+                                    const uint32_t l = a[cur_s] + slo;
+                                    a[cur_s] = l;
+                                    a[cur_s + 1] = a[cur_s + 1] + shi + (l < slo ? 1u : 0u);
+                                    slo = 0;
+                                    shi = 0;
+                                }
+                                cur_s = s;
+                            }
+                            const uint32_t b = in_t[k];
+                            if ((b << 1) == 0) continue;
+                            const uint32_t e = b >> 23;
+                            if (e > 139) {
+                                bad = 1;
+                                continue;
+                            }
+                            const uint32_t m = (b & 0x7fffffu) | 0x800000u;
+                            uint32_t al, ah = 0;
+                            if (e >= 110) {
+                                const uint32_t sh = e - 110;
+                                al = m << sh;
+                                ah = sh > 8 ? m >> (32 - sh) : 0;
+                            } else if (e > 86) {
+                                al = m >> (110 - e);
+                            } else {
+                                continue;
+                            }
+                            slo += al;
+                            shi += ah + (slo < al ? 1u : 0u);
                         }
-                    }
-                    if (FOLD == 2) {
+                        if (slo | shi) {
+                            const uint32_t l = a[cur_s] + slo;
+                            a[cur_s] = l;
+                            a[cur_s + 1] = a[cur_s + 1] + shi + (l < slo ? 1u : 0u);
+                        }
                         a[2 * SP - 1] = bad;
                         asm volatile("" ::: "memory");
                         noc_async_write_page(u * T + t, so, fl1 + t * ROW);
                     } else {
+                        uint32_t* a = f + 2 * t;
+                        uint32_t lo = 0, hi = 0;
+                        for (uint32_t k = 0; k < 1024; ++k) {
+                            const uint32_t b = in_t[k];
+                            if ((b << 1) == 0) continue;
+                            const uint32_t e = b >> 23;
+                            if (e > 139) {
+                                bad = 1;
+                                continue;
+                            }
+                            const uint32_t m = (b & 0x7fffffu) | 0x800000u;
+                            uint32_t al, ah = 0;
+                            if (e >= 110) {
+                                const uint32_t sh = e - 110;
+                                al = m << sh;
+                                ah = sh > 8 ? m >> (32 - sh) : 0;
+                            } else if (e > 86) {
+                                al = m >> (110 - e);
+                            } else {
+                                continue;
+                            }
+                            lo += al;
+                            hi += ah + (lo < al ? 1u : 0u);
+                        }
                         a[0] = lo;
                         a[1] = hi;
                     }
