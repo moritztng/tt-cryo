@@ -16,6 +16,7 @@ import numpy as np
 _C_SRC = r"""
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 void direct_operands_c(const float *xr, const float *xi, const float *w,
@@ -271,6 +272,157 @@ int64_t cand_unpack_raw_c(const uint32_t *o, int stride, const int64_t *cnt,
     }
     return pos;
 }
+
+int64_t cand_unpack_chunk_c(const uint32_t *o, int stride, const int64_t *cnt,
+                            int nslots, uint32_t O, int32_t o0, const int64_t *row_of,
+                            int32_t *rr_out, int32_t *oo_out, float *vv_out) {
+    int64_t pos = 0;
+    for (int j = 0; j < nslots; j++) {
+        int64_t c = cnt[j];
+        if (c <= 0) continue;
+        const uint32_t *row = o + (size_t)j * (size_t)stride;
+        for (int64_t k = 0; k < c; k++) {
+            uint32_t idx = row[2 * k];
+            uint32_t r_ = idx / O;
+            uint32_t c_ = idx - r_ * O;
+            rr_out[pos] = (int32_t)row_of[r_];
+            oo_out[pos] = (int32_t)c_ + o0;
+            uint32_t vb = row[2 * k + 1];
+            float vf;
+            memcpy(&vf, &vb, sizeof(float));
+            vv_out[pos] = vf;
+            pos++;
+        }
+    }
+    return pos;
+}
+
+static void _sort_row_oo(int32_t *oo, float *dl, int64_t n) {
+    if (n <= 32) {
+        for (int64_t i = 1; i < n; i++) {
+            int32_t ko = oo[i];
+            float kd = dl[i];
+            int64_t j = i - 1;
+            while (j >= 0 && oo[j] > ko) {
+                oo[j + 1] = oo[j];
+                dl[j + 1] = dl[j];
+                j--;
+            }
+            oo[j + 1] = ko;
+            dl[j + 1] = kd;
+        }
+        return;
+    }
+    /* Heap sort in-place: O(n log n) worst-case, zero malloc */
+    for (int64_t start = n / 2 - 1; start >= 0; start--) {
+        int64_t root = start;
+        while (2 * root + 1 < n) {
+            int64_t ch = 2 * root + 1;
+            if (ch + 1 < n && oo[ch] < oo[ch + 1]) ch++;
+            if (oo[root] < oo[ch]) {
+                int32_t to = oo[root]; oo[root] = oo[ch]; oo[ch] = to;
+                float td = dl[root]; dl[root] = dl[ch]; dl[ch] = td;
+                root = ch;
+            } else break;
+        }
+    }
+    for (int64_t end = n - 1; end > 0; end--) {
+        int32_t to = oo[0]; oo[0] = oo[end]; oo[end] = to;
+        float td = dl[0]; dl[0] = dl[end]; dl[end] = td;
+        int64_t root = 0;
+        while (2 * root + 1 < end) {
+            int64_t ch = 2 * root + 1;
+            if (ch + 1 < end && oo[ch] < oo[ch + 1]) ch++;
+            if (oo[root] < oo[ch]) {
+                to = oo[root]; oo[root] = oo[ch]; oo[ch] = to;
+                td = dl[root]; dl[root] = dl[ch]; dl[ch] = td;
+                root = ch;
+            } else break;
+        }
+    }
+}
+
+int64_t window_cut_c(int n_chunks, const uintptr_t *rr_ptrs, const uintptr_t *oo_ptrs,
+                     const uintptr_t *vv_ptrs, const int64_t *lens,
+                     const double *plt, double window, const int64_t *pn,
+                     int N, int R,
+                     int32_t *out_r, int32_t *out_o, float *out_dl, double *best_out) {
+    for (int i = 0; i < N; i++) best_out[i] = INFINITY;
+    for (int ch = 0; ch < n_chunks; ch++) {
+        const int32_t *rr = (const int32_t *)rr_ptrs[ch];
+        const float *vv = (const float *)vv_ptrs[ch];
+        int64_t len = lens[ch];
+        for (int64_t i = 0; i < len; i++) {
+            int32_t r = rr[i];
+            if (r < 0 || r >= R) return -1;
+            double v = 2.0 * (double)vv[i] + plt[r];
+            int64_t p = pn[r];
+            if (v < best_out[p]) best_out[p] = v;
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        if (!isfinite(best_out[i])) return -2;
+    }
+    int64_t *row_cnt = (int64_t *)calloc((size_t)R, sizeof(int64_t));
+    int64_t *row_off = (int64_t *)malloc((size_t)(R + 1) * sizeof(int64_t));
+    int32_t *last_o = (int32_t *)malloc((size_t)R * sizeof(int32_t));
+    uint8_t *unsorted = (uint8_t *)calloc((size_t)R, sizeof(uint8_t));
+    if (!row_cnt || !row_off || !last_o || !unsorted) {
+        free(row_cnt); free(row_off); free(last_o); free(unsorted);
+        return -3;
+    }
+    for (int r = 0; r < R; r++) last_o[r] = -1;
+    int any_unsorted = 0;
+    for (int ch = 0; ch < n_chunks; ch++) {
+        const int32_t *rr = (const int32_t *)rr_ptrs[ch];
+        const int32_t *oo = (const int32_t *)oo_ptrs[ch];
+        const float *vv = (const float *)vv_ptrs[ch];
+        int64_t len = lens[ch];
+        for (int64_t i = 0; i < len; i++) {
+            int32_t r = rr[i];
+            double dl = (2.0 * (double)vv[i] + plt[r]) - best_out[pn[r]];
+            if (dl < window) {
+                row_cnt[r]++;
+                int32_t o = oo[i];
+                if (o < last_o[r]) { unsorted[r] = 1; any_unsorted = 1; }
+                last_o[r] = o;
+            }
+        }
+    }
+    int64_t total = 0;
+    for (int r = 0; r < R; r++) {
+        row_off[r] = total;
+        total += row_cnt[r];
+        row_cnt[r] = row_off[r];  /* reuse as write cursor */
+    }
+    row_off[R] = total;
+    for (int ch = 0; ch < n_chunks; ch++) {
+        const int32_t *rr = (const int32_t *)rr_ptrs[ch];
+        const int32_t *oo = (const int32_t *)oo_ptrs[ch];
+        const float *vv = (const float *)vv_ptrs[ch];
+        int64_t len = lens[ch];
+        for (int64_t i = 0; i < len; i++) {
+            int32_t r = rr[i];
+            double dl = (2.0 * (double)vv[i] + plt[r]) - best_out[pn[r]];
+            if (dl < window) {
+                int64_t pos = row_cnt[r]++;
+                out_r[pos] = r;
+                out_o[pos] = oo[i];
+                out_dl[pos] = (float)dl;
+            }
+        }
+    }
+    if (any_unsorted) {
+        for (int r = 0; r < R; r++) {
+            if (unsorted[r]) {
+                int64_t a = row_off[r], b = row_off[r + 1];
+                if (b - a > 1) _sort_row_oo(out_o + a, out_dl + a, b - a);
+            }
+        }
+    }
+    free(row_cnt); free(row_off); free(last_o); free(unsorted);
+    return total;
+}
 """
 
 _LIB = None
@@ -339,6 +491,19 @@ def _load_lib():
             ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.cand_unpack_raw_c.restype = ctypes.c_int64
+        lib.cand_unpack_chunk_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.cand_unpack_chunk_c.restype = ctypes.c_int64
+        lib.window_cut_c.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_double, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.window_cut_c.restype = ctypes.c_int64
         _LIB = lib
     except Exception:
         _LIB = None
@@ -479,4 +644,59 @@ def cand_unpack_raw_fast(o, cnt):
             idx.ctypes.data, val.ctypes.data,
         )
     return idx, val
+
+
+def cand_unpack_chunk_fast(o, cnt, O, o0, row_of):
+    """Unpack cand_compact OUT directly into (rr int32, oo int32, vv float32) without int64 idx or divmod."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    o_c = np.ascontiguousarray(o.view(np.uint32))
+    cnt_c = np.ascontiguousarray(cnt, dtype=np.int64)
+    row_c = np.ascontiguousarray(row_of, dtype=np.int64)
+    total = int(cnt_c.sum())
+    rr = np.empty(total, dtype=np.int32)
+    oo = np.empty(total, dtype=np.int32)
+    vv = np.empty(total, dtype=np.float32)
+    if total > 0:
+        lib.cand_unpack_chunk_c(
+            o_c.ctypes.data, int(o_c.shape[1]), cnt_c.ctypes.data, int(len(cnt_c)),
+            int(O), int(o0), row_c.ctypes.data,
+            rr.ctypes.data, oo.ctypes.data, vv.ctypes.data,
+        )
+    return rr, oo, vv
+
+
+def cand_window_cut_fast(rr_list, oo_list, vv_list, plt, window, pn, N):
+    """Bit-exact C candidate window cut + O(M+R) counting sort by (r, o); returns None if C unavailable."""
+    lib = _load_lib()
+    if lib is None or not rr_list:
+        return None
+    rr_arrs = [np.ascontiguousarray(a, dtype=np.int32) for a in rr_list]
+    oo_arrs = [np.ascontiguousarray(a, dtype=np.int32) for a in oo_list]
+    vv_arrs = [np.ascontiguousarray(a, dtype=np.float32) for a in vv_list]
+    plt_c = np.ascontiguousarray(plt, dtype=np.float64)
+    pn_c = np.ascontiguousarray(pn, dtype=np.int64)
+    n_ch = len(rr_arrs)
+    rr_ptrs = np.array([a.ctypes.data for a in rr_arrs], dtype=np.uintp)
+    oo_ptrs = np.array([a.ctypes.data for a in oo_arrs], dtype=np.uintp)
+    vv_ptrs = np.array([a.ctypes.data for a in vv_arrs], dtype=np.uintp)
+    lens = np.array([len(a) for a in rr_arrs], dtype=np.int64)
+    total_in = int(lens.sum())
+    out_r = np.empty(total_in, dtype=np.int32)
+    out_o = np.empty(total_in, dtype=np.int32)
+    out_dl = np.empty(total_in, dtype=np.float32)
+    best = np.empty(int(N), dtype=np.float64)
+    k = lib.window_cut_c(
+        n_ch, rr_ptrs.ctypes.data, oo_ptrs.ctypes.data, vv_ptrs.ctypes.data, lens.ctypes.data,
+        plt_c.ctypes.data, float(window), pn_c.ctypes.data, int(N), len(pn_c),
+        out_r.ctypes.data, out_o.ctypes.data, out_dl.ctypes.data, best.ctypes.data,
+    )
+    if k == -1:
+        raise AssertionError("negative row index in candidate window cut")
+    if k == -2:
+        raise AssertionError("a particle's window missed its own best sample")
+    if k < 0:
+        return None
+    return out_r[:k], out_o[:k], out_dl[:k], best
 

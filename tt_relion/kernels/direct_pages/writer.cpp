@@ -19,19 +19,20 @@ void kernel_main() {
 
         cb_wait_front(cb_g, 1);
         noc_async_write_tile(base + 2 * W, s_out, get_read_ptr(cb_g));
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_g, 1);
 
         for (uint32_t w = 0; w < W; ++w) {
             cb_wait_front(cb_out, 1);
             noc_async_write_tile(base + w, s_out, get_read_ptr(cb_out));
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             cb_pop_front(cb_out, 1);
 
             cb_wait_front(cb_out, 1);
             noc_async_write_tile(base + W + w, s_out, get_read_ptr(cb_out));
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             cb_pop_front(cb_out, 1);
         }
     }
+    noc_async_write_barrier();
 }

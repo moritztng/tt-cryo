@@ -350,6 +350,9 @@ def _cand_unpack_host(o, cnt):
 
 def _cand_slice_out(OUT, nslots, cap_half, m):
     """Return a power-of-2 bucketed slice of OUT [nslots, 2*cap_half] uint32 when m is well below cap_half."""
+    # When OUT is already small (<= 512 KB), reading it directly is faster than launching a ttnn.slice op.
+    if nslots * 2 * cap_half * 4 <= 512 * 1024:
+        return OUT
     raw = 2 * m
     if raw >= cap_half:
         return OUT
@@ -467,11 +470,15 @@ def cand_compact(D, thr, rows, cols, cap=None, max_cap=1 << 17, sub=None):
     return _cand_finish(D, thr, rows, cols, OUT, CNT, nslots, cap_half, max_cap, sub)
 
 
-def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None, wait=None):
-    """Enqueue dual-RISC-V cand_compact for all (D, o0, O) chunks back-to-back, then read back."""
+def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None, wait=None, row_of=None, cap_cb=None):
+    """Enqueue dual-RISC-V cand_compact for all (D, o0, O) chunks back-to-back, then read back.
+
+    If row_of is provided, unpacks directly into (rr int32, oo int32, vv float32) in C without int64 divmod.
+    """
     import time
 
     import numpy as np
+    from .fast_ops import cand_unpack_chunk_fast
     if cap is None:
         cap = CAND_CAP_INIT
     sub, ts = sub or (lambda name, t0: t0), time.time()
@@ -503,6 +510,8 @@ def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None, wa
             if need > max_cap or 2 * nslots * need >= rows * O:
                 staged.append((D, o0, O, "dense", None, None))
             else:
+                if cap_cb is not None:
+                    cap_cb(2 * need)
                 r_out, r_cnt, r_nslots, r_ch = _cand_enqueue(D, thr, rows, O, 2 * need)
                 staged.append((D, o0, O, "retry", (r_out, r_cnt, r_nslots, r_ch), None))
         else:
@@ -511,15 +520,30 @@ def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None, wa
     out = []
     for D, o0, O, kind, payload, cnt in staged:
         if kind == "empty":
-            out.append((D, o0, O, (np.empty(0, np.int64), np.empty(0, np.float32))))
+            if row_of is not None:
+                out.append((D, o0, O, (np.empty(0, np.int32), np.empty(0, np.int32), np.empty(0, np.float32))))
+            else:
+                out.append((D, o0, O, (np.empty(0, np.int64), np.empty(0, np.float32))))
         elif kind == "dense":
             out.append((D, o0, O, None))
         elif kind == "retry":
             r_out, r_cnt, r_nslots, r_ch = payload
-            out.append((D, o0, O, _cand_finish(D, thr, rows, O, r_out, r_cnt, r_nslots, r_ch, max_cap, sub)))
+            res = _cand_finish(D, thr, rows, O, r_out, r_cnt, r_nslots, r_ch, max_cap, sub)
+            if res is not None and row_of is not None:
+                r_, c_ = np.divmod(res[0], O)
+                res = (row_of[r_].astype(np.int32), (c_ + o0).astype(np.int32), res[1])
+            out.append((D, o0, O, res))
         else:
             o = ttnn.to_torch(payload).numpy()
             ttnn.deallocate(payload)
-            out.append((D, o0, O, _cand_unpack_host(o, cnt)))
+            if row_of is not None:
+                res = cand_unpack_chunk_fast(o, cnt, O, o0, row_of)
+                if res is None:
+                    idx, val = _cand_unpack_host(o, cnt)
+                    r_, c_ = np.divmod(idx, O)
+                    res = (row_of[r_].astype(np.int32), (c_ + o0).astype(np.int32), val)
+                out.append((D, o0, O, res))
+            else:
+                out.append((D, o0, O, _cand_unpack_host(o, cnt)))
     sub("rd_out_s", ts)
     return out

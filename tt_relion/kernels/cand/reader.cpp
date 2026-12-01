@@ -35,7 +35,7 @@ void kernel_main() {
     auto flush = [&](uint32_t n) {
         if (n && total + n <= CAP) {
             noc_async_write(lo, so.get_noc_addr(slot, total * 8), ((n * 8 + 63) / 64) * 64);
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
         }
         total += n;
     };

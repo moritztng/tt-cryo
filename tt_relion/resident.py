@@ -21,7 +21,8 @@ import numpy as np
 import torch
 import ttnn
 
-from .fast_ops import _INV_FACE, direct_operands_fast, direct_operands_rm_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast
+from .fast_ops import (_INV_FACE, cand_window_cut_fast, direct_operands_fast, direct_operands_rm_fast,
+                       slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
 _OZ_CAND_COMPACT = cand_compact
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
@@ -569,14 +570,27 @@ class Resident:
             t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
                                     dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
             ts = self._sub("rd_thr_s", ts)
-            if cand_compact is _OZ_CAND_COMPACT and len(compact_chunks) > 1:
-                wait_cb = (lambda t_s: self._sleep_sync(t_s, ("cand_scan", rows, bool(rmin_exact)),
+            if cand_compact is _OZ_CAND_COMPACT:
+                caps = getattr(self, "_cand_caps", None)
+                if caps is None:
+                    caps = {}
+                    self._cand_caps = caps
+                cap_k = (getattr(self, "ref_key", None), rows, total_O)
+                cap_cur = caps.get(cap_k)
+                def _bump_cap(new_cap):
+                    c_lim = min(int(new_cap), 8192)
+                    if c_lim > (caps.get(cap_k) or 0):
+                        caps[cap_k] = c_lim
+                wait_cb = (lambda t_s: self._sleep_sync(t_s, ("cand_scan", rows, total_O, bool(rmin_exact)),
                            len(compact_chunks))) if (COARSE_PIPE and not SUB and self.dev is not None) else None
-                results = cand_compact_many(compact_chunks, t_thr, rows, sub=self._sub, wait=wait_cb)
+                results = cand_compact_many(compact_chunks, t_thr, rows, cap=cap_cur, sub=self._sub, wait=wait_cb,
+                                            row_of=row_of, cap_cb=_bump_cap)
                 ts = time.time()
                 for D, o0, O, res in results:
                     if res is None:
                         overflowed.append((D, o0, O))
+                    elif len(res) == 3:
+                        rr.append(res[0]); oo.append(res[1]); vv.append(res[2])
                     else:
                         r_, c_ = np.divmod(res[0], O)
                         rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
@@ -602,12 +616,14 @@ class Resident:
                                        dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
             ts = self._sub("rd_thr_s", ts)
             still = []
-            if cand_compact is _OZ_CAND_COMPACT and len(overflowed) > 1:
-                results = cand_compact_many(overflowed, t_thr_ex, rows, sub=self._sub)
+            if cand_compact is _OZ_CAND_COMPACT:
+                results = cand_compact_many(overflowed, t_thr_ex, rows, sub=self._sub, row_of=row_of)
                 ts = time.time()
                 for D, o0, O, res in results:
                     if res is None:
                         still.append((D, o0, O))
+                    elif len(res) == 3:
+                        rr.append(res[0]); oo.append(res[1]); vv.append(res[2])
                     else:
                         r_, c_ = np.divmod(res[0], O)
                         rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
@@ -656,6 +672,10 @@ class Resident:
             r_ = i[k] // total_O
             self.c["cand"] = self.c.get("cand", 0) + len(k)
             return r_.astype(np.int32), (i[k] - r_ * total_O).astype(np.int32), dl[k].astype(np.float32), best
+        fast = cand_window_cut_fast(rr, oo, vv, plt, window, pn, N)
+        if fast is not None:
+            self.c["cand"] = self.c.get("cand", 0) + len(fast[0])
+            return fast
         rr = np.concatenate(rr)
         oo = np.concatenate(oo)
         vv = 2.0 * np.concatenate(vv).astype(np.float64) + plt[rr]

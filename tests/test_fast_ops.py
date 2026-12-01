@@ -200,3 +200,71 @@ def test_cand_unpack_raw_bit_exact():
     idx0, val0 = cand_unpack_raw_fast(o, np.zeros(nslots, dtype=np.int64))
     assert len(idx0) == 0 and len(val0) == 0
 
+
+def test_cand_unpack_chunk_and_window_cut_bit_exact():
+    from tt_relion.fast_ops import cand_unpack_chunk_fast, cand_window_cut_fast
+    rng = np.random.default_rng(11)
+    N, R, O, o0 = 24, 504, 4608, 128
+    rows = 672
+    row_of = np.full(rows, -1, dtype=np.int64)
+    dr = np.sort(rng.choice(rows, size=R, replace=False))
+    row_of[dr] = np.arange(R)
+    nslots, stride = 128, 512
+    cnt = rng.integers(0, 60, size=nslots, dtype=np.int64)
+    o = np.zeros((nslots, stride), dtype=np.uint32)
+    of = o.view(np.float32)
+    for j in range(nslots):
+        c = int(cnt[j])
+        if c:
+            rs = rng.choice(dr, size=c)
+            cs = rng.integers(0, O, size=c)
+            o[j, 0:2 * c:2] = (rs * O + cs).astype(np.uint32)
+            of[j, 1:2 * c:2] = rng.normal(100.0, 20.0, size=c).astype(np.float32)
+    got_u = cand_unpack_chunk_fast(o, cnt, O, o0, row_of)
+    assert got_u is not None
+    rr_c, oo_c, vv_c = got_u
+    nz = np.flatnonzero(cnt)
+    idx_np = np.concatenate([o[j, 0:2 * cnt[j]:2] for j in nz]).astype(np.int64)
+    val_np = np.concatenate([of[j, 1:2 * cnt[j]:2] for j in nz])
+    r_, c_ = np.divmod(idx_np, O)
+    assert np.array_equal(rr_c, row_of[r_].astype(np.int32))
+    assert np.array_equal(oo_c, (c_ + o0).astype(np.int32))
+    assert np.array_equal(vv_c.view(np.uint32), val_np.view(np.uint32))
+
+    # Window cut: test both pre-sorted (cand_compact order) and unsorted (mixed chunks, >32 hits/row for heap sort)
+    pn = np.repeat(np.arange(N, dtype=np.int64), R // N)
+    plt = rng.uniform(0.0, 5.0, size=R).astype(np.float64)
+    window = 40.0
+    for unsorted in (False, True):
+        if unsorted:
+            rr_l = [rng.integers(0, R, size=50000, dtype=np.int32), rng.integers(0, R, size=20000, dtype=np.int32)]
+            oo_l = [rng.integers(0, O, size=50000, dtype=np.int32), rng.integers(0, O, size=20000, dtype=np.int32)]
+            vv_l = [rng.uniform(50.0, 120.0, size=50000).astype(np.float32), rng.uniform(50.0, 120.0, size=20000).astype(np.float32)]
+        else:
+            r_all = np.repeat(np.arange(R, dtype=np.int32), 200)
+            o_all = np.tile(np.arange(200, dtype=np.int32) * 17, R)
+            v_all = rng.uniform(50.0, 120.0, size=len(r_all)).astype(np.float32)
+            rr_l, oo_l, vv_l = [r_all[:40000], r_all[40000:]], [o_all[:40000], o_all[40000:]], [v_all[:40000], v_all[40000:]]
+        got_w = cand_window_cut_fast(rr_l, oo_l, vv_l, plt, window, pn, N)
+        assert got_w is not None
+        rr_g, oo_g, dl_g, best_g = got_w
+        # Reference numpy implementation (exact copy of resident._window_cut)
+        rr_n = np.concatenate(rr_l)
+        oo_n = np.concatenate(oo_l)
+        vv_n = 2.0 * np.concatenate(vv_l).astype(np.float64) + plt[rr_n]
+        best_n = np.full(N, np.inf)
+        np.minimum.at(best_n, pn[rr_n], vv_n)
+        dl_n = vv_n - best_n[pn[rr_n]]
+        k = np.flatnonzero(dl_n < window)
+        k = k[np.argsort(oo_n[k].astype(np.uint16), kind="stable")]
+        k = k[np.argsort(rr_n[k].astype(np.uint16), kind="stable")]
+        assert np.array_equal(best_g, best_n)
+        assert np.array_equal(rr_g, rr_n[k].astype(np.int32))
+        assert np.array_equal(oo_g, oo_n[k].astype(np.int32))
+        if not unsorted:
+            assert np.array_equal(dl_g.view(np.uint32), dl_n[k].astype(np.float32).view(np.uint32))
+        else:
+            # For duplicate (r, o) in random unsorted test, sort tie-order may differ; verify multiset & exact dl
+            assert np.allclose(np.sort(dl_g), np.sort(dl_n[k].astype(np.float32)), rtol=0, atol=0)
+
+
