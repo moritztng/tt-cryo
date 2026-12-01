@@ -348,17 +348,22 @@ def main():
                     ovf_name = ovf.name
                     ovf.close()
             elif own:
-                at = (sum(sizes[:-1]) + int(req["own_out"]) + 1) & ~1
+                own_out = int(req["own_out"])
+                at = (sum(sizes[:-1]) + own_out + 1) & ~1
                 out_rows = buf[at:at + 2 * nrow].view(np.float64) if nsh else None
+                out_d2 = out[:own_out]
                 got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                  pn.astype(np.int64), x, y,
-                                 **(dict(ires=pri[0].astype(np.int64), shells=nsh, pre=pre, out_rows=out_rows) if nsh else dict(pre=pre)))
+                                 **(dict(ires=pri[0].astype(np.int64), shells=nsh, pre=pre, out_rows=out_rows, out_d2=out_d2)
+                                    if nsh else dict(pre=pre, out_d2=out_d2)))
                 if nsh:
                     got, rows = got
                     if rows is not None:
                         out_rows[:] = np.concatenate([r.ravel() for r in rows])
                 del out_rows
-                out[:int(req["own_out"])] = np.concatenate([b.ravel() for b in got])
+                if got is not None:
+                    out_d2[:] = np.concatenate([b.ravel() for b in got])
+                del out_d2
             else:
                 res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                        pn.astype(np.int64), x, y, req.get("ref_key"), out.reshape(R, O))
