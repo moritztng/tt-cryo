@@ -1149,7 +1149,7 @@ class Resident:
                 p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
                              half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni)
-                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, proj_rot.last_variant), len(oi))
+                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, getattr(proj_rot, "last_variant", None)), len(oi))
                 sh = None
                 v = None
                 if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63

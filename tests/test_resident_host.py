@@ -651,17 +651,28 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
     monkeypatch.setattr(R.time, "time", lambda: now[0])
     monkeypatch.setattr(R.time, "sleep", lambda d: (slept.append(d), now.__setitem__(0, now[0] + d)))
     monkeypatch.setattr(R, "SYNC_SLEEP", 0.5)
-    for recent, want in ((0, [0.5, 0.5, 0.5]), (2, [0.5, 0.5, 1.0])):
+    for recent, want in ((0, [0.05, 0.05, 0.05]), (2, [0.05, 0.05, 0.10])):
         monkeypatch.setattr(R, "SYNC_RECENT", recent)
         r, dev = Resident.__new__(Resident), [0.0]
         r.dev, r.pred, r.c = None, {}, dict(proj_s=0.0, slept_s=0.0)
         monkeypatch.setattr(R.ttnn, "synchronize_device", lambda d: now.__setitem__(0, max(now[0], dev[0])), raising=False)
         del slept[:]
-        for per, unit in ((1, 9.0), (2, 1.0), (1, 2.0), (1, 2.0), (1, 2.0)):      # build, a fast run, three slow ones
+        for per, unit in ((1, 0.9), (2, 0.1), (1, 0.2), (1, 0.2), (1, 0.2)):      # build, a fast run, three slow ones
             t0 = now[0]
             dev[0] = t0 + unit * per
             assert r._mark("proj_s", t0, ("k",), per) == dev[0]
         assert np.allclose(slept, want) and np.isclose(r.c["slept_s"], sum(want))
+    # A late compile outlier (>=1.5 s) does not poison pred, and an overshoot halves pred.
+    monkeypatch.setattr(R, "SYNC_RECENT", 0)
+    r, dev = Resident.__new__(Resident), [0.0]
+    r.dev, r.pred, r.c = None, {}, dict(proj_s=0.0, slept_s=0.0)
+    monkeypatch.setattr(R.ttnn, "synchronize_device", lambda d: now.__setitem__(0, max(now[0], dev[0])), raising=False)
+    del slept[:]
+    for per, unit in ((1, 5.0), (1, 8.0), (1, 0.2), (1, 0.01)):
+        t0 = now[0]
+        dev[0] = t0 + unit * per
+        r._mark("proj_s", t0, ("k",), per)
+    assert np.allclose(slept, [0.1]) and np.isclose(r.pred[("proj_s", "k")][0], 0.1)
 
 
 @pytest.mark.parametrize("shift", [False, True])
