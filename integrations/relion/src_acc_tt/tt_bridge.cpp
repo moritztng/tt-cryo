@@ -1034,7 +1034,7 @@ bool wavgFusedNative(
 			else
 			{
 				const double pred = sc.half[(size_t)s] * den;
-				if (std::fabs(cp - pred) > 2e-5 * pred)
+				if (std::fabs(cp - pred) > 1e-5 * pred)
 					return false;
 			}
 			sc.q_min[(size_t)s] += cp;
