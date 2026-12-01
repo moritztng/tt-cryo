@@ -8,7 +8,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 
 --- a/src/acc/cpu/cpu_kernels/BP.h
 +++ b/src/acc/cpu/cpu_kernels/BP.h
-@@ -8,6 +8,125 @@
+@@ -8,6 +8,134 @@
  #include "src/acc/acc_backprojector.h"
  #include "src/acc/cpu/cpu_kernels/helper.h"
  
@@ -109,8 +109,17 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +			_mm512_store_ps(are, vreal); _mm512_store_ps(aim, vimag); _mm512_store_ps(afw, vfw);
 +			_mm512_store_si512(asi, vsi);
 +			if (live == (uint16_t)0xFFFF) {
-+				for (int k = 0; k < 16; k++)
-+					sl[asi[k]].push_back({axp[k], ayp[k], azp[k], are[k], aim[k], afw[k]});
++				if ((neg == 0 || neg == (uint16_t)0xFFFF) && asi[0] == asi[15]) {
++					AccSplatLog::List &dst = sl[asi[0]];
++					const size_t old_sz = dst.size();
++					if (old_sz + 16 > dst.capacity()) dst.reserve(old_sz + 16 > dst.capacity() * 2 ? old_sz + 16 : dst.capacity() * 2);
++					dst.resize(old_sz + 16);
++					AccSplatPixel *dp = dst.data() + old_sz;
++					for (int k = 0; k < 16; k++) dp[k] = {axp[k], ayp[k], azp[k], are[k], aim[k], afw[k]};
++				} else {
++					for (int k = 0; k < 16; k++)
++						sl[asi[k]].push_back({axp[k], ayp[k], azp[k], are[k], aim[k], afw[k]});
++				}
 +				row_added += 16;
 +			} else {
 +				uint32_t m = live;
@@ -294,6 +303,22 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +#endif
  
  inline void  markSignificant(const XFLOAT  *weights,
+--- a/src/acc/acc_backprojector.h
++++ b/src/acc/acc_backprojector.h
+@@ -68,10 +68,13 @@
+ 	std::mutex lists, *slabs;
+ 	std::condition_variable slot;                       // a flusher is done
+ 	std::vector<std::vector<List> > pending;            // per slab, the lists handed in
++	std::vector<size_t> pending_slab_pixels;            // pending pixel count per slab
++	std::vector<unsigned char> slab_busy;               // 1 while a flusher applies this slab
+ 	std::vector<List> spare;                            // empty lists that keep their memory
+ 	size_t pending_pixels, batch_pixels;
+ 	int nslabs, init_z, flushing, flushers;
+ 	AccSplatLog(int mdl_z, int mdl_init_z): slabs(new std::mutex[mdl_z / SLAB + 2]), pending(mdl_z / SLAB + 1),
++		pending_slab_pixels(mdl_z / SLAB + 1, 0), slab_busy(mdl_z / SLAB + 1, 0),
+ 		pending_pixels(0), batch_pixels(4u << 20), nslabs(mdl_z / SLAB + 1), init_z(mdl_init_z), flushing(0), flushers(8) {}
+ 	~AccSplatLog() { delete [] slabs; }
+ };
 --- a/src/acc/acc_backprojector_impl.h
 +++ b/src/acc/acc_backprojector_impl.h
 @@ -86,6 +86,71 @@
@@ -368,15 +393,123 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  #endif
  void AccBackprojector::splatTake(AccSplatLog::Lists &log)
  {
-@@ -161,6 +226,11 @@
+@@ -106,16 +171,20 @@
+ 		for (int s = 0; s < splat->nslabs; s++)
+ 		{
+ 			AccSplatLog::List &a = log.slab[s];
+-			if (!a.empty()) { splat->pending[s].emplace_back(); splat->pending[s].back().swap(a); }
+-			else if (a.capacity() && splat->spare.size() < (size_t)64 * splat->nslabs) { splat->spare.emplace_back(); splat->spare.back().swap(a); }
++			if (!a.empty())
++			{
++				splat->pending_slab_pixels[s] += a.size();
++				splat->pending[s].emplace_back();
++				splat->pending[s].back().swap(a);
++			}
++			else if (a.capacity() && splat->spare.size() < (size_t)512 * splat->nslabs) { splat->spare.emplace_back(); splat->spare.back().swap(a); }
+ 		}
+ 		splat->pending_pixels += log.n;
+ 		log.n = 0;
+ 		waiting = splat->pending_pixels;
+ 	}
+-	// A thread that fills a batch applies one if a flusher slot is free, and the others keep appending. If they
+-	// outrun the flushers, a thread that finds two batches waiting queues for a slot, so the log stays bounded.
+-	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 2 * splat->batch_pixels);
++	// A thread that fills a batch applies one if a flusher slot is free, and the others keep appending.
++	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 4 * splat->batch_pixels);
+ }
+ 
+ void AccBackprojector::sharedFlush()
+@@ -143,31 +212,60 @@
+ 	// the splat of CpuKernels::backprojectRef3D, same weights and products, one walk up through the volume
+ 	const size_t mdl_x = mdlX, mdl_x_mdl_y = (size_t)mdlX * (size_t)mdlY;
+ 	XFLOAT *v = d_mdlReal;
+-	// The flusher takes everything waiting at once and walks it up through the volume. (Taking each slab's lists
+-	// only on arrival made three times as many walks, each with a third of the pixels per line it pulled in.)
+-	std::vector<std::vector<AccSplatLog::List> > batch(splat->nslabs);
+-	{
+-		std::lock_guard<std::mutex> l(splat->lists);
+-		batch.swap(splat->pending);
+-		splat->pending_pixels = 0;
+-	}
+-	for (int s = 0; s < splat->nslabs; s++)
++	static const int ahead = []{ const char *e = getenv("TT_RELION_SPLAT_AHEAD"); return e ? atoi(e) : 32; }();
++	// Per-slab work-stealing: pick the heaviest non-adjacent slab so flushers never convoy on equator slabs.
++	std::vector<AccSplatLog::List> take;
++	size_t done_pixels = 0;
++	const size_t quota = splat->batch_pixels;
++	for (;;)
+ 	{
+-		std::vector<AccSplatLog::List> &take = batch[s];
+-		if (take.empty()) continue;
++		int best_s = -1;
++		size_t best_n = 0;
+ 		{
+-			std::lock_guard<std::mutex> l0(splat->slabs[s]), l1(splat->slabs[s + 1]);
++			std::unique_lock<std::mutex> l(splat->lists);
++			for (;;)
++			{
++				best_s = -1;
++				best_n = 0;
++				bool any_pending = false;
++				for (int s = 0; s < splat->nslabs; s++)
++				{
++					size_t pn = splat->pending_slab_pixels[s];
++					if (!pn) continue;
++					any_pending = true;
++					if (splat->slab_busy[s]) continue;
++					if (s > 0 && splat->slab_busy[s - 1]) continue;
++					if (s + 1 < splat->nslabs && splat->slab_busy[s + 1]) continue;
++					if (pn > best_n) { best_n = pn; best_s = s; }
++				}
++				if (best_s >= 0)
++				{
++					splat->slab_busy[best_s] = 1;
++					take.swap(splat->pending[best_s]);
++					splat->pending_pixels -= best_n;
++					splat->pending_slab_pixels[best_s] = 0;
++					break;
++				}
++				if (!tail || !any_pending) break;
++				splat->slot.wait(l);
++			}
++		}
++		if (best_s < 0) break;
++		{
+ 			for (size_t k = 0; k < take.size(); k++)
  			{
  				const AccSplatPixel *px = &take[k][0];
  				const size_t run1 = take[k].size();
 +#ifdef TT_SPLAT_AVX512
-+				static const int ahead = []{ const char *e = getenv("TT_RELION_SPLAT_AHEAD"); return e ? atoi(e) : 0; }();
 +				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, ahead);
 +				continue;
 +#endif
  				for (size_t i = 0; i < run1; i++)
  				{
  					// TT_RELION_SPLAT_AHEAD=<n> (rlx-lsum): fetch the eight voxel pairs of the pixel n places ahead in its
+ 					// list for writing. A list holds a slab's pixels as they came, so nearly every pixel lands on lines the
+ 					// caches have not seen; the addresses are known, so they can be asked for early. Nothing about
+ 					// the sums changes: same terms, same order.
+-					static const int ahead = []{ const char *e = getenv("TT_RELION_SPLAT_AHEAD"); return e ? atoi(e) : 0; }();
+ 					if (ahead > 0 && i + ahead < run1)
+ 					{
+ 						const AccSplatPixel &a = px[i + ahead];
+@@ -234,13 +331,18 @@
+ 				}
+ 			}
+ 		}
++		done_pixels += best_n;
+ 		std::lock_guard<std::mutex> l(splat->lists);
+ 		for (size_t k = 0; k < take.size(); k++)
+-			if (splat->spare.size() < (size_t)64 * splat->nslabs && take[k].capacity() <= (1u << 17))
++			if (splat->spare.size() < (size_t)512 * splat->nslabs && take[k].capacity() <= (1u << 17))
+ 			{
+ 				take[k].clear();
+ 				splat->spare.emplace_back();
+ 				splat->spare.back().swap(take[k]);
+ 			}
++		take.clear();
++		splat->slab_busy[best_s] = 0;
++		splat->slot.notify_all();
++		if (!tail && done_pixels >= quota && splat->pending_pixels < 2 * splat->batch_pixels) break;
+ 	}
+ 	TTProf::toc(tail ? region : r_apply);
