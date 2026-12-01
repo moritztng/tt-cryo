@@ -43,6 +43,9 @@ RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
 OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)     # orientations per product. Each chunk is
                 # its own run of programs, so a small batch (one 512-row tile) may be cheaper on fewer, wider chunks
+# Wider chunk width for COARSE_HIFI4=1 (0 = use OCH): 12288 turns it004-it013 (O=4608) into 1 chunk (eliminating the
+# tail dense_filter readback) and it014 (O=36864) into 3 exact chunks instead of 9.
+OCH_HIFI4 = int(os.environ.get("TT_RELION_OCH_HIFI4", "0"))
 RUP = 64        # uploaded rows come in whole steps of this: a fine pass has a new row count on every call, and
                 # each new shape costs seconds of program builds
 TBLK = 1 << 14  # voxels per block of the table build (1 MB of table)
@@ -425,12 +428,13 @@ class Resident:
     def _rowmax(self, t):
         return ttnn.to_torch(ttnn.max(ttnn.abs(t), dim=-1)).double().numpy().reshape(-1)[:int(t.shape[0])]
 
-    def _project(self, eul, pad_och=False):
+    def _project(self, eul, pad_och=False, och=None):
         """Euler matrices [O, 9] -> per chunk the projections B [O, K] and B^2, fp32 on the chip."""
+        och = OCH if och is None else och
         out = []
-        for o0 in range(0, len(eul), OCH):
-            e = eul[o0:o0 + OCH]
-            Op = OCH if (pad_och and len(eul) > OCH and len(e) >= OCH // 2) else (-(-len(e) // OBLK) * OBLK)
+        for o0 in range(0, len(eul), och):
+            e = eul[o0:o0 + och]
+            Op = och if (pad_och and len(eul) > och and len(e) >= och // 2) else (-(-len(e) // OBLK) * OBLK)
             rot = np.zeros((Op, 8), np.float32)
             rot[:len(e), :6] = e[:, [0, 1, 3, 4, 6, 7]] * self.pf
             rot[len(e):] = rot[0]               # pad with a real orientation, so the maxima are the set's own
@@ -1026,6 +1030,7 @@ class Resident:
         rkey = (ref_key, n, n2, hifi4) if ref_key is not None else None
         ref_bytes = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
         omax = max(OBLK, self.free // 3 // ref_bytes // OBLK * OBLK)
+        och = max(OBLK, min(OCH_HIFI4, omax) // OBLK * OBLK) if (hifi4 == 1 and OCH_HIFI4 > 0) else OCH
         if len(eul) > omax:
             rkey = None
         held = rkey is not None and rkey == self.ref_key
@@ -1044,7 +1049,7 @@ class Resident:
                 refs, (s, s2) = self.refs, self.bal
             else:
                 ne = len(eul[o0:o0 + omax])
-                refs = self._project(eul[o0:o0 + omax], pad_och=bool(hifi4))
+                refs = self._project(eul[o0:o0 + omax], pad_och=bool(hifi4), och=och)
                 nblk = -(-ne // OBLK)
                 t0 = self._mark("proj_s", t0, (self.NC,), nblk)
                 s, s2 = self._balance(refs, ma, ma2, n, n2, hifi4=hifi4)
