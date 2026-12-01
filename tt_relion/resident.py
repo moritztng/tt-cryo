@@ -1331,9 +1331,7 @@ class Resident:
                 or pkey not in self.pixsets or self.pixsets[pkey][1] != len(x)
                 or ("lanes", pkey) not in self.pixsets or self.phase.get(("lanes", pkey)) is None):
             return None
-        _, _, lx, ly, pix_i32, dst_flat, pad_rm, NC = self._lane_xy[pkey]
-        if not self._turns_ok(lx, ly):
-            return None
+        _, _, _, _, pix_i32, dst_flat, pad_rm, NC = self._lane_xy[pkey]
         return self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC, pad_rm=pad_rm)
 
     def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0,
