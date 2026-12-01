@@ -54,6 +54,59 @@ void direct_operands_c(const float *xr, const float *xi, const float *w,
     }
 }
 
+void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
+                          const int32_t *pix, const int32_t *dst_rm,
+                          float *out, int N, int N_pad, int P, int n_pix, int NC) {
+    const size_t pstride = (size_t)NC * 3072;
+    if (pix == NULL) {
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * pstride;
+            for (int c = 0; c < NC; c++) {
+                int j0 = c * 1024;
+                int rem = P - j0;
+                int cnt = rem > 1024 ? 1024 : (rem > 0 ? rem : 0);
+                float *og  = o + (size_t)c * 3072;
+                float *or_ = og + 1024;
+                float *oi_ = og + 2048;
+                for (int l = 0; l < cnt; l++) {
+                    double g = sqrt((double)wx[j0 + l]);
+                    og[l]  = (float)g;
+                    or_[l] = (float)(g * (double)rx[j0 + l]);
+                    oi_[l] = (float)(g * (double)ix[j0 + l]);
+                }
+                if (cnt < 1024) {
+                    size_t z = (size_t)(1024 - cnt) * sizeof(float);
+                    memset(og  + cnt, 0, z);
+                    memset(or_ + cnt, 0, z);
+                    memset(oi_ + cnt, 0, z);
+                }
+            }
+        }
+        if (N_pad > N) {
+            memset(out + (size_t)N * pstride, 0, (size_t)(N_pad - N) * pstride * sizeof(float));
+        }
+    } else {
+        memset(out, 0, (size_t)N_pad * pstride * sizeof(float));
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * pstride;
+            for (int j = 0; j < n_pix; j++) {
+                int p = pix[j];
+                double g = sqrt((double)wx[p]);
+                int d = dst_rm[j];
+                o[d]        = (float)g;
+                o[d + 1024] = (float)(g * (double)rx[p]);
+                o[d + 2048] = (float)(g * (double)ix[p]);
+            }
+        }
+    }
+}
+
 int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *ni,
                     int n_img, int sp, int S, double *v_out, double *rows_out) {
     const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
@@ -120,6 +173,8 @@ def _load_lib():
         lib = ctypes.CDLL(so)
         lib.direct_operands_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4
         lib.direct_operands_c.restype = None
+        lib.direct_operands_rm_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 5
+        lib.direct_operands_rm_c.restype = None
         lib.unpack_shells_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
@@ -159,6 +214,34 @@ def direct_operands_fast(xr, xi, w, NC, dst_flat, pix=None):
         xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
         pix_ptr, dst_flat.ctypes.data, out.ctypes.data,
         N, P, len(dst_flat), NC * 32 * 96,
+    )
+    return out
+
+
+def slot_to_dst_rm(slot: np.ndarray) -> np.ndarray:
+    """Flat index in [NC, 3, 1024] (channel 0) for each slot = ch*1024 + lane (linear tile-face order)."""
+    s = np.asarray(slot, dtype=np.int32)
+    return ((s >> 10) * 3072 + (s & 1023)).astype(np.int32)
+
+
+def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0):
+    """Bit-exact [N_pad, NC, 3, 1024] fp32 (g, g*xr, g*xi) in linear tile-face order for ROW_MAJOR upload."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    xr_c = np.ascontiguousarray(xr, dtype=np.float32)
+    xi_c = np.ascontiguousarray(xi, dtype=np.float32)
+    w_c = np.ascontiguousarray(w, dtype=np.float32)
+    N, P = xr_c.shape
+    N_pad = max(N, int(n_pad))
+    out = np.empty((N_pad, NC, 3, 1024), dtype=np.float32)
+    pix_ptr = None if pix is None else pix.ctypes.data
+    dst_ptr = None if dst_rm is None else dst_rm.ctypes.data
+    n_pix = 0 if dst_rm is None else len(dst_rm)
+    lib.direct_operands_rm_c(
+        xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
+        pix_ptr, dst_ptr, out.ctypes.data,
+        N, N_pad, P, n_pix, NC,
     )
     return out
 
