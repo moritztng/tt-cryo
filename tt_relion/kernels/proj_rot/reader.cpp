@@ -44,7 +44,8 @@ void kernel_main() {
     const auto s_pix = TensorAccessor(pix_args, get_common_arg_val<uint32_t>(1), PAGE);
     const auto s_rot = TensorAccessor(rot_args, get_common_arg_val<uint32_t>(2), 32);
     const uint32_t o0 = get_arg_val<uint32_t>(0);
-    const uint32_t NA = DIRECT ? 2 * get_arg_val<uint32_t>(2) + 1 : 0;     // T translations, a runtime argument
+    const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
+    const uint32_t NA = DIRECT ? 2 * T + 1 : 0;                           // T translations, a runtime argument
     const uint32_t S = get_arg_val<uint32_t>(3);                           // image pages per chunk in the tensor, >= NA
     const uint32_t NG = NA ? get_arg_val<uint32_t>(4) : 0;
     const uint32_t GS = get_arg_val<uint32_t>(5);                          // pages from one group to the next in a chunk
@@ -65,22 +66,24 @@ void kernel_main() {
     const bool fast_bank =
         (s_tab.get_noc_addr(8) == bank_base[0] + BRICK) && (s_tab.get_noc_addr(15) == bank_base[7] + BRICK);
 
-    const auto images_dual_at = [&](uint32_t g, uint32_t a0, uint32_t ap) {
+    const auto images_dual_at = [&](uint32_t g, uint32_t a0, uint32_t ap, uint32_t tg) {
         const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
         mbox[0] = ap;
         mbox[1] = a0;
+        mbox[2] = tg;
         asm volatile("" ::: "memory");
         *sem_go = ++seq;
         if (TL) {
-            const uint32_t half = (NA >> 1) >> 1;
+            const uint32_t half = tg >> 1;
             if (g == 0) noc_async_read_page(a0 + 2 * NG * TL, s_img, ap);
             for (uint32_t t = 0; t < half; ++t) {
                 noc_async_read_page(a0 + g * TL + t, s_img, ap + (2 * t + 1) * PAGE);
                 noc_async_read_page(a0 + (NG + g) * TL + t, s_img, ap + (2 * t + 2) * PAGE);
             }
         } else {
+            const uint32_t na_g = 2 * tg + 1;
             const uint32_t j0 = g ? 1 : 0;
-            const uint32_t mid = j0 + ((NA - j0) >> 1);
+            const uint32_t mid = j0 + ((na_g - j0) >> 1);
             for (uint32_t j = j0; j < mid; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
         }
         noc_async_read_barrier();
@@ -88,15 +91,18 @@ void kernel_main() {
         asm volatile("" ::: "memory");
     };
 
-    const auto images_dual = [&](uint32_t g, uint32_t a0) {
+    const auto images_dual = [&](uint32_t g, uint32_t a0, uint32_t tg) {
         cb_reserve_back(cb_a, NA);
-        images_dual_at(g, a0, get_write_ptr(cb_a));
+        images_dual_at(g, a0, get_write_ptr(cb_a), tg);
         cb_push_back(cb_a, NA);
     };
 
     uint32_t o_cur = o0;
     for (uint32_t r = 0; r < n_runs; ++r) {
         const uint32_t rlen = get_arg_val<uint32_t>(8 + r);
+        const uint32_t r_ni = DIRECT ? get_arg_val<uint32_t>(16 + r) : 0;
+        uint32_t ng_r = (DIRECT && T) ? ((r_ni + T - 1) / T) : 0;
+        if (ng_r > NG) ng_r = NG;
         for (uint32_t off = 0; off < rlen; off += OB) {
             const uint32_t nb = (rlen - off < OB) ? (rlen - off) : OB;
             cb_reserve_back(cb_c, 6 * OB);
@@ -235,13 +241,19 @@ void kernel_main() {
                     cb_pop_front(cb_i, 5);
                     cb_push_back(cb_v, 16);
                     if (OB == 1 && DIRECT) {
-                        for (uint32_t g = 0; g < NG; ++g)
-                            images_dual(g, (part * NC + ch) * S + g * GS);
+                        for (uint32_t g = 0; g < ng_r; ++g) {
+                            const uint32_t rem = r_ni - g * T;
+                            const uint32_t tg = rem < T ? rem : T;
+                            images_dual(g, (part * NC + ch) * S + g * GS, tg);
+                        }
                     } else if (OB > 1 && b == 0 && NG) {
                         cb_reserve_back(cb_a, NG * NA);
                         const uint32_t ap0 = get_write_ptr(cb_a);
-                        for (uint32_t g = 0; g < NG; ++g)
-                            images_dual_at(g, (part * NC + ch) * S + g * GS, ap0 + g * NA * PAGE);
+                        for (uint32_t g = 0; g < ng_r; ++g) {
+                            const uint32_t rem = r_ni - g * T;
+                            const uint32_t tg = rem < T ? rem : T;
+                            images_dual_at(g, (part * NC + ch) * S + g * GS, ap0 + g * NA * PAGE, tg);
+                        }
                         cb_push_back(cb_a, NG * NA);
                     }
                 }

@@ -226,8 +226,10 @@ inline void lerps(uint32_t cb_o) {
     cb_pop_front(cb_f, 3);
 }
 
-inline void d2(uint32_t T, uint32_t NG, bool first, bool last, bool own_a) {
+inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bool own_a) {
     const uint32_t NA = 2 * T + 1;
+    uint32_t ng_r = (r_ni + T - 1) / T;
+    if (ng_r > NG) ng_r = NG;
     cb_wait_front(cb_b, 2);
     if (own_a) cb_wait_front(cb_a, NA);
     cb_reserve_back(cb_gb, 2);
@@ -248,12 +250,14 @@ inline void d2(uint32_t T, uint32_t NG, bool first, bool last, bool own_a) {
     cb_pop_front(cb_b, 2);
     cb_wait_front(cb_gb, 2);
     const uint32_t cb_o = last ? cb_out : cb_acc;
-    for (uint32_t g = 0; g < NG; ++g) {
+    for (uint32_t g = 0; g < ng_r; ++g) {
+        const uint32_t rem = r_ni - g * T;
+        const uint32_t tg = rem < T ? rem : T;
         if (own_a) cb_wait_front(cb_a, NA);
         const uint32_t a_off = own_a ? 0 : g * NA;
-        if (!first) cb_wait_front(cb_acc, T);
-        cb_reserve_back(cb_o, T);
-        for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t t = 0; t < tg; ++t) {
+            if (!first) cb_wait_front(cb_acc, 1);
+            cb_reserve_back(cb_o, 1);
             tile_regs_acquire();
             copy_tile_to_dst_init_short(cb_gb);
             copy_tile(cb_gb, 0, 0);
@@ -270,7 +274,7 @@ inline void d2(uint32_t T, uint32_t NG, bool first, bool last, bool own_a) {
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
             if (!first) {
-                cp(cb_acc, t, 1);
+                cp(cb_acc, 0, 1);
                 add_binary_tile_init();
                 add_binary_tile(0, 1, 0);
             }
@@ -278,9 +282,9 @@ inline void d2(uint32_t T, uint32_t NG, bool first, bool last, bool own_a) {
             tile_regs_wait();
             pack_tile(0, cb_o);
             tile_regs_release();
+            cb_push_back(cb_o, 1);
+            if (!first) cb_pop_front(cb_acc, 1);
         }
-        cb_push_back(cb_o, T);
-        if (!first) cb_pop_front(cb_acc, T);
         if (own_a) cb_pop_front(cb_a, NA);
     }
     cb_pop_front(cb_gb, 2);
@@ -299,6 +303,7 @@ void kernel_main() {
     binary_op_init_common(cb_xy, cb_c, cb_out);
     for (uint32_t r = 0; r < n_runs; ++r) {
         const uint32_t rlen = get_arg_val<uint32_t>(8 + r);
+        const uint32_t r_ni = DIRECT ? get_arg_val<uint32_t>(16 + r) : 0;
         for (uint32_t off = 0; off < rlen; off += OB) {
             const uint32_t nb = (rlen - off < OB) ? (rlen - off) : OB;
             cb_wait_front(cb_c, 6 * OB);
@@ -307,7 +312,7 @@ void kernel_main() {
                 for (uint32_t ch = 0; ch < NC; ++ch) {
                     if (!AHEAD || ch + 1 < NC) coords(0, true);
                     lerps(T ? cb_b : cb_out);
-                    if (T) d2(T, NG, ch == 0, ch + 1 == NC, true);
+                    if (T) d2(T, NG, r_ni, ch == 0, ch + 1 == NC, true);
                 }
             } else {
                 for (uint32_t ch = 0; ch < NC; ++ch) {
@@ -322,7 +327,7 @@ void kernel_main() {
                             }
                             lerps(T ? cb_b : cb_out);
                             if (b == 0 && NG) cb_wait_front(cb_a, NG * NA);
-                            if (T) d2(T, NG, ch == 0, ch + 1 == NC, false);
+                            if (T) d2(T, NG, r_ni, ch == 0, ch + 1 == NC, false);
                         }
                     } else {
                         for (uint32_t b = 0; b < nb; ++b) {
@@ -330,7 +335,7 @@ void kernel_main() {
                             if (b + 1 == nb) cb_pop_front(cb_xy, 2);
                             lerps(T ? cb_b : cb_out);
                             if (b == 0 && NG) cb_wait_front(cb_a, NG * NA);
-                            if (T) d2(T, NG, ch == 0, ch + 1 == NC, false);
+                            if (T) d2(T, NG, r_ni, ch == 0, ch + 1 == NC, false);
                         }
                     }
                     if (NG) cb_pop_front(cb_a, NG * NA);
