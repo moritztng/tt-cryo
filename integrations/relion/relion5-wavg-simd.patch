@@ -1,0 +1,197 @@
+RELION 5 (relion5-wavg-simd, rlx-global3): AVX-512 / AVX2 (no-FMA, bit-exact) wavg_ref3D and zero stack-copy ZRows path.
+
+Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
+- Eliminates per-row stack copies of img_real, img_imag, ctfs, wdiff2s_parts, wdiff2s_XA, wdiff2s_AA, zr, zi in the sumsThroughZ() path.
+- Fuses ZRows::row accumulation, ref * ctf/part_scale, and wdiff2s update into one AVX-512 loop (when TT_BP_AVX512 is defined) or AVX2 loop with fp-contract=off (bit-exact IEEE-754 rounding).
+- When ref_read is true (AccRefCache hit), runs all y rows in a single call with zero stack arrays.
+- TT_RELION_WAVG_SIMD=0 falls back to the stock sumsThroughZ() path at run time.
+
+--- a/src/acc/cpu/cpu_kernels/wavg.h
++++ b/src/acc/cpu/cpu_kernels/wavg.h
+@@ -11,8 +11,123 @@
+ #include "src/acc/cpu/cpu_kernels/helper.h"
+ #include "src/acc/tt/tt_profile.h"
+ 
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++#pragma GCC push_options
++#ifdef TT_BP_AVX512
++#include <immintrin.h>
++#pragma GCC target("avx512f,avx512vl")
++#else
++#pragma GCC target("avx2")
++#endif
++#pragma GCC optimize("fp-contract=off")
++#endif
++
+ namespace CpuKernels
+ {
++
++static inline bool tt_wavg_simd_enabled() {
++	static const bool on = !(getenv("TT_RELION_WAVG_SIMD") && atoi(getenv("TT_RELION_WAVG_SIMD")) == 0);
++	return on;
++}
++
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
++template<bool REFCTF>
++static inline void tt_wavg_z_row_avx512(
++		const ZRows &zrows, int y, int xstart, int xend,
++		const XFLOAT * RESTRICT ref_r, const XFLOAT * RESTRICT ref_i,
++		const XFLOAT * RESTRICT img_r, const XFLOAT * RESTRICT img_i,
++		const XFLOAT * RESTRICT ctf, XFLOAT part_scale,
++		XFLOAT * RESTRICT wd_parts, XFLOAT * RESTRICT wd_xa, XFLOAT * RESTRICT wd_aa)
++{
++	const size_t nlive = zrows.live.size();
++	if (!nlive) return;
++	const int nx = zrows.n, ny = zrows.ny;
++	const int ay = y < 0 ? -y : y;
++	const XFLOAT *gr0 = &zrows.gr[(size_t)zrows.live[0] * nx];
++	const XFLOAT *gi0 = &zrows.gi[(size_t)zrows.live[0] * nx];
++	const size_t t0 = zrows.rep[zrows.live[0]];
++	const __m512 v_cy0 = _mm512_set1_ps(zrows.cos_y[t0 * ny + ay]);
++	const __m512 v_sy0 = _mm512_set1_ps(y < 0 ? -zrows.sin_y[t0 * ny + ay] : zrows.sin_y[t0 * ny + ay]);
++	const __m512 v_sw = _mm512_set1_ps(zrows.sw);
++	const __m512 v_two = _mm512_set1_ps((XFLOAT)2.0);
++	const __m512 v_pscale = _mm512_set1_ps(part_scale);
++
++	for (int x = xstart; x < xend; x += 16) {
++		const int rem = xend - x;
++		const __mmask16 km = rem >= 16 ? (uint16_t)0xFFFF : (uint16_t)((1u << rem) - 1u);
++		__m512 vr = _mm512_maskz_loadu_ps(km, gr0 + x);
++		__m512 vi = _mm512_maskz_loadu_ps(km, gi0 + x);
++		__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr, v_cy0), _mm512_mul_ps(vi, v_sy0));
++		__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi, v_cy0), _mm512_mul_ps(vr, v_sy0));
++		for (size_t k = 1; k < nlive; k++) {
++			const size_t tk = zrows.rep[zrows.live[k]];
++			const __m512 v_cyk = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++			const __m512 v_syk = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++			__m512 vrk = _mm512_maskz_loadu_ps(km, &zrows.gr[(size_t)zrows.live[k] * nx] + x);
++			__m512 vik = _mm512_maskz_loadu_ps(km, &zrows.gi[(size_t)zrows.live[k] * nx] + x);
++			vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk), _mm512_mul_ps(vik, v_syk)));
++			vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk), _mm512_mul_ps(vrk, v_syk)));
++		}
++		__m512 vsc = REFCTF ? _mm512_maskz_loadu_ps(km, ctf + x) : v_pscale;
++		__m512 vrr = _mm512_mul_ps(_mm512_maskz_loadu_ps(km, ref_r + x), vsc);
++		__m512 vri = _mm512_mul_ps(_mm512_maskz_loadu_ps(km, ref_i + x), vsc);
++		__m512 vir = _mm512_maskz_loadu_ps(km, img_r + x);
++		__m512 vii = _mm512_maskz_loadu_ps(km, img_i + x);
++
++		__m512 vtr = _mm512_sub_ps(_mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii));
++		__m512 vti = _mm512_add_ps(_mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir));
++		__m512 vxa = _mm512_add_ps(_mm512_mul_ps(vrr, vtr), _mm512_mul_ps(vri, vti));
++		__m512 vaa = _mm512_add_ps(_mm512_mul_ps(vrr, vrr), _mm512_mul_ps(vri, vri));
++		__m512 vxx = _mm512_add_ps(_mm512_mul_ps(vir, vir), _mm512_mul_ps(vii, vii));
++
++		__m512 vparts = _mm512_maskz_loadu_ps(km, wd_parts + x);
++		__m512 vout_xa = _mm512_maskz_loadu_ps(km, wd_xa + x);
++		__m512 vout_aa = _mm512_maskz_loadu_ps(km, wd_aa + x);
++
++		__m512 vd_parts = _mm512_sub_ps(_mm512_mul_ps(v_sw, _mm512_add_ps(vaa, vxx)), _mm512_mul_ps(v_two, vxa));
++		vparts = _mm512_add_ps(vparts, vd_parts);
++		vout_xa = _mm512_add_ps(vout_xa, vxa);
++		vout_aa = _mm512_add_ps(vout_aa, _mm512_mul_ps(v_sw, vaa));
++
++		_mm512_mask_storeu_ps(wd_parts + x, km, vparts);
++		_mm512_mask_storeu_ps(wd_xa + x, km, vout_xa);
++		_mm512_mask_storeu_ps(wd_aa + x, km, vout_aa);
++	}
++}
++
++template<bool REFCTF>
++static __attribute__((noinline)) void tt_wavg_z_cached_avx512(
++		const ZRows &zrows, int xSize, int ySize, int maxR,
++		const XFLOAT * RESTRICT cr_base, const XFLOAT * RESTRICT ci_base,
++		const XFLOAT * RESTRICT g_img_real, const XFLOAT * RESTRICT g_img_imag,
++		const XFLOAT * RESTRICT g_ctfs, XFLOAT part_scale,
++		XFLOAT * RESTRICT g_wdiff2s_parts, XFLOAT * RESTRICT g_wdiff2s_XA, XFLOAT * RESTRICT g_wdiff2s_AA)
++{
++	if (zrows.live.empty()) return;
++	unsigned long pixel = 0;
++	for (int iy = 0; iy < ySize; iy++) {
++		int xstart = 0, xend = xSize;
++		int y = iy;
++		if (iy > maxR) {
++			if (iy >= ySize - maxR)
++				y = iy - ySize;
++			else {
++				xstart = maxR;
++				xend = xstart + 1;
++			}
++		}
++		tt_wavg_z_row_avx512<REFCTF>(
++			zrows, y, xstart, xend,
++			cr_base + pixel, ci_base + pixel,
++			g_img_real + pixel, g_img_imag + pixel,
++			REFCTF ? (g_ctfs + pixel) : NULL, part_scale,
++			g_wdiff2s_parts + pixel, g_wdiff2s_XA + pixel, g_wdiff2s_AA + pixel);
++		pixel += (unsigned long)xSize;
++	}
++}
++#endif
+ 
+ // sincos lookup table optimization. Function translatePixel calls
+ // sincos(x*tx + y*ty). We precompute 2D lookup tables for x and y directions.
+@@ -94,6 +209,54 @@
+ 
+ 		XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
+ 		if (sumsThroughZ()) zrows.orientation(g_weights + bid * trans_num, significant_weight, weight_norm_inverse);
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
++		if (sumsThroughZ() && tt_wavg_simd_enabled()) {
++			if (ref_read) {
++				const XFLOAT *cr_base = ref_row->v;
++				const XFLOAT *ci_base = ref_row->v + (size_t)xSize * ySize;
++				tt_wavg_z_cached_avx512<REFCTF>(
++					zrows, xSize, ySize, projector.maxR,
++					cr_base, ci_base,
++					g_img_real, g_img_imag, g_ctfs, part_scale,
++					g_wdiff2s_parts, g_wdiff2s_XA, g_wdiff2s_AA);
++			} else {
++				unsigned long pixel = 0;
++				for (int iy = 0; iy < ySize; iy++) {
++					int xstart = 0, xend = xSize;
++					int y = iy;
++					if (iy > projector.maxR) {
++						if (iy >= ySize - projector.maxR)
++							y = iy - ySize;
++						else {
++							xstart = projector.maxR;
++							xend = xstart + 1;
++						}
++					}
++					if (REF3D)
++						projector.prefetch3Dmodel(xstart, xend, y, e0, e1, e3, e4, e6, e7);
++					for (int x = xstart; x < xend; x++) {
++						if (REF3D)
++							projector.project3Dmodel(x, y, e0, e1, e3, e4, e6, e7, ref_real[x], ref_imag[x]);
++						else
++							projector.project2Dmodel(x, y, e0, e1, e3, e4, ref_real[x], ref_imag[x]);
++					}
++					if (ref_fill) {
++						XFLOAT *cr = ref_row->v + pixel, *ci = ref_row->v + (size_t)xSize * ySize + pixel;
++						for (int x = xstart; x < xend; x++) { cr[x] = ref_real[x]; ci[x] = ref_imag[x]; }
++					}
++					tt_wavg_z_row_avx512<REFCTF>(
++						zrows, y, xstart, xend,
++						ref_real, ref_imag,
++						g_img_real + pixel, g_img_imag + pixel,
++						REFCTF ? (g_ctfs + pixel) : NULL, part_scale,
++						g_wdiff2s_parts + pixel, g_wdiff2s_XA + pixel, g_wdiff2s_AA + pixel);
++					pixel += (unsigned long)xSize;
++				}
++				if (ref_fill) AccRefCache::ready(ref_row);
++			}
++			ref_reads += ref_read;
++			continue;
++		}
++#endif
+ 		unsigned long pixel = 0;
+ 		for(int iy = 0; iy < ySize; iy++) {
+ 			int xstart = 0, xend = xSize;
+@@ -437,4 +600,8 @@
+ 
+ } // end of namespace CpuKernels
+ 
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++#pragma GCC pop_options
++#endif
++
+ #endif /* WAVG_KERNEL_H_ */
