@@ -1093,7 +1093,7 @@ def diff2_fine(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv,
         tx, ty = (np.frombuffer(mv, dtype=np.float32)[trans] for mv in (tx_mv, ty_mv))
         out = np.frombuffer(out_mv, dtype=np.float32)
         if _BATCH > 1:              # [T, O], this thread's rows of the batch result
-            grid = _fine_grid.get((image_size, imgX, imgY)) if _WAVG_FUSED and _OWN_DIRECT else None
+            grid = _get_fine_grid(image_size, imgX, imgY) if _WAVG_FUSED and _OWN_DIRECT else None
             acc = _collect(mdl_mv, eul_mv, tx, ty, re_mv, im_mv, corr_mv, geom, orientation_num, shells=grid)
             if grid is not None:
                 item, acc = acc, acc["out"]
@@ -1283,7 +1283,24 @@ def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None, ref0=None):
 # A particle whose fine pass does not carry them (_wavg_fused) goes the TT_RELION_WAVG way, or to RELION's kernel.
 _WAVG_FUSED = int(os.environ.get("TT_RELION_WAVG_FUSED", "") or 0)
 _native_wavg_fused = False  # set True by tt_bridge.cpp when it consumes (res, rows) natively
-_fine_grid = {}      # (image_size, imgX, imgY) -> (ires [P], shells), from the first wavg call on that grid
+_fine_grid = {}      # (image_size, imgX, imgY) -> (ires [P], shells), pre-populated or from first wavg call
+
+
+def _get_fine_grid(P, imgX, imgY):
+    """Return (ires [P], shells) matching RELION's 2D FFTW Mresol_fine, pre-populating on first fine batch
+    so zero particles fall back to unfused chip wavg at the start of a new image size."""
+    key = (P, imgX, imgY)
+    g = _fine_grid.get(key)
+    if g is not None:
+        return g
+    if _WAVG_FUSED > 0 and imgY > 0 and imgY % 2 == 0 and imgX == imgY // 2 + 1 and P == imgX * imgY and 2 * (imgX - 1) >= _WAVG_FUSED:
+        iy = np.arange(imgY, dtype=np.int64)
+        ip = np.where(iy < imgX, iy, iy - imgY)[:, None]
+        jp = np.arange(imgX, dtype=np.int64)[None, :]
+        r = np.floor(np.sqrt((ip * ip + jp * jp).astype(np.float64)) + 0.5).astype(np.int32)
+        ires = np.where((r < imgX) & ~((jp == 0) & (ip < 0)), r, np.int32(-1)).reshape(P)
+        g = _fine_grid.setdefault(key, (ires, imgX))
+    return g
 _fine_kept = {}      # a particle's orientation set (bytes) -> its fine pass's item, until its wavg takes it
 
 
@@ -1907,7 +1924,7 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
         own = _use_own(batch, same)
         ir, ii, w = (f32(mv).reshape(n, -1) for mv in (ir_mv, ii_mv, w_mv))
         # a batch of fine calls on their own sets: the shell rows for the particles' wavg come with it (_wavg_fused)
-        grid = _fine_grid.get((ir.shape[1], geom[8], geom[9])) if _WAVG_FUSED and _OWN_DIRECT and own and fine == n else None
+        grid = _get_fine_grid(ir.shape[1], geom[8], geom[9]) if _WAVG_FUSED and _OWN_DIRECT and own and fine == n else None
         res = diff2_coarse_batch(mdl_mv, eul, tx, ty, np.repeat(np.arange(n), tn), ir, ii, w, *geom, shared=same,
                                  prior=(lo, lt, window) if cand else None,
                                  own=[int(v) for v in on] if own else None, **({"shells": grid} if grid is not None else {}))
