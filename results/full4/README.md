@@ -58,3 +58,40 @@ dual-RISC-V `proj_rot`. `it004-it013` drops 315 -> 264 s (0.84x; `it013` stayed 
 308 -> 293 s (`it023` written at 929 s), and `final` drops 267 -> 242 s (235 s to `run_class001.mrc`). RELION's E-step
 timers sum to 1,195 s over 28 iterations (full14 1,320 s), M 9 s (10 s), outside E and M 345 s (472 s, -127 s). Chips
 are busy 30,372 chip-s over a 1,482 s span (0.640). Raw lines: `full15_status.txt`.
+
+## Pre-job 32-chip ABBA16 (09:46Z to 10:09Z, 1 Dec)
+
+`full15` base (`89a1ea8b`, `relion-xy`, `WAVG=248`, `SPLAT_AHEAD=32`) vs `full16` candidate (`40446ca7`, `relion-xza`:
+`rlx-late2` levers 9 to 16 + `rlx-global3` G4 to G7b + G8 `TT_RELION_POOL_DIV=2`, bit-exact stack `COARSE_HIFI4=0`).
+22 arms, AICLK min 1318 to 1343 MHz, 0 samples under 1200 MHz:
+- `it004`: wall 42.2/43.3 -> 38.2/40.2 s, 0/105,247 pose diffs.
+- `it014`: wall 62.4 -> 56.3/58.3 s, `estep1` 46.7 -> 41.1/42.3 s (-11%). G8 `POOL_DIV=2`: wall 56.3/56.3 s, `estep1` 41.2/40.5 s, 0/105,247 pose diffs (enabled for `full16`).
+- `it018`: wall 44.3 -> 44.3/44.3 s, `estep1` 28.6 -> 27.0/27.8 s, 0/105,247 diffs. `WAVG=200` flat on E span while doubling chip busy; kept `WAVG/WAVG_FUSED=248`.
+- `it026`: wall 123.4/119.4 -> 105.6/103.5 s, `estep1` 104.2/102.2 -> 87.0/86.7 s (-16%), 0/105,247 diffs (`n1`) and 1/105,247 (0.17 deg, `n0`, passes D159.3).
+
+## Twelfth full job, full16: 1,654 s (10:25Z to 10:53Z, 1 Dec)
+
+Tree `40446ca7`, build `relion-xza`, 9 ranks, K=4, `--j 288`, `--pool 12`, `TT_RELION_WAVG=248`,
+`TT_RELION_WAVG_FUSED=248`, `TT_RELION_NATIVE=1`, `TT_RELION_ITER_CLOCK=1`, `TT_RELION_RECON_TIMES=1`,
+`TT_RELION_POOL_DIV=2`. One mpirun, rc=0, 27:34.33 = 1,654 s, 27 iterations, unbroken, 0 real fallbacks, 0 `TT_FATAL`.
+
+Host: load1 0.07 before start, 469 GB available, foreign CPU 0.0 to 0.1 cores across all 60 s samples (quiet host by
+D170). Peak RSS sum 391 GB (39.5 GB per rank, 5.2 GB per chip server), min MemAvailable 131 GB.
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -139.129; full map FSC worst shell 0.9973 against the GPU seeds'
+0.9978 (corr 0.997480, margin -0.0006, allowed -0.02), half maps 1.0000 (corr 0.988025 / 0.988013); join 0.495 / 0.491.
+PASS.
+
+AICLK: 1,499 rows over 32 chips at 1 Hz. Active rows 46 to 1497 (1,452 rows, 46,464 samples): minimum 1325 MHz, median
+1350 MHz, 0 samples under 1200 MHz (the 6 samples at 800 MHz are row 1498 during close).
+
+Per phase (optimiser file times, s): `it001` 44, `it002` 101, `it003` 36, `it004-it013` 261, `it014-it017` 198,
+`it018-it022` 480 (`33 / 35 / 44 / 177 / 192`), `0.234 deg` x4 (`it023-it026`) 324 (`62 / 86 / 90 / 86`, mean 81 s vs
+`full15` 95 s), `final` 203 (vs `full15` 242 s). RELION E 1,532 s, M 7 s, outside 115 s; chips busy 28,158 chip-s over
+1,587 s span (0.554).
+
+Root cause of the 1,654 s wall (slower than `full15` 1,549 s despite `0.234 deg` dropping 95 -> 81 s and `final`
+dropping 242 -> 203 s): a `SYNC_SLEEP` compile-poison spiral in `tt_relion/resident.py:_mark` burned ~260 to 300 s of
+pure `time.sleep()` in `it021` (`177 s`, `slow_excess_s 1,023.7`), `it022` (`192 s`, `slow_excess_s 748.7`), and `final`
+(`slow_excess_s 468.6`). Fixed in `e0769465` (`rlx-late2` `d43762ce`); `full17` reruns with this fix. Raw lines:
+`full16_status.txt`.

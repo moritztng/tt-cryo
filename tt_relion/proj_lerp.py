@@ -380,7 +380,11 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
             ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0)]
     ttnn.generic_op([table, pix, rot] + imgs * (T > 0) + ([lane_map] if shells else []) + [out],
                     ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs))
+    proj_rot.last_variant = (OB, ca_pre)
     return out
+
+
+proj_rot.last_variant = (1, 0)
 
 
 PAGES_DIR = kernel_dir("direct_pages")
