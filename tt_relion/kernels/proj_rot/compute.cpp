@@ -312,22 +312,27 @@ void kernel_main() {
             } else {
                 for (uint32_t ch = 0; ch < NC; ++ch) {
                     cb_wait_front(cb_xy, 2);
-                    if (NG) cb_wait_front(cb_a, NG * NA);
                     if (AHEAD) {
                         coords(0, false);
+                        if (nb == 1) cb_pop_front(cb_xy, 2);
                         for (uint32_t b = 0; b < nb; ++b) {
-                            if (b + 1 < nb) coords(6 * (b + 1), false);
+                            if (b + 1 < nb) {
+                                coords(6 * (b + 1), false);
+                                if (b + 1 == nb - 1) cb_pop_front(cb_xy, 2);
+                            }
                             lerps(T ? cb_b : cb_out);
+                            if (b == 0 && NG) cb_wait_front(cb_a, NG * NA);
                             if (T) d2(T, NG, ch == 0, ch + 1 == NC, false);
                         }
                     } else {
                         for (uint32_t b = 0; b < nb; ++b) {
                             coords(6 * b, false);
+                            if (b + 1 == nb) cb_pop_front(cb_xy, 2);
                             lerps(T ? cb_b : cb_out);
+                            if (b == 0 && NG) cb_wait_front(cb_a, NG * NA);
                             if (T) d2(T, NG, ch == 0, ch + 1 == NC, false);
                         }
                     }
-                    cb_pop_front(cb_xy, 2);
                     if (NG) cb_pop_front(cb_a, NG * NA);
                 }
             }
