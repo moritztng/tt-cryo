@@ -467,7 +467,7 @@ def cand_compact(D, thr, rows, cols, cap=None, max_cap=1 << 17, sub=None):
     return _cand_finish(D, thr, rows, cols, OUT, CNT, nslots, cap_half, max_cap, sub)
 
 
-def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None):
+def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None, wait=None):
     """Enqueue dual-RISC-V cand_compact for all (D, o0, O) chunks back-to-back, then read back."""
     import time
 
@@ -479,6 +479,8 @@ def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None):
     for D, o0, O in chunks:
         inflight.append((D, o0, O, *_cand_enqueue(D, thr, rows, O, cap)))
     sub("rd_scan_s", ts)
+    if wait is not None:
+        wait(ts)
     # Read all CNT tensors first, then enqueue tight slices + retries back-to-back before OUT readbacks.
     ts = time.time()
     cnts = []

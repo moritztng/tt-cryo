@@ -84,6 +84,8 @@ PAGE_KERN = HALF and os.environ.get("TT_RELION_PAGE_KERN", "1") not in ("", "0")
 # request waiting behind this one (Resident.hook, set by the server), so that batch's host part is off the chip's time.
 OVERLAP = os.environ.get("TT_RELION_OVERLAP", "1") not in ("", "0")
 GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # page groups a direct program takes; 1 = one program per 16 translations
+# 1: pipeline all coarse orientation chunks (prod + row_min) without per-chunk device syncs and sleep-wait cand_compact_many
+COARSE_PIPE = os.environ.get("TT_RELION_COARSE_PIPE", "1") not in ("", "0")
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
@@ -250,6 +252,31 @@ class Resident:
         if SYNC_SLEEP > 0 and key is not None:
             # A shape's first run holds its program build, so it predicts nothing: seeded with the build's seconds,
             # the sleeps after it would overshoot and come down by only 1 - SYNC_SLEEP a batch.
+            p = self.pred.setdefault(key, None)
+            if p is None:
+                self.pred[key] = []
+            else:
+                p.append((t1 - t0) / per)
+                p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
+        return t1
+
+    def _sleep_sync(self, t0, key, per=1):
+        """SYNC_SLEEP + OVERLAP hook + synchronize_device without modifying phase totals (for sub-steps inside a phase)."""
+        if SYNC_SLEEP > 0 and key is not None:
+            due = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per
+            d = due - time.time()
+            hook = getattr(self, "hook", None)
+            if d > 0.003 and hook is not None:
+                h0 = time.time()
+                hook()
+                self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
+                d = due - time.time()
+            if d > 0.003:
+                time.sleep(d)
+                self.c["slept_s"] += d
+        ttnn.synchronize_device(self.dev)
+        t1 = time.time()
+        if SYNC_SLEEP > 0 and key is not None:
             p = self.pred.setdefault(key, None)
             if p is None:
                 self.pred[key] = []
@@ -500,7 +527,9 @@ class Resident:
                                     dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
             ts = self._sub("rd_thr_s", ts)
             if cand_compact is _OZ_CAND_COMPACT and len(compact_chunks) > 1:
-                results = cand_compact_many(compact_chunks, t_thr, rows, sub=self._sub)
+                wait_cb = (lambda t_s: self._sleep_sync(t_s, ("cand_scan", rows, bool(rmin_exact)),
+                           len(compact_chunks))) if (COARSE_PIPE and not SUB and self.dev is not None) else None
+                results = cand_compact_many(compact_chunks, t_thr, rows, sub=self._sub, wait=wait_cb)
                 ts = time.time()
                 for D, o0, O, res in results:
                     if res is None:
@@ -1004,6 +1033,7 @@ class Resident:
                 tAp = tA2p = None
             t0 = self._mark("imgdig_s", t0, (rows, nb, self.Kp))
             oo = o0
+            pipe = COARSE_PIPE and (prior is not None) and (not SUB) and (rmin_exact or rmin_onchip)
             for r in refs:
                 if hifi4:
                     cfg = self._hifi4_cfg()
@@ -1101,7 +1131,8 @@ class Resident:
                     dh, de = tsum(sh, ttnn.neg(Ch))
                     D = ttnn.add(dh, ttnn.subtract(ttnn.add(de, lo), Cl))
                 self._sub("p_asm_s", ts)
-                t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, -(-r["O"] // OBLK), prior is not None))
+                if not pipe:
+                    t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, -(-r["O"] // OBLK), prior is not None))
                 if prior is None:
                     np.multiply(ttnn.to_torch(D).numpy()[dr, :r["O"]], 2.0, out=out[:, oo:oo + r["O"]])     # the chip holds d2 / 2
                 else:                           # the row minima come back; the matrix waits for its window
@@ -1121,11 +1152,14 @@ class Resident:
                             ttnn.deallocate(m)
                     kept.append((D, oo, r["O"]))
                     self._sub("rd_min_s", t0)
-                t0 = self._mark("read_s", t0)
+                if not pipe:
+                    t0 = self._mark("read_s", t0)
                 oo += r["O"]
                 for t in (Ch, Cl, sh, lo) + ((D,) if prior is None else ()):
                     if t is not None:
                         ttnn.deallocate(t)
+            if pipe and refs:
+                t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, True, bool(hifi4), bool(rmin_exact)), len(refs))
             for t in (tAp if tAp is not tA else None, tA2p if tA2p is not tA2 else None, tA, tA2, Ad, A2d):
                 if t is not None:
                     ttnn.deallocate(t)
