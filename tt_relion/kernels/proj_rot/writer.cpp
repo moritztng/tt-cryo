@@ -33,6 +33,7 @@ void kernel_main() {
     constexpr int32_t IY = get_compile_time_arg_val(base + 8);
     constexpr int32_t IZ = get_compile_time_arg_val(base + 9);
     constexpr uint32_t OB = get_compile_time_arg_val(base + 10);
+    constexpr uint32_t CA_PRE = get_compile_time_arg_val(base + 11);
     constexpr uint32_t cb_stage = 3, cb_rot = 9, cb_flag = 12, cb_out = 16, cb_fold = 18, cb_map = 19;
     constexpr uint32_t PAGE = 4096, BRICK = 64, ROW = 8 * SP;
 
@@ -203,6 +204,32 @@ void kernel_main() {
         for (uint32_t off = 0; off < rlen; off += OB) {
             const uint32_t nb = (rlen - off < OB) ? (rlen - off) : OB;
             for (uint32_t ch = 0; ch < NC; ++ch) {
+                if (OB > 1 && DIRECT && CA_PRE) {
+                    for (uint32_t g = 0; g < ng_r; ++g) {
+                        ++seq;
+                        while (*sem_go != seq) {}
+                        asm volatile("" ::: "memory");
+                        const uint32_t ap = mbox[0];
+                        const uint32_t a0 = mbox[1];
+                        const uint32_t tg = mbox[2];
+                        const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
+                        if (TL) {
+                            const uint32_t half = tg >> 1;
+                            for (uint32_t t = half; t < tg; ++t) {
+                                noc_async_read_page(a0 + g * TL + t, s_img, ap + (2 * t + 1) * PAGE);
+                                noc_async_read_page(a0 + (NG + g) * TL + t, s_img, ap + (2 * t + 2) * PAGE);
+                            }
+                        } else {
+                            const uint32_t na_g = 2 * tg + 1;
+                            const uint32_t j0 = g ? 1 : 0;
+                            const uint32_t mid = j0 + ((na_g - j0) >> 1);
+                            for (uint32_t j = mid; j < na_g; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
+                        }
+                        noc_async_read_barrier();
+                        asm volatile("" ::: "memory");
+                        *sem_done = seq;
+                    }
+                }
                 for (uint32_t b = 0; b < nb; ++b) {
                     ++seq;
                     while (*sem_go != seq) {}
@@ -214,11 +241,13 @@ void kernel_main() {
                     const uint32_t* in2 = in0 + 2048;
                     const uint32_t* in3 = in0 + 3072;
                     const uint32_t* in4 = in0 + 4096;
-                    uint32_t sp = stg_l1 + 512 * BRICK;
-                    if (fast_bank) {
-                        for (uint32_t q = 0; q < 4; ++q) {
-                            noc_async_read_set_trid(q + 1);
-                            const uint32_t k0 = 512 + (q << 7), k1 = k0 + 128;
+                    uint32_t* v0 = reinterpret_cast<uint32_t*>(wr_v);
+
+                    const auto issue_chunk = [&](uint32_t q) {
+                        noc_async_read_set_trid((q & 3u) + 1);
+                        const uint32_t k0 = 512 + (q << 6), k1 = k0 + 64;
+                        uint32_t sp = stg_l1 + (k0 << 6);
+                        if (fast_bank) {
                             for (uint32_t k = k0; k < k1; ++k, sp += BRICK) {
                                 if (in4[k] >= LIM) {
                                     flag[k] = 2;
@@ -233,11 +262,7 @@ void kernel_main() {
                                 const uint64_t addr = bank_base[page & 7u] + ((uint64_t)(page >> 3) << 6);
                                 noc_async_read_one_packet(addr, sp, BRICK);
                             }
-                        }
-                    } else {
-                        for (uint32_t q = 0; q < 4; ++q) {
-                            noc_async_read_set_trid(q + 1);
-                            const uint32_t k0 = 512 + (q << 7), k1 = k0 + 128;
+                        } else {
                             for (uint32_t k = k0; k < k1; ++k, sp += BRICK) {
                                 if (in4[k] >= LIM) {
                                     flag[k] = 2;
@@ -252,13 +277,11 @@ void kernel_main() {
                                 noc_async_read_one_packet(s_tab.get_noc_addr(page), sp, BRICK);
                             }
                         }
-                    }
-                    noc_async_read_set_trid(0);
-                    uint32_t* v0 = reinterpret_cast<uint32_t*>(wr_v);
-                    for (uint32_t q = 0; q < 4; ++q) {
-                        noc_async_read_barrier_with_trid(q + 1);
+                    };
+                    const auto finish_chunk = [&](uint32_t q) {
+                        noc_async_read_barrier_with_trid((q & 3u) + 1);
                         asm volatile("" ::: "memory");
-                        const uint32_t k0 = 512 + (q << 7), k1 = k0 + 128;
+                        const uint32_t k0 = 512 + (q << 6), k1 = k0 + 64;
                         for (uint32_t k = k0; k < k1; ++k) {
                             const uint8_t f = flag[k];
                             uint32_t* p = v0 + k;
@@ -290,11 +313,21 @@ void kernel_main() {
                                 *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0;
                             }
                         }
+                    };
+
+                    issue_chunk(0);
+                    issue_chunk(1);
+                    for (uint32_t q = 2; q < 8; ++q) {
+                        finish_chunk(q - 2);
+                        issue_chunk(q);
                     }
+                    noc_async_read_set_trid(0);
+                    finish_chunk(6);
+                    finish_chunk(7);
                     asm volatile("" ::: "memory");
                     *sem_done = seq;
 
-                    if ((OB == 1 || b == 0) && DIRECT) {
+                    if ((OB == 1 || (!CA_PRE && b == 0)) && DIRECT) {
                         for (uint32_t g = 0; g < ng_r; ++g) {
                             ++seq;
                             while (*sem_go != seq) {}
