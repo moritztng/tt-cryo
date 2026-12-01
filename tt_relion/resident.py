@@ -49,9 +49,11 @@ OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that b
 # 0.85 (0 turns it off). Below 1 the sleep ends before the chip does unless a phase got faster than it has ever been.
 SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # TT_RELION_SYNC_RECENT=<n>: predict from the shortest of a phase's last n runs instead of its shortest ever (0). On
-# a loaded host a phase runs well over its shortest ever, and the wait after the sleep is a spinning thread. A sleep
-# that overshoots is booked as the phase's time, so the prediction comes back down by SYNC_SLEEP a run.
-SYNC_RECENT = int(os.environ.get("TT_RELION_SYNC_RECENT", "0"))
+# a host whose load shifts mid-job, a single fast batch or overshoot decay no longer pins the sleep low forever.
+SYNC_RECENT = int(os.environ.get("TT_RELION_SYNC_RECENT", "8"))
+# TT_RELION_SYNC_BUCKET=1: bucket own_direct proj_s predictions by power-of-2 orientation count so fixed per-batch
+# overhead does not cause small/large batches to overshoot and collapse SYNC_SLEEP.
+SYNC_BUCKET = os.environ.get("TT_RELION_SYNC_BUCKET", "1") not in ("", "0")
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
@@ -261,9 +263,11 @@ class Resident:
             if p is None:
                 self.pred[key] = []
             elif slept > 0.0 and (t1 - t_sync) < 0.0005:
-                # Overshot the chip: decay aggressively instead of feeding our own sleep back into pred.
+                # Overshot the chip: decay aggressively on large compile-poison overshoots, gently on normal jitter
+                # so SYNC_RECENT can recover instead of collapsing sleep to 15-40% for the rest of the iteration.
                 if p:
-                    p[:] = [min(p) * 0.5]
+                    factor = 0.5 if (not SYNC_BUCKET or slept > 0.35) else 0.85
+                    p[:] = [min(p) * factor]
             elif dt < 1.5:
                 p.append(dt / per)
                 p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
@@ -1168,7 +1172,8 @@ class Resident:
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
                              half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
                              shell_f32=SHELL_F32)
-                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, proj_rot.last_variant), len(oi))
+                ob = len(oi).bit_length() if SYNC_BUCKET else 0
+                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, proj_rot.last_variant, ob), len(oi))
                 sh = None
                 v = None
                 if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
