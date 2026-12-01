@@ -192,7 +192,8 @@ def _ahead(res, ahead, segs, np, pix_cache):
     nsh = int(r.get("shells", 0))
     ahead[1] = (res.prep_own_shells(*args, x, y, _rest[0].astype(np.int64), nsh) if (r.get("own") and nsh) else
                 res.prep_own(*args, x, y) if r.get("own") else
-                res.prep_d2(*args, tx, ty, pn.astype(np.int64), x, y, ref_key=r.get("ref_key")))
+                res.prep_d2(*args, tx, ty, pn.astype(np.int64), x, y, ref_key=r.get("ref_key"),
+                            has_prior=bool(r.get("prior"))))
 
 
 def main():
