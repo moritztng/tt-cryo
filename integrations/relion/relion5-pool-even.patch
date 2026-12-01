@@ -1,18 +1,19 @@
 --- a/src/ml_optimiser_mpi.cpp
 +++ b/src/ml_optimiser_mpi.cpp
-@@ -1398,6 +1398,16 @@
+@@ -1398,6 +1398,17 @@
  
  			// SHWS10052021: reduce frequency of abort check 10-fold
  			long int icheck= 0;
 +			// relion5-pool-even: a job is nr_pool = pool x threads particles, a quarter minute of one follower at --j 288, and
-+			// followers take jobs first come, so a half set ends with some followers a whole job behind the others. A job is
-+			// at most what is left divided by the followers of the half set (never under one particle a thread): the last
-+			// jobs shrink and the followers end together. TT_RELION_POOL_EVEN=0: RELION's jobs.
++			// followers take jobs first come, so a half set ends with some followers a whole job behind the others. Guided
++			// self-scheduling caps a job at left / (div * followers) (never under one particle a thread): the last jobs shrink
++			// smoothly so followers finish together. TT_RELION_POOL_EVEN=0: RELION's jobs; TT_RELION_POOL_DIV (default 2).
 +			const bool tt_even = !(getenv("TT_RELION_POOL_EVEN") && atoi(getenv("TT_RELION_POOL_EVEN")) == 0);
++			const long int tt_div = (getenv("TT_RELION_POOL_DIV") && atoi(getenv("TT_RELION_POOL_DIV")) > 0) ? atoi(getenv("TT_RELION_POOL_DIV")) : 2;
 +			auto tt_job = [&](long int left, long int followers) -> long int
 +			{
 +				if (!tt_even || followers <= 1) return nr_pool;
-+				return XMIPP_MAX((long int)nr_threads, XMIPP_MIN((long int)nr_pool, (left + followers - 1) / followers));
++				return XMIPP_MAX((long int)nr_threads, XMIPP_MIN((long int)nr_pool, (left + tt_div * followers - 1) / (tt_div * followers)));
 +			};
  			while (nr_followers_done < node->size - 1)
  			{
