@@ -231,7 +231,9 @@ class Resident:
         self.pages = {}         # key -> the coordinates once per image page, for _direct_pages
         self.lanes = {}         # key -> wavg_shells' pixel layout (host side)
         self._dst_plain = {}    # (P, NC) -> int32 flat index in [NC, 32, 96]
-        self._lane_xy = {}      # key -> (lx_far, ly_far, lx, ly, pix_i32, dst_flat)
+        self._lane_xy = {}      # key -> (lx_far, ly_far, lx, ly, pix_i32, dst_flat, pad_rm, NC)
+        self._rm_bufs = [None, None]
+        self._rm_slot = 0
         self.model_key = self.ref_key = None
         self._rmin_ovf = 0
         self.refs = []          # per orientation chunk: dict(O, B, B2) before the first batch, digits after
@@ -1275,10 +1277,27 @@ class Resident:
                 return n_ids
         return -(-n_ids // 8) * 8
 
+    def _direct_rm_buf(self, n_pad, nc):
+        """Two-slot reusable [n_pad, nc, 3, 1024] fp32 scratch buffer so current batch and OVERLAP ahead never alias."""
+        bufs = getattr(self, "_rm_bufs", None)
+        if bufs is None:
+            bufs = [None, None]
+            self._rm_bufs = bufs
+            self._rm_slot = 0
+        slot = self._rm_slot
+        self._rm_slot = slot ^ 1
+        need = n_pad * nc * 3072
+        b = bufs[slot]
+        if b is None or b.size < need:
+            b = np.empty(need, dtype=np.float32)
+            bufs[slot] = b
+        return b
+
     def _direct_operands(self, xr, xi, w):
         """g, g re X, g im X in linear tile-face order [N_pad, NC, 3, 1024] for PAGE_KERN, else [N, NC, 32, 96]."""
         if PAGE_KERN:
-            fast = direct_operands_rm_fast(xr, xi, w, self.NC, n_pad=self._direct_n_pad(len(xr), self.NC))
+            n_pad = self._direct_n_pad(len(xr), self.NC)
+            fast = direct_operands_rm_fast(xr, xi, w, self.NC, n_pad=n_pad, out=self._direct_rm_buf(n_pad, self.NC))
             if fast is not None:
                 return fast
         dk = (self.P, self.NC)
@@ -1294,10 +1313,12 @@ class Resident:
         z[:, :, :self.P] = g, g * xr, g * xi
         return z.reshape(3, len(xr), self.NC, 1024)[..., _FACE]
 
-    def _direct_operands_lanes(self, xr, xi, w, pix_i32, dst_flat, NC):
+    def _direct_operands_lanes(self, xr, xi, w, pix_i32, dst_flat, NC, pad_rm=None):
         """Fused lane-layout scatter + _direct_operands (linear tile-face [N_pad, NC, 3, 1024] for PAGE_KERN)."""
         if PAGE_KERN:
-            fast = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=dst_flat, pix=pix_i32, n_pad=self._direct_n_pad(len(xr), NC))
+            n_pad = self._direct_n_pad(len(xr), NC)
+            fast = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=dst_flat, pix=pix_i32, n_pad=n_pad,
+                                           pad_rm=pad_rm, out=self._direct_rm_buf(n_pad, NC))
             if fast is not None:
                 return fast
         fast = direct_operands_fast(xr, xi, w, NC, dst_flat, pix=pix_i32)
@@ -1320,8 +1341,8 @@ class Resident:
                 or pkey not in self.pixsets or self.pixsets[pkey][1] != len(x)
                 or ("lanes", pkey) not in self.pixsets or self.phase.get(("lanes", pkey)) is None):
             return None
-        _, _, _, _, pix_i32, dst_flat, NC = self._lane_xy[pkey]
-        return self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
+        _, _, _, _, pix_i32, dst_flat, pad_rm, NC = self._lane_xy[pkey]
+        return self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC, pad_rm=pad_rm)
 
     def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0,
                        pre=None, shells=None, out_rows=None, out_d2=None):
@@ -1624,9 +1645,15 @@ class Resident:
                 ord_d = np.argsort(dst_flat, kind="stable")
                 pix_i32 = np.ascontiguousarray(pix_i32[ord_d], dtype=np.int32)
                 dst_flat = np.ascontiguousarray(dst_flat[ord_d], dtype=np.int32)
-                lxy = (lay(x, FAR), lay(y, FAR), lay(x), lay(y), pix_i32, dst_flat, NC)
+                if PAGE_KERN:
+                    used = np.zeros(NC * 1024, dtype=bool)
+                    used[slot] = True
+                    pad_rm = np.ascontiguousarray(slot_to_dst_rm(np.flatnonzero(~used)), dtype=np.int32)
+                else:
+                    pad_rm = None
+                lxy = (lay(x, FAR), lay(y, FAR), lay(x), lay(y), pix_i32, dst_flat, pad_rm, NC)
                 self._lane_xy[key] = lxy
-            lx_far, ly_far, lx, ly, pix_i32, dst_flat, _ = lxy
+            lx_far, ly_far, lx, ly, pix_i32, dst_flat, pad_rm, _ = lxy
             self.set_pixels(("lanes", key), lx_far, ly_far)
             if ("map", key) not in self.pixsets:
                 m = ttnn.from_torch(torch.from_numpy(fold.argmax(1).astype(np.int32)[None]), dtype=ttnn.uint32,
@@ -1636,7 +1663,7 @@ class Resident:
             m, _, SP = self.pixsets[("map", key)]
             try:
                 if pre is None and SHIFT and self._turns_ok(lx, ly):
-                    pre = self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
+                    pre = self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC, pad_rm=pad_rm)
                 if pre is not None:
                     return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, lx, ly, t0,
                                                pre=pre, shells=(m, SP, shells), out_rows=out_rows, out_d2=out_d2)

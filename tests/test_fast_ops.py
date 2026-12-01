@@ -143,6 +143,14 @@ def test_direct_operands_rm_bit_exact():
     got2 = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=slot_to_dst_rm(slot), pix=pix, n_pad=N_pad)
     assert got2 is not None and np.array_equal(got2, ref2)
 
+    # Lanes mode with pad_rm + dirty reused output buffer (bit-exact)
+    used = np.zeros(NC * 1024, dtype=bool)
+    used[slot] = True
+    pad_rm = np.ascontiguousarray(slot_to_dst_rm(np.flatnonzero(~used)), dtype=np.int32)
+    dirty = np.full(N_pad * NC * 3072 + 128, 7.25, dtype=np.float32)
+    got3 = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=slot_to_dst_rm(slot), pix=pix, n_pad=N_pad, pad_rm=pad_rm, out=dirty)
+    assert got3 is not None and np.array_equal(got3, ref2)
+
 
 def test_unpack_fold_bit_exact_and_overflow():
     rng = np.random.default_rng(5)

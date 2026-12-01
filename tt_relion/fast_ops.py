@@ -56,6 +56,7 @@ void direct_operands_c(const float *xr, const float *xi, const float *w,
 
 void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
                           const int32_t *pix, const int32_t *dst_rm,
+                          const int32_t *pad_rm, int n_pad_pix,
                           float *out, int N, int N_pad, int P, int n_pix, int NC) {
     const size_t pstride = (size_t)NC * 3072;
     if (pix == NULL) {
@@ -89,7 +90,9 @@ void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
             memset(out + (size_t)N * pstride, 0, (size_t)(N_pad - N) * pstride * sizeof(float));
         }
     } else {
-        memset(out, 0, (size_t)N_pad * pstride * sizeof(float));
+        if (pad_rm == NULL) {
+            memset(out, 0, (size_t)N_pad * pstride * sizeof(float));
+        }
         for (int i = 0; i < N; i++) {
             const float *rx = xr + (size_t)i * P;
             const float *ix = xi + (size_t)i * P;
@@ -103,6 +106,17 @@ void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
                 o[d + 1024] = (float)(g * (double)rx[p]);
                 o[d + 2048] = (float)(g * (double)ix[p]);
             }
+            if (pad_rm != NULL) {
+                for (int j = 0; j < n_pad_pix; j++) {
+                    int d = pad_rm[j];
+                    o[d]        = 0.0f;
+                    o[d + 1024] = 0.0f;
+                    o[d + 2048] = 0.0f;
+                }
+            }
+        }
+        if (pad_rm != NULL && N_pad > N) {
+            memset(out + (size_t)N * pstride, 0, (size_t)(N_pad - N) * pstride * sizeof(float));
         }
     }
 }
@@ -281,11 +295,18 @@ def _load_lib():
             try:
                 with os.fdopen(fd, "w") as f:
                     f.write(_C_SRC)
-                subprocess.check_call(
-                    ["cc", "-O3", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+                try:
+                    subprocess.check_call(
+                        ["cc", "-O3", "-march=native", "-ffp-contract=off", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except subprocess.CalledProcessError:
+                    subprocess.check_call(
+                        ["cc", "-O3", "-ffp-contract=off", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
                 os.replace(tmp_so, so)
             finally:
                 for p in (tmp_c, tmp_so):
@@ -297,7 +318,7 @@ def _load_lib():
         lib = ctypes.CDLL(so)
         lib.direct_operands_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4
         lib.direct_operands_c.restype = None
-        lib.direct_operands_rm_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 5
+        lib.direct_operands_rm_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int, ctypes.c_void_p] + [ctypes.c_int] * 5
         lib.direct_operands_rm_c.restype = None
         lib.unpack_shells_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
@@ -362,7 +383,7 @@ def slot_to_dst_rm(slot: np.ndarray) -> np.ndarray:
     return ((s >> 10) * 3072 + (s & 1023)).astype(np.int32)
 
 
-def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0):
+def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0, pad_rm=None, out=None):
     """Bit-exact [N_pad, NC, 3, 1024] fp32 (g, g*xr, g*xi) in linear tile-face order for ROW_MAJOR upload."""
     lib = _load_lib()
     if lib is None:
@@ -372,16 +393,22 @@ def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0):
     w_c = np.ascontiguousarray(w, dtype=np.float32)
     N, P = xr_c.shape
     N_pad = max(N, int(n_pad))
-    out = np.empty((N_pad, NC, 3, 1024), dtype=np.float32)
+    need = N_pad * NC * 3072
+    if out is not None and out.dtype == np.float32 and out.flags.c_contiguous and out.size >= need:
+        out_arr = out.ravel()[:need].reshape(N_pad, NC, 3, 1024)
+    else:
+        out_arr = np.empty((N_pad, NC, 3, 1024), dtype=np.float32)
     pix_ptr = None if pix is None else pix.ctypes.data
     dst_ptr = None if dst_rm is None else dst_rm.ctypes.data
+    pad_ptr = None if pad_rm is None else pad_rm.ctypes.data
+    n_pad_pix = 0 if pad_rm is None else len(pad_rm)
     n_pix = 0 if dst_rm is None else len(dst_rm)
     lib.direct_operands_rm_c(
         xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
-        pix_ptr, dst_ptr, out.ctypes.data,
+        pix_ptr, dst_ptr, pad_ptr, n_pad_pix, out_arr.ctypes.data,
         N, N_pad, P, n_pix, NC,
     )
-    return out
+    return out_arr
 
 
 def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None, nt=None, d2_out=None,
