@@ -1118,8 +1118,10 @@ class Resident:
             need = -(-(ni[sel] - s0) // T_MAX)
             NG = max(g for g in range(1, GROUPS + 1) if 2 * on[sel][need >= g].sum() >= on[sel].sum()) if chip else 1
             T = T_MAX if NG > 1 else T
-            page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096 * NG             # a particle's image tiles
-            qmax = max(1, min(self.free // (16 if chip else 2), 1 << 28) // page)     # on the chip: 7 tensors of it at once
+            T_page = T if (PAGE_KERN and NG == 1) else (T_MAX if chip else T)
+            page = self.NC * (2 * T_page + 1) * 4096 * NG             # a particle's image tiles
+            qmax = max(1, min(self.free // (16 if chip else 2),
+                              (1 << 30) if PAGE_KERN else (1 << 28)) // page)     # PAGE_KERN: single output tensor
             if not direct_d2 and out is None:
                 out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
             if shells is not None and not direct_rows and rows is None:
@@ -1148,7 +1150,7 @@ class Resident:
                 W_eff = NG * (T if (PAGE_KERN and NG == 1) else T_MAX)
                 t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
-                             half=chip and HALF, shells=shells and shells[:2])
+                             half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids])
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None), len(oi))
                 sh = None
                 v = None
