@@ -22,6 +22,7 @@ arm() { local tag=$1 every=$2 max=$3 extra=$4 chips=$5 it=$6
     [ -n "$chips" ] && until chipsfree $max; do [ -e $HOME/fleet/HANDBACK ] && break; sleep 2; done
     env I=$I T=$T TAG=$tag EVERY=$every ${it:+IT=$it} ${chips:+LIST=$LIST K=1} NR=$NR MAX_S=$max RBIN=$B EXTRA="$extra" $T/perf/rlx/iter/arm.sh; rc=$?
     grep -q "^rc=3" $I/runs/$tag/rc 2>/dev/null && rc=3   # run.sh lost a chip lease to another row's arm: arm.sh still exits 0
+    tail -4 $S | grep -q " $tag stopped: window" && rc=3   # a window booked mid-arm cut it (chain11's t0 was lost this way)
     [ $rc = 3 ] || break; sleep 5
   done; sleep 20   # another row's arm takes the chips next
   say "$tag arm rc=$rc tries $try peer lines: same $(grep -c 'TTPEER.*same' $I/runs/$tag/refine.log) DIFFERS $(grep -c 'TTPEER.*DIFFERS' $I/runs/$tag/refine.log) fallback $(grep -c 'TT_FATAL\|declined: \|TTBridge: .* raised' $I/runs/$tag/refine.log)"
