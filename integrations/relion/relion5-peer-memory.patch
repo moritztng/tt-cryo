@@ -22,7 +22,174 @@
  	#define RCTIC(timer,label) (timer.tic(label))
      #define RCTOC(timer,label) (timer.toc(label))
  #else
-@@ -1386,7 +1388,7 @@
+@@ -1063,16 +1065,36 @@
+ 	// Then, if (do_map) add the inverse of tau2-spectrum values to the weight
+ 	sigma2.initZeros(ori_size/2 + 1);
+ 	counter.initZeros(ori_size/2 + 1);
+-	FOR_ALL_ELEMENTS_IN_ARRAY3D(weight)
+ 	{
+-		const int r2 = k * k + i * i + j * j;
+-		if (r2 < max_r2)
+-		{
+-			int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
+-			RFLOAT invw = oversampling_correction * A3D_ELEM(weight, k, i, j);
+-			DIRECT_A1D_ELEM(sigma2, ires) += invw;
+-			DIRECT_A1D_ELEM(counter, ires) += 1.;
++		const long int ns = ori_size/2 + 1;
++		const long int kz0 = STARTINGZ(weight), nz = ZSIZE(weight);
++		const long int y0 = STARTINGY(weight), yF = FINISHINGY(weight);
++		const long int x0 = STARTINGX(weight), xF = FINISHINGX(weight);
++		std::vector<RFLOAT> s2k((size_t)nz * ns, 0.), cntk((size_t)nz * ns, 0.);
++		PARALLEL_IF_BIG(MULTIDIM_SIZE(weight))
++		for (long int kz = 0; kz < nz; kz++)
++		{
++			const long int k = kz0 + kz;
++			RFLOAT *ls2 = &s2k[(size_t)kz * ns], *lcnt = &cntk[(size_t)kz * ns];
++			for (long int i = y0; i <= yF; i++)
++			for (long int j = x0; j <= xF; j++)
++			{
++				const int r2 = k * k + i * i + j * j;
++				if (r2 < max_r2)
++				{
++					int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
++					RFLOAT invw = oversampling_correction * A3D_ELEM(weight, k, i, j);
++					ls2[ires] += invw;
++					lcnt[ires] += 1.;
++				}
++			}
+ 		}
++		for (long int kz = 0; kz < nz; kz++)
++			for (long int s = 0; s < ns; s++)
++			{
++				DIRECT_A1D_ELEM(sigma2, s) += s2k[(size_t)kz * ns + s];
++				DIRECT_A1D_ELEM(counter, s) += cntk[(size_t)kz * ns + s];
++			}
+ 	}
+ 
+ 	// Average (inverse of) sigma2 in reconstruction
+@@ -1126,53 +1148,83 @@
+ 
+ 	// Now accumulate data_vs_prior if (!update_tau2_with_fsc)
+ 	// Also accumulate fourier_coverage
+-	FOR_ALL_ELEMENTS_IN_ARRAY3D(weight)
+ 	{
+-		int r2 = k * k + i * i + j * j;
+-		if (r2 < max_r2)
+-		{
+-			int ires = ROUND( sqrt((RFLOAT)r2) / padding_factor );
+-			RFLOAT invw = A3D_ELEM(weight, k, i, j);
+-
+-			RFLOAT invtau2;
+-			if (DIRECT_A1D_ELEM(tau2, ires) > 0.)
++		const long int ns = ori_size/2 + 1;
++		const long int kz0 = STARTINGZ(weight), nz = ZSIZE(weight);
++		const long int y0 = STARTINGY(weight), yF = FINISHINGY(weight);
++		const long int x0 = STARTINGX(weight), xF = FINISHINGX(weight);
++		std::vector<RFLOAT> dvpk(update_tau2_with_fsc ? 0 : (size_t)nz * ns, 0.);
++		std::vector<RFLOAT> fcovk((size_t)nz * ns, 0.), cntk((size_t)nz * ns, 0.);
++		int neg_tau2 = 0;
++		PARALLEL_IF_BIG(MULTIDIM_SIZE(weight))
++		for (long int kz = 0; kz < nz; kz++)
++		{
++			const long int k = kz0 + kz;
++			RFLOAT *ldvp = update_tau2_with_fsc ? NULL : &dvpk[(size_t)kz * ns];
++			RFLOAT *lfcov = &fcovk[(size_t)kz * ns], *lcnt = &cntk[(size_t)kz * ns];
++			for (long int i = y0; i <= yF; i++)
++			for (long int j = x0; j <= xF; j++)
+ 			{
+-				// Calculate inverse of tau2
+-				invtau2 = 1. / (oversampling_correction * tau2_fudge * DIRECT_A1D_ELEM(tau2, ires));
++				int r2 = k * k + i * i + j * j;
++				if (r2 < max_r2)
++				{
++					int ires = ROUND( sqrt((RFLOAT)r2) / padding_factor );
++					RFLOAT invw = A3D_ELEM(weight, k, i, j);
+ 
+-				// Correct tau2 estimate by avgctf2 (for ctf_premultiplied images)
+-				if (correct_tau2_by_avgctf2 && DIRECT_A1D_ELEM(avgctf2, ires) > 0.)
+-					invtau2 *= 1. / DIRECT_A1D_ELEM(avgctf2, ires);
++					RFLOAT invtau2;
++					if (DIRECT_A1D_ELEM(tau2, ires) > 0.)
++					{
++						// Calculate inverse of tau2
++						invtau2 = 1. / (oversampling_correction * tau2_fudge * DIRECT_A1D_ELEM(tau2, ires));
+ 
+-			}
+-			else if (DIRECT_A1D_ELEM(tau2, ires) == 0.)
+-			{
+-				// If tau2 is zero, use small value instead
+-				invtau2 = 1./ ( 0.001 * invw);
+-			}
+-			else
+-			{
+-				std::cerr << " sigma2= " << sigma2 << std::endl;
+-				std::cerr << " fsc= " << fsc << std::endl;
+-				std::cerr << " tau2= " << tau2 << std::endl;
+-				REPORT_ERROR("ERROR BackProjector::reconstruct: Negative or zero values encountered for tau2 spectrum!");
+-			}
++						// Correct tau2 estimate by avgctf2 (for ctf_premultiplied images)
++						if (correct_tau2_by_avgctf2 && DIRECT_A1D_ELEM(avgctf2, ires) > 0.)
++							invtau2 *= 1. / DIRECT_A1D_ELEM(avgctf2, ires);
+ 
+-			// Keep track of spectral evidence-to-prior ratio and remaining noise in the reconstruction
+-			if (!update_tau2_with_fsc)
+-			{
+-				DIRECT_A1D_ELEM(data_vs_prior, ires) += invw / invtau2;
+-			}
++					}
++					else if (DIRECT_A1D_ELEM(tau2, ires) == 0.)
++					{
++						// If tau2 is zero, use small value instead
++						invtau2 = 1./ ( 0.001 * invw);
++					}
++					else
++					{
++						#pragma omp atomic write
++						neg_tau2 = 1;
++						continue;
++					}
+ 
+-			// Keep track of the coverage in Fourier space
+-			if (invw / invtau2 >= 1.)
+-			{
+-				DIRECT_A1D_ELEM(fourier_coverage, ires) += 1.;
+-			}
++					// Keep track of spectral evidence-to-prior ratio and remaining noise in the reconstruction
++					if (!update_tau2_with_fsc)
++					{
++						ldvp[ires] += invw / invtau2;
++					}
+ 
+-			DIRECT_A1D_ELEM(counter, ires) += 1.;
++					// Keep track of the coverage in Fourier space
++					if (invw / invtau2 >= 1.)
++					{
++						lfcov[ires] += 1.;
++					}
+ 
++					lcnt[ires] += 1.;
++				}
++			}
+ 		}
++		if (neg_tau2)
++		{
++			std::cerr << " sigma2= " << sigma2 << std::endl;
++			std::cerr << " fsc= " << fsc << std::endl;
++			std::cerr << " tau2= " << tau2 << std::endl;
++			REPORT_ERROR("ERROR BackProjector::reconstruct: Negative or zero values encountered for tau2 spectrum!");
++		}
++		for (long int kz = 0; kz < nz; kz++)
++			for (long int s = 0; s < ns; s++)
++			{
++				if (!update_tau2_with_fsc)
++					DIRECT_A1D_ELEM(data_vs_prior, s) += dvpk[(size_t)kz * ns + s];
++				DIRECT_A1D_ELEM(fourier_coverage, s) += fcovk[(size_t)kz * ns + s];
++				DIRECT_A1D_ELEM(counter, s) += cntk[(size_t)kz * ns + s];
++			}
+ 	}
+ 
+ 	// Average data_vs_prior
+@@ -1386,7 +1438,7 @@
                                  bool printTimes,
                                  Image<RFLOAT>* weight_out)
  {
@@ -31,7 +198,7 @@
  	Timer ReconTimer;
  	int ReconS_1 = ReconTimer.setNew(" RcS1_Init ");
  	int ReconS_2 = ReconTimer.setNew(" RcS2_Shape&Noise ");
-@@ -1808,7 +1810,7 @@
+@@ -1808,7 +1860,7 @@
  
  	RCTOC(ReconTimer,ReconS_23);
  
@@ -40,7 +207,7 @@
  	if(printTimes)
  		ReconTimer.printTimes(true);
  #endif
-@@ -2530,7 +2532,7 @@
+@@ -2530,7 +2582,7 @@
  void BackProjector::windowToOridimRealSpace(FourierTransformer &transformer, MultidimArray<RFLOAT> &Mout, bool printTimes)
  {
  
@@ -49,7 +216,7 @@
  	Timer OriDimTimer;
  	int OriDim1  = OriDimTimer.setNew(" OrD1_getFourier ");
  	int OriDim2  = OriDimTimer.setNew(" OrD2_windowFFT ");
-@@ -2607,7 +2609,7 @@
+@@ -2607,7 +2659,7 @@
  	transformer.setReal(Mout);
  	RCTOC(OriDimTimer,OriDim4);
  	RCTIC(OriDimTimer,OriDim5);
@@ -58,7 +225,7 @@
  	if(printTimes)
  		std::cout << std::endl << "FFTrealDims = (" << transformer.fReal->xdim << " , " << transformer.fReal->ydim << " , " << transformer.fReal->zdim << " ) " << std::endl;
  #endif
-@@ -2665,7 +2667,7 @@
+@@ -2665,7 +2717,7 @@
  	tt.write("windoworidim_Fnew.spi");
  #endif
  
@@ -67,6 +234,84 @@
      if(printTimes)
      	OriDimTimer.printTimes(true);
  #endif
+--- a/src/fftw.h
++++ b/src/fftw.h
+@@ -857,7 +857,7 @@
+ 	if (newhdim > XSIZE(in))
+ 	{
+ 		long int max_r2 = (XSIZE(in) -1) * (XSIZE(in) - 1);
+-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(in)
++		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM_PARALLEL(in)
+ 		{
+ 			// Make sure windowed FT has nothing in the corners, otherwise we end up with an asymmetric FT!
+ 			if (kp*kp + ip*ip + jp*jp <= max_r2)
+@@ -866,7 +866,7 @@
+ 	}
+ 	else
+ 	{
+-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(out)
++		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM_PARALLEL(out)
+ 		{
+ 			FFTW_ELEM(out, kp, ip, jp) = FFTW_ELEM(in, kp, ip, jp);
+ 		}
+--- a/src/mask.cpp
++++ b/src/mask.cpp
+@@ -52,23 +52,41 @@
+ 
+ 	if (Mnoise == NULL)
+ 	{
+-		// Calculate average background value
+-		FOR_ALL_ELEMENTS_IN_ARRAY3D(vol)
++		// Calculate average background value (per-slice reduction in k order: bit-identical to serial)
++		const long int kz0 = STARTINGZ(vol), nz = ZSIZE(vol);
++		const long int y0 = STARTINGY(vol), yF = FINISHINGY(vol);
++		const long int x0 = STARTINGX(vol), xF = FINISHINGX(vol);
++		std::vector<RFLOAT> sk(nz, 0.), sbk(nz, 0.);
++		PARALLEL_IF_BIG(MULTIDIM_SIZE(vol))
++		for (long int kz = 0; kz < nz; kz++)
+ 		{
+-			r = sqrt((RFLOAT)(k*k + i*i + j*j));
+-			if (r < radius)
+-				continue;
+-			else if (r > radius_p)
++			const long int k = kz0 + kz;
++			RFLOAT ls = 0., lsb = 0.;
++			for (long int i = y0; i <= yF; i++)
++			for (long int j = x0; j <= xF; j++)
+ 			{
+-				sum    += 1.;
+-				sum_bg += A3D_ELEM(vol, k, i, j);
+-			}
+-			else
+-			{
+-				raisedcos = 0.5 + 0.5 * cos(PI * (radius_p - r) / cosine_width );
+-				sum += raisedcos;
+-				sum_bg += raisedcos * A3D_ELEM(vol, k, i, j);
++				RFLOAT r = sqrt((RFLOAT)(k*k + i*i + j*j));
++				if (r < radius)
++					continue;
++				else if (r > radius_p)
++				{
++					ls  += 1.;
++					lsb += A3D_ELEM(vol, k, i, j);
++				}
++				else
++				{
++					RFLOAT rc = 0.5 + 0.5 * cos(PI * (radius_p - r) / cosine_width );
++					ls  += rc;
++					lsb += rc * A3D_ELEM(vol, k, i, j);
++				}
+ 			}
++			sk[kz] = ls;
++			sbk[kz] = lsb;
++		}
++		for (long int kz = 0; kz < nz; kz++)
++		{
++			sum    += sk[kz];
++			sum_bg += sbk[kz];
+ 		}
+ 		sum_bg /= sum;
+ 	}
 --- a/src/ml_model.cpp
 +++ b/src/ml_model.cpp
 @@ -1505,10 +1505,10 @@
@@ -220,6 +465,14 @@
  
      // Initialise all weighted sums to zero
      wsum_model.initZeros();
+@@ -5512,6 +5513,7 @@
+         {
+             RFLOAT radius = (particle_diameter / (2. * mymodel.pixel_size));
+             RFLOAT radius_p = radius + width_mask_edge;
++            PARALLEL_IF_BIG(MULTIDIM_SIZE(Isolvent()))
+             FOR_ALL_ELEMENTS_IN_ARRAY3D(Isolvent())
+             {
+                 RFLOAT r = sqrt((RFLOAT)(k * k + i * i + j * j));
 --- a/src/ml_optimiser.h
 +++ b/src/ml_optimiser.h
 @@ -1010,7 +1010,8 @@
@@ -411,7 +664,7 @@
 +		// on every follower at once and the E-step faults the pages back in. TT_RELION_TRIM=1 keeps them all.
 +		static const bool always = getenv("TT_RELION_TRIM") != NULL && atoi(getenv("TT_RELION_TRIM")) != 0;
 +		static bool trimmed = false;
-+		if (always || !trimmed)
++		if (always || !trimmed || do_join_random_halves)
 +		{
 +			malloc_trim(0);
 +			trimmed = true;
@@ -557,6 +810,116 @@
  		MPI_Barrier(MPI_COMM_WORLD);
  
  		if (gradient_refine && iter < 10)
+--- a/src/multidim_array.h
++++ b/src/multidim_array.h
+@@ -1410,6 +1410,7 @@
+         result.yinit = y0;
+         result.xinit = x0;
+ 
++        PARALLEL_IF_BIG((size_t)(zF - z0 + 1) * (size_t)(yF - y0 + 1) * (size_t)(xF - x0 + 1))
+         for (long int k = z0; k <= zF; k++)
+             for (long int i = y0; i <= yF; i++)
+                 for (long int j = x0; j <= xF; j++)
+@@ -2959,27 +2960,29 @@
+                                         const MultidimArray<T>& op2, MultidimArray<T>& result,
+                                         const char operation)
+     {
+-        T* ptrResult=NULL;
+-        T* ptrOp1=NULL;
+-        T* ptrOp2=NULL;
+-        long int n;
+-        for (n=0, ptrResult=result.data, ptrOp1=op1.data,ptrOp2=op2.data;
+-             n<op1.zyxdim; ++n, ++ptrResult, ++ptrOp1, ++ptrOp2)
+-            switch (operation)
+-            {
+-            case '+':
+-                *ptrResult = *ptrOp1 + *ptrOp2;
+-                break;
+-            case '-':
+-                *ptrResult = *ptrOp1 - *ptrOp2;
+-                break;
+-            case '*':
+-                *ptrResult = *ptrOp1 * *ptrOp2;
+-                break;
+-            case '/':
+-                *ptrResult = *ptrOp1 / *ptrOp2;
+-                break;
+-            }
++        T* ptrResult = result.data;
++        const T* ptrOp1 = op1.data;
++        const T* ptrOp2 = op2.data;
++        const long int N = op1.zyxdim;
++        switch (operation)
++        {
++        case '+':
++            PARALLEL_IF_BIG(N)
++            for (long int n = 0; n < N; ++n) ptrResult[n] = ptrOp1[n] + ptrOp2[n];
++            break;
++        case '-':
++            PARALLEL_IF_BIG(N)
++            for (long int n = 0; n < N; ++n) ptrResult[n] = ptrOp1[n] - ptrOp2[n];
++            break;
++        case '*':
++            PARALLEL_IF_BIG(N)
++            for (long int n = 0; n < N; ++n) ptrResult[n] = ptrOp1[n] * ptrOp2[n];
++            break;
++        case '/':
++            PARALLEL_IF_BIG(N)
++            for (long int n = 0; n < N; ++n) ptrResult[n] = ptrOp1[n] / ptrOp2[n];
++            break;
++        }
+     }
+ 
+     /** Array by array
+@@ -3095,26 +3098,28 @@
+                                          MultidimArray<T>& result,
+                                          const char operation)
+     {
+-        T* ptrResult=NULL;
+-        T* ptrOp1=NULL;
+-        long int n;
+-        for (n=0, ptrResult=result.data, ptrOp1=op1.data;
+-             n<op1.zyxdim; ++n, ++ptrResult, ++ptrOp1)
+-            switch (operation)
+-            {
+-            case '+':
+-                *ptrResult = *ptrOp1 + op2;
+-                break;
+-            case '-':
+-                *ptrResult = *ptrOp1 - op2;
+-                break;
+-            case '*':
+-                *ptrResult = *ptrOp1 * op2;
+-                break;
+-            case '/':
+-                *ptrResult = *ptrOp1 / op2;
+-                break;
+-            }
++        T* ptrResult = result.data;
++        const T* ptrOp1 = op1.data;
++        const long int N = op1.zyxdim;
++        switch (operation)
++        {
++        case '+':
++            PARALLEL_IF_BIG(N)
++            for (long int n = 0; n < N; ++n) ptrResult[n] = ptrOp1[n] + op2;
++            break;
++        case '-':
++            PARALLEL_IF_BIG(N)
++            for (long int n = 0; n < N; ++n) ptrResult[n] = ptrOp1[n] - op2;
++            break;
++        case '*':
++            PARALLEL_IF_BIG(N)
++            for (long int n = 0; n < N; ++n) ptrResult[n] = ptrOp1[n] * op2;
++            break;
++        case '/':
++            PARALLEL_IF_BIG(N)
++            for (long int n = 0; n < N; ++n) ptrResult[n] = ptrOp1[n] / op2;
++            break;
++        }
+     }
+ 
+     /** Array by scalar.
 --- a/src/peer_memory.h
 +++ b/src/peer_memory.h
 @@ -0,0 +1,99 @@
