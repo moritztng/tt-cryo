@@ -767,3 +767,27 @@ def test_layout_hifi4_keeps_coarse_batches_on_chip_shift():
     _, _, nb0, rows0 = Resident._layout(pn24, 24, hifi4=0)
     assert rows0 == 512 and nb0 == 512
 
+
+def test_shift_operands_need_m_false_hypot_matches_true(monkeypatch):
+    """Recomputing M0 = np.hypot(U0, V0) when prep_d2 skipped M0 must match need_m=True bit-for-bit."""
+    import tt_relion.resident as rs
+    monkeypatch.setattr(rs.ttnn, "from_torch", lambda t, **k: t.numpy(), raising=False)
+    monkeypatch.setattr(rs.ttnn, "float32", None, raising=False)
+    r = Resident(None)
+    rng = np.random.default_rng(7)
+    N, P = 4, 285
+    xr = rng.standard_normal((N, P)).astype(np.float32)
+    xi = rng.standard_normal((N, P)).astype(np.float32)
+    w = np.abs(rng.standard_normal((N, P))).astype(np.float32)
+    x = np.arange(P, dtype=np.float32)
+    y = np.zeros(P, dtype=np.float32)
+    r.set_pixels("coarse", x, y)
+    r.phase["coarse"] = (None, None, float(P), 0.0)
+    sel = np.arange(N, dtype=np.int64)
+    u1, v1, m1, a21, nx1 = r._shift_operands(xr, xi, w, x, y, sel, need_m=True)
+    u0, v0, m0, a20, nx0 = r._shift_operands(xr, xi, w, x, y, sel, need_m=False)
+    assert m0 is None
+    assert np.array_equal(np.hypot(u0, v0), m1)
+    assert np.array_equal(u0, u1) and np.array_equal(v0, v1)
+    assert np.array_equal(a20, a21) and np.array_equal(nx0, nx1)
+
