@@ -791,3 +791,25 @@ def test_shift_operands_need_m_false_hypot_matches_true(monkeypatch):
     assert np.array_equal(u0, u1) and np.array_equal(v0, v1)
     assert np.array_equal(a20, a21) and np.array_equal(nx0, nx1)
 
+
+def test_tight_pages_exact_n_and_ng_t_buckets(monkeypatch):
+    """TIGHT_PAGES avoids rounding n up to 8 when n*NC fills the core grid and buckets NG>1 T to {12,16}/{14,16}."""
+    import types
+    import tt_relion.resident as rs
+
+    class _Dev:
+        def compute_with_storage_grid_size(self):
+            return types.SimpleNamespace(x=11, y=10)
+
+    r = Resident(None)
+    r.dev = _Dev()
+    r.NC = 17
+    monkeypatch.setattr(rs, "PAGE_KERN", True)
+    monkeypatch.setattr(rs, "TIGHT_PAGES", True)
+    # 25 * 17 = 425 >= 110 -> exact 25; 5 * 17 = 85 < 110 -> rounded up to 8.
+    assert r._direct_n_pad(25) == 25
+    assert r._direct_n_pad(5) == 8
+    monkeypatch.setattr(rs, "TIGHT_PAGES", False)
+    assert r._direct_n_pad(25) == 32
+
+

@@ -87,6 +87,8 @@ HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "1") not in ("", "0")
 PAGE_FMA = os.environ.get("TT_RELION_PAGE_FMA", "0") not in ("", "0")
 # 1: fused generic_op direct_pages kernel replaces ~29 ttnn ops in _direct_pages (bit-exact vs HALF, 2.7x faster imgdig)
 PAGE_KERN = HALF and os.environ.get("TT_RELION_PAGE_KERN", "1") not in ("", "0")
+# 1: with PAGE_KERN, avoid rounding n up to 8 when n*NC fills the core grid and bucket NG>1 T to {12,16} (NG=2) / {14,16} (NG=3)
+TIGHT_PAGES = PAGE_KERN and os.environ.get("TT_RELION_TIGHT_PAGES", "1") not in ("", "0")
 # While the chip runs a phase the server would sleep (SYNC_SLEEP); with OVERLAP it first makes the host operands of the
 # request waiting behind this one (Resident.hook, set by the server), so that batch's host part is off the chip's time.
 OVERLAP = os.environ.get("TT_RELION_OVERLAP", "1") not in ("", "0")
@@ -817,7 +819,7 @@ class Resident:
         HALF: re and im of a translation share th, so the phase ops run on [n, NC, 32, 32 T_MAX NG], one tile a
         translation, and the tensor is [n, NC, 32, 32 (2 T_MAX NG + 1)]: the re pages, the im pages, then g
         (proj_rot's half). The pages hold the same products, re = cos g re X - sin g im X, im = cos g im X + sin g re X."""
-        T_use = T_req if (PAGE_KERN and NG == 1 and T_req is not None and 1 <= T_req <= T_MAX) else T_MAX
+        T_use = T_req if (PAGE_KERN and (NG == 1 or TIGHT_PAGES) and T_req is not None and 1 <= T_req <= T_MAX) else T_MAX
         T, NA, NC = T_use, 2 * T_use + 1, self.NC
         W = NG * (T if HALF else NA)            # phase tiles a chunk
         cx, cy = np.zeros((2, n, NG * T))
@@ -1265,10 +1267,18 @@ class Resident:
         A[at] = U
         return A, e, ea
 
+    def _direct_n_pad(self, n_ids, NC=None):
+        """Particle count for direct_pages: exact when PAGE_KERN+TIGHT_PAGES fills the core grid, else multiple of 8."""
+        if PAGE_KERN and TIGHT_PAGES and self.dev is not None:
+            g = self.dev.compute_with_storage_grid_size()
+            if n_ids * (self.NC if NC is None else NC) >= int(g.x) * int(g.y):
+                return n_ids
+        return -(-n_ids // 8) * 8
+
     def _direct_operands(self, xr, xi, w):
         """g, g re X, g im X in linear tile-face order [N_pad, NC, 3, 1024] for PAGE_KERN, else [N, NC, 32, 96]."""
         if PAGE_KERN:
-            fast = direct_operands_rm_fast(xr, xi, w, self.NC, n_pad=-(-len(xr) // 8) * 8)
+            fast = direct_operands_rm_fast(xr, xi, w, self.NC, n_pad=self._direct_n_pad(len(xr), self.NC))
             if fast is not None:
                 return fast
         dk = (self.P, self.NC)
@@ -1287,7 +1297,7 @@ class Resident:
     def _direct_operands_lanes(self, xr, xi, w, pix_i32, dst_flat, NC):
         """Fused lane-layout scatter + _direct_operands (linear tile-face [N_pad, NC, 3, 1024] for PAGE_KERN)."""
         if PAGE_KERN:
-            fast = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=dst_flat, pix=pix_i32, n_pad=-(-len(xr) // 8) * 8)
+            fast = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=dst_flat, pix=pix_i32, n_pad=self._direct_n_pad(len(xr), NC))
             if fast is not None:
                 return fast
         fast = direct_operands_fast(xr, xi, w, NC, dst_flat, pix=pix_i32)
@@ -1357,8 +1367,13 @@ class Resident:
             # an orientation is projected once for them; a few particles with many more translations go on alone
             need = -(-(ni[sel] - s0) // T_MAX)
             NG = max(g for g in range(1, GROUPS + 1) if 2 * on[sel][need >= g].sum() >= on[sel].sum()) if chip else 1
-            T = T_MAX if NG > 1 else T
-            T_page = T if (PAGE_KERN and NG == 1) else (T_MAX if chip else T)
+            if NG > 1:
+                if PAGE_KERN and TIGHT_PAGES:
+                    need_t = -(-(int(ni[sel].max()) - s0) // NG)
+                    T = 12 if (NG == 2 and need_t <= 12) else (14 if (NG == 3 and need_t <= 14) else T_MAX)
+                else:
+                    T = T_MAX
+            T_page = T if (PAGE_KERN and (NG == 1 or TIGHT_PAGES)) else (T_MAX if chip else T)
             page = self.NC * (2 * T_page + 1) * 4096 * NG             # a particle's image tiles
             qmax = max(1, min(self.free // (16 if chip else 2),
                               (1 << 30) if PAGE_KERN else (1 << 28)) // page)     # PAGE_KERN: single output tensor
@@ -1380,14 +1395,14 @@ class Resident:
                         img[j, :, 1:1 + 2 * len(a), :W] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), W)
                 t0 = self._mark_host("host_s", t0) if (PIPE_FINE and not SUB) else self._mark("host_s", t0)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
-                n = min(-(-len(ids) // 8) * 8, qmax)
+                n = min(self._direct_n_pad(len(ids)), qmax)
                 zero = shells is not None
                 t_img = ([self._direct_pages(G, n, ids, r0, s0, tx, ty, x, y, NG, zero, T_req=T)] if chip and WIDE else
                          [self._direct_pages(G, n, ids, r0, s0 + g * T_MAX, tx, ty, x, y, zero=zero) for g in range(NG)] if chip
                          else [self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)])
                 # the image upload, where the digit path books its image digits; the chip's part of a page build is
                 # slept through like the other phases instead of spun through
-                W_eff = NG * (T if (PAGE_KERN and NG == 1) else T_MAX)
+                W_eff = NG * (T if (PAGE_KERN and (NG == 1 or TIGHT_PAGES)) else T_MAX)
                 if PIPE_FINE and not SUB:
                     t0 = self._mark_host("imgdig_s", t0)
                 else:
@@ -1458,7 +1473,7 @@ class Resident:
                         k = min(int(ni[i]) - s0, NG * T)
                         rows[i][:, s0:s0 + k] = si[:, :k]
             c["rows_padded"] += len(sel) * NG * T
-            s0 += NG * T_MAX
+            s0 += NG * T
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
         res_out = None if d2_filled else out
