@@ -434,8 +434,9 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
             u[:, g, 0:2 * T:2], u[:, g, 1:2 * T:2] = units & 0xffffffff, units >> 32
         programs.append((part.max() + 1, NG))
         return T_(us.reshape(len(e) * NG * T, 2 * SP)) if shells is not None else T_(u.reshape(len(e), -1))
-    T_ = T
-    monkeypatch.setattr(rs, "proj_rot", proj_rot)
+        proj_rot.last_variant = 0
+        T_ = T
+        monkeypatch.setattr(rs, "proj_rot", proj_rot)
     rng = np.random.default_rng(9)
     x, y = (np.arange(P) % 40).astype(np.float32), (np.arange(P) // 40 - 18).astype(np.float32)
     for N, free in ((6, 1 << 40), (6, 2 * 2 * 33 * 4096 * 2), (1, 1 << 40)):
@@ -651,13 +652,13 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
     monkeypatch.setattr(R.time, "time", lambda: now[0])
     monkeypatch.setattr(R.time, "sleep", lambda d: (slept.append(d), now.__setitem__(0, now[0] + d)))
     monkeypatch.setattr(R, "SYNC_SLEEP", 0.5)
-    for recent, want in ((0, [0.5, 0.5, 0.5]), (2, [0.5, 0.5, 1.0])):
+    for recent, want in ((0, [0.05, 0.05, 0.05]), (2, [0.05, 0.05, 0.10])):
         monkeypatch.setattr(R, "SYNC_RECENT", recent)
         r, dev = Resident.__new__(Resident), [0.0]
         r.dev, r.pred, r.c = None, {}, dict(proj_s=0.0, slept_s=0.0)
         monkeypatch.setattr(R.ttnn, "synchronize_device", lambda d: now.__setitem__(0, max(now[0], dev[0])), raising=False)
         del slept[:]
-        for per, unit in ((1, 9.0), (2, 1.0), (1, 2.0), (1, 2.0), (1, 2.0)):      # build, a fast run, three slow ones
+        for per, unit in ((1, 0.9), (2, 0.1), (1, 0.2), (1, 0.2), (1, 0.2)):      # build, a fast run, three slow ones
             t0 = now[0]
             dev[0] = t0 + unit * per
             assert r._mark("proj_s", t0, ("k",), per) == dev[0]
