@@ -29,7 +29,7 @@ fi
 [ -x $R/$B/build/bin/relion_refine_mpi ] && [ -d $R/$T/tt_relion ] || { say "no build $B or tree $T"; close "no build"; exit 2; }
 t=0; while [ -n "$(opened)" ]; do t=$((t + 10)); [ $t -gt 600 ] && { say "REFUSED, still taken 10 min into the window: $(opened)"; close "refused, chips taken"; exit 3; }; sleep 10; done
 timeout 600 tt-smi -glx_reset > $R/runs/d130_reset.log 2>&1; say "tt-smi -glx_reset rc $? tree $T $(cat $R/$T/SHA) build $B"
-export RELION_BIN=$R/$B/build/bin/relion_refine_mpi TT_RELION_DIGITS=13 TT_RELION_TABLE_TURNS=${TURNS:-16}
+export RELION_BIN=$R/$B/build/bin/relion_refine_mpi TT_RELION_DIGITS=13 TT_RELION_TABLE_TURNS=${TURNS:-8}
 export PYTHONPATH=$R/$T:$HOME/fleet/env/lib/python3.10/site-packages TT_RELION_PYTHON=$HOME/fleet/env/bin/python
 export TT_RELION_PREP=1 TT_RELION_OZ_ZIG=1 TT_RELION_SYNC_SLEEP=0.85 TT_RELION_KERNEL_CACHE=1
 export TT_RELION_STAGE=1 TT_RELION_OWN_FORM=1500 TT_RELION_BATCH_ROWS=1024 TT_RELION_CAND_WINDOW=40
