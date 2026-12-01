@@ -361,10 +361,10 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
     monkeypatch.setattr(tt, "to_layout", lambda t, layout: t, raising=False)
 
     def direct_pages(xy, G, params, n, NC, W):
-        # Stand-in for kernels/direct_pages: xy [2, NC, 32, 32], G [3*n, NC, 32, 32], params [n, 4*W+16] int32
+        # Stand-in for kernels/direct_pages: xy [2, NC, 32, 32], G [3*n*NC, 1024] linear-face, params [n, 4*W+16] int32
         x_, y_ = xy.a[0].astype(np.float64), xy.a[1].astype(np.float64)        # [NC, 32, 32]
-        G_ = G.a.reshape(3, n, NC, 32, 32).astype(np.float64)
-        g, gr, gi = G_[0], G_[1], G_[2]
+        G_ = G.a.reshape(n, NC, 3, 1024)[..., rs._FACE].astype(np.float64)
+        g, gr, gi = G_[:, :, 0], G_[:, :, 1], G_[:, :, 2]
         par_u = params.a.view(np.uint32)
         par_f = par_u.view(np.float32).astype(np.float64)
         a, b = par_f[:, 0:4 * W:4], par_f[:, 1:4 * W:4]
