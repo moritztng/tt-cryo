@@ -36,7 +36,6 @@ void kernel_main() {
     constexpr int32_t IY = get_compile_time_arg_val(base + 5);     // -initY
     constexpr int32_t IZ = get_compile_time_arg_val(base + 6);
     constexpr uint32_t DIRECT = get_compile_time_arg_val(base + 7);
-    constexpr uint32_t AHEAD = get_compile_time_arg_val(base + 8);
     constexpr uint32_t cb_v = 0, cb_c = 6, cb_xy = 7, cb_i = 8, cb_stage = 3, cb_rot = 9, cb_flag = 12, cb_a = 13;
     constexpr uint32_t PAGE = 4096, BRICK = 64;
 
@@ -67,15 +66,6 @@ void kernel_main() {
         cb_push_back(cb_a, NA);
     };
 
-    const auto read_xy = [&](uint32_t ch) {
-        cb_reserve_back(cb_xy, 2);
-        const uint32_t xy = get_write_ptr(cb_xy);
-        noc_async_read_page(2 * ch, s_pix, xy);
-        noc_async_read_page(2 * ch + 1, s_pix, xy + PAGE);
-        noc_async_read_barrier();
-        cb_push_back(cb_xy, 2);
-    };
-
     const uint32_t stg_l1 = get_write_ptr(cb_stage);
     const uint32_t rot_l1 = get_write_ptr(cb_rot);
     volatile tt_l1_ptr uint32_t* rot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rot_l1);
@@ -99,10 +89,13 @@ void kernel_main() {
         }
         cb_push_back(cb_c, 6);
         const uint32_t part = NA ? uint32_t(f2i(rot[6])) : 0;
-        if (AHEAD && NC) read_xy(0);
         for (uint32_t ch = 0; ch < NC; ++ch) {
-            if (!AHEAD) read_xy(ch);
-            else if (ch + 1 < NC) read_xy(ch + 1);
+            cb_reserve_back(cb_xy, 2);
+            const uint32_t xy = get_write_ptr(cb_xy);
+            noc_async_read_page(2 * ch, s_pix, xy);
+            noc_async_read_page(2 * ch + 1, s_pix, xy + PAGE);
+            noc_async_read_barrier();
+            cb_push_back(cb_xy, 2);
 
             cb_wait_front(cb_i, 5);
             const uint32_t* __restrict__ in = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_i));
