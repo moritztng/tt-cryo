@@ -973,14 +973,15 @@ class Resident:
         finally:
             self.pix, self.P, self.NC, self.pkey, self.K, self.Kp = was
 
-    def prep_d2(self, pkey, xr, xi, w, tx, ty, pn, x, y, ref_key=None):
+    def prep_d2(self, pkey, xr, xi, w, tx, ty, pn, x, y, ref_key=None, has_prior=True):
         """d2's host operands for a later call on pixel set pkey, made now (OVERLAP); None where that call makes
         them itself (pixel set or its phase table not on the chip yet)."""
         if pkey not in self.pixsets or (SHIFT and pkey not in self.phase) or self.pixsets[pkey][1] != len(x):
             return None
-        need_m = not (COARSE_HIFI4 and ref_key is not None and self.ref_key == (ref_key, self.nc, self.nc2, COARSE_HIFI4))
+        hifi4 = COARSE_HIFI4 if has_prior else 0
+        need_m = not (hifi4 and ref_key is not None and self.ref_key == (ref_key, self.nc, self.nc2, hifi4))
         with self._on(pkey):
-            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=COARSE_HIFI4)
+            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4)
 
     def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None):
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
@@ -1028,6 +1029,8 @@ class Resident:
         if len(eul) > omax:
             rkey = None
         held = rkey is not None and rkey == self.ref_key
+        if ops is not None and M0 is None and (not held or not hifi4):
+            M0 = np.hypot(U0, V0)
         ma, ma2 = (None, None) if held else (_amax(A0 if ops is None else M0, 0), _amax(A20, 0))
         t_rmin = None
         rmin_items = []
