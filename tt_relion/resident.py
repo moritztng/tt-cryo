@@ -29,8 +29,8 @@ KRUN = 480      # oz_fused's longest K run (15 tiles)
 # pixels) runs 960 columns and a 2,048-column one 2,400; fitted they run 576 (2 runs of 9 tiles) and 2,080 (5 of 13).
 K_FIT = os.environ.get("TT_RELION_K_FIT", "1") not in ("", "0")
 # TT_RELION_OZ_ALL=1: fused all-diagonals Ozaki product + oz_combine epilogue (no S tensor in DRAM, 1 pass over A/B
-# per K-run). Default 0 until unit-tested and 8-chip ABBA gated.
-OZ_ALL = os.environ.get("TT_RELION_OZ_ALL", "0") not in ("", "0")
+# per K-run). Default 1 after 1-chip bit-exact check, float64 replay gate (160/160), and 8-chip ABBA.
+OZ_ALL = os.environ.get("TT_RELION_OZ_ALL", "1") not in ("", "0")
 RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
 OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)     # orientations per product. Each chunk is
