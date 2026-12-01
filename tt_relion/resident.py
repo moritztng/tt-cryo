@@ -1104,6 +1104,10 @@ class Resident:
         ni = nt + (shells is not None)                  # images a particle runs: its translations, then the zero image
         rows = None
         rows_filled = False
+        direct_d2 = (out_d2 is not None and (shells is not None or OWN_FOLD))
+        direct_rows = (shells is not None and out_rows is not None)
+        d2_off = np.concatenate([[0], np.cumsum(nt * on)]) if direct_d2 else None
+        row_off = np.concatenate([[0], np.cumsum(on * ni * shells[2])]) if direct_rows else None
         c = self.c
         s0 = 0
         while s0 < ni.max():                            # images s0 .. s0 + NG T of the particles that have them
@@ -1116,9 +1120,6 @@ class Resident:
             T = T_MAX if NG > 1 else T
             page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096 * NG             # a particle's image tiles
             qmax = max(1, min(self.free // (16 if chip else 2), 1 << 28) // page)     # on the chip: 7 tensors of it at once
-            single_shot = (s0 == 0 and len(sel) == N and qmax >= N and int(ni.max()) <= NG * T)
-            direct_rows = (shells is not None and out_rows is not None and single_shot)
-            direct_d2 = (out_d2 is not None and single_shot and (shells is not None or OWN_FOLD))
             if not direct_d2 and out is None:
                 out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
             if shells is not None and not direct_rows and rows is None:
@@ -1160,6 +1161,9 @@ class Resident:
                         rows_out=out_rows if direct_rows else None,
                         nt=nt[ids] if direct_d2 else None,
                         d2_out=out_d2 if direct_d2 else None,
+                        s0=s0,
+                        d2_off=d2_off[ids] if direct_d2 else None,
+                        row_off=row_off[ids] if direct_rows else None,
                     ) if (direct_rows or direct_d2) else None
                     if v_fast is True:
                         d2_filled = True
@@ -1176,7 +1180,7 @@ class Resident:
                 elif OWN_FOLD:
                     u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
                     u32 = (u.view(np.uint32) if u.itemsize == 4 else u.astype(np.uint32)).reshape(len(oi), NG, 64)
-                    if direct_d2 and unpack_fold_fast(u32, on[ids], nt[ids], NG, T, out_d2):
+                    if direct_d2 and unpack_fold_fast(u32, on[ids], nt[ids], NG, T, out_d2, s0=s0, d2_off=d2_off[ids]):
                         d2_filled = True
                     else:
                         u64 = u32.astype(np.int64)
