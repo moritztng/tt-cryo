@@ -21,13 +21,16 @@ import numpy as np
 import torch
 import ttnn
 
-from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
+from .oz_fused import cand_compact, oz_all, oz_combine, oz_cut, oz_fused
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
 
 KRUN = 480      # oz_fused's longest K run (15 tiles)
 # TT_RELION_K_FIT=1: the product's runs are sized to K. Padded to whole 480-wide runs, a 576-column product (285
 # pixels) runs 960 columns and a 2,048-column one 2,400; fitted they run 576 (2 runs of 9 tiles) and 2,080 (5 of 13).
 K_FIT = os.environ.get("TT_RELION_K_FIT", "1") not in ("", "0")
+# TT_RELION_OZ_ALL=1: fused all-diagonals Ozaki product + oz_combine epilogue (no S tensor in DRAM, 1 pass over A/B
+# per K-run). Default 0 until unit-tested and 8-chip ABBA gated.
+OZ_ALL = os.environ.get("TT_RELION_OZ_ALL", "0") not in ("", "0")
 RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
 OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)     # orientations per product. Each chunk is
@@ -400,13 +403,24 @@ class Resident:
     def _product(self, Ad, ea, rows, r, name):
         Op = -(-r["O"] // OBLK) * OBLK
         n = self.n2 if name == "B2" else self.n
-        ts = time.time()
-        S = oz_fused(Ad, r[name + "d"], n, rb=min(rows, RBLK) // 32, bt=True)
-        ts = self._sub("px_oz_s" if name == "B" else "pn_oz_s", ts)
         eb = r[name + "e"]
         assert int(ea.min()) + int(eb.min()) - 2 * n > -126 and int(ea.max()) + int(eb.max()) < 127
-        hi, lo = oz_combine(S, self._ti(ea, rows), self._ti(eb, Op), n)
-        ttnn.deallocate(S)
+        ts = time.time()
+        if OZ_ALL:
+            tea, teb = self._ti(ea, rows), self._ti(eb, Op)
+            res = oz_all(Ad, r[name + "d"], tea, teb, n)
+            if res is not None:
+                ttnn.deallocate(tea); ttnn.deallocate(teb)
+                self._sub("px_oz_s" if name == "B" else "pn_oz_s", ts)
+                return res
+        else:
+            tea, teb = None, None
+        S = oz_fused(Ad, r[name + "d"], n, rb=min(rows, RBLK) // 32, bt=True)
+        ts = self._sub("px_oz_s" if name == "B" else "pn_oz_s", ts)
+        if tea is None:
+            tea, teb = self._ti(ea, rows), self._ti(eb, Op)
+        hi, lo = oz_combine(S, tea, teb, n)
+        ttnn.deallocate(S); ttnn.deallocate(tea); ttnn.deallocate(teb)
         self._sub("px_comb_s" if name == "B" else "pn_comb_s", ts)
         return hi, lo
 
