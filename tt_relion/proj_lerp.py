@@ -208,3 +208,58 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                                     compile_time_args=[NC, AHEAD, int(T > 0)], runtime_args=rt, config=cfg)
     ttnn.generic_op([table, pix, rot] + imgs * (T > 0) + ([lane_map] if shells else []) + [out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return out
+
+
+PAGES_DIR = kernel_dir("direct_pages")
+
+
+def direct_pages(xy, G, params, n, NC, W):
+    """Fused on-chip image-page builder for proj_rot's HALF layout: one generic_op replacing ~29 ttnn ops.
+
+    xy: fp32 TILE [2, NC, 32, 32] (x, y per chunk); G: fp32 TILE [3, n, NC, 32, 32] (g, g re X, g im X);
+    params: uint32 RM [n, 4*W + 16] (per particle: W x (a, b, da, db) float32 bits, then z_idx or 0xFFFFFFFF).
+    Out: fp32 TILE [n, NC, 32, 32 * (2*W + 1)] = [re_0..re_{W-1}, im_0..im_{W-1}, g] per (particle, chunk).
+    """
+    dev = xy.device()
+    U = n * NC
+    assert (4 * W + 16) * 4 <= _PAGE, f"W={W} exceeds 4 KB param page"
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([n, NC, 32, 32 * (2 * W + 1)]), ttnn.float32, ttnn.TILE_LAYOUT,
+                                         dev, ttnn.DRAM_MEMORY_CONFIG)
+    g = dev.compute_with_storage_grid_size()
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, U, 0)
+
+    def cb(i, dt, page, depth):
+        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
+        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
+
+    f32 = ttnn.float32
+    cbs = [cb(0, f32, _PAGE, 8), cb(1, ttnn.uint32, _PAGE, 2), cb(2, f32, _PAGE, 2),
+           cb(3, f32, _PAGE, 2), cb(16, f32, _PAGE, 4)]
+    rt = ttnn.RuntimeArgs()
+    first = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx in range(cr.start.x, cr.end.x + 1):
+                for cy in range(cr.start.y, cr.end.y + 1):
+                    rt[cx][cy] = [first, per]
+                    first += per
+    assert first == U
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    src = lambda name: str(PAGES_DIR / name)  # noqa: E731
+    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    common = [xy.buffer_address(), G.buffer_address(), params.buffer_address(), out.buffer_address(), NC, n, W]
+    reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
+                                   compile_time_args=acc(xy) + acc(G) + acc(params), runtime_args=rt,
+                                   common_runtime_args=common, config=ttnn.ReaderConfigDescriptor())
+    writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
+                                   compile_time_args=acc(out), runtime_args=rt,
+                                   common_runtime_args=common, config=ttnn.WriterConfigDescriptor())
+    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for i in (0, 2):
+        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
+                                    compile_time_args=[], runtime_args=rt, common_runtime_args=common, config=cfg)
+    ttnn.generic_op([xy, G, params, out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
+    return out

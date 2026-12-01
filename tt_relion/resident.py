@@ -22,7 +22,7 @@ import torch
 import ttnn
 
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
-from .proj_lerp import G_MAX, T_MAX, VP, corner_table, proj_rot
+from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
 
 KRUN = 480      # oz_fused's longest K run (15 tiles)
 # TT_RELION_K_FIT=1: the product's runs are sized to K. Padded to whole 480-wide runs, a 576-column product (285
@@ -70,6 +70,8 @@ WIDE = os.environ.get("TT_RELION_PAGE_WIDE", "1") != "0"    # a program's page g
 HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "1") not in ("", "0")
 # 1: HALF combine uses ttnn.addcmul (4 full-width ops instead of 6); opt-in until float64-gated on a chip
 PAGE_FMA = os.environ.get("TT_RELION_PAGE_FMA", "0") not in ("", "0")
+# 1: fused generic_op direct_pages kernel replaces ~29 ttnn ops in _direct_pages; opt-in until gated on a chip
+PAGE_KERN = HALF and os.environ.get("TT_RELION_PAGE_KERN", "0") not in ("", "0")
 # While the chip runs a phase the server would sleep (SYNC_SLEEP); with OVERLAP it first makes the host operands of the
 # request waiting behind this one (Resident.hook, set by the server), so that batch's host part is off the chip's time.
 OVERLAP = os.environ.get("TT_RELION_OVERLAP", "1") not in ("", "0")
@@ -637,15 +639,51 @@ class Resident:
         (proj_rot's half). The pages hold the same products, re = cos g re X - sin g im X, im = cos g im X + sin g re X."""
         T, NA, NC = T_MAX, 2 * T_MAX + 1, self.NC
         W = NG * (T if HALF else NA)            # phase tiles a chunk
+        cx, cy = np.zeros((2, n, NG * T))
+        for j, i in enumerate(ids):
+            k = max(min(int(r0[i + 1] - r0[i]) - s0, NG * T), 0)
+            cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
+        if PAGE_KERN:
+            if (self.pkey, "xy") not in self.pages:
+                xy = np.zeros((2, NC * 1024), np.float32)
+                xy[0, :self.P], xy[1, :self.P] = x, y
+                self.pages[self.pkey, "xy"] = [self._put(_wide(xy.reshape(2, NC, 1, 1024)))]
+            t_xy = self.pages[self.pkey, "xy"][0]
+            if G.ndim == 5:
+                Gn = np.zeros((3, n) + G.shape[2:], np.float32)
+                Gn[:, :len(ids)] = G[:, ids]
+            else:
+                G4 = np.zeros((n,) + G.shape[1:], np.float32)
+                G4[:len(ids)] = G[ids]
+                Gn = np.stack([G4[..., 32 * k:32 * k + 32] for k in range(3)], 0)
+            tG = self._put(Gn.reshape(3 * n, NC, 32, 32))
+            xm, ym = self.phase[self.pkey][2:]
+            tp = 2 * np.pi
+            q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(cx).max() * xm + np.abs(cy).max() * ym) / tp + 1))))
+            a = np.rint(cx / tp * q) / q
+            b = np.rint(cy / tp * q) / q
+            par_f = np.zeros((n, 4 * W + 16), np.float32)
+            par_f[:, 0:4 * W:4] = a
+            par_f[:, 1:4 * W:4] = b
+            par_f[:, 2:4 * W:4] = cx - tp * a
+            par_f[:, 3:4 * W:4] = cy - tp * b
+            par_u = par_f.view(np.uint32)
+            par_u[:, 4 * W] = 0xFFFFFFFF
+            if zero:
+                for j, i in enumerate(ids):
+                    z = int(r0[i + 1] - r0[i]) - s0
+                    if 0 <= z < W:
+                        par_u[j, 4 * W] = z
+            t_par = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(par_u.view(np.int32))),
+                                    dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+            t = direct_pages(t_xy, tG, t_par, n, NC, W)
+            _free(tG, t_par)
+            return t
         if (self.pkey, W) not in self.pages:
             xy = np.zeros((2, NC * 1024), np.float32)
             xy[0, :self.P], xy[1, :self.P] = x, y
             self.pages[self.pkey, W] = [self._put(_wide(np.repeat(v.reshape(1, NC, 1, 1024), W, 2))) for v in xy]
         t_x, t_y = self.pages[self.pkey, W]
-        cx, cy = np.zeros((2, n, NG * T))
-        for j, i in enumerate(ids):
-            k = max(min(int(r0[i + 1] - r0[i]) - s0, NG * T), 0)
-            cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
 
         def lin(ca, cb):                        # per page: a = 0 none, then each translation's twice; [n, 1, 1, 32 NA NG]
             if HALF:
