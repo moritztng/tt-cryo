@@ -9,7 +9,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 
 --- a/src/acc/cpu/cpu_kernels/BP.h
 +++ b/src/acc/cpu/cpu_kernels/BP.h
-@@ -9,6 +9,149 @@
+@@ -9,6 +9,130 @@
  #include "src/acc/acc_backprojector.h"
  #include "src/acc/cpu/cpu_kernels/helper.h"
  
@@ -53,13 +53,6 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +	const size_t t0 = zrows.rep[zrows.live[0]];
 +	const XFLOAT *cy0_tab = zrows.cos_y + t0 * ny;
 +	const XFLOAT *sy0_tab = zrows.sin_y + t0 * ny;
-+	const size_t nlive_c = nlive < 32 ? nlive : 32;
-+	const XFLOAT *gr_p[32], *gi_p[32];
-+	for (size_t k = 1; k < nlive_c; k++) {
-+		const size_t gk = (size_t)zrows.live[k] * nx;
-+		gr_p[k] = &zrows.gr[gk];
-+		gi_p[k] = &zrows.gi[gk];
-+	}
 +	size_t pixel = 0;
 +	for (int iy = 0; iy < img_y; iy++) {
 +		const int y = iy > img_y_half ? iy - img_y : iy;
@@ -71,12 +64,6 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +		const __m512 v_s7y = _mm512_set1_ps(s_eulers[7] * y);
 +		const __m512 v_cy0 = _mm512_set1_ps(cy0_tab[ay]);
 +		const __m512 v_sy0 = _mm512_set1_ps(y < 0 ? -sy0_tab[ay] : sy0_tab[ay]);
-+		__m512 v_cyk[32], v_syk[32];
-+		for (size_t k = 1; k < nlive_c; k++) {
-+			const size_t tk = zrows.rep[zrows.live[k]];
-+			v_cyk[k] = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
-+			v_syk[k] = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
-+		}
 +		AccSplatLog::List *sl = defer->slab.data();
 +		size_t row_added = 0;
 +		for (int x = 0; x < xmax; x += 16) {
@@ -98,20 +85,14 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +			__m512 vi = _mm512_maskz_loadu_ps(km, gi0 + x);
 +			__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr, v_cy0), _mm512_mul_ps(vi, v_sy0));
 +			__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi, v_cy0), _mm512_mul_ps(vr, v_sy0));
-+			for (size_t k = 1; k < nlive_c; k++) {
-+				__m512 vrk = _mm512_maskz_loadu_ps(km, gr_p[k] + x);
-+				__m512 vik = _mm512_maskz_loadu_ps(km, gi_p[k] + x);
-+				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk[k]), _mm512_mul_ps(vik, v_syk[k])));
-+				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk[k]), _mm512_mul_ps(vrk, v_syk[k])));
-+			}
-+			for (size_t k = nlive_c; k < nlive; k++) {
++			for (size_t k = 1; k < nlive; k++) {
 +				const size_t tk = zrows.rep[zrows.live[k]];
-+				const __m512 v_cyk_ = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
-+				const __m512 v_syk_ = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++				const __m512 v_cyk = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++				const __m512 v_syk = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
 +				__m512 vrk = _mm512_maskz_loadu_ps(km, &zrows.gr[(size_t)zrows.live[k] * nx] + x);
 +				__m512 vik = _mm512_maskz_loadu_ps(km, &zrows.gi[(size_t)zrows.live[k] * nx] + x);
-+				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk_), _mm512_mul_ps(vik, v_syk_)));
-+				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk_), _mm512_mul_ps(vrk, v_syk_)));
++				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk), _mm512_mul_ps(vik, v_syk)));
++				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk), _mm512_mul_ps(vrk, v_syk)));
 +			}
 +			__m512 vir = _mm512_maskz_loadu_ps(km, g_img_real + pixel + x);
 +			__m512 vii = _mm512_maskz_loadu_ps(km, g_img_imag + pixel + x);
@@ -361,8 +342,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  	int nslabs, init_z, flushing, flushers;
  	AccSplatLog(int mdl_z, int mdl_init_z): slabs(new std::mutex[mdl_z / SLAB + 2]), pending(mdl_z / SLAB + 1),
 +		pending_slab_pixels(mdl_z / SLAB + 1, 0), slab_busy(mdl_z / SLAB + 1, 0), spare_slab(mdl_z / SLAB + 1),
--		pending_pixels(0), batch_pixels(4u << 20), nslabs(mdl_z / SLAB + 1), init_z(mdl_init_z), flushing(0), flushers(8) {}
-+		pending_pixels(0), batch_pixels(mdl_z >= 256 ? (12u << 20) : (4u << 20)), nslabs(mdl_z / SLAB + 1), init_z(mdl_init_z), flushing(0), flushers(8) {}
+ 		pending_pixels(0), batch_pixels(4u << 20), nslabs(mdl_z / SLAB + 1), init_z(mdl_init_z), flushing(0), flushers(8) {}
  	~AccSplatLog() { delete [] slabs; }
  };
 --- a/src/acc/acc_backprojector_impl.h
@@ -406,10 +386,10 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +		XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
 +		q_ring[slot] = q;
 +		const char *c = (const char *)q;
-+		__builtin_prefetch(c, 1);
-+		__builtin_prefetch(c + row_b, 1);
-+		__builtin_prefetch(c + plane_b, 1);
-+		__builtin_prefetch(c + plane_b + row_b, 1);
++		__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1);
++		__builtin_prefetch(c + row_b, 1); __builtin_prefetch(c + row_b + 20, 1);
++		__builtin_prefetch(c + plane_b, 1); __builtin_prefetch(c + plane_b + 20, 1);
++		__builtin_prefetch(c + plane_b + row_b, 1); __builtin_prefetch(c + plane_b + row_b + 20, 1);
 +	};
 +
 +	const size_t pre = run1 < AHEAD ? run1 : AHEAD;
@@ -486,11 +466,11 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 -	// outrun the flushers, a thread that finds two batches waiting queues for a slot, so the log stays bounded.
 -	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 2 * splat->batch_pixels);
 +	// A thread that fills a batch applies one if a flusher slot is free, and the others keep appending.
-+	if (waiting >= splat->batch_pixels) splatFlush(waiting >= (mdlZ >= 256 ? 2 : 4) * splat->batch_pixels);
++	if (waiting >= splat->batch_pixels) splatFlush(waiting >= 4 * splat->batch_pixels);
  }
  
  void AccBackprojector::sharedFlush()
-@@ -143,31 +212,108 @@
+@@ -143,31 +212,60 @@
  	// the splat of CpuKernels::backprojectRef3D, same weights and products, one walk up through the volume
  	const size_t mdl_x = mdlX, mdl_x_mdl_y = (size_t)mdlX * (size_t)mdlY;
  	XFLOAT *v = d_mdlReal;
@@ -546,60 +526,12 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +		if (best_s < 0) break;
  		{
 -			std::lock_guard<std::mutex> l0(splat->slabs[s]), l1(splat->slabs[s + 1]);
-+#ifdef TT_SPLAT_AVX512
-+			XFLOAT *v_end = v + 3UL * mdl_x_mdl_y * (size_t)mdlZ;
-+			if (mdlY >= 256 && best_n >= 16384)
-+			{
-+				// Bucket slab pixels into 32-row y-bands (~0.7-1.25 MB each) so voxel RMW hits Zen 4 L2/L3.
-+				thread_local std::vector<AccSplatPixel> y_sorted;
-+				thread_local std::vector<size_t> y_cnt, y_off;
-+				const int nb = (mdlY + 31) >> 5;
-+				if (y_sorted.size() < best_n) y_sorted.resize(best_n);
-+				y_cnt.assign((size_t)nb, 0);
-+				y_off.resize((size_t)nb + 1);
-+				const float f_initY = (float)mdlInitY;
-+				for (size_t k = 0; k < take.size(); k++)
-+				{
-+					const AccSplatPixel *px = &take[k][0];
-+					const size_t run1 = take[k].size();
-+					for (size_t i = 0; i < run1; i++)
-+					{
-+						int b = (int)(px[i].yp - f_initY) >> 5;
-+						if ((unsigned)b >= (unsigned)nb) b = b < 0 ? 0 : nb - 1;
-+						y_cnt[(size_t)b]++;
-+					}
-+				}
-+				size_t sum = 0;
-+				for (int b = 0; b < nb; b++) { y_off[(size_t)b] = sum; sum += y_cnt[(size_t)b]; }
-+				y_off[(size_t)nb] = sum;
-+				AccSplatPixel *dst = y_sorted.data();
-+				for (size_t k = 0; k < take.size(); k++)
-+				{
-+					const AccSplatPixel *px = &take[k][0];
-+					const size_t run1 = take[k].size();
-+					for (size_t i = 0; i < run1; i++)
-+					{
-+						int b = (int)(px[i].yp - f_initY) >> 5;
-+						if ((unsigned)b >= (unsigned)nb) b = b < 0 ? 0 : nb - 1;
-+						dst[y_off[(size_t)b]++] = px[i];
-+					}
-+				}
-+				size_t start = 0;
-+				for (int b = 0; b < nb; b++)
-+				{
-+					const size_t len = y_off[(size_t)b] - start;
-+					if (len) tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, dst + start, len, v_end);
-+					start = y_off[(size_t)b];
-+				}
-+			}
-+			else
-+#endif
  			for (size_t k = 0; k < take.size(); k++)
  			{
  				const AccSplatPixel *px = &take[k][0];
  				const size_t run1 = take[k].size();
 +#ifdef TT_SPLAT_AVX512
-+				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, v_end);
++				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, v + 3UL * mdl_x_mdl_y * (size_t)mdlZ);
 +				continue;
 +#endif
  				for (size_t i = 0; i < run1; i++)
@@ -612,7 +544,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  					if (ahead > 0 && i + ahead < run1)
  					{
  						const AccSplatPixel &a = px[i + ahead];
-@@ -233,14 +379,20 @@
+@@ -233,14 +331,20 @@
  				}
  			}
  		}
