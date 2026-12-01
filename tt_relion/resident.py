@@ -70,8 +70,8 @@ WIDE = os.environ.get("TT_RELION_PAGE_WIDE", "1") != "0"    # a program's page g
 HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "1") not in ("", "0")
 # 1: HALF combine uses ttnn.addcmul (4 full-width ops instead of 6); opt-in until float64-gated on a chip
 PAGE_FMA = os.environ.get("TT_RELION_PAGE_FMA", "0") not in ("", "0")
-# 1: fused generic_op direct_pages kernel replaces ~29 ttnn ops in _direct_pages; opt-in until gated on a chip
-PAGE_KERN = HALF and os.environ.get("TT_RELION_PAGE_KERN", "0") not in ("", "0")
+# 1: fused generic_op direct_pages kernel replaces ~29 ttnn ops in _direct_pages (bit-exact vs HALF, 2.7x faster imgdig)
+PAGE_KERN = HALF and os.environ.get("TT_RELION_PAGE_KERN", "1") not in ("", "0")
 # While the chip runs a phase the server would sleep (SYNC_SLEEP); with OVERLAP it first makes the host operands of the
 # request waiting behind this one (Resident.hook, set by the server), so that batch's host part is off the chip's time.
 OVERLAP = os.environ.get("TT_RELION_OVERLAP", "1") not in ("", "0")

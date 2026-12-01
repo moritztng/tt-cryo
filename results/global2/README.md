@@ -541,4 +541,30 @@ K_FIT, PAGE_HALF, and OVERLAP default on (`c8c78b47`) plus iter2 levers 6+8 (`e5
 - `TT_RELION_CAND_SLICE=1`: dynamic `ttnn.slice` on per-batch `max_n` triggers kernel recompiles and doubles coarse `read` at it004 (0.55 -> 1.16-1.98) and it014 (1.53 -> 7.08-29.48). Removed.
 - `TT_RELION_PAGE_FMA=1`: float64 replay gate PASS (160/160 argmin and sets, err 0.0009381 vs 0.001059 off, AICLK min 1350); 0/13,156 pose/origin rows in ABBA at it004; fine page build 0.96/0.95 off vs 0.92/0.96 on (flat within noise). Kept opt-in.
 
+## Levers 15-18 and `--pool 6` (8 chips, chains 42-45)
+
+All arms on 8 BH chips (K=4, 3 ranks x --j 288, native hand-out, 1/8 job subset 13,156 particles), AICLK min 1331-1350 MHz, 0 samples under 1200 MHz.
+
+- **Lever 15 (`ea10f8f1`, `proj_rot` fused x+y lerps + unrolled L1 scatter)**: warm `proj` it004 `1.85/1.83 -> 1.80`, it005 `1.31/1.29 -> 1.27`, it018 `1.30 -> 1.26`, it019 `0.81 -> 0.72`. Float64 gate PASS 160/160 (`err 0.001059`), 0/13,156 pose/origin rows across all three shapes.
+- **Lever 16 (`03fce75b` + `4ea1a8ef`, `_candidates` small-chunk direct read + `proj_rot` `images(0)` overlap)**: warm it004 fine `proj` `1.86/1.83 -> 1.76`, coarse `read` `0.66/0.57 -> 0.52`, busy `5.32/4.99 -> 4.85`; it005 busy `4.04 -> 3.94`; it014 fine `proj` `2.88/2.90 -> 2.81`; it019 coarse `proj` `2.11/2.10 -> 1.79`, busy `4.46/4.37 -> 4.18`. Float64 gate PASS 160/160, 0/13,156 pose/origin rows across all three shapes.
+- **`--pool 6` vs `--pool 12`**: zero busy overhead on 8 chips (`4.88` vs `4.88-4.96`), 0/13,156 pose/origin rows; targets the `0.94` chip-ms/p ragged tail idle at it004 on 32 chips.
+- **Lever 17 (`68e2f5d1`, `TT_RELION_PROJ_AHEAD=1`)**: regressed `proj` in all three shapes (`1.77 -> 1.90` it004, `2.68 -> 3.02` it014, `1.78 -> 2.27` it019). Reverted (`9e150372`).
+- **Lever 18 (`TT_RELION_PAGE_KERN=1`, fused `direct_pages` `ttnn.generic_op` kernel, `wg2k18.status`, now default on)**: replaces ~29 ttnn ops in `_direct_pages` (~840 MB -> ~86 MB DRAM traffic, 1 op dispatch). 1-chip unit check bit-exact (`max_abs=0.0`, 5.35x `zero=False`, 7.37x `zero=True`). Float64 replay gate `pk1` PASS 160/160 argmin and sets (`err 0.001059`, identical to off, AICLK min 1350, `cpu_s 1.72 -> 0.57`).
+
+| arm | PAGE_KERN | iter | chip-ms/p | busy | idle | fine imgdig | fine cpu | load1 | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|
+| p03_0 / p03_0b | 0 | it004 | 5.35 / 5.35 | 4.68 / 4.82 | 0.66 / 0.53 | 0.96 / 0.98 | 1.56 / 1.57 | 46 / 47 | 1337 / 1337 |
+| p03_1 / p03_1b | 1 | it004 | 4.96 / 4.46 | 4.33 / 4.24 | 0.64 / 0.22 | 0.36 / 0.36 | 0.98 / 0.99 | 52 / 55 | 1337 / 1337 |
+| p03_0 / p03_0b | 0 | it005 | 4.20 / 4.05 | 3.78 / 3.80 | 0.42 / 0.25 | 0.77 / 0.76 | 1.15 / 1.13 | 46 / 47 | 1337 / 1337 |
+| p03_1 / p03_1b | 1 | it005 | 3.74 / 3.89 | 3.48 / 3.42 | 0.26 / 0.47 | 0.33 / 0.30 | 0.78 / 0.76 | 52 / 55 | 1337 / 1337 |
+| p13_0 / p13_0b | 0 | it014 | 13.98 / 13.55 | 11.59 / 11.24 | 2.39 / 2.31 | 1.38 / 1.39 | 2.43 / 2.13 | 33 / 6 | 1337 / 1337 |
+| p13_1 | 1 | it014 | 13.25 | 10.52 | 2.72 | 0.49 | 1.70 | 17 | 1337 |
+| p17_0 / p17_0b | 0 | it018 | 4.98 / 4.71 | 4.10 / 4.24 | 0.88 / 0.48 | 1.13 / 1.17 | 1.42 / 1.44 | 19 / 44 | 1350 / 1343 |
+| p17_1 / p17_1b | 1 | it018 | 4.66 / 4.34 | 3.63 / 3.79 | 1.03 / 0.55 | 0.61 / 0.70 | 1.14 / 1.12 | 34 / 50 | 1350 / 1343 |
+| p17_0 / p17_0b | 0 | it019 | 4.44 / 4.44 | 4.10 / 4.10 | 0.34 / 0.33 | 0.68 / 0.70 | 1.13 / 1.13 | 19 / 44 | 1350 / 1343 |
+| p17_1 / p17_1b | 1 | it019 | 4.14 / 3.97 | 3.78 / 3.77 | 0.36 / 0.20 | 0.38 / 0.38 | 0.89 / 0.88 | 34 / 50 | 1350 / 1343 |
+
+Accuracy (`p03_1`/`p03_1b` vs `p03_0`, `p13_1` vs `p13_0`, `p17_1`/`p17_1b` vs `p17_0`): 0/13,156 rows differ in Rot / Tilt / Psi / OriginX / OriginY / LogLikeli across all three shapes; half maps 1-corr `0.00e+00` (`p03_1`), `1.07e-13` (`p03_1b`), `2.25e-12` (`p13_1`), and `<= 2.07e-12` (`p17_1`/`p17_1b`).
+
+
 

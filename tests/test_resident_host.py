@@ -323,13 +323,14 @@ def test_own_form_scores_each_particle_on_its_own_set():
             assert np.abs(got[i] - d).max() < 2e-6 * np.abs(d).max(), (N, i, np.abs(got[i] - d).max())
 
 
-@pytest.mark.parametrize("shift", [False, True, "half", "half_fma"])
+@pytest.mark.parametrize("shift", [False, True, "half", "half_fma", "kern"])
 def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(monkeypatch, shift):
     """The direct d2_own on a stand-in kernel (float64, the fold's output words): every particle's block is the sum
     w |P - S X|^2 over its own orientations and translations, with set sizes that differ by 30x, more translations
     than a program takes, and a memory budget that cuts the batch into several programs. shift: the image pages
     are made by stand-in chip ops from the unshifted particle (tiles in the kernel's page order), not uploaded;
-    "half": a translation's phase is made once and the chunk holds re pages, im pages, g (TT_RELION_PAGE_HALF)."""
+    "half": a translation's phase is made once and the chunk holds re pages, im pages, g (TT_RELION_PAGE_HALF);
+    "kern": fused direct_pages kernel (TT_RELION_PAGE_KERN)."""
     import torch
 
     import tt_relion.resident as rs
@@ -341,15 +342,16 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
     monkeypatch.setattr(tt, "float32", "f", raising=False)
     monkeypatch.setattr(tt, "uint32", "u", raising=False)
     monkeypatch.setattr(tt, "DRAM_MEMORY_CONFIG", "d", raising=False)
-    monkeypatch.setattr(tt, "from_torch", lambda t, **k: T(t.numpy().astype(np.float64)), raising=False)
+    monkeypatch.setattr(tt, "from_torch", lambda t, **k: T(t.numpy().copy()), raising=False)
     monkeypatch.setattr(tt, "to_torch", lambda x: torch.from_numpy(np.ascontiguousarray(x.a)), raising=False)
     monkeypatch.setattr(tt, "deallocate", lambda x: None, raising=False)
     monkeypatch.setattr(tt, "synchronize_device", lambda d: None, raising=False)
     monkeypatch.setattr(rs, "OWN_DIRECT", 1)
     monkeypatch.setattr(rs, "OWN_FOLD", 1)
     monkeypatch.setattr(rs, "SHIFT", shift)
-    monkeypatch.setattr(rs, "HALF", shift in ("half", "half_fma"))
+    monkeypatch.setattr(rs, "HALF", shift in ("half", "half_fma", "kern"))
     monkeypatch.setattr(rs, "PAGE_FMA", shift == "half_fma")
+    monkeypatch.setattr(rs, "PAGE_KERN", shift == "kern")
     val = lambda v: v.a if isinstance(v, T) else v  # noqa: E731
     for name, f in (("multiply", np.multiply), ("add", np.add), ("subtract", np.subtract), ("round", np.rint),
                     ("cos", np.cos), ("sin", np.sin)):
@@ -357,6 +359,32 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
     monkeypatch.setattr(tt, "addcmul", lambda a, b, c, value=1.0: T(val(a) + value * val(b) * val(c)), raising=False)
     monkeypatch.setattr(tt, "concat", lambda ts, dim: T(np.concatenate([t.a for t in ts], dim)), raising=False)
     monkeypatch.setattr(tt, "to_layout", lambda t, layout: t, raising=False)
+
+    def direct_pages(xy, G, params, n, NC, W):
+        # Stand-in for kernels/direct_pages: xy [2, NC, 32, 32], G [3*n, NC, 32, 32], params [n, 4*W+16] int32
+        x_, y_ = xy.a[0].astype(np.float64), xy.a[1].astype(np.float64)        # [NC, 32, 32]
+        G_ = G.a.reshape(3, n, NC, 32, 32).astype(np.float64)
+        g, gr, gi = G_[0], G_[1], G_[2]
+        par_u = params.a.view(np.uint32)
+        par_f = par_u.view(np.float32).astype(np.float64)
+        a, b = par_f[:, 0:4 * W:4], par_f[:, 1:4 * W:4]
+        rx, ry = par_f[:, 2:4 * W:4], par_f[:, 3:4 * W:4]
+        out = np.empty((n, NC, 32, 32 * (2 * W + 1)), np.float64)
+        for p in range(n):
+            z = int(par_u[p, 4 * W])
+            for w in range(W):
+                if w == z:
+                    out[p, :, :, 32 * w:32 * (w + 1)] = 0.0
+                    out[p, :, :, 32 * (W + w):32 * (W + w + 1)] = 0.0
+                else:
+                    s = a[p, w] * x_ + b[p, w] * y_
+                    th = (s - np.rint(s)) * (2 * np.pi) + (rx[p, w] * x_ + ry[p, w] * y_)
+                    c, sn = np.cos(th), np.sin(th)
+                    out[p, :, :, 32 * w:32 * (w + 1)] = c * gr[p] - sn * gi[p]
+                    out[p, :, :, 32 * (W + w):32 * (W + w + 1)] = c * gi[p] + sn * gr[p]
+            out[p, :, :, 32 * 2 * W:32 * (2 * W + 1)] = g[p]
+        return T(out)
+    monkeypatch.setattr(rs, "direct_pages", direct_pages)
     P, programs = 1500, []
 
     def proj(e, px, py):
@@ -366,7 +394,7 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
 
     def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0, half=False, shells=None):
-        assert half == (shift in ("half", "half_fma"))
+        assert half == (shift in ("half", "half_fma", "kern"))
         NC = pix.a.shape[0] // 2
         e = np.zeros((len(rot.a), 9))
         e[:, [0, 1, 3, 4, 6, 7]] = rot.a[:, :6] / r.pf
