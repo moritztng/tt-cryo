@@ -366,7 +366,7 @@ def _cand_slice_out(OUT, nslots, cap_half, m):
 KMDIR = kernel_dir("row_min")
 
 
-def row_min_enqueue(D, cols, nb_max=8):
+def row_min_enqueue(D, cols, nb_max=None):
     """Enqueue exact IEEE-754 float32 row minimum of D (fp32 TILE [RT*32, OT*32]) over [0, cols) without blocking.
 
     Returns (OUT, RT, NB) where OUT is fp32 RM [RT * NB, 32] on device.
@@ -374,9 +374,11 @@ def row_min_enqueue(D, cols, nb_max=8):
     dev = D.device()
     R, O = int(D.padded_shape[-2]), int(D.padded_shape[-1])
     RT, OT = R // 32, O // 32
+    g = dev.compute_with_storage_grid_size()
+    if nb_max is None:
+        nb_max = max(8, (2 * int(g.x) * int(g.y)) // max(RT, 1))
     NB = min(OT, nb_max)
     units = RT * NB
-    g = dev.compute_with_storage_grid_size()
     _ncores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
     OUT = ttnn.allocate_tensor_on_device(ttnn.Shape([units, 32]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)

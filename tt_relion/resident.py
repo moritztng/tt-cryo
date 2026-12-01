@@ -451,22 +451,25 @@ class Resident:
         self._sub("px_comb_s" if name == "B" else "pn_comb_s", ts)
         return hi, lo
 
-    def _candidates(self, kept, rmin, plt, window, dr, pn, N, rows, rmin_exact=False):
+    def _candidates(self, kept, rmin, plt, window, dr, pn, N, rows, rmin_exact=False, rmin_lazy=False):
         """The samples within window of each particle's best, from the matrices kept on the chip (value = d2 / 2 +
         orientation prior / 2). rmin [R]: each row's minimum as the chip reduced it; when rmin_exact=False
         (ttnn.min, bf16-class), the chip window is wider by 2^-6; when rmin_exact=True (exact IEEE fp32 row_min),
-        only a tiny fp64->fp32 rounding guard is needed."""
+        only a tiny fp64->fp32 rounding guard is needed. When rmin_lazy=True, exact row_min runs only if a chunk
+        overflows cand_compact under the wider bf16 threshold."""
         ts = time.time()
-        best = np.full(N, np.inf)
-        np.minimum.at(best, pn, 2.0 * rmin + plt)
-        rmin_fin = np.abs(rmin[np.abs(rmin) < FARP / 2])
-        rmin_scale = float(rmin_fin.max()) if len(rmin_fin) else 0.0
-        if rmin_exact:
-            marg = 1e-3 + rmin_scale * 1e-5
-        else:
-            marg = 1.0 + rmin_scale * 2.0 ** -6
-        thr = np.full(rows, -np.inf)
-        thr[dr] = (best[pn] + window - plt) / 2 + marg
+
+        def _make_thr(rm, exact):
+            best = np.full(N, np.inf)
+            np.minimum.at(best, pn, 2.0 * rm + plt)
+            rmin_fin = np.abs(rm[np.abs(rm) < FARP / 2])
+            rmin_scale = float(rmin_fin.max()) if len(rmin_fin) else 0.0
+            marg = (1e-3 + rmin_scale * 1e-5) if exact else (1.0 + rmin_scale * 2.0 ** -6)
+            th = np.full(rows, -np.inf)
+            th[dr] = (best[pn] + window - plt) / 2 + marg
+            return th
+
+        thr = _make_thr(rmin, rmin_exact)
         thr_f = thr[dr].astype(np.float32)
         t_thr = None
         row_of = np.full(rows, -1, np.int64)
@@ -489,6 +492,7 @@ class Resident:
                 r_, c_ = np.divmod(i, O)
                 rr.append(r_); oo.append(c_ + o0); vv.append(d.reshape(-1)[i])
 
+        overflowed = []
         if compact_chunks:
             t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
                                     dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
@@ -498,28 +502,60 @@ class Resident:
                 ts = time.time()
                 for D, o0, O, res in results:
                     if res is None:
-                        _dense_filter(D, o0, O)
-                        self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
-                        ts = self._sub("rd_dense_s", ts)
+                        overflowed.append((D, o0, O))
                     else:
                         r_, c_ = np.divmod(res[0], O)
                         rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
-                    ttnn.deallocate(D)
             else:
                 for D, o0, O in compact_chunks:
                     res = cand_compact(D, t_thr, rows, O, sub=self._sub)
                     ts = time.time()
                     if res is None:
-                        _dense_filter(D, o0, O)
-                        self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
-                        ts = self._sub("rd_dense_s", ts)
+                        overflowed.append((D, o0, O))
                     else:
                         r_, c_ = np.divmod(res[0], O)
                         rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
-                    ttnn.deallocate(D)
+
+        if overflowed and rmin_lazy and not rmin_exact and self.dev is not None:
+            ts = time.time()
+            items = [row_min_enqueue(D, O) for D, _o0, O in kept]
+            rmin_ex = row_min_finish(items, dr)
+            ts = self._sub("rd_min_s", ts)
+            thr = _make_thr(rmin_ex, True)
+            thr_f = thr[dr].astype(np.float32)
+            t_thr_ex = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
+                                       dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+            ts = self._sub("rd_thr_s", ts)
+            still = []
+            if cand_compact is _OZ_CAND_COMPACT and len(overflowed) > 1:
+                results = cand_compact_many(overflowed, t_thr_ex, rows, sub=self._sub)
+                ts = time.time()
+                for D, o0, O, res in results:
+                    if res is None:
+                        still.append((D, o0, O))
+                    else:
+                        r_, c_ = np.divmod(res[0], O)
+                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+            else:
+                for D, o0, O in overflowed:
+                    res = cand_compact(D, t_thr_ex, rows, O, sub=self._sub)
+                    ts = time.time()
+                    if res is None:
+                        still.append((D, o0, O))
+                    else:
+                        r_, c_ = np.divmod(res[0], O)
+                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+            ttnn.deallocate(t_thr_ex)
+            overflowed = still
+
+        for D, o0, O in overflowed:
+            _dense_filter(D, o0, O)
+            self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+            ts = self._sub("rd_dense_s", ts)
         for D, o0, O in small_chunks:
             _dense_filter(D, o0, O)
             ts = self._sub("rd_dense_s", ts)
+        for D, _o0, _O in kept:
             ttnn.deallocate(D)
         if t_thr is not None:
             ttnn.deallocate(t_thr)
@@ -915,7 +951,9 @@ class Resident:
         ma, ma2 = (None, None) if held else (_amax(A0 if ops is None else M0, 0), _amax(A20, 0))
         t_rmin = None
         rmin_items = []
-        rmin_exact = (os.environ.get("TT_RELION_RMIN_EXACT", "1") not in ("", "0")) and (self.dev is not None)
+        rmin_env = os.environ.get("TT_RELION_RMIN_EXACT", "lazy").strip().lower()
+        rmin_exact = (rmin_env in ("1", "always", "true")) and (self.dev is not None)
+        rmin_lazy = (rmin_env in ("lazy", "2", "auto")) and (self.dev is not None)
         rmin_onchip = int(os.environ.get("TT_RELION_RMIN_ONCHIP", "1") not in ("", "0"))
         for o0 in range(0, len(eul), omax):
             if held:
@@ -1102,7 +1140,8 @@ class Resident:
                 self._sub("rd_min_s", t0)
             else:
                 rmin_arr = np.min(rmin, 0)
-            out = self._candidates(kept, rmin_arr, plt, window, dr, pn, len(xr), rows, rmin_exact=rmin_exact)
+            out = self._candidates(kept, rmin_arr, plt, window, dr, pn, len(xr), rows,
+                                   rmin_exact=rmin_exact, rmin_lazy=rmin_lazy)
             self._mark("read_s", t0)
         for t in (t_nxh, t_nxl):
             ttnn.deallocate(t)
