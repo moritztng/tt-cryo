@@ -960,6 +960,7 @@ bool wavgFusedNative(
 
 	sc.wf.assign((size_t)(O * Tf), 0.0);
 	sc.w_o_sum.assign((size_t)O, 0.0);
+	const double inv_wn = 1.0 / weight_norm;
 	double w_sum = 0.0;
 	for (long o = 0; o < O; o++)
 	{
@@ -972,7 +973,7 @@ bool wavgFusedNative(
 			const float wv = wo[t];
 			if (wv >= sig_f)
 			{
-				const double wn = (double)wv / weight_norm;
+				const double wn = (double)wv * inv_wn;
 				wfo[sc.t_map[(size_t)t]] += wn;
 				osum += wn;
 			}
@@ -985,8 +986,8 @@ bool wavgFusedNative(
 	sc.second.assign((size_t)S, -1);
 	sc.cnt.assign((size_t)S, 0);
 	sc.half.assign((size_t)S, 0.0);
-	sc.q_min.assign((size_t)S, 1e300);
-	sc.q_max.assign((size_t)S, -1e300);
+	sc.q_min.assign((size_t)S, 0.0);
+	sc.q_max.assign((size_t)S, 0.0);
 	sc.x2_sh.assign((size_t)S, 0.0);
 	sc.x2_dead.assign((size_t)S, 0.0);
 
@@ -1025,11 +1026,20 @@ bool wavgFusedNative(
 			const double eim = std::fabs((double)kf_ii[p] * gp - imp);
 			if (ere > max_err_re) max_err_re = ere;
 			if (eim > max_err_im) max_err_im = eim;
-			const double q = cp / (2.0 * gp * gp);
-			sc.half[(size_t)s] += q;
+			const double den = 2.0 * gp * gp;
+			if (sc.cnt[(size_t)s] == 0)
+			{
+				sc.half[(size_t)s] = cp / den;
+			}
+			else
+			{
+				const double pred = sc.half[(size_t)s] * den;
+				if (std::fabs(cp - pred) > 1e-5 * pred)
+					return false;
+			}
+			sc.q_min[(size_t)s] += cp;
+			sc.q_max[(size_t)s] += den;
 			sc.cnt[(size_t)s] += 1;
-			if (q < sc.q_min[(size_t)s]) sc.q_min[(size_t)s] = q;
-			if (q > sc.q_max[(size_t)s]) sc.q_max[(size_t)s] = q;
 		}
 		else
 		{
@@ -1046,12 +1056,7 @@ bool wavgFusedNative(
 	for (long s = 0; s < S; s++)
 	{
 		if (sc.cnt[(size_t)s] > 0)
-		{
-			const double h = sc.half[(size_t)s] / (double)sc.cnt[(size_t)s];
-			sc.half[(size_t)s] = h;
-			if (std::fabs(sc.q_max[(size_t)s] - h) > 1e-5 * h || std::fabs(sc.q_min[(size_t)s] - h) > 1e-5 * h)
-				return false;
-		}
+			sc.half[(size_t)s] = sc.q_min[(size_t)s] / sc.q_max[(size_t)s];
 		else
 			sc.half[(size_t)s] = 1.0;
 	}
