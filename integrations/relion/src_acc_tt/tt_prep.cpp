@@ -211,8 +211,57 @@ void center(const float *in, int n, float *out)
 	}
 }
 
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+__attribute__((target("avx512f,avx512vl")))
+static void mask_center_avx512(const Tables &t, const float *in, float *out)
+{
+	const int n = t.n, h = n / 2;
+	const float *w = t.weight.data();
+	double sum = 0.;
+	#pragma omp simd reduction(+:sum)
+	for (int i = 0; i < n * n; i++)
+		sum += w[i] * in[i];
+	const float bg = sum / t.weight_sum;
+	for (int y = 0; y < n; y++)
+	{
+		const float *s = in + (size_t)y * n, *wy = w + (size_t)y * n;
+		float *d = out + (size_t)((y + h) % n) * n;
+		#pragma omp simd
+		for (int x = 0; x < h; x++) d[x + h] = s[x] * (1.f - wy[x]) + bg * wy[x];
+		#pragma omp simd
+		for (int x = h; x < n; x++) d[x - h] = s[x] * (1.f - wy[x]) + bg * wy[x];
+	}
+}
+
+__attribute__((target("avx2")))
+static void mask_center_avx2(const Tables &t, const float *in, float *out)
+{
+	const int n = t.n, h = n / 2;
+	const float *w = t.weight.data();
+	double sum = 0.;
+	#pragma omp simd reduction(+:sum)
+	for (int i = 0; i < n * n; i++)
+		sum += w[i] * in[i];
+	const float bg = sum / t.weight_sum;
+	for (int y = 0; y < n; y++)
+	{
+		const float *s = in + (size_t)y * n, *wy = w + (size_t)y * n;
+		float *d = out + (size_t)((y + h) % n) * n;
+		#pragma omp simd
+		for (int x = 0; x < h; x++) d[x + h] = s[x] * (1.f - wy[x]) + bg * wy[x];
+		#pragma omp simd
+		for (int x = h; x < n; x++) d[x - h] = s[x] * (1.f - wy[x]) + bg * wy[x];
+	}
+}
+#endif
+
 void mask_center(const Tables &t, const float *in, float *out)
 {
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+	static const int isa = __builtin_cpu_supports("avx512f") ? 2 : (__builtin_cpu_supports("avx2") ? 1 : 0);
+	if (isa == 2) { mask_center_avx512(t, in, out); return; }
+	if (isa == 1) { mask_center_avx2(t, in, out); return; }
+#endif
 	const int n = t.n, h = n / 2;
 	const float *w = t.weight.data();
 	double sum = 0.;
@@ -229,13 +278,42 @@ void mask_center(const Tables &t, const float *in, float *out)
 	}
 }
 
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+__attribute__((target("avx512f,avx512vl")))
+static void power_block_avx512(const float *f, float scale, int k, float *p2)
+{
+	#pragma omp simd
+	for (int j = 0; j < k; j++)
+	{
+		const float re = f[2 * j] * scale, im = f[2 * j + 1] * scale;
+		p2[j] = re * re + im * im;
+	}
+}
+#endif
+
 double power(const Tables &t, const float *f, float scale, int first, double *spectrum)
 {
 	const int ix = t.n / 2 + 1;
 	const uint16_t *shell = t.shell.data();
 	static thread_local std::vector<double> acc;
 	acc.assign(ix + 1, 0.);
-	for (int v = 0; v < t.n * ix; v++)
+	const int nv = t.n * ix;
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+	static const bool avx512 = __builtin_cpu_supports("avx512f");
+	if (avx512)
+	{
+		alignas(64) float p2[256];
+		for (int v = 0; v < nv; v += 256)
+		{
+			const int k = (v + 256 <= nv) ? 256 : (nv - v);
+			power_block_avx512(f + 2 * v, scale, k, p2);
+			for (int j = 0; j < k; j++)
+				acc[shell[v + j]] += p2[j];
+		}
+	}
+	else
+#endif
+	for (int v = 0; v < nv; v++)
 	{
 		const float re = f[2 * v] * scale, im = f[2 * v + 1] * scale;
 		acc[shell[v]] += re * re + im * im;
