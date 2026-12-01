@@ -284,7 +284,10 @@ def oz_cut(X, ea, n, grp=2):
 KCDIR = kernel_dir("cand")
 
 
-def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
+CAND_CAP_INIT = int(os.environ.get("TT_RELION_CAND_CAP_INIT", "512"))
+
+
+def cand_compact(D, thr, rows, cols, cap=None, max_cap=1 << 17, sub=None):
     """Candidate compaction of d2 on chip. D fp32 TILE [R, O] (R, O multiples of 32), thr fp32 RM [R/32, 32] per-row
     thresholds. Every element D[r, c] < thr[r] with r < rows, c < cols is emitted as (r * cols + c, value) exactly.
     Returns (idx int64, val float32). A core over cap still counts everything, so an overflow reruns once with the
@@ -294,6 +297,8 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
     import time
 
     import numpy as np
+    if cap is None:
+        cap = CAND_CAP_INIT
     sub, ts = sub or (lambda name, t0: t0), time.time()
     assert cap % 256 == 0  # flush offsets stay 2 KiB aligned and the last rounded write stays inside the row
     dev = D.device()
@@ -307,11 +312,11 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
     CNT = ttnn.allocate_tensor_on_device(ttnn.Shape([ncores, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
 
-    def cb(i, dt, page):
+    def cb(i, dt, page, depth=1):
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
-        return ttnn.CBDescriptor(total_size=page, core_ranges=grid, format_descriptors=[fmt])
+        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
 
-    cbs = [cb(0, ttnn.float32, 4096), cb(1, ttnn.float32, 128), cb(2, ttnn.uint32, 2048), cb(3, ttnn.uint32, 64)]
+    cbs = [cb(0, ttnn.float32, 4096, 2), cb(1, ttnn.float32, 128), cb(2, ttnn.uint32, 2048), cb(3, ttnn.uint32, 64)]
     rt = ttnn.RuntimeArgs()
     first = core = 0
     for group, per in ((cg1, w1), (cg2, w2)):

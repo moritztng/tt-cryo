@@ -23,9 +23,9 @@ void kernel_main() {
     const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(2), CAP * 8);
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(3), 64);
     const uint32_t u0 = get_arg_val<uint32_t>(0), nu = get_arg_val<uint32_t>(1), core = get_arg_val<uint32_t>(2);
-    cb_reserve_back(cb_d, 1); cb_reserve_back(cb_t, 1); cb_reserve_back(cb_o, 1); cb_reserve_back(cb_c, 1);
-    const uint32_t ld = get_write_ptr(cb_d), lt = get_write_ptr(cb_t), lo = get_write_ptr(cb_o), lc = get_write_ptr(cb_c);
-    const uint32_t* p = reinterpret_cast<const uint32_t*>(ld);
+    cb_reserve_back(cb_d, 2); cb_reserve_back(cb_t, 1); cb_reserve_back(cb_o, 1); cb_reserve_back(cb_c, 1);
+    const uint32_t ld0 = get_write_ptr(cb_d), ld1 = ld0 + TB;
+    const uint32_t lt = get_write_ptr(cb_t), lo = get_write_ptr(cb_o), lc = get_write_ptr(cb_c);
     const uint32_t* th = reinterpret_cast<const uint32_t*>(lt);
     uint32_t* stg = reinterpret_cast<uint32_t*>(lo);
     uint32_t tk[32];
@@ -37,15 +37,21 @@ void kernel_main() {
         }
         total += n;
     };
-    for (uint32_t u = u0; u < u0 + nu; ++u) {
-        const uint32_t rt = u / OT, ct = u % OT;
-        noc_async_read_page(u, sd, ld);
-        if (rt != last_rt) noc_async_read_page(rt, st, lt);
+    if (nu > 0) {
+        last_rt = u0 / OT;
+        noc_async_read_page(u0, sd, ld0);
+        noc_async_read_page(last_rt, st, lt);
         noc_async_read_barrier();
-        if (rt != last_rt) {
-            for (uint32_t r = 0; r < 32; ++r) tk[r] = key(th[r]);
-            last_rt = rt;
-        }
+        for (uint32_t r = 0; r < 32; ++r) tk[r] = key(th[r]);
+    }
+    for (uint32_t i_u = 0; i_u < nu; ++i_u) {
+        const uint32_t u = u0 + i_u;
+        const uint32_t rt = u / OT, ct = u % OT;
+        const uint32_t cur_ld = (i_u & 1) ? ld1 : ld0;
+        const uint32_t nxt_ld = (i_u & 1) ? ld0 : ld1;
+        const bool has_nxt = (i_u + 1 < nu);
+        if (has_nxt) noc_async_read_page(u + 1, sd, nxt_ld);
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(cur_ld);
         for (uint32_t f = 0; f < 4; ++f) {
             const uint32_t r0 = rt * 32 + (f >> 1) * 16, c0 = ct * 32 + (f & 1) * 16;
             for (uint32_t i = 0; i < 256; ++i) {
@@ -59,6 +65,15 @@ void kernel_main() {
                         if (++ns == SB) { flush(ns); ns = 0; }
                     }
                 }
+            }
+        }
+        if (has_nxt) {
+            const uint32_t nxt_rt = (u + 1) / OT;
+            if (nxt_rt != last_rt) noc_async_read_page(nxt_rt, st, lt);
+            noc_async_read_barrier();
+            if (nxt_rt != last_rt) {
+                for (uint32_t r = 0; r < 32; ++r) tk[r] = key(th[r]);
+                last_rt = nxt_rt;
             }
         }
     }

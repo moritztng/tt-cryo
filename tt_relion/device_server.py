@@ -294,7 +294,10 @@ def main():
                 # product sum w |P|^2 its own count (0 = the same): both its factors are positive, so what a short
                 # product drops does not cancel as in the cross term.
                 n = int(os.environ.get("TT_RELION_DIGITS", "13"))
-                res = Resident(dev, n, max(n, int(os.environ.get("TT_RELION_NORM_DIGITS", "0"))))
+                n2 = max(n, int(os.environ.get("TT_RELION_NORM_DIGITS", "0")))
+                nc = int(os.environ.get("TT_RELION_COARSE_DIGITS", "0")) or None
+                nc2 = int(os.environ.get("TT_RELION_COARSE_NORM_DIGITS", "0")) or None
+                res = Resident(dev, n, n2, nc, nc2)
                 from tt_relion import resident
                 if resident.OVERLAP and not guest_mode:
                     res.hook = lambda: _ahead(res, ahead, segs, np)
