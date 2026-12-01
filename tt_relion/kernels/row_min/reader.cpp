@@ -13,12 +13,12 @@ void kernel_main() {
     constexpr auto d_args = TensorAccessorArgs<0>();
     constexpr auto o_args = TensorAccessorArgs<d_args.next_compile_time_args_offset()>();
     constexpr uint32_t base = o_args.next_compile_time_args_offset();
-    constexpr uint32_t OT = get_compile_time_arg_val(base + 0);
-    constexpr uint32_t OC = get_compile_time_arg_val(base + 1);
-    constexpr uint32_t NB = get_compile_time_arg_val(base + 2);
-    constexpr uint32_t CB_BASE = get_compile_time_arg_val(base + 3);
+    constexpr uint32_t CB_BASE = get_compile_time_arg_val(base + 0);
     constexpr uint32_t cb_d = CB_BASE + 0, cb_o = CB_BASE + 1;
     constexpr uint32_t TB = 4096;
+    const uint32_t OT = get_common_arg_val<uint32_t>(2);
+    const uint32_t OC = get_common_arg_val<uint32_t>(3);
+    const uint32_t NB = get_common_arg_val<uint32_t>(4);
     const auto sd = TensorAccessor(d_args, get_common_arg_val<uint32_t>(0), TB);
     const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(1), 128);
     const uint32_t u0 = get_arg_val<uint32_t>(0), nu = get_arg_val<uint32_t>(1);

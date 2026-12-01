@@ -87,6 +87,8 @@ OVERLAP = os.environ.get("TT_RELION_OVERLAP", "1") not in ("", "0")
 GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # page groups a direct program takes; 1 = one program per 16 translations
 # 1: pipeline all coarse orientation chunks (prod + row_min) without per-chunk device syncs and sleep-wait cand_compact_many
 COARSE_PIPE = os.environ.get("TT_RELION_COARSE_PIPE", "1") not in ("", "0")
+# 1: elide redundant host/imgdig/post-read synchronize_device barriers when SUB=0 so direct_pages+proj_rot and coarse shift+prod execute back-to-back
+PIPE_FINE = os.environ.get("TT_RELION_PIPE_FINE", "1") not in ("", "0")
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
@@ -234,6 +236,12 @@ class Resident:
                       batches=0, rows=0, rows_padded=0, slept_s=0.0, model_s=0.0, ahead_s=0.0)  # model_s: the table, once per model
         self.hook = None        # called while the chip runs (OVERLAP): makes the next request's host operands
         self.pred = {}          # (phase, shapes) -> its walls after the first run that the sleep predicts from
+
+    def _mark_host(self, name, t0):
+        """Book host/enqueue seconds since t0 to phase `name` without forcing a device barrier."""
+        t1 = time.time()
+        self.c[name] += t1 - t0
+        return t1
 
     def _mark(self, name, t0, key=None, per=1):
         """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
@@ -706,7 +714,7 @@ class Resident:
         nx = (w * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
         return A.reshape(n, self.K), self._kchip(w, w)[sel], nx[sel]
 
-    def _shift_operands(self, xr, xi, w, x, y, sel):
+    def _shift_operands(self, xr, xi, w, x, y, sel, need_m=True):
         """The particle side when the chip makes the rows, one row per norm row in sel: (U, V, M) float32 in the
         chip's K order with w S_t X = cos(th) U + sin(th) V, th = x tx + y ty, and M = |w X| on both parts, which
         bounds every row the chip will make of that particle; then A2 and nx as _operands. None when the pixel
@@ -715,10 +723,14 @@ class Resident:
             return None
         w64 = w.astype(np.float64)
         wr, wi = (w64 * xr).astype(np.float32), (w64 * xi).astype(np.float32)
-        m = np.hypot(wr, wi)
         nx = (w64 * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
-        k = lambda a, b: self._kchip(a, b)[sel]  # noqa: E731
-        return k(wr, wi), k(-wi, wr), k(m, m), k(w, w), nx[sel]
+        k = lambda a, b: self._kchip(a[sel], b[sel])  # noqa: E731
+        if need_m:
+            m = np.hypot(wr, wi)
+            km = k(m, m)
+        else:
+            km = None
+        return k(wr, wi), k(-wi, wr), km, k(w, w), nx[sel]
 
     def _turns_ok(self, x, y):
         """True when the chip can make this pixel set's translated rows (integer coordinates); its x, y in the
@@ -923,12 +935,12 @@ class Resident:
             _free(old, t_m)
         return A
 
-    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y):
+    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y, need_m=True):
         """d2's host part: the row layout, then the particle side (U, V, M, A2 when the chip makes the rows, else
         A, A2) and the norms as float32 hi + lo halves."""
         dr, sel, nb, rows = self._layout(pn, len(xr))
         # the chip makes the rows itself where its two images per norm row are a small upload beside the rows
-        ops = self._shift_operands(xr, xi, w, x, y, sel) if SHIFT and 4 * nb <= rows else None
+        ops = self._shift_operands(xr, xi, w, x, y, sel, need_m=need_m) if SHIFT and 4 * nb <= rows else None
         A0 = None
         if ops is None:
             up = min(-(-(int(dr.max()) + 1) // RUP) * RUP, rows)
@@ -951,13 +963,14 @@ class Resident:
         finally:
             self.pix, self.P, self.NC, self.pkey, self.K, self.Kp = was
 
-    def prep_d2(self, pkey, xr, xi, w, tx, ty, pn, x, y):
+    def prep_d2(self, pkey, xr, xi, w, tx, ty, pn, x, y, ref_key=None):
         """d2's host operands for a later call on pixel set pkey, made now (OVERLAP); None where that call makes
         them itself (pixel set or its phase table not on the chip yet)."""
         if pkey not in self.pixsets or (SHIFT and pkey not in self.phase) or self.pixsets[pkey][1] != len(x):
             return None
+        need_m = not (COARSE_HIFI4 and ref_key is not None and self.ref_key == (ref_key, self.nc, self.nc2, COARSE_HIFI4))
         with self._on(pkey):
-            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y)
+            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m)
 
     def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None):
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
@@ -974,7 +987,10 @@ class Resident:
         """
         R = len(tx)
         t0 = time.time()
-        dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y) if pre is None else pre
+        n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
+        hifi4 = COARSE_HIFI4 if prior is not None else 0
+        need_m = not (hifi4 and ref_key is not None and self.ref_key == (ref_key, n, n2, hifi4))
+        dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m) if pre is None else pre
         if ops is not None:
             U0, V0, M0, A20 = ops
         pad = lambda v: np.pad(v, (0, nb - len(v)))[:, None]    # noqa: E731
@@ -985,7 +1001,7 @@ class Resident:
             plo, plt, window = np.asarray(prior[0], np.float64) / 2, np.asarray(prior[1], np.float64), float(prior[2])
             plo = np.where(np.isfinite(plo), plo, FARP)
             kept, rmin = [], []
-        t0 = t1 = self._mark("host_s", t0)
+        t0 = t1 = self._mark_host("host_s", t0) if (PIPE_FINE and not SUB) else self._mark("host_s", t0)
         t_nxh, t_nxl = self._put(pad(nxh)), self._put(pad(nxl))
 
         def tsum(a, b):     # TwoSum in true-fp32 eltwise ops: a + b = s + err exactly
@@ -996,8 +1012,6 @@ class Resident:
         # The digit planes of a reference set (two products, bf16 planes) get a third of the memory the model's
         # table left. At full image size that is about 1,000 orientations and a call brings more: it is then
         # projected, scored and dropped a piece at a time, each piece with its own balance, and never held.
-        n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
-        hifi4 = COARSE_HIFI4 if prior is not None else 0
         rkey = (ref_key, n, n2, hifi4) if ref_key is not None else None
         ref_bytes = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
         omax = max(OBLK, self.free // 3 // ref_bytes // OBLK * OBLK)
@@ -1055,9 +1069,9 @@ class Resident:
                 ea2 = _exp(_amax(A2, 1))
                 Ad, A2d = self._digits(tA, ea, rows, n), self._digits(tA2, ea2, nb, n2)
                 tAp = tA2p = None
-            t0 = self._mark("imgdig_s", t0, (rows, nb, self.Kp))
-            oo = o0
             pipe = COARSE_PIPE and (prior is not None) and (not SUB) and (rmin_exact or rmin_onchip)
+            t0 = self._mark_host("imgdig_s", t0) if (PIPE_FINE and pipe) else self._mark("imgdig_s", t0, (rows, nb, self.Kp))
+            oo = o0
             for r in refs:
                 if hifi4:
                     cfg = self._hifi4_cfg()
@@ -1204,7 +1218,10 @@ class Resident:
                 rmin_arr = np.min(rmin, 0)
             out = self._candidates(kept, rmin_arr, plt, window, dr, pn, len(xr), rows,
                                    rmin_exact=rmin_exact, rmin_lazy=rmin_lazy)
-            self._mark("read_s", t0)
+            if PIPE_FINE and not SUB:
+                self._mark_host("read_s", t0)
+            else:
+                self._mark("read_s", t0)
         for t in (t_nxh, t_nxl):
             ttnn.deallocate(t)
         c = self.c
@@ -1303,7 +1320,7 @@ class Resident:
             A, G, _ = self._operands(xr, xi, np.sqrt(w.astype(np.float64)), tx, ty, pn, x, y, sel=np.arange(N))   # g S_t X [R, K], g [N, K]
             W = self.W
             A, G = A.reshape(-1, self.NC, 2, W), G.reshape(N, self.NC, 2, W)
-        t0 = t1 = self._mark("host_s", t0)
+        t0 = t1 = self._mark_host("host_s", t0) if (PIPE_FINE and not SUB) else self._mark("host_s", t0)
         out = None
         d2_filled = False
         ni = nt + (shells is not None)                  # images a particle runs: its translations, then the zero image
@@ -1343,7 +1360,7 @@ class Resident:
                         img[j, :, 0, :W] = G[i, :, 0]
                         a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]              # [<= T, NC, 2, W]
                         img[j, :, 1:1 + 2 * len(a), :W] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), W)
-                t0 = self._mark("host_s", t0)
+                t0 = self._mark_host("host_s", t0) if (PIPE_FINE and not SUB) else self._mark("host_s", t0)
                 t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
                 n = min(-(-len(ids) // 8) * 8, qmax)
                 zero = shells is not None
@@ -1353,7 +1370,10 @@ class Resident:
                 # the image upload, where the digit path books its image digits; the chip's part of a page build is
                 # slept through like the other phases instead of spun through
                 W_eff = NG * (T if (PAGE_KERN and NG == 1) else T_MAX)
-                t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
+                if PIPE_FINE and not SUB:
+                    t0 = self._mark_host("imgdig_s", t0)
+                else:
+                    t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
                 p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
                              half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
@@ -1405,7 +1425,7 @@ class Resident:
                     v = ttnn.to_torch(D).double().numpy().reshape(len(oi), NG * T, 1024).sum(-1)
                 for t in (D, t_rot, *t_img):
                     ttnn.deallocate(t)
-                t0 = self._mark("read_s", t0)
+                t0 = self._mark_host("read_s", t0) if (PIPE_FINE and not SUB) else self._mark("read_s", t0)
                 if v is not None:
                     if out is None:
                         out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]

@@ -323,8 +323,8 @@ def _cand_enqueue(D, thr, rows, cols, cap):
                     core += 1
     assert first == units and core == ncores
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    ct_base = acc(D) + acc(thr) + acc(OUT) + acc(CNT) + [OT, cap_half, cols, rows]
-    cargs = [D.buffer_address(), thr.buffer_address(), OUT.buffer_address(), CNT.buffer_address()]
+    ct_base = acc(D) + acc(thr) + acc(OUT) + acc(CNT)
+    cargs = [D.buffer_address(), thr.buffer_address(), OUT.buffer_address(), CNT.buffer_address(), OT, cap_half, cols, rows]
     kr = ttnn.KernelDescriptor(kernel_source=str(KCDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                                core_ranges=grid, compile_time_args=ct_base + [0], runtime_args=rt_r,
                                common_runtime_args=cargs, config=ttnn.ReaderConfigDescriptor())
@@ -402,8 +402,8 @@ def row_min_enqueue(D, cols, nb_max=None):
                     first += per
     assert first == units
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    ct_base = acc(D) + acc(OUT) + [OT, cols, NB]
-    cargs = [D.buffer_address(), OUT.buffer_address()]
+    ct_base = acc(D) + acc(OUT)
+    cargs = [D.buffer_address(), OUT.buffer_address(), OT, cols, NB]
     kr = ttnn.KernelDescriptor(kernel_source=str(KMDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                                core_ranges=grid, compile_time_args=ct_base + [0], runtime_args=rt_r,
                                common_runtime_args=cargs, config=ttnn.ReaderConfigDescriptor())
