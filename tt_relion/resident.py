@@ -399,12 +399,12 @@ class Resident:
     def _rowmax(self, t):
         return ttnn.to_torch(ttnn.max(ttnn.abs(t), dim=-1)).double().numpy().reshape(-1)[:int(t.shape[0])]
 
-    def _project(self, eul):
+    def _project(self, eul, pad_och=False):
         """Euler matrices [O, 9] -> per chunk the projections B [O, K] and B^2, fp32 on the chip."""
         out = []
         for o0 in range(0, len(eul), OCH):
             e = eul[o0:o0 + OCH]
-            Op = -(-len(e) // OBLK) * OBLK      # whole column blocks: every set size of a block count is one program
+            Op = OCH if (pad_och and len(eul) > OCH and len(e) >= OCH // 2) else (-(-len(e) // OBLK) * OBLK)
             rot = np.zeros((Op, 8), np.float32)
             rot[:len(e), :6] = e[:, [0, 1, 3, 4, 6, 7]] * self.pf
             rot[len(e):] = rot[0]               # pad with a real orientation, so the maxima are the set's own
@@ -1002,7 +1002,7 @@ class Resident:
                 refs, (s, s2) = self.refs, self.bal
             else:
                 ne = len(eul[o0:o0 + omax])
-                refs = self._project(eul[o0:o0 + omax])
+                refs = self._project(eul[o0:o0 + omax], pad_och=bool(hifi4))
                 nblk = -(-ne // OBLK)
                 t0 = self._mark("proj_s", t0, (self.NC,), nblk)
                 s, s2 = self._balance(refs, ma, ma2, n, n2, hifi4=hifi4)

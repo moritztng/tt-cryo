@@ -22,22 +22,23 @@ void kernel_main() {
     constexpr auto tab_args = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
     constexpr auto img_args = TensorAccessorArgs<tab_args.next_compile_time_args_offset()>();
     constexpr uint32_t base = img_args.next_compile_time_args_offset();
-    constexpr uint32_t NC = get_compile_time_arg_val(base);
-    constexpr uint32_t DIRECT = get_compile_time_arg_val(base + 1);
-    constexpr uint32_t FOLD = get_compile_time_arg_val(base + 2);
-    constexpr uint32_t SP = get_compile_time_arg_val(base + 3);
-    constexpr uint32_t LIM = get_compile_time_arg_val(base + 4);
-    constexpr int32_t XS = get_compile_time_arg_val(base + 5);
-    constexpr int32_t YS = get_compile_time_arg_val(base + 6);
-    constexpr int32_t ZS = get_compile_time_arg_val(base + 7);
-    constexpr int32_t IY = get_compile_time_arg_val(base + 8);
-    constexpr int32_t IZ = get_compile_time_arg_val(base + 9);
-    constexpr uint32_t OB = get_compile_time_arg_val(base + 10);
-    constexpr uint32_t CA_PRE = get_compile_time_arg_val(base + 11);
+    constexpr uint32_t DIRECT = get_compile_time_arg_val(base);
+    constexpr uint32_t FOLD = get_compile_time_arg_val(base + 1);
+    constexpr uint32_t OB = get_compile_time_arg_val(base + 2);
+    constexpr uint32_t CA_PRE = get_compile_time_arg_val(base + 3);
     constexpr uint32_t cb_stage = 3, cb_rot = 9, cb_flag = 12, cb_out = 16, cb_fold = 18, cb_map = 19;
-    constexpr uint32_t PAGE = 4096, BRICK = 64, ROW = 8 * SP;
+    constexpr uint32_t PAGE = 4096, BRICK = 64;
 
     const auto s_tab = TensorAccessor(tab_args, get_common_arg_val<uint32_t>(2), BRICK);
+    const uint32_t NC = get_common_arg_val<uint32_t>(3);
+    const uint32_t SP = get_common_arg_val<uint32_t>(4);
+    const uint32_t LIM = get_common_arg_val<uint32_t>(5);
+    const int32_t XS = static_cast<int32_t>(get_common_arg_val<uint32_t>(6));
+    const int32_t YS = static_cast<int32_t>(get_common_arg_val<uint32_t>(7));
+    const int32_t ZS = static_cast<int32_t>(get_common_arg_val<uint32_t>(8));
+    const int32_t IY = static_cast<int32_t>(get_common_arg_val<uint32_t>(9));
+    const int32_t IZ = static_cast<int32_t>(get_common_arg_val<uint32_t>(10));
+    const uint32_t ROW = 8 * SP;
     const uint32_t stg_l1 = get_write_ptr(cb_stage);
     const uint32_t* stg_p = reinterpret_cast<const uint32_t*>(stg_l1);
     const uint32_t rot_l1 = get_write_ptr(cb_rot);
@@ -212,7 +213,7 @@ void kernel_main() {
                         const uint32_t ap = mbox[0];
                         const uint32_t a0 = mbox[1];
                         const uint32_t tg = mbox[2];
-                        const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
+                        const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(11 + g), PAGE);
                         if (TL) {
                             const uint32_t half = tg >> 1;
                             for (uint32_t t = half; t < tg; ++t) {
@@ -335,7 +336,7 @@ void kernel_main() {
                             const uint32_t ap = mbox[0];
                             const uint32_t a0 = mbox[1];
                             const uint32_t tg = mbox[2];
-                            const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
+                            const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(11 + g), PAGE);
                             if (TL) {
                                 const uint32_t half = tg >> 1;
                                 for (uint32_t t = half; t < tg; ++t) {
