@@ -233,6 +233,7 @@ class Resident:
         """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
         device time, for TT_RELION_SYNC_SLEEP. per: a size the phase's time grows with and the key leaves out (the
         orientations of a batch, a new number every time); the prediction is then the shortest time per unit."""
+        slept = 0.0
         if SYNC_SLEEP > 0 and key is not None:
             key = (name,) + tuple(key)
             due = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per
@@ -244,19 +245,27 @@ class Resident:
                 self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
                 d = due - time.time()
             if d > 0.003:
+                d = min(d, 0.5)
                 time.sleep(d)
+                slept = d
                 self.c["slept_s"] += d
+        t_sync = time.time()
         ttnn.synchronize_device(self.dev)
         t1 = time.time()
-        self.c[name] += t1 - t0
+        dt = t1 - t0
+        self.c[name] += dt
         if SYNC_SLEEP > 0 and key is not None:
             # A shape's first run holds its program build, so it predicts nothing: seeded with the build's seconds,
             # the sleeps after it would overshoot and come down by only 1 - SYNC_SLEEP a batch.
             p = self.pred.setdefault(key, None)
             if p is None:
                 self.pred[key] = []
-            else:
-                p.append((t1 - t0) / per)
+            elif slept > 0.0 and (t1 - t_sync) < 0.0005:
+                # Overshot the chip: decay aggressively instead of feeding our own sleep back into pred.
+                if p:
+                    p[:] = [min(p) * 0.5]
+            elif dt < 1.5:
+                p.append(dt / per)
                 p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
         return t1
 
@@ -1334,7 +1343,7 @@ class Resident:
                 p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
                              half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni)
-                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None), len(oi))
+                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, getattr(proj_rot, "last_variant", None)), len(oi))
                 sh = None
                 v = None
                 if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
