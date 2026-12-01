@@ -95,3 +95,44 @@ dropping 242 -> 203 s): a `SYNC_SLEEP` compile-poison spiral in `tt_relion/resid
 pure `time.sleep()` in `it021` (`177 s`, `slow_excess_s 1,023.7`), `it022` (`192 s`, `slow_excess_s 748.7`), and `final`
 (`slow_excess_s 468.6`). Fixed in `e0769465` (`rlx-late2` `d43762ce`); `full17` reruns with this fix. Raw lines:
 `full16_status.txt`.
+
+## Thirteenth full job, full17: 1,494 s (11:15Z to 11:40Z, 1 Dec)
+
+Tree `78484290` (`full16` `40446ca7` + `SYNC_SLEEP` compile-poison fix `e0769465`), build `relion-xza`, 9 ranks, K=4,
+`--j 288`, `--pool 12`, `TT_RELION_WAVG=248`, `TT_RELION_WAVG_FUSED=248`, `TT_RELION_NATIVE=1`,
+`TT_RELION_ITER_CLOCK=1`, `TT_RELION_RECON_TIMES=1`, `TT_RELION_POOL_DIV=2`. One mpirun, rc=0, 24:54.17 = 1,494 s,
+30 iterations, unbroken, 0 real fallbacks, 0 `TT_FATAL`. Against `full14` (1,802 s, 28 iterations) that is 0.829x
+(-308 s); against `full15` (1,549 s, 28 iterations) 0.964x (-55 s); against `full5` (3,787 s) 0.395x; against the
+8x-A100 screen (1,022.5 s) RATIO_A100 0.684.
+
+Host: load1 2.34 before start, 433 GB available, foreign CPU 0.1 to 2.7 cores across all 60 s samples (quiet host by
+D170). Peak RSS sum 396 GB (40.1 GB per rank, 5.2 GB per chip server), min MemAvailable 75 GB, load1 2.31 to 332.47.
+
+Grade: self-check `full4_L3` 3.23758 A; masked 3.23758 A (band 3.2266 to 3.2704), B -140.536; full map FSC worst shell
+13 (37.11 A) 0.9989 against the GPU seeds' 0.9992 (corr 0.997578, margin -0.0003, allowed -0.02), half maps 1.0000
+(corr 0.988071 / 0.988079); join 0.495 / 0.491. PASS.
+
+AICLK: 1,327 rows over 32 chips at 1 Hz. Active rows 46 to 1,326 (1,281 rows, 40,992 samples): minimum 1318 MHz,
+median 1350 MHz, 0 samples under 1200 MHz (the 21 samples at 800 MHz in the status line are row 1,327 at 1,493.7 s,
+6.1 s after `run_class001.mrc` was written).
+
+Optimiser file times (s):
+
+| phase | full5 | full14 | full15 | full16 | full17 |
+|---|---|---|---|---|---|
+| it001 | 235 | 45 | 44 | 44 | 44 |
+| it002 | 180 | 104 | 95 | 101 | 104 |
+| it003 | 55 | 33 | 28 | 36 | 25 |
+| it004-it013 | 770 | 315 | 264 | 261 | 239 |
+| it014-it017 | 421 | 188 | 205 | 198 | 182 |
+| it018 to the last one before 0.234 deg | 773 (seven) | 308 (six) | 293 (six) | 480 (five) | 294 (seven) |
+| first 0.234 deg iteration starts at | 2,433 | 993 | 929 | 1,120 | 888 |
+| 0.234 deg iterations | 788 (three) | 543 (four: 78 / 202 / 132 / 131) | 378 (four: 65 / 107 / 106 / 101) | 324 (four: 62 / 86 / 90 / 86) | 394 (five: 63 / 65 / 88 / 92 / 87) |
+| final iteration | 566 | 267 | 242 | 203 | 206 |
+| wall | 3,787 | 1,802 | 1,549 | 1,654 | 1,494 |
+
+Every comparable phase improved over `full15` (`it004-it013` 264 -> 239 s, `it014-it017` 205 -> 182 s, first `0.234 deg`
+starts at 888 vs 929 s, `0.234 deg` mean 79 vs 95 s, `final` 206 vs 242 s). `full17` cleared the 1,500 s bar despite
+taking 30 iterations (one extra 0.9375 deg iteration at 48 s and one extra order-6 iteration at 65 s, ~113 s of
+RELION's own convergence steps). RELION E 1,357 s, M 7 s, outside E and M 130 s (full14 472 s, full15 345 s). Chips
+busy 28,101 chip-s over 1,427 s span (0.615). Raw lines: `full17_status.txt`.
