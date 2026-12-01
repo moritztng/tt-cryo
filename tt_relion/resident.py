@@ -49,7 +49,6 @@ OCH_HIFI4 = int(os.environ.get("TT_RELION_OCH_HIFI4", "0"))
 RUP = 64        # uploaded rows come in whole steps of this: a fine pass has a new row count on every call, and
                 # each new shape costs seconds of program builds
 TBLK = 1 << 14  # voxels per block of the table build (1 MB of table)
-TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host that upload a large table at once
 K_PACK = os.environ.get("TT_RELION_K_PACK", "1") not in ("", "0")
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s and read_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
@@ -71,6 +70,8 @@ OWN_NB = int(os.environ.get("TT_RELION_OWN_NB", "0"))
 # product: one program for all orientations of a batch. It takes T_MAX translations per particle; a particle with more
 # takes another pass.
 OWN_DIRECT = int(os.environ.get("TT_RELION_OWN_DIRECT", "0"))
+# 1: FOLD=3 packed float32 shell sums + exact 64-bit d2 total (halves fine readback tensor D; bit-exact d2).
+SHELL_F32 = os.environ.get("TT_RELION_SHELL_F32", "1") not in ("0", "")
 # 1: the chip adds the direct form's 1,024 lane sums itself (exactly, in the writer) and 256 B per orientation come
 # back. 0: the lane sums come back, 4 KB per (orientation, translation), and are added here.
 OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
@@ -97,6 +98,9 @@ PIPE_FINE = os.environ.get("TT_RELION_PIPE_FINE", "1") not in ("", "0")
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
+# Chips of a host that upload a large table at once. With CHIP_TABLE=1 the upload is 8 B/voxel (~1.5 GB at final,
+# vs 12 GB when host-built), so 8 concurrent turns use ~12-24 GB transiently without PCIe/host contention.
+TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "8" if CHIP_TABLE else "4"))
 
 
 def _nb(tiles, most):
@@ -164,8 +168,10 @@ def _model_pages(mdl, X, Y):
     """mdl float32 [nvox, 2] -> [M, 1024] for proj_lerp.corner_table: VP voxels a page, then zeros as far as the last
     voxel's corners reach and one page more (a core reads two pages per corner pair)."""
     nvox = len(mdl)
-    m = np.zeros(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
-    m.reshape(-1)[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
+    m = np.empty(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
+    flat = m.reshape(-1)
+    flat[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
+    flat[2 * nvox:] = 0.0
     return m
 
 
@@ -285,6 +291,7 @@ class Resident:
 
     def _sleep_sync(self, t0, key, per=1):
         """SYNC_SLEEP + OVERLAP hook + synchronize_device without modifying phase totals (for sub-steps inside a phase)."""
+        slept = 0.0
         if SYNC_SLEEP > 0 and key is not None:
             due = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per
             d = due - time.time()
@@ -295,16 +302,24 @@ class Resident:
                 self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
                 d = due - time.time()
             if d > 0.003:
+                d = min(d, 0.5)
                 time.sleep(d)
+                slept = d
                 self.c["slept_s"] += d
+        t_sync = time.time()
         ttnn.synchronize_device(self.dev)
         t1 = time.time()
+        dt = t1 - t0
         if SYNC_SLEEP > 0 and key is not None:
             p = self.pred.setdefault(key, None)
             if p is None:
                 self.pred[key] = []
-            else:
-                p.append((t1 - t0) / per)
+            elif slept > 0.0 and (t1 - t_sync) < 0.0005:
+                # Overshot the chip: decay aggressively instead of feeding our own sleep back into pred.
+                if p:
+                    p[:] = [min(p) * 0.5]
+            elif dt < 1.5:
+                p.append(dt / per)
                 p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
         return t1
 
@@ -1379,7 +1394,8 @@ class Resident:
                     t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
                 p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
-                             half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni)
+                             half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
+                             shell_f32=SHELL_F32)
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, getattr(proj_rot, "last_variant", None)), len(oi))
                 sh = None
                 v = None
@@ -1395,6 +1411,7 @@ class Resident:
                         s0=s0,
                         d2_off=d2_off[ids] if direct_d2 else None,
                         row_off=row_off[ids] if direct_rows else None,
+                        f32=SHELL_F32,
                     ) if (direct_rows or direct_d2) else None
                     if v_fast is True:
                         d2_filled = True
@@ -1404,6 +1421,11 @@ class Resident:
                         v = v_fast
                         if direct_rows:
                             rows_filled = True
+                    elif SHELL_F32:
+                        assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
+                        tot = (u32[:, :, -2].astype(np.uint64) << 32) | u32[:, :, -3].astype(np.uint64)
+                        v = tot * 2.0 ** -40
+                        sh = u32[:, :, :shells[2]].view(np.float32).astype(np.float64)
                     else:
                         assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
                         u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
@@ -1582,15 +1604,20 @@ class Resident:
 
             lxy = self._lane_xy.get(key)
             if lxy is None:
-                lxy = (lay(x, FAR), lay(y, FAR), lay(x), lay(y),
-                       pix.astype(np.int32), slot_to_dst_rm(slot) if PAGE_KERN else slot_to_dst_flat(slot), NC)
+                pix_i32 = pix.astype(np.int32)
+                dst_flat = slot_to_dst_rm(slot) if PAGE_KERN else slot_to_dst_flat(slot)
+                ord_d = np.argsort(dst_flat, kind="stable")
+                pix_i32 = np.ascontiguousarray(pix_i32[ord_d], dtype=np.int32)
+                dst_flat = np.ascontiguousarray(dst_flat[ord_d], dtype=np.int32)
+                lxy = (lay(x, FAR), lay(y, FAR), lay(x), lay(y), pix_i32, dst_flat, NC)
                 self._lane_xy[key] = lxy
             lx_far, ly_far, lx, ly, pix_i32, dst_flat, _ = lxy
             self.set_pixels(("lanes", key), lx_far, ly_far)
             if ("map", key) not in self.pixsets:
                 m = ttnn.from_torch(torch.from_numpy(fold.argmax(1).astype(np.int32)[None]), dtype=ttnn.uint32,
                                     layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                self.pixsets[("map", key)] = (m, shells, -(-(shells + 1) // 8) * 8)
+                sp = -(-(shells + 3) // 4) * 4 if SHELL_F32 else -(-(shells + 1) // 8) * 8
+                self.pixsets[("map", key)] = (m, shells, sp)
             m, _, SP = self.pixsets[("map", key)]
             try:
                 if pre is None and SHIFT and self._turns_ok(lx, ly):

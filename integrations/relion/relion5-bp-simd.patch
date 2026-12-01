@@ -6,9 +6,10 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 - Skips redundant Fweight/real/imag memset in backprojectRef3D when sumsThroughZ() overwrites [0, xmax).
 - Eliminates redundant zero-init passes in ZRows::orientation and ZRows::row on the first live group.
 
+
 --- a/src/acc/cpu/cpu_kernels/BP.h
 +++ b/src/acc/cpu/cpu_kernels/BP.h
-@@ -8,6 +8,134 @@
+@@ -9,6 +9,130 @@
  #include "src/acc/acc_backprojector.h"
  #include "src/acc/cpu/cpu_kernels/helper.h"
  
@@ -110,11 +111,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +			_mm512_store_si512(asi, vsi);
 +			if (live == (uint16_t)0xFFFF) {
 +				if ((neg == 0 || neg == (uint16_t)0xFFFF) && asi[0] == asi[15]) {
-+					AccSplatLog::List &dst = sl[asi[0]];
-+					const size_t old_sz = dst.size();
-+					if (old_sz + 16 > dst.capacity()) dst.reserve(old_sz + 16 > dst.capacity() * 2 ? old_sz + 16 : dst.capacity() * 2);
-+					dst.resize(old_sz + 16);
-+					AccSplatPixel *dp = dst.data() + old_sz;
++					AccSplatPixel *dp = sl[asi[0]].alloc16();
 +					for (int k = 0; k < 16; k++) dp[k] = {axp[k], ayp[k], azp[k], are[k], aim[k], afw[k]};
 +				} else {
 +					for (int k = 0; k < 16; k++)
@@ -131,7 +128,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +			}
 +		}
 +		defer->n += row_added;
-+		if (bp_defer && defer->n >= (1u << 16)) {
++		if (bp_defer && defer->n >= (1u << 18)) {
 +			bp_defer->splatGive(*defer);
 +			bp_defer->splatTake(*defer);
 +		}
@@ -143,7 +140,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  namespace CpuKernels
  {
  template < bool CTF_PREMULTIPLIED >
-@@ -568,6 +687,27 @@ void backprojectRef3D(
+@@ -569,6 +693,27 @@
  	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
  	const size_t img_xy = (size_t)img_x * (size_t)img_y;
  	std::vector<XFLOAT> acc;
@@ -154,9 +151,9 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +	}
 +	const bool use_z = CpuKernels::sumsThroughZ();
 +#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
-+	std::vector<XFLOAT> inv_tab;
++	thread_local std::vector<XFLOAT> inv_tab;
 +	if (use_z && defer) {
-+		inv_tab.resize(img_xy);
++		if (inv_tab.size() < img_xy) inv_tab.resize(img_xy);
 +		for (int iy = 0; iy < img_y; iy++) {
 +			const size_t pix = (size_t)iy * img_x;
 +			const int xm = xmax_y[iy];
@@ -171,7 +168,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  
  	for (unsigned long img=0; img<imageCount; img++) {
  		if (!live_image[img])
-@@ -578,7 +718,13 @@ void backprojectRef3D(
+@@ -579,7 +724,13 @@
  
  		AccOrientRows::Row *row = shared ? shared->row(s_eulers, img_x, img_y) : NULL;
  		if (row) acc.assign(3 * img_xy, (XFLOAT) 0.0);
@@ -186,24 +183,24 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  		size_t pixel = 0;
  		for(int iy = 0; iy < img_y; iy++) {
  			int y = iy;
-@@ -586,14 +600,9 @@ void backprojectRef3D(
+@@ -587,14 +738,9 @@
  				y = iy - img_y;
  			}
  
 -			int y2 = y * y;
 -			int xmax = sqrt((XFLOAT)(img_y_half_2 - y2));  // minimize locking if possible
-+			int xmax = xmax_y[iy];
- 
+-
 -			memset(Fweight,0,sizeof(XFLOAT)*img_x);
 -			memset(real,   0,sizeof(XFLOAT)*img_x);
 -			memset(imag,   0,sizeof(XFLOAT)*img_x);
--
++			int xmax = xmax_y[iy];
+ 
 -			if (CpuKernels::sumsThroughZ()) {
 +			if (use_z) {
  				alignas(MEM_ALIGN) XFLOAT zr[img_x], zi[img_x];
  				zrows.row(y, 0, xmax, zr, zi);
  				const XFLOAT sw = zrows.sw;
-@@ -612,6 +621,10 @@ void backprojectRef3D(
+@@ -614,6 +760,10 @@
  				}
  			}
  			else
@@ -214,7 +211,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  			for (unsigned long itrans = 0; itrans < trans_num; itrans++)
  			{
  				XFLOAT weight = g_weights[img * trans_num + itrans];
-@@ -661,6 +674,7 @@ void backprojectRef3D(
+@@ -671,6 +821,7 @@
  					imag[x] += shifted_imag * my_weight;
  				}
  			}
@@ -222,7 +219,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  
  			if (row)
  			{
-@@ -1373,3 +1387,6 @@ void backproject2D_SGD(
+@@ -1401,3 +1552,6 @@
  
  
  } // namespace
@@ -231,7 +228,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +#endif
 --- a/src/acc/cpu/cpu_kernels/helper.h
 +++ b/src/acc/cpu/cpu_kernels/helper.h
-@@ -634,6 +634,14 @@ inline bool sumsThroughZ()
+@@ -634,6 +634,14 @@
  	return on;
  }
  
@@ -246,7 +243,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  struct ZRows
  {
  	int n, ny, groups;
-@@ -671,29 +679,51 @@ struct ZRows
+@@ -671,19 +679,38 @@
  			const int g = gid[t];
  			XFLOAT *r = &gr[(size_t)g * n], *i = &gi[(size_t)g * n];
  			const XFLOAT *c = cos_x + t * n, *s = sin_x + t * n;
@@ -290,11 +287,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  		{
  			const size_t t = rep[live[k]];
  			const XFLOAT cy = cos_y[t * ny + ay], sy = y < 0 ? -sin_y[t * ny + ay] : sin_y[t * ny + ay];
- 			const XFLOAT *r = &gr[(size_t)live[k] * n], *i = &gi[(size_t)live[k] * n];
- #if _OPENMP >= 201307	// For OpenMP 4.0 and later
- 			#pragma omp simd
- #endif
- 			for (int x = x0; x < x1; x++) { zr[x] += r[x] * cy - i[x] * sy; zi[x] += i[x] * cy + r[x] * sy; }
+@@ -695,6 +722,9 @@
  		}
  	}
  };
@@ -303,29 +296,61 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +#endif
  
  inline void  markSignificant(const XFLOAT  *weights,
+                              unsigned long  orientation_num,
 --- a/src/acc/acc_backprojector.h
 +++ b/src/acc/acc_backprojector.h
-@@ -68,10 +68,13 @@
+@@ -56,7 +56,29 @@
+ 	// volume is locked in slabs of SLAB planes: a flusher holds the slab it applies and the next one, walks up
+ 	// through the volume, and the flushers follow each other two slabs apart.
+ 	enum { SLAB = 8 };
+-	typedef std::vector<AccSplatPixel> List;
++	struct List
++	{
++		AccSplatPixel *buf;
++		size_t sz, cap;
++		List(): buf(NULL), sz(0), cap(0) {}
++		List(const List &) = delete;
++		List &operator=(const List &) = delete;
++		List(List &&o) noexcept: buf(o.buf), sz(o.sz), cap(o.cap) { o.buf = NULL; o.sz = o.cap = 0; }
++		List &operator=(List &&o) noexcept { if (this != &o) { std::free(buf); buf = o.buf; sz = o.sz; cap = o.cap; o.buf = NULL; o.sz = o.cap = 0; } return *this; }
++		~List() { std::free(buf); }
++		inline void swap(List &o) noexcept { std::swap(buf, o.buf); std::swap(sz, o.sz); std::swap(cap, o.cap); }
++		inline size_t size() const { return sz; }
++		inline size_t capacity() const { return cap; }
++		inline bool empty() const { return sz == 0; }
++		inline AccSplatPixel *data() { return buf; }
++		inline const AccSplatPixel *data() const { return buf; }
++		inline AccSplatPixel &operator[](size_t i) { return buf[i]; }
++		inline const AccSplatPixel &operator[](size_t i) const { return buf[i]; }
++		inline void clear() { sz = 0; }
++		void grow(size_t need) { size_t nc = cap ? cap * 2 : 512; while (nc < need) nc *= 2; buf = (AccSplatPixel *)std::realloc(buf, nc * sizeof(AccSplatPixel)); cap = nc; }
++		inline void push_back(const AccSplatPixel &p) { if (__builtin_expect(sz == cap, 0)) grow(sz + 1); buf[sz++] = p; }
++		inline AccSplatPixel *alloc16() { if (__builtin_expect(sz + 16 > cap, 0)) grow(sz + 16); AccSplatPixel *p = buf + sz; sz += 16; return p; }
++	};
+ 	// One kernel call's log: a list per slab, n pixels in all.
+ 	struct Lists
+ 	{
+@@ -69,10 +91,13 @@
  	std::mutex lists, *slabs;
  	std::condition_variable slot;                       // a flusher is done
  	std::vector<std::vector<List> > pending;            // per slab, the lists handed in
+-	std::vector<List> spare;                            // empty lists that keep their memory
 +	std::vector<size_t> pending_slab_pixels;            // pending pixel count per slab
 +	std::vector<unsigned char> slab_busy;               // 1 while a flusher applies this slab
- 	std::vector<List> spare;                            // empty lists that keep their memory
++	std::vector<std::vector<List> > spare_slab;         // per-slab empty lists that keep their memory
  	size_t pending_pixels, batch_pixels;
  	int nslabs, init_z, flushing, flushers;
  	AccSplatLog(int mdl_z, int mdl_init_z): slabs(new std::mutex[mdl_z / SLAB + 2]), pending(mdl_z / SLAB + 1),
-+		pending_slab_pixels(mdl_z / SLAB + 1, 0), slab_busy(mdl_z / SLAB + 1, 0),
++		pending_slab_pixels(mdl_z / SLAB + 1, 0), slab_busy(mdl_z / SLAB + 1, 0), spare_slab(mdl_z / SLAB + 1),
  		pending_pixels(0), batch_pixels(4u << 20), nslabs(mdl_z / SLAB + 1), init_z(mdl_init_z), flushing(0), flushers(8) {}
  	~AccSplatLog() { delete [] slabs; }
  };
 --- a/src/acc/acc_backprojector_impl.h
 +++ b/src/acc/acc_backprojector_impl.h
-@@ -86,6 +86,71 @@
- #if defined(__SSE2__) && !defined(ACC_DOUBLE_PRECISION)
+@@ -87,14 +87,94 @@
  #include <emmintrin.h>
  #define TT_SPLAT_SSE
-+#endif
+ #endif
 +#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
 +#include <immintrin.h>
 +#define TT_SPLAT_AVX512
@@ -334,66 +359,92 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +#pragma GCC optimize("fp-contract=off")
 +static __attribute__((noinline)) void tt_splat_apply_avx512(
 +	XFLOAT *v, size_t mdl_x, size_t mdl_x_mdl_y, int initY, int initZ,
-+	const AccSplatPixel *px, size_t run1, int ahead)
++	const AccSplatPixel *px, size_t run1, XFLOAT *v_end)
 +{
++	if (!run1) return;
 +	const size_t row_f = 3UL * mdl_x, plane_f = 3UL * mdl_x_mdl_y;
 +	const size_t row_b = row_f * sizeof(XFLOAT), plane_b = plane_f * sizeof(XFLOAT);
-+	const __mmask8 m6 = 0x3F, m3 = 0x07, m_hi = 0x38;
-+	const __m256i idx_val = _mm256_setr_epi32(0, 1, 2, 0, 1, 2, 0, 0);
-+	const size_t pf_end = (ahead > 0 && (size_t)ahead < run1) ? (run1 - (size_t)ahead) : 0;
++	const __mmask8 m6 = 0x3F, m3 = 0x07;
++	const __m256i idx_val = _mm256_setr_epi32(0, 1, 2, 0, 1, 2, 3, 3);
++	const __m256i p0 = _mm256_setr_epi32(0, 0, 0, 4, 4, 4, 7, 7);
++	const __m256i p1 = _mm256_setr_epi32(1, 1, 1, 5, 5, 5, 7, 7);
++	const __m256i p2 = _mm256_setr_epi32(2, 2, 2, 6, 6, 6, 7, 7);
++	const __m256i p3 = _mm256_setr_epi32(3, 3, 3, 7, 7, 7, 7, 7);
++	const __m128 v_one = _mm_set1_ps((XFLOAT)1.0);
++	constexpr size_t AHEAD = 16;
++	XFLOAT *q_ring[AHEAD];
++	__m128 frac_ring[AHEAD];
 +
-+	#define TT_SPLAT_AVX512_BODY(DO_PF) \
-+		if (DO_PF) { \
-+			const AccSplatPixel &a = px[i + ahead]; \
-+			__m128i ai = _mm_cvttps_epi32(_mm_floor_ps(_mm_loadu_ps(&a.xp))); \
-+			int ax0 = _mm_cvtsi128_si32(ai); \
-+			int ay0 = _mm_extract_epi32(ai, 1) - initY; \
-+			int az0 = _mm_extract_epi32(ai, 2) - initZ; \
-+			const char *c = (const char *)(v + 3UL * ((size_t)az0 * mdl_x_mdl_y + (size_t)ay0 * mdl_x + (size_t)ax0)); \
-+			__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1); \
-+			__builtin_prefetch(c + row_b, 1); __builtin_prefetch(c + row_b + 20, 1); \
-+			__builtin_prefetch(c + plane_b, 1); __builtin_prefetch(c + plane_b + 20, 1); \
-+			__builtin_prefetch(c + plane_b + row_b, 1); __builtin_prefetch(c + plane_b + row_b + 20, 1); \
-+		} \
-+		const AccSplatPixel &p = px[i]; \
-+		__m128 pc = _mm_loadu_ps(&p.xp); \
-+		__m128 pf = _mm_floor_ps(pc); \
-+		__m128 frac = _mm_sub_ps(pc, pf); \
-+		__m128i pi = _mm_cvttps_epi32(pf); \
-+		int x0 = _mm_cvtsi128_si32(pi); \
-+		int y0 = _mm_extract_epi32(pi, 1) - initY; \
-+		int z0 = _mm_extract_epi32(pi, 2) - initZ; \
-+		XFLOAT fx = _mm_cvtss_f32(frac); \
-+		XFLOAT fy = _mm_cvtss_f32(_mm_shuffle_ps(frac, frac, 1)); \
-+		XFLOAT fz = _mm_cvtss_f32(_mm_shuffle_ps(frac, frac, 2)); \
-+		XFLOAT mfx = (XFLOAT)1.0 - fx, mfy = (XFLOAT)1.0 - fy, mfz = (XFLOAT)1.0 - fz, mfz_mfy = mfz * mfy; \
-+		XFLOAT dd000 = mfz_mfy * mfx, dd001 = mfz_mfy - dd000; \
-+		XFLOAT dd010 = (mfz - mfz_mfy) * mfx, dd011 = (mfz - mfz_mfy) - dd010; \
-+		XFLOAT dd100 = (mfy - mfz_mfy) * mfx, dd101 = (mfy - mfz_mfy) - dd100; \
-+		XFLOAT dd110 = (1 - mfz - mfy + mfz_mfy) * mfx, dd111 = (1 - mfz - mfy + mfz_mfy) - dd110; \
-+		XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0); \
-+		__m256 val = _mm256_permutexvar_ps(idx_val, _mm256_castps128_ps256(_mm_maskz_loadu_ps(m3, &p.real))); \
-+		TT_SPLAT_ROW512(q, dd000, dd001); \
-+		TT_SPLAT_ROW512(q + row_f, dd010, dd011); \
-+		TT_SPLAT_ROW512(q + plane_f, dd100, dd101); \
-+		TT_SPLAT_ROW512(q + plane_f + row_f, dd110, dd111);
++	auto prep = [&](size_t j, size_t slot) {
++		__m128 pc = _mm_loadu_ps(&px[j].xp);
++		__m128 pf = _mm_floor_ps(pc);
++		frac_ring[slot] = _mm_sub_ps(pc, pf);
++		__m128i pi = _mm_cvttps_epi32(pf);
++		int x0 = _mm_cvtsi128_si32(pi);
++		int y0 = _mm_extract_epi32(pi, 1) - initY;
++		int z0 = _mm_extract_epi32(pi, 2) - initZ;
++		XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
++		q_ring[slot] = q;
++		const char *c = (const char *)q;
++		__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1);
++		__builtin_prefetch(c + row_b, 1); __builtin_prefetch(c + row_b + 20, 1);
++		__builtin_prefetch(c + plane_b, 1); __builtin_prefetch(c + plane_b + 20, 1);
++		__builtin_prefetch(c + plane_b + row_b, 1); __builtin_prefetch(c + plane_b + row_b + 20, 1);
++	};
 +
-+	#define TT_SPLAT_ROW512(ptr, d0, d1) do { \
-+		__m256 w = _mm256_mask_broadcastss_ps(_mm256_set1_ps(d0), m_hi, _mm_set_ss(d1)); \
-+		__m256 cur = _mm256_maskz_loadu_ps(m6, ptr); \
-+		_mm256_mask_storeu_ps(ptr, m6, _mm256_add_ps(cur, _mm256_mul_ps(w, val))); \
-+	} while (0)
++	const size_t pre = run1 < AHEAD ? run1 : AHEAD;
++	for (size_t j = 0; j < pre; j++) prep(j, j);
 +
-+	for (size_t i = 0; i < pf_end; i++) { TT_SPLAT_AVX512_BODY(1) }
-+	for (size_t i = pf_end; i < run1; i++) { TT_SPLAT_AVX512_BODY(0) }
-+	#undef TT_SPLAT_ROW512
-+	#undef TT_SPLAT_AVX512_BODY
++	for (size_t i = 0; i < run1; i++) {
++		size_t slot = i & (AHEAD - 1);
++		XFLOAT *q = q_ring[slot];
++		__m128 frac = frac_ring[slot];
++		if (i + AHEAD < run1) prep(i + AHEAD, slot);
++		__m128 mf = _mm_sub_ps(v_one, frac);
++		XFLOAT mfx = _mm_cvtss_f32(mf);
++		XFLOAT mfy = _mm_cvtss_f32(_mm_shuffle_ps(mf, mf, 1));
++		XFLOAT mfz = _mm_cvtss_f32(_mm_shuffle_ps(mf, mf, 2));
++		XFLOAT mfz_mfy = mfz * mfy;
++		__m128 base = _mm_setr_ps(mfz_mfy, mfz - mfz_mfy, mfy - mfz_mfy, (XFLOAT)1.0 - mfz - mfy + mfz_mfy);
++		__m128 d0 = _mm_mul_ps(base, _mm_set1_ps(mfx));
++		__m128 d1 = _mm_sub_ps(base, d0);
++		__m256 d01 = _mm256_insertf128_ps(_mm256_castps128_ps256(d0), d1, 1);
++		__m128 v3 = _mm_maskz_loadu_ps(m3, &px[i].real);
++		__m256 val = _mm256_permutexvar_ps(idx_val, _mm256_castps128_ps256(v3));
++		__m256 w0 = _mm256_maskz_permutexvar_ps(m6, p0, d01);
++		__m256 w1 = _mm256_maskz_permutexvar_ps(m6, p1, d01);
++		__m256 w2 = _mm256_maskz_permutexvar_ps(m6, p2, d01);
++		__m256 w3 = _mm256_maskz_permutexvar_ps(m6, p3, d01);
++		XFLOAT *q1 = q + row_f, *q2 = q + plane_f, *q3 = q2 + row_f;
++		if (__builtin_expect(q3 + 8 <= v_end, 1)) {
++			_mm256_storeu_ps(q,  _mm256_add_ps(_mm256_loadu_ps(q),  _mm256_mul_ps(w0, val)));
++			_mm256_storeu_ps(q1, _mm256_add_ps(_mm256_loadu_ps(q1), _mm256_mul_ps(w1, val)));
++			_mm256_storeu_ps(q2, _mm256_add_ps(_mm256_loadu_ps(q2), _mm256_mul_ps(w2, val)));
++			_mm256_storeu_ps(q3, _mm256_add_ps(_mm256_loadu_ps(q3), _mm256_mul_ps(w3, val)));
++		} else {
++			_mm256_mask_storeu_ps(q,  m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q),  _mm256_mul_ps(w0, val)));
++			_mm256_mask_storeu_ps(q1, m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q1), _mm256_mul_ps(w1, val)));
++			_mm256_mask_storeu_ps(q2, m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q2), _mm256_mul_ps(w2, val)));
++			_mm256_mask_storeu_ps(q3, m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q3), _mm256_mul_ps(w3, val)));
++		}
++	}
 +}
 +#pragma GCC pop_options
- #endif
++#endif
  void AccBackprojector::splatTake(AccSplatLog::Lists &log)
  {
-@@ -106,16 +171,20 @@
+ 	std::lock_guard<std::mutex> l(splat->lists);
+ 	log.slab.resize(splat->nslabs);
+ 	log.init_z = splat->init_z;
+ 	log.n = 0;
+-	for (int s = 0; s < splat->nslabs && !splat->spare.empty(); s++)
+-		if (!log.slab[s].capacity()) { log.slab[s].swap(splat->spare.back()); splat->spare.pop_back(); }
++	for (int s = 0; s < splat->nslabs; s++)
++		if (!log.slab[s].capacity() && !splat->spare_slab[s].empty()) { log.slab[s].swap(splat->spare_slab[s].back()); splat->spare_slab[s].pop_back(); }
+ }
+ 
+ void AccBackprojector::splatGive(AccSplatLog::Lists &log)
+@@ -105,16 +170,20 @@
  		for (int s = 0; s < splat->nslabs; s++)
  		{
  			AccSplatLog::List &a = log.slab[s];
@@ -405,7 +456,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +				splat->pending[s].emplace_back();
 +				splat->pending[s].back().swap(a);
 +			}
-+			else if (a.capacity() && splat->spare.size() < (size_t)512 * splat->nslabs) { splat->spare.emplace_back(); splat->spare.back().swap(a); }
++			else if (a.capacity() && splat->spare_slab[s].size() < 512) { splat->spare_slab[s].emplace_back(); splat->spare_slab[s].back().swap(a); }
  		}
  		splat->pending_pixels += log.n;
  		log.n = 0;
@@ -443,8 +494,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 -		if (take.empty()) continue;
 +		int best_s = -1;
 +		size_t best_n = 0;
- 		{
--			std::lock_guard<std::mutex> l0(splat->slabs[s]), l1(splat->slabs[s + 1]);
++		{
 +			std::unique_lock<std::mutex> l(splat->lists);
 +			for (;;)
 +			{
@@ -474,13 +524,14 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +			}
 +		}
 +		if (best_s < 0) break;
-+		{
+ 		{
+-			std::lock_guard<std::mutex> l0(splat->slabs[s]), l1(splat->slabs[s + 1]);
  			for (size_t k = 0; k < take.size(); k++)
  			{
  				const AccSplatPixel *px = &take[k][0];
  				const size_t run1 = take[k].size();
 +#ifdef TT_SPLAT_AVX512
-+				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, ahead);
++				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, v + 3UL * mdl_x_mdl_y * (size_t)mdlZ);
 +				continue;
 +#endif
  				for (size_t i = 0; i < run1; i++)
@@ -493,19 +544,22 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  					if (ahead > 0 && i + ahead < run1)
  					{
  						const AccSplatPixel &a = px[i + ahead];
-@@ -234,13 +331,18 @@
+@@ -233,14 +331,20 @@
  				}
  			}
  		}
 +		done_pixels += best_n;
  		std::lock_guard<std::mutex> l(splat->lists);
++		std::vector<AccSplatLog::List> &sp_s = splat->spare_slab[best_s];
  		for (size_t k = 0; k < take.size(); k++)
 -			if (splat->spare.size() < (size_t)64 * splat->nslabs && take[k].capacity() <= (1u << 17))
-+			if (splat->spare.size() < (size_t)512 * splat->nslabs && take[k].capacity() <= (1u << 17))
++			if (sp_s.size() < 512 && take[k].capacity() <= (1u << 18))
  			{
  				take[k].clear();
- 				splat->spare.emplace_back();
- 				splat->spare.back().swap(take[k]);
+-				splat->spare.emplace_back();
+-				splat->spare.back().swap(take[k]);
++				sp_s.emplace_back();
++				sp_s.back().swap(take[k]);
  			}
 +		take.clear();
 +		splat->slab_busy[best_s] = 0;
@@ -513,3 +567,4 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +		if (!tail && done_pixels >= quota && splat->pending_pixels < 2 * splat->batch_pixels) break;
  	}
  	TTProf::toc(tail ? region : r_apply);
+ 	std::unique_lock<std::mutex> l(splat->lists);

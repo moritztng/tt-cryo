@@ -454,13 +454,20 @@ namespace
 		for (;;)
 		{
 			// A group with a batch due: full, or its first particle has waited out the partners' time.
+			static const bool wait_scale = []{
+				const char *e = std::getenv("TT_RELION_BATCH_WAIT_SCALE");
+				return !(e && e[0] == '0' && e[1] == '\0');
+			}();
 			Group *g = nullptr;
 			double wake = 0.;
 			const double t = now();
 			for (auto &gp : Q.groups)
 			{
 				if (gp->led || gp->q.empty()) continue;
-				const double due = std::max(gp->q.front()->t_in, gp->t_open) + Q.wait;
+				const double gw = (wait_scale && gp->image_size >= 20000)
+					? std::min(0.200, Q.wait * (double)gp->image_size / 12000.0)
+					: Q.wait;
+				const double due = std::max(gp->q.front()->t_in, gp->t_open) + gw;
 				if (due <= t || take(*gp).second) { g = gp.get(); break; }
 				if (wake == 0. || due < wake) wake = due;
 			}
@@ -1139,13 +1146,15 @@ bool wavgShells(
 		double significant_weight, double weight_norm, double part_scale, bool refs_are_ctf_corrected,
 		long orientation_num, long translation_num, long image_size, long shells)
 {
-	static const bool on = []{ const char *e = std::getenv("TT_RELION_WAVG"); return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0'); }();
+	static const int wavg_thresh = []{ const char *e = std::getenv("TT_RELION_WAVG"); return (e && e[0]) ? std::atoi(e) : 0; }();
 	static const int fused_thresh = []{ const char *e = std::getenv("TT_RELION_WAVG_FUSED"); return (e && e[0]) ? std::atoi(e) : 0; }();
 	static const bool native_fused = []{ const char *e = std::getenv("TT_RELION_WAVG_FUSED_NATIVE"); return !(e && e[0] == '0' && e[1] == '\0'); }();
 	static std::atomic<bool> usable{true};
 	static std::atomic<PyObject*> fn{nullptr};
 	static std::atomic<long> n_handled{0}, n_declined{0}, n_native_fused{0};
-	if ((!on && fused_thresh <= 0) || !usable.load(std::memory_order_acquire) || orientation_num <= 0)
+	const bool wavg_ok = (wavg_thresh > 0 && 2 * (shells - 1) >= wavg_thresh);
+	const bool fused_ok = (fused_thresh > 0 && 2 * (shells - 1) >= fused_thresh);
+	if ((!wavg_ok && !fused_ok) || !usable.load(std::memory_order_acquire) || orientation_num <= 0)
 		return false;
 
 	if (native_fused && fused_thresh > 0 && 2 * (shells - 1) >= fused_thresh && t_fine.valid)
