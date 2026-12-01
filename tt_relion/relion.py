@@ -167,6 +167,11 @@ class _Server:
         # the server's numpy products are small (a request's weights by its lane sums): OpenBLAS would wake a thread per
         # core for each and leave them spinning, 14 cpu-s per wall-s on a 64-thread host with no wall gained
         self._env.setdefault("OPENBLAS_NUM_THREADS", "1")
+        # device servers allocate and free transient >2 MB numpy arrays (1.5 GB model pages, per-batch operands);
+        # inherited GLIBC_TUNABLES=glibc.malloc.hugetlb=1 + default NUMPY_MADVISE_HUGEPAGE=1 trigger synchronous Linux
+        # THP compaction (defrag=madvise), stalling 16 concurrent servers for ~24 s at final model upload
+        self._env.pop("GLIBC_TUNABLES", None)
+        self._env.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
         if chip is not None:
             self._env["TT_VISIBLE_DEVICES"] = chip
         self.p = None
