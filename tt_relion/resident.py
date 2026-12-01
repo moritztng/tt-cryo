@@ -22,7 +22,8 @@ import torch
 import ttnn
 
 from .fast_ops import _INV_FACE, direct_operands_fast, direct_operands_rm_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast
-from .oz_fused import cand_compact, oz_all, oz_combine, oz_cut, oz_fused
+from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused
+_OZ_CAND_COMPACT = cand_compact
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
 
 KRUN = 480      # oz_fused's longest K run (15 tiles)
@@ -196,11 +197,13 @@ def _turn():
 
 
 class Resident:
-    def __init__(self, dev, digits=13, norm_digits=None):
+    def __init__(self, dev, digits=13, norm_digits=None, coarse_digits=None, coarse_norm_digits=None):
         # norm_digits: digits of the sum w |P|^2 product alone. Its element products are all positive, so every one
         # the digit pairs i + j < n cut off lowers the sum; it runs on one row per particle, so more digits there
         # cost a few percent of the cross product.
         self.dev, self.n, self.n2 = dev, digits, norm_digits or digits
+        self.nc = coarse_digits or digits
+        self.nc2 = coarse_norm_digits or (self.n2 if coarse_digits is None else coarse_digits)
         self.tab = None
         self.pixsets = {}       # key -> (pixel coordinates on the chip, P, NC)
         self.phase = {}         # key -> the same coordinates in the chip's K order, for _shift
@@ -379,10 +382,11 @@ class Resident:
             ttnn.deallocate(Xp)
         return d
 
-    def _balance(self, refs, ma, ma2):
+    def _balance(self, refs, ma, ma2, n=None, n2=None):
         """Exact power-of-two rebalance along K, A diag(d) and diag(1/d) B: the weights peak at high frequency and
         the reference at low, so without it the digits are spent on the mismatch. Cuts the reference digits and
         returns diag(d) for both products."""
+        n, n2 = n or self.n, n2 or self.n2
         def ex(mb, m):
             ok = (m > 0) & (mb > 0)
             return np.where(ok, np.round(0.5 * (np.log2(np.where(ok, mb, 1)) - np.log2(np.where(ok, m, 1)))), 0).astype(int)
@@ -394,7 +398,7 @@ class Resident:
                 s = self._put(np.ldexp(1.0, -ee).reshape(1, -1))
                 Xb = ttnn.multiply(r[name], s)
                 eb = _exp(self._rowmax(Xb))
-                r[name + "d"], r[name + "e"] = self._digits(Xb, eb, Op, self.n2 if name == "B2" else self.n), eb
+                r[name + "d"], r[name + "e"] = self._digits(Xb, eb, Op, n2 if name == "B2" else n), eb
                 for t in (s, Xb, r[name]):
                     ttnn.deallocate(t)
                 del r[name]
@@ -403,9 +407,9 @@ class Resident:
         return [(np.ldexp(1.0, ee) * (m > 0)).astype(np.float32) for ee, m in ((e, mb), (e2, mb2))]
 
     # ---- one batch -----------------------------------------------------------------------------------------
-    def _product(self, Ad, ea, rows, r, name):
+    def _product(self, Ad, ea, rows, r, name, n=None):
         Op = -(-r["O"] // OBLK) * OBLK
-        n = self.n2 if name == "B2" else self.n
+        n = n or (self.n2 if name == "B2" else self.n)
         eb = r[name + "e"]
         assert int(ea.min()) + int(eb.min()) - 2 * n > -126 and int(ea.max()) + int(eb.max()) < 127
         ts = time.time()
@@ -446,35 +450,62 @@ class Resident:
         d_full = None
         g = None if self.dev is None else self.dev.compute_with_storage_grid_size()
         max_cores = 0 if g is None else int(g.x) * int(g.y)
+        compact_chunks, small_chunks = [], []
         for D, o0, O in kept:
             nc = min(max_cores, (rows // 32) * (-(-O // 32)))
-            if d_full is None and nc > 0 and rows * O <= 2 * nc * 4096:
+            if nc > 0 and rows * O <= 2 * nc * 4096:
+                small_chunks.append((D, o0, O))
+            else:
+                compact_chunks.append((D, o0, O))
+        if compact_chunks:
+            t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
+                                    dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+            ts = self._sub("rd_thr_s", ts)
+            if cand_compact is _OZ_CAND_COMPACT and len(compact_chunks) > 1:
+                results = cand_compact_many(compact_chunks, t_thr, rows, sub=self._sub)
+                ts = time.time()
+                for D, o0, O, res in results:
+                    if res is None or d_full is not None:
+                        if d_full is None:
+                            d_full = np.full((len(dr), total_O), np.inf, np.float32)
+                            for r_p, o_p, v_p in zip(rr, oo, vv):
+                                d_full[r_p, o_p] = v_p
+                            rr.clear(); oo.clear(); vv.clear()
+                        d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
+                        self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+                        ts = self._sub("rd_dense_s", ts)
+                    else:
+                        r_, c_ = np.divmod(res[0], O)
+                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+                    ttnn.deallocate(D)
+            else:
+                for D, o0, O in compact_chunks:
+                    res = None if d_full is not None else cand_compact(D, t_thr, rows, O, sub=self._sub)
+                    ts = time.time()
+                    if res is None:
+                        if d_full is None:
+                            d_full = np.full((len(dr), total_O), np.inf, np.float32)
+                            for r_p, o_p, v_p in zip(rr, oo, vv):
+                                d_full[r_p, o_p] = v_p
+                            rr.clear(); oo.clear(); vv.clear()
+                        d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
+                        self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+                        ts = self._sub("rd_dense_s", ts)
+                    else:
+                        r_, c_ = np.divmod(res[0], O)
+                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+                    ttnn.deallocate(D)
+        for D, o0, O in small_chunks:
+            if d_full is not None:
+                d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
+                self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+            else:
                 d = ttnn.to_torch(D).numpy()[dr, :O]
                 i = np.flatnonzero(d < thr_f[:, None])
                 if len(i):
                     r_, c_ = np.divmod(i, O)
                     rr.append(r_); oo.append(c_ + o0); vv.append(d.reshape(-1)[i])
-                ts = self._sub("rd_dense_s", ts)
-                ttnn.deallocate(D)
-                continue
-            if d_full is None and t_thr is None:
-                t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
-                                        dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-                ts = self._sub("rd_thr_s", ts)
-            res = None if d_full is not None else cand_compact(D, t_thr, rows, O, sub=self._sub)
-            ts = time.time()
-            if res is None:                     # dense fallback: read all remaining chunks into [R, total_O] (already sorted)
-                if d_full is None:
-                    d_full = np.full((len(dr), total_O), np.inf, np.float32)
-                    for r_p, o_p, v_p in zip(rr, oo, vv):
-                        d_full[r_p, o_p] = v_p
-                    rr.clear(); oo.clear(); vv.clear()
-                d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
-                self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
-                ts = self._sub("rd_dense_s", ts)
-            else:
-                r_, c_ = np.divmod(res[0], O)
-                rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+            ts = self._sub("rd_dense_s", ts)
             ttnn.deallocate(D)
         if t_thr is not None:
             ttnn.deallocate(t_thr)
@@ -859,11 +890,15 @@ class Resident:
         # The digit planes of a reference set (two products, bf16 planes) get a third of the memory the model's
         # table left. At full image size that is about 1,000 orientations and a call brings more: it is then
         # projected, scored and dropped a piece at a time, each piece with its own balance, and never held.
-        omax = max(OBLK, self.free // 3 // (2 * (self.n + self.n2) * self.Kp) // OBLK * OBLK)
+        n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
+        rkey = (ref_key, n, n2) if ref_key is not None else None
+        omax = max(OBLK, self.free // 3 // (2 * (n + n2) * self.Kp) // OBLK * OBLK)
         if len(eul) > omax:
-            ref_key = None
-        held = ref_key is not None and ref_key == self.ref_key
+            rkey = None
+        held = rkey is not None and rkey == self.ref_key
         ma, ma2 = (None, None) if held else (_amax(A0 if ops is None else M0, 0), _amax(A20, 0))
+        t_rmin = None
+        rmin_onchip = int(os.environ.get("TT_RELION_RMIN_ONCHIP", "1") not in ("", "0"))
         for o0 in range(0, len(eul), omax):
             if held:
                 refs, (s, s2) = self.refs, self.bal
@@ -872,11 +907,11 @@ class Resident:
                 refs = self._project(eul[o0:o0 + omax])
                 nblk = -(-ne // OBLK)
                 t0 = self._mark("proj_s", t0, (self.NC,), nblk)
-                s, s2 = self._balance(refs, ma, ma2)
+                s, s2 = self._balance(refs, ma, ma2, n, n2)
                 t0 = self._mark("refdig_s", t0, (self.Kp,), nblk)
-                if ref_key is not None:
+                if rkey is not None:
                     self._drop_refs()
-                    self.refs, self.bal, self.ref_key = refs, (s, s2), ref_key
+                    self.refs, self.bal, self.ref_key = refs, (s, s2), rkey
             last = o0 + omax >= len(eul)
             A2 = A20 * s2                       # powers of two: exact in fp32
             if ops is None:
@@ -888,12 +923,12 @@ class Resident:
                 ea, tA = ea.reshape(-1), self._shift(U0 * s, V0 * s, tx, ty, dr, nb, rows)
             ea2 = _exp(_amax(A2, 1))
             tA2 = self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))))
-            Ad, A2d = self._digits(tA, ea, rows), self._digits(tA2, ea2, nb, self.n2)
+            Ad, A2d = self._digits(tA, ea, rows, n), self._digits(tA2, ea2, nb, n2)
             t0 = self._mark("imgdig_s", t0, (rows, nb, self.Kp))
             oo = o0
             for r in refs:
-                Ch, Cl = self._product(Ad, ea, rows, r, "B")
-                Nh, Nl = self._product(A2d, ea2, nb, r, "B2")
+                Ch, Cl = self._product(Ad, ea, rows, r, "B", n)
+                Nh, Nl = self._product(A2d, ea2, nb, r, "B2", n2)
                 ts = time.time()
                 # d2 / 2 = (sum w|X|^2 + sum w|P|^2) / 2 - cross, rounded once at the end. The first term is the
                 # particle's alone: summed on the norm rows, then copied over the particle's translation slots.
@@ -905,7 +940,7 @@ class Resident:
                     Op = int(sh.shape[1])
                     p_chunk = plo[oo:oo + r["O"]]
                     if r["O"] < Op or p_chunk.any():
-                        if ref_key is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
+                        if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
                             t_ph, t_pl = r["_tph"], r["_tpl"]
                         else:
                             ph = np.full(Op, FARP, np.float32)
@@ -913,14 +948,14 @@ class Resident:
                             pl = np.zeros(Op, np.float32)
                             pl[:r["O"]] = p_chunk - ph[:r["O"]].astype(np.float64)
                             t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
-                            if ref_key is not None:
+                            if rkey is not None:
                                 for old_k in ("_tph", "_tpl"):
                                     if old_k in r:
                                         ttnn.deallocate(r[old_k])
                                 r["_p"], r["_tph"], r["_tpl"] = p_chunk.copy(), t_ph, t_pl
                         sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
                         lo = ttnn.add(ttnn.add(lo, sp), t_pl)
-                        if ref_key is None:
+                        if rkey is None:
                             for t in (t_ph, t_pl):
                                 ttnn.deallocate(t)
                 sh, lo = _rep(sh, rows // nb), _rep(lo, rows // nb)
@@ -932,8 +967,16 @@ class Resident:
                     np.multiply(ttnn.to_torch(D).numpy()[dr, :r["O"]], 2.0, out=out[:, oo:oo + r["O"]])     # the chip holds d2 / 2
                 else:                           # the row minima come back; the matrix waits for its window
                     m = ttnn.min(D, dim=-1, keepdim=True)
-                    rmin.append(ttnn.to_torch(m).double().numpy().reshape(-1)[dr])
-                    ttnn.deallocate(m)
+                    if rmin_onchip:
+                        if t_rmin is None:
+                            t_rmin = m
+                        else:
+                            m2 = ttnn.minimum(t_rmin, m)
+                            ttnn.deallocate(t_rmin); ttnn.deallocate(m)
+                            t_rmin = m2
+                    else:
+                        rmin.append(ttnn.to_torch(m).double().numpy().reshape(-1)[dr])
+                        ttnn.deallocate(m)
                     kept.append((D, oo, r["O"]))
                     self._sub("rd_min_s", t0)
                 t0 = self._mark("read_s", t0)
@@ -942,13 +985,19 @@ class Resident:
                     ttnn.deallocate(t)
             for t in (tA, tA2, Ad, A2d):
                 ttnn.deallocate(t)
-            if ref_key is None:
+            if rkey is None:
                 for r in refs:
                     for v in r.values():
                         if isinstance(v, ttnn.Tensor):
                             ttnn.deallocate(v)
         if prior is not None:
-            out = self._candidates(kept, np.min(rmin, 0), plt, window, dr, pn, len(xr), rows)
+            if t_rmin is not None:
+                rmin_arr = ttnn.to_torch(t_rmin).double().numpy().reshape(-1)[dr]
+                ttnn.deallocate(t_rmin)
+                self._sub("rd_min_s", t0)
+            else:
+                rmin_arr = np.min(rmin, 0)
+            out = self._candidates(kept, rmin_arr, plt, window, dr, pn, len(xr), rows)
             self._mark("read_s", t0)
         for t in (t_nxh, t_nxl):
             ttnn.deallocate(t)
@@ -1055,6 +1104,10 @@ class Resident:
         ni = nt + (shells is not None)                  # images a particle runs: its translations, then the zero image
         rows = None
         rows_filled = False
+        direct_d2 = (out_d2 is not None and (shells is not None or OWN_FOLD))
+        direct_rows = (shells is not None and out_rows is not None)
+        d2_off = np.concatenate([[0], np.cumsum(nt * on)]) if direct_d2 else None
+        row_off = np.concatenate([[0], np.cumsum(on * ni * shells[2])]) if direct_rows else None
         c = self.c
         s0 = 0
         while s0 < ni.max():                            # images s0 .. s0 + NG T of the particles that have them
@@ -1069,9 +1122,6 @@ class Resident:
             page = self.NC * (2 * T_page + 1) * 4096 * NG             # a particle's image tiles
             qmax = max(1, min(self.free // (16 if chip else 2),
                               (1 << 30) if PAGE_KERN else (1 << 28)) // page)     # PAGE_KERN: single output tensor
-            single_shot = (s0 == 0 and len(sel) == N and qmax >= N and int(ni.max()) <= NG * T)
-            direct_rows = (shells is not None and out_rows is not None and single_shot)
-            direct_d2 = (out_d2 is not None and single_shot and (shells is not None or OWN_FOLD))
             if not direct_d2 and out is None:
                 out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
             if shells is not None and not direct_rows and rows is None:
@@ -1113,6 +1163,9 @@ class Resident:
                         rows_out=out_rows if direct_rows else None,
                         nt=nt[ids] if direct_d2 else None,
                         d2_out=out_d2 if direct_d2 else None,
+                        s0=s0,
+                        d2_off=d2_off[ids] if direct_d2 else None,
+                        row_off=row_off[ids] if direct_rows else None,
                     ) if (direct_rows or direct_d2) else None
                     if v_fast is True:
                         d2_filled = True
@@ -1129,7 +1182,7 @@ class Resident:
                 elif OWN_FOLD:
                     u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
                     u32 = (u.view(np.uint32) if u.itemsize == 4 else u.astype(np.uint32)).reshape(len(oi), NG, 64)
-                    if direct_d2 and unpack_fold_fast(u32, on[ids], nt[ids], NG, T, out_d2):
+                    if direct_d2 and unpack_fold_fast(u32, on[ids], nt[ids], NG, T, out_d2, s0=s0, d2_off=d2_off[ids]):
                         d2_filled = True
                     else:
                         u64 = u32.astype(np.int64)

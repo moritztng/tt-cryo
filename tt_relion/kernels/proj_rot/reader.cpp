@@ -77,6 +77,32 @@ void kernel_main() {
     const bool fast_bank =
         (s_tab.get_noc_addr(8) == bank_base[0] + BRICK) && (s_tab.get_noc_addr(15) == bank_base[7] + BRICK);
 
+    const auto images_dual = [&](uint32_t g, uint32_t a0) {
+        const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
+        cb_reserve_back(cb_a, NA);
+        const uint32_t ap = get_write_ptr(cb_a);
+        mbox[0] = ap;
+        mbox[1] = a0;
+        asm volatile("" ::: "memory");
+        *sem_go = ++seq;
+        if (TL) {
+            const uint32_t half = (NA >> 1) >> 1;
+            if (g == 0) noc_async_read_page(a0 + 2 * NG * TL, s_img, ap);
+            for (uint32_t t = 0; t < half; ++t) {
+                noc_async_read_page(a0 + g * TL + t, s_img, ap + (2 * t + 1) * PAGE);
+                noc_async_read_page(a0 + (NG + g) * TL + t, s_img, ap + (2 * t + 2) * PAGE);
+            }
+        } else {
+            const uint32_t j0 = g ? 1 : 0;
+            const uint32_t mid = j0 + ((NA - j0) >> 1);
+            for (uint32_t j = j0; j < mid; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
+        }
+        noc_async_read_barrier();
+        while (*sem_done != seq) {}
+        asm volatile("" ::: "memory");
+        cb_push_back(cb_a, NA);
+    };
+
     uint32_t o_cur = o0;
     for (uint32_t r = 0; r < n_runs; ++r) {
         const uint32_t rlen = get_arg_val<uint32_t>(8 + r);
@@ -189,14 +215,10 @@ void kernel_main() {
                     asm volatile("" ::: "memory");
                     cb_pop_front(cb_i, 5);
                     cb_push_back(cb_v, 16);
-                    if (OB == 1) {
-                        for (uint32_t g = 0; g < NG; ++g) {
-                            cb_reserve_back(cb_a, NA);
-                            issue_images_at(g, (part * NC + ch) * S + g * GS, get_write_ptr(cb_a));
-                            noc_async_read_barrier();
-                            cb_push_back(cb_a, NA);
-                        }
-                    } else if (b == 0 && NG) {
+                    if (OB == 1 && DIRECT) {
+                        for (uint32_t g = 0; g < NG; ++g)
+                            images_dual(g, (part * NC + ch) * S + g * GS);
+                    } else if (OB > 1 && b == 0 && NG) {
                         cb_reserve_back(cb_a, NG * NA);
                         const uint32_t ap0 = get_write_ptr(cb_a);
                         for (uint32_t g = 0; g < NG; ++g)
