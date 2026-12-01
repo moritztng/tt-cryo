@@ -1126,7 +1126,7 @@ class Resident:
                         v, sh = u64.sum(-1) * 2.0 ** -40, u64[:, :, :shells[2]] * 2.0 ** -40
                 elif OWN_FOLD:
                     u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
-                    u32 = u.view(np.uint32).reshape(len(oi), NG, 64)
+                    u32 = (u.view(np.uint32) if u.itemsize == 4 else u.astype(np.uint32)).reshape(len(oi), NG, 64)
                     if direct_d2 and unpack_fold_fast(u32, on[ids], nt[ids], NG, T, out_d2):
                         d2_filled = True
                     else:
