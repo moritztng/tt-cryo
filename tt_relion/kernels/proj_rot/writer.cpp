@@ -25,7 +25,8 @@ void kernel_main() {
     constexpr auto o_args = TensorAccessorArgs<0>();
     constexpr auto m_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr auto tab_args = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
-    constexpr uint32_t base = tab_args.next_compile_time_args_offset();
+    constexpr auto img_args = TensorAccessorArgs<tab_args.next_compile_time_args_offset()>();
+    constexpr uint32_t base = img_args.next_compile_time_args_offset();
     constexpr uint32_t NC = get_compile_time_arg_val(base);
     constexpr uint32_t DIRECT = get_compile_time_arg_val(base + 1);
     constexpr uint32_t FOLD = get_compile_time_arg_val(base + 2);
@@ -61,6 +62,7 @@ void kernel_main() {
     const uint32_t no = get_arg_val<uint32_t>(1);
     const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
     const uint32_t NG = DIRECT ? get_arg_val<uint32_t>(4) : 1;
+    const uint32_t TL = (DIRECT && T) ? get_arg_val<uint32_t>(6) : 0;
     const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0), FOLD == 2 ? ROW : FOLD ? 256 * NG : PAGE);
 
     for (uint32_t o = o0; o < o0 + no; ++o) {
@@ -75,56 +77,91 @@ void kernel_main() {
             const uint32_t* in2 = in0 + 2048;
             const uint32_t* in3 = in0 + 3072;
             const uint32_t* in4 = in0 + 4096;
-            uint32_t sp = stg_l1 + 512 * BRICK;
-            for (uint32_t k = 512; k < 1024; ++k, sp += BRICK) {
-                if (in4[k] >= LIM) {
-                    flag[k] = 2;
-                    continue;
+            uint32_t* v0 = reinterpret_cast<uint32_t*>(wr_v);
+            const auto issue_gather = [&](uint32_t k0, uint32_t k1) {
+                uint32_t sp = stg_l1 + k0 * BRICK;
+                for (uint32_t k = k0; k < k1; ++k, sp += BRICK) {
+                    if (in4[k] >= LIM) {
+                        flag[k] = 2;
+                        continue;
+                    }
+                    const uint32_t xb = in3[k];
+                    flag[k] = ((xb >> 31) && (xb & 0x7fffffffu)) ? 1 : 0;
+                    int32_t xi = f2i(in0[k]), yi = f2i(in1[k]) + IY, zi = f2i(in2[k]) + IZ;
+                    xi = xi < 0 ? 0 : (xi > XS - 2 ? XS - 2 : xi);
+                    yi = yi < 0 ? 0 : (yi > YS - 2 ? YS - 2 : yi);
+                    zi = zi < 0 ? 0 : (zi > ZS - 2 ? ZS - 2 : zi);
+                    noc_async_read_page(uint32_t((zi * YS + yi) * XS + xi), s_tab, sp);
                 }
-                const uint32_t xb = in3[k];
-                flag[k] = ((xb >> 31) && (xb & 0x7fffffffu)) ? 1 : 0;
-                int32_t xi = f2i(in0[k]), yi = f2i(in1[k]) + IY, zi = f2i(in2[k]) + IZ;
-                xi = xi < 0 ? 0 : (xi > XS - 2 ? XS - 2 : xi);
-                yi = yi < 0 ? 0 : (yi > YS - 2 ? YS - 2 : yi);
-                zi = zi < 0 ? 0 : (zi > ZS - 2 ? ZS - 2 : zi);
-                noc_async_read(s_tab.get_noc_addr(uint32_t((zi * YS + yi) * XS + xi)), sp, BRICK);
-            }
+            };
+            const auto scatter_half = [&](uint32_t k0, uint32_t k1) {
+                for (uint32_t k = k0; k < k1; ++k) {
+                    const uint8_t f = flag[k];
+                    uint32_t* p = v0 + k;
+                    if (f == 0) {
+                        const uint32_t* b = stg_p + (k << 4);
+                        uint32_t b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+                        uint32_t b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7];
+                        *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
+                        *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7; p += 1024;
+                        b0 = b[8]; b1 = b[9]; b2 = b[10]; b3 = b[11];
+                        b4 = b[12]; b5 = b[13]; b6 = b[14]; b7 = b[15];
+                        *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
+                        *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7;
+                    } else if (f == 1) {
+                        const uint32_t* b = stg_p + (k << 4);
+                        const uint32_t sgn = 0x80000000u;
+                        uint32_t b0 = b[0], b1 = b[1] ^ sgn, b2 = b[2], b3 = b[3] ^ sgn;
+                        uint32_t b4 = b[4], b5 = b[5] ^ sgn, b6 = b[6], b7 = b[7] ^ sgn;
+                        *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
+                        *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7; p += 1024;
+                        b0 = b[8]; b1 = b[9] ^ sgn; b2 = b[10]; b3 = b[11] ^ sgn;
+                        b4 = b[12]; b5 = b[13] ^ sgn; b6 = b[14]; b7 = b[15] ^ sgn;
+                        *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
+                        *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7;
+                    } else {
+                        *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024;
+                        *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024;
+                        *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024;
+                        *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0;
+                    }
+                }
+            };
+            issue_gather(512, 768);
             noc_async_read_barrier();
             asm volatile("" ::: "memory");
-            uint32_t* v0 = reinterpret_cast<uint32_t*>(wr_v);
-            for (uint32_t k = 512; k < 1024; ++k) {
-                const uint8_t f = flag[k];
-                uint32_t* p = v0 + k;
-                if (f == 0) {
-                    const uint32_t* b = stg_p + (k << 4);
-                    uint32_t b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
-                    uint32_t b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7];
-                    *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
-                    *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7; p += 1024;
-                    b0 = b[8]; b1 = b[9]; b2 = b[10]; b3 = b[11];
-                    b4 = b[12]; b5 = b[13]; b6 = b[14]; b7 = b[15];
-                    *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
-                    *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7;
-                } else if (f == 1) {
-                    const uint32_t* b = stg_p + (k << 4);
-                    const uint32_t sgn = 0x80000000u;
-                    uint32_t b0 = b[0], b1 = b[1] ^ sgn, b2 = b[2], b3 = b[3] ^ sgn;
-                    uint32_t b4 = b[4], b5 = b[5] ^ sgn, b6 = b[6], b7 = b[7] ^ sgn;
-                    *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
-                    *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7; p += 1024;
-                    b0 = b[8]; b1 = b[9] ^ sgn; b2 = b[10]; b3 = b[11] ^ sgn;
-                    b4 = b[12]; b5 = b[13] ^ sgn; b6 = b[14]; b7 = b[15] ^ sgn;
-                    *p = b0; p += 1024; *p = b1; p += 1024; *p = b2; p += 1024; *p = b3; p += 1024;
-                    *p = b4; p += 1024; *p = b5; p += 1024; *p = b6; p += 1024; *p = b7;
-                } else {
-                    *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024;
-                    *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024;
-                    *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024;
-                    *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0;
-                }
-            }
+            issue_gather(768, 1024);
+            scatter_half(512, 768);
+            noc_async_read_barrier();
+            asm volatile("" ::: "memory");
+            scatter_half(768, 1024);
             asm volatile("" ::: "memory");
             *sem_done = seq;
+
+            if (T >= 2) {
+                const uint32_t t_mid = T >> 1;
+                for (uint32_t g = 0; g < NG; ++g) {
+                    ++seq;
+                    while (*sem_go != seq) {}
+                    asm volatile("" ::: "memory");
+                    const uint32_t ap = mbox[2];
+                    const uint32_t a0 = mbox[3];
+                    const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
+                    if (TL) {
+                        for (uint32_t t = t_mid; t < T; ++t) {
+                            noc_async_read_page(a0 + g * TL + t, s_img, ap + (2 * t + 1) * PAGE);
+                            noc_async_read_page(a0 + (NG + g) * TL + t, s_img, ap + (2 * t + 2) * PAGE);
+                        }
+                    } else {
+                        for (uint32_t j = 1 + 2 * t_mid; j < 2 * T + 1; ++j) {
+                            noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
+                        }
+                    }
+                    noc_async_read_barrier();
+                    asm volatile("" ::: "memory");
+                    *sem_done = seq;
+                }
+            }
 
             if (!T) {
                 const uint32_t u = o * NC + ch;
