@@ -130,7 +130,9 @@ int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const in
         double *rp_part = rows_out ? (row_off ? rows_out + row_off[i] : NULL) : NULL;
         for (int64_t o = 0; o < oi; o++, o_global++) {
             double *rp = rp_part ? rp_part + (o * nii + s0) * S : rp_seq;
-            for (int t = 0; t < n_img; t++) {
+            int64_t k_lim = k_row > k_d2 ? k_row : k_d2;
+            if (v_out != NULL) k_lim = n_img;
+            for (int t = 0; t < k_lim; t++) {
                 const uint32_t *p32 = u32 + (o_global * (size_t)n_img + (size_t)t) * sp2;
                 if (p32[sp2 - 1] != 0) return -1;
                 const int need_val = (v_out != NULL) || (dp != NULL && t < k_d2);
