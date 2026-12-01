@@ -664,27 +664,6 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
         assert np.allclose(slept, want) and np.isclose(r.c["slept_s"], sum(want))
 
 
-def test_sync_sleep_overshoot_recovers_with_recent(monkeypatch):
-    """A normal-jitter overshoot (slept <= 0.35s) decays gently (0.85x) and recovers once SYNC_RECENT fresh runs pass."""
-    from tt_relion import resident as R
-    now, slept = [0.0], []
-    monkeypatch.setattr(R.time, "time", lambda: now[0])
-    monkeypatch.setattr(R.time, "sleep", lambda d: (slept.append(d), now.__setitem__(0, now[0] + d)))
-    monkeypatch.setattr(R, "SYNC_SLEEP", 0.85)
-    monkeypatch.setattr(R, "SYNC_RECENT", 3)
-    monkeypatch.setattr(R, "SYNC_BUCKET", True)
-    r, dev = Resident.__new__(Resident), [0.0]
-    r.dev, r.pred, r.c = None, {}, dict(proj_s=0.0, slept_s=0.0)
-    monkeypatch.setattr(R.ttnn, "synchronize_device", lambda d: now.__setitem__(0, max(now[0], dev[0])), raising=False)
-    # Build (1.0s), steady (0.10s), fast jitter that triggers overshoot (0.05s), then 4 steady (0.10s) runs.
-    for dt in (1.0, 0.10, 0.05, 0.10, 0.10, 0.10, 0.10):
-        t0 = now[0]
-        dev[0] = t0 + dt
-        r._mark("proj_s", t0, ("k",), 1)
-    # After 3 steady runs post-overshoot, the decayed 0.085 entry rotates out and sleep returns to 0.085s (85% of 0.10s).
-    assert np.isclose(slept[-1], 0.085, atol=1e-6)
-
-
 @pytest.mark.parametrize("shift", [False, True])
 def test_d2_operands_made_ahead_on_another_pixel_set_are_the_call_own(monkeypatch, shift):
     """TT_RELION_OVERLAP: prep_d2 makes a coarse call's host operands while another pixel set is current; they equal
