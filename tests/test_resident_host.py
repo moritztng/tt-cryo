@@ -423,17 +423,24 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
                 lm, SP = shells
                 lane = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3))    # [O, T, 1024]
                 if g == 0:
-                    us = np.zeros((len(e), NG, T, 2 * SP), np.uint32)
-                for s in range(SP - 1):
-                    v = np.round(lane[:, :, lm.a[0] == s].sum(-1) * 2.0 ** 40).astype(np.uint64)
-                    us[:, g, :, 2 * s] = (v & 0xffffffff).astype(np.uint32)
-                    us[:, g, :, 2 * s + 1] = (v >> 32).astype(np.uint32)
+                    us = np.zeros((len(e), NG, T, SP if shell_f32 else 2 * SP), np.uint32)
+                if shell_f32:
+                    for s in range(SP - 3):
+                        us[:, g, :, s] = lane[:, :, lm.a[0] == s].sum(-1).astype(np.float32).view(np.uint32)
+                    tot = np.round(lane.sum(-1) * 2.0 ** 40).astype(np.uint64)
+                    us[:, g, :, -3] = (tot & 0xffffffff).astype(np.uint32)
+                    us[:, g, :, -2] = (tot >> 32).astype(np.uint32)
+                else:
+                    for s in range(SP - 1):
+                        v = np.round(lane[:, :, lm.a[0] == s].sum(-1) * 2.0 ** 40).astype(np.uint64)
+                        us[:, g, :, 2 * s] = (v & 0xffffffff).astype(np.uint32)
+                        us[:, g, :, 2 * s + 1] = (v >> 32).astype(np.uint32)
                 continue
             d2 = ((gr.transpose(1, 2, 0, 3)[:, :, None] - a) ** 2).sum((1, 3, 4))   # [O, T]
             units = np.round(d2 * 2.0 ** 40).astype(np.int64)
             u[:, g, 0:2 * T:2], u[:, g, 1:2 * T:2] = units & 0xffffffff, units >> 32
         programs.append((part.max() + 1, NG))
-        return T_(us.reshape(len(e) * NG * T, 2 * SP)) if shells is not None else T_(u.reshape(len(e), -1))
+        return T_(us.reshape(len(e) * NG * T, us.shape[-1])) if shells is not None else T_(u.reshape(len(e), -1))
     proj_rot.last_variant = 0
     T_ = T
     monkeypatch.setattr(rs, "proj_rot", proj_rot)
