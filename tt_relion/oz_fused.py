@@ -349,13 +349,78 @@ def _cand_unpack_host(o, cnt):
 
 
 def _cand_slice_out(OUT, nslots, cap_half, m):
-    """Return a tight slice of OUT [nslots, 2*cap_half] uint32 when m is well below cap_half."""
-    cols_need = ((2 * m + 15) // 16) * 16
-    if cols_need < 2 * cap_half and cols_need <= cap_half:
+    """Return a power-of-2 bucketed slice of OUT [nslots, 2*cap_half] uint32 when m is well below cap_half."""
+    raw = 2 * m
+    if raw >= cap_half:
+        return OUT
+    cols_need = 64
+    while cols_need < raw:
+        cols_need <<= 1
+    if cols_need <= cap_half:
         OUT_s = ttnn.slice(OUT, [0, 0], [nslots, cols_need])
         ttnn.deallocate(OUT)
         return OUT_s
     return OUT
+
+
+KMDIR = kernel_dir("row_min")
+
+
+def row_min_enqueue(D, cols, nb_max=8):
+    """Enqueue exact IEEE-754 float32 row minimum of D (fp32 TILE [RT*32, OT*32]) over [0, cols) without blocking.
+
+    Returns (OUT, RT, NB) where OUT is fp32 RM [RT * NB, 32] on device.
+    """
+    dev = D.device()
+    R, O = int(D.padded_shape[-2]), int(D.padded_shape[-1])
+    RT, OT = R // 32, O // 32
+    NB = min(OT, nb_max)
+    units = RT * NB
+    g = dev.compute_with_storage_grid_size()
+    _ncores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
+    OUT = ttnn.allocate_tensor_on_device(ttnn.Shape([units, 32]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
+                                         ttnn.DRAM_MEMORY_CONFIG)
+
+    def cb(i, dt, page, depth=1):
+        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
+        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
+
+    cbs = [cb(0, ttnn.float32, 4096, 2), cb(1, ttnn.float32, 128),
+           cb(2, ttnn.float32, 4096, 2), cb(3, ttnn.float32, 128)]
+    rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    first = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx in range(cr.start.x, cr.end.x + 1):
+                for cy in range(cr.start.y, cr.end.y + 1):
+                    nu_r = (per + 1) // 2
+                    nu_w = per - nu_r
+                    rt_r[cx][cy] = [first, nu_r]
+                    rt_w[cx][cy] = [first + nu_r, nu_w]
+                    first += per
+    assert first == units
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    ct_base = acc(D) + acc(OUT) + [OT, cols, NB]
+    cargs = [D.buffer_address(), OUT.buffer_address()]
+    kr = ttnn.KernelDescriptor(kernel_source=str(KMDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                               core_ranges=grid, compile_time_args=ct_base + [0], runtime_args=rt_r,
+                               common_runtime_args=cargs, config=ttnn.ReaderConfigDescriptor())
+    kw = ttnn.KernelDescriptor(kernel_source=str(KMDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                               core_ranges=grid, compile_time_args=ct_base + [2], runtime_args=rt_w,
+                               common_runtime_args=cargs, config=ttnn.WriterConfigDescriptor())
+    ttnn.generic_op([D, OUT], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+    return OUT, RT, NB
+
+
+def row_min_finish(items, dr):
+    """Read back enqueued row_min outputs [(OUT, RT, NB), ...] and return exact fp64 minima for rows `dr`."""
+    import numpy as np
+    rmin = None
+    for OUT, RT, NB in items:
+        arr = ttnn.to_torch(OUT).numpy().reshape(RT, NB, 32).min(axis=1).reshape(-1)[dr].astype(np.float64)
+        ttnn.deallocate(OUT)
+        rmin = arr if rmin is None else np.minimum(rmin, arr)
+    return rmin
 
 
 def _cand_finish(D, thr, rows, cols, OUT, CNT, nslots, cap_half, max_cap=1 << 17, sub=None):

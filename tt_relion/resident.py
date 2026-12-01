@@ -22,7 +22,7 @@ import torch
 import ttnn
 
 from .fast_ops import _INV_FACE, direct_operands_fast, direct_operands_rm_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast
-from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused
+from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
 _OZ_CAND_COMPACT = cand_compact
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
 
@@ -451,14 +451,20 @@ class Resident:
         self._sub("px_comb_s" if name == "B" else "pn_comb_s", ts)
         return hi, lo
 
-    def _candidates(self, kept, rmin, plt, window, dr, pn, N, rows):
+    def _candidates(self, kept, rmin, plt, window, dr, pn, N, rows, rmin_exact=False):
         """The samples within window of each particle's best, from the matrices kept on the chip (value = d2 / 2 +
-        orientation prior / 2). rmin [R]: each row's minimum as the chip reduced it, which is not exact (measured
-        bf16-class in the cell), so the chip window is wider by that much and the exact window is cut here."""
+        orientation prior / 2). rmin [R]: each row's minimum as the chip reduced it; when rmin_exact=False
+        (ttnn.min, bf16-class), the chip window is wider by 2^-6; when rmin_exact=True (exact IEEE fp32 row_min),
+        only a tiny fp64->fp32 rounding guard is needed."""
         ts = time.time()
         best = np.full(N, np.inf)
         np.minimum.at(best, pn, 2.0 * rmin + plt)
-        marg = 1.0 + float(np.abs(rmin[np.abs(rmin) < FARP / 2]).max()) * 2.0 ** -6
+        rmin_fin = np.abs(rmin[np.abs(rmin) < FARP / 2])
+        rmin_scale = float(rmin_fin.max()) if len(rmin_fin) else 0.0
+        if rmin_exact:
+            marg = 1e-3 + rmin_scale * 1e-5
+        else:
+            marg = 1.0 + rmin_scale * 2.0 ** -6
         thr = np.full(rows, -np.inf)
         thr[dr] = (best[pn] + window - plt) / 2 + marg
         thr_f = thr[dr].astype(np.float32)
@@ -908,6 +914,8 @@ class Resident:
         held = rkey is not None and rkey == self.ref_key
         ma, ma2 = (None, None) if held else (_amax(A0 if ops is None else M0, 0), _amax(A20, 0))
         t_rmin = None
+        rmin_items = []
+        rmin_exact = (os.environ.get("TT_RELION_RMIN_EXACT", "1") not in ("", "0")) and (self.dev is not None)
         rmin_onchip = int(os.environ.get("TT_RELION_RMIN_ONCHIP", "1") not in ("", "0"))
         for o0 in range(0, len(eul), omax):
             if held:
@@ -1055,17 +1063,20 @@ class Resident:
                 if prior is None:
                     np.multiply(ttnn.to_torch(D).numpy()[dr, :r["O"]], 2.0, out=out[:, oo:oo + r["O"]])     # the chip holds d2 / 2
                 else:                           # the row minima come back; the matrix waits for its window
-                    m = ttnn.min(D, dim=-1, keepdim=True)
-                    if rmin_onchip:
-                        if t_rmin is None:
-                            t_rmin = m
-                        else:
-                            m2 = ttnn.minimum(t_rmin, m)
-                            ttnn.deallocate(t_rmin); ttnn.deallocate(m)
-                            t_rmin = m2
+                    if rmin_exact:
+                        rmin_items.append(row_min_enqueue(D, r["O"]))
                     else:
-                        rmin.append(ttnn.to_torch(m).double().numpy().reshape(-1)[dr])
-                        ttnn.deallocate(m)
+                        m = ttnn.min(D, dim=-1, keepdim=True)
+                        if rmin_onchip:
+                            if t_rmin is None:
+                                t_rmin = m
+                            else:
+                                m2 = ttnn.minimum(t_rmin, m)
+                                ttnn.deallocate(t_rmin); ttnn.deallocate(m)
+                                t_rmin = m2
+                        else:
+                            rmin.append(ttnn.to_torch(m).double().numpy().reshape(-1)[dr])
+                            ttnn.deallocate(m)
                     kept.append((D, oo, r["O"]))
                     self._sub("rd_min_s", t0)
                 t0 = self._mark("read_s", t0)
@@ -1082,13 +1093,16 @@ class Resident:
                         if isinstance(v, ttnn.Tensor):
                             ttnn.deallocate(v)
         if prior is not None:
-            if t_rmin is not None:
+            if rmin_exact:
+                rmin_arr = row_min_finish(rmin_items, dr)
+                self._sub("rd_min_s", t0)
+            elif t_rmin is not None:
                 rmin_arr = ttnn.to_torch(t_rmin).double().numpy().reshape(-1)[dr]
                 ttnn.deallocate(t_rmin)
                 self._sub("rd_min_s", t0)
             else:
                 rmin_arr = np.min(rmin, 0)
-            out = self._candidates(kept, rmin_arr, plt, window, dr, pn, len(xr), rows)
+            out = self._candidates(kept, rmin_arr, plt, window, dr, pn, len(xr), rows, rmin_exact=rmin_exact)
             self._mark("read_s", t0)
         for t in (t_nxh, t_nxl):
             ttnn.deallocate(t)
