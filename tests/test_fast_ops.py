@@ -1,0 +1,94 @@
+"""Bit-exactness tests for tt_relion.fast_ops C kernels against the numpy references."""
+import numpy as np
+import pytest
+
+from tt_relion.fast_ops import direct_operands_fast, slot_to_dst_flat, unpack_shells_fast
+
+
+_r, _c = np.divmod(np.arange(1024).reshape(32, 32), 32)
+_FACE = ((_r // 16) * 2 + _c // 16) * 256 + (_r % 16) * 16 + _c % 16
+
+
+def _wide_ref(a):
+    n, NC, k, _ = a.shape
+    return a[..., _FACE].transpose(0, 1, 3, 2, 4).reshape(n, NC, 32, 32 * k)
+
+
+def _direct_operands_ref(xr, xi, w, NC):
+    g = np.sqrt(w.astype(np.float64))
+    z = np.zeros((3, len(xr), NC * 1024), np.float32)
+    z[:, :, :xr.shape[1]] = g, g * xr, g * xi
+    return _wide_ref(z.reshape(3, len(xr), NC, 1024).transpose(1, 2, 0, 3))
+
+
+def test_direct_operands_plain_bit_exact():
+    rng = np.random.default_rng(1)
+    for N, P in [(1, 17), (7, 1024), (16, 25933)]:
+        NC = (P + 1023) // 1024
+        xr = rng.standard_normal((N, P)).astype(np.float32)
+        xi = rng.standard_normal((N, P)).astype(np.float32)
+        w = np.abs(rng.standard_normal((N, P))).astype(np.float32)
+        w[:, ::11] = 0.0
+        ref = _direct_operands_ref(xr, xi, w, NC)
+        dst = slot_to_dst_flat(np.arange(P, dtype=np.int32))
+        got = direct_operands_fast(xr, xi, w, NC, dst)
+        assert got is not None
+        assert got.shape == ref.shape and got.dtype == np.float32
+        assert np.array_equal(got, ref)
+
+
+def test_direct_operands_lanes_bit_exact():
+    rng = np.random.default_rng(2)
+    N, P, NC = 12, 25933, 28
+    M = 25000
+    pix = rng.permutation(P)[:M].astype(np.int32)
+    slot = rng.permutation(NC * 1024)[:M].astype(np.int32)
+    xr = rng.standard_normal((N, P)).astype(np.float32)
+    xi = rng.standard_normal((N, P)).astype(np.float32)
+    w = np.abs(rng.standard_normal((N, P))).astype(np.float32)
+    w[:, ::7] = 0.0
+
+    def lay(a):
+        b = np.zeros((N, NC * 1024), a.dtype)
+        b[:, slot] = a[:, pix]
+        return b
+
+    ref = _direct_operands_ref(lay(xr), lay(xi), lay(w), NC)
+    dst = slot_to_dst_flat(slot)
+    got = direct_operands_fast(xr, xi, w, NC, dst, pix=pix)
+    assert got is not None
+    assert np.array_equal(got, ref)
+
+
+def test_unpack_shells_bit_exact_and_overflow():
+    rng = np.random.default_rng(3)
+    N = 10
+    on = rng.integers(5, 40, size=N, dtype=np.int64)
+    ni = rng.integers(2, 17, size=N, dtype=np.int64)
+    nt_max = 16
+    shells = 131
+    sp = -(-(shells + 1) // 8) * 8  # 136
+    O_tot = int(on.sum())
+    # uint64 values well below 2^52 so float64 conversion and sum are exact
+    u64 = rng.integers(0, 1 << 45, size=(O_tot, nt_max, sp), dtype=np.uint64)
+    u64[:, :, -1] = 0  # overflow flag word must be 0
+    u32 = u64.view(np.uint32).reshape(O_tot, nt_max, 2 * sp)
+
+    v_ref = u64.sum(-1) * (2.0 ** -40)
+    sh_ref = u64[:, :, :shells] * (2.0 ** -40)
+    rows_ref = np.concatenate([
+        si[:, :int(ni[i])].ravel()
+        for i, si in enumerate(np.split(sh_ref, np.cumsum(on)[:-1]))
+    ])
+
+    rows_out = np.empty(rows_ref.size, dtype=np.float64)
+    v_got = unpack_shells_fast(u32, on, ni, nt_max, sp, shells, rows_out=rows_out)
+    assert v_got is not None
+    assert np.array_equal(v_got, v_ref)
+    assert np.array_equal(rows_out, rows_ref)
+
+    # Overflow flag triggers AssertionError
+    u32_bad = u32.copy()
+    u32_bad[O_tot // 2, 1, -1] = 1
+    with pytest.raises(AssertionError):
+        unpack_shells_fast(u32_bad, on, ni, nt_max, sp, shells, rows_out=rows_out)
