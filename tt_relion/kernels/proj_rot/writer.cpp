@@ -20,7 +20,8 @@ void kernel_main() {
     constexpr auto o_args = TensorAccessorArgs<0>();
     constexpr auto m_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr auto tab_args = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
-    constexpr uint32_t base = tab_args.next_compile_time_args_offset();
+    constexpr auto img_args = TensorAccessorArgs<tab_args.next_compile_time_args_offset()>();
+    constexpr uint32_t base = img_args.next_compile_time_args_offset();
     constexpr uint32_t NC = get_compile_time_arg_val(base);
     constexpr uint32_t DIRECT = get_compile_time_arg_val(base + 1);
     constexpr uint32_t FOLD = get_compile_time_arg_val(base + 2);
@@ -59,7 +60,9 @@ void kernel_main() {
     }
     const uint32_t o0 = get_arg_val<uint32_t>(0);
     const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
+    const uint32_t NA = DIRECT ? 2 * T + 1 : 0;
     const uint32_t NG = DIRECT ? get_arg_val<uint32_t>(4) : 1;
+    const uint32_t TL = DIRECT ? get_arg_val<uint32_t>(6) : 0;
     const uint32_t n_runs = get_arg_val<uint32_t>(7);
     const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0), FOLD == 2 ? ROW : FOLD ? 256 * NG : PAGE);
 
@@ -232,6 +235,31 @@ void kernel_main() {
                     }
                     asm volatile("" ::: "memory");
                     *sem_done = seq;
+
+                    if (OB == 1 && DIRECT) {
+                        for (uint32_t g = 0; g < NG; ++g) {
+                            ++seq;
+                            while (*sem_go != seq) {}
+                            asm volatile("" ::: "memory");
+                            const uint32_t ap = mbox[0];
+                            const uint32_t a0 = mbox[1];
+                            const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
+                            if (TL) {
+                                const uint32_t half = T >> 1;
+                                for (uint32_t t = half; t < T; ++t) {
+                                    noc_async_read_page(a0 + g * TL + t, s_img, ap + (2 * t + 1) * PAGE);
+                                    noc_async_read_page(a0 + (NG + g) * TL + t, s_img, ap + (2 * t + 2) * PAGE);
+                                }
+                            } else {
+                                const uint32_t j0 = g ? 1 : 0;
+                                const uint32_t mid = j0 + ((NA - j0) >> 1);
+                                for (uint32_t j = mid; j < NA; ++j) noc_async_read_page(a0 + j, s_img, ap + j * PAGE);
+                            }
+                            noc_async_read_barrier();
+                            asm volatile("" ::: "memory");
+                            *sem_done = seq;
+                        }
+                    }
 
                     if (!T) {
                         const uint32_t u = (o_cur + b) * NC + ch;

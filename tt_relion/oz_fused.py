@@ -284,65 +284,73 @@ def oz_cut(X, ea, n, grp=2):
 KCDIR = kernel_dir("cand")
 
 
-def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
-    """Candidate compaction of d2 on chip. D fp32 TILE [R, O] (R, O multiples of 32), thr fp32 RM [R/32, 32] per-row
-    thresholds. Every element D[r, c] < thr[r] with r < rows, c < cols is emitted as (r * cols + c, value) exactly.
-    Returns (idx int64, val float32). A core over cap still counts everything, so an overflow reruns once with the
-    cap sized from the measured maximum (broad particles: 832 significant samples, runs/dc1); None only if that
-    would exceed max_cap (caller reads D back in full). sub(name, t0) -> now books the scan, the count readback and
-    the output readback apart (TT_RELION_SUBPHASE)."""
-    import time
+CAND_CAP_INIT = int(os.environ.get("TT_RELION_CAND_CAP_INIT", "512"))
 
-    import numpy as np
-    sub, ts = sub or (lambda name, t0: t0), time.time()
-    assert cap % 256 == 0  # flush offsets stay 2 KiB aligned and the last rounded write stays inside the row
+
+def _cand_enqueue(D, thr, rows, cols, cap):
+    """Enqueue dual-RISC-V candidate compaction of D on chip without blocking; returns (OUT, CNT, nslots, cap_half)."""
+    cap_half = max(256, cap // 2)
+    assert cap_half % 256 == 0
     dev = D.device()
     R, O = int(D.padded_shape[-2]), int(D.padded_shape[-1])
     RT, OT = R // 32, O // 32
     units = RT * OT
     g = dev.compute_with_storage_grid_size()
     ncores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
-    OUT = ttnn.allocate_tensor_on_device(ttnn.Shape([ncores, 2 * cap]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev,
+    nslots = 2 * ncores
+    OUT = ttnn.allocate_tensor_on_device(ttnn.Shape([nslots, 2 * cap_half]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
-    CNT = ttnn.allocate_tensor_on_device(ttnn.Shape([ncores, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev,
+    CNT = ttnn.allocate_tensor_on_device(ttnn.Shape([nslots, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
 
-    def cb(i, dt, page):
+    def cb(i, dt, page, depth=1):
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
-        return ttnn.CBDescriptor(total_size=page, core_ranges=grid, format_descriptors=[fmt])
+        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
 
-    cbs = [cb(0, ttnn.float32, 4096), cb(1, ttnn.float32, 128), cb(2, ttnn.uint32, 2048), cb(3, ttnn.uint32, 64)]
-    rt = ttnn.RuntimeArgs()
+    cbs = [cb(0, ttnn.float32, 4096, 2), cb(1, ttnn.float32, 128), cb(2, ttnn.uint32, 2048), cb(3, ttnn.uint32, 64),
+           cb(4, ttnn.float32, 4096, 2), cb(5, ttnn.float32, 128), cb(6, ttnn.uint32, 2048), cb(7, ttnn.uint32, 64)]
+    rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first = core = 0
     for group, per in ((cg1, w1), (cg2, w2)):
         for cr in group.ranges():
             for cx in range(cr.start.x, cr.end.x + 1):
                 for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [first, per, core]
+                    nu_r = (per + 1) // 2
+                    nu_w = per - nu_r
+                    rt_r[cx][cy] = [first, nu_r, 2 * core]
+                    rt_w[cx][cy] = [first + nu_r, nu_w, 2 * core + 1]
                     first += per
                     core += 1
     assert first == units and core == ncores
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    k = ttnn.KernelDescriptor(kernel_source=str(KCDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                              core_ranges=grid, compile_time_args=acc(D) + acc(thr) + acc(OUT) + acc(CNT) + [OT, cap, cols, rows],
-                              runtime_args=rt, common_runtime_args=[D.buffer_address(), thr.buffer_address(),
-                                                                    OUT.buffer_address(), CNT.buffer_address()],
-                              config=ttnn.ReaderConfigDescriptor())
-    ttnn.generic_op([D, thr, OUT, CNT], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
-    ts = sub("rd_scan_s", ts)
+    ct_base = acc(D) + acc(thr) + acc(OUT) + acc(CNT) + [OT, cap_half, cols, rows]
+    cargs = [D.buffer_address(), thr.buffer_address(), OUT.buffer_address(), CNT.buffer_address()]
+    kr = ttnn.KernelDescriptor(kernel_source=str(KCDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                               core_ranges=grid, compile_time_args=ct_base + [0], runtime_args=rt_r,
+                               common_runtime_args=cargs, config=ttnn.ReaderConfigDescriptor())
+    kw = ttnn.KernelDescriptor(kernel_source=str(KCDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                               core_ranges=grid, compile_time_args=ct_base + [4], runtime_args=rt_w,
+                               common_runtime_args=cargs, config=ttnn.WriterConfigDescriptor())
+    ttnn.generic_op([D, thr, OUT, CNT], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+    return OUT, CNT, nslots, cap_half
+
+
+def _cand_finish(D, thr, rows, cols, OUT, CNT, nslots, cap_half, max_cap=1 << 17, sub=None):
+    import time
+
+    import numpy as np
+    sub, ts = sub or (lambda name, t0: t0), time.time()
     cnt = ttnn.to_torch(CNT).numpy().astype(np.int64)[:, 0]
     ts = sub("rd_cnt_s", ts)
     m = int(cnt.max())
-    if m > cap:
-        need = int(cap)
+    if m > cap_half:
+        need = int(cap_half)
         while need < m:
             need <<= 1
         ttnn.deallocate(OUT); ttnn.deallocate(CNT)
-        # Power-of-2 bucket caps kernel compiles to a handful; if the padded compaction buffer
-        # would move at least as many bytes as reading D whole, return None to read D directly.
-        if need > max_cap or 2 * ncores * need >= rows * cols:
+        if need > max_cap or 2 * nslots * need >= rows * cols:
             return None
-        return cand_compact(D, thr, rows, cols, need, max_cap, sub)
+        return cand_compact(D, thr, rows, cols, 2 * need, max_cap, sub)
     ttnn.deallocate(CNT)
     if m == 0:
         ttnn.deallocate(OUT)
@@ -356,3 +364,32 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
     val = np.concatenate([of[j, 1:2 * cnt[j]:2] for j in nz])
     sub("rd_out_s", ts)
     return idx, val
+
+
+def cand_compact(D, thr, rows, cols, cap=None, max_cap=1 << 17, sub=None):
+    """Candidate compaction of d2 on chip (dual-RISC-V). D fp32 TILE [R, O] (R, O multiples of 32), thr fp32 RM
+    [R/32, 32] per-row thresholds. Every element D[r, c] < thr[r] with r < rows, c < cols is emitted as
+    (r * cols + c, value) exactly. Returns (idx int64, val float32), or None if overflow exceeds dense cost."""
+    import time
+    if cap is None:
+        cap = CAND_CAP_INIT
+    sub, ts = sub or (lambda name, t0: t0), time.time()
+    OUT, CNT, nslots, cap_half = _cand_enqueue(D, thr, rows, cols, cap)
+    sub("rd_scan_s", ts)
+    return _cand_finish(D, thr, rows, cols, OUT, CNT, nslots, cap_half, max_cap, sub)
+
+
+def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None):
+    """Enqueue dual-RISC-V cand_compact for all (D, o0, O) chunks back-to-back, then read back."""
+    import time
+    if cap is None:
+        cap = CAND_CAP_INIT
+    sub, ts = sub or (lambda name, t0: t0), time.time()
+    inflight = []
+    for D, o0, O in chunks:
+        inflight.append((D, o0, O, *_cand_enqueue(D, thr, rows, O, cap)))
+    sub("rd_scan_s", ts)
+    out = []
+    for D, o0, O, OUT, CNT, nslots, cap_half in inflight:
+        out.append((D, o0, O, _cand_finish(D, thr, rows, O, OUT, CNT, nslots, cap_half, max_cap, sub)))
+    return out
