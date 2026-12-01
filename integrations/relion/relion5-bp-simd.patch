@@ -1,0 +1,164 @@
+RELION 5 (relion5-bp-simd, rlx-late2): AVX2/AVX-512 (no-FMA, bit-exact) back-projection and ZRows micro-optimizations.
+
+Applies on top of relion5-sums-z + relion5-splat-sse:
+- Compiles CpuKernels BP.h and ZRows (helper.h) for AVX-512 when TT_BP_AVX512 is defined, else AVX2 (no FMA).
+- Precomputes xmax per row once per particle in backprojectRef3D instead of scalar sqrt() per (orientation, row).
+- Skips redundant Fweight/real/imag memset in backprojectRef3D when sumsThroughZ() overwrites [0, xmax).
+- Eliminates redundant zero-init passes in ZRows::orientation and ZRows::row on the first live group.
+
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -8,6 +8,14 @@
+ #include "src/acc/acc_backprojector.h"
+ #include "src/acc/cpu/cpu_kernels/helper.h"
+ 
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC push_options
++#ifdef TT_BP_AVX512
++#pragma GCC target("avx512f,avx512vl")
++#else
++#pragma GCC target("avx2")
++#endif
++#endif
+ namespace CpuKernels
+ {
+ template < bool CTF_PREMULTIPLIED >
+@@ -568,6 +576,12 @@ void backprojectRef3D(
+ 	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
+ 	const size_t img_xy = (size_t)img_x * (size_t)img_y;
+ 	std::vector<XFLOAT> acc;
++	int xmax_y[img_y];
++	for (int iy = 0; iy < img_y; iy++) {
++		int y = iy > img_y_half ? iy - img_y : iy;
++		xmax_y[iy] = sqrt((XFLOAT)(img_y_half_2 - y * y));
++	}
++	const bool use_z = CpuKernels::sumsThroughZ();
+ 
+ 	for (unsigned long img=0; img<imageCount; img++) {
+ 		if (!live_image[img])
+@@ -578,7 +592,7 @@ void backprojectRef3D(
+ 
+ 		AccOrientRows::Row *row = shared ? shared->row(s_eulers, img_x, img_y) : NULL;
+ 		if (row) acc.assign(3 * img_xy, (XFLOAT) 0.0);
+-		if (CpuKernels::sumsThroughZ()) zrows.orientation(g_weights + img * trans_num, significant_weight, (XFLOAT) 1.0);
++		if (use_z) zrows.orientation(g_weights + img * trans_num, significant_weight, (XFLOAT) 1.0);
+ 		size_t pixel = 0;
+ 		for(int iy = 0; iy < img_y; iy++) {
+ 			int y = iy;
+@@ -586,14 +600,9 @@ void backprojectRef3D(
+ 				y = iy - img_y;
+ 			}
+ 
+-			int y2 = y * y;
+-			int xmax = sqrt((XFLOAT)(img_y_half_2 - y2));  // minimize locking if possible
++			int xmax = xmax_y[iy];
+ 
+-			memset(Fweight,0,sizeof(XFLOAT)*img_x);
+-			memset(real,   0,sizeof(XFLOAT)*img_x);
+-			memset(imag,   0,sizeof(XFLOAT)*img_x);
+-
+-			if (CpuKernels::sumsThroughZ()) {
++			if (use_z) {
+ 				alignas(MEM_ALIGN) XFLOAT zr[img_x], zi[img_x];
+ 				zrows.row(y, 0, xmax, zr, zi);
+ 				const XFLOAT sw = zrows.sw;
+@@ -612,6 +621,10 @@ void backprojectRef3D(
+ 				}
+ 			}
+ 			else
++			{
++			memset(Fweight,0,sizeof(XFLOAT)*img_x);
++			memset(real,   0,sizeof(XFLOAT)*img_x);
++			memset(imag,   0,sizeof(XFLOAT)*img_x);
+ 			for (unsigned long itrans = 0; itrans < trans_num; itrans++)
+ 			{
+ 				XFLOAT weight = g_weights[img * trans_num + itrans];
+@@ -661,6 +674,7 @@ void backprojectRef3D(
+ 					imag[x] += shifted_imag * my_weight;
+ 				}
+ 			}
++			}
+ 
+ 			if (row)
+ 			{
+@@ -1373,3 +1387,6 @@ void backproject2D_SGD(
+ 
+ 
+ } // namespace
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC pop_options
++#endif
+--- a/src/acc/cpu/cpu_kernels/helper.h
++++ b/src/acc/cpu/cpu_kernels/helper.h
+@@ -634,6 +634,14 @@ inline bool sumsThroughZ()
+ 	return on;
+ }
+ 
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC push_options
++#ifdef TT_BP_AVX512
++#pragma GCC target("avx512f,avx512vl")
++#else
++#pragma GCC target("avx2")
++#endif
++#endif
+ struct ZRows
+ {
+ 	int n, ny, groups;
+@@ -671,29 +679,51 @@ struct ZRows
+ 			const int g = gid[t];
+ 			XFLOAT *r = &gr[(size_t)g * n], *i = &gi[(size_t)g * n];
+ 			const XFLOAT *c = cos_x + t * n, *s = sin_x + t * n;
+-			if (!seen[g]) { seen[g] = 1; live.push_back(g); memset(r, 0, sizeof(XFLOAT) * n); memset(i, 0, sizeof(XFLOAT) * n); }
++			if (!seen[g]) {
++				seen[g] = 1; live.push_back(g);
+ #if _OPENMP >= 201307	// For OpenMP 4.0 and later
+-			#pragma omp simd
++				#pragma omp simd
+ #endif
+-			for (int x = 0; x < n; x++) { r[x] += weight * c[x]; i[x] += weight * s[x]; }
++				for (int x = 0; x < n; x++) { r[x] = weight * c[x]; i[x] = weight * s[x]; }
++			} else {
++#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++				#pragma omp simd
++#endif
++				for (int x = 0; x < n; x++) { r[x] += weight * c[x]; i[x] += weight * s[x]; }
++			}
+ 		}
+ 	}
+ 	// Z of image row y for x in [x0, x1)
+ 	void row(int y, int x0, int x1, XFLOAT *zr, XFLOAT *zi) const
+ 	{
+-		for (int x = x0; x < x1; x++) zr[x] = zi[x] = (XFLOAT) 0.0;
++		if (live.empty()) {
++			for (int x = x0; x < x1; x++) zr[x] = zi[x] = (XFLOAT) 0.0;
++			return;
++		}
+ 		const int ay = y < 0 ? -y : y;
+-		for (size_t k = 0; k < live.size(); k++)
++		{
++			const size_t t = rep[live[0]];
++			const XFLOAT cy = cos_y[t * ny + ay], sy = y < 0 ? -sin_y[t * ny + ay] : sin_y[t * ny + ay];
++			const XFLOAT *r = &gr[(size_t)live[0] * n], *i = &gi[(size_t)live[0] * n];
++#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++			#pragma omp simd
++#endif
++			for (int x = x0; x < x1; x++) { zr[x] = r[x] * cy - i[x] * sy; zi[x] = i[x] * cy + r[x] * sy; }
++		}
++		for (size_t k = 1; k < live.size(); k++)
+ 		{
+ 			const size_t t = rep[live[k]];
+ 			const XFLOAT cy = cos_y[t * ny + ay], sy = y < 0 ? -sin_y[t * ny + ay] : sin_y[t * ny + ay];
+ 			const XFLOAT *r = &gr[(size_t)live[k] * n], *i = &gi[(size_t)live[k] * n];
+ #if _OPENMP >= 201307	// For OpenMP 4.0 and later
+ 			#pragma omp simd
+ #endif
+ 			for (int x = x0; x < x1; x++) { zr[x] += r[x] * cy - i[x] * sy; zi[x] += i[x] * cy + r[x] * sy; }
+ 		}
+ 	}
+ };
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
++#pragma GCC pop_options
++#endif
+ 
+ } // end of namespace CpuKernels
