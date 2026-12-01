@@ -8,22 +8,133 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 
 --- a/src/acc/cpu/cpu_kernels/BP.h
 +++ b/src/acc/cpu/cpu_kernels/BP.h
-@@ -8,6 +8,14 @@
+@@ -8,6 +8,125 @@
  #include "src/acc/acc_backprojector.h"
  #include "src/acc/cpu/cpu_kernels/helper.h"
  
 +#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
 +#pragma GCC push_options
 +#ifdef TT_BP_AVX512
++#include <immintrin.h>
 +#pragma GCC target("avx512f,avx512vl")
 +#else
 +#pragma GCC target("avx2")
 +#endif
 +#endif
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
++#pragma GCC push_options
++#pragma GCC target("avx512f,avx512vl")
++#pragma GCC optimize("fp-contract=off")
++static __attribute__((noinline)) void tt_bp_zrow_splat_avx512(
++	const CpuKernels::ZRows &zrows, const XFLOAT *s_eulers,
++	int img_x, int img_y, int img_y_half, const int *xmax_y,
++	const XFLOAT *inv_tab, const XFLOAT *g_ctfs,
++	const XFLOAT *g_img_real, const XFLOAT *g_img_imag,
++	int max_r2_vol, XFLOAT padding_factor,
++	AccSplatLog::Lists *defer, AccBackprojector *bp_defer)
++{
++	static_assert(AccSplatLog::SLAB == 8, "AccSplatLog::SLAB must be 8");
++	const size_t nlive = zrows.live.size();
++	if (!nlive) return;
++	const __m512 v_idx0 = _mm512_setr_ps(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
++	const __m512 v_zero = _mm512_setzero_ps();
++	const __m512i v_sgn = _mm512_set1_epi32((int)0x80000000u);
++	const __m512 v_pf = _mm512_set1_ps(padding_factor);
++	const __m512 v_maxr2 = _mm512_set1_ps((XFLOAT)max_r2_vol);
++	const __m512i v_initz = _mm512_set1_epi32(defer->init_z);
++	const __m512 v_sw = _mm512_set1_ps(zrows.sw);
++	const __m512 v_s0 = _mm512_set1_ps(s_eulers[0]);
++	const __m512 v_s3 = _mm512_set1_ps(s_eulers[3]);
++	const __m512 v_s6 = _mm512_set1_ps(s_eulers[6]);
++	const int nx = zrows.n, ny = zrows.ny;
++	const XFLOAT *gr0 = &zrows.gr[(size_t)zrows.live[0] * nx];
++	const XFLOAT *gi0 = &zrows.gi[(size_t)zrows.live[0] * nx];
++	const size_t t0 = zrows.rep[zrows.live[0]];
++	const XFLOAT *cy0_tab = zrows.cos_y + t0 * ny;
++	const XFLOAT *sy0_tab = zrows.sin_y + t0 * ny;
++	size_t pixel = 0;
++	for (int iy = 0; iy < img_y; iy++) {
++		const int y = iy > img_y_half ? iy - img_y : iy;
++		const int xmax = xmax_y[iy];
++		if (xmax <= 0) { pixel += (size_t)img_x; continue; }
++		const int ay = y < 0 ? -y : y;
++		const __m512 v_s1y = _mm512_set1_ps(s_eulers[1] * y);
++		const __m512 v_s4y = _mm512_set1_ps(s_eulers[4] * y);
++		const __m512 v_s7y = _mm512_set1_ps(s_eulers[7] * y);
++		const __m512 v_cy0 = _mm512_set1_ps(cy0_tab[ay]);
++		const __m512 v_sy0 = _mm512_set1_ps(y < 0 ? -sy0_tab[ay] : sy0_tab[ay]);
++		AccSplatLog::List *sl = defer->slab.data();
++		size_t row_added = 0;
++		for (int x = 0; x < xmax; x += 16) {
++			const int rem = xmax - x;
++			const __mmask16 km = rem >= 16 ? (uint16_t)0xFFFF : (uint16_t)((1u << rem) - 1u);
++			__m512 vx = _mm512_add_ps(_mm512_set1_ps((XFLOAT)x), v_idx0);
++			__m512 vxp = _mm512_mul_ps(_mm512_add_ps(_mm512_mul_ps(v_s0, vx), v_s1y), v_pf);
++			__m512 vyp = _mm512_mul_ps(_mm512_add_ps(_mm512_mul_ps(v_s3, vx), v_s4y), v_pf);
++			__m512 vzp = _mm512_mul_ps(_mm512_add_ps(_mm512_mul_ps(v_s6, vx), v_s7y), v_pf);
++			__m512 vr2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(vxp, vxp), _mm512_mul_ps(vyp, vyp)), _mm512_mul_ps(vzp, vzp));
++			__mmask16 in_sphere = _mm512_kand(km, _mm512_cmp_ps_mask(vr2, v_maxr2, _CMP_LE_OQ));
++			if (!in_sphere) continue;
++			__m512 vinv = _mm512_maskz_loadu_ps(km, inv_tab + pixel + x);
++			__m512 vctf = _mm512_maskz_loadu_ps(km, g_ctfs + pixel + x);
++			__m512 vfw = _mm512_mul_ps(_mm512_mul_ps(v_sw, vinv), vctf);
++			__mmask16 live = _mm512_kand(in_sphere, _mm512_cmp_ps_mask(vfw, v_zero, _CMP_GT_OQ));
++			if (!live) continue;
++			__m512 vr = _mm512_maskz_loadu_ps(km, gr0 + x);
++			__m512 vi = _mm512_maskz_loadu_ps(km, gi0 + x);
++			__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr, v_cy0), _mm512_mul_ps(vi, v_sy0));
++			__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi, v_cy0), _mm512_mul_ps(vr, v_sy0));
++			for (size_t k = 1; k < nlive; k++) {
++				const size_t tk = zrows.rep[zrows.live[k]];
++				const __m512 v_cyk = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++				const __m512 v_syk = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++				__m512 vrk = _mm512_maskz_loadu_ps(km, &zrows.gr[(size_t)zrows.live[k] * nx] + x);
++				__m512 vik = _mm512_maskz_loadu_ps(km, &zrows.gi[(size_t)zrows.live[k] * nx] + x);
++				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk), _mm512_mul_ps(vik, v_syk)));
++				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk), _mm512_mul_ps(vrk, v_syk)));
++			}
++			__m512 vir = _mm512_maskz_loadu_ps(km, g_img_real + pixel + x);
++			__m512 vii = _mm512_maskz_loadu_ps(km, g_img_imag + pixel + x);
++			__m512 vreal = _mm512_mul_ps(_mm512_sub_ps(_mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii)), vinv);
++			__m512 vimag = _mm512_mul_ps(_mm512_add_ps(_mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir)), vinv);
++			__mmask16 neg = _mm512_cmp_ps_mask(vxp, v_zero, _CMP_LT_OQ);
++			vxp = _mm512_castsi512_ps(_mm512_mask_xor_epi32(_mm512_castps_si512(vxp), neg, _mm512_castps_si512(vxp), v_sgn));
++			vyp = _mm512_castsi512_ps(_mm512_mask_xor_epi32(_mm512_castps_si512(vyp), neg, _mm512_castps_si512(vyp), v_sgn));
++			vzp = _mm512_castsi512_ps(_mm512_mask_xor_epi32(_mm512_castps_si512(vzp), neg, _mm512_castps_si512(vzp), v_sgn));
++			vimag = _mm512_castsi512_ps(_mm512_mask_xor_epi32(_mm512_castps_si512(vimag), neg, _mm512_castps_si512(vimag), v_sgn));
++			__m512i vsi = _mm512_srai_epi32(_mm512_sub_epi32(_mm512_cvttps_epi32(_mm512_floor_ps(vzp)), v_initz), 3);
++			alignas(64) XFLOAT axp[16], ayp[16], azp[16], are[16], aim[16], afw[16];
++			alignas(64) int32_t asi[16];
++			_mm512_store_ps(axp, vxp); _mm512_store_ps(ayp, vyp); _mm512_store_ps(azp, vzp);
++			_mm512_store_ps(are, vreal); _mm512_store_ps(aim, vimag); _mm512_store_ps(afw, vfw);
++			_mm512_store_si512(asi, vsi);
++			if (live == (uint16_t)0xFFFF) {
++				for (int k = 0; k < 16; k++)
++					sl[asi[k]].push_back({axp[k], ayp[k], azp[k], are[k], aim[k], afw[k]});
++				row_added += 16;
++			} else {
++				uint32_t m = live;
++				while (m) {
++					int k = __builtin_ctz(m); m &= m - 1;
++					sl[asi[k]].push_back({axp[k], ayp[k], azp[k], are[k], aim[k], afw[k]});
++				}
++				row_added += (size_t)__builtin_popcount((uint32_t)live);
++			}
++		}
++		defer->n += row_added;
++		if (bp_defer && defer->n >= (1u << 16)) {
++			bp_defer->splatGive(*defer);
++			bp_defer->splatTake(*defer);
++		}
++		pixel += (size_t)img_x;
++	}
++}
++#pragma GCC pop_options
++#endif
  namespace CpuKernels
  {
  template < bool CTF_PREMULTIPLIED >
-@@ -568,6 +576,12 @@ void backprojectRef3D(
+@@ -568,6 +687,27 @@ void backprojectRef3D(
  	alignas(MEM_ALIGN) XFLOAT real[img_x], imag[img_x], Fweight[img_x];
  	const size_t img_xy = (size_t)img_x * (size_t)img_y;
  	std::vector<XFLOAT> acc;
@@ -33,15 +144,36 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +		xmax_y[iy] = sqrt((XFLOAT)(img_y_half_2 - y * y));
 +	}
 +	const bool use_z = CpuKernels::sumsThroughZ();
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
++	std::vector<XFLOAT> inv_tab;
++	if (use_z && defer) {
++		inv_tab.resize(img_xy);
++		for (int iy = 0; iy < img_y; iy++) {
++			const size_t pix = (size_t)iy * img_x;
++			const int xm = xmax_y[iy];
++			if (CTF_PREMULTIPLIED) {
++				for (int x = 0; x < xm; x++) inv_tab[pix + x] = weight_norm_inverse * g_Minvsigma2s[pix + x];
++			} else {
++				for (int x = 0; x < xm; x++) inv_tab[pix + x] = weight_norm_inverse * g_ctfs[pix + x] * g_Minvsigma2s[pix + x];
++			}
++		}
++	}
++#endif
  
  	for (unsigned long img=0; img<imageCount; img++) {
  		if (!live_image[img])
-@@ -578,7 +592,7 @@ void backprojectRef3D(
+@@ -578,7 +718,13 @@ void backprojectRef3D(
  
  		AccOrientRows::Row *row = shared ? shared->row(s_eulers, img_x, img_y) : NULL;
  		if (row) acc.assign(3 * img_xy, (XFLOAT) 0.0);
 -		if (CpuKernels::sumsThroughZ()) zrows.orientation(g_weights + img * trans_num, significant_weight, (XFLOAT) 1.0);
 +		if (use_z) zrows.orientation(g_weights + img * trans_num, significant_weight, (XFLOAT) 1.0);
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
++		if (use_z && !row && defer) {
++			tt_bp_zrow_splat_avx512(zrows, s_eulers, img_x, img_y, img_y_half, xmax_y, inv_tab.data(), g_ctfs, g_img_real, g_img_imag, max_r2_vol, padding_factor, defer, bp_defer);
++			continue;
++		}
++#endif
  		size_t pixel = 0;
  		for(int iy = 0; iy < img_y; iy++) {
  			int y = iy;
