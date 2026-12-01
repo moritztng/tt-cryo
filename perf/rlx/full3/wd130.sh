@@ -10,13 +10,13 @@
 # An arm's K=V list may hold TREE=src.<sha>: the arm then runs that tree's tt_relion and run.sh (same RELION build),
 # and MEM=<GB>: the arm is skipped when less host memory is available at its start.
 # usage: START=<epoch> END=<epoch> T=src.<sha> [ARMS="tag:it:j:cap[:K=V...] ..."] ./wd130.sh     Lines: runs/full3.status.
-R=$HOME/rlx-full2; E=$HOME/rlx-e2e; S=$R/runs/full3.status; PY=$HOME/fleet/env/bin/python
+R=$HOME/rlx-full2; E=$HOME/rlx-e2e; S=${S:-$R/runs/full3.status}; PY=$HOME/fleet/env/bin/python
 : ${START:?} ${END:?}; T=${T:?tree dir under ~/rlx-full2}; K=4
 LD=/tmp/tt-bio-device-leases; H=$(hostname)
 say() { echo "$(date -u +%FT%TZ) d130 $* load1 $(cut -d' ' -f1 /proc/loadavg)" >> $S; }
 avail() { awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo; }
 opened() { for x in $(seq 0 31); do [ -n "$(cat /proc/driver/tenstorrent/$x/pids 2>/dev/null)" ] && echo -n "node$x "; flock -n $LD/$H-card$x.json true 2>/dev/null || echo -n "lease$x "; done; }
-close() { $PY $R/$T/perf/rlx/full3/winclose.py rlx-full3 "$1"; }
+close() { $PY $R/$T/perf/rlx/full3/winclose.py ${SLUG:-rlx-full3} "$1"; }
 stop() { [ -e $HOME/fleet/HANDBACK ] || [ -e $R/STOP ]; }
 while [ $(date +%s) -lt $START ]; do stop && { say "called off before the window"; close "called off"; exit 0; }; sleep 5; done
 # relion-x (wide + lsum's splat levers) only if its it026 arm fx1 read 0 changed pose rows against fa5; else the job's build
@@ -41,16 +41,16 @@ cd $E/full || exit 2
 arm() {     # arm <tag> <iteration before> <--j> <cap s> [K=V ...]
   local tag=$1 it=$2 j=$3 cap=$4; shift 4
   local o=$R/runs/$tag n=$(printf %03d $((10#$it + 1))) rem=$(( END - 90 - $(date +%s) ))
-  local tr=$T mem=0 kv; for kv in "$@"; do [ "${kv%%=*}" = TREE ] && tr=${kv#TREE=}; [ "${kv%%=*}" = MEM ] && mem=${kv#MEM=}; done      # TREE=src.<sha>: this arm runs another tree's code
+  local tr=$T mem=0 pool=${POOL:-12} kv; for kv in "$@"; do [ "${kv%%=*}" = TREE ] && tr=${kv#TREE=}; [ "${kv%%=*}" = MEM ] && mem=${kv#MEM=}; [ "${kv%%=*}" = POOL ] && pool=${kv#POOL=}; done      # TREE=src.<sha>: this arm runs another tree's code
   stop && { say "$tag: STOP or HANDBACK"; return 1; }
   [ -e $o ] && { say "$tag: exists, skipped"; return 0; }
   [ $rem -lt $cap ] && { say "$tag skipped: ${rem}s left, needs $cap"; return 0; }
   [ $(avail) -lt $mem ] && { say "$tag skipped: MemAvailable $(avail) GB, needs $mem"; return 0; }      # MEM=<GB>: skip rather than meet the 40 GB guard mid-arm
   t=0; while [ -n "$(opened)" ]; do t=$((t + 2)); [ $t -gt 90 ] && { say "$tag: chips not closed: $(opened)"; return 1; }; sleep 2; done
   mkdir -p $o
-  say "$tag start it$n --j $j [$*] MemAvailable $(avail) GB"
+  say "$tag start it$n --j $j --pool $pool [$*] MemAvailable $(avail) GB"
   env "$@" PYTHONPATH=$R/$tr:$HOME/fleet/env/lib/python3.10/site-packages TT_RELION_PROFILE_FILE=$o/prof setsid timeout -k 30 -s INT $cap $R/$tr/perf/rlx/run.sh $o 9 $j \
-    --continue $R/runs/full5/run_it${it}_optimiser.star --dont_combine_weights_via_disc --pool 12 --o $o/run &
+    --continue $R/runs/full5/run_it${it}_optimiser.star --dont_combine_weights_via_disc --pool $pool --o $o/run &
   local p=$!
   ( while kill -0 $p 2>/dev/null; do
       if [ ${tag:0:1} != f ] && [ -e $o/run_it${n}_data.star ]; then sleep 4; kill -INT -- -$p 2>/dev/null; break; fi

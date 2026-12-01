@@ -5,7 +5,7 @@
 # arm.sh, no chip opened). An existing build is kept; BUILD_ONLY=1 stops after the build (6 niced jobs), the it001
 # check takes every core for a minute and belongs outside other rows' windows.
 # usage: T=src.<sha> [B=xk] [POOL_EVEN=1] [READ_THREADS=0] [BUILD_ONLY=1] ./prejob.sh        lines: runs/full3.status
-F=$HOME/rlx-full2; S=$F/runs/full3.status; PY=$HOME/fleet/env/bin/python; T=${T:?}; B=${B:-xk}; R=$F/runs
+F=$HOME/rlx-full2; S=${S:-$F/runs/full3.status}; PY=$HOME/fleet/env/bin/python; T=${T:?}; B=${B:-xk}; R=$F/runs
 say() { echo "$(date -u +%FT%TZ) prejob $*" >> $S; }
 [ -x $F/relion-$B/build/bin/relion_refine_mpi ] || {
 say "build $B start tree $T SUMS_SHARED REF_CACHE SUMS_Z SPLAT_SLAB SPLAT_SSE PEER_MEMORY POOL_EVEN=${POOL_EVEN:-0} READ_THREADS=${READ_THREADS:-1} + sums-chip + cc-coarse + cc-ref + ref-pruned + iter-clock"

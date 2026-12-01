@@ -42,10 +42,10 @@ cd $E/full || exit 2
 if [ -n "${FROM:-}" ]; then args="--continue $FROM"
 else args="--i full.star --ref emd_2660.map --ini_high 60 --firstiter_cc --auto_refine --split_random_halves --particle_diameter 360 --ctf --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --norm --scale --pad 2 --sym C1 --low_resol_join_halves 40 --random_seed 0"; fi
 mkdir -p $o
-say "full job $(basename $o): $T $(cat $R/$T/SHA 2>/dev/null) $B, 32 chips x$K per rank, ranks $NR --j $J, pool 12 batch 32 rows 1024 cand 40 digits 13 table turns $TT_RELION_TABLE_TURNS, prep 1 oz_zig 1 sync_sleep 0.85 kcache 1 stage 1 own_form 1500, direct fold on proj_ahead $TT_RELION_PROJ_AHEAD, extra [${EXTRA:-}], no preread, hugetlb, profile on, from ${FROM:-start}, MemAvailable $(avail) GB, psm $(ls /dev/shm | grep -c '^psm_')"
+say "full job $(basename $o): $T $(cat $R/$T/SHA 2>/dev/null) $B, 32 chips x$K per rank, ranks $NR --j $J, pool ${POOL:-12} batch 32 rows 1024 cand 40 digits 13 table turns $TT_RELION_TABLE_TURNS, prep 1 oz_zig 1 sync_sleep 0.85 kcache 1 stage 1 own_form 1500, direct fold on proj_ahead $TT_RELION_PROJ_AHEAD, extra [${EXTRA:-}], no preread, hugetlb, profile on, from ${FROM:-start}, MemAvailable $(avail) GB, psm $(ls /dev/shm | grep -c '^psm_')"
 echo 800 > /proc/self/oom_score_adj
 GLIBC_TUNABLES=glibc.malloc.hugetlb=1 setsid timeout -k 60 -s INT $(( END - 120 - $(date +%s) )) $R/$T/perf/rlx/run.sh $o $NR $J \
-  $args --dont_combine_weights_via_disc --pool 12 --o $o/run &
+  $args --dont_combine_weights_via_disc --pool ${POOL:-12} --o $o/run &
 p=$!
 ( echo -e "t\tavail_gb\tload1\tpid\trss_gb\tcomm" > $o/rss.tsv
   while kill -0 $p 2>/dev/null; do
