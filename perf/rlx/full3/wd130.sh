@@ -20,10 +20,12 @@ close() { $PY $R/$T/perf/rlx/full3/winclose.py ${SLUG:-rlx-full3} "$1"; }
 stop() { [ -e $HOME/fleet/HANDBACK ] || [ -e $R/STOP ]; }
 while [ $(date +%s) -lt $START ]; do stop && { say "called off before the window"; close "called off"; exit 0; }; sleep 5; done
 # relion-x (wide + lsum's splat levers) only if its it026 arm fx1 read 0 changed pose rows against fa5; else the job's build
-B=relion-w
-[ "$(grep -A4 '^cmp fa5 fx1' $R/runs/full2.status | grep -c 'Angle.* differ 0 ')" = 3 ] && B=relion-x
-# relion-xc = relion-x + lsum's sums-chip (batched chip wavg behind TT_RELION_WAVG, off unless an arm sets it; lc0 read 0 pose rows)
-[ $B = relion-x ] && [ -x $R/relion-xc/build/bin/relion_refine_mpi ] && B=relion-xc
+if [ -z "${B:-}" ]; then
+  B=relion-w
+  [ "$(grep -A4 '^cmp fa5 fx1' $R/runs/full2.status | grep -c 'Angle.* differ 0 ')" = 3 ] && B=relion-x
+  # relion-xc = relion-x + lsum's sums-chip (batched chip wavg behind TT_RELION_WAVG, off unless an arm sets it; lc0 read 0 pose rows)
+  [ $B = relion-x ] && [ -x $R/relion-xc/build/bin/relion_refine_mpi ] && B=relion-xc
+fi
 [ -x $R/$B/build/bin/relion_refine_mpi ] && [ -d $R/$T/tt_relion ] || { say "no build $B or tree $T"; close "no build"; exit 2; }
 t=0; while [ -n "$(opened)" ]; do t=$((t + 10)); [ $t -gt 600 ] && { say "REFUSED, still taken 10 min into the window: $(opened)"; close "refused, chips taken"; exit 3; }; sleep 10; done
 timeout 600 tt-smi -glx_reset > $R/runs/d130_reset.log 2>&1; say "tt-smi -glx_reset rc $? tree $T $(cat $R/$T/SHA) build $B"
@@ -41,7 +43,7 @@ cd $E/full || exit 2
 arm() {     # arm <tag> <iteration before> <--j> <cap s> [K=V ...]
   local tag=$1 it=$2 j=$3 cap=$4; shift 4
   local o=$R/runs/$tag n=$(printf %03d $((10#$it + 1))) rem=$(( END - 90 - $(date +%s) ))
-  local tr=$T mem=0 pool=${POOL:-12} kv; for kv in "$@"; do [ "${kv%%=*}" = TREE ] && tr=${kv#TREE=}; [ "${kv%%=*}" = MEM ] && mem=${kv#MEM=}; [ "${kv%%=*}" = POOL ] && pool=${kv#POOL=}; done      # TREE=src.<sha>: this arm runs another tree's code
+  local tr=$T bin=$B mem=0 pool=${POOL:-12} kv; for kv in "$@"; do [ "${kv%%=*}" = TREE ] && tr=${kv#TREE=}; [ "${kv%%=*}" = BIN ] && bin=${kv#BIN=}; [ "${kv%%=*}" = MEM ] && mem=${kv#MEM=}; [ "${kv%%=*}" = POOL ] && pool=${kv#POOL=}; done      # TREE=src.<sha>, BIN=relion-<tag>: per-arm overrides
   stop && { say "$tag: STOP or HANDBACK"; return 1; }
   [ -e $o ] && { say "$tag: exists, skipped"; return 0; }
   [ $rem -lt $cap ] && { say "$tag skipped: ${rem}s left, needs $cap"; return 0; }
@@ -49,7 +51,7 @@ arm() {     # arm <tag> <iteration before> <--j> <cap s> [K=V ...]
   t=0; while [ -n "$(opened)" ]; do t=$((t + 2)); [ $t -gt 90 ] && { say "$tag: chips not closed: $(opened)"; return 1; }; sleep 2; done
   mkdir -p $o
   say "$tag start it$n --j $j --pool $pool [$*] MemAvailable $(avail) GB"
-  env "$@" PYTHONPATH=$R/$tr:$HOME/fleet/env/lib/python3.10/site-packages TT_RELION_PROFILE_FILE=$o/prof setsid timeout -k 30 -s INT $cap $R/$tr/perf/rlx/run.sh $o 9 $j \
+  env "$@" RELION_BIN=$R/$bin/build/bin/relion_refine_mpi PYTHONPATH=$R/$tr:$HOME/fleet/env/lib/python3.10/site-packages TT_RELION_PROFILE_FILE=$o/prof setsid timeout -k 30 -s INT $cap $R/$tr/perf/rlx/run.sh $o 9 $j \
     --continue $R/runs/full5/run_it${it}_optimiser.star --dont_combine_weights_via_disc --pool $pool --o $o/run &
   local p=$!
   ( while kill -0 $p 2>/dev/null; do
