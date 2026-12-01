@@ -9,7 +9,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 
 --- a/src/acc/cpu/cpu_kernels/BP.h
 +++ b/src/acc/cpu/cpu_kernels/BP.h
-@@ -9,6 +9,130 @@
+@@ -9,6 +9,149 @@
  #include "src/acc/acc_backprojector.h"
  #include "src/acc/cpu/cpu_kernels/helper.h"
  
@@ -53,6 +53,13 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +	const size_t t0 = zrows.rep[zrows.live[0]];
 +	const XFLOAT *cy0_tab = zrows.cos_y + t0 * ny;
 +	const XFLOAT *sy0_tab = zrows.sin_y + t0 * ny;
++	const size_t nlive_c = nlive < 32 ? nlive : 32;
++	const XFLOAT *gr_p[32], *gi_p[32];
++	for (size_t k = 1; k < nlive_c; k++) {
++		const size_t gk = (size_t)zrows.live[k] * nx;
++		gr_p[k] = &zrows.gr[gk];
++		gi_p[k] = &zrows.gi[gk];
++	}
 +	size_t pixel = 0;
 +	for (int iy = 0; iy < img_y; iy++) {
 +		const int y = iy > img_y_half ? iy - img_y : iy;
@@ -64,6 +71,12 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +		const __m512 v_s7y = _mm512_set1_ps(s_eulers[7] * y);
 +		const __m512 v_cy0 = _mm512_set1_ps(cy0_tab[ay]);
 +		const __m512 v_sy0 = _mm512_set1_ps(y < 0 ? -sy0_tab[ay] : sy0_tab[ay]);
++		__m512 v_cyk[32], v_syk[32];
++		for (size_t k = 1; k < nlive_c; k++) {
++			const size_t tk = zrows.rep[zrows.live[k]];
++			v_cyk[k] = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++			v_syk[k] = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++		}
 +		AccSplatLog::List *sl = defer->slab.data();
 +		size_t row_added = 0;
 +		for (int x = 0; x < xmax; x += 16) {
@@ -85,14 +98,20 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +			__m512 vi = _mm512_maskz_loadu_ps(km, gi0 + x);
 +			__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr, v_cy0), _mm512_mul_ps(vi, v_sy0));
 +			__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi, v_cy0), _mm512_mul_ps(vr, v_sy0));
-+			for (size_t k = 1; k < nlive; k++) {
++			for (size_t k = 1; k < nlive_c; k++) {
++				__m512 vrk = _mm512_maskz_loadu_ps(km, gr_p[k] + x);
++				__m512 vik = _mm512_maskz_loadu_ps(km, gi_p[k] + x);
++				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk[k]), _mm512_mul_ps(vik, v_syk[k])));
++				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk[k]), _mm512_mul_ps(vrk, v_syk[k])));
++			}
++			for (size_t k = nlive_c; k < nlive; k++) {
 +				const size_t tk = zrows.rep[zrows.live[k]];
-+				const __m512 v_cyk = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
-+				const __m512 v_syk = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++				const __m512 v_cyk_ = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++				const __m512 v_syk_ = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
 +				__m512 vrk = _mm512_maskz_loadu_ps(km, &zrows.gr[(size_t)zrows.live[k] * nx] + x);
 +				__m512 vik = _mm512_maskz_loadu_ps(km, &zrows.gi[(size_t)zrows.live[k] * nx] + x);
-+				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk), _mm512_mul_ps(vik, v_syk)));
-+				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk), _mm512_mul_ps(vrk, v_syk)));
++				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk_), _mm512_mul_ps(vik, v_syk_)));
++				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk_), _mm512_mul_ps(vrk, v_syk_)));
 +			}
 +			__m512 vir = _mm512_maskz_loadu_ps(km, g_img_real + pixel + x);
 +			__m512 vii = _mm512_maskz_loadu_ps(km, g_img_imag + pixel + x);

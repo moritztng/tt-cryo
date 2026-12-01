@@ -4,6 +4,7 @@
 
 #include <Python.h>
 
+#include <sys/resource.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -605,6 +606,16 @@ namespace
 		if (g->q.size() == 1 || take(*g).second) Q.cv.notify_all();
 		it.cv.wait(lk, [&] { return it.done; });
 		Q.w_wake += now() - it.t_out;
+		static const int nice_val = []{
+			const char *e = std::getenv("TT_RELION_NICE");
+			return (e && e[0]) ? std::atoi(e) : 0;
+		}();
+		thread_local bool t_niced = false;
+		if (nice_val > 0 && !t_niced)
+		{
+			t_niced = true;
+			::setpriority(PRIO_PROCESS, 0, nice_val);
+		}
 	}
 }
 
