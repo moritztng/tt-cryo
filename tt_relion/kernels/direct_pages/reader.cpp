@@ -29,9 +29,10 @@ void kernel_main() {
     for (uint32_t u = u0; u < u0 + nu; ++u) {
         const uint32_t p = u / NC;
         const uint32_t c = u - p * NC;
+        const uint32_t g_base = 3 * u;
 
         cb_reserve_back(cb_g, 1);
-        noc_async_read_tile(u, s_g, get_write_ptr(cb_g));
+        noc_async_read_page(g_base, s_g, get_write_ptr(cb_g));
 
         cb_reserve_back(cb_par, 1);
         noc_async_read_page(p, s_par, get_write_ptr(cb_par));
@@ -40,8 +41,8 @@ void kernel_main() {
         const uint32_t in_ptr = get_write_ptr(cb_in);
         noc_async_read_tile(c, s_xy, in_ptr);
         noc_async_read_tile(NC + c, s_xy, in_ptr + PAGE);
-        noc_async_read_tile(n_nc + u, s_g, in_ptr + 2 * PAGE);
-        noc_async_read_tile(2 * n_nc + u, s_g, in_ptr + 3 * PAGE);
+        noc_async_read_page(g_base + 1, s_g, in_ptr + 2 * PAGE);
+        noc_async_read_page(g_base + 2, s_g, in_ptr + 3 * PAGE);
 
         noc_async_read_barrier();
         cb_push_back(cb_g, 1);
