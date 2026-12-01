@@ -347,7 +347,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  };
 --- a/src/acc/acc_backprojector_impl.h
 +++ b/src/acc/acc_backprojector_impl.h
-@@ -87,14 +87,79 @@
+@@ -87,14 +87,94 @@
  #include <emmintrin.h>
  #define TT_SPLAT_SSE
  #endif
@@ -359,60 +359,75 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +#pragma GCC optimize("fp-contract=off")
 +static __attribute__((noinline)) void tt_splat_apply_avx512(
 +	XFLOAT *v, size_t mdl_x, size_t mdl_x_mdl_y, int initY, int initZ,
-+	const AccSplatPixel *px, size_t run1, int ahead)
++	const AccSplatPixel *px, size_t run1, XFLOAT *v_end)
 +{
++	if (!run1) return;
 +	const size_t row_f = 3UL * mdl_x, plane_f = 3UL * mdl_x_mdl_y;
 +	const size_t row_b = row_f * sizeof(XFLOAT), plane_b = plane_f * sizeof(XFLOAT);
-+	const __mmask8 m6 = 0x3F, m3 = 0x07, m_hi = 0x38;
-+	const __m256i idx_val = _mm256_setr_epi32(0, 1, 2, 0, 1, 2, 0, 0);
-+	const size_t pf_end = (ahead > 0 && (size_t)ahead < run1) ? (run1 - (size_t)ahead) : 0;
++	const __mmask8 m6 = 0x3F, m3 = 0x07;
++	const __m256i idx_val = _mm256_setr_epi32(0, 1, 2, 0, 1, 2, 3, 3);
++	const __m256i p0 = _mm256_setr_epi32(0, 0, 0, 4, 4, 4, 7, 7);
++	const __m256i p1 = _mm256_setr_epi32(1, 1, 1, 5, 5, 5, 7, 7);
++	const __m256i p2 = _mm256_setr_epi32(2, 2, 2, 6, 6, 6, 7, 7);
++	const __m256i p3 = _mm256_setr_epi32(3, 3, 3, 7, 7, 7, 7, 7);
++	const __m128 v_one = _mm_set1_ps((XFLOAT)1.0);
++	constexpr size_t AHEAD = 16;
++	XFLOAT *q_ring[AHEAD];
++	__m128 frac_ring[AHEAD];
 +
-+	#define TT_SPLAT_AVX512_BODY(DO_PF) \
-+		if (DO_PF) { \
-+			const AccSplatPixel &a = px[i + ahead]; \
-+			__m128i ai = _mm_cvttps_epi32(_mm_floor_ps(_mm_loadu_ps(&a.xp))); \
-+			int ax0 = _mm_cvtsi128_si32(ai); \
-+			int ay0 = _mm_extract_epi32(ai, 1) - initY; \
-+			int az0 = _mm_extract_epi32(ai, 2) - initZ; \
-+			const char *c = (const char *)(v + 3UL * ((size_t)az0 * mdl_x_mdl_y + (size_t)ay0 * mdl_x + (size_t)ax0)); \
-+			__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1); \
-+			__builtin_prefetch(c + row_b, 1); __builtin_prefetch(c + row_b + 20, 1); \
-+			__builtin_prefetch(c + plane_b, 1); __builtin_prefetch(c + plane_b + 20, 1); \
-+			__builtin_prefetch(c + plane_b + row_b, 1); __builtin_prefetch(c + plane_b + row_b + 20, 1); \
-+		} \
-+		const AccSplatPixel &p = px[i]; \
-+		__m128 pc = _mm_loadu_ps(&p.xp); \
-+		__m128 pf = _mm_floor_ps(pc); \
-+		__m128 frac = _mm_sub_ps(pc, pf); \
-+		__m128i pi = _mm_cvttps_epi32(pf); \
-+		int x0 = _mm_cvtsi128_si32(pi); \
-+		int y0 = _mm_extract_epi32(pi, 1) - initY; \
-+		int z0 = _mm_extract_epi32(pi, 2) - initZ; \
-+		XFLOAT fx = _mm_cvtss_f32(frac); \
-+		XFLOAT fy = _mm_cvtss_f32(_mm_shuffle_ps(frac, frac, 1)); \
-+		XFLOAT fz = _mm_cvtss_f32(_mm_shuffle_ps(frac, frac, 2)); \
-+		XFLOAT mfx = (XFLOAT)1.0 - fx, mfy = (XFLOAT)1.0 - fy, mfz = (XFLOAT)1.0 - fz, mfz_mfy = mfz * mfy; \
-+		XFLOAT dd000 = mfz_mfy * mfx, dd001 = mfz_mfy - dd000; \
-+		XFLOAT dd010 = (mfz - mfz_mfy) * mfx, dd011 = (mfz - mfz_mfy) - dd010; \
-+		XFLOAT dd100 = (mfy - mfz_mfy) * mfx, dd101 = (mfy - mfz_mfy) - dd100; \
-+		XFLOAT dd110 = (1 - mfz - mfy + mfz_mfy) * mfx, dd111 = (1 - mfz - mfy + mfz_mfy) - dd110; \
-+		XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0); \
-+		__m256 val = _mm256_permutexvar_ps(idx_val, _mm256_castps128_ps256(_mm_maskz_loadu_ps(m3, &p.real))); \
-+		TT_SPLAT_ROW512(q, dd000, dd001); \
-+		TT_SPLAT_ROW512(q + row_f, dd010, dd011); \
-+		TT_SPLAT_ROW512(q + plane_f, dd100, dd101); \
-+		TT_SPLAT_ROW512(q + plane_f + row_f, dd110, dd111);
++	auto prep = [&](size_t j, size_t slot) {
++		__m128 pc = _mm_loadu_ps(&px[j].xp);
++		__m128 pf = _mm_floor_ps(pc);
++		frac_ring[slot] = _mm_sub_ps(pc, pf);
++		__m128i pi = _mm_cvttps_epi32(pf);
++		int x0 = _mm_cvtsi128_si32(pi);
++		int y0 = _mm_extract_epi32(pi, 1) - initY;
++		int z0 = _mm_extract_epi32(pi, 2) - initZ;
++		XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
++		q_ring[slot] = q;
++		const char *c = (const char *)q;
++		__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1);
++		__builtin_prefetch(c + row_b, 1); __builtin_prefetch(c + row_b + 20, 1);
++		__builtin_prefetch(c + plane_b, 1); __builtin_prefetch(c + plane_b + 20, 1);
++		__builtin_prefetch(c + plane_b + row_b, 1); __builtin_prefetch(c + plane_b + row_b + 20, 1);
++	};
 +
-+	#define TT_SPLAT_ROW512(ptr, d0, d1) do { \
-+		__m256 w = _mm256_mask_broadcastss_ps(_mm256_set1_ps(d0), m_hi, _mm_set_ss(d1)); \
-+		__m256 cur = _mm256_maskz_loadu_ps(m6, ptr); \
-+		_mm256_mask_storeu_ps(ptr, m6, _mm256_add_ps(cur, _mm256_mul_ps(w, val))); \
-+	} while (0)
++	const size_t pre = run1 < AHEAD ? run1 : AHEAD;
++	for (size_t j = 0; j < pre; j++) prep(j, j);
 +
-+	for (size_t i = 0; i < pf_end; i++) { TT_SPLAT_AVX512_BODY(1) }
-+	for (size_t i = pf_end; i < run1; i++) { TT_SPLAT_AVX512_BODY(0) }
-+	#undef TT_SPLAT_ROW512
-+	#undef TT_SPLAT_AVX512_BODY
++	for (size_t i = 0; i < run1; i++) {
++		size_t slot = i & (AHEAD - 1);
++		XFLOAT *q = q_ring[slot];
++		__m128 frac = frac_ring[slot];
++		if (i + AHEAD < run1) prep(i + AHEAD, slot);
++		__m128 mf = _mm_sub_ps(v_one, frac);
++		XFLOAT mfx = _mm_cvtss_f32(mf);
++		XFLOAT mfy = _mm_cvtss_f32(_mm_shuffle_ps(mf, mf, 1));
++		XFLOAT mfz = _mm_cvtss_f32(_mm_shuffle_ps(mf, mf, 2));
++		XFLOAT mfz_mfy = mfz * mfy;
++		__m128 base = _mm_setr_ps(mfz_mfy, mfz - mfz_mfy, mfy - mfz_mfy, (XFLOAT)1.0 - mfz - mfy + mfz_mfy);
++		__m128 d0 = _mm_mul_ps(base, _mm_set1_ps(mfx));
++		__m128 d1 = _mm_sub_ps(base, d0);
++		__m256 d01 = _mm256_insertf128_ps(_mm256_castps128_ps256(d0), d1, 1);
++		__m128 v3 = _mm_maskz_loadu_ps(m3, &px[i].real);
++		__m256 val = _mm256_permutexvar_ps(idx_val, _mm256_castps128_ps256(v3));
++		__m256 w0 = _mm256_maskz_permutexvar_ps(m6, p0, d01);
++		__m256 w1 = _mm256_maskz_permutexvar_ps(m6, p1, d01);
++		__m256 w2 = _mm256_maskz_permutexvar_ps(m6, p2, d01);
++		__m256 w3 = _mm256_maskz_permutexvar_ps(m6, p3, d01);
++		XFLOAT *q1 = q + row_f, *q2 = q + plane_f, *q3 = q2 + row_f;
++		if (__builtin_expect(q3 + 8 <= v_end, 1)) {
++			_mm256_storeu_ps(q,  _mm256_add_ps(_mm256_loadu_ps(q),  _mm256_mul_ps(w0, val)));
++			_mm256_storeu_ps(q1, _mm256_add_ps(_mm256_loadu_ps(q1), _mm256_mul_ps(w1, val)));
++			_mm256_storeu_ps(q2, _mm256_add_ps(_mm256_loadu_ps(q2), _mm256_mul_ps(w2, val)));
++			_mm256_storeu_ps(q3, _mm256_add_ps(_mm256_loadu_ps(q3), _mm256_mul_ps(w3, val)));
++		} else {
++			_mm256_mask_storeu_ps(q,  m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q),  _mm256_mul_ps(w0, val)));
++			_mm256_mask_storeu_ps(q1, m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q1), _mm256_mul_ps(w1, val)));
++			_mm256_mask_storeu_ps(q2, m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q2), _mm256_mul_ps(w2, val)));
++			_mm256_mask_storeu_ps(q3, m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q3), _mm256_mul_ps(w3, val)));
++		}
++	}
 +}
 +#pragma GCC pop_options
 +#endif
@@ -516,7 +531,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  				const AccSplatPixel *px = &take[k][0];
  				const size_t run1 = take[k].size();
 +#ifdef TT_SPLAT_AVX512
-+				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, ahead);
++				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, v + 3UL * mdl_x_mdl_y * (size_t)mdlZ);
 +				continue;
 +#endif
  				for (size_t i = 0; i < run1; i++)
