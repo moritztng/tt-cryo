@@ -292,10 +292,10 @@ inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bo
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t NC = get_compile_time_arg_val(0);
-    constexpr uint32_t AHEAD = get_compile_time_arg_val(1);
-    constexpr uint32_t DIRECT = get_compile_time_arg_val(2);
-    constexpr uint32_t OB = get_compile_time_arg_val(3);
+    constexpr uint32_t AHEAD = get_compile_time_arg_val(0);
+    constexpr uint32_t DIRECT = get_compile_time_arg_val(1);
+    constexpr uint32_t OB = get_compile_time_arg_val(2);
+    const uint32_t NC = get_common_arg_val<uint32_t>(0);
     const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
     const uint32_t NG = DIRECT ? get_arg_val<uint32_t>(4) : 0;
     const uint32_t n_runs = get_arg_val<uint32_t>(7);

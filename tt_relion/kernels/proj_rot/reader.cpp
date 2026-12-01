@@ -28,22 +28,22 @@ void kernel_main() {
     constexpr auto rot_args = TensorAccessorArgs<pix_args.next_compile_time_args_offset()>();
     constexpr auto img_args = TensorAccessorArgs<rot_args.next_compile_time_args_offset()>();
     constexpr uint32_t base = img_args.next_compile_time_args_offset();
-    constexpr uint32_t NC = get_compile_time_arg_val(base);
-    constexpr uint32_t LIM = get_compile_time_arg_val(base + 1);   // bits of float(maxR2 + 1)
-    constexpr int32_t XS = get_compile_time_arg_val(base + 2);
-    constexpr int32_t YS = get_compile_time_arg_val(base + 3);
-    constexpr int32_t ZS = get_compile_time_arg_val(base + 4);
-    constexpr int32_t IY = get_compile_time_arg_val(base + 5);     // -initY
-    constexpr int32_t IZ = get_compile_time_arg_val(base + 6);
-    constexpr uint32_t DIRECT = get_compile_time_arg_val(base + 7);
-    constexpr uint32_t OB = get_compile_time_arg_val(base + 8);    // max same-particle orientations grouped per chunk
-    constexpr uint32_t CA_PRE = get_compile_time_arg_val(base + 9); // 1 when cb_a is double-buffered in OB>1
+    constexpr uint32_t DIRECT = get_compile_time_arg_val(base);
+    constexpr uint32_t OB = get_compile_time_arg_val(base + 1);    // max same-particle orientations grouped per chunk
+    constexpr uint32_t CA_PRE = get_compile_time_arg_val(base + 2); // 1 when cb_a is double-buffered in OB>1
     constexpr uint32_t cb_v = 0, cb_c = 6, cb_xy = 7, cb_i = 8, cb_stage = 3, cb_rot = 9, cb_flag = 12, cb_a = 13;
     constexpr uint32_t PAGE = 4096, BRICK = 64;
 
     const auto s_tab = TensorAccessor(tab_args, get_common_arg_val<uint32_t>(0), BRICK);
     const auto s_pix = TensorAccessor(pix_args, get_common_arg_val<uint32_t>(1), PAGE);
     const auto s_rot = TensorAccessor(rot_args, get_common_arg_val<uint32_t>(2), 32);
+    const uint32_t NC = get_common_arg_val<uint32_t>(3);
+    const uint32_t LIM = get_common_arg_val<uint32_t>(4);          // bits of float(maxR2 + 1)
+    const int32_t XS = static_cast<int32_t>(get_common_arg_val<uint32_t>(5));
+    const int32_t YS = static_cast<int32_t>(get_common_arg_val<uint32_t>(6));
+    const int32_t ZS = static_cast<int32_t>(get_common_arg_val<uint32_t>(7));
+    const int32_t IY = static_cast<int32_t>(get_common_arg_val<uint32_t>(8));  // -initY
+    const int32_t IZ = static_cast<int32_t>(get_common_arg_val<uint32_t>(9));
     const uint32_t o0 = get_arg_val<uint32_t>(0);
     const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
     const uint32_t NA = DIRECT ? 2 * T + 1 : 0;                           // T translations, a runtime argument
@@ -68,7 +68,7 @@ void kernel_main() {
         (s_tab.get_noc_addr(8) == bank_base[0] + BRICK) && (s_tab.get_noc_addr(15) == bank_base[7] + BRICK);
 
     const auto images_dual_at = [&](uint32_t g, uint32_t a0, uint32_t ap, uint32_t tg) {
-        const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(3 + g), PAGE);
+        const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(10 + g), PAGE);
         mbox[0] = ap;
         mbox[1] = a0;
         mbox[2] = tg;
