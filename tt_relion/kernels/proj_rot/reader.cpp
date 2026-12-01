@@ -15,11 +15,6 @@ inline int32_t f2i(uint32_t b) {  // b = bits of an integer-valued float with |v
     const int32_t m = int32_t(((a & 0x7fffffu) | 0x800000u) >> (23u - e));
     return (b >> 31) ? -m : m;
 }
-inline int32_t f2u(uint32_t b) {  // non-negative integer-valued float (q_x >= 0)
-    if (b < 0x3f800000u) return 0;
-    const uint32_t e = (b >> 23) - 127u;
-    return int32_t(((b & 0x7fffffu) | 0x800000u) >> (23u - e));
-}
 }  // namespace
 
 void kernel_main() {
@@ -62,6 +57,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
     uint32_t seq = 0;
     uint8_t* flag = reinterpret_cast<uint8_t*>(get_write_ptr(cb_flag));
+    uint32_t* last_page = reinterpret_cast<uint32_t*>(get_write_ptr(cb_flag) + 1024);
     uint64_t bank_base[8];
     for (uint32_t b = 0; b < 8; ++b) bank_base[b] = s_tab.get_noc_addr(b);
     const bool fast_bank =
@@ -164,11 +160,11 @@ void kernel_main() {
                     asm volatile("" ::: "memory");
                     *sem_go = ++seq;
 
-                    const uint32_t* in0 = reinterpret_cast<const uint32_t*>(rd_i);
-                    const uint32_t* in1 = in0 + 1024;
-                    const uint32_t* in2 = in0 + 2048;
-                    const uint32_t* in3 = in0 + 3072;
-                    const uint32_t* in4 = in0 + 4096;
+                    const int32_t* in0 = reinterpret_cast<const int32_t*>(rd_i);
+                    const int32_t* in1 = in0 + 1024;
+                    const int32_t* in2 = in0 + 2048;
+                    const uint32_t* in3 = reinterpret_cast<const uint32_t*>(rd_i) + 3072;
+                    const uint32_t* in4 = in3 + 1024;
                     uint32_t* v0 = reinterpret_cast<uint32_t*>(wr_v);
 
                     const auto issue_chunk = [&](uint32_t q) {
@@ -179,14 +175,19 @@ void kernel_main() {
                             for (uint32_t k = k0; k < k1; ++k, sp += BRICK) {
                                 if (in4[k] >= LIM) {
                                     flag[k] = 2;
+                                    if constexpr (OB > 1) { if (b == 0) last_page[k] = 0xffffffffu; }
                                     continue;
                                 }
                                 flag[k] = (in3[k] > 0x80000000u) ? 1 : 0;
-                                int32_t xi = f2u(in0[k]), yi = f2i(in1[k]) + IY, zi = f2i(in2[k]) + IZ;
+                                int32_t xi = in0[k], yi = in1[k] + IY, zi = in2[k] + IZ;
                                 if (xi > XS - 2) xi = XS - 2;
                                 if (yi < 0) yi = 0; else if (yi > YS - 2) yi = YS - 2;
                                 if (zi < 0) zi = 0; else if (zi > ZS - 2) zi = ZS - 2;
                                 const uint32_t page = uint32_t((zi * YS + yi) * XS + xi);
+                                if constexpr (OB > 1) {
+                                    if (b > 0 && page == last_page[k]) continue;
+                                    last_page[k] = page;
+                                }
                                 const uint64_t addr = bank_base[page & 7u] + ((uint64_t)(page >> 3) << 6);
                                 noc_async_read_one_packet(addr, sp, BRICK);
                             }
@@ -194,14 +195,19 @@ void kernel_main() {
                             for (uint32_t k = k0; k < k1; ++k, sp += BRICK) {
                                 if (in4[k] >= LIM) {
                                     flag[k] = 2;
+                                    if constexpr (OB > 1) { if (b == 0) last_page[k] = 0xffffffffu; }
                                     continue;
                                 }
                                 flag[k] = (in3[k] > 0x80000000u) ? 1 : 0;
-                                int32_t xi = f2u(in0[k]), yi = f2i(in1[k]) + IY, zi = f2i(in2[k]) + IZ;
+                                int32_t xi = in0[k], yi = in1[k] + IY, zi = in2[k] + IZ;
                                 if (xi > XS - 2) xi = XS - 2;
                                 if (yi < 0) yi = 0; else if (yi > YS - 2) yi = YS - 2;
                                 if (zi < 0) zi = 0; else if (zi > ZS - 2) zi = ZS - 2;
                                 const uint32_t page = uint32_t((zi * YS + yi) * XS + xi);
+                                if constexpr (OB > 1) {
+                                    if (b > 0 && page == last_page[k]) continue;
+                                    last_page[k] = page;
+                                }
                                 noc_async_read_one_packet(s_tab.get_noc_addr(page), sp, BRICK);
                             }
                         }

@@ -9,6 +9,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/comp.h"
 #include "api/compute/eltwise_unary/rounding.h"
+#include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/tile_move_copy.h"
 
 namespace {
@@ -89,6 +90,8 @@ inline void coords(uint32_t c0, bool own_xy) {
     floor_tile(3);
     sub_binary_tile_init();
     sub_binary_tile(1, 3, 1);
+    typecast_tile_init<uint32_t(DataFormat::Float32), uint32_t(DataFormat::Int32)>();
+    typecast_tile<uint32_t(DataFormat::Float32), uint32_t(DataFormat::Int32)>(3);
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, cb_q);
@@ -113,6 +116,8 @@ inline void coords(uint32_t c0, bool own_xy) {
         floor_tile(3);
         sub_binary_tile_init();
         sub_binary_tile(1, 3, 1);
+        typecast_tile_init<uint32_t(DataFormat::Float32), uint32_t(DataFormat::Int32)>();
+        typecast_tile<uint32_t(DataFormat::Float32), uint32_t(DataFormat::Int32)>(3);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(1, cb_f);
