@@ -706,3 +706,36 @@ def test_d2_operands_made_ahead_on_another_pixel_set_are_the_call_own(monkeypatc
     assert (pre[4] is None) == (own[4] is None) == (not shift)
     for a, b in zip(flat(pre), flat(own)):
         assert (a is None and b is None) or np.array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_prep_own_shells_while_coarse_pixel_set_is_current(monkeypatch):
+    """prep_own_shells must not call _turns_ok against a different active pixel set (e.g. coarse P=285)."""
+    import tt_relion.resident as rs
+    monkeypatch.setattr(rs.ttnn, "from_torch", lambda t, **k: t.numpy(), raising=False)
+    monkeypatch.setattr(rs.ttnn, "float32", None, raising=False)
+    monkeypatch.setattr(rs, "SHIFT", True)
+    monkeypatch.setattr(rs, "OWN_DIRECT", True)
+    r = Resident(None)
+    P_fine, P_coarse = 1200, 285
+    xf, yf = (np.arange(P_fine) % 40).astype(np.float32), (np.arange(P_fine) // 40).astype(np.float32)
+    xc, yc = (np.arange(P_coarse) % 20).astype(np.float32), (np.arange(P_coarse) // 20).astype(np.float32)
+    r.set_pixels("fine", xf, yf)
+    ires = (np.arange(P_fine) % 10).astype(np.int64)
+    pix, slot, NC, _ = r._lane_layout("fine", ires, 10)
+    lx = np.zeros(NC * 1024, np.float32)
+    ly = np.zeros(NC * 1024, np.float32)
+    lx[slot], ly[slot] = xf[pix], yf[pix]
+    r._lane_xy["fine"] = (lx, ly, lx, ly, pix.astype(np.int32),
+                          rs.slot_to_dst_rm(slot) if rs.PAGE_KERN else rs.slot_to_dst_flat(slot), NC)
+    r.set_pixels(("lanes", "fine"), lx, ly)
+    r.phase[("lanes", "fine")] = (None, None, 40.0, 40.0)
+    # Switch active pixel set to coarse (NOT in r.phase) — previously crashed in _turns_ok with broadcast error.
+    r.set_pixels("coarse", xc, yc)
+    assert "coarse" not in r.phase
+    rng = np.random.default_rng(7)
+    xr, xi = rng.standard_normal((2, 4, P_fine)).astype(np.float32)
+    w = rng.uniform(0.5, 2.0, (4, P_fine)).astype(np.float32)
+    pre = r.prep_own_shells("fine", xr, xi, w, xf, yf, ires, 10)
+    assert pre is not None
+    assert r.pkey == "coarse" and "coarse" not in r.phase
+    assert r.prep_own_shells("fine", xr, xi, w, xc, yc, ires, 10) is None
