@@ -22,7 +22,8 @@ import torch
 import ttnn
 
 from .fast_ops import _INV_FACE, direct_operands_fast, direct_operands_rm_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast
-from .oz_fused import cand_compact, oz_all, oz_combine, oz_cut, oz_fused
+from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused
+_OZ_CAND_COMPACT = cand_compact
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
 
 KRUN = 480      # oz_fused's longest K run (15 tiles)
@@ -449,35 +450,62 @@ class Resident:
         d_full = None
         g = None if self.dev is None else self.dev.compute_with_storage_grid_size()
         max_cores = 0 if g is None else int(g.x) * int(g.y)
+        compact_chunks, small_chunks = [], []
         for D, o0, O in kept:
             nc = min(max_cores, (rows // 32) * (-(-O // 32)))
-            if d_full is None and nc > 0 and rows * O <= 2 * nc * 4096:
+            if nc > 0 and rows * O <= 2 * nc * 4096:
+                small_chunks.append((D, o0, O))
+            else:
+                compact_chunks.append((D, o0, O))
+        if compact_chunks:
+            t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
+                                    dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+            ts = self._sub("rd_thr_s", ts)
+            if cand_compact is _OZ_CAND_COMPACT and len(compact_chunks) > 1:
+                results = cand_compact_many(compact_chunks, t_thr, rows, sub=self._sub)
+                ts = time.time()
+                for D, o0, O, res in results:
+                    if res is None or d_full is not None:
+                        if d_full is None:
+                            d_full = np.full((len(dr), total_O), np.inf, np.float32)
+                            for r_p, o_p, v_p in zip(rr, oo, vv):
+                                d_full[r_p, o_p] = v_p
+                            rr.clear(); oo.clear(); vv.clear()
+                        d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
+                        self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+                        ts = self._sub("rd_dense_s", ts)
+                    else:
+                        r_, c_ = np.divmod(res[0], O)
+                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+                    ttnn.deallocate(D)
+            else:
+                for D, o0, O in compact_chunks:
+                    res = None if d_full is not None else cand_compact(D, t_thr, rows, O, sub=self._sub)
+                    ts = time.time()
+                    if res is None:
+                        if d_full is None:
+                            d_full = np.full((len(dr), total_O), np.inf, np.float32)
+                            for r_p, o_p, v_p in zip(rr, oo, vv):
+                                d_full[r_p, o_p] = v_p
+                            rr.clear(); oo.clear(); vv.clear()
+                        d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
+                        self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+                        ts = self._sub("rd_dense_s", ts)
+                    else:
+                        r_, c_ = np.divmod(res[0], O)
+                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+                    ttnn.deallocate(D)
+        for D, o0, O in small_chunks:
+            if d_full is not None:
+                d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
+                self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+            else:
                 d = ttnn.to_torch(D).numpy()[dr, :O]
                 i = np.flatnonzero(d < thr_f[:, None])
                 if len(i):
                     r_, c_ = np.divmod(i, O)
                     rr.append(r_); oo.append(c_ + o0); vv.append(d.reshape(-1)[i])
-                ts = self._sub("rd_dense_s", ts)
-                ttnn.deallocate(D)
-                continue
-            if d_full is None and t_thr is None:
-                t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
-                                        dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-                ts = self._sub("rd_thr_s", ts)
-            res = None if d_full is not None else cand_compact(D, t_thr, rows, O, sub=self._sub)
-            ts = time.time()
-            if res is None:                     # dense fallback: read all remaining chunks into [R, total_O] (already sorted)
-                if d_full is None:
-                    d_full = np.full((len(dr), total_O), np.inf, np.float32)
-                    for r_p, o_p, v_p in zip(rr, oo, vv):
-                        d_full[r_p, o_p] = v_p
-                    rr.clear(); oo.clear(); vv.clear()
-                d_full[:, o0:o0 + O] = ttnn.to_torch(D).numpy()[dr, :O]
-                self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
-                ts = self._sub("rd_dense_s", ts)
-            else:
-                r_, c_ = np.divmod(res[0], O)
-                rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+            ts = self._sub("rd_dense_s", ts)
             ttnn.deallocate(D)
         if t_thr is not None:
             ttnn.deallocate(t_thr)

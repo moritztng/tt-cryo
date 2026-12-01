@@ -1,28 +1,20 @@
-RELION 5 (relion5-wavg-simd, rlx-global3): AVX-512 / AVX2 (no-FMA, bit-exact) wavg_ref3D and zero stack-copy ZRows path.
+RELION 5 (relion5-wavg-simd, rlx-global3): AVX-512 (no-FMA, bit-exact) wavg_ref3D helper without per-row stack copies.
 
 Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
-- Eliminates per-row stack copies of img_real, img_imag, ctfs, wdiff2s_parts, wdiff2s_XA, wdiff2s_AA, zr, zi in the sumsThroughZ() path.
-- Fuses ZRows::row accumulation, ref * ctf/part_scale, and wdiff2s update into one AVX-512 loop (when TT_BP_AVX512 is defined) or AVX2 loop with fp-contract=off (bit-exact IEEE-754 rounding).
-- When ref_read is true (AccRefCache hit), runs all y rows in a single call with zero stack arrays.
+- Keeps wavg_ref3D at the default target so projector.project3Dmodel stays inlined (putting #pragma GCC target
+  on wavg_ref3D itself broke inlining and regressed wavg +55%).
+- Isolates #pragma GCC target("avx512f,avx512vl") + optimize("fp-contract=off") to standalone helpers
+  tt_wavg_z_row_avx512 / tt_wavg_z_cached_avx512.
+- Hoists per-group ZRows pointers and cos_y/sin_y scalars outside the x loop, uses unmasked 16-wide AVX-512 for
+  full vectors, and eliminates per-row stack copies of img_real, img_imag, ctfs, wdiff2s_parts/XA/AA.
 - TT_RELION_WAVG_SIMD=0 falls back to the stock sumsThroughZ() path at run time.
 
 --- a/src/acc/cpu/cpu_kernels/wavg.h
 +++ b/src/acc/cpu/cpu_kernels/wavg.h
-@@ -11,9 +11,122 @@
+@@ -11,9 +11,161 @@
  #include "src/acc/cpu/cpu_kernels/helper.h"
  #include "src/acc/tt/tt_profile.h"
  
-+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
-+#pragma GCC push_options
-+#ifdef TT_BP_AVX512
-+#include <immintrin.h>
-+#pragma GCC target("avx512f,avx512vl")
-+#else
-+#pragma GCC target("avx2")
-+#endif
-+#pragma GCC optimize("fp-contract=off")
-+#endif
-+
  namespace CpuKernels
  {
  
@@ -32,8 +24,12 @@ Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
 +}
 +
 +#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
++#include <immintrin.h>
++#pragma GCC push_options
++#pragma GCC target("avx512f,avx512vl")
++#pragma GCC optimize("fp-contract=off")
 +template<bool REFCTF>
-+static inline void tt_wavg_z_row_avx512(
++static __attribute__((noinline)) void tt_wavg_z_row_avx512(
 +		const ZRows &zrows, int y, int xstart, int xend,
 +		const XFLOAT * RESTRICT ref_r, const XFLOAT * RESTRICT ref_i,
 +		const XFLOAT * RESTRICT img_r, const XFLOAT * RESTRICT img_i,
@@ -41,58 +37,103 @@ Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
 +		XFLOAT * RESTRICT wd_parts, XFLOAT * RESTRICT wd_xa, XFLOAT * RESTRICT wd_aa)
 +{
 +	const size_t nlive = zrows.live.size();
-+	if (!nlive) return;
++	if (!nlive || xstart >= xend) return;
 +	const int nx = zrows.n, ny = zrows.ny;
 +	const int ay = y < 0 ? -y : y;
-+	const XFLOAT *gr0 = &zrows.gr[(size_t)zrows.live[0] * nx];
-+	const XFLOAT *gi0 = &zrows.gi[(size_t)zrows.live[0] * nx];
-+	const size_t t0 = zrows.rep[zrows.live[0]];
-+	const __m512 v_cy0 = _mm512_set1_ps(zrows.cos_y[t0 * ny + ay]);
-+	const __m512 v_sy0 = _mm512_set1_ps(y < 0 ? -zrows.sin_y[t0 * ny + ay] : zrows.sin_y[t0 * ny + ay]);
++	const bool neg_y = y < 0;
++	const XFLOAT *gr_p[64], *gi_p[64];
++	XFLOAT cy_v[64], sy_v[64];
++	const size_t nfast = nlive <= 64 ? nlive : 64;
++	for (size_t k = 0; k < nfast; k++) {
++		const int lg = zrows.live[k];
++		const size_t tk = zrows.rep[lg];
++		gr_p[k] = &zrows.gr[(size_t)lg * nx];
++		gi_p[k] = &zrows.gi[(size_t)lg * nx];
++		cy_v[k] = zrows.cos_y[tk * ny + ay];
++		sy_v[k] = neg_y ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay];
++	}
 +	const __m512 v_sw = _mm512_set1_ps(zrows.sw);
 +	const __m512 v_two = _mm512_set1_ps((XFLOAT)2.0);
 +	const __m512 v_pscale = _mm512_set1_ps(part_scale);
++	const __m512 v_cy0 = _mm512_set1_ps(cy_v[0]);
++	const __m512 v_sy0 = _mm512_set1_ps(sy_v[0]);
++	const XFLOAT *gr0 = gr_p[0], *gi0 = gi_p[0];
 +
-+	for (int x = xstart; x < xend; x += 16) {
-+		const int rem = xend - x;
-+		const __mmask16 km = rem >= 16 ? (uint16_t)0xFFFF : (uint16_t)((1u << rem) - 1u);
++	int x = xstart;
++	for (; x + 16 <= xend; x += 16) {
++		__m512 vr = _mm512_loadu_ps(gr0 + x);
++		__m512 vi = _mm512_loadu_ps(gi0 + x);
++		__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr, v_cy0), _mm512_mul_ps(vi, v_sy0));
++		__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi, v_cy0), _mm512_mul_ps(vr, v_sy0));
++		for (size_t k = 1; k < nfast; k++) {
++			const __m512 vcy = _mm512_set1_ps(cy_v[k]);
++			const __m512 vsy = _mm512_set1_ps(sy_v[k]);
++			__m512 vrk = _mm512_loadu_ps(gr_p[k] + x);
++			__m512 vik = _mm512_loadu_ps(gi_p[k] + x);
++			vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, vcy), _mm512_mul_ps(vik, vsy)));
++			vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, vcy), _mm512_mul_ps(vrk, vsy)));
++		}
++		for (size_t k = nfast; k < nlive; k++) {
++			const int lg = zrows.live[k];
++			const size_t tk = zrows.rep[lg];
++			const __m512 vcy = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++			const __m512 vsy = _mm512_set1_ps(neg_y ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++			__m512 vrk = _mm512_loadu_ps(&zrows.gr[(size_t)lg * nx] + x);
++			__m512 vik = _mm512_loadu_ps(&zrows.gi[(size_t)lg * nx] + x);
++			vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, vcy), _mm512_mul_ps(vik, vsy)));
++			vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, vcy), _mm512_mul_ps(vrk, vsy)));
++		}
++		__m512 vsc = REFCTF ? _mm512_loadu_ps(ctf + x) : v_pscale;
++		__m512 vrr = _mm512_mul_ps(_mm512_loadu_ps(ref_r + x), vsc);
++		__m512 vri = _mm512_mul_ps(_mm512_loadu_ps(ref_i + x), vsc);
++		__m512 vir = _mm512_loadu_ps(img_r + x);
++		__m512 vii = _mm512_loadu_ps(img_i + x);
++		__m512 vtr = _mm512_sub_ps(_mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii));
++		__m512 vti = _mm512_add_ps(_mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir));
++		__m512 vxa = _mm512_add_ps(_mm512_mul_ps(vrr, vtr), _mm512_mul_ps(vri, vti));
++		__m512 vaa = _mm512_add_ps(_mm512_mul_ps(vrr, vrr), _mm512_mul_ps(vri, vri));
++		__m512 vxx = _mm512_add_ps(_mm512_mul_ps(vir, vir), _mm512_mul_ps(vii, vii));
++		_mm512_storeu_ps(wd_parts + x, _mm512_add_ps(_mm512_loadu_ps(wd_parts + x), _mm512_sub_ps(_mm512_mul_ps(v_sw, _mm512_add_ps(vaa, vxx)), _mm512_mul_ps(v_two, vxa))));
++		_mm512_storeu_ps(wd_xa + x, _mm512_add_ps(_mm512_loadu_ps(wd_xa + x), vxa));
++		_mm512_storeu_ps(wd_aa + x, _mm512_add_ps(_mm512_loadu_ps(wd_aa + x), _mm512_mul_ps(v_sw, vaa)));
++	}
++	if (x < xend) {
++		const __mmask16 km = (uint16_t)((1u << (xend - x)) - 1u);
 +		__m512 vr = _mm512_maskz_loadu_ps(km, gr0 + x);
 +		__m512 vi = _mm512_maskz_loadu_ps(km, gi0 + x);
 +		__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr, v_cy0), _mm512_mul_ps(vi, v_sy0));
 +		__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi, v_cy0), _mm512_mul_ps(vr, v_sy0));
-+		for (size_t k = 1; k < nlive; k++) {
-+			const size_t tk = zrows.rep[zrows.live[k]];
-+			const __m512 v_cyk = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
-+			const __m512 v_syk = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
-+			__m512 vrk = _mm512_maskz_loadu_ps(km, &zrows.gr[(size_t)zrows.live[k] * nx] + x);
-+			__m512 vik = _mm512_maskz_loadu_ps(km, &zrows.gi[(size_t)zrows.live[k] * nx] + x);
-+			vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk), _mm512_mul_ps(vik, v_syk)));
-+			vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk), _mm512_mul_ps(vrk, v_syk)));
++		for (size_t k = 1; k < nfast; k++) {
++			const __m512 vcy = _mm512_set1_ps(cy_v[k]);
++			const __m512 vsy = _mm512_set1_ps(sy_v[k]);
++			__m512 vrk = _mm512_maskz_loadu_ps(km, gr_p[k] + x);
++			__m512 vik = _mm512_maskz_loadu_ps(km, gi_p[k] + x);
++			vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, vcy), _mm512_mul_ps(vik, vsy)));
++			vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, vcy), _mm512_mul_ps(vrk, vsy)));
++		}
++		for (size_t k = nfast; k < nlive; k++) {
++			const int lg = zrows.live[k];
++			const size_t tk = zrows.rep[lg];
++			const __m512 vcy = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++			const __m512 vsy = _mm512_set1_ps(neg_y ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++			__m512 vrk = _mm512_maskz_loadu_ps(km, &zrows.gr[(size_t)lg * nx] + x);
++			__m512 vik = _mm512_maskz_loadu_ps(km, &zrows.gi[(size_t)lg * nx] + x);
++			vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, vcy), _mm512_mul_ps(vik, vsy)));
++			vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, vcy), _mm512_mul_ps(vrk, vsy)));
 +		}
 +		__m512 vsc = REFCTF ? _mm512_maskz_loadu_ps(km, ctf + x) : v_pscale;
 +		__m512 vrr = _mm512_mul_ps(_mm512_maskz_loadu_ps(km, ref_r + x), vsc);
 +		__m512 vri = _mm512_mul_ps(_mm512_maskz_loadu_ps(km, ref_i + x), vsc);
 +		__m512 vir = _mm512_maskz_loadu_ps(km, img_r + x);
 +		__m512 vii = _mm512_maskz_loadu_ps(km, img_i + x);
-+
 +		__m512 vtr = _mm512_sub_ps(_mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii));
 +		__m512 vti = _mm512_add_ps(_mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir));
 +		__m512 vxa = _mm512_add_ps(_mm512_mul_ps(vrr, vtr), _mm512_mul_ps(vri, vti));
 +		__m512 vaa = _mm512_add_ps(_mm512_mul_ps(vrr, vrr), _mm512_mul_ps(vri, vri));
 +		__m512 vxx = _mm512_add_ps(_mm512_mul_ps(vir, vir), _mm512_mul_ps(vii, vii));
-+
-+		__m512 vparts = _mm512_maskz_loadu_ps(km, wd_parts + x);
-+		__m512 vout_xa = _mm512_maskz_loadu_ps(km, wd_xa + x);
-+		__m512 vout_aa = _mm512_maskz_loadu_ps(km, wd_aa + x);
-+
-+		__m512 vd_parts = _mm512_sub_ps(_mm512_mul_ps(v_sw, _mm512_add_ps(vaa, vxx)), _mm512_mul_ps(v_two, vxa));
-+		vparts = _mm512_add_ps(vparts, vd_parts);
-+		vout_xa = _mm512_add_ps(vout_xa, vxa);
-+		vout_aa = _mm512_add_ps(vout_aa, _mm512_mul_ps(v_sw, vaa));
-+
-+		_mm512_mask_storeu_ps(wd_parts + x, km, vparts);
-+		_mm512_mask_storeu_ps(wd_xa + x, km, vout_xa);
-+		_mm512_mask_storeu_ps(wd_aa + x, km, vout_aa);
++		_mm512_mask_storeu_ps(wd_parts + x, km, _mm512_add_ps(_mm512_maskz_loadu_ps(km, wd_parts + x), _mm512_sub_ps(_mm512_mul_ps(v_sw, _mm512_add_ps(vaa, vxx)), _mm512_mul_ps(v_two, vxa))));
++		_mm512_mask_storeu_ps(wd_xa + x, km, _mm512_add_ps(_mm512_maskz_loadu_ps(km, wd_xa + x), vxa));
++		_mm512_mask_storeu_ps(wd_aa + x, km, _mm512_add_ps(_mm512_maskz_loadu_ps(km, wd_aa + x), _mm512_mul_ps(v_sw, vaa)));
 +	}
 +}
 +
@@ -126,12 +167,13 @@ Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
 +		pixel += (unsigned long)xSize;
 +	}
 +}
++#pragma GCC pop_options
 +#endif
 +
  // sincos lookup table optimization. Function translatePixel calls
  // sincos(x*tx + y*ty). We precompute 2D lookup tables for x and y directions.
  // The first dimension is x or y pixel index, and the second dimension is x or y
-@@ -94,6 +207,55 @@
+@@ -94,6 +246,55 @@
  
  		XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
  		if (sumsThroughZ()) zrows.orientation(g_weights + bid * trans_num, significant_weight, weight_norm_inverse);
@@ -187,12 +229,3 @@ Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
  		unsigned long pixel = 0;
  		for(int iy = 0; iy < ySize; iy++) {
  			int xstart = 0, xend = xSize;
-@@ -437,4 +599,8 @@
- 
- } // end of namespace CpuKernels
- 
-+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
-+#pragma GCC pop_options
-+#endif
-+
- #endif /* WAVG_KERNEL_H_ */
