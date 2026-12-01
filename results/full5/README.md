@@ -41,3 +41,30 @@ Optimiser file times (s):
 | wall | 1,802 | 1,549 | 1,494 | 1,338 |
 
 `it014-it017` dropped 182 -> 147 s (-35 s, 0.81x) from G9 coarse HiFi4 plus G11c/G12/G15. `it002` dropped 104 -> 97 s (-7 s). The five `0.234 deg` mark iterations (2x order 6 + 3x order 7) dropped 394 -> 365 s (mean 73 vs 79 s). `final` rose 206 -> 225 s (217 s to `run_class001.mrc`, E 184 s vs 175 s) with `estep 27` logging `slow_batches 34 slow_excess_s 835.8` (up from 414.2 in `full17`), queued for investigation alongside `TABLE_TURNS=16`. RELION's E-step timers sum to 1,198 s over 28 iterations (full17 1,357 s), M 8 s (7 s), outside E and M 132 s (130 s). Chips were busy 27,299 chip-s over a 1,270 s span (0.672). Raw lines: `full18_status.txt`.
+
+## Fifteenth full job, full19: 1,390 s (15:55Z to 16:18Z, 1 Dec)
+
+Tree `6a8294e9`, build `relion-xzc`, same 9 ranks x K=4 x `--j 288` x `--pool 12` layout, adding `rlx-late2` Levers 22-24 (`TT_RELION_BATCH_WAIT_SCALE=1`, THP fix + sorted `_lane_xy` + `TT_RELION_TABLE_TURNS=8`, `TT_RELION_SHELL_F32=1`) and `rlx-global3` G17-G20 (`TT_RELION_WAVG_SIMD=1`, runtime `proj_rot`/`cand_compact`/`row_min` args, `TT_RELION_PIPE_FINE=1`, `TT_RELION_HIFI4_LAYOUT=1`) plus the `M0=None` guard. One mpirun, rc=0, 23:09.90 = 1,390 s, 30 iterations, unbroken, 0 real fallbacks, 0 `TT_FATAL`. Against the verified fair 8x A100 SXM4 baseline (`2,782.7 s`), RATIO_A100 is 2.002 (`full18` 1,338 s / 2.080x stays best wall).
+
+Host: load1 0.00 before start, 467 GB available. Foreign CPU stayed between 0.0 and 0.4 cores across all 60 s samples during the job (quiet host by D170). load1 0.08 to 306.59. Lowest MemAvailable 123 GB, peak RSS sum 397 GB (41.6 GB per rank, 5.0 GB per chip server).
+
+Grade (G20 `TT_RELION_HIFI4_LAYOUT=1` full-job FSC gate): masked 3.23758 A (band 3.2266 to 3.2704), B -136.619; full map FSC worst shell 13 (37.11 A) 0.9990 against the GPU seeds' 0.9992 (corr 0.997805, margin -0.0002, allowed -0.02), half maps 1.0000 (corr 0.988858 / 0.988782); join 0.495 / 0.491. PASS.
+
+AICLK: 1,213 rows over 32 chips at 1 Hz. Active rows 45 through 1211 before `run_class001.mrc` (1,167 rows, 37,344 samples): minimum 1318 MHz, median 1350 MHz, 0 samples under 1200 MHz. The 13 samples at 800 MHz in the status line are closing row 1212 after `run_class001.mrc` was written.
+
+Optimiser file times (s):
+
+| phase | full17 (30) | full18 (28) | full19 (30) |
+|---|---|---|---|
+| it001 | 44 | 44 | 36 |
+| it002 | 104 | 97 | 95 |
+| it003 | 25 | 28 | 22 |
+| it004-it013 | 239 | 233 | 214 |
+| it014-it017 | 182 | 147 | 151 (includes 22.5 s idle gap in it016) |
+| it018 to before 0.234 deg | 294 (seven) | 199 (five) | 298 (seven, includes 24.7 s idle gap in it024) |
+| first 0.234 deg iteration starts at | 888 | 748 | 816 |
+| 0.234 deg iterations | 394 (five: 63 / 65 / 88 / 92 / 87) | 365 (five: 61 / 54 / 86 / 85 / 81) | 365 (five: 58 / 59 / 85 / 83 / 80) |
+| final iteration | 206 | 225 | 209 (195 to run_class001.mrc) |
+| wall | 1,494 | 1,338 | 1,390 |
+
+Per-iteration speed improved across every phase (`it001-it003` 169 -> 153 s, `it004-it013` 233 -> 214 s, `final` 225 -> 209 s with E 184 -> 166 s and `estep` 177.2 -> 156.8 s), and G20 `HIFI4_LAYOUT=1` passed the full-job FSC gate. Total wall rose 52 s over `full18` due to two extra local iterations (30 vs 28, ~84 s) plus two all-chips-idle gaps inside `it016` (22.5 s) and `it024` (24.7 s, 47.3 s combined). RELION's E-step timers sum to 1,254 s, M 6 s, outside E and M 130 s. Chips were busy 24,557 chip-s over a 1,321.5 s span (0.581). Raw lines: `full19_status.txt`.
