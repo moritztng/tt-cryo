@@ -215,6 +215,7 @@ class Resident:
         self._dst_plain = {}    # (P, NC) -> int32 flat index in [NC, 32, 96]
         self._lane_xy = {}      # key -> (lx_far, ly_far, lx, ly, pix_i32, dst_flat)
         self.model_key = self.ref_key = None
+        self._rmin_ovf = 0
         self.refs = []          # per orientation chunk: dict(O, B, B2) before the first batch, digits after
         self.bal = None         # the K-diagonal balance of the held reference set, image side, per product
         # where a batch's wall goes: operand build on the host, then the chip (dev_s, split into its phases with
@@ -339,6 +340,7 @@ class Resident:
                 if isinstance(v, ttnn.Tensor):
                     ttnn.deallocate(v)
         self.refs, self.bal, self.ref_key = [], None, None
+        self._rmin_ovf = 0
 
     # ---- reference side ------------------------------------------------------------------------------------
     def _kchip(self, re, im):
@@ -517,6 +519,7 @@ class Resident:
                         rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
 
         if overflowed and rmin_lazy and not rmin_exact and self.dev is not None:
+            self._rmin_ovf += 1
             ts = time.time()
             items = [row_min_enqueue(D, O) for D, _o0, O in kept]
             rmin_ex = row_min_finish(items, dr)
@@ -951,9 +954,10 @@ class Resident:
         ma, ma2 = (None, None) if held else (_amax(A0 if ops is None else M0, 0), _amax(A20, 0))
         t_rmin = None
         rmin_items = []
-        rmin_env = os.environ.get("TT_RELION_RMIN_EXACT", "lazy").strip().lower()
-        rmin_exact = (rmin_env in ("1", "always", "true")) and (self.dev is not None)
-        rmin_lazy = (rmin_env in ("lazy", "2", "auto")) and (self.dev is not None)
+        rmin_env = os.environ.get("TT_RELION_RMIN_EXACT", "auto").strip().lower()
+        rmin_auto = (rmin_env in ("auto", "adaptive", "3")) and (self.dev is not None)
+        rmin_exact = ((rmin_env in ("1", "always", "true")) or (rmin_auto and self._rmin_ovf >= 2)) and (self.dev is not None)
+        rmin_lazy = ((rmin_env in ("lazy", "2")) or (rmin_auto and not rmin_exact)) and (self.dev is not None)
         rmin_onchip = int(os.environ.get("TT_RELION_RMIN_ONCHIP", "1") not in ("", "0"))
         for o0 in range(0, len(eul), omax):
             if held:
