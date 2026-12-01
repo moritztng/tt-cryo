@@ -581,6 +581,21 @@ Accuracy (`p03_1`/`p03_1b` vs `p03_0`, `p13_1` vs `p13_0`, `p17_1`/`p17_1b` vs `
 
 `o13_1` at it015 held 8 first-run JIT compile batches (17.7 s); `o03_1` at it004 overlapped a host CPU job (load1 162, 7 slow batches). Warm `o13_1b` and `o03_1b` cut coarse `prod` by 23-27% across it004 (`0.80/0.82 -> 0.59`), it005 (`0.76/0.75 -> 0.55`), it014 (`4.75/4.73 -> 3.65/3.66`), and it015 (`10.25/10.18 -> 7.54`, -2.72 busy chip-ms/p). Accuracy: 0/13,156 rows differ in Rot / Tilt / Psi / OriginX / OriginY / LogLikeli / NrOfSignificantSamples in both `o13` and `o03` (`o03_1`/`o03_1b` 0 in all 8 columns; `o13_1b` 1 Pmax row 1e-5 vs repeat floor 2 rows 1e-5); half maps 1-corr `0.00e+00` to `2.68e-12`.
 
+## In a full job: full15 (32 chips, tree `89a1ea8b`, relion-xy, 1,549 s, 28 iterations)
+
+Includes Levers 15, 16, 18 (`TT_RELION_PAGE_KERN=1`), and 19 (`TT_RELION_OZ_ALL=1`) plus `late2` dual-RISC-V `proj_rot` and `iter2` levers 4b+9, 9 ranks x K=4, --j 288, --pool 12, native hand-out, `TT_RELION_WAVG=248`, `TT_RELION_WAVG_FUSED=248`. Quiet host (foreign CPU 0.0-0.1 cores). Raw split: `full15.split`.
+
+| it (estep) | span s | total chip-ms/p | busy | idle | load1 median | AICLK min |
+|---|---|---|---|---|---|---|
+| it004 (estep 3) | 22.8 | 6.93 | 4.91 | 2.02 | 101 | 1325 |
+| it005-it013 (esteps 4-12) | 21.1-25.9 | 6.44-7.88 | 4.35-5.89 | 1.99-2.34 | 100-159 | 1325 |
+| it014 (estep 13, first 3.75 deg) | 48.0 | 14.60 | 11.05 | 3.56 | 135 | 1325 |
+| it015-it017 (esteps 14-16, P 1021) | 46.0-48.2 | 14.02-14.66 | 12.64-13.49 | 1.17-1.38 | 62-90 | 1325 |
+| it018 (estep 17, 1.875 deg) | 30.8 | 9.37 | 4.52 | 4.86 | 99 | 1343 |
+| it019-it023 (esteps 18-22) | 34.1-65.1 | 10.39-19.84 | 5.75-14.69 | 2.65-5.15 | 140-242 | 1325 |
+
+0 AICLK samples under 1200 MHz across it004 (672 samples), it014 (1,440), it018 (896), and the whole job (42,912 samples before `run_class001.mrc`). At it004, busy falls from 6.06 (full14) to 4.91 (fine 2.61: proj 1.59, page build 0.58, read 0.24, host 0.17; coarse 2.30: read 0.82, prod 0.62, host 0.27, imgdig 0.27, proj 0.23) and total wall hits 6.93 chip-ms/p (2.96x faster than the 20.5 baseline; E span 68 -> 22.8 s). Idle at it004 is 2.02 (0.79 in the last two tenths, steady busy share 0.74-0.79). At it014, total is 14.60 (48.0 s vs full5 105 s, 2.19x; coarse prod 3.90, coarse read 2.45, fine proj 2.17, ragged tail idle 3.56 with 12 chips finishing 12-13 s early); it015-it017 ran 21 translations per particle (497 rows/batch, 4,434 batches vs full14's 13 translations / 3,362 batches) at 272-278 ms/batch. At it018, busy drops 7.16 -> 4.52 and total is 9.37 (30.8 s vs full5 110 s, 3.57x; idle 4.86, host-bound). Accuracy: full15 PASS (masked 3.23758 A, full-map FSC worst shell 0.9975 vs seeds' 0.9978, half maps 1.0000); ABBA15 on 32 chips showed 0/105,247 pose rows at it004/it018/it026 and 1/105,247 at it014 (matching base-vs-base tie-break).
+
 
 
 
