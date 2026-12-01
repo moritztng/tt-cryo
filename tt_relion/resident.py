@@ -1149,8 +1149,9 @@ class Resident:
                 # slept through like the other phases instead of spun through
                 W_eff = NG * (T if (PAGE_KERN and NG == 1) else T_MAX)
                 t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
+                p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
-                             half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids])
+                             half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni)
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None), len(oi))
                 sh = None
                 v = None
