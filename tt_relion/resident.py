@@ -84,8 +84,8 @@ GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # pag
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
 # Chips of a host that upload a large table at once. With CHIP_TABLE=1 the upload is 8 B/voxel (~1.5 GB at final,
-# vs 12 GB when host-built), so 16 concurrent turns use ~24 GB transiently and cut final's model upload ~4x.
-TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "16" if CHIP_TABLE else "4"))
+# vs 12 GB when host-built), so 8 concurrent turns use ~12-24 GB transiently without PCIe/host contention.
+TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "8" if CHIP_TABLE else "4"))
 
 
 def _nb(tiles, most):
@@ -1367,8 +1367,12 @@ class Resident:
 
             lxy = self._lane_xy.get(key)
             if lxy is None:
-                lxy = (lay(x, FAR), lay(y, FAR), lay(x), lay(y),
-                       pix.astype(np.int32), slot_to_dst_rm(slot) if PAGE_KERN else slot_to_dst_flat(slot), NC)
+                pix_i32 = pix.astype(np.int32)
+                dst_flat = slot_to_dst_rm(slot) if PAGE_KERN else slot_to_dst_flat(slot)
+                ord_d = np.argsort(dst_flat, kind="stable")
+                pix_i32 = np.ascontiguousarray(pix_i32[ord_d], dtype=np.int32)
+                dst_flat = np.ascontiguousarray(dst_flat[ord_d], dtype=np.int32)
+                lxy = (lay(x, FAR), lay(y, FAR), lay(x), lay(y), pix_i32, dst_flat, NC)
                 self._lane_xy[key] = lxy
             lx_far, ly_far, lx, ly, pix_i32, dst_flat, _ = lxy
             self.set_pixels(("lanes", key), lx_far, ly_far)
