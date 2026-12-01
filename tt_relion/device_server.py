@@ -156,7 +156,18 @@ def _d2_views(req, shm, np):
     return buf, sizes, np.split(buf, np.cumsum(sizes)[:-1])
 
 
-def _ahead(res, ahead, segs, np):
+def _pix_key(P, x, y, cache, np):
+    hit = cache.get(P)
+    if hit is not None and np.array_equal(x, hit[1]) and np.array_equal(y, hit[2]):
+        return hit[0]
+    key = (P, x.tobytes(), y.tobytes())
+    if len(cache) >= 8:
+        cache.clear()
+    cache[P] = (key, x.copy(), y.copy())
+    return key
+
+
+def _ahead(res, ahead, segs, np, pix_cache):
     """Resident.hook (TT_RELION_OVERLAP), while the chip runs a phase of this request: when the next request has
     arrived and is a d2 of the own form on the held model, make its host operands now (ahead)."""
     line = STDIN.peek()
@@ -177,7 +188,7 @@ def _ahead(res, ahead, segs, np):
         segs[name].unlink()
     N, R, O, P = r["dims"]
     _, _, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *_rest) = _d2_views(r, segs[name], np)
-    args = (P, x.tobytes(), y.tobytes()), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P)
+    args = _pix_key(P, x, y, pix_cache, np), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P)
     nsh = int(r.get("shells", 0))
     ahead[1] = (res.prep_own_shells(*args, x, y, _rest[0].astype(np.int64), nsh) if (r.get("own") and nsh) else
                 res.prep_own(*args, x, y) if r.get("own") else
@@ -219,6 +230,7 @@ def main():
     spl, spl_n, spl_s = None, 0, 0.0    # the resident back-projection volume, its requests and the seconds in them
     batchlog = os.environ.get("TT_RELION_BATCHLOG", "") not in ("", "0")
     seen = {}                           # the op's phase seconds at the last batch line
+    pix_cache = {}                      # P -> (pkey, x_copy, y_copy) to avoid per-batch tobytes() copies
     t_open, calls, client = time.time(), 0, {}
     wavg_n, wavg_s = 0, 0.0             # wavg requests and the seconds in them
     up = mm = down = 0.0
@@ -300,7 +312,7 @@ def main():
                 res = Resident(dev, n, n2, nc, nc2)
                 from tt_relion import resident
                 if resident.OVERLAP and not guest_mode:
-                    res.hook = lambda: _ahead(res, ahead, segs, np)
+                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache)
             N, R, O, P = req["dims"]
             key, X, Y, Z, initY, initZ, maxR2, pf, nvox = req["model"]
             pr, own, nsh, nrow = req.get("prior"), req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
@@ -308,7 +320,7 @@ def main():
             if req.get("model_sent"):
                 res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
             res.set_radius(maxR2)       # the pass's, not the model's: coarse and fine cut one model at two radii
-            res.set_pixels((P, x.tobytes(), y.tobytes()), x, y)
+            res.set_pixels(_pix_key(P, x, y, pix_cache, np), x, y)
             t1 = time.time()
             ncand, ovf_name = None, None
             pre = ahead[1] if ahead[0] == line else None
@@ -339,17 +351,22 @@ def main():
                     ovf_name = ovf.name
                     ovf.close()
             elif own:
-                at = (sum(sizes[:-1]) + int(req["own_out"]) + 1) & ~1
+                own_out = int(req["own_out"])
+                at = (sum(sizes[:-1]) + own_out + 1) & ~1
                 out_rows = buf[at:at + 2 * nrow].view(np.float64) if nsh else None
+                out_d2 = out[:own_out]
                 got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                  pn.astype(np.int64), x, y,
-                                 **(dict(ires=pri[0].astype(np.int64), shells=nsh, pre=pre, out_rows=out_rows) if nsh else dict(pre=pre)))
+                                 **(dict(ires=pri[0].astype(np.int64), shells=nsh, pre=pre, out_rows=out_rows, out_d2=out_d2)
+                                    if nsh else dict(pre=pre, out_d2=out_d2)))
                 if nsh:
                     got, rows = got
                     if rows is not None:
                         out_rows[:] = np.concatenate([r.ravel() for r in rows])
                 del out_rows
-                out[:int(req["own_out"])] = np.concatenate([b.ravel() for b in got])
+                if got is not None:
+                    out_d2[:] = np.concatenate([b.ravel() for b in got])
+                del out_d2
             else:
                 res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                        pn.astype(np.int64), x, y, req.get("ref_key"), out.reshape(R, O))

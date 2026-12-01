@@ -2,7 +2,14 @@
 import numpy as np
 import pytest
 
-from tt_relion.fast_ops import direct_operands_fast, slot_to_dst_flat, unpack_shells_fast
+from tt_relion.fast_ops import (
+    direct_operands_fast,
+    direct_operands_rm_fast,
+    slot_to_dst_flat,
+    slot_to_dst_rm,
+    unpack_fold_fast,
+    unpack_shells_fast,
+)
 
 
 _r, _c = np.divmod(np.arange(1024).reshape(32, 32), 32)
@@ -92,3 +99,70 @@ def test_unpack_shells_bit_exact_and_overflow():
     u32_bad[O_tot // 2, 1, -1] = 1
     with pytest.raises(AssertionError):
         unpack_shells_fast(u32_bad, on, ni, nt_max, sp, shells, rows_out=rows_out)
+
+    # Direct d2_out + rows_out mode matches numpy reference bit-for-bit
+    nt = ni - 1
+    d2_ref = np.concatenate([
+        vi[:, :int(nt[i])].T.astype(np.float32).ravel()
+        for i, vi in enumerate(np.split(v_ref, np.cumsum(on)[:-1]))
+    ])
+    d2_out = np.empty(d2_ref.size, dtype=np.float32)
+    rows_out2 = np.empty(rows_ref.size, dtype=np.float64)
+    res = unpack_shells_fast(u32, on, ni, nt_max, sp, shells, rows_out=rows_out2, nt=nt, d2_out=d2_out)
+    assert res is True
+    assert np.array_equal(d2_out, d2_ref)
+    assert np.array_equal(rows_out2, rows_ref)
+
+
+def test_direct_operands_rm_bit_exact():
+    rng = np.random.default_rng(4)
+    N, P = 11, 25933
+    NC = (P + 1023) // 1024
+    N_pad = 16
+    xr = rng.standard_normal((N, P)).astype(np.float32)
+    xi = rng.standard_normal((N, P)).astype(np.float32)
+    w = np.abs(rng.standard_normal((N, P))).astype(np.float32)
+    g = np.sqrt(w.astype(np.float64))
+    z = np.zeros((3, N_pad, NC * 1024), np.float32)
+    z[:, :N, :P] = g, g * xr, g * xi
+    ref = z.reshape(3, N_pad, NC, 1024).transpose(1, 2, 0, 3)
+    got = direct_operands_rm_fast(xr, xi, w, NC, n_pad=N_pad)
+    assert got is not None and got.shape == ref.shape
+    assert np.array_equal(got, ref)
+
+    # Lanes mode
+    M = 20000
+    pix = rng.permutation(P)[:M].astype(np.int32)
+    slot = rng.permutation(NC * 1024)[:M].astype(np.int32)
+    z2 = np.zeros((3, N_pad, NC * 1024), np.float32)
+    rows_n = np.arange(N)[:, None]
+    z2[0, rows_n, slot] = g[:, pix]
+    z2[1, rows_n, slot] = (g * xr)[:, pix]
+    z2[2, rows_n, slot] = (g * xi)[:, pix]
+    ref2 = z2.reshape(3, N_pad, NC, 1024).transpose(1, 2, 0, 3)
+    got2 = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=slot_to_dst_rm(slot), pix=pix, n_pad=N_pad)
+    assert got2 is not None and np.array_equal(got2, ref2)
+
+
+def test_unpack_fold_bit_exact_and_overflow():
+    rng = np.random.default_rng(5)
+    for NG, T in [(1, 9), (1, 16), (2, 16)]:
+        on = np.array([150, 200, 120], dtype=np.int64)
+        nt = np.array([9, 8 if NG == 1 and T == 9 else (14 if NG == 1 else 25), 7], dtype=np.int64)
+        tot_o = int(on.sum())
+        u32 = rng.integers(0, 1 << 32, size=(tot_o, NG, 64), dtype=np.uint32)
+        u32[:, :, 63] = 0
+        u32[:, :, 1:2 * T:2] &= 0xFFFFF
+        u64 = u32.astype(np.int64)
+        v = ((u64[:, :, 1:2 * T:2] * 4294967296.0 + u64[:, :, 0:2 * T:2]) * 2.0 ** -40).reshape(tot_o, NG * T)
+        ref = np.concatenate([
+            vi[:, :int(nt[i])].T.astype(np.float32).ravel()
+            for i, vi in enumerate(np.split(v, np.cumsum(on)[:-1]))
+        ])
+        got = np.empty_like(ref)
+        assert unpack_fold_fast(u32, on, nt, NG, T, got)
+        assert np.array_equal(got, ref)
+        u32_bad = u32.copy()
+        u32_bad[10, NG - 1, 63] = 1
+        with pytest.raises(AssertionError):
+            unpack_fold_fast(u32_bad, on, nt, NG, T, got)
