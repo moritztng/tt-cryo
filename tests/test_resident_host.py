@@ -751,3 +751,19 @@ def test_prep_own_shells_while_coarse_pixel_set_is_current(monkeypatch):
     assert pre is not None
     assert r.pkey == "coarse" and "coarse" not in r.phase
     assert r.prep_own_shells("fine", xr, xi, w, xc, yc, ires, 10) is None
+
+
+def test_layout_hifi4_keeps_coarse_batches_on_chip_shift():
+    """For COARSE_HIFI4=1, N=22..32 x T=21 must pick nb=32, rows=672 (4*nb <= rows) instead of S=1, nb=512."""
+    for N in (22, 23, 24, 32):
+        pn = np.repeat(np.arange(N, dtype=np.int64), 21)
+        dr, sel, nb, rows = Resident._layout(pn, N, hifi4=1)
+        assert nb == 32 and rows == 672 and 4 * nb <= rows
+        assert len(sel) == N and rows % nb == 0 and rows % 32 == 0
+        assert len(set(dr.tolist())) == len(pn) and int(dr.max()) < rows
+        assert (sel[dr % nb] == pn).all()
+    # Ozaki (hifi4=0) layout is unchanged (rows multiple of 512).
+    pn24 = np.repeat(np.arange(24, dtype=np.int64), 21)
+    _, _, nb0, rows0 = Resident._layout(pn24, 24, hifi4=0)
+    assert rows0 == 512 and nb0 == 512
+

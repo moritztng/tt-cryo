@@ -36,6 +36,9 @@ OZ_ALL = os.environ.get("TT_RELION_OZ_ALL", "1") not in ("", "0")
 # TT_RELION_COARSE_HIFI4: 0=off (Ozaki), 1=single-pass HiFi4 fp32_dest_acc matmul for coarse cross+norm,
 # 2=HiFi4 matmul for coarse cross + Ozaki for coarse norm (zero same-sign bias on norm).
 COARSE_HIFI4 = int(os.environ.get("TT_RELION_COARSE_HIFI4", "0"))
+# 1: for COARSE_HIFI4=1, do not round rows up to oz_fused's RBLK=512 in _layout; minimize (rows + nb, nb) instead so
+# N=22..32 x T=21 batches stay on chip _shift with nb=32, rows=672 rather than falling back to host _operands (nb=512).
+HIFI4_LAYOUT = os.environ.get("TT_RELION_HIFI4_LAYOUT", "1") not in ("", "0")
 RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
 OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)     # orientations per product. Each chunk is
@@ -663,7 +666,7 @@ class Resident:
         return rr[k].astype(np.int32), oo[k].astype(np.int32), dl[k].astype(np.float32), best
 
     @staticmethod
-    def _layout(pn, N):
+    def _layout(pn, N, hifi4=0):
         """Where the rows go on the chip: (device row of each row, particle of each norm row, norm rows, rows).
 
         sum w |P_o|^2 depends on the particle alone, so its product runs on a few norm rows and whole-tile copies
@@ -671,18 +674,25 @@ class Resident:
         oz_fused has). Particles bring lists of different lengths, and one slot per translation of the longest would
         pad the short ones. A particle takes a norm row per S of its translations instead, with the S that needs
         the fewest rows, then the fewest norm rows, then the fewest copies of a particle: never more rows than the
-        translations fill, and a fine batch of 21 particles and 800 rows has 64 norm rows, not 1024."""
+        translations fill, and a fine batch of 21 particles and 800 rows has 64 norm rows, not 1024.
+
+        When hifi4 == 1 (and HIFI4_LAYOUT), oz_fused is not called so rows need only be S * nb (multiple of 32), not
+        a multiple of RBLK=512; minimizing (rows + nb, nb) keeps N=22..32 x T=21 on chip _shift (nb=32, rows=672)
+        instead of collapsing to S=1, nb=512 (host _operands + 16x norm matmul)."""
         R = len(pn)
         assert (np.diff(pn) >= 0).all()
         blk = lambda v: -(-v // RBLK) * RBLK  # noqa: E731
         slot = np.arange(R) - np.searchsorted(pn, pn)       # a row's place among the rows of its particle
         nt, best = np.bincount(pn, minlength=N), None
+        unrounded = (hifi4 == 1) and HIFI4_LAYOUT
         for S in range(int(nt.max()), 0, -1):
             m = int((-(-nt // S)).sum())
             nb = blk(m) if m > RBLK else 32 << int(np.ceil(np.log2(max(m, 32) / 32)))    # a row block oz_fused has
-            if best is None or (blk(S * nb), nb) < best[:2]:
-                best = blk(S * nb), nb, S
-        rows, nb, S = best
+            r_tot = S * nb if unrounded else blk(S * nb)
+            key = (r_tot + nb, nb) if unrounded else (r_tot, nb)
+            if best is None or key < best[0]:
+                best = key, r_tot, nb, S
+        _, rows, nb, S = best
         per = -(-nt // S)                       # norm rows of each particle
         return (slot % S) * nb + (np.cumsum(per) - per)[pn] + slot // S, np.repeat(np.arange(N), per), nb, rows
 
@@ -935,10 +945,10 @@ class Resident:
             _free(old, t_m)
         return A
 
-    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y, need_m=True):
+    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0):
         """d2's host part: the row layout, then the particle side (U, V, M, A2 when the chip makes the rows, else
         A, A2) and the norms as float32 hi + lo halves."""
-        dr, sel, nb, rows = self._layout(pn, len(xr))
+        dr, sel, nb, rows = self._layout(pn, len(xr), hifi4=hifi4)
         # the chip makes the rows itself where its two images per norm row are a small upload beside the rows
         ops = self._shift_operands(xr, xi, w, x, y, sel, need_m=need_m) if SHIFT and 4 * nb <= rows else None
         A0 = None
@@ -970,7 +980,7 @@ class Resident:
             return None
         need_m = not (COARSE_HIFI4 and ref_key is not None and self.ref_key == (ref_key, self.nc, self.nc2, COARSE_HIFI4))
         with self._on(pkey):
-            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m)
+            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=COARSE_HIFI4)
 
     def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None):
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
@@ -990,7 +1000,7 @@ class Resident:
         n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
         hifi4 = COARSE_HIFI4 if prior is not None else 0
         need_m = not (hifi4 and ref_key is not None and self.ref_key == (ref_key, n, n2, hifi4))
-        dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m) if pre is None else pre
+        dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4) if pre is None else pre
         if ops is not None:
             U0, V0, M0, A20 = ops
         pad = lambda v: np.pad(v, (0, nb - len(v)))[:, None]    # noqa: E731
