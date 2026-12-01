@@ -196,11 +196,10 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(out) + acc(lane_map) + acc(table) + acc(img)
+                                   compile_time_args=acc(out) + acc(lane_map) + acc(table)
                                    + [NC, int(T > 0), fold, SP, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"]],
                                    runtime_args=rt,
-                                   common_runtime_args=[out.buffer_address(), lane_map.buffer_address(), table.buffer_address()]
-                                   + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
+                                   common_runtime_args=[out.buffer_address(), lane_map.buffer_address(), table.buffer_address()],
                                    config=ttnn.WriterConfigDescriptor())
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
