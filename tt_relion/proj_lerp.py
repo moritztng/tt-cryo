@@ -257,7 +257,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
         OB = min(PROJ_OB, ob_cap)
         # Keep total CB L1 under 1,420 KB (BH usable ~1,464 KB) for any T/NG/SP.
         fold_b = (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
-        fixed_b = (80 + 2 * T + NG * NA + T) * _PAGE + fold_b + 5184
+        fixed_b = (80 + 2 * T + NG * NA + T) * _PAGE + fold_b + 1088
         while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
             OB -= 1
         if OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
@@ -309,7 +309,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
         cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1),
                cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
                cb(CB_XY, f32, _PAGE, 4), cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1),
-               cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_FLAG, ttnn.uint32, 5120 if OB > 1 else 1024, 1),
+               cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_FLAG, ttnn.uint32, 1024, 1),
                cb(CB_A, f32, _PAGE, cb_a_depth), cb(CB_GB, f32, _PAGE, 2),
                cb(CB_ACC, f32, _PAGE, (OB * NG + 1) * T), cb(CB_B, f32, _PAGE, 2)]
         cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
