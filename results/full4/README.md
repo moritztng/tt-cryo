@@ -1,0 +1,60 @@
+# Full-job integration, fourth wave (rlx-full4)
+
+Branch `wk/rlx-full4` off `wk/rlx-full3` (`089a3b98`). 105,247-particle EMPIAR-10028 3D auto-refine on 32 Blackhole
+chips (9 MPI ranks, K=4 chips per rank, `--j 288`, `--pool 12`).
+
+## Pre-job 32-chip ABBA15 (04:10Z to 04:36Z, 1 Dec)
+
+`full14` base (`e5eb6e5b`, `relion-xu`, `WAVG=252`, `TRIM=1`) vs `full15` candidate (`89a1ea8b`, `relion-xy`,
+`WAVG=248`/`WAVG_FUSED=248`, `TRIM` dropped):
+- `wk/rlx-iter2 9d2c912e`: levers 4b and 9 (iter1+final-only `malloc_trim`, parallel M-step and `solventFlatten` 3D loops).
+- `wk/rlx-global2 1571a486` + `47c07268`: levers 15, 16, 18, 19 default ON (`proj_rot` fused lerps + unrolled scatter + `images(0)` overlap, `_candidates` small-chunk direct read, fused `direct_pages`, fused all-diagonals `oz_all` + `oz_combine`).
+- `wk/rlx-late2 000bbc76`, `5ffaf798`, `e0cef657`, `2250022a`: levers 1 to 4, 6, 7 (`fast_ops`, native C++ `_wavg_fused`, AVX-512 back-projection splat, dual-RISC-V `proj_rot` + fused `coords()`).
+
+Results (AICLK min 1318 to 1343 MHz, 0 samples under 1200 MHz; 0/105,247 pose rows changed at `it004`, `it018`, `it026`, 1/105,247 at `it014` matching base-vs-base tie-break):
+- `it004`: wall 44.2/44.2 -> 40.2/42.2 s, busy 5.78 -> 4.54 ms/p (0.78x). `--pool 6` flat vs `--pool 12` (RELION E 2 to 3 s slower on `--pool 6`); kept `--pool 12`.
+- `it014`: wall 73.4/70.4 -> 60.3/62.3 s (0.85x), `estep1` 53.4 -> 45.0 s (0.84x).
+- `it018`: wall 50.4/48.4 -> 44.3/47.4 s, `estep1` 31.6 -> 29.8 s (0.94x), busy 4.67 -> 3.36 ms/p (0.72x).
+- `it026`: wall 142.0/140.9 -> 119.5/121.4 s (0.85x), `estep1` 121.9 -> 103.1 s (0.85x), busy 11.82 -> 9.00 ms/p (0.76x).
+
+## Eleventh full job, full15: 1,549 s (04:55Z to 05:21Z, 1 Dec)
+
+Tree `89a1ea8b`, build `relion-xy`, 9 ranks, K=4, `--j 288`, `--pool 12`, `TT_RELION_WAVG=248`,
+`TT_RELION_WAVG_FUSED=248`, `TT_RELION_NATIVE=1`, `TT_RELION_ITER_CLOCK=1`, `TT_RELION_RECON_TIMES=1` (`TT_RELION_TRIM`
+dropped). One mpirun, rc=0, 25:48.93 = 1,549 s, 28 iterations, unbroken, 0 real fallbacks, 0 `TT_FATAL`. Against
+`full14` (1,802 s, 28 iterations) that is 0.860x (-253 s); against `full5` (3,787 s, 28 iterations) 0.409x; against the
+8x-A100 screen (1,022.5 s) RATIO_A100 0.660.
+
+Host: load1 0.00 before start, 470 GB available. Foreign CPU stayed between 0.0 and 0.1 cores across all 60 s samples
+during the job (quiet host by D170). load1 0.00 to 304.35. Lowest MemAvailable 103 GB, peak RSS sum 420 GB (44.6 GB per
+rank, 5.2 GB per chip server).
+
+Grade: masked 3.23758 A (band 3.2266 to 3.2704), B -138.728; full map FSC worst shell 0.9975 against the GPU seeds'
+0.9978 (corr 0.997751, margin -0.0004, allowed -0.02), half maps 1.0000 (corr 0.989815 / 0.989918); join 0.495 / 0.491.
+PASS.
+
+AICLK: 1,393 rows over 32 chips at 1 Hz. All 32 are up from row 47 through row 1387 before `run_class001.mrc` (1,341
+rows, 42,912 samples): minimum 1325 MHz, median 1350 MHz, 0 samples under 1200 MHz. The 1 sample at 800 MHz in the
+status line is row 1393 at 1,548 s, 6 s after `run_class001.mrc` was written.
+
+Optimiser file times (s):
+
+| phase | full5 | full12 | full14 | full15 |
+|---|---|---|---|---|
+| it001 | 235 | 45 | 45 | 44 |
+| it002 | 180 | 102 | 104 | 95 |
+| it003 | 55 | 27 | 33 | 28 |
+| it004-it013 | 770 | 299 | 315 | 264 |
+| it014-it017 | 421 | 275 | 188 | 205 |
+| it018 to the last one before 0.234 deg | 773 (seven) | 339 (six) | 308 (six) | 293 (six) |
+| first 0.234 deg iteration starts at | 2,433 | 1,087 | 993 | 929 |
+| 0.234 deg iterations | 788 (three) | 583 (four: 108 / 199 / 139 / 137) | 543 (four: 78 / 202 / 132 / 131) | 378 (four: 65 / 107 / 106 / 101) |
+| final iteration | 566 | 329 | 267 | 242 |
+| wall | 3,787 | 2,006 | 1,802 | 1,549 |
+
+The largest drop is `it024-it027` (`0.234 deg` mark column): 543 -> 378 s (-165 s, 0.70x, mean 95 vs 136 s), driven by
+`WAVG_FUSED=248` activating on `it025` plus the AVX-512 back-projection, `fast_ops`, native `_wavg_fused`, and
+dual-RISC-V `proj_rot`. `it004-it013` drops 315 -> 264 s (0.84x; `it013` stayed at order 2), `it018-it023` drops
+308 -> 293 s (`it023` written at 929 s), and `final` drops 267 -> 242 s (235 s to `run_class001.mrc`). RELION's E-step
+timers sum to 1,195 s over 28 iterations (full14 1,320 s), M 9 s (10 s), outside E and M 345 s (472 s, -127 s). Chips
+are busy 30,372 chip-s over a 1,482 s span (0.640). Raw lines: `full15_status.txt`.
