@@ -43,7 +43,6 @@ OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)    
 RUP = 64        # uploaded rows come in whole steps of this: a fine pass has a new row count on every call, and
                 # each new shape costs seconds of program builds
 TBLK = 1 << 14  # voxels per block of the table build (1 MB of table)
-TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host that upload a large table at once
 K_PACK = os.environ.get("TT_RELION_K_PACK", "1") not in ("", "0")
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s and read_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
@@ -89,6 +88,9 @@ COARSE_PIPE = os.environ.get("TT_RELION_COARSE_PIPE", "1") not in ("", "0")
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
+# Chips of a host that upload a large table at once. With CHIP_TABLE=1 the upload is 8 B/voxel (~1.5 GB at final,
+# vs 12 GB when host-built), so 16 concurrent turns use ~24 GB transiently and cut final's model upload ~4x.
+TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "16" if CHIP_TABLE else "4"))
 
 
 def _nb(tiles, most):
@@ -156,8 +158,10 @@ def _model_pages(mdl, X, Y):
     """mdl float32 [nvox, 2] -> [M, 1024] for proj_lerp.corner_table: VP voxels a page, then zeros as far as the last
     voxel's corners reach and one page more (a core reads two pages per corner pair)."""
     nvox = len(mdl)
-    m = np.zeros(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
-    m.reshape(-1)[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
+    m = np.empty(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
+    flat = m.reshape(-1)
+    flat[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
+    flat[2 * nvox:] = 0.0
     return m
 
 
@@ -271,6 +275,7 @@ class Resident:
 
     def _sleep_sync(self, t0, key, per=1):
         """SYNC_SLEEP + OVERLAP hook + synchronize_device without modifying phase totals (for sub-steps inside a phase)."""
+        slept = 0.0
         if SYNC_SLEEP > 0 and key is not None:
             due = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per
             d = due - time.time()
@@ -281,16 +286,24 @@ class Resident:
                 self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
                 d = due - time.time()
             if d > 0.003:
+                d = min(d, 0.5)
                 time.sleep(d)
+                slept = d
                 self.c["slept_s"] += d
+        t_sync = time.time()
         ttnn.synchronize_device(self.dev)
         t1 = time.time()
+        dt = t1 - t0
         if SYNC_SLEEP > 0 and key is not None:
             p = self.pred.setdefault(key, None)
             if p is None:
                 self.pred[key] = []
-            else:
-                p.append((t1 - t0) / per)
+            elif slept > 0.0 and (t1 - t_sync) < 0.0005:
+                # Overshot the chip: decay aggressively instead of feeding our own sleep back into pred.
+                if p:
+                    p[:] = [min(p) * 0.5]
+            elif dt < 1.5:
+                p.append(dt / per)
                 p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
         return t1
 
