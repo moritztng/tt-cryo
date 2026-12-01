@@ -28,24 +28,6 @@ inline void cp(uint32_t cb, uint32_t t, uint32_t d) {
     copy_tile(cb, t, d);
 }
 
-inline void lerp(uint32_t cb_ab, uint32_t ia, uint32_t ib, uint32_t jf, uint32_t cb_o) {
-    tile_regs_acquire();
-    copy_tile_to_dst_init_short(cb_ab);
-    copy_tile(cb_ab, ia, 0);
-    copy_tile(cb_ab, ib, 1);
-    cp(cb_f, jf, 2);
-    sub_binary_tile_init();
-    sub_binary_tile(1, 0, 1);
-    mul_binary_tile_init();
-    mul_binary_tile(1, 2, 1);
-    add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_tile(0, cb_o);
-    tile_regs_release();
-}
-
 inline void coords() {
     cb_wait_front(cb_xy, 2);
     cb_reserve_back(cb_p, 3);
@@ -72,10 +54,11 @@ inline void coords() {
     cb_reserve_back(cb_q, 3);
     for (uint32_t a = 0; a < 3; ++a) {
         tile_regs_acquire();
-        cp(cb_p, 0, 0);
+        copy_tile_to_dst_init_short(cb_p);
+        copy_tile(cb_p, 0, 0);
+        copy_tile(cb_p, a, 1);
         ltz_tile_init();
         ltz_tile(0);
-        cp(cb_p, a, 1);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 2);
         add_binary_tile_init();
@@ -93,8 +76,9 @@ inline void coords() {
     cb_reserve_back(cb_f, 3);
     for (uint32_t a = 0; a < 3; ++a) {
         tile_regs_acquire();
-        cp(cb_q, a, 0);
-        cp(cb_q, a, 1);
+        copy_tile_to_dst_init_short(cb_q);
+        copy_tile(cb_q, a, 0);
+        copy_tile(cb_q, a, 1);
         rounding_op_tile_init();
         floor_tile(1);
         sub_binary_tile_init();
@@ -110,16 +94,19 @@ inline void coords() {
     copy_tile_to_dst_init_short(cb_p);
     copy_tile(cb_p, 0, 0);
     copy_tile(cb_p, 0, 1);
+    copy_tile(cb_p, 0, 2);
     mul_binary_tile_init();
-    mul_binary_tile(1, 1, 1);
-    cp(cb_p, 1, 2);
+    mul_binary_tile(1, 2, 1);
+    copy_tile(cb_p, 1, 2);
+    copy_tile(cb_p, 1, 3);
     mul_binary_tile_init();
-    mul_binary_tile(2, 2, 2);
+    mul_binary_tile(2, 3, 2);
     add_binary_tile_init();
     add_binary_tile(1, 2, 1);
-    cp(cb_p, 2, 2);
+    copy_tile(cb_p, 2, 2);
+    copy_tile(cb_p, 2, 3);
     mul_binary_tile_init();
-    mul_binary_tile(2, 2, 2);
+    mul_binary_tile(2, 3, 2);
     add_binary_tile_init();
     add_binary_tile(1, 2, 1);
     tile_regs_commit();
@@ -135,20 +122,75 @@ inline void coords() {
 inline void lerps(uint32_t cb_o) {
     cb_wait_front(cb_v, 16);
     cb_wait_front(cb_f, 3);
-    cb_reserve_back(cb_x, 8);
-    for (uint32_t zy = 0; zy < 4; ++zy)
-        for (uint32_t p = 0; p < 2; ++p) lerp(cb_v, 2 * (2 * zy) + p, 2 * (2 * zy + 1) + p, 0, cb_x);
-    cb_push_back(cb_x, 8);
-    cb_pop_front(cb_v, 16);
-    cb_wait_front(cb_x, 8);
     cb_reserve_back(cb_y, 4);
-    for (uint32_t z = 0; z < 2; ++z)
-        for (uint32_t p = 0; p < 2; ++p) lerp(cb_x, (2 * z) * 2 + p, (2 * z + 1) * 2 + p, 1, cb_y);
+    for (uint32_t z = 0; z < 2; ++z) {
+        for (uint32_t p = 0; p < 2; ++p) {
+            const uint32_t base = 8 * z + p;
+            tile_regs_acquire();
+            copy_tile_to_dst_init_short(cb_v);
+            copy_tile(cb_v, base, 0);
+            copy_tile(cb_v, base + 2, 1);
+            copy_tile_to_dst_init_short(cb_f);
+            copy_tile(cb_f, 0, 2);
+            sub_binary_tile_init();
+            sub_binary_tile(1, 0, 1);
+            mul_binary_tile_init();
+            mul_binary_tile(1, 2, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 3);
+            copy_tile_to_dst_init_short(cb_v);
+            copy_tile(cb_v, base + 4, 0);
+            copy_tile(cb_v, base + 6, 1);
+            sub_binary_tile_init();
+            sub_binary_tile(1, 0, 1);
+            mul_binary_tile_init();
+            mul_binary_tile(1, 2, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 1);
+            copy_tile_to_dst_init_short(cb_f);
+            copy_tile(cb_f, 1, 2);
+            sub_binary_tile_init();
+            sub_binary_tile(1, 3, 1);
+            mul_binary_tile_init();
+            mul_binary_tile(1, 2, 1);
+            add_binary_tile_init();
+            add_binary_tile(3, 1, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_y);
+            tile_regs_release();
+        }
+    }
     cb_push_back(cb_y, 4);
-    cb_pop_front(cb_x, 8);
+    cb_pop_front(cb_v, 16);
     cb_wait_front(cb_y, 4);
     cb_reserve_back(cb_o, 2);
-    for (uint32_t p = 0; p < 2; ++p) lerp(cb_y, p, 2 + p, 2, cb_o);
+    tile_regs_acquire();
+    copy_tile_to_dst_init_short(cb_y);
+    copy_tile(cb_y, 0, 0);
+    copy_tile(cb_y, 2, 1);
+    copy_tile_to_dst_init_short(cb_f);
+    copy_tile(cb_f, 2, 2);
+    sub_binary_tile_init();
+    sub_binary_tile(1, 0, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(1, 2, 1);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 3);
+    copy_tile_to_dst_init_short(cb_y);
+    copy_tile(cb_y, 1, 0);
+    copy_tile(cb_y, 3, 1);
+    sub_binary_tile_init();
+    sub_binary_tile(1, 0, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(1, 2, 1);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(3, cb_o);
+    pack_tile(0, cb_o);
+    tile_regs_release();
     cb_push_back(cb_o, 2);
     cb_pop_front(cb_y, 4);
     cb_pop_front(cb_f, 3);
@@ -159,8 +201,9 @@ inline void d2(uint32_t T, uint32_t NG, bool first, bool last) {
     cb_wait_front(cb_a, 2 * T + 1);
     cb_reserve_back(cb_gb, 2);
     tile_regs_acquire();
-    cp(cb_b, 0, 0);
-    cp(cb_b, 1, 1);
+    copy_tile_to_dst_init_short(cb_b);
+    copy_tile(cb_b, 0, 0);
+    copy_tile(cb_b, 1, 1);
     cp(cb_a, 0, 2);
     mul_binary_tile_init();
     mul_binary_tile(0, 2, 0);
