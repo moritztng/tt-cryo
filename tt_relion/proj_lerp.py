@@ -102,7 +102,7 @@ ROT_DIR = kernel_dir("proj_rot")
 # 1: the SFPU makes the next chunk's coordinates before this chunk's lerps, so the reader's gather and the lerps overlap
 AHEAD = int(os.environ.get("TT_RELION_PROJ_AHEAD", "0"))
 # Max same-particle orientations grouped per chunk when direct mode runs with part_counts (0 disables -> OB=1).
-PROJ_OB = int(os.environ.get("TT_RELION_PROJ_OB", "6"))
+PROJ_OB = int(os.environ.get("TT_RELION_PROJ_OB", "12"))
 PROJ_OB_PIPE = int(os.environ.get("TT_RELION_PROJ_OB_PIPE", "1"))
 PROJ_OB_SHELLS = int(os.environ.get("TT_RELION_PROJ_OB_SHELLS", "1"))
 PROJ_OB_G2 = int(os.environ.get("TT_RELION_PROJ_OB_G2", "4"))
@@ -248,9 +248,10 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
         return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
 
     # Choose orientation-group size OB (same-particle reuse of cb_xy + cb_a per chunk) within L1 budget.
+    cb_a_depth = NG * NA
     if T and part_counts is not None and not AHEAD and (not shells or PROJ_OB_SHELLS) and PROJ_OB > 1 and NG <= 2 and w1 >= PROJ_OB_MIN_W1:
         if NG == 1:
-            ob_cap = 6 if T <= 10 else 4
+            ob_cap = 12 if T <= 10 else 4
         else:
             ob_cap = PROJ_OB_G2 if w1 >= 4 else min(PROJ_OB_G2, 3)
         OB = min(PROJ_OB, ob_cap)
@@ -259,6 +260,8 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
         fixed_b = (80 + 2 * T + NG * NA + T) * _PAGE + fold_b + 1088
         while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
             OB -= 1
+        if OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
+            cb_a_depth = 2 * NG * NA
     else:
         OB = 1
     p_ends = None
@@ -307,7 +310,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
                cb(CB_XY, f32, _PAGE, 4), cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1),
                cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_FLAG, ttnn.uint32, 1024, 1),
-               cb(CB_A, f32, _PAGE, NG * NA), cb(CB_GB, f32, _PAGE, 2),
+               cb(CB_A, f32, _PAGE, cb_a_depth), cb(CB_GB, f32, _PAGE, 2),
                cb(CB_ACC, f32, _PAGE, (OB * NG + 1) * T), cb(CB_B, f32, _PAGE, 2)]
         cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
         cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
@@ -343,8 +346,9 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     src = lambda n: str(ROT_DIR / n)  # noqa: E731
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     lim = struct.unpack("<I", struct.pack("<f", float(geom["maxR2"] + 1)))[0]
+    ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
     rct = acc(table) + acc(pix) + acc(rot) + acc(img) + [NC, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"],
-                                                         -geom["initZ"], int(T > 0), OB]
+                                                         -geom["initZ"], int(T > 0), OB, ca_pre]
     reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rt,
                                    common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address()]
@@ -352,7 +356,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=acc(out) + acc(lane_map) + acc(table) + acc(img)
-                                   + [NC, int(T > 0), fold, SP, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"], OB],
+                                   + [NC, int(T > 0), fold, SP, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"], OB, ca_pre],
                                    runtime_args=rt,
                                    common_runtime_args=[out.buffer_address(), lane_map.buffer_address(), table.buffer_address()]
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
