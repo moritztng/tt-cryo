@@ -14,6 +14,55 @@ inline int32_t f2u(uint32_t b) {
     const uint32_t e = (b >> 23) - 127u;
     return int32_t(((b & 0x7fffffu) | 0x800000u) >> (23u - e));
 }
+inline uint32_t clz32(uint32_t x) {
+    uint32_t n = 0;
+    if ((x & 0xffff0000u) == 0u) { n += 16; x <<= 16; }
+    if ((x & 0xff000000u) == 0u) { n += 8;  x <<= 8; }
+    if ((x & 0xf0000000u) == 0u) { n += 4;  x <<= 4; }
+    if ((x & 0xc0000000u) == 0u) { n += 2;  x <<= 2; }
+    if ((x & 0x80000000u) == 0u) { n += 1; }
+    return n;
+}
+// Exact IEEE-754 round-to-nearest-even conversion of ((uint64_t(hi) << 32) | lo) * 2^-40 to float32 bits.
+inline uint32_t u64_to_f32_m40(uint32_t lo, uint32_t hi) {
+    if ((lo | hi) == 0u) return 0u;
+    uint32_t msb, mant;
+    if (hi != 0u) {
+        msb = 63u - clz32(hi);
+        const uint32_t sh = msb - 23u;
+        if (sh > 32u) {
+            const uint32_t s = sh - 32u;
+            mant = hi >> s;
+            const uint32_t rem = hi & ((1u << s) - 1u);
+            const uint32_t half = 1u << (s - 1u);
+            if (rem > half || (rem == half && (lo != 0u || (mant & 1u)))) mant++;
+        } else if (sh == 32u) {
+            mant = hi;
+            if (lo > 0x80000000u || (lo == 0x80000000u && (mant & 1u))) mant++;
+        } else {
+            mant = (hi << (32u - sh)) | (lo >> sh);
+            const uint32_t rem = lo & ((1u << sh) - 1u);
+            const uint32_t half = 1u << (sh - 1u);
+            if (rem > half || (rem == half && (mant & 1u))) mant++;
+        }
+    } else {
+        msb = 31u - clz32(lo);
+        if (msb > 23u) {
+            const uint32_t sh = msb - 23u;
+            mant = lo >> sh;
+            const uint32_t rem = lo & ((1u << sh) - 1u);
+            const uint32_t half = 1u << (sh - 1u);
+            if (rem > half || (rem == half && (mant & 1u))) mant++;
+        } else {
+            mant = lo << (23u - msb);
+        }
+    }
+    if (mant >= 0x01000000u) {
+        mant >>= 1;
+        msb++;
+    }
+    return ((msb + 87u) << 23) | (mant & 0x7fffffu);
+}
 }  // namespace
 
 void kernel_main() {
@@ -35,7 +84,7 @@ void kernel_main() {
     constexpr uint32_t OB = get_compile_time_arg_val(base + 10);
     constexpr uint32_t CA_PRE = get_compile_time_arg_val(base + 11);
     constexpr uint32_t cb_stage = 3, cb_rot = 9, cb_flag = 12, cb_out = 16, cb_fold = 18, cb_map = 19;
-    constexpr uint32_t PAGE = 4096, BRICK = 64, ROW = 8 * SP;
+    constexpr uint32_t PAGE = 4096, BRICK = 64, ROW = (FOLD == 3) ? (4 * SP) : (8 * SP);
 
     const auto s_tab = TensorAccessor(tab_args, get_common_arg_val<uint32_t>(2), BRICK);
     const uint32_t stg_l1 = get_write_ptr(cb_stage);
@@ -52,7 +101,7 @@ void kernel_main() {
         (s_tab.get_noc_addr(8) == bank_base[0] + BRICK) && (s_tab.get_noc_addr(15) == bank_base[7] + BRICK);
 
     const uint32_t* map = nullptr;
-    if (FOLD == 2) {
+    if constexpr (FOLD == 2 || FOLD == 3) {
         const uint32_t ml1 = get_write_ptr(cb_map);
         noc_async_read_page(0, TensorAccessor(m_args, get_common_arg_val<uint32_t>(1), PAGE), ml1);
         noc_async_read_barrier();
@@ -65,10 +114,11 @@ void kernel_main() {
     const uint32_t NG = DIRECT ? get_arg_val<uint32_t>(4) : 1;
     const uint32_t TL = DIRECT ? get_arg_val<uint32_t>(6) : 0;
     const uint32_t n_runs = get_arg_val<uint32_t>(7);
-    const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0), FOLD == 2 ? ROW : FOLD ? 256 * NG : PAGE);
+    const auto so = TensorAccessor(
+        o_args, get_common_arg_val<uint32_t>(0), (FOLD == 2 || FOLD == 3) ? ROW : FOLD ? 256 * NG : PAGE);
 
     const auto emit_direct = [&](uint32_t o, uint32_t r_ni, uint32_t ng_r) {
-        if constexpr (FOLD == 2) {
+        if constexpr (FOLD == 2 || FOLD == 3) {
             const uint32_t fl1 = get_write_ptr(cb_fold);
             uint32_t* f = reinterpret_cast<uint32_t*>(fl1);
             for (uint32_t g = 0; g < ng_r; ++g) {
@@ -81,8 +131,9 @@ void kernel_main() {
                     asm volatile("" ::: "memory");
                     const uint32_t* in_t = reinterpret_cast<const uint32_t*>(rd);
                     uint32_t bad = 0;
-                    uint32_t* a = f + t * 2 * SP;
-                    for (uint32_t s = 0; s < 2 * SP; ++s) a[s] = 0;
+                    uint32_t* a = (FOLD == 3) ? (f + T * SP) : (f + t * 2 * SP);
+                    constexpr uint32_t acc_words = (FOLD == 3) ? (2 * (SP - 3)) : (2 * SP);
+                    for (uint32_t s = 0; s < acc_words; ++s) a[s] = 0;
                     uint32_t cur_s = map[0] << 1;
                     uint32_t slo = 0, shi = 0;
                     for (uint32_t k = 0; k < 1024; ++k) {
@@ -123,7 +174,22 @@ void kernel_main() {
                         a[cur_s] = l;
                         a[cur_s + 1] = a[cur_s + 1] + shi + (l < slo ? 1u : 0u);
                     }
-                    a[2 * SP - 1] = bad;
+                    if constexpr (FOLD == 3) {
+                        uint32_t* out_row = f + t * SP;
+                        uint32_t tot_lo = 0, tot_hi = 0;
+                        for (uint32_t s = 0; s < SP - 3; ++s) {
+                            const uint32_t lo = a[2 * s];
+                            const uint32_t hi = a[2 * s + 1];
+                            tot_lo += lo;
+                            tot_hi += hi + (tot_lo < lo ? 1u : 0u);
+                            out_row[s] = u64_to_f32_m40(lo, hi);
+                        }
+                        out_row[SP - 3] = tot_lo;
+                        out_row[SP - 2] = tot_hi;
+                        out_row[SP - 1] = bad;
+                    } else {
+                        a[2 * SP - 1] = bad;
+                    }
                     asm volatile("" ::: "memory");
                     noc_async_write_page(u * T + t, so, fl1 + t * ROW);
                     cb_pop_front(cb_out, 1);

@@ -61,6 +61,8 @@ OWN_NB = int(os.environ.get("TT_RELION_OWN_NB", "0"))
 # product: one program for all orientations of a batch. It takes T_MAX translations per particle; a particle with more
 # takes another pass.
 OWN_DIRECT = int(os.environ.get("TT_RELION_OWN_DIRECT", "0"))
+# 1: FOLD=3 packed float32 shell sums + exact 64-bit d2 total (halves fine readback tensor D; bit-exact d2).
+SHELL_F32 = os.environ.get("TT_RELION_SHELL_F32", "1") not in ("0", "")
 # 1: the chip adds the direct form's 1,024 lane sums itself (exactly, in the writer) and 256 B per orientation come
 # back. 0: the lane sums come back, 4 KB per (orientation, translation), and are added here.
 OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
@@ -1164,7 +1166,8 @@ class Resident:
                 t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
                 p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
-                             half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni)
+                             half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
+                             shell_f32=SHELL_F32)
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, proj_rot.last_variant), len(oi))
                 sh = None
                 v = None
@@ -1180,6 +1183,7 @@ class Resident:
                         s0=s0,
                         d2_off=d2_off[ids] if direct_d2 else None,
                         row_off=row_off[ids] if direct_rows else None,
+                        f32=SHELL_F32,
                     ) if (direct_rows or direct_d2) else None
                     if v_fast is True:
                         d2_filled = True
@@ -1189,6 +1193,11 @@ class Resident:
                         v = v_fast
                         if direct_rows:
                             rows_filled = True
+                    elif SHELL_F32:
+                        assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
+                        tot = (u32[:, :, -2].astype(np.uint64) << 32) | u32[:, :, -3].astype(np.uint64)
+                        v = tot * 2.0 ** -40
+                        sh = u32[:, :, :shells[2]].view(np.float32).astype(np.float64)
                     else:
                         assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
                         u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
@@ -1379,7 +1388,8 @@ class Resident:
             if ("map", key) not in self.pixsets:
                 m = ttnn.from_torch(torch.from_numpy(fold.argmax(1).astype(np.int32)[None]), dtype=ttnn.uint32,
                                     layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                self.pixsets[("map", key)] = (m, shells, -(-(shells + 1) // 8) * 8)
+                sp = -(-(shells + 3) // 4) * 4 if SHELL_F32 else -(-(shells + 1) // 8) * 8
+                self.pixsets[("map", key)] = (m, shells, sp)
             m, _, SP = self.pixsets[("map", key)]
             try:
                 if pre is None and SHIFT and self._turns_ok(lx, ly):

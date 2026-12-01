@@ -190,7 +190,7 @@ def _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=8, c_proj=128)
 
 
 def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=False, shells=None,
-             part_counts=None, part_ni=None):
+             part_counts=None, part_ni=None, shell_f32=False):
     """Full on-chip projection: rot fp32 RM [O, 8] = PF * (e0, e1, e3, e4, e6, e7, 0, 0) per orientation; pix fp32 RM
     [2 NC, 1024] = pixel x, y per 1024-pixel chunk (pad pixels far outside the radius); table as proj_lerp, laid out on the
     padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows.
@@ -233,8 +233,12 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not (fold or shells)
     lane_map, SP = shells or (None, 0)
-    fold = 2 if shells else int(bool(fold))
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([O * NG * T, 2 * SP] if shells else [O, 64 * NG] if fold else [O * NG * T if T else 2 * O * NC, 1024]),
+    fold = (3 if shell_f32 else 2) if shells else int(bool(fold))
+    out_shape = ([O * NG * T, SP] if fold == 3 else
+                 [O * NG * T, 2 * SP] if fold == 2 else
+                 [O, 64 * NG] if fold == 1 else
+                 [O * NG * T if T else 2 * O * NC, 1024])
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape),
                                          ttnn.uint32 if fold else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
     lane_map = out if lane_map is None else lane_map    # the writer takes two tensors; without shells the second is never read
@@ -256,7 +260,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
             ob_cap = PROJ_OB_G2 if w1 >= 4 else min(PROJ_OB_G2, 3)
         OB = min(PROJ_OB, ob_cap)
         # Keep total CB L1 under 1,420 KB (BH usable ~1,464 KB) for any T/NG/SP.
-        fold_b = (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
+        fold_b = (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
         fixed_b = (80 + 2 * T + NG * NA + T) * _PAGE + fold_b + 1088
         while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
             OB -= 1
@@ -314,6 +318,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                cb(CB_ACC, f32, _PAGE, (OB * NG + 1) * T), cb(CB_B, f32, _PAGE, 2)]
         cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
         cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
+        cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 2), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 3 else []
     else:
         cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1), cb(CB_X, f32, _PAGE, 8),
                cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4), cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4),
@@ -325,6 +330,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
             cbs[5] = cb(CB_OUT, f32, _PAGE, 2 * T)
             cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
             cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
+            cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 2), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 3 else []
     rt = ttnn.RuntimeArgs()
     if core_runs:
         for cx, cy, first, per, runs, nis in core_runs:
