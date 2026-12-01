@@ -23,7 +23,7 @@ import ttnn
 
 from .fast_ops import direct_operands_fast, slot_to_dst_flat, unpack_shells_fast
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
-from .proj_lerp import G_MAX, T_MAX, VP, corner_table, proj_rot
+from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
 
 KRUN = 480      # oz_fused's longest K run (15 tiles)
 # TT_RELION_K_FIT=1: the product's runs are sized to K. Padded to whole 480-wide runs, a 576-column product (285
@@ -69,6 +69,10 @@ WIDE = os.environ.get("TT_RELION_PAGE_WIDE", "1") != "0"    # a program's page g
 # 1: the page build makes a translation's phase once for its re and im page (half the tiles through the phase ops), and
 # a chunk's pages are the re pages, the im pages, then g
 HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "1") not in ("", "0")
+# 1: HALF combine uses ttnn.addcmul (4 full-width ops instead of 6); opt-in until float64-gated on a chip
+PAGE_FMA = os.environ.get("TT_RELION_PAGE_FMA", "0") not in ("", "0")
+# 1: fused generic_op direct_pages kernel replaces ~29 ttnn ops in _direct_pages; opt-in until gated on a chip
+PAGE_KERN = HALF and os.environ.get("TT_RELION_PAGE_KERN", "0") not in ("", "0")
 # While the chip runs a phase the server would sleep (SYNC_SLEEP); with OVERLAP it first makes the host operands of the
 # request waiting behind this one (Resident.hook, set by the server), so that batch's host part is off the chip's time.
 OVERLAP = os.environ.get("TT_RELION_OVERLAP", "1") not in ("", "0")
@@ -419,15 +423,30 @@ class Resident:
         marg = 1.0 + float(np.abs(rmin[np.abs(rmin) < FARP / 2]).max()) * 2.0 ** -6
         thr = np.full(rows, -np.inf)
         thr[dr] = (best[pn] + window - plt) / 2 + marg
-        t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)), dtype=ttnn.float32,
-                                layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-        ts = self._sub("rd_thr_s", ts)
+        thr_f = thr[dr].astype(np.float32)
+        t_thr = None
         row_of = np.full(rows, -1, np.int64)
         row_of[dr] = np.arange(len(dr))
         rr, oo, vv = [], [], []
         total_O = sum(O for _, _, O in kept)
         d_full = None
+        g = None if self.dev is None else self.dev.compute_with_storage_grid_size()
+        max_cores = 0 if g is None else int(g.x) * int(g.y)
         for D, o0, O in kept:
+            nc = min(max_cores, (rows // 32) * (-(-O // 32)))
+            if d_full is None and nc > 0 and rows * O <= 2 * nc * 4096:
+                d = ttnn.to_torch(D).numpy()[dr, :O]
+                i = np.flatnonzero(d < thr_f[:, None])
+                if len(i):
+                    r_, c_ = np.divmod(i, O)
+                    rr.append(r_); oo.append(c_ + o0); vv.append(d.reshape(-1)[i])
+                ts = self._sub("rd_dense_s", ts)
+                ttnn.deallocate(D)
+                continue
+            if d_full is None and t_thr is None:
+                t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
+                                        dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+                ts = self._sub("rd_thr_s", ts)
             res = None if d_full is not None else cand_compact(D, t_thr, rows, O, sub=self._sub)
             ts = time.time()
             if res is None:                     # dense fallback: read all remaining chunks into [R, total_O] (already sorted)
@@ -443,7 +462,8 @@ class Resident:
                 r_, c_ = np.divmod(res[0], O)
                 rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
             ttnn.deallocate(D)
-        ttnn.deallocate(t_thr)
+        if t_thr is not None:
+            ttnn.deallocate(t_thr)
         out = self._window_cut(d_full, rr, oo, vv, plt, window, pn, N, total_O)
         self._sub("rd_post_s", ts)
         return out
@@ -622,37 +642,91 @@ class Resident:
         (proj_rot's half). The pages hold the same products, re = cos g re X - sin g im X, im = cos g im X + sin g re X."""
         T, NA, NC = T_MAX, 2 * T_MAX + 1, self.NC
         W = NG * (T if HALF else NA)            # phase tiles a chunk
+        cx, cy = np.zeros((2, n, NG * T))
+        for j, i in enumerate(ids):
+            k = max(min(int(r0[i + 1] - r0[i]) - s0, NG * T), 0)
+            cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
+        if PAGE_KERN:
+            if (self.pkey, "xy") not in self.pages:
+                xy = np.zeros((2, NC * 1024), np.float32)
+                xy[0, :self.P], xy[1, :self.P] = x, y
+                self.pages[self.pkey, "xy"] = [self._put(_wide(xy.reshape(2, NC, 1, 1024)))]
+            t_xy = self.pages[self.pkey, "xy"][0]
+            if G.ndim == 5:
+                Gn = np.zeros((3, n) + G.shape[2:], np.float32)
+                Gn[:, :len(ids)] = G[:, ids]
+            else:
+                G4 = np.zeros((n,) + G.shape[1:], np.float32)
+                G4[:len(ids)] = G[ids]
+                Gn = np.stack([G4[..., 32 * k:32 * k + 32] for k in range(3)], 0)
+            tG = self._put(Gn.reshape(3 * n, NC, 32, 32))
+            xm, ym = self.phase[self.pkey][2:]
+            tp = 2 * np.pi
+            q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(cx).max() * xm + np.abs(cy).max() * ym) / tp + 1))))
+            a = np.rint(cx / tp * q) / q
+            b = np.rint(cy / tp * q) / q
+            par_f = np.zeros((n, 4 * W + 16), np.float32)
+            par_f[:, 0:4 * W:4] = a
+            par_f[:, 1:4 * W:4] = b
+            par_f[:, 2:4 * W:4] = cx - tp * a
+            par_f[:, 3:4 * W:4] = cy - tp * b
+            par_u = par_f.view(np.uint32)
+            par_u[:, 4 * W] = 0xFFFFFFFF
+            if zero:
+                for j, i in enumerate(ids):
+                    z = int(r0[i + 1] - r0[i]) - s0
+                    if 0 <= z < W:
+                        par_u[j, 4 * W] = z
+            t_par = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(par_u.view(np.int32))),
+                                    dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+            t = direct_pages(t_xy, tG, t_par, n, NC, W)
+            _free(tG, t_par)
+            return t
         if (self.pkey, W) not in self.pages:
             xy = np.zeros((2, NC * 1024), np.float32)
             xy[0, :self.P], xy[1, :self.P] = x, y
             self.pages[self.pkey, W] = [self._put(_wide(np.repeat(v.reshape(1, NC, 1, 1024), W, 2))) for v in xy]
         t_x, t_y = self.pages[self.pkey, W]
-        cx, cy = np.zeros((2, n, NG * T))
-        for j, i in enumerate(ids):
-            k = max(min(int(r0[i + 1] - r0[i]) - s0, NG * T), 0)
-            cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
 
         def lin(ca, cb):                        # per page: a = 0 none, then each translation's twice; [n, 1, 1, 32 NA NG]
-            cols = np.zeros((2, n, 1, 1, NG, T if HALF else NA, 32), np.float32)    # HALF: once per translation
-            cols[0, :, 0, 0, :, not HALF:], cols[1, :, 0, 0, :, not HALF:] = (
-                np.repeat(v.reshape(n, NG, T), 1 if HALF else 2, 2)[..., None] for v in (ca, cb))
+            if HALF:
+                cols = np.empty((2, n, 1, 1, W, 32), np.float32)
+                cols[0, :, 0, 0] = ca.reshape(n, W, 1)
+                cols[1, :, 0, 0] = cb.reshape(n, W, 1)
+            else:
+                cols = np.zeros((2, n, 1, 1, NG, NA, 32), np.float32)
+                cols[0, :, 0, 0, :, 1:], cols[1, :, 0, 0, :, 1:] = (
+                    np.repeat(v.reshape(n, NG, T), 2, 2)[..., None] for v in (ca, cb))
             ta, tb = (ttnn.to_layout(self._put(v.reshape(n, 1, 1, W * 32), ttnn.ROW_MAJOR_LAYOUT), ttnn.TILE_LAYOUT)
                       for v in cols)
             px, py = ttnn.multiply(ta, t_x), ttnn.multiply(tb, t_y)
             r = ttnn.add(px, py)
             _free(ta, tb, px, py)
             return r
-        Gn = np.zeros((n,) + G.shape[1:], np.float32)
-        Gn[:len(ids)] = G[ids]
-        g, re, im = (Gn[..., 32 * k:32 * k + 32] for k in range(3))
+        if G.ndim == 5:
+            Gn = np.zeros((3, n) + G.shape[2:], np.float32)
+            Gn[:, :len(ids)] = G[:, ids]
+            g, re, im = Gn[0], Gn[1], Gn[2]
+        else:
+            Gn = np.zeros((n,) + G.shape[1:], np.float32)
+            Gn[:len(ids)] = G[ids]
+            g, re, im = (Gn[..., 32 * k:32 * k + 32] for k in range(3))
         if HALF:
             c, s = self._turn(cx.ravel(), cy.ravel(), lin)
             tre, tim = (_rep(self._put(v), W, 3) for v in (re, im))
-            cr, si = ttnn.multiply(c, tre), ttnn.multiply(s, tim)
-            ci, sr = ttnn.multiply(c, tim), ttnn.multiply(s, tre)
-            _free(c, s, tre, tim)
-            parts = ttnn.subtract(cr, si), ttnn.add(ci, sr), self._put(g)
-            _free(cr, si, ci, sr)
+            if PAGE_FMA:
+                cr, ci = ttnn.multiply(c, tre), ttnn.multiply(c, tim)
+                _free(c)
+                re_p = ttnn.addcmul(cr, s, tim, value=-1.0)
+                im_p = ttnn.addcmul(ci, s, tre, value=1.0)
+                _free(s, tre, tim, cr, ci)
+                parts = re_p, im_p, self._put(g)
+            else:
+                cr, si = ttnn.multiply(c, tre), ttnn.multiply(s, tim)
+                ci, sr = ttnn.multiply(c, tim), ttnn.multiply(s, tre)
+                _free(c, s, tre, tim)
+                parts = ttnn.subtract(cr, si), ttnn.add(ci, sr), self._put(g)
+                _free(cr, si, ci, sr)
             t = ttnn.concat(list(parts), dim=3)
             _free(*parts)
             if zero:
@@ -802,15 +876,26 @@ class Resident:
                     ttnn.deallocate(t)
                 if prior is not None:           # the orientation prior belongs to the column: one more TwoSum here
                     Op = int(sh.shape[1])
-                    ph = np.full(Op, FARP, np.float32)
-                    ph[:r["O"]] = plo[oo:oo + r["O"]]
-                    pl = np.zeros(Op, np.float32)
-                    pl[:r["O"]] = plo[oo:oo + r["O"]] - ph[:r["O"]].astype(np.float64)
-                    t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
-                    sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
-                    lo = ttnn.add(ttnn.add(lo, sp), t_pl)
-                    for t in (t_ph, t_pl):
-                        ttnn.deallocate(t)
+                    p_chunk = plo[oo:oo + r["O"]]
+                    if r["O"] < Op or p_chunk.any():
+                        if ref_key is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
+                            t_ph, t_pl = r["_tph"], r["_tpl"]
+                        else:
+                            ph = np.full(Op, FARP, np.float32)
+                            ph[:r["O"]] = p_chunk
+                            pl = np.zeros(Op, np.float32)
+                            pl[:r["O"]] = p_chunk - ph[:r["O"]].astype(np.float64)
+                            t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
+                            if ref_key is not None:
+                                for old_k in ("_tph", "_tpl"):
+                                    if old_k in r:
+                                        ttnn.deallocate(r[old_k])
+                                r["_p"], r["_tph"], r["_tpl"] = p_chunk.copy(), t_ph, t_pl
+                        sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
+                        lo = ttnn.add(ttnn.add(lo, sp), t_pl)
+                        if ref_key is None:
+                            for t in (t_ph, t_pl):
+                                ttnn.deallocate(t)
                 sh, lo = _rep(sh, rows // nb), _rep(lo, rows // nb)
                 dh, de = tsum(sh, ttnn.neg(Ch))
                 D = ttnn.add(dh, ttnn.subtract(ttnn.add(de, lo), Cl))
@@ -864,7 +949,7 @@ class Resident:
         return A, e, ea
 
     def _direct_operands(self, xr, xi, w):
-        """g, g re X, g im X as tiles [N, NC, 32, 96] (g = sqrt(w)): the host part of _d2_own_direct on chip pages."""
+        """g, g re X, g im X as tiles ([N, NC, 32, 96] via fast C, or contiguous [3, N, NC, 32, 32] fallback)."""
         dk = (self.P, self.NC)
         dst = self._dst_plain.get(dk)
         if dst is None:
@@ -876,7 +961,7 @@ class Resident:
         g = np.sqrt(w.astype(np.float64))
         z = np.zeros((3, len(xr), self.NC * 1024), np.float32)
         z[:, :, :self.P] = g, g * xr, g * xi
-        return _wide(z.reshape(3, len(xr), self.NC, 1024).transpose(1, 2, 0, 3))
+        return z.reshape(3, len(xr), self.NC, 1024)[..., _FACE]
 
     def _direct_operands_lanes(self, xr, xi, w, pix_i32, dst_flat, NC):
         """Fused lane-layout scatter + _direct_operands into [N, NC, 32, 96] fp32, bit-exact."""

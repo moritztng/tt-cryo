@@ -161,4 +161,4 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +#pragma GCC pop_options
 +#endif
  
- } // end of namespace CpuKernels
+ inline void  markSignificant(const XFLOAT  *weights,
