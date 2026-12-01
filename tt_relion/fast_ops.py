@@ -54,15 +54,71 @@ void direct_operands_c(const float *xr, const float *xi, const float *w,
     }
 }
 
+void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
+                          const int32_t *pix, const int32_t *dst_rm,
+                          float *out, int N, int N_pad, int P, int n_pix, int NC) {
+    const size_t pstride = (size_t)NC * 3072;
+    if (pix == NULL) {
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * pstride;
+            for (int c = 0; c < NC; c++) {
+                int j0 = c * 1024;
+                int rem = P - j0;
+                int cnt = rem > 1024 ? 1024 : (rem > 0 ? rem : 0);
+                float *og  = o + (size_t)c * 3072;
+                float *or_ = og + 1024;
+                float *oi_ = og + 2048;
+                for (int l = 0; l < cnt; l++) {
+                    double g = sqrt((double)wx[j0 + l]);
+                    og[l]  = (float)g;
+                    or_[l] = (float)(g * (double)rx[j0 + l]);
+                    oi_[l] = (float)(g * (double)ix[j0 + l]);
+                }
+                if (cnt < 1024) {
+                    size_t z = (size_t)(1024 - cnt) * sizeof(float);
+                    memset(og  + cnt, 0, z);
+                    memset(or_ + cnt, 0, z);
+                    memset(oi_ + cnt, 0, z);
+                }
+            }
+        }
+        if (N_pad > N) {
+            memset(out + (size_t)N * pstride, 0, (size_t)(N_pad - N) * pstride * sizeof(float));
+        }
+    } else {
+        memset(out, 0, (size_t)N_pad * pstride * sizeof(float));
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * pstride;
+            for (int j = 0; j < n_pix; j++) {
+                int p = pix[j];
+                double g = sqrt((double)wx[p]);
+                int d = dst_rm[j];
+                o[d]        = (float)g;
+                o[d + 1024] = (float)(g * (double)rx[p]);
+                o[d + 2048] = (float)(g * (double)ix[p]);
+            }
+        }
+    }
+}
+
 int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *ni,
-                    int n_img, int sp, int S, double *v_out, double *rows_out) {
+                    const int64_t *nt, int n_img, int sp, int S,
+                    double *v_out, float *d2_out, double *rows_out) {
     const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
     const size_t sp2 = (size_t)sp * 2;
     size_t o_global = 0;
     double *rp = rows_out;
+    float *dp = d2_out;
     for (int i = 0; i < n_part; i++) {
         const int64_t oi = on[i];
         const int64_t nii = ni[i];
+        const int64_t nti = nt ? nt[i] : 0;
         for (int64_t o = 0; o < oi; o++, o_global++) {
             for (int t = 0; t < n_img; t++) {
                 const uint32_t *p32 = u32 + (o_global * (size_t)n_img + (size_t)t) * sp2;
@@ -70,13 +126,42 @@ int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const in
                 const uint64_t *p64 = (const uint64_t *)p32;
                 uint64_t tot = 0;
                 for (int s = 0; s < sp; s++) tot += p64[s];
-                v_out[o_global * (size_t)n_img + (size_t)t] = (double)tot * scale;
+                double val = (double)tot * scale;
+                if (v_out != NULL) v_out[o_global * (size_t)n_img + (size_t)t] = val;
+                if (dp != NULL && t < nti) dp[(size_t)t * (size_t)oi + (size_t)o] = (float)val;
                 if (rp != NULL && t < nii) {
                     for (int s = 0; s < S; s++) rp[s] = (double)p64[s] * scale;
                     rp += S;
                 }
             }
         }
+        if (dp != NULL) dp += (size_t)nti * (size_t)oi;
+    }
+    return 0;
+}
+
+int unpack_fold_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *nt,
+                  int NG, int T, float *d2_out) {
+    const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
+    size_t o_global = 0;
+    float *dp = d2_out;
+    for (int i = 0; i < n_part; i++) {
+        const int64_t oi = on[i];
+        const int64_t nti = nt[i];
+        for (int64_t o = 0; o < oi; o++, o_global++) {
+            const uint32_t *base = u32 + o_global * (size_t)NG * 64;
+            for (int g = 0; g < NG; g++) {
+                if (base[(size_t)g * 64 + 63] != 0) return -1;
+            }
+            for (int64_t t = 0; t < nti; t++) {
+                int g = (int)(t / T);
+                int lt = (int)(t - (int64_t)g * T);
+                const uint32_t *p = base + (size_t)g * 64;
+                uint64_t val = ((uint64_t)p[2 * lt + 1] << 32) | (uint64_t)p[2 * lt];
+                dp[(size_t)t * (size_t)oi + (size_t)o] = (float)((double)val * scale);
+            }
+        }
+        dp += (size_t)nti * (size_t)oi;
     }
     return 0;
 }
@@ -120,11 +205,19 @@ def _load_lib():
         lib = ctypes.CDLL(so)
         lib.direct_operands_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4
         lib.direct_operands_c.restype = None
+        lib.direct_operands_rm_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 5
+        lib.direct_operands_rm_c.restype = None
         lib.unpack_shells_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.unpack_shells_c.restype = ctypes.c_int
+        lib.unpack_fold_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.unpack_fold_c.restype = ctypes.c_int
         _LIB = lib
     except Exception:
         _LIB = None
@@ -163,11 +256,41 @@ def direct_operands_fast(xr, xi, w, NC, dst_flat, pix=None):
     return out
 
 
-def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None):
-    """Unpack writer FOLD=2 uint32 [sum(on), n_img, 2*sp] -> (v [sum(on), n_img], ok).
+def slot_to_dst_rm(slot: np.ndarray) -> np.ndarray:
+    """Flat index in [NC, 3, 1024] (channel 0) for each slot = ch*1024 + lane (linear tile-face order)."""
+    s = np.asarray(slot, dtype=np.int32)
+    return ((s >> 10) * 3072 + (s & 1023)).astype(np.int32)
+
+
+def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0):
+    """Bit-exact [N_pad, NC, 3, 1024] fp32 (g, g*xr, g*xi) in linear tile-face order for ROW_MAJOR upload."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    xr_c = np.ascontiguousarray(xr, dtype=np.float32)
+    xi_c = np.ascontiguousarray(xi, dtype=np.float32)
+    w_c = np.ascontiguousarray(w, dtype=np.float32)
+    N, P = xr_c.shape
+    N_pad = max(N, int(n_pad))
+    out = np.empty((N_pad, NC, 3, 1024), dtype=np.float32)
+    pix_ptr = None if pix is None else pix.ctypes.data
+    dst_ptr = None if dst_rm is None else dst_rm.ctypes.data
+    n_pix = 0 if dst_rm is None else len(dst_rm)
+    lib.direct_operands_rm_c(
+        xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
+        pix_ptr, dst_ptr, out.ctypes.data,
+        N, N_pad, P, n_pix, NC,
+    )
+    return out
+
+
+def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None, nt=None, d2_out=None):
+    """Unpack writer FOLD=2 uint32 [sum(on), n_img, 2*sp] -> v [sum(on), n_img] (or True if d2_out filled).
 
     If rows_out (contiguous float64 of length sum(on_i * ni_i) * S) is given, writes the shell
-    rows directly into it in particle-contiguous order. Returns None if C helper unavailable.
+    rows directly into it in particle-contiguous order. If d2_out (contiguous float32 of length
+    sum(nt_i * on_i)) and nt are given, writes transposed [nt_i, on_i] d2 directly into d2_out
+    and skips allocating v. Returns None if C helper unavailable.
     """
     lib = _load_lib()
     if lib is None:
@@ -175,12 +298,32 @@ def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None):
     u_c = np.ascontiguousarray(u32, dtype=np.uint32)
     on_c = np.ascontiguousarray(on, dtype=np.int64)
     ni_c = np.ascontiguousarray(ni, dtype=np.int64)
+    nt_c = None if nt is None else np.ascontiguousarray(nt, dtype=np.int64)
     tot_o = int(on_c.sum())
-    v = np.empty((tot_o, n_img), dtype=np.float64)
+    v = None if (d2_out is not None and nt_c is not None) else np.empty((tot_o, n_img), dtype=np.float64)
+    v_ptr = 0 if v is None else v.ctypes.data
+    d_ptr = 0 if (d2_out is None or nt_c is None) else d2_out.ctypes.data
+    nt_ptr = 0 if nt_c is None else nt_c.ctypes.data
     r_ptr = 0 if rows_out is None else rows_out.ctypes.data
     rc = lib.unpack_shells_c(
         u_c.ctypes.data, len(on_c), on_c.ctypes.data, ni_c.ctypes.data,
-        n_img, sp, S, v.ctypes.data, r_ptr,
+        nt_ptr, n_img, sp, S, v_ptr, d_ptr, r_ptr,
     )
     assert rc == 0, "a lane sum outside the range of the chip's fold"
-    return v
+    return True if v is None else v
+
+
+def unpack_fold_fast(u32, on, nt, NG, T, d2_out):
+    """Unpack writer FOLD=1 uint32 [sum(on), NG, 64] directly into transposed [nt_i, on_i] float32 d2_out."""
+    lib = _load_lib()
+    if lib is None:
+        return False
+    u_c = np.ascontiguousarray(u32, dtype=np.uint32)
+    on_c = np.ascontiguousarray(on, dtype=np.int64)
+    nt_c = np.ascontiguousarray(nt, dtype=np.int64)
+    rc = lib.unpack_fold_c(
+        u_c.ctypes.data, len(on_c), on_c.ctypes.data, nt_c.ctypes.data,
+        int(NG), int(T), d2_out.ctypes.data,
+    )
+    assert rc == 0, "a lane sum outside the range of the chip's fold"
+    return True

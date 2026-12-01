@@ -221,7 +221,7 @@ PAGES_DIR = kernel_dir("direct_pages")
 def direct_pages(xy, G, params, n, NC, W):
     """Fused on-chip image-page builder for proj_rot's HALF layout: one generic_op replacing ~29 ttnn ops.
 
-    xy: fp32 TILE [2, NC, 32, 32] (x, y per chunk); G: fp32 TILE [3, n, NC, 32, 32] (g, g re X, g im X);
+    xy: fp32 TILE [2, NC, 32, 32] (x, y per chunk); G: fp32 RM [3*n*NC, 1024] (linear tile-face g, g re X, g im X);
     params: uint32 RM [n, 4*W + 16] (per particle: W x (a, b, da, db) float32 bits, then z_idx or 0xFFFFFFFF).
     Out: fp32 TILE [n, NC, 32, 32 * (2*W + 1)] = [re_0..re_{W-1}, im_0..im_{W-1}, g] per (particle, chunk).
     """
