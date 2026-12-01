@@ -167,7 +167,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     f32 = ttnn.float32
     cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1), cb(CB_X, f32, _PAGE, 8),
            cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4), cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4),
-           cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 32, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 3),
+           cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 3),
            cb(CB_FLAG, ttnn.uint32, 1024, 1)]
     if T:
         cbs += [cb(CB_A, f32, _PAGE, 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T),
@@ -196,8 +196,10 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(out) + acc(lane_map) + [NC, int(T > 0), fold, SP], runtime_args=rt,
-                                   common_runtime_args=[out.buffer_address(), lane_map.buffer_address()],
+                                   compile_time_args=acc(out) + acc(lane_map) + acc(table)
+                                   + [NC, int(T > 0), fold, SP, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"]],
+                                   runtime_args=rt,
+                                   common_runtime_args=[out.buffer_address(), lane_map.buffer_address(), table.buffer_address()],
                                    config=ttnn.WriterConfigDescriptor())
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
@@ -206,5 +208,8 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
                                     compile_time_args=[NC, AHEAD, int(T > 0)], runtime_args=rt, config=cfg)
-    ttnn.generic_op([table, pix, rot] + imgs * (T > 0) + ([lane_map] if shells else []) + [out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
+    sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0)]
+    ttnn.generic_op([table, pix, rot] + imgs * (T > 0) + ([lane_map] if shells else []) + [out],
+                    ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs))
     return out

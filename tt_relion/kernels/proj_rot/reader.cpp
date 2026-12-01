@@ -70,6 +70,10 @@ void kernel_main() {
     const uint32_t* stg_p = reinterpret_cast<const uint32_t*>(stg_l1);
     const uint32_t rot_l1 = get_write_ptr(cb_rot);
     const uint32_t* rot_p = reinterpret_cast<const uint32_t*>(rot_l1);
+    volatile tt_l1_ptr uint32_t* mbox = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rot_l1 + 32);
+    volatile tt_l1_ptr uint32_t* sem_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    uint32_t seq = 0;
     // per pixel: 0 = normal, 1 = Friedel-flipped, 2 = outside the radius (L1 scratch CB, not the small RISC-V stack)
     uint8_t* flag = reinterpret_cast<uint8_t*>(get_write_ptr(cb_flag));
 
@@ -109,14 +113,21 @@ void kernel_main() {
             }
 
             cb_wait_front(cb_i, 5);
+            cb_reserve_back(cb_v, 16);
+            const uint32_t rd_i = get_read_ptr(cb_i);
+            const uint32_t wr_v = get_write_ptr(cb_v);
+            mbox[0] = rd_i;
+            mbox[1] = wr_v;
             asm volatile("" ::: "memory");
-            const uint32_t* in0 = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_i));
+            *sem_go = ++seq;
+
+            const uint32_t* in0 = reinterpret_cast<const uint32_t*>(rd_i);
             const uint32_t* in1 = in0 + 1024;
             const uint32_t* in2 = in0 + 2048;
             const uint32_t* in3 = in0 + 3072;
             const uint32_t* in4 = in0 + 4096;
             uint32_t sp = stg_l1;
-            for (uint32_t k = 0; k < 1024; ++k, sp += BRICK) {
+            for (uint32_t k = 0; k < 512; ++k, sp += BRICK) {
                 if (in4[k] >= LIM) {
                     flag[k] = 2;
                     continue;
@@ -131,11 +142,9 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             asm volatile("" ::: "memory");
-            cb_pop_front(cb_i, 5);
 
-            cb_reserve_back(cb_v, 16);
-            uint32_t* v0 = reinterpret_cast<uint32_t*>(get_write_ptr(cb_v));
-            for (uint32_t k = 0; k < 1024; ++k) {
+            uint32_t* v0 = reinterpret_cast<uint32_t*>(wr_v);
+            for (uint32_t k = 0; k < 512; ++k) {
                 const uint8_t f = flag[k];
                 uint32_t* p = v0 + k;
                 if (f == 0) {
@@ -166,7 +175,9 @@ void kernel_main() {
                     *p = 0; p += 1024; *p = 0; p += 1024; *p = 0; p += 1024; *p = 0;
                 }
             }
+            while (*sem_done != seq) {}
             asm volatile("" ::: "memory");
+            cb_pop_front(cb_i, 5);
             cb_push_back(cb_v, 16);
             for (uint32_t g = 0; g < NG; ++g) images(g, (part * NC + ch) * S + g * GS);
         }
