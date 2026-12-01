@@ -186,6 +186,25 @@ int unpack_fold_c(const uint32_t *u32, int n_part, const int64_t *on, const int6
     }
     return 0;
 }
+
+int64_t cand_unpack_raw_c(const uint32_t *o, int stride, const int64_t *cnt,
+                          int nslots, int64_t *idx_out, float *val_out) {
+    int64_t pos = 0;
+    for (int j = 0; j < nslots; j++) {
+        int64_t c = cnt[j];
+        if (c <= 0) continue;
+        const uint32_t *row = o + (size_t)j * (size_t)stride;
+        for (int64_t k = 0; k < c; k++) {
+            idx_out[pos] = (int64_t)row[2 * k];
+            uint32_t vb = row[2 * k + 1];
+            float vf;
+            memcpy(&vf, &vb, sizeof(float));
+            val_out[pos] = vf;
+            pos++;
+        }
+    }
+    return pos;
+}
 """
 
 _LIB = None
@@ -240,6 +259,11 @@ def _load_lib():
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.unpack_fold_c.restype = ctypes.c_int
+        lib.cand_unpack_raw_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.cand_unpack_raw_c.restype = ctypes.c_int64
         _LIB = lib
     except Exception:
         _LIB = None
@@ -355,3 +379,22 @@ def unpack_fold_fast(u32, on, nt, NG, T, d2_out, s0=0, d2_off=None):
     )
     assert rc == 0, "a lane sum outside the range of the chip's fold"
     return True
+
+
+def cand_unpack_raw_fast(o, cnt):
+    """Unpack cand_compact OUT [nslots, stride] uint32 using cnt [nslots] int64 -> (idx int64, val float32)."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    o_c = np.ascontiguousarray(o.view(np.uint32))
+    cnt_c = np.ascontiguousarray(cnt, dtype=np.int64)
+    total = int(cnt_c.sum())
+    idx = np.empty(total, dtype=np.int64)
+    val = np.empty(total, dtype=np.float32)
+    if total > 0:
+        lib.cand_unpack_raw_c(
+            o_c.ctypes.data, int(o_c.shape[1]), cnt_c.ctypes.data, int(len(cnt_c)),
+            idx.ctypes.data, val.ctypes.data,
+        )
+    return idx, val
+

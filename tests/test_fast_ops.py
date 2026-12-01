@@ -166,3 +166,29 @@ def test_unpack_fold_bit_exact_and_overflow():
         u32_bad[10, NG - 1, 63] = 1
         with pytest.raises(AssertionError):
             unpack_fold_fast(u32_bad, on, nt, NG, T, got)
+
+
+def test_cand_unpack_raw_bit_exact():
+    from tt_relion.fast_ops import cand_unpack_raw_fast
+    rng = np.random.default_rng(7)
+    nslots, stride = 240, 512
+    cnt = rng.integers(0, 80, size=nslots, dtype=np.int64)
+    cnt[::4] = 0
+    o = np.zeros((nslots, stride), dtype=np.uint32)
+    of = o.view(np.float32)
+    for j in range(nslots):
+        c = int(cnt[j])
+        if c:
+            o[j, 0:2 * c:2] = rng.integers(0, 2000000, size=c, dtype=np.uint32)
+            of[j, 1:2 * c:2] = rng.normal(size=c).astype(np.float32)
+    got = cand_unpack_raw_fast(o, cnt)
+    assert got is not None
+    idx_c, val_c = got
+    nz = np.flatnonzero(cnt)
+    idx_np = np.concatenate([o[j, 0:2 * cnt[j]:2] for j in nz]).astype(np.int64)
+    val_np = np.concatenate([of[j, 1:2 * cnt[j]:2] for j in nz])
+    assert np.array_equal(idx_c, idx_np)
+    assert np.array_equal(val_c.view(np.uint32), val_np.view(np.uint32))
+    idx0, val0 = cand_unpack_raw_fast(o, np.zeros(nslots, dtype=np.int64))
+    assert len(idx0) == 0 and len(val0) == 0
+
