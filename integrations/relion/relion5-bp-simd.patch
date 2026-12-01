@@ -237,14 +237,14 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  void AccBackprojector::splatTake(AccSplatLog::Lists &log)
  {
 @@ -161,6 +226,11 @@
- 				{
- 					const AccSplatPixel *px = &take[k][0];
- 					const size_t run1 = take[k].size();
+ 			{
+ 				const AccSplatPixel *px = &take[k][0];
+ 				const size_t run1 = take[k].size();
 +#ifdef TT_SPLAT_AVX512
-+					static const int ahead = []{ const char *e = getenv("TT_RELION_SPLAT_AHEAD"); return e ? atoi(e) : 0; }();
-+					tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, ahead);
-+					continue;
++				static const int ahead = []{ const char *e = getenv("TT_RELION_SPLAT_AHEAD"); return e ? atoi(e) : 0; }();
++				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, ahead);
++				continue;
 +#endif
- 					for (size_t i = 0; i < run1; i++)
- 					{
- 						// TT_RELION_SPLAT_AHEAD=<n> (rlx-lsum): fetch the eight voxel pairs of the pixel n places ahead in its
+ 				for (size_t i = 0; i < run1; i++)
+ 				{
+ 					// TT_RELION_SPLAT_AHEAD=<n> (rlx-lsum): fetch the eight voxel pairs of the pixel n places ahead in its
