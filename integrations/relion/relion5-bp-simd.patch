@@ -587,3 +587,29 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
  	}
  	TTProf::toc(tail ? region : r_apply);
  	std::unique_lock<std::mutex> l(splat->lists);
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -1130,6 +1130,24 @@
+ #else
+ 			{
++			static const int bp_workers = []{ const char *e = getenv("TT_RELION_BP_WORKERS"); return (e && e[0]) ? atoi(e) : 0; }();
++			struct BpGate {
++				bool held;
++				explicit BpGate(int lim): held(lim > 0) {
++					if (!held) return;
++					std::unique_lock<std::mutex> lk(mu());
++					cv().wait(lk, [&]{ return active() < lim; });
++					active()++;
++				}
++				~BpGate() {
++					if (!held) return;
++					{ std::lock_guard<std::mutex> lk(mu()); active()--; }
++					cv().notify_one();
++				}
++				static std::mutex &mu() { static std::mutex m; return m; }
++				static std::condition_variable &cv() { static std::condition_variable c; return c; }
++				static int &active() { static int a = 0; return a; }
++			} bp_gate(bp_workers);
+ 			AccSplatLog::Lists splat_log, *defer = NULL;
+ 			AccOrientRows *rows = shared_grid ? BP.shared : NULL;
+ 			if (rows) rows->splat = &CpuKernels::splatShared;
