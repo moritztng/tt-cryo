@@ -8,7 +8,7 @@ Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
 
 --- a/src/acc/cpu/cpu_kernels/wavg.h
 +++ b/src/acc/cpu/cpu_kernels/wavg.h
-@@ -11,8 +11,123 @@
+@@ -11,9 +11,122 @@
  #include "src/acc/cpu/cpu_kernels/helper.h"
  #include "src/acc/tt/tt_profile.h"
  
@@ -25,7 +25,7 @@ Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
 +
  namespace CpuKernels
  {
-+
+ 
 +static inline bool tt_wavg_simd_enabled() {
 +	static const bool on = !(getenv("TT_RELION_WAVG_SIMD") && atoi(getenv("TT_RELION_WAVG_SIMD")) == 0);
 +	return on;
@@ -127,10 +127,11 @@ Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
 +	}
 +}
 +#endif
- 
++
  // sincos lookup table optimization. Function translatePixel calls
  // sincos(x*tx + y*ty). We precompute 2D lookup tables for x and y directions.
-@@ -94,6 +209,54 @@
+ // The first dimension is x or y pixel index, and the second dimension is x or y
+@@ -94,6 +207,55 @@
  
  		XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
  		if (sumsThroughZ()) zrows.orientation(g_weights + bid * trans_num, significant_weight, weight_norm_inverse);
@@ -186,7 +187,7 @@ Applies on top of relion5-sums-z (requires SUMS_SHARED=1 REF_CACHE=1 SUMS_Z=1):
  		unsigned long pixel = 0;
  		for(int iy = 0; iy < ySize; iy++) {
  			int xstart = 0, xend = xSize;
-@@ -437,4 +600,8 @@
+@@ -437,4 +599,8 @@
  
  } // end of namespace CpuKernels
  
