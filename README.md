@@ -1,18 +1,27 @@
 # tt-relion
 
-RELION cryo-EM single-particle refinement on Tenstorrent hardware, plus a fast 2D FFT for Blackhole
-and two speed fixes for RELION's own CPU code. Research code, not a product.
+RELION 5 cryo-EM single-particle refinement on Tenstorrent Blackhole hardware, plus a fast 2D FFT
+for Blackhole and CPU speed fixes for RELION itself. Research code, not a product.
+
+On the standard EMPIAR-10028 80S ribosome 3D auto-refinement (105,247 particles, box 360), one
+Tenstorrent Galaxy (32 Blackhole chips, AICLK min 1318 MHz, median 1350 MHz) finishes in **1,338 s**
+(22m 18s) vs **2,782.7 s** (46m 23s) on a tuned 8x NVIDIA A100 SXM4 server (**2.08x faster**),
+reaching **3.24 Å** masked resolution (within the GPU seed floor; worst map-to-map FSC shell 0.9975
+vs 0.9978 across GPU seeds).
 
 ## Status
 
 | | result |
 |---|---|
-| Accuracy | A full RELION-5 3D auto-refinement of the tutorial dataset (4,452 particles) runs with its expectation step on Tenstorrent and reaches **3.79 Å**, RELION's own published resolution to the digit. Per-particle orientations match the CPU reference more closely than RELION's CUDA backend does. |
-| Speed | At best roughly **1x per dollar** against one H200, a projection from measured parts, and 15-36x worse on energy. The refinement stays host-bound, so more chips buy little. |
-| RELION CPU fixes | Two patches make RELION itself **2.2x faster** end to end on CPU, with a bit-identical final map. No Tenstorrent hardware needed. |
+| Speed (EMPIAR-10028) | **1,338 s** on 32 Blackhole chips (one Galaxy, AICLK min 1318 MHz) vs **2,782.7 s** on 8x A100 SXM4 (tuned RELION 5.0 + same CPU patches, 17 ranks, `--j 11`, `--pool 100`, MPS on): **2.08x** wall-clock speedup (**6.12x** vs 1x A100 at 8,180 s). |
+| Per dollar & energy | At **$110,000** Galaxy Blackhole list vs **$175,000** DGX A100 assumed price (NVIDIA publishes no list price), **3.31x** per dollar. Energy: 8x A100 drew **507.3 W** measured GPU power (**0.39 kWh** GPU-only); Galaxy Blackhole is rated **8-10 kW** system average (**3.0-3.7 kWh** system energy over 1,338 s). |
+| Accuracy | **3.2376 Å** masked resolution (GPU seed band 3.2266-3.2704 Å), unmasked 3.9541 Å, map-to-map FSC worst shell 0.9975 vs GPU seeds' 0.9978. On the 4,452-particle tutorial set, reaches **3.79 Å**. |
+| RELION CPU fixes | Two patches (`relion5-coarse-blocking.patch`, `relion5-nonzeroprob.patch`) speed up RELION 5 on CPU with a bit-identical map (also applied to the 8x A100 baseline: 3,158.9 s stock -> 2,831.6 s patched at 9 ranks). No Tenstorrent hardware needed. |
 | 2D FFT | **616,078 images/s** at box 256 in bf16 on one Blackhole chip, 16x the stock ttnn path, within 7e-3 of `numpy.fft`. Box 256 only. |
 
-The FFT and the CPU fixes are the parts most likely to be useful to someone else today.
+Method and architecture: [`docs/resident-estep.md`](docs/resident-estep.md) and
+[`docs/particle-prep.md`](docs/particle-prep.md). Full benchmark logs and per-iteration timings:
+[`results/full5/README.md`](results/full5/README.md).
 
 ## 2D FFT on Blackhole
 
