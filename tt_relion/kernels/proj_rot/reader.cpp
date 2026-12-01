@@ -54,7 +54,7 @@ void kernel_main() {
         cb_reserve_back(cb_a, NA);
         const uint32_t ap = get_write_ptr(cb_a);
         if (TL) {
-            noc_async_read_page(a0 + 2 * NG * TL, s_img, ap);
+            if (g == 0) noc_async_read_page(a0 + 2 * NG * TL, s_img, ap);
             for (uint32_t t = 0; 2 * t + 1 < NA; ++t) {
                 noc_async_read_page(a0 + g * TL + t, s_img, ap + (2 * t + 1) * PAGE);
                 noc_async_read_page(a0 + (NG + g) * TL + t, s_img, ap + (2 * t + 2) * PAGE);
@@ -67,20 +67,25 @@ void kernel_main() {
     };
 
     const uint32_t stg_l1 = get_write_ptr(cb_stage);
-    volatile tt_l1_ptr uint32_t* stg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg_l1);
     const uint32_t rot_l1 = get_write_ptr(cb_rot);
     volatile tt_l1_ptr uint32_t* rot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rot_l1);
     // per pixel: 0 = normal, 1 = Friedel-flipped, 2 = outside the radius (L1 scratch CB, not the small RISC-V stack)
-    volatile tt_l1_ptr uint8_t* flag = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(get_write_ptr(cb_flag));
+    uint8_t* __restrict__ flag = reinterpret_cast<uint8_t*>(get_write_ptr(cb_flag));
 
     for (uint32_t o = o0; o < o0 + no; ++o) {
         noc_async_read_page(o, s_rot, rot_l1);
         noc_async_read_barrier();
         cb_reserve_back(cb_c, 6);
-        volatile tt_l1_ptr uint32_t* c = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_c));
+        uint32_t* __restrict__ c = reinterpret_cast<uint32_t*>(get_write_ptr(cb_c));
         for (uint32_t j = 0; j < 6; ++j) {
             const uint32_t v = rot[j];
-            for (uint32_t k = 0; k < 1024; ++k) c[j * 1024 + k] = v;
+            uint32_t* cj = c + j * 1024;
+            for (uint32_t k = 0; k < 1024; k += 4) {
+                cj[k] = v;
+                cj[k + 1] = v;
+                cj[k + 2] = v;
+                cj[k + 3] = v;
+            }
         }
         cb_push_back(cb_c, 6);
         const uint32_t part = NA ? uint32_t(f2i(rot[6])) : 0;
@@ -91,10 +96,9 @@ void kernel_main() {
             noc_async_read_page(2 * ch + 1, s_pix, xy + PAGE);
             noc_async_read_barrier();
             cb_push_back(cb_xy, 2);
-            if (NA) images(0, (part * NC + ch) * S);
 
             cb_wait_front(cb_i, 5);
-            volatile tt_l1_ptr uint32_t* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_i));
+            const uint32_t* __restrict__ in = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_i));
             uint32_t sp = stg_l1;
             for (uint32_t k = 0; k < 1024; ++k, sp += BRICK) {
                 if (in[4 * 1024 + k] >= LIM) {
@@ -112,23 +116,31 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_pop_front(cb_i, 5);
             cb_reserve_back(cb_v, 16);
-            volatile tt_l1_ptr uint32_t* v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_v));
+            const uint32_t* __restrict__ stg = reinterpret_cast<const uint32_t*>(stg_l1);
+            uint32_t* __restrict__ v = reinterpret_cast<uint32_t*>(get_write_ptr(cb_v));
             for (uint32_t k = 0; k < 1024; ++k) {
-                volatile tt_l1_ptr uint32_t* b = stg + 16 * k;
+                const uint32_t* b = stg + 16 * k;
                 const uint8_t f = flag[k];
                 if (f == 0) {
-                    for (uint32_t j = 0; j < 16; ++j) v[j * 1024 + k] = b[j];
+                    const uint32_t b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3], b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7];
+                    v[0 * 1024 + k] = b0; v[1 * 1024 + k] = b1; v[2 * 1024 + k] = b2; v[3 * 1024 + k] = b3;
+                    v[4 * 1024 + k] = b4; v[5 * 1024 + k] = b5; v[6 * 1024 + k] = b6; v[7 * 1024 + k] = b7;
+                    const uint32_t b8 = b[8], b9 = b[9], b10 = b[10], b11 = b[11], b12 = b[12], b13 = b[13], b14 = b[14], b15 = b[15];
+                    v[8 * 1024 + k] = b8; v[9 * 1024 + k] = b9; v[10 * 1024 + k] = b10; v[11 * 1024 + k] = b11;
+                    v[12 * 1024 + k] = b12; v[13 * 1024 + k] = b13; v[14 * 1024 + k] = b14; v[15 * 1024 + k] = b15;
                 } else if (f == 1) {
-                    for (uint32_t j = 0; j < 16; j += 2) {
-                        v[j * 1024 + k] = b[j];
-                        v[(j + 1) * 1024 + k] = b[j + 1] ^ 0x80000000u;
-                    }
+                    const uint32_t b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3], b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7];
+                    v[0 * 1024 + k] = b0; v[1 * 1024 + k] = b1 ^ 0x80000000u; v[2 * 1024 + k] = b2; v[3 * 1024 + k] = b3 ^ 0x80000000u;
+                    v[4 * 1024 + k] = b4; v[5 * 1024 + k] = b5 ^ 0x80000000u; v[6 * 1024 + k] = b6; v[7 * 1024 + k] = b7 ^ 0x80000000u;
+                    const uint32_t b8 = b[8], b9 = b[9], b10 = b[10], b11 = b[11], b12 = b[12], b13 = b[13], b14 = b[14], b15 = b[15];
+                    v[8 * 1024 + k] = b8; v[9 * 1024 + k] = b9 ^ 0x80000000u; v[10 * 1024 + k] = b10; v[11 * 1024 + k] = b11 ^ 0x80000000u;
+                    v[12 * 1024 + k] = b12; v[13 * 1024 + k] = b13 ^ 0x80000000u; v[14 * 1024 + k] = b14; v[15 * 1024 + k] = b15 ^ 0x80000000u;
                 } else {
                     for (uint32_t j = 0; j < 16; ++j) v[j * 1024 + k] = 0;
                 }
             }
             cb_push_back(cb_v, 16);
-            for (uint32_t g = 1; g < NG; ++g) images(g, (part * NC + ch) * S + g * GS);
+            for (uint32_t g = 0; g < NG; ++g) images(g, (part * NC + ch) * S + g * GS);
         }
     }
 }

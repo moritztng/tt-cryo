@@ -521,3 +521,24 @@ No AICLK sample under 1200 MHz. `h03_0` was cut short before its star file by a 
 
 No AICLK sample under 1200 MHz. At it004/it005, fine host drops 0.81 -> 0.38 and 0.64 -> 0.28 while page build absorbs ~0.18 of overshoot, leaving a net -0.22 busy (-0.4 to -1.2 total in ABBA). Accuracy: 0 of 13,156 rows differ in every column at it004 (`o03_1`, `o03_1b` vs `o03_0`, half maps 1-corr <= 1.2e-13); 0 pose and origin rows at it018 (15 Pmax rows <= 2.3e-4, inside the 17 Pmax rows of `o17_0b` vs `o17_0`). All three levers are now default on.
 
+## In a full job: full14 (32 chips, tree `e5eb6e5b`, relion-xu, 1,802 s, 28 iterations)
+
+K_FIT, PAGE_HALF, and OVERLAP default on (`c8c78b47`) plus iter2 levers 6+8 (`e5eb6e5b`), 9 ranks x K=4, --j 288, native hand-out, `TT_RELION_WAVG=252`, `TT_RELION_WAVG_FUSED=252`. Raw split: `full14.split`.
+
+| it (estep) | span s | total chip-ms/p | busy | idle | load1 median | AICLK min |
+|---|---|---|---|---|---|---|
+| it004 (estep 3) | 25.3 | 7.69 | 6.06 | 1.64 | 88 | 1337 |
+| it005-it012 (esteps 4-11) | 23.0-27.8 | 7.00-8.45 | 5.56-7.05 | 1.40-1.73 | 81-93 | 1337 |
+| it013 (estep 12, first 3.75 deg) | 42.0 | 12.79 | 9.59 | 3.20 | - | 1337 |
+| it014 (estep 13, P 1021) | 39.3 | 11.97 | 10.81 | 1.15 | 110 | 1337 |
+| it015-it017 (esteps 14-16) | 39.8-41.7 | 12.12-12.72 | 10.90-11.64 | 1.09-1.29 | 93 | 1337 |
+| it018 (estep 17, 1.875 deg) | 32.6 | 9.93 | 7.16 | 2.77 | 100 | 1343 |
+
+0 AICLK samples under 1200 MHz across it004 (768 samples), it014 (1,152), and it018 (928). At it004, busy falls from 6.86 (full12) to 6.06 (fine 3.56: proj 2.03, page build 0.91, host 0.36, read 0.23; coarse 2.50: read 0.91, prod 0.83, imgdig 0.26, host 0.25), while idle is 1.64 (0.94 in the last two tenths: tail 89 chip-s, 0 job-boundary gaps). At it014, total falls from 17.35 (full12) to 11.97 (busy 10.81: coarse prod 6.27, read 1.43, fine proj 1.05, page build 0.70).
+
+## Chain41 (8 chips, `3b3dc960`): PAGE_FMA flat, CAND_SLICE rejected
+
+- `TT_RELION_CAND_SLICE=1`: dynamic `ttnn.slice` on per-batch `max_n` triggers kernel recompiles and doubles coarse `read` at it004 (0.55 -> 1.16-1.98) and it014 (1.53 -> 7.08-29.48). Removed.
+- `TT_RELION_PAGE_FMA=1`: float64 replay gate PASS (160/160 argmin and sets, err 0.0009381 vs 0.001059 off, AICLK min 1350); 0/13,156 pose/origin rows in ABBA at it004; fine page build 0.96/0.95 off vs 0.92/0.96 on (flat within noise). Kept opt-in.
+
+
