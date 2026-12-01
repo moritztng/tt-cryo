@@ -1282,6 +1282,7 @@ def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None, ref0=None):
 # (TT_RELION_OWN_DIRECT only) and the wavg sums are made from them on the host: no wavg request, no second projection.
 # A particle whose fine pass does not carry them (_wavg_fused) goes the TT_RELION_WAVG way, or to RELION's kernel.
 _WAVG_FUSED = int(os.environ.get("TT_RELION_WAVG_FUSED", "") or 0)
+_native_wavg_fused = False  # set True by tt_bridge.cpp when it consumes (res, rows) natively
 _fine_grid = {}      # (image_size, imgX, imgY) -> (ires [P], shells), from the first wavg call on that grid
 _fine_kept = {}      # a particle's orientation set (bytes) -> its fine pass's item, until its wavg takes it
 
@@ -1910,11 +1911,15 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
         res = diff2_coarse_batch(mdl_mv, eul, tx, ty, np.repeat(np.arange(n), tn), ir, ii, w, *geom, shared=same,
                                  prior=(lo, lt, window) if cand else None,
                                  own=[int(v) for v in on] if own else None, **({"shells": grid} if grid is not None else {}))
+        native_rows = None
         if grid is not None:
             res, rows = res
-            _keep_fine([{"eul": b["eul"], "tx": b["tx"].copy(), "ty": ty[c:d].copy(), "ir": ir[i].copy(), "ii": ii[i].copy(),
-                         "w": w[i].copy(), "rows": r}
-                        for i, (b, r, c, d) in enumerate(zip(batch, rows or (), cuts_t, cuts_t[1:]))])
+            if _native_wavg_fused and rows is not None and not cand and window is None:
+                native_rows = rows
+            else:
+                _keep_fine([{"eul": b["eul"], "tx": b["tx"].copy(), "ty": ty[c:d].copy(), "ir": ir[i].copy(), "ii": ii[i].copy(),
+                             "w": w[i].copy(), "rows": r}
+                            for i, (b, r, c, d) in enumerate(zip(batch, rows or (), cuts_t, cuts_t[1:]))])
         t_back = time.time()
         if not cand:
             if own:
@@ -1944,7 +1949,7 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
             _stats["lead_cpu_s"] = _stats.get("lead_cpu_s", 0.0) + time.thread_time() - c_lead
             _waits["queue"], _waits["chip"], _waits["wake"] = waits
             _batch_line()
-        return res
+        return (res, native_rows) if native_rows is not None else res
     finally:
         _staged()                       # a net: the batch failed before it was sent
         s = _tl.__dict__.pop("reserved", None)

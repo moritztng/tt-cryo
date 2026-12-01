@@ -21,6 +21,7 @@ import numpy as np
 import torch
 import ttnn
 
+from .fast_ops import direct_operands_fast, slot_to_dst_flat, unpack_shells_fast
 from .oz_fused import cand_compact, oz_combine, oz_cut, oz_fused
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
 
@@ -202,6 +203,8 @@ class Resident:
         self.phase = {}         # key -> the same coordinates in the chip's K order, for _shift
         self.pages = {}         # key -> the coordinates once per image page, for _direct_pages
         self.lanes = {}         # key -> wavg_shells' pixel layout (host side)
+        self._dst_plain = {}    # (P, NC) -> int32 flat index in [NC, 32, 96]
+        self._lane_xy = {}      # key -> (lx_far, ly_far, lx, ly, pix_i32, dst_flat)
         self.model_key = self.ref_key = None
         self.refs = []          # per orientation chunk: dict(O, B, B2) before the first batch, digits after
         self.bal = None         # the K-diagonal balance of the held reference set, image side, per product
@@ -946,11 +949,26 @@ class Resident:
         return A, e, ea
 
     def _direct_operands(self, xr, xi, w):
-        """g, g re X, g im X as contiguous tiles [3, N, NC, 32, 32] (g = sqrt(w)): the host part of _d2_own_direct on chip pages."""
+        """g, g re X, g im X as tiles ([N, NC, 32, 96] via fast C, or contiguous [3, N, NC, 32, 32] fallback)."""
+        dk = (self.P, self.NC)
+        dst = self._dst_plain.get(dk)
+        if dst is None:
+            dst = slot_to_dst_flat(np.arange(self.P, dtype=np.int32))
+            self._dst_plain[dk] = dst
+        fast = direct_operands_fast(xr, xi, w, self.NC, dst)
+        if fast is not None:
+            return fast
         g = np.sqrt(w.astype(np.float64))
         z = np.zeros((3, len(xr), self.NC * 1024), np.float32)
         z[:, :, :self.P] = g, g * xr, g * xi
         return z.reshape(3, len(xr), self.NC, 1024)[..., _FACE]
+
+    def _direct_operands_lanes(self, xr, xi, w, pix_i32, dst_flat, NC):
+        """Fused lane-layout scatter + _direct_operands into [N, NC, 32, 96] fp32, bit-exact."""
+        fast = direct_operands_fast(xr, xi, w, NC, dst_flat, pix=pix_i32)
+        if fast is not None:
+            return fast
+        return None
 
     def prep_own(self, pkey, xr, xi, w, x, y):
         """_d2_own_direct's host operands for a later call on pixel set pkey, made now (OVERLAP), or None where that
@@ -961,7 +979,17 @@ class Resident:
         with self._on(pkey):
             return self._direct_operands(xr, xi, w)
 
-    def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=None, shells=None):
+    def prep_own_shells(self, pkey, xr, xi, w, x, y, ires, shells):
+        """_d2_own_direct's lane-laid host operands for a later fused-wavg fine call (OVERLAP)."""
+        if (not (OWN_DIRECT and SHIFT) or pkey not in self._lane_xy
+                or ("lanes", pkey) not in self.pixsets or self.phase.get(("lanes", pkey)) is None):
+            return None
+        _, _, lx, ly, pix_i32, dst_flat, NC = self._lane_xy[pkey]
+        if not self._turns_ok(lx, ly):
+            return None
+        return self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
+
+    def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=None, shells=None, out_rows=None):
         """d2_own as one program for the whole batch: the core that projects an orientation also takes its squared
         differences.
 
@@ -988,7 +1016,8 @@ class Resident:
         t0 = t1 = self._mark("host_s", t0)
         out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
         ni = nt + (shells is not None)                  # images a particle runs: its translations, then the zero image
-        rows = shells and [np.empty((on[i], ni[i], shells[2])) for i in range(N)]
+        rows = None
+        rows_filled = False
         c = self.c
         s0 = 0
         while s0 < ni.max():                            # images s0 .. s0 + NG T of the particles that have them
@@ -1001,6 +1030,10 @@ class Resident:
             T = T_MAX if NG > 1 else T
             page = self.NC * (2 * (T_MAX if chip else T) + 1) * 4096 * NG             # a particle's image tiles
             qmax = max(1, min(self.free // (16 if chip else 2), 1 << 28) // page)     # on the chip: 7 tensors of it at once
+            direct_rows = (shells is not None and out_rows is not None and s0 == 0
+                           and len(sel) == N and qmax >= N and int(ni.max()) <= NG * T)
+            if shells is not None and not direct_rows and rows is None:
+                rows = [np.empty((on[i], ni[i], shells[2])) for i in range(N)]
             for p0 in range(0, len(sel), qmax):
                 ids = sel[p0:p0 + qmax]
                 oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
@@ -1026,13 +1059,20 @@ class Resident:
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
                              half=chip and HALF, shells=shells and shells[:2])
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None), len(oi))
+                sh = None
                 if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
                     u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
                     assert u.itemsize == 4, "the writer's words are 32 bits"
-                    u = u.view(np.uint32).reshape(len(oi), NG * T, -1)
-                    assert not u[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
-                    u = u.view("<u8")           # (low, high) words: no pass over the 256 words an (orientation, image) brings
-                    v, sh = u.sum(-1) * 2.0 ** -40, u[:, :, :shells[2]] * 2.0 ** -40
+                    u32 = u.view(np.uint32).reshape(len(oi), NG * T, -1)
+                    v_fast = unpack_shells_fast(u32, on[ids], ni[ids], NG * T, shells[1], shells[2],
+                                                rows_out=out_rows if direct_rows else None) if direct_rows else None
+                    if v_fast is not None:
+                        v = v_fast
+                        rows_filled = True
+                    else:
+                        assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
+                        u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
+                        v, sh = u64.sum(-1) * 2.0 ** -40, u64[:, :, :shells[2]] * 2.0 ** -40
                 elif OWN_FOLD:
                     u = ttnn.to_torch(D).numpy().astype(np.int64).reshape(len(oi), NG, 64) & 0xffffffff
                     assert not u[:, :, 63].any(), "a lane sum outside the range of the chip's fold"
@@ -1046,14 +1086,17 @@ class Resident:
                     k = min(int(nt[i]) - s0, NG * T)
                     if k > 0:
                         out[i][s0:s0 + k] = vi[:, :k].T
-                for i, si in zip(ids, np.split(sh, np.cumsum(on[ids])[:-1]) if shells else ()):
-                    k = min(int(ni[i]) - s0, NG * T)
-                    rows[i][:, s0:s0 + k] = si[:, :k]
+                if sh is not None:
+                    if rows is None:
+                        rows = [np.empty((on[i], ni[i], shells[2])) for i in range(N)]
+                    for i, si in zip(ids, np.split(sh, np.cumsum(on[ids])[:-1])):
+                        k = min(int(ni[i]) - s0, NG * T)
+                        rows[i][:, s0:s0 + k] = si[:, :k]
             c["rows_padded"] += len(sel) * NG * T
             s0 += NG * T_MAX
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
-        return (out, rows) if shells else out
+        return (out, None if rows_filled else rows) if shells else out
 
     @staticmethod
     def wavg_rows(rows, w, half_minv, x2):
@@ -1164,7 +1207,7 @@ class Resident:
             out.append((parts, (AA + X2 - parts) / 2, AA))
         return out
 
-    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y, ires=None, shells=0, pre=None):
+    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y, ires=None, shells=0, pre=None, out_rows=None):
         """Every particle against its own orientations: a list of float32 [T_i, on_i]. eul [sum(on), 9] in particle
         order, on [N] the particles' set sizes; xr, xi, w, tx, ty, pn as in d2.
 
@@ -1192,15 +1235,27 @@ class Resident:
                 b = np.full(a.shape[:-1] + (NC * 1024,), fill, a.dtype)
                 b[..., slot] = a[..., pix]
                 return b
-            self.set_pixels(("lanes", key), lay(x, FAR), lay(y, FAR))
-            x, y = lay(x), lay(y)               # a pad pixel's phase: g is 0 there, and 0 keeps the turns' bound the image's
+
+            lxy = self._lane_xy.get(key)
+            if lxy is None:
+                lxy = (lay(x, FAR), lay(y, FAR), lay(x), lay(y),
+                       pix.astype(np.int32), slot_to_dst_flat(slot), NC)
+                self._lane_xy[key] = lxy
+            lx_far, ly_far, lx, ly, pix_i32, dst_flat, _ = lxy
+            self.set_pixels(("lanes", key), lx_far, ly_far)
             if ("map", key) not in self.pixsets:
                 m = ttnn.from_torch(torch.from_numpy(fold.argmax(1).astype(np.int32)[None]), dtype=ttnn.uint32,
                                     layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                 self.pixsets[("map", key)] = (m, shells, -(-(shells + 1) // 8) * 8)
             m, _, SP = self.pixsets[("map", key)]
             try:
-                return self._d2_own_direct(eul, on, nt, r0, e0, lay(xr), lay(xi), lay(w), tx, ty, pn, x, y, t0, shells=(m, SP, shells))
+                if pre is None and SHIFT and self._turns_ok(lx, ly):
+                    pre = self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
+                if pre is not None:
+                    return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, lx, ly, t0,
+                                               pre=pre, shells=(m, SP, shells), out_rows=out_rows)
+                return self._d2_own_direct(eul, on, nt, r0, e0, lay(xr), lay(xi), lay(w), tx, ty, pn, lx, ly, t0,
+                                           shells=(m, SP, shells), out_rows=out_rows)
             finally:
                 self.set_pixels(key, None, None)
         if OWN_DIRECT:

@@ -1,0 +1,186 @@
+"""Small compiled C helpers for bit-exact host array packing in resident.py.
+
+Compiled once on demand into ~/.cache/tt-relion/ with an atomic rename so concurrent device
+servers share one .so without racing. Falls back to pure numpy if no C compiler is available.
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import subprocess
+import tempfile
+
+import numpy as np
+
+_C_SRC = r"""
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+void direct_operands_c(const float *xr, const float *xi, const float *w,
+                       const int32_t *pix, const int32_t *dst_flat,
+                       float *out, int N, int P, int n_pix, int stride) {
+    memset(out, 0, (size_t)N * (size_t)stride * sizeof(float));
+    if (pix == NULL) {
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * stride;
+            for (int j = 0; j < n_pix; j++) {
+                double g = sqrt((double)wx[j]);
+                int d = dst_flat[j];
+                o[d]      = (float)g;
+                o[d + 32] = (float)(g * (double)rx[j]);
+                o[d + 64] = (float)(g * (double)ix[j]);
+            }
+        }
+    } else {
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * stride;
+            for (int j = 0; j < n_pix; j++) {
+                int p = pix[j];
+                double g = sqrt((double)wx[p]);
+                int d = dst_flat[j];
+                o[d]      = (float)g;
+                o[d + 32] = (float)(g * (double)rx[p]);
+                o[d + 64] = (float)(g * (double)ix[p]);
+            }
+        }
+    }
+}
+
+int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *ni,
+                    int n_img, int sp, int S, double *v_out, double *rows_out) {
+    const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
+    const size_t sp2 = (size_t)sp * 2;
+    size_t o_global = 0;
+    double *rp = rows_out;
+    for (int i = 0; i < n_part; i++) {
+        const int64_t oi = on[i];
+        const int64_t nii = ni[i];
+        for (int64_t o = 0; o < oi; o++, o_global++) {
+            for (int t = 0; t < n_img; t++) {
+                const uint32_t *p32 = u32 + (o_global * (size_t)n_img + (size_t)t) * sp2;
+                if (p32[sp2 - 1] != 0) return -1;
+                const uint64_t *p64 = (const uint64_t *)p32;
+                uint64_t tot = 0;
+                for (int s = 0; s < sp; s++) tot += p64[s];
+                v_out[o_global * (size_t)n_img + (size_t)t] = (double)tot * scale;
+                if (rp != NULL && t < nii) {
+                    for (int s = 0; s < S; s++) rp[s] = (double)p64[s] * scale;
+                    rp += S;
+                }
+            }
+        }
+    }
+    return 0;
+}
+"""
+
+_LIB = None
+_TRIED = False
+
+
+def _load_lib():
+    global _LIB, _TRIED
+    if _TRIED:
+        return _LIB
+    _TRIED = True
+    if os.environ.get("TT_RELION_FAST_OPS", "1") in ("0", ""):
+        return None
+    h = hashlib.sha256(_C_SRC.encode()).hexdigest()[:12]
+    cache = os.path.join(os.path.expanduser("~"), ".cache", "tt-relion")
+    so = os.path.join(cache, f"fast_ops_{h}.so")
+    try:
+        if not os.path.exists(so):
+            os.makedirs(cache, exist_ok=True)
+            fd, tmp_c = tempfile.mkstemp(suffix=".c", dir=cache)
+            tmp_so = tmp_c[:-2] + ".so"
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(_C_SRC)
+                subprocess.check_call(
+                    ["cc", "-O3", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                os.replace(tmp_so, so)
+            finally:
+                for p in (tmp_c, tmp_so):
+                    if os.path.exists(p):
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+        lib = ctypes.CDLL(so)
+        lib.direct_operands_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4
+        lib.direct_operands_c.restype = None
+        lib.unpack_shells_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.unpack_shells_c.restype = ctypes.c_int
+        _LIB = lib
+    except Exception:
+        _LIB = None
+    return _LIB
+
+
+_r, _c = np.divmod(np.arange(1024).reshape(32, 32), 32)
+_FACE = ((_r // 16) * 2 + _c // 16) * 256 + (_r % 16) * 16 + _c % 16
+_INV_FACE = np.empty(1024, dtype=np.int32)
+_INV_FACE[_FACE.ravel()] = np.arange(1024, dtype=np.int32)
+
+
+def slot_to_dst_flat(slot: np.ndarray) -> np.ndarray:
+    """Flat index in [NC, 32, 96] (channel 0) for each slot = ch*1024 + lane."""
+    s = np.asarray(slot, dtype=np.int32)
+    pos = _INV_FACE[s & 1023]
+    return (((s >> 10) * 32 + (pos >> 5)) * 96 + (pos & 31)).astype(np.int32)
+
+
+def direct_operands_fast(xr, xi, w, NC, dst_flat, pix=None):
+    """Bit-exact [N, NC, 32, 96] fp32 (g, g*xr, g*xi) in tile face layout, or None if C helper unavailable."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    xr_c = np.ascontiguousarray(xr, dtype=np.float32)
+    xi_c = np.ascontiguousarray(xi, dtype=np.float32)
+    w_c = np.ascontiguousarray(w, dtype=np.float32)
+    N, P = xr_c.shape
+    out = np.empty((N, NC, 32, 96), dtype=np.float32)
+    pix_ptr = None if pix is None else pix.ctypes.data
+    lib.direct_operands_c(
+        xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
+        pix_ptr, dst_flat.ctypes.data, out.ctypes.data,
+        N, P, len(dst_flat), NC * 32 * 96,
+    )
+    return out
+
+
+def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None):
+    """Unpack writer FOLD=2 uint32 [sum(on), n_img, 2*sp] -> (v [sum(on), n_img], ok).
+
+    If rows_out (contiguous float64 of length sum(on_i * ni_i) * S) is given, writes the shell
+    rows directly into it in particle-contiguous order. Returns None if C helper unavailable.
+    """
+    lib = _load_lib()
+    if lib is None:
+        return None
+    u_c = np.ascontiguousarray(u32, dtype=np.uint32)
+    on_c = np.ascontiguousarray(on, dtype=np.int64)
+    ni_c = np.ascontiguousarray(ni, dtype=np.int64)
+    tot_o = int(on_c.sum())
+    v = np.empty((tot_o, n_img), dtype=np.float64)
+    r_ptr = 0 if rows_out is None else rows_out.ctypes.data
+    rc = lib.unpack_shells_c(
+        u_c.ctypes.data, len(on_c), on_c.ctypes.data, ni_c.ctypes.data,
+        n_img, sp, S, v.ctypes.data, r_ptr,
+    )
+    assert rc == 0, "a lane sum outside the range of the chip's fold"
+    return v

@@ -168,8 +168,19 @@ namespace
 		long n = -1; double best = 0.;
 		bool ok = false, done = false;
 		double t_in = 0., t_out = 0.;
+		std::vector<double> rows;               // fine wavg_fused: [on, tn + 1, shells]
+		long shells = 0;
 		std::condition_variable cv;
 	};
+
+	struct KeptFine
+	{
+		bool valid = false;
+		long on = 0, tn = 0, image_size = 0, shells = 0;
+		std::vector<float> eul, tx, ty, ir, ii, corr;
+		std::vector<double> rows;
+	};
+	thread_local KeptFine t_fine;
 
 	struct Group                                // calls that may share a batch: one model, one image geometry, one form
 	{
@@ -379,6 +390,35 @@ namespace
 			if (have > 2) PyBuffer_Release(&d);
 			if (have > 3) PyBuffer_Release(&be);
 		}
+		else if (PyTuple_Check(res) && PyTuple_GET_SIZE(res) == 2
+		         && PyList_Check(PyTuple_GET_ITEM(res, 0)) && PyList_GET_SIZE(PyTuple_GET_ITEM(res, 0)) == n
+		         && PyList_Check(PyTuple_GET_ITEM(res, 1)) && PyList_GET_SIZE(PyTuple_GET_ITEM(res, 1)) == n)
+		{
+			PyObject *blocks = PyTuple_GET_ITEM(res, 0);
+			PyObject *rlist = PyTuple_GET_ITEM(res, 1);
+			for (long i = 0; i < n; i++)
+			{
+				Py_buffer v, rv;
+				if (PyObject_GetBuffer(PyList_GET_ITEM(blocks, i), &v, PyBUF_STRIDES) != 0)
+				{
+					PyErr_Print();
+					continue;
+				}
+				bool has_r = (PyObject_GetBuffer(PyList_GET_ITEM(rlist, i), &rv, PyBUF_C_CONTIGUOUS) == 0);
+				if (!has_r) PyErr_Clear();
+				Py_BEGIN_ALLOW_THREADS
+				b[i]->ok = giveDense(*b[i], v);
+				if (has_r && rv.itemsize == 8 && rv.ndim == 3)
+				{
+					const long nel = (long)(rv.len / 8);
+					b[i]->rows.assign((const double*)rv.buf, (const double*)rv.buf + nel);
+					b[i]->shells = (long)rv.shape[2];
+				}
+				Py_END_ALLOW_THREADS
+				if (has_r) PyBuffer_Release(&rv);
+				PyBuffer_Release(&v);
+			}
+		}
 		else if (PyList_Check(res) && PyList_GET_SIZE(res) == n)
 		{
 			for (long i = 0; i < n; i++)
@@ -504,6 +544,9 @@ namespace
 			Q.claim = PyObject_GetAttrString(mod, "native_claim");
 			Q.run = PyObject_GetAttrString(mod, "native_batch");
 			on = Q.claim != nullptr && Q.run != nullptr && threads > 0;
+			const char *nf = std::getenv("TT_RELION_WAVG_FUSED_NATIVE");
+			if (on && !(nf && nf[0] == '0' && nf[1] == '\0'))
+				PyObject_SetAttrString(mod, "_native_wavg_fused", Py_True);
 		}
 		if (cfg != nullptr && PyErr_Occurred()) PyErr_Print();
 		PyErr_Clear();                          // a tt_relion without the entry is not an error
@@ -763,6 +806,23 @@ bool diff2Fine(
 		it.tx = it.utx.data(); it.ty = it.uty.data(); it.tn = (long)it.utx.size();
 		if (!t_small)
 			submit(it, mdlComplex, mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded, padding_factor, imgX, imgY, image_size);
+		if (it.ok && !it.rows.empty() && it.shells > 0)
+		{
+			t_fine.valid = true;
+			t_fine.on = orientation_num;
+			t_fine.tn = (long)it.utx.size();
+			t_fine.image_size = image_size;
+			t_fine.shells = it.shells;
+			t_fine.eul.assign(eulers, eulers + orientation_num * 9);
+			t_fine.tx.swap(it.utx);
+			t_fine.ty.swap(it.uty);
+			t_fine.ir.assign(Fimg_real, Fimg_real + image_size);
+			t_fine.ii.assign(Fimg_imag, Fimg_imag + image_size);
+			t_fine.corr.assign(corr_img, corr_img + image_size);
+			t_fine.rows.swap(it.rows);
+		}
+		else
+			t_fine.valid = false;
 		if (it.ok) g_fine_handled.fetch_add(1); else g_fine_declined.fetch_add(1);
 		return it.ok;
 	}
@@ -830,6 +890,242 @@ bool diff2Fine(
 	return handled;
 }
 
+namespace {
+
+// Pure C++ implementation of relion.py:_wavg_fused + wavg_shells output packing.
+// Runs on the particle thread with zero Python GIL acquisition, zero locks, and reused thread_local buffers.
+// Returns true if the particle's fine-pass shell rows satisfied every validity check and outputs were written.
+bool wavgFusedNative(
+		const KeptFine &kf,
+		const float *mdlComplex,
+		int mdlX, int mdlY, int mdlInitY, int mdlInitZ,
+		const float *trans_x, const float *trans_y,
+		const float *Fimg_real, const float *Fimg_imag,
+		const float *weights, const float *ctfs, const int *ires,
+		float *wdiff2s_parts, float *wdiff2s_XA, float *wdiff2s_AA,
+		double significant_weight, double weight_norm, double part_scale, bool refs_are_ctf_corrected,
+		long O, long T, long P, long S)
+{
+	const long Tf = kf.tn;
+	if ((long)kf.rows.size() != O * (Tf + 1) * S)
+		return false;
+
+	struct Scratch {
+		std::vector<uint8_t> any_o, any_t;
+		std::vector<long> t_map;
+		std::vector<double> wf, w_o_sum;
+		std::vector<int> first, second, cnt;
+		std::vector<double> half, q_min, q_max, x2_sh, x2_dead, parts, xa, aa;
+	};
+	thread_local Scratch sc;
+
+	const float sig_f = (float)significant_weight;
+	sc.any_o.assign((size_t)O, 0);
+	sc.any_t.assign((size_t)T, 0);
+	bool any_w = false;
+	for (long o = 0; o < O; o++)
+	{
+		const float *wo = weights + o * T;
+		for (long t = 0; t < T; t++)
+		{
+			if (wo[t] >= sig_f)
+			{
+				sc.any_o[(size_t)o] = 1;
+				sc.any_t[(size_t)t] = 1;
+				any_w = true;
+			}
+		}
+	}
+	if (!any_w)
+	{
+		std::memset(wdiff2s_parts, 0, (size_t)P * sizeof(float));
+		std::memset(wdiff2s_XA,    0, (size_t)P * sizeof(float));
+		std::memset(wdiff2s_AA,    0, (size_t)P * sizeof(float));
+		return true;
+	}
+
+	sc.t_map.assign((size_t)T, -1);
+	for (long t = 0; t < T; t++)
+	{
+		if (!sc.any_t[(size_t)t]) continue;
+		const float txv = trans_x[t], tyv = trans_y[t];
+		long hit = -1;
+		for (long j = Tf - 1; j >= 0; j--)
+		{
+			if (kf.tx[(size_t)j] == txv && kf.ty[(size_t)j] == tyv) { hit = j; break; }
+		}
+		if (hit < 0) return false;
+		sc.t_map[(size_t)t] = hit;
+	}
+
+	sc.wf.assign((size_t)(O * Tf), 0.0);
+	sc.w_o_sum.assign((size_t)O, 0.0);
+	double w_sum = 0.0;
+	for (long o = 0; o < O; o++)
+	{
+		if (!sc.any_o[(size_t)o]) continue;
+		const float *wo = weights + o * T;
+		double *wfo = sc.wf.data() + o * Tf;
+		double osum = 0.0;
+		for (long t = 0; t < T; t++)
+		{
+			const float wv = wo[t];
+			if (wv >= sig_f)
+			{
+				const double wn = (double)wv / weight_norm;
+				wfo[sc.t_map[(size_t)t]] += wn;
+				osum += wn;
+			}
+		}
+		sc.w_o_sum[(size_t)o] = osum;
+		w_sum += osum;
+	}
+
+	sc.first.assign((size_t)S, -1);
+	sc.second.assign((size_t)S, -1);
+	sc.cnt.assign((size_t)S, 0);
+	sc.half.assign((size_t)S, 0.0);
+	sc.q_min.assign((size_t)S, 1e300);
+	sc.q_max.assign((size_t)S, -1e300);
+	sc.x2_sh.assign((size_t)S, 0.0);
+	sc.x2_dead.assign((size_t)S, 0.0);
+
+	const double g_const = (double)(float)part_scale;
+	bool has_origin = false;
+	double max_re = 0.0, max_im = 0.0, max_err_re = 0.0, max_err_im = 0.0;
+	const float *kf_ir = kf.ir.data(), *kf_ii = kf.ii.data(), *kf_c = kf.corr.data();
+
+	for (long p = 0; p < P; p++)
+	{
+		const int s = ires[p];
+		if (s < 0) continue;
+		if (s >= S) return false;
+		if (sc.first[(size_t)s] < 0) sc.first[(size_t)s] = (int)p;
+		else if (sc.second[(size_t)s] < 0) sc.second[(size_t)s] = (int)p;
+
+		const double gp = refs_are_ctf_corrected ? (double)ctfs[p] : g_const;
+		const double rep = (double)Fimg_real[p], imp = (double)Fimg_imag[p];
+		const double cp = (double)kf_c[p];
+		const double x2p = rep * rep + imp * imp;
+		sc.x2_sh[(size_t)s] += x2p;
+
+		bool live = std::fabs(gp) > 1e-8;
+		if (p == 0 && live && cp == 0.0)
+		{
+			has_origin = true;
+			live = false;
+		}
+		if (live)
+		{
+			if (cp <= 0.0) return false;
+			const double are = std::fabs(rep), aim = std::fabs(imp);
+			if (are > max_re) max_re = are;
+			if (aim > max_im) max_im = aim;
+			const double ere = std::fabs((double)kf_ir[p] * gp - rep);
+			const double eim = std::fabs((double)kf_ii[p] * gp - imp);
+			if (ere > max_err_re) max_err_re = ere;
+			if (eim > max_err_im) max_err_im = eim;
+			const double q = cp / (2.0 * gp * gp);
+			sc.half[(size_t)s] += q;
+			sc.cnt[(size_t)s] += 1;
+			if (q < sc.q_min[(size_t)s]) sc.q_min[(size_t)s] = q;
+			if (q > sc.q_max[(size_t)s]) sc.q_max[(size_t)s] = q;
+		}
+		else
+		{
+			if (!(p == 0 && has_origin))
+			{
+				if (cp != 0.0) return false;
+				sc.x2_dead[(size_t)s] += x2p;
+			}
+		}
+	}
+
+	if (max_err_re > 1e-5 * max_re || max_err_im > 1e-5 * max_im)
+		return false;
+	for (long s = 0; s < S; s++)
+	{
+		if (sc.cnt[(size_t)s] > 0)
+		{
+			const double h = sc.half[(size_t)s] / (double)sc.cnt[(size_t)s];
+			sc.half[(size_t)s] = h;
+			if (std::fabs(sc.q_max[(size_t)s] - h) > 1e-5 * h || std::fabs(sc.q_min[(size_t)s] - h) > 1e-5 * h)
+				return false;
+		}
+		else
+			sc.half[(size_t)s] = 1.0;
+	}
+
+	sc.parts.assign((size_t)S, 0.0);
+	sc.aa.assign((size_t)S, 0.0);
+	sc.xa.assign((size_t)S, 0.0);
+	const long stride_o = (Tf + 1) * S;
+	const double *rows_p = kf.rows.data();
+	double *parts_p = sc.parts.data(), *aa_p = sc.aa.data();
+	for (long o = 0; o < O; o++)
+	{
+		if (!sc.any_o[(size_t)o]) continue;
+		const double *ro = rows_p + o * stride_o;
+		const double *wfo = sc.wf.data() + o * Tf;
+		for (long j = 0; j < Tf; j++)
+		{
+			const double wv = wfo[j];
+			if (wv == 0.0) continue;
+			const double *r = ro + j * S;
+			for (long s = 0; s < S; s++) parts_p[s] += wv * r[s];
+		}
+		const double wo = sc.w_o_sum[(size_t)o];
+		const double *rz = ro + Tf * S;
+		for (long s = 0; s < S; s++) aa_p[s] += wo * rz[s];
+	}
+	for (long s = 0; s < S; s++)
+	{
+		parts_p[s] /= sc.half[(size_t)s];
+		aa_p[s]    /= sc.half[(size_t)s];
+	}
+
+	if (has_origin)
+	{
+		const long idx0 = 2L * (((long)(-mdlInitZ) * (long)mdlY - (long)mdlInitY) * (long)mdlX);
+		const double g0 = refs_are_ctf_corrected ? (double)ctfs[0] : g_const;
+		const double a0r = g0 * (double)mdlComplex[idx0];
+		const double a0i = g0 * (double)mdlComplex[idx0 + 1];
+		const double dr = a0r - (double)Fimg_real[0];
+		const double di = a0i - (double)Fimg_imag[0];
+		const int s0 = ires[0];
+		parts_p[s0] += (dr * dr + di * di) * w_sum;
+		aa_p[s0]    += (a0r * a0r + a0i * a0i) * w_sum;
+	}
+	for (long s = 0; s < S; s++)
+	{
+		parts_p[s] += sc.x2_dead[(size_t)s] * w_sum;
+		sc.xa[(size_t)s] = (aa_p[s] + sc.x2_sh[(size_t)s] * w_sum - parts_p[s]) * 0.5;
+		if (sc.first[(size_t)s] < 0 && (parts_p[s] != 0.0 || sc.xa[(size_t)s] != 0.0 || aa_p[s] != 0.0))
+			return false;
+	}
+
+	std::memset(wdiff2s_parts, 0, (size_t)P * sizeof(float));
+	std::memset(wdiff2s_XA,    0, (size_t)P * sizeof(float));
+	std::memset(wdiff2s_AA,    0, (size_t)P * sizeof(float));
+	for (long s = 0; s < S; s++)
+	{
+		const int f1 = sc.first[(size_t)s];
+		if (f1 < 0) continue;
+		const int f2 = sc.second[(size_t)s];
+		auto put = [&](float *dst, double v) {
+			const float hi = (float)v;
+			dst[f1] = hi;
+			if (f2 >= 0) dst[f2] = (float)(v - (double)hi);
+		};
+		put(wdiff2s_parts, parts_p[s]);
+		put(wdiff2s_XA,    sc.xa[(size_t)s]);
+		put(wdiff2s_AA,    aa_p[s]);
+	}
+	return true;
+}
+
+} // namespace
+
 bool wavgShells(
 		const float *mdlComplex,
 		int mdlX, int mdlY, int mdlZ, int mdlInitY, int mdlInitZ,
@@ -844,9 +1140,39 @@ bool wavgShells(
 		long orientation_num, long translation_num, long image_size, long shells)
 {
 	static const bool on = []{ const char *e = std::getenv("TT_RELION_WAVG"); return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0'); }();
+	static const int fused_thresh = []{ const char *e = std::getenv("TT_RELION_WAVG_FUSED"); return (e && e[0]) ? std::atoi(e) : 0; }();
+	static const bool native_fused = []{ const char *e = std::getenv("TT_RELION_WAVG_FUSED_NATIVE"); return !(e && e[0] == '0' && e[1] == '\0'); }();
 	static std::atomic<bool> usable{true};
 	static std::atomic<PyObject*> fn{nullptr};
-	if (!on || !usable.load(std::memory_order_acquire) || !ensureReady() || orientation_num <= 0)
+	static std::atomic<long> n_handled{0}, n_declined{0}, n_native_fused{0};
+	if ((!on && fused_thresh <= 0) || !usable.load(std::memory_order_acquire) || orientation_num <= 0)
+		return false;
+
+	if (native_fused && fused_thresh > 0 && 2 * (shells - 1) >= fused_thresh && t_fine.valid)
+	{
+		const bool match = (t_fine.on == orientation_num && t_fine.image_size == image_size && t_fine.shells == shells
+		                    && std::memcmp(eulers, t_fine.eul.data(), (size_t)orientation_num * 9 * sizeof(float)) == 0);
+		if (match)
+		{
+			const bool ok = wavgFusedNative(t_fine, mdlComplex, mdlX, mdlY, mdlInitY, mdlInitZ,
+					trans_x, trans_y, Fimg_real, Fimg_imag, weights, ctfs, ires,
+					wdiff2s_parts, wdiff2s_XA, wdiff2s_AA,
+					significant_weight, weight_norm, part_scale, refs_are_ctf_corrected,
+					orientation_num, translation_num, image_size, shells);
+			t_fine.valid = false;
+			if (ok)
+			{
+				const long nf = n_native_fused.fetch_add(1) + 1;
+				const long h = n_handled.fetch_add(1) + 1;
+				if (((h + n_declined.load()) & 4095) == 1)
+					std::fprintf(stderr, "TTBridge: wavgShells handled=%ld native_fused=%ld declined=%ld\n", h, nf, n_declined.load());
+				return true;
+			}
+		}
+		else
+			t_fine.valid = false;
+	}
+	if (!ensureReady())
 		return false;
 
 	PyGILState_STATE gil = PyGILState_Ensure();
@@ -907,10 +1233,9 @@ bool wavgShells(
 		Py_DECREF(res);
 	}
 	PyGILState_Release(gil);
-	static std::atomic<long> n_handled{0}, n_declined{0};
 	const long h = handled ? n_handled.fetch_add(1) + 1 : n_handled.load(), d = handled ? n_declined.load() : n_declined.fetch_add(1) + 1;
 	if (((h + d) & 4095) == 1)
-		std::fprintf(stderr, "TTBridge: wavgShells handled=%ld declined=%ld\n", h, d);
+		std::fprintf(stderr, "TTBridge: wavgShells handled=%ld native_fused=%ld declined=%ld\n", h, n_native_fused.load(), d);
 	return handled;
 }
 
