@@ -566,5 +566,21 @@ All arms on 8 BH chips (K=4, 3 ranks x --j 288, native hand-out, 1/8 job subset 
 
 Accuracy (`p03_1`/`p03_1b` vs `p03_0`, `p13_1` vs `p13_0`, `p17_1`/`p17_1b` vs `p17_0`): 0/13,156 rows differ in Rot / Tilt / Psi / OriginX / OriginY / LogLikeli across all three shapes; half maps 1-corr `0.00e+00` (`p03_1`), `1.07e-13` (`p03_1b`), `2.25e-12` (`p13_1`), and `<= 2.07e-12` (`p17_1`/`p17_1b`).
 
+- **Lever 19 (`TT_RELION_OZ_ALL=1`, fused all-diagonals `oz_all` + `oz_combine` epilogue, `wg2k19b.status`, now default on)**: fuses all Ozaki diagonals and the `oz_combine` epilogue into one `ttnn.generic_op` pass over `A`/`B` per K-run (eliminating the `S` tensor in DRAM). 1-chip unit check bit-exact (`diff=0.0`, AICLK min 1331): it014 B2 3.24x (`4.87 -> 1.50 ms`), B 1.35x (`14.61 -> 10.83 ms`), it004 B2 2.23x (`2.04 -> 0.92 ms`), B 1.47x (`5.65 -> 3.85 ms`). Float64 replay gate `oz1` PASS 160/160 argmin and sets (`err 0.001059`, AICLK min 1350).
+
+| arm | OZ_ALL | iter | chip-ms/p | busy | idle | coarse prod | coarse cpu | load1 | AICLK min |
+|---|---|---|---|---|---|---|---|---|---|
+| o13_0 / o13_0b | 0 | it014 | 13.07 / 13.18 | 10.45 / 10.48 | 2.62 / 2.70 | 4.75 / 4.73 | 3.92 / 3.93 | 23 / 18 | 1337 / 1337 |
+| o13_1 / o13_1b | 1 | it014 | 12.13 / 12.69 | 9.63 / 9.58 | 2.49 / 3.11 | 3.65 / 3.66 | 3.56 / 3.48 | 34 / 34 | 1325 / 1325 |
+| o13_0 / o13_0b | 0 | it015 | 13.74 / 13.62 | 13.18 / 13.02 | 0.56 / 0.60 | 10.25 / 10.18 | 4.79 / 4.76 | 23 / 18 | 1337 / 1337 |
+| o13_1b (warm) | 1 | it015 | 10.78 | 10.38 | 0.40 | 7.54 | 3.88 | 34 | 1325 |
+| o03_0 / o03_0b | 0 | it004 | 4.91 / 5.01 | 4.14 / 4.23 | 0.77 / 0.78 | 0.80 / 0.82 | 1.54 / 1.64 | 16 / 21 | 1337 / 1331 |
+| o03_1b (warm) | 1 | it004 | 4.71 | 4.01 | 0.70 | 0.59 | 1.44 | 51 | 1325 |
+| o03_0 / o03_0b | 0 | it005 | 4.07 / 3.71 | 3.47 / 3.43 | 0.61 / 0.27 | 0.76 / 0.75 | 1.11 / 1.08 | 16 / 21 | 1337 / 1331 |
+| o03_1 / o03_1b | 1 | it005 | 4.09 / 3.69 | 3.25 / 3.27 | 0.84 / 0.41 | 0.62 / 0.55 | 0.98 / 0.92 | 162 / 51 | 1337 / 1325 |
+
+`o13_1` at it015 held 8 first-run JIT compile batches (17.7 s); `o03_1` at it004 overlapped a host CPU job (load1 162, 7 slow batches). Warm `o13_1b` and `o03_1b` cut coarse `prod` by 23-27% across it004 (`0.80/0.82 -> 0.59`), it005 (`0.76/0.75 -> 0.55`), it014 (`4.75/4.73 -> 3.65/3.66`), and it015 (`10.25/10.18 -> 7.54`, -2.72 busy chip-ms/p). Accuracy: 0/13,156 rows differ in Rot / Tilt / Psi / OriginX / OriginY / LogLikeli / NrOfSignificantSamples in both `o13` and `o03` (`o03_1`/`o03_1b` 0 in all 8 columns; `o13_1b` 1 Pmax row 1e-5 vs repeat floor 2 rows 1e-5); half maps 1-corr `0.00e+00` to `2.68e-12`.
+
+
 
 
