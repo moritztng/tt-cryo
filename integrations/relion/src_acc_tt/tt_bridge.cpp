@@ -454,13 +454,20 @@ namespace
 		for (;;)
 		{
 			// A group with a batch due: full, or its first particle has waited out the partners' time.
+			static const bool wait_scale = []{
+				const char *e = std::getenv("TT_RELION_BATCH_WAIT_SCALE");
+				return !(e && e[0] == '0' && e[1] == '\0');
+			}();
 			Group *g = nullptr;
 			double wake = 0.;
 			const double t = now();
 			for (auto &gp : Q.groups)
 			{
 				if (gp->led || gp->q.empty()) continue;
-				const double due = std::max(gp->q.front()->t_in, gp->t_open) + Q.wait;
+				const double gw = (wait_scale && gp->image_size >= 20000)
+					? std::min(0.200, Q.wait * (double)gp->image_size / 12000.0)
+					: Q.wait;
+				const double due = std::max(gp->q.front()->t_in, gp->t_open) + gw;
 				if (due <= t || take(*gp).second) { g = gp.get(); break; }
 				if (wake == 0. || due < wake) wake = due;
 			}
