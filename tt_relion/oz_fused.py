@@ -183,7 +183,6 @@ def oz_cut(X, ea, n, grp=2):
 
 
 KCDIR = kernel_dir("cand")
-CAND_SLICE = os.environ.get("TT_RELION_CAND_SLICE", "0") not in ("", "0")
 
 
 def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
@@ -250,15 +249,8 @@ def cand_compact(D, thr, rows, cols, cap=4096, max_cap=1 << 17, sub=None):
         ttnn.deallocate(OUT)
         sub("rd_out_s", ts)
         return np.empty(0, np.int64), np.empty(0, np.float32)
-    w = -(-(2 * m) // 16) * 16
-    if CAND_SLICE and w < 2 * cap:
-        OUT_s = ttnn.slice(OUT, [0, 0], [ncores, w])
-        ttnn.deallocate(OUT)
-        o = ttnn.to_torch(OUT_s).numpy()
-        ttnn.deallocate(OUT_s)
-    else:
-        o = ttnn.to_torch(OUT).numpy()
-        ttnn.deallocate(OUT)
+    o = ttnn.to_torch(OUT).numpy()
+    ttnn.deallocate(OUT)
     ou, of = o.view(np.uint32), o.view(np.float32)
     nz = np.flatnonzero(cnt)
     idx = np.concatenate([ou[j, 0:2 * cnt[j]:2] for j in nz]).astype(np.int64)

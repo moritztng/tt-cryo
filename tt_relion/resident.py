@@ -418,15 +418,30 @@ class Resident:
         marg = 1.0 + float(np.abs(rmin[np.abs(rmin) < FARP / 2]).max()) * 2.0 ** -6
         thr = np.full(rows, -np.inf)
         thr[dr] = (best[pn] + window - plt) / 2 + marg
-        t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)), dtype=ttnn.float32,
-                                layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-        ts = self._sub("rd_thr_s", ts)
+        thr_f = thr[dr].astype(np.float32)
+        t_thr = None
         row_of = np.full(rows, -1, np.int64)
         row_of[dr] = np.arange(len(dr))
         rr, oo, vv = [], [], []
         total_O = sum(O for _, _, O in kept)
         d_full = None
+        g = None if self.dev is None else self.dev.compute_with_storage_grid_size()
+        max_cores = 0 if g is None else int(g.x) * int(g.y)
         for D, o0, O in kept:
+            nc = min(max_cores, (rows // 32) * (-(-O // 32)))
+            if d_full is None and nc > 0 and rows * O <= 2 * nc * 4096:
+                d = ttnn.to_torch(D).numpy()[dr, :O]
+                i = np.flatnonzero(d < thr_f[:, None])
+                if len(i):
+                    r_, c_ = np.divmod(i, O)
+                    rr.append(r_); oo.append(c_ + o0); vv.append(d.reshape(-1)[i])
+                ts = self._sub("rd_dense_s", ts)
+                ttnn.deallocate(D)
+                continue
+            if d_full is None and t_thr is None:
+                t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
+                                        dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+                ts = self._sub("rd_thr_s", ts)
             res = None if d_full is not None else cand_compact(D, t_thr, rows, O, sub=self._sub)
             ts = time.time()
             if res is None:                     # dense fallback: read all remaining chunks into [R, total_O] (already sorted)
@@ -442,7 +457,8 @@ class Resident:
                 r_, c_ = np.divmod(res[0], O)
                 rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
             ttnn.deallocate(D)
-        ttnn.deallocate(t_thr)
+        if t_thr is not None:
+            ttnn.deallocate(t_thr)
         out = self._window_cut(d_full, rr, oo, vv, plt, window, pn, N, total_O)
         self._sub("rd_post_s", ts)
         return out
