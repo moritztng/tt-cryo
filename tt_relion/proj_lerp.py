@@ -165,14 +165,14 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
         return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
 
     f32 = ttnn.float32
-    cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1), cb(CB_X, f32, _PAGE, 8),
-           cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4), cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4),
-           cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 32, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 3),
-           cb(CB_FLAG, ttnn.uint32, 1024, 1)]
+    cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1),
+           cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4), cb(CB_C, f32, _PAGE, 12 if AHEAD else 6),
+           cb(CB_XY, f32, _PAGE, 4), cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 32, 1), cb(CB_P, f32, _PAGE, 3),
+           cb(CB_Q, f32, _PAGE, 3), cb(CB_FLAG, ttnn.uint32, 1024, 1)]
     if T:
         cbs += [cb(CB_A, f32, _PAGE, 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T),
                 cb(CB_B, f32, _PAGE, 4)]    # CB_ACC: every group's sums of the last chunk and the one being added to
-        cbs[5] = cb(CB_OUT, f32, _PAGE, 2 * T)
+        cbs[4] = cb(CB_OUT, f32, _PAGE, 2 * T)
         cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
         cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
     rt = ttnn.RuntimeArgs()
@@ -189,7 +189,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     lim = struct.unpack("<I", struct.pack("<f", float(geom["maxR2"] + 1)))[0]
     rct = acc(table) + acc(pix) + acc(rot) + acc(img) + [NC, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"],
-                                                         -geom["initZ"], int(T > 0)]
+                                                         -geom["initZ"], int(T > 0), AHEAD]
     reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rt,
                                    common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address()]
