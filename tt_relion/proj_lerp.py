@@ -113,11 +113,12 @@ CB_C, CB_XY, CB_I, CB_ROT, CB_P, CB_Q, CB_FLAG, CB_A, CB_GB, CB_ACC, CB_B = 6, 7
 CB_FOLD, CB_MAP = 18, 19
 
 
-def _core_runs(first, per, p_ends):
+def _core_runs(first, per, p_ends, part_ni=None, default_ni=0):
     """Split [first, first + per) at particle boundaries given cumulative orientation ends p_ends."""
     if per <= 0:
-        return []
+        return [], []
     runs = []
+    nis = []
     pos = first
     end = first + per
     # binary search first particle with p_ends[i] > pos
@@ -133,12 +134,63 @@ def _core_runs(first, per, p_ends):
         take = min(end, int(p_ends[i])) - pos
         if take > 0:
             runs.append(take)
+            nis.append(int(part_ni[i]) if part_ni is not None else default_ni)
             pos += take
         i += 1
-    return runs
+    return runs, nis
 
 
-def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=False, shells=None, part_counts=None):
+def _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=8, c_proj=128):
+    """Partition [0, O) across all cores of grid g weighted by (c_proj + ni_i), keeping runs <= max_runs."""
+    ncores = g.x * g.y
+    if O < ncores or ncores <= 0:
+        return None
+    n_p = len(p_ends)
+    w_tot = 0
+    prev = 0
+    for i in range(n_p):
+        c = p_ends[i] - prev
+        w_tot += c * (c_proj + int(part_ni[i]))
+        prev = p_ends[i]
+    core_runs = []
+    pos = 0
+    p_idx = 0
+    w_done = 0
+    for ci in range(ncores):
+        cx = ci // g.y
+        cy = ci % g.y
+        rem_cores = ncores - ci
+        if rem_cores == 1:
+            end = O
+        else:
+            target_w = (w_tot - w_done) / rem_cores
+            cur_w = 0
+            end = pos
+            while end < O and (O - end) > (rem_cores - 1):
+                while p_idx < n_p and p_ends[p_idx] <= end:
+                    p_idx += 1
+                ow = c_proj + int(part_ni[p_idx])
+                if cur_w > 0 and cur_w + ow * 0.5 > target_w:
+                    break
+                cur_w += ow
+                end += 1
+            if end == pos:
+                while p_idx < n_p and p_ends[p_idx] <= pos:
+                    p_idx += 1
+                cur_w = c_proj + int(part_ni[p_idx])
+                end = pos + 1
+            w_done += cur_w
+        per = end - pos
+        runs, nis = _core_runs(pos, per, p_ends, part_ni=part_ni, default_ni=full_ni)
+        if len(runs) > max_runs:
+            return None
+        core_runs.append((cx, cy, pos, per, runs, nis))
+        pos = end
+    return core_runs
+
+
+def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=False, shells=None,
+             part_counts=None, part_ni=None):
     """Full on-chip projection: rot fp32 RM [O, 8] = PF * (e0, e1, e3, e4, e6, e7, 0, 0) per orientation; pix fp32 RM
     [2 NC, 1024] = pixel x, y per 1024-pixel chunk (pad pixels far outside the radius); table as proj_lerp, laid out on the
     padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows.
@@ -212,30 +264,42 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     p_ends = None
     MAX_RUNS = 8
     core_runs = []
-    if OB > 1:
+    full_ni = NG * T
+    want_runs = (OB > 1) or (T > 0 and part_counts is not None and part_ni is not None)
+    if want_runs:
         p_ends = []
         acc_n = 0
         for c in part_counts:
             acc_n += int(c)
             p_ends.append(acc_n)
         assert acc_n == O
-        first = 0
-        for group, per in ((cg1, w1), (cg2, w2)):
-            for cr in group.ranges():
-                for cx in range(cr.start.x, cr.end.x + 1):
-                    for cy in range(cr.start.y, cr.end.y + 1):
-                        runs = _core_runs(first, per, p_ends)
-                        if len(runs) > MAX_RUNS:
-                            OB = 1
+        if part_ni is not None and len(part_ni) > 0 and min(part_ni) < max(part_ni):
+            w_runs = _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=MAX_RUNS)
+            if w_runs is not None:
+                core_runs = w_runs
+                grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
+        if not core_runs:
+            first = 0
+            ok_runs = True
+            for group, per in ((cg1, w1), (cg2, w2)):
+                for cr in group.ranges():
+                    for cx in range(cr.start.x, cr.end.x + 1):
+                        for cy in range(cr.start.y, cr.end.y + 1):
+                            runs, nis = _core_runs(first, per, p_ends, part_ni=part_ni, default_ni=full_ni)
+                            if len(runs) > MAX_RUNS:
+                                ok_runs = False
+                                OB = 1
+                                break
+                            core_runs.append((cx, cy, first, per, runs, nis))
+                            first += per
+                        if not ok_runs:
                             break
-                        core_runs.append((cx, cy, first, per, runs))
-                        first += per
-                    if OB == 1:
+                    if not ok_runs:
                         break
-                if OB == 1:
+                if not ok_runs:
                     break
-            if OB == 1:
-                break
+            if not ok_runs:
+                core_runs = []
 
     f32 = ttnn.float32
     if OB > 1:
@@ -259,16 +323,20 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
             cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
             cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
     rt = ttnn.RuntimeArgs()
-    if OB > 1:
-        for cx, cy, first, per, runs in core_runs:
-            rt[cx][cy] = [first, per, T, S, NG, GS, TL, len(runs)] + runs + [0] * (MAX_RUNS - len(runs))
+    if core_runs:
+        for cx, cy, first, per, runs, nis in core_runs:
+            rt[cx][cy] = ([first, per, T, S, NG, GS, TL, len(runs)]
+                          + runs + [0] * (MAX_RUNS - len(runs))
+                          + nis + [full_ni] * (MAX_RUNS - len(nis)))
     else:
         first = 0
         for group, per in ((cg1, w1), (cg2, w2)):
             for cr in group.ranges():
                 for cx in range(cr.start.x, cr.end.x + 1):
                     for cy in range(cr.start.y, cr.end.y + 1):
-                        rt[cx][cy] = [first, per, T, S, NG, GS, TL, 1, per] + [0] * (MAX_RUNS - 1)
+                        rt[cx][cy] = ([first, per, T, S, NG, GS, TL, 1, per]
+                                      + [0] * (MAX_RUNS - 1)
+                                      + [full_ni] * MAX_RUNS)
                         first += per
         assert first == O
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
