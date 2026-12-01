@@ -40,7 +40,6 @@ OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)    
 RUP = 64        # uploaded rows come in whole steps of this: a fine pass has a new row count on every call, and
                 # each new shape costs seconds of program builds
 TBLK = 1 << 14  # voxels per block of the table build (1 MB of table)
-TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "4"))   # chips of a host that upload a large table at once
 K_PACK = os.environ.get("TT_RELION_K_PACK", "1") not in ("", "0")
 SUB = os.environ.get("TT_RELION_SUBPHASE", "") not in ("", "0")   # split prod_s and read_s (a device sync per step: a profile, not a rate)
 OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that build a batch's image operand
@@ -84,6 +83,9 @@ GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # pag
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
+# Chips of a host that upload a large table at once. With CHIP_TABLE=1 the upload is 8 B/voxel (~1.5 GB at final,
+# vs 12 GB when host-built), so 16 concurrent turns use ~24 GB transiently and cut final's model upload ~4x.
+TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "16" if CHIP_TABLE else "4"))
 
 
 def _nb(tiles, most):
@@ -151,8 +153,10 @@ def _model_pages(mdl, X, Y):
     """mdl float32 [nvox, 2] -> [M, 1024] for proj_lerp.corner_table: VP voxels a page, then zeros as far as the last
     voxel's corners reach and one page more (a core reads two pages per corner pair)."""
     nvox = len(mdl)
-    m = np.zeros(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
-    m.reshape(-1)[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
+    m = np.empty(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
+    flat = m.reshape(-1)
+    flat[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
+    flat[2 * nvox:] = 0.0
     return m
 
 
