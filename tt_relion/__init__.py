@@ -1,1 +1,3 @@
-"""Cryo-EM primitives called from RELION through the src/acc/tt bridge."""
+"""Cryo-EM primitives and CLI for RELION 5 on Tenstorrent Blackhole hardware."""
+
+__version__ = "0.1.0"
