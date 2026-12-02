@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tt-relion"
+version = "0.1.0"
+description = "RELION 5 cryo-EM single-particle refinement on Tenstorrent Blackhole hardware"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+]
+
+[project.optional-dependencies]
+torch = ["torch"]
+dev = ["pytest"]
+
+[project.scripts]
+tt-relion = "tt_relion.cli:main"
+
+[project.urls]
+Repository = "https://github.com/moritztng/tt-relion"
+
+[tool.setuptools.packages.find]
+include = ["tt_relion*"]
+
+[tool.setuptools.package-data]
+tt_relion = ["kernels/**/*"]
