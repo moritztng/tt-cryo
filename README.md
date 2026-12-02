@@ -132,8 +132,8 @@ ttnn.close_device(dev)
 ## Using with AI agents
 
 Every `tt-relion` subcommand supports `--json` for structured output and `--dry-run` for safe
-command previewing. See [`AGENTS.md`](AGENTS.md) for the full agent workflow, CLI schemas,
-hardware checks, and parity verification commands.
+command previewing. See [`AGENTS.md`](AGENTS.md) for the full agent workflow and CLI contract, or
+install the agent skill in [`skills/tt-relion/SKILL.md`](skills/tt-relion/SKILL.md).
 
 ## Troubleshooting
 

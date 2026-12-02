@@ -44,6 +44,7 @@ tt-relion refine --preset galaxy --ranks 9 --threads 288 --pool 12 --dry-run --j
 ## Repository map
 
 - `tt_relion/cli.py`: `tt-relion` CLI (`info`, `doctor`, `build-relion`, `refine`).
+- `skills/tt-relion/SKILL.md`: installable Agent Skill for driving `tt-relion`.
 - `tt_relion/resident.py`, `tt_relion/relion.py`, `tt_relion/device_server.py`: Tenstorrent E-step backend.
 - `tt_relion/fft2d.py`: box-256 bf16 2D FFT on Blackhole.
 - `integrations/relion/`: RELION 5 (`ver5.0`) patches and C++ bridge (`src_acc_tt/`).
