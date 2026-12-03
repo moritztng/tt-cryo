@@ -115,9 +115,10 @@ matrix products, reading and writing DRAM once per image.
 ```python
 import numpy as np
 import ttnn
+from tt_relion.device import open_device
 from tt_relion.fft2d import FFT2D
 
-dev = ttnn.open_device(device_id=0)
+dev = open_device(0)         # one chip by its /dev/tenstorrent index; also handles a p300 board
 fft = FFT2D(dev, box=256)
 spectra = fft(images)        # complex [n, 256, 256] -> complex128, same as np.fft.fft2(images)
 ttnn.close_device(dev)
@@ -125,8 +126,9 @@ ttnn.close_device(dev)
 
 - Accuracy: relative L2 error 7.0e-3 against `numpy.fft` (bf16 storage, fp32 accumulation). In a
   simulated gold-standard reconstruction this changed the FSC 0.143 resolution by 0.0000 Å.
-- Throughput: 616,078 images/s with data on device, 77% of measured DRAM bandwidth (16.2x faster
-  than stock ttnn matmuls).
+- Throughput: 556,900 images/s on one Blackhole p300c chip (1,760 images in 3.160 ms, AICLK
+  1343–1350 MHz, median 1350 MHz, data on device); 616,078 images/s on one Blackhole p150 (77% of
+  measured DRAM bandwidth, 16.2x faster than stock ttnn matmuls, AICLK not recorded).
 - Limits: box 256 in bf16, forward transform only. See [`perf/fft2d/`](perf/fft2d/).
 
 ## Using with AI agents
@@ -151,12 +153,13 @@ install the agent skill in [`skills/tt-relion/SKILL.md`](skills/tt-relion/SKILL.
 
 ```bash
 pip install -e '.[torch,dev]'
-pytest tests/
+pytest tests/                      # host only, never opens a card
+pytest tests/ --chip 0             # also runs the 2D FFT device test on chip 0
 ```
 
 Host-side tests check the tile layout, blocked transforms, batching, and CLI against float64
-references and run on any machine. Device tests require `ttnn` and a Blackhole card and are
-skipped otherwise.
+references and run on any machine. The device test opens only the chip named by `--chip` and is
+skipped when `ttnn` or `--chip` is absent.
 
 ## License
 
