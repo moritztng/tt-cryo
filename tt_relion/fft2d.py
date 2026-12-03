@@ -8,10 +8,10 @@ nothing is exchanged between cores.
 F is built in float64 on the host and cast once, so nothing trigonometric runs on the device.
 Because F is dense and O(N^2), it only fits in L1 at box 256 in bf16 today.
 
-    import ttnn
+    from tt_relion.device import open_device
     from tt_relion.fft2d import FFT2D
 
-    dev = ttnn.open_device(device_id=0)
+    dev = open_device(0)
     fft = FFT2D(dev, box=256)
     spectra = fft(images)          # complex [n, 256, 256] in, complex128 out, = np.fft.fft2(images)
 """
