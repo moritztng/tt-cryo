@@ -1,0 +1,125 @@
+{
+  "chip": 2,
+  "micrograph": "20170629_00021_frameImage.mrc",
+  "micrograph_shape": [
+    3838,
+    3710
+  ],
+  "voxel_size_angstrom": [
+    0.884999960516341,
+    0.884999969466519,
+    1.0
+  ],
+  "topaz_resnet8_u64": {
+    "dense_scale8": {
+      "input_shape": [
+        480,
+        464
+      ],
+      "pcc": 0.999993,
+      "pick_f1": 1.0,
+      "pick_iou": 1.0,
+      "picks_pt": 117,
+      "picks_tt": 117,
+      "ttnn_ms_per_mic": 155.28,
+      "ttnn_mic_per_sec": 6.44,
+      "cpu_ms_per_mic": 1503.83,
+      "cpu_mic_per_sec": 0.66,
+      "speedup_vs_cpu": 9.68,
+      "aiclk_mhz": {
+        "min_mhz": 1318,
+        "max_mhz": 1350,
+        "median_mhz": 1350,
+        "n_samples": 23
+      }
+    },
+    "strided_scale4": {
+      "input_shape": [
+        960,
+        928
+      ],
+      "pcc": 0.99999,
+      "pick_f1": 0.998,
+      "pick_iou": 0.996,
+      "picks_pt": 246,
+      "picks_tt": 247,
+      "ttnn_ms_per_mic": 32.8,
+      "ttnn_mic_per_sec": 30.48,
+      "cpu_ms_per_mic": 785.14,
+      "cpu_mic_per_sec": 1.27,
+      "speedup_vs_cpu": 23.93,
+      "aiclk_mhz": {
+        "min_mhz": 1331,
+        "max_mhz": 1350,
+        "median_mhz": 1350,
+        "n_samples": 13
+      }
+    }
+  },
+  "topaz_denoise": {
+    "unet": {
+      "crop_shape": [
+        777,
+        733
+      ],
+      "pcc": 0.999997,
+      "psnr_db": 75.11,
+      "ssim": 0.999997,
+      "full_shape": [
+        3838,
+        3710
+      ],
+      "ttnn_full_s": 5.153,
+      "ttnn_mic_per_sec": 0.194,
+      "cpu_est_full_s": 53.02,
+      "speedup_vs_cpu": 10.29,
+      "aiclk_mhz": {
+        "min_mhz": 1293,
+        "max_mhz": 1350,
+        "median_mhz": 1350,
+        "n_samples": 75
+      }
+    },
+    "unet-small": {
+      "crop_shape": [
+        777,
+        733
+      ],
+      "pcc": 0.999997,
+      "psnr_db": 71.85,
+      "ssim": 0.999996,
+      "full_shape": [
+        3838,
+        3710
+      ],
+      "ttnn_full_s": 4.92,
+      "ttnn_mic_per_sec": 0.203,
+      "cpu_est_full_s": 47.64,
+      "speedup_vs_cpu": 9.68,
+      "aiclk_mhz": {
+        "min_mhz": 1287,
+        "max_mhz": 1350,
+        "median_mhz": 1350,
+        "n_samples": 73
+      }
+    }
+  },
+  "class_ranker_v1": {
+    "num_classes_eval": 36,
+    "pcc_vs_pytorch": 0.999993,
+    "pcc_vs_relion_golden": 0.999993,
+    "max_abs_diff": 0.001404,
+    "sel_match_0_5": true,
+    "sel_match_0_15": true,
+    "ttnn_ms_per_64_classes": 12.01,
+    "ttnn_classes_per_sec": 5328.6,
+    "cpu_classes_per_sec": 2620.8,
+    "speedup_vs_cpu": 2.03,
+    "aiclk_mhz": {
+      "min_mhz": 1350,
+      "max_mhz": 1350,
+      "median_mhz": 1350,
+      "n_samples": 13
+    }
+  }
+}

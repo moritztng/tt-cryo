@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Reproducible parity & throughput benchmark for Topaz, Topaz-Denoise, and ClassRanker on Blackhole.
+
+Usage:
+  TT_METAL_LOGGER_LEVEL=Warning TT_VISIBLE_DEVICES=2 \\
+    python3 benchmarks/pick/benchmark_pick_denoise_rank.py \\
+    --micrograph /path/to/micrograph.mrc \\
+    --select-dir /path/to/Select/job009 \\
+    --chip 2 --out results/pick_benchmark.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from tt_microscopy.io.mrc import read_mrc
+from tt_microscopy.io.star import read_star
+from tt_microscopy.pick._common import (
+    DEFAULT_L1_SMALL_SIZE,
+    AiclkSampler,
+    compute_pcc,
+)
+from tt_microscopy.pick.class_ranker import (
+    TTNNClassRanker,
+    load_torch_class_ranker,
+    score_classes_torch,
+)
+from tt_microscopy.pick.denoise import (
+    TTNNTopazDenoiser,
+    compute_psnr_ssim,
+    denoise_micrograph,
+    load_torch_denoiser,
+)
+from tt_microscopy.pick.topaz import (
+    TTNNTopazPicker,
+    downsample_micrograph,
+    load_torch_topaz,
+    nms_2d,
+    normalize_micrograph,
+)
+from tt_microscopy.primitives.device import open_device
+
+
+def _match_f1_iou(xy_a: np.ndarray, xy_b: np.ndarray, tol: float) -> tuple[float, float]:
+    if len(xy_a) == 0 and len(xy_b) == 0:
+        return 1.0, 1.0
+    if len(xy_a) == 0 or len(xy_b) == 0:
+        return 0.0, 0.0
+    d2 = ((xy_a[:, None, :] - xy_b[None, :, :]) ** 2).sum(-1)
+    matched: set[int] = set()
+    tp = 0
+    for i in range(len(xy_a)):
+        j = int(np.argmin(d2[i]))
+        if d2[i, j] <= tol * tol and j not in matched:
+            matched.add(j)
+            tp += 1
+    f1 = 2.0 * tp / (len(xy_a) + len(xy_b))
+    iou = tp / (len(xy_a) + len(xy_b) - tp)
+    return float(f1), float(iou)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Benchmark Topaz, Topaz-Denoise, and ClassRanker on Blackhole.")
+    ap.add_argument("--micrograph", required=True, help="Real cryo-EM micrograph (.mrc).")
+    ap.add_argument("--select-dir", required=True, help="RELION Select/job* directory with images.npy, features.npy, rank_model.star.")
+    ap.add_argument("--chip", type=int, default=0, help="Blackhole chip index (default: 0).")
+    ap.add_argument("--out", help="Optional JSON output path.")
+    args = ap.parse_args()
+
+    import ttnn
+
+    img, hdr = read_mrc(args.micrograph)
+    sel_dir = Path(args.select_dir)
+    imgs_cr = np.load(sel_dir / "images.npy").astype(np.float32)
+    feats_cr = np.load(sel_dir / "features.npy").astype(np.float32)
+
+    results: dict[str, Any] = {
+        "chip": args.chip,
+        "micrograph": Path(args.micrograph).name,
+        "micrograph_shape": list(img.shape),
+        "voxel_size_angstrom": list(hdr.voxel_size),
+    }
+
+    dev = open_device(args.chip, l1_small_size=DEFAULT_L1_SMALL_SIZE)
+    try:
+        # 1. Topaz ResNet8 (dense scale=8 & strided scale=4)
+        down8 = normalize_micrograph(downsample_micrograph(img, scale=8))
+        down4 = normalize_micrograph(downsample_micrograph(img, scale=4))
+        top_pt = load_torch_topaz("resnet8_u64")
+        with torch.no_grad():
+            t0 = time.perf_counter()
+            sm_pt_d8 = top_pt(torch.from_numpy(down8)[None, None], mode="dense")[0, 0].numpy()
+            cpu_d8_s = time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            sm_pt_s4 = top_pt(torch.from_numpy(down4)[None, None], mode="strided")[0, 0].numpy()
+            cpu_s4_s = time.perf_counter() - t0
+
+        top_tt = TTNNTopazPicker(dev, model_name="resnet8_u64")
+        # Dense s=8 warmup + parity + timed
+        sm_tt_d8 = top_tt.score_micrograph(down8, mode="dense", phase_batch=4)
+        ttnn.synchronize_device(dev)
+        thr_d8 = float(np.percentile(sm_pt_d8, 99.5))
+        xy_pt_d8, _ = nms_2d(sm_pt_d8, radius=8, threshold=thr_d8)
+        xy_tt_d8, _ = nms_2d(sm_tt_d8, radius=8, threshold=thr_d8)
+        f1_d8, iou_d8 = _match_f1_iou(xy_pt_d8, xy_tt_d8, tol=2.0)
+        with AiclkSampler(args.chip) as clk:
+            t0 = time.perf_counter()
+            for _ in range(5):
+                _ = top_tt.score_micrograph(down8, mode="dense", phase_batch=4)
+            ttnn.synchronize_device(dev)
+            tt_d8_s = (time.perf_counter() - t0) / 5
+        clk_d8 = clk.summary
+
+        # Strided s=4 warmup + parity + timed
+        sm_tt_s4 = top_tt.score_micrograph(down4, mode="strided")
+        ttnn.synchronize_device(dev)
+        thr_s4 = float(np.percentile(sm_pt_s4, 99.0))
+        xy_pt_s4, _ = nms_2d(sm_pt_s4, radius=3, threshold=thr_s4)
+        xy_tt_s4, _ = nms_2d(sm_tt_s4, radius=3, threshold=thr_s4)
+        f1_s4, iou_s4 = _match_f1_iou(xy_pt_s4, xy_tt_s4, tol=1.5)
+        with AiclkSampler(args.chip) as clk:
+            t0 = time.perf_counter()
+            for _ in range(10):
+                _ = top_tt.score_micrograph(down4, mode="strided")
+            ttnn.synchronize_device(dev)
+            tt_s4_s = (time.perf_counter() - t0) / 10
+        clk_s4 = clk.summary
+
+        results["topaz_resnet8_u64"] = {
+            "dense_scale8": {
+                "input_shape": list(down8.shape),
+                "pcc": round(compute_pcc(sm_tt_d8, sm_pt_d8), 6),
+                "pick_f1": round(f1_d8, 4),
+                "pick_iou": round(iou_d8, 4),
+                "picks_pt": int(len(xy_pt_d8)),
+                "picks_tt": int(len(xy_tt_d8)),
+                "ttnn_ms_per_mic": round(tt_d8_s * 1000, 2),
+                "ttnn_mic_per_sec": round(1.0 / tt_d8_s, 2),
+                "cpu_ms_per_mic": round(cpu_d8_s * 1000, 2),
+                "cpu_mic_per_sec": round(1.0 / cpu_d8_s, 2),
+                "speedup_vs_cpu": round(cpu_d8_s / tt_d8_s, 2),
+                "aiclk_mhz": clk_d8,
+            },
+            "strided_scale4": {
+                "input_shape": list(down4.shape),
+                "pcc": round(compute_pcc(sm_tt_s4, sm_pt_s4), 6),
+                "pick_f1": round(f1_s4, 4),
+                "pick_iou": round(iou_s4, 4),
+                "picks_pt": int(len(xy_pt_s4)),
+                "picks_tt": int(len(xy_tt_s4)),
+                "ttnn_ms_per_mic": round(tt_s4_s * 1000, 2),
+                "ttnn_mic_per_sec": round(1.0 / tt_s4_s, 2),
+                "cpu_ms_per_mic": round(cpu_s4_s * 1000, 2),
+                "cpu_mic_per_sec": round(1.0 / cpu_s4_s, 2),
+                "speedup_vs_cpu": round(cpu_s4_s / tt_s4_s, 2),
+                "aiclk_mhz": clk_s4,
+            },
+        }
+
+        # 2. Topaz-Denoise (unet & unet-small)
+        crop = img[:777, :733].astype(np.float32)
+        den_results: dict[str, Any] = {}
+        for mname in ("unet", "unet-small"):
+            net_d = load_torch_denoiser(mname)
+            t0 = time.perf_counter()
+            ref_c = denoise_micrograph(crop, net_d, patch_size=512, padding=128)
+            cpu_4p_s = time.perf_counter() - t0
+
+            eng_d = TTNNTopazDenoiser(dev, model_name=mname)
+            tt_c = denoise_micrograph(crop, eng_d, patch_size=512, padding=128)
+            ttnn.synchronize_device(dev)
+            pcc_d = compute_pcc(tt_c, ref_c)
+            psnr_d, ssim_d = compute_psnr_ssim(ref_c, tt_c)
+
+            with AiclkSampler(args.chip) as clk:
+                t0 = time.perf_counter()
+                _ = denoise_micrograph(img, eng_d, patch_size=512, padding=128)
+                ttnn.synchronize_device(dev)
+                tt_full_s = time.perf_counter() - t0
+            den_results[mname] = {
+                "crop_shape": list(crop.shape),
+                "pcc": round(pcc_d, 6),
+                "psnr_db": round(psnr_d, 2),
+                "ssim": round(ssim_d, 6),
+                "full_shape": list(img.shape),
+                "ttnn_full_s": round(tt_full_s, 3),
+                "ttnn_mic_per_sec": round(1.0 / tt_full_s, 3),
+                "cpu_est_full_s": round(cpu_4p_s * 16.0, 2),
+                "speedup_vs_cpu": round((cpu_4p_s * 16.0) / tt_full_s, 2),
+                "aiclk_mhz": clk.summary,
+            }
+        results["topaz_denoise"] = den_results
+
+        # 3. RELION ClassRanker v1.0
+        net_cr = load_torch_class_ranker()
+        t0 = time.perf_counter()
+        cr_pt = score_classes_torch(imgs_cr, feats_cr, model=net_cr)
+        cpu_cr_s = time.perf_counter() - t0
+
+        eng_cr = TTNNClassRanker(dev)
+        cr_tt = eng_cr.score_batch(imgs_cr, feats_cr)
+        ttnn.synchronize_device(dev)
+
+        rm_path = sel_dir / "rank_model.star"
+        relion_pcc = None
+        if rm_path.is_file():
+            rm = read_star(rm_path)["model_classes"]
+            rel_s = np.array([float(r["_rlnClassScore"]) for r in rm.rows if float(r["_rlnClassScore"]) > -900.0])
+            if len(rel_s) == len(cr_tt):
+                relion_pcc = round(compute_pcc(cr_tt, rel_s), 6)
+
+        imgs64 = np.concatenate([imgs_cr, imgs_cr[: max(0, 64 - len(imgs_cr))]], axis=0)[:64]
+        feats64 = np.concatenate([feats_cr, feats_cr[: max(0, 64 - len(feats_cr))]], axis=0)[:64]
+        _ = eng_cr.score_batch(imgs64, feats64)
+        ttnn.synchronize_device(dev)
+        with AiclkSampler(args.chip) as clk:
+            t0 = time.perf_counter()
+            for _ in range(20):
+                _ = eng_cr.score_batch(imgs64, feats64)
+            ttnn.synchronize_device(dev)
+            tt_cr_batch_s = (time.perf_counter() - t0) / 20
+        results["class_ranker_v1"] = {
+            "num_classes_eval": int(len(imgs_cr)),
+            "pcc_vs_pytorch": round(compute_pcc(cr_tt, cr_pt), 6),
+            "pcc_vs_relion_golden": relion_pcc,
+            "max_abs_diff": round(float(np.abs(cr_tt - cr_pt).max()), 6),
+            "sel_match_0_5": bool(([i for i, s in enumerate(cr_pt) if s >= 0.5]) == ([i for i, s in enumerate(cr_tt) if s >= 0.5])),
+            "sel_match_0_15": bool(([i for i, s in enumerate(cr_pt) if s >= 0.15]) == ([i for i, s in enumerate(cr_tt) if s >= 0.15])),
+            "ttnn_ms_per_64_classes": round(tt_cr_batch_s * 1000, 2),
+            "ttnn_classes_per_sec": round(64.0 / tt_cr_batch_s, 1),
+            "cpu_classes_per_sec": round(len(imgs_cr) / cpu_cr_s, 1),
+            "speedup_vs_cpu": round((64.0 / tt_cr_batch_s) / (len(imgs_cr) / cpu_cr_s), 2),
+            "aiclk_mhz": clk.summary,
+        }
+    finally:
+        ttnn.close_device(dev)
+
+    payload = json.dumps(results, indent=2)
+    print(payload)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(payload + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

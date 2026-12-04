@@ -74,8 +74,10 @@ def pin(chip: int, env=None) -> None:
             env["TT_MESH_GRAPH_DESC_PATH"] = mgd
 
 
-def open_device(chip: int = 0):
+def open_device(chip: int = 0, *, l1_small_size: int = 0):
     """Open chip number `chip` (its /dev/tenstorrent index) on its own."""
     pin(chip)
     import ttnn
+    if l1_small_size > 0:
+        return ttnn.open_device(device_id=0, l1_small_size=l1_small_size)
     return ttnn.open_device(device_id=0)
