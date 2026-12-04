@@ -1,168 +1,149 @@
 ```text
-████████╗████████╗        ██████╗ ███████╗██╗     ██╗ ██████╗ ███╗   ██╗
-╚══██╔══╝╚══██╔══╝        ██╔══██╗██╔════╝██║     ██║██╔═══██╗████╗  ██║
-   ██║      ██║    █████╗ ██████╔╝█████╗  ██║     ██║██║   ██║██╔██╗ ██║
-   ██║      ██║    ╚════╝ ██╔══██╗██╔══╝  ██║     ██║██║   ██║██║╚██╗██║
-   ██║      ██║           ██║  ██║███████╗███████╗██║╚██████╔╝██║ ╚████║
-   ╚═╝      ╚═╝           ╚═╝  ╚═╝╚══════╝╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═══╝
+████████╗████████╗        ███╗   ███╗██╗ ██████╗██████╗  ██████╗ ███████╗ ██████╗ ██████╗ ██████╗ ██╗   ██╗
+╚══██╔══╝╚══██╔══╝        ████╗ ████║██║██╔════╝██╔══██╗██╔═══██╗██╔════╝██╔════╝██╔═══██╗██╔══██╗╚██╗ ██╔╝
+   ██║      ██║    █████╗ ██╔████╔██║██║██║     ██████╔╝██║   ██║███████╗██║     ██║   ██║██████╔╝ ╚████╔╝
+   ██║      ██║    ╚════╝ ██║╚██╔╝██║██║██║     ██╔══██╗██║   ██║╚════██║██║     ██║   ██║██╔═══╝   ╚██╔╝
+   ██║      ██║           ██║ ╚═╝ ██║██║╚██████╗██║  ██║╚██████╔╝███████║╚██████╗╚██████╔╝██║        ██║
+   ╚═╝      ╚═╝           ╚═╝     ╚═╝╚═╝ ╚═════╝╚═╝  ╚═╝ ╚═════╝ ╚══════╝ ╚═════╝ ╚═════╝ ╚═╝        ╚═╝
 ```
 
-RELION 5 cryo-EM single-particle 3D auto-refinement on Tenstorrent Blackhole hardware, plus a
-fast 2D FFT for Blackhole and standalone CPU speed fixes for RELION 5.
+Zero-NVIDIA, commercial-safe cryo-EM single-particle analysis on Tenstorrent Blackhole hardware:
+micrograph denoising, particle picking, 2D/3D classification, ab-initio modeling, Blush 3D U-Net
+regularization, and gold-standard 3D auto-refinement through one STAR-native CLI.
 
 On the standard EMPIAR-10028 80S ribosome 3D auto-refinement (105,247 particles, box 360), one
-Tenstorrent Galaxy (32 Blackhole chips, AICLK min 1318 MHz, median 1350 MHz) finishes in **1,338 s**
+Tenstorrent Blackhole Galaxy (32 chips, active AICLK 1318 to 1350 MHz) finishes in **1,338 s**
 (22m 18s) vs **2,782.7 s** (46m 23s) on a tuned 8x NVIDIA A100 SXM4 server (**2.08x faster**,
-**3.31x per dollar**), reaching **3.24 Å** masked resolution (within the GPU seed floor; worst
+**3.31x per dollar**), reaching **3.24 Å** masked resolution (within the GPU seed band; worst
 map-to-map FSC shell 0.9975 vs 0.9978 across GPU seeds).
 
-## Results
+## What it runs
 
-| | result |
-|---|---|
-| Speed (EMPIAR-10028) | **1,338 s** on 32 Blackhole chips (one Galaxy, AICLK min 1318 MHz) vs **2,782.7 s** on 8x A100 SXM4 (tuned RELION 5.0 + same CPU patches, 17 ranks, `--j 11`, `--pool 100`, MPS on): **2.08x** wall-clock speedup (**6.12x** vs 1x A100 at 8,180 s). |
-| Per dollar & energy | At **$110,000** Galaxy Blackhole list vs **$175,000** DGX A100 assumed price (NVIDIA publishes no list price), **3.31x** per dollar. Energy: 8x A100 drew **507.3 W** measured GPU power (**0.39 kWh** GPU-only); Galaxy Blackhole is rated **8-10 kW** system average (**3.0-3.7 kWh** system energy over 1,338 s). |
-| Accuracy | **3.2376 Å** masked resolution (GPU seed band 3.2266-3.2704 Å), unmasked 3.9541 Å, map-to-map FSC worst shell 0.9975 vs GPU seeds' 0.9978. On the 4,452-particle tutorial set, reaches **3.79 Å**. |
-| RELION CPU fixes | Two patches (`relion5-coarse-blocking.patch`, `relion5-nonzeroprob.patch`) speed up RELION 5 on CPU with a bit-identical map (also applied to the 8x A100 baseline: 3,158.9 s stock -> 2,831.6 s patched at 9 ranks). No Tenstorrent hardware needed. |
-| 2D FFT | **616,078 images/s** at box 256 in bf16 on one Blackhole chip, 16x the stock ttnn path, within 7e-3 of `numpy.fft`. Box 256 only. |
+Every default stage is free for commercial drug discovery (no academic-only defaults such as crYOLO
+or MotionCor2). Stages exchange standard RELION STAR and MRC2014 files.
 
-Method and architecture: [`docs/resident-estep.md`](docs/resident-estep.md) and
-[`docs/particle-prep.md`](docs/particle-prep.md). Full benchmark logs and per-iteration timings:
-[`results/full5/README.md`](results/full5/README.md).
+| Stage | CLI | Runs on | Upstream / Model | License |
+|---|---|---|---|---|
+| Preprocess | `tt-microscopy preprocess` | Host CPU | RELION MotionCorr, CTFFIND5/4, Extract | GPL-2.0 / Janelia |
+| Denoise | `tt-microscopy denoise` | Blackhole (`ttnn`) | Topaz-Denoise 2D U-Net (`unet`, `unet-small`) | MIT port / GPL-3.0 weights |
+| Pick | `tt-microscopy pick` | Blackhole (`ttnn`) | Topaz ResNet8 (`resnet8_u64`, `resnet8_u32`) | MIT port / GPL-3.0 weights |
+| 2D Classification | `tt-microscopy classify2d` | Blackhole (`src/acc/tt`) | RELION 5 `Class2D` (EM / VDAM) | GPL-2.0 overlay |
+| 2D Class Curation | `tt-microscopy rank` | Blackhole (`ttnn`) | RELION `ClassRanker v1.0` | MIT port / GPL-3.0 weights |
+| Ab-initio 3D | `tt-microscopy init-model` | Blackhole (`src/acc/tt`) | RELION 5 `InitialModel` (VDAM) | GPL-2.0 overlay |
+| 3D Classification | `tt-microscopy classify3d` | Blackhole (`src/acc/tt`) | RELION 5 `Class3D` (multi-class / decoy) | GPL-2.0 overlay |
+| 3D Auto-Refine | `tt-microscopy refine` | Blackhole (`src/acc/tt`) | RELION 5 `Refine3D` (with optional `--blush`) | GPL-2.0 overlay |
+| Map Regularization | `tt-microscopy blush` | Blackhole (`ttnn`) | RELION 5 Blush 3D U-Net (`v1.0`) | MIT |
+| End-to-End Pipeline | `tt-microscopy run` | CPU + Blackhole | STAR-native runner (`--stages`, `--resume`) | MIT |
+
+## Verified benchmarks
+
+Every Blackhole timing samples `/sys/class/tenstorrent/tenstorrent!<idx>/tt_aiclk` during active
+compute (all measured at 1268 to 1350 MHz, median 1350 MHz). Baselines use the same datasets and
+CPU speed patches. Full protocols, energy numbers, and caveats live in [`docs/benchmarks.md`](docs/benchmarks.md).
+
+| Workload | Hardware | Measured result | Baseline | Parity |
+|---|---|---|---|---|
+| **EMPIAR-10028 `Refine3D`** (80S ribosome, 105k ptcls, box 360) | 32x BH Galaxy | **1,338 s** (**2.08x**, **3.31x/$**) | 8x A100 SXM4: 2,782.7 s (1x A100: 8,180 s) | 3.2376 Å masked (GPU seed band 3.2266 to 3.2704 Å) |
+| **EMPIAR-11807 Blush 3D U-Net** (88 kDa CAK kinase, 1.5x noise) | 1x BH p300c | **8.21 s** (`182^3`), recovers **3.007 Å** | PyTorch fp32: **3.007 Å** | PCC 0.99993, FSC mean 0.9996, 0 NaNs |
+| **Topaz `resnet8_u64` picking** (`3838x3710`, strided / dense) | 1x BH p300c | **30.48 / 6.44 mic/s** (**23.9x / 9.7x** vs CPU) | CPU: 1.27 / 0.66 mic/s | PCC 0.99999, F1 0.9980 / 1.0000 |
+| **Topaz-Denoise `unet`** (`3838x3710`, tiled `512+128`) | 1x BH p300c | **5.15 s/mic** (**10.3x** vs CPU) | CPU: 53.02 s/mic (est) | PCC 0.999997, PSNR 75.11 dB |
+| **RELION `ClassRanker v1.0`** (`B=64`, 36 active classes) | 1x BH p300c | **5,328.6 classes/s** (**2.03x** vs CPU) | CPU: 2,620.8 classes/s | PCC 0.999993, 100% selection match |
+| **RELION `Class3D`** (`K=3`, box 256, 200 to 400 ptcls) | 1x BH p300c | **16.88 s / 36.39 s** (**1.29x / 1.11x** vs CPU) | 16-core CPU: 21.74 s / 40.30 s | Class agreement 1.0000, map Pearson >= 0.99989 |
+| **RELION `Class2D` EM** (`K=50`, box 256) | 1x BH p300c | 33.97 s (0.24x; per-class dispatch bound) | 16-core CPU: 8.22 s | Class agreement 1.0000, weighted corr 1.0000 |
+| **Box-256 2D FFT** (`bf16`, on-device) | 1x BH p300c / p150 | **556,900 / 616,078 img/s** | 16.2x vs stock `ttnn` matmuls | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
 
 ## Quick start
 
-### 1. Install
+### 1. Install and check your host
 
 ```bash
-git clone https://github.com/moritztng/tt-relion.git
-cd tt-relion
+git clone https://github.com/moritztng/tt-microscopy.git
+cd tt-microscopy
 pip install -e .
+tt-microscopy doctor
 ```
 
-Verify your environment (Python, `ttnn`, Tenstorrent devices, CPU driver, `mpirun`, `cmake`):
+`tt-microscopy doctor` checks Python, `ttnn`, `/dev/tenstorrent/*` AICLK, CPU frequency driver,
+MPI, CMake, and RELION/CTFFIND binaries without opening any card.
+
+### 2. Build patched RELION 5 (for classification and refinement)
 
 ```bash
-tt-relion doctor
+# QuietBox 2 / 1-4 Blackhole cards
+tt-microscopy build-relion --preset standard --out ./relion-build
+
+# 32-chip Blackhole Galaxy (matches the 1,338 s EMPIAR-10028 run; add --avx512 on AVX-512 hosts)
+tt-microscopy build-relion --preset galaxy --out ./relion-build
+
+# Standalone RELION 5 CPU speed fixes only (no Tenstorrent hardware needed)
+tt-microscopy build-relion --preset cpu-fixes --out ./relion-cpu-build
 ```
 
-### 2. Build patched RELION 5
-
-`tt-relion build-relion` clones `3dem/relion` (`ver5.0`), applies the verified patch stack in order,
-and builds `relion_refine_mpi`:
+### 3. Run individual stages or the full pipeline
 
 ```bash
-# Full Galaxy stack (matches the 1,338 s EMPIAR-10028 run; add --avx512 on AVX-512 hosts)
-tt-relion build-relion --preset galaxy --out ./relion-build
+# Denoise and pick micrographs on Blackhole card 0
+tt-microscopy denoise --micrographs micrographs.star --out Denoise/job003 --chip 0
+tt-microscopy pick --micrographs Denoise/job003 --out Pick/job004 --chip 0
 
-# Portable workstation build (1-4 Blackhole cards)
-tt-relion build-relion --preset standard --out ./relion-build
+# Classify 2D, rank classes, and refine 3D with Blush regularization
+tt-microscopy classify2d --preset workstation --vdam --threads 16 -- \
+  --i particles.star --o Class2D/job006/run --K 50 --particle_diameter 200 --iter 200
+tt-microscopy rank --optimiser Class2D/job006 --out Select/job007 --chip 0
+tt-microscopy refine --preset workstation --ranks 3 --threads 16 --blush -- \
+  --i Select/job007/particles.star --ref initial.mrc --o Refine3D/job010/run \
+  --auto_refine --split_random_halves
 
-# CPU fixes only (no Tenstorrent hardware needed)
-tt-relion build-relion --preset cpu-fixes --out ./relion-cpu-build
+# Or preview / run the unified STAR-native pipeline
+tt-microscopy run --i movies.star --o spa_run/ --preset workstation --blush --dry-run
 ```
 
-Pass `--dry-run` to inspect the exact commands before building. Manual patch details and every
-tuning variable are in [`integrations/relion/README.md`](integrations/relion/README.md).
+For full workstation and 32-chip Galaxy setup instructions, see [`docs/quickstart.md`](docs/quickstart.md).
 
-### 3. Run 3D auto-refinement
+## Documentation
 
-`tt-relion refine` launches `mpirun` + `relion_refine_mpi` with the validated environment defaults
-and automatically ensures `--cpu` is set so RELION dispatches to `src/acc/tt`:
+- [`docs/quickstart.md`](docs/quickstart.md): setup on QuietBox 2 (4x Blackhole) and Galaxy (32x Blackhole)
+- [`docs/architecture.md`](docs/architecture.md): package layout, STAR/MRC data flow, license boundaries, and future extension points
+- [`docs/relion-engine.md`](docs/relion-engine.md): `Class2D`, `Class3D`, `InitialModel`, and `Refine3D` on Blackhole
+- [`docs/blush.md`](docs/blush.md): Blush 3D U-Net regularization and 88 kDa small-particle validation
+- [`docs/picking-denoising.md`](docs/picking-denoising.md): Topaz, Topaz-Denoise, and ClassRanker on Blackhole
+- [`docs/benchmarks.md`](docs/benchmarks.md): fair comparison protocol, AICLK discipline, and full benchmark tables
+- [`docs/resident-estep.md`](docs/resident-estep.md) and [`docs/particle-prep.md`](docs/particle-prep.md): resident E-step and particle preparation internals
 
-```bash
-# 32-chip Blackhole Galaxy (9 ranks, 4 chips/rank)
-tt-relion refine \
-  --preset galaxy \
-  --relion-bin ./relion-build/build/bin/relion_refine_mpi \
-  --ranks 9 --threads 288 --pool 12 \
-  -- --i particles.star --ref ref.mrc --o Refine3D/job001/run \
-     --auto_refine --split_random_halves --zero_mask --dont_combine_weights_via_disc
+## Standalone RELION 5 CPU speed fixes
 
-# Preview the exact mpirun command and environment without running
-tt-relion refine --preset galaxy --ranks 9 --dry-run -- --i particles.star ...
-```
+Three patches in [`integrations/relion/`](integrations/relion/) work on any CPU or GPU host without
+Tenstorrent hardware (`tt-microscopy build-relion --preset cpu-fixes`):
 
-## RELION 5 CPU fixes (no Tenstorrent hardware needed)
-
-Two patches in [`integrations/relion/`](integrations/relion/) speed up RELION 5 on CPU with a
-bit-identical final map (2.2x faster on the RELION-5 tutorial auto-refinement, 4.033896 Å
-post-processed to the last digit):
-
-- `relion5-coarse-blocking.patch`: fixes a one-line modulo bug in `src/acc/acc_helper_functions_impl.h`
-  (2.985x faster coarse pass).
-- `relion5-nonzeroprob.patch`: caches per-sampling constants in
-  `HealpixSampling::selectOrientationsWithNonZeroPriorProbability` (54x faster for that call).
-- `relion5-mpi-block.patch`: caps MPI P2P blocks at 1 GiB so box-360 `--pad 2` jobs (> 4 GiB) do
-  not drop half 2 on final map reconstruction.
-
-Apply directly to a clean `3dem/relion` `ver5.0` checkout, or run
-`tt-relion build-relion --preset cpu-fixes --out ./relion-cpu-build`:
-
-```bash
-cd relion
-git apply /path/to/tt-relion/integrations/relion/relion5-mpi-block.patch \
-          /path/to/tt-relion/integrations/relion/relion5-coarse-blocking.patch \
-          /path/to/tt-relion/integrations/relion/relion5-nonzeroprob.patch
-```
-
-## 2D FFT on Blackhole
-
-`tt_relion/fft2d.py` computes `np.fft.fft2` of a batch of complex 256x256 images on one Blackhole
-chip. Each core holds an image and the DFT matrix in SRAM and computes the transform as two blocked
-matrix products, reading and writing DRAM once per image.
-
-```python
-import numpy as np
-import ttnn
-from tt_relion.device import open_device
-from tt_relion.fft2d import FFT2D
-
-dev = open_device(0)         # one chip by its /dev/tenstorrent index; also handles a p300 board
-fft = FFT2D(dev, box=256)
-spectra = fft(images)        # complex [n, 256, 256] -> complex128, same as np.fft.fft2(images)
-ttnn.close_device(dev)
-```
-
-- Accuracy: relative L2 error 7.0e-3 against `numpy.fft` (bf16 storage, fp32 accumulation). In a
-  simulated gold-standard reconstruction this changed the FSC 0.143 resolution by 0.0000 Å.
-- Throughput: 556,900 images/s on one Blackhole p300c chip (1,760 images in 3.160 ms, AICLK
-  1343–1350 MHz, median 1350 MHz, data on device); 616,078 images/s on one Blackhole p150 (77% of
-  measured DRAM bandwidth, 16.2x faster than stock ttnn matmuls, AICLK not recorded).
-- Limits: box 256 in bf16, forward transform only. See [`perf/fft2d/`](perf/fft2d/).
+- `relion5-coarse-blocking.patch`: fixes a modulo bug in `src/acc/acc_helper_functions_impl.h` (2.99x faster coarse pass, bit-identical output).
+- `relion5-nonzeroprob.patch`: caches per-sampling constants in `HealpixSampling::selectOrientationsWithNonZeroPriorProbability` (54x faster for that call).
+- `relion5-mpi-block.patch`: caps MPI P2P blocks at 1 GiB so box-360 `--pad 2` jobs (>4 GiB) do not truncate half 2.
 
 ## Using with AI agents
 
-Every `tt-relion` subcommand supports `--json` for structured output and `--dry-run` for safe
-command previewing. See [`AGENTS.md`](AGENTS.md) for the full agent workflow and CLI contract, or
-install the agent skill in [`skills/tt-relion/SKILL.md`](skills/tt-relion/SKILL.md).
-
-## Troubleshooting
-
-- **CPU frequency driver**: on AMD hosts, check
-  `cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver`. If it reads `acpi-cpufreq`, switch to
-  `amd-pstate-epp` to avoid extra per-op host dispatch latency. `tt-relion doctor` checks this.
-- **Silent CPU fallback**: `relion_refine_mpi` must be called with `--cpu` to enter `src/acc/tt`.
-  `tt-relion refine` adds `--cpu` automatically.
-- **MPI rank count**: gold-standard 3D auto-refine requires at least 3 ranks (1 leader + 2 half-set
-  followers).
-- **Large boxes (> 4 GiB sums)**: set `MAX_MPI_P2P_BLOCK=1073741824` or apply
-  `relion5-mpi-block.patch` (included in every `tt-relion` preset).
+Every `tt-microscopy` subcommand supports `--json` and `--dry-run`. See [`AGENTS.md`](AGENTS.md)
+for the machine-first CLI contract, or install the Agent Skill from
+[`skills/tt-microscopy/SKILL.md`](skills/tt-microscopy/SKILL.md).
 
 ## Running the tests
 
 ```bash
 pip install -e '.[torch,dev]'
-pytest tests/                      # host only, never opens a card
-pytest tests/ --chip 0             # also runs the 2D FFT device test on chip 0
+pytest tests/                                          # host only, never opens a card
+TT_RUN_DEVICE_TESTS=1 pytest tests/test_blush.py       # live Blackhole Blush parity test
+TT_MICROSCOPY_DEVICE_TESTS=1 pytest tests/test_pick_denoise_rank.py  # live pick/denoise/rank parity
+pytest tests/test_fft2d.py --chip 0                    # live Blackhole 2D FFT test
 ```
 
-Host-side tests check the tile layout, blocked transforms, batching, and CLI against float64
-references and run on any machine. The device test opens only the chip named by `--chip` and is
-skipped when `ttnn` or `--chip` is absent.
+## Migration from `tt-relion`
+
+`moritztng/tt-relion` was renamed to `moritztng/tt-microscopy`. A thin `tt_relion` compatibility
+package and `tt-relion` console alias remain available so existing scripts and RELION builds keep
+working without immediate changes.
 
 ## License
 
-MIT for this repository, except [`integrations/relion/`](integrations/relion/), which patches RELION
-and is GPL-2.0 like RELION itself. The device kernels under `tt_relion/kernels/` carry Apache-2.0
-headers.
+- `tt_microscopy/` (core package, CLI, `io/`, `preprocess/`, `pipeline/`, `pick/`, `refine/*.py`, `primitives/*.py`): **MIT**
+- `tt_microscopy/primitives/kernels/`: **Apache-2.0**
+- `integrations/relion/`: **GPL-2.0** (RELION 5 patches and `src_acc_tt/` bridge)
+- Upstream Topaz, Topaz-Denoise, and ClassRanker weights: **GPL-3.0** (downloaded on demand with SHA-256 verification)

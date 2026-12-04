@@ -565,7 +565,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 0
 
     progress_stream = sys.stderr if args.json else sys.stdout
-    rc, results, err = run_pipeline(plan, resume=args.resume, progress_stream=progress_stream)
+    child_stdout = sys.stderr if args.json else None
+    rc, results, err = run_pipeline(
+        plan,
+        resume=args.resume,
+        progress_stream=progress_stream,
+        child_stdout=child_stdout,
+    )
     payload["results"] = [r.to_dict() for r in results]
     if rc != 0:
         payload["status"] = "error"
