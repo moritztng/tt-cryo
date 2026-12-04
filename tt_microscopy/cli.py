@@ -1,0 +1,688 @@
+"""Command-line interface for tt-microscopy.
+
+Designed for both cryo-EM users and AI agents: every subcommand supports
+``--json`` for structured output and ``--dry-run`` where applicable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import importlib.util
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from tt_microscopy import __version__
+from tt_microscopy.pipeline.runner import STAGES, plan_pipeline
+from tt_microscopy.preprocess.ctf import run_ctf
+from tt_microscopy.preprocess.extract import run_extract
+from tt_microscopy.preprocess.motioncorr import run_motioncorr
+from tt_microscopy.primitives.device import scan_devices
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+INTEGRATIONS_DIR = REPO_ROOT / "integrations" / "relion"
+BUILD_SCRIPT = REPO_ROOT / "perf" / "rlx" / "build_relion.sh"
+
+# Validated build presets matching perf/rlx/build_relion.sh
+BUILD_PRESETS: dict[str, dict[str, str]] = {
+    "galaxy": {
+        "SUMS_SHARED": "1",
+        "REF_CACHE": "1",
+        "SUMS_Z": "1",
+        "SPLAT_SLAB": "1",
+        "SPLAT_SSE": "1",
+        "BP_SIMD": "1",
+        "WAVG_SIMD": "1",
+        "PEER_MEMORY": "1",
+        "POOL_EVEN": "1",
+    },
+    "standard": {},
+    "cpu-fixes": {},
+}
+
+CPU_FIX_PATCHES = [
+    "relion5-mpi-block.patch",
+    "relion5-coarse-blocking.patch",
+    "relion5-nonzeroprob.patch",
+]
+
+# Validated runtime presets (galaxy matches the 1,338 s EMPIAR-10028 run)
+REFINE_PRESETS: dict[str, dict[str, str]] = {
+    "galaxy": {
+        "TT_RELION_BACKEND": "ttnn",
+        "TT_RELION_NATIVE": "1",
+        "TT_RELION_CAND_WINDOW": "40",
+        "TT_RELION_CHIP_TABLE": "1",
+        "TT_RELION_WAVG": "248",
+        "TT_RELION_WAVG_FUSED": "248",
+        "TT_RELION_POOL_DIV": "2",
+        "TT_RELION_TABLE_TURNS": "16",
+        "TT_RELION_RMIN_EXACT": "auto",
+        "TT_RELION_PROJ_OB_G3": "2",
+        "TT_RELION_COARSE_PIPE": "1",
+        "TT_RELION_COARSE_HIFI4": "1",
+        "MAX_MPI_P2P_BLOCK": "1073741824",
+    },
+    "workstation": {
+        "TT_RELION_BACKEND": "ttnn",
+        "TT_RELION_NATIVE": "1",
+        "TT_RELION_CAND_WINDOW": "40",
+        "TT_RELION_CHIP_TABLE": "1",
+        "MAX_MPI_P2P_BLOCK": "1073741824",
+    },
+    "cpu": {
+        "MAX_MPI_P2P_BLOCK": "1073741824",
+    },
+}
+
+_NEURAL_STAGE_BACKENDS: dict[str, tuple[str, str]] = {
+    "blush": ("tt_microscopy.refine.blush", "Blush 3D U-Net map regularization"),
+    "denoise": ("tt_microscopy.pick.denoise", "Topaz-Denoise 2D U-Net micrograph denoising"),
+    "pick": ("tt_microscopy.pick.topaz", "Topaz ResNet8 particle picking"),
+    "rank": ("tt_microscopy.pick.class_ranker", "RELION ClassRanker 2D class scoring"),
+}
+
+
+def _emit(payload: dict[str, Any], as_json: bool, text_lines: list[str]) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=False))
+    else:
+        for line in text_lines:
+            print(line)
+
+
+def _has_package(pkg: str) -> bool:
+    """Check whether a package is importable without importing it or crashing on test stubs."""
+    if pkg in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec(pkg) is not None
+    except (ValueError, ModuleNotFoundError):
+        return False
+
+
+def _cpu_scaling_driver() -> str | None:
+    p = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver")
+    try:
+        return p.read_text().strip()
+    except OSError:
+        return None
+
+
+def _cmd_info(args: argparse.Namespace) -> int:
+    payload = {
+        "package": "tt-microscopy",
+        "version": __version__,
+        "repo_root": str(REPO_ROOT),
+        "integrations_dir": str(INTEGRATIONS_DIR),
+        "build_presets": sorted(BUILD_PRESETS.keys()),
+        "refine_presets": sorted(REFINE_PRESETS.keys()),
+        "pipeline_stages": list(STAGES),
+        "headline": {
+            "dataset": "EMPIAR-10028 (105,247 particles, box 360)",
+            "galaxy_32_bh_s": 1338,
+            "a100_8x_sxm4_s": 2782.7,
+            "speedup_vs_8x_a100": 2.08,
+            "perf_per_dollar_vs_dgx_a100": 3.31,
+            "masked_resolution_angstrom": 3.2376,
+        },
+    }
+    lines = [
+        f"tt-microscopy {__version__}",
+        f"  repo root:       {REPO_ROOT}",
+        f"  patches:         {INTEGRATIONS_DIR}",
+        f"  build presets:   {', '.join(payload['build_presets'])}",
+        f"  refine presets:  {', '.join(payload['refine_presets'])}",
+        f"  pipeline stages: {', '.join(STAGES)}",
+        "  EMPIAR-10028:    1,338 s on 32 BH chips (2.08x vs 8x A100, 3.31x/$, 3.24 A)",
+    ]
+    _emit(payload, args.json, lines)
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, status: str, detail: str, fix: str | None = None) -> None:
+        item: dict[str, Any] = {"name": name, "status": status, "detail": detail}
+        if fix:
+            item["fix"] = fix
+        checks.append(item)
+
+    # Python
+    py_ok = sys.version_info >= (3, 10)
+    add(
+        "python",
+        "ok" if py_ok else "error",
+        platform.python_version(),
+        None if py_ok else "Install Python 3.10 or newer.",
+    )
+
+    # Python packages (check spec without importing heavy libraries or opening cards)
+    for pkg, required, hint in [
+        ("numpy", True, "pip install numpy"),
+        ("torch", False, "pip install torch  # needed for host reference / tests"),
+        ("ttnn", False, "Install Tenstorrent tt-metal / ttnn for Blackhole device runs."),
+    ]:
+        found = _has_package(pkg)
+        status = "ok" if found else ("error" if required else "warn")
+        add(pkg, status, "installed" if found else "not found", None if found else hint)
+
+    # Tenstorrent devices (sysfs only, never opens a card)
+    tt_devs = scan_devices()
+    if tt_devs:
+        clocks = [d["aiclk_mhz"] for d in tt_devs if d["aiclk_mhz"] is not None]
+        clk_str = f", aiclk={min(clocks)}..{max(clocks)} MHz" if clocks else ""
+        add("tt_devices", "ok", f"{len(tt_devs)} device(s) under /dev/tenstorrent{clk_str}")
+    else:
+        add(
+            "tt_devices",
+            "warn",
+            "no /dev/tenstorrent/* devices found (host-only / CPU-fixes mode)",
+            "Check tt-kmd driver (modprobe tenstorrent) if this host has Blackhole cards.",
+        )
+
+    # CPU scaling driver
+    driver = _cpu_scaling_driver()
+    if driver == "acpi-cpufreq":
+        add(
+            "cpu_scaling_driver",
+            "warn",
+            driver,
+            "Switch to amd-pstate-epp on AMD hosts to avoid extra per-op host dispatch latency.",
+        )
+    elif driver:
+        add("cpu_scaling_driver", "ok", driver)
+    else:
+        add("cpu_scaling_driver", "ok", "unavailable (VM or container)")
+
+    # External tools
+    for tool, hint in [
+        ("git", "Install git to clone and patch RELION 5."),
+        ("cmake", "Install cmake (>= 3.16) to build RELION 5."),
+        ("mpirun", "Install OpenMPI (mpirun) to run relion_refine_mpi."),
+        ("ctffind", "Install CTFFIND5/4 for host-CPU CTF estimation."),
+    ]:
+        path = shutil.which(tool)
+        add(tool, "ok" if path else "warn", path or "not found", None if path else hint)
+
+    # relion_refine_mpi
+    relion_bin = args.relion_bin or os.environ.get("RELION_REFINE_MPI") or shutil.which("relion_refine_mpi")
+    if relion_bin and Path(relion_bin).is_file():
+        add("relion_refine_mpi", "ok", str(relion_bin))
+    else:
+        add(
+            "relion_refine_mpi",
+            "warn",
+            "not found",
+            "Run `tt-microscopy build-relion --out ./relion-build` or pass --relion-bin PATH.",
+        )
+
+    errors = [c for c in checks if c["status"] == "error"]
+    warnings = [c for c in checks if c["status"] == "warn"]
+    overall = "error" if errors else ("warn" if warnings else "ok")
+
+    payload = {
+        "status": overall,
+        "version": __version__,
+        "devices": tt_devs,
+        "checks": checks,
+    }
+    lines = [f"tt-microscopy doctor ({overall})"]
+    for c in checks:
+        tag = {"ok": "OK  ", "warn": "WARN", "error": "ERR "}[c["status"]]
+        lines.append(f"  [{tag}] {c['name']}: {c['detail']}")
+        if "fix" in c:
+            lines.append(f"         fix: {c['fix']}")
+    _emit(payload, args.json, lines)
+    return 1 if errors else 0
+
+
+def _cmd_build_relion(args: argparse.Namespace) -> int:
+    preset = args.preset
+    out_dir = Path(args.out).resolve()
+    jobs = args.jobs or max(1, (os.cpu_count() or 4) // 2)
+
+    if out_dir.exists() and not args.force and not args.dry_run:
+        msg = f"Output directory already exists: {out_dir} (pass --force to overwrite)."
+        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
+        return 1
+
+    if preset == "cpu-fixes":
+        patches = [str(INTEGRATIONS_DIR / p) for p in CPU_FIX_PATCHES]
+        steps: list[list[str]] = []
+        if args.src:
+            steps.append(["git", "clone", "--shared", "--no-checkout", str(Path(args.src).resolve()), str(out_dir)])
+            steps.append(["git", "-C", str(out_dir), "checkout", args.ref])
+        else:
+            steps.append(
+                ["git", "clone", "--branch", args.ref, "--depth", "1", "https://github.com/3dem/relion.git", str(out_dir)]
+            )
+        steps.append(["git", "-C", str(out_dir), "apply", *patches])
+        build_dir = out_dir / "build"
+        steps.append(
+            [
+                args.cmake,
+                "-S",
+                str(out_dir),
+                "-B",
+                str(build_dir),
+                "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DALTCPU=ON",
+                "-DCUDA=OFF",
+                "-DGUI=OFF",
+                "-DFETCH_WEIGHTS=OFF",
+            ]
+        )
+        steps.append(["make", "-C", str(build_dir), f"-j{jobs}", "refine_mpi"])
+        env_overrides: dict[str, str] = {}
+    else:
+        env_overrides = dict(BUILD_PRESETS[preset])
+        env_overrides["JOBS"] = str(jobs)
+        if args.avx512:
+            env_overrides["CXXFLAGS_EXTRA"] = "-DTT_BP_AVX512"
+        src = str(Path(args.src).resolve()) if args.src else "https://github.com/3dem/relion.git"
+        steps = [["bash", str(BUILD_SCRIPT), src, args.ref, str(out_dir), args.cmake]]
+
+    payload: dict[str, Any] = {
+        "status": "dry-run" if args.dry_run else "ok",
+        "preset": preset,
+        "out": str(out_dir),
+        "binary": str(out_dir / "build" / "bin" / "relion_refine_mpi"),
+        "env": env_overrides,
+        "commands": steps,
+    }
+
+    if args.dry_run:
+        lines = [f"tt-microscopy build-relion (dry-run, preset={preset})"]
+        if env_overrides:
+            lines.append("  env: " + " ".join(f"{k}={v}" for k, v in env_overrides.items()))
+        for cmd in steps:
+            lines.append("  cmd: " + " ".join(cmd))
+        lines.append(f"  out: {payload['binary']}")
+        _emit(payload, args.json, lines)
+        return 0
+
+    if out_dir.exists() and args.force:
+        shutil.rmtree(out_dir)
+
+    run_env = os.environ.copy()
+    run_env.update(env_overrides)
+    for cmd in steps:
+        rc = subprocess.call(cmd, env=run_env)
+        if rc != 0:
+            err = f"Command failed with exit code {rc}: {' '.join(cmd)}"
+            _emit({"status": "error", "error": err, "command": cmd, "returncode": rc}, args.json, [f"error: {err}"])
+            return rc
+
+    _emit(payload, args.json, [f"Built {payload['binary']}"])
+    return 0
+
+
+def _cmd_preprocess(args: argparse.Namespace) -> int:
+    stage = args.stage
+    if stage == "motioncorr":
+        payload = run_motioncorr(
+            args.input,
+            args.out,
+            threads=args.threads,
+            ranks=args.ranks,
+            dry_run=args.dry_run,
+        )
+    elif stage == "ctf":
+        payload = run_ctf(
+            args.input,
+            args.out,
+            ctffind_exe=args.ctffind_exe,
+            ranks=args.ranks,
+            box_size=args.box_size,
+            dry_run=args.dry_run,
+        )
+    elif stage == "extract":
+        if not args.coords:
+            msg = "--coords is required for --stage extract."
+            _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
+            return 2
+        payload = run_extract(
+            args.input,
+            args.coords,
+            args.out,
+            extract_size=args.box_size,
+            ranks=args.ranks,
+            dry_run=args.dry_run,
+        )
+    else:
+        msg = f"Unknown preprocess stage: {stage}"
+        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
+        return 2
+
+    lines = [
+        f"tt-microscopy preprocess ({payload['status']}, stage={stage})",
+        "  cmd: " + " ".join(payload["command"]),
+    ]
+    _emit(payload, args.json, lines)
+    return 0 if payload["status"] in ("ok", "dry-run") else int(payload.get("returncode", 1))
+
+
+def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks: bool) -> int:
+    relion_args = list(args.relion_args)
+    if relion_args and relion_args[0] == "--":
+        relion_args = relion_args[1:]
+
+    if not relion_args:
+        msg = f"Pass RELION arguments after `--`, e.g.: tt-microscopy {stage} -- --i particles.star --o out/run ..."
+        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
+        return 2
+
+    if require_three_ranks and args.ranks < 3 and not args.allow_single_rank:
+        msg = (
+            f"--ranks {args.ranks} is too low for gold-standard 3D auto-refine "
+            "(RELION requires >= 3 ranks: 1 leader + 2 half-set followers). "
+            "Pass --allow-single-rank to override."
+        )
+        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
+        return 2
+
+    default_bin = "relion_refine_mpi" if args.ranks > 1 else "relion_refine"
+    relion_bin = args.relion_bin or os.environ.get("RELION_REFINE_MPI") or shutil.which(default_bin)
+    if not relion_bin:
+        if args.dry_run:
+            relion_bin = default_bin
+        else:
+            msg = f"{default_bin} not found. Pass --relion-bin PATH or run `tt-microscopy build-relion`."
+            _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
+            return 1
+
+    # Always ensure --cpu is present so RELION enters src/acc/tt instead of silently running scalar CPU.
+    injected_cpu = False
+    if "--cpu" not in relion_args:
+        relion_args = ["--cpu", *relion_args]
+        injected_cpu = True
+
+    if getattr(args, "blush", False) and "--external_reconstruct" not in relion_args:
+        relion_args = [*relion_args, "--external_reconstruct"]
+
+    if args.threads is not None and "--j" not in relion_args:
+        relion_args = ["--j", str(args.threads), *relion_args]
+    if args.pool is not None and "--pool" not in relion_args:
+        relion_args = ["--pool", str(args.pool), *relion_args]
+
+    env_vars = dict(REFINE_PRESETS[args.preset])
+    if args.backend:
+        env_vars["TT_RELION_BACKEND"] = args.backend
+    if getattr(args, "blush", False):
+        env_vars["RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE"] = "tt-microscopy blush"
+
+    existing_py = os.environ.get("PYTHONPATH", "")
+    repo_str = str(REPO_ROOT)
+    if repo_str not in existing_py.split(os.pathsep):
+        env_vars["PYTHONPATH"] = f"{repo_str}{os.pathsep}{existing_py}" if existing_py else repo_str
+    else:
+        env_vars["PYTHONPATH"] = existing_py
+
+    if args.ranks > 1:
+        mpirun = args.mpirun or shutil.which("mpirun") or "mpirun"
+        cmd: list[str] = [mpirun, "-n", str(args.ranks)]
+        for key in sorted(env_vars.keys()):
+            cmd.extend(["-x", key])
+        cmd.append(str(relion_bin))
+    else:
+        cmd = [str(relion_bin)]
+    cmd.extend(relion_args)
+
+    payload: dict[str, Any] = {
+        "status": "dry-run" if args.dry_run else "ok",
+        "stage": stage,
+        "preset": args.preset,
+        "ranks": args.ranks,
+        "injected_cpu_flag": injected_cpu,
+        "env": env_vars,
+        "command": cmd,
+    }
+    if getattr(args, "blush", False):
+        payload["blush"] = True
+
+    if args.dry_run:
+        lines = [f"tt-microscopy {stage} (dry-run, preset={args.preset}, ranks={args.ranks})"]
+        if injected_cpu:
+            lines.append("  note: added --cpu automatically (required for src/acc/tt dispatch)")
+        for k in sorted(env_vars.keys()):
+            lines.append(f"  env: {k}={env_vars[k]}")
+        lines.append("  cmd: " + " ".join(cmd))
+        _emit(payload, args.json, lines)
+        return 0
+
+    run_env = os.environ.copy()
+    run_env.update(env_vars)
+    return subprocess.call(cmd, env=run_env)
+
+
+def _cmd_refine(args: argparse.Namespace) -> int:
+    return _run_relion_stage(args, "refine", require_three_ranks=True)
+
+
+def _cmd_classify2d(args: argparse.Namespace) -> int:
+    return _run_relion_stage(args, "classify2d", require_three_ranks=False)
+
+
+def _cmd_classify3d(args: argparse.Namespace) -> int:
+    return _run_relion_stage(args, "classify3d", require_three_ranks=False)
+
+
+def _cmd_init_model(args: argparse.Namespace) -> int:
+    return _run_relion_stage(args, "init-model", require_three_ranks=False)
+
+
+def _cmd_neural_stage(args: argparse.Namespace) -> int:
+    stage = args.command
+    mod_name, desc = _NEURAL_STAGE_BACKENDS[stage]
+    backend_available = _has_package(mod_name)
+
+    payload: dict[str, Any] = {
+        "status": "dry-run" if args.dry_run else ("ok" if backend_available else "error"),
+        "stage": stage,
+        "description": desc,
+        "backend_module": mod_name,
+        "backend_available": backend_available,
+        "input": args.input,
+        "out": args.out,
+        "chip": args.chip,
+    }
+
+    if args.dry_run:
+        lines = [
+            f"tt-microscopy {stage} (dry-run)",
+            f"  backend: {mod_name} ({'ready' if backend_available else 'not yet installed'})",
+            f"  input:   {args.input}",
+            f"  out:     {args.out}",
+        ]
+        _emit(payload, args.json, lines)
+        return 0
+
+    if not backend_available:
+        msg = f"{desc} backend ({mod_name}) is not installed in this build."
+        payload["error"] = msg
+        _emit(payload, args.json, [f"error: {msg}"])
+        return 1
+
+    mod = importlib.import_module(mod_name)
+    runner = getattr(mod, "run_cli", None)
+    if not callable(runner):
+        msg = f"{mod_name} does not expose a run_cli(args) entry point."
+        payload["status"] = "error"
+        payload["error"] = msg
+        _emit(payload, args.json, [f"error: {msg}"])
+        return 1
+    return int(runner(args))
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    stages = [s.strip() for s in args.stages.split(",") if s.strip()] if args.stages else None
+    try:
+        plan = plan_pipeline(
+            args.input,
+            args.out,
+            stages=stages,
+            preset=args.preset,
+            blush=args.blush,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
+        return 2
+
+    payload = {
+        "status": "dry-run" if args.dry_run else "ok",
+        **plan.to_dict(),
+    }
+    if args.dry_run:
+        lines = [f"tt-microscopy run (dry-run, preset={args.preset}, steps={len(plan.steps)})"]
+        for step in plan.steps:
+            lines.append(f"  [{step.device:9s}] {step.stage}: {' '.join(step.command)}")
+        _emit(payload, args.json, lines)
+        return 0
+
+    for step in plan.steps:
+        rc = subprocess.call(step.command)
+        if rc != 0:
+            err = f"Pipeline stage '{step.stage}' failed with exit code {rc}."
+            _emit(
+                {"status": "error", "error": err, "failed_stage": step.stage, "returncode": rc},
+                args.json,
+                [f"error: {err}"],
+            )
+            return rc
+
+    _emit(payload, args.json, [f"Completed {len(plan.steps)} pipeline stage(s) in {args.out}"])
+    return 0
+
+
+def _add_relion_subparser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    name: str,
+    help_text: str,
+    default_ranks: int,
+    func: Any,
+    with_blush: bool = False,
+) -> None:
+    p = sub.add_parser(name, help=help_text)
+    p.add_argument("--relion-bin", help="Path to relion_refine_mpi / relion_refine (or set RELION_REFINE_MPI).")
+    p.add_argument("--mpirun", help="Path to mpirun executable.")
+    p.add_argument("--ranks", type=int, default=default_ranks, help=f"MPI rank count (default: {default_ranks}).")
+    p.add_argument("--threads", type=int, help="Convenience alias for RELION --j.")
+    p.add_argument("--pool", type=int, help="Convenience alias for RELION --pool.")
+    p.add_argument(
+        "--preset",
+        choices=sorted(REFINE_PRESETS.keys()),
+        default="workstation",
+        help="Runtime preset: galaxy (32-chip), workstation (1-4 chips), or cpu (CPU fixes only).",
+    )
+    p.add_argument("--backend", choices=["ttnn", "torch"], help="Override TT_RELION_BACKEND.")
+    p.add_argument("--allow-single-rank", action="store_true", help="Allow --ranks < 3 for refine.")
+    if with_blush:
+        p.add_argument("--blush", action="store_true", help="Enable Blush 3D U-Net external regularization.")
+    p.add_argument("--dry-run", action="store_true", help="Print the command without executing.")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p.add_argument("relion_args", nargs=argparse.REMAINDER, help="Arguments passed to RELION after `--`.")
+    p.set_defaults(func=func)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tt-microscopy",
+        description="Zero-NVIDIA cryo-EM platform on Tenstorrent Blackhole hardware.",
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"tt-microscopy {__version__}")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_info = sub.add_parser("info", help="Show version, paths, presets, and headline benchmarks.")
+    p_info.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_info.set_defaults(func=_cmd_info)
+
+    p_doc = sub.add_parser("doctor", help="Check Python, ttnn, devices, CPU driver, and external binaries.")
+    p_doc.add_argument("--relion-bin", help="Path to relion_refine_mpi binary to check.")
+    p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_build = sub.add_parser("build-relion", help="Clone, patch, and build RELION 5 with the Tenstorrent backend.")
+    p_build.add_argument("--src", help="Local RELION git repo to clone from (default: github.com/3dem/relion).")
+    p_build.add_argument("--ref", default="ver5.0", help="RELION git ref to checkout (default: ver5.0).")
+    p_build.add_argument("--out", default="./relion-tt-build", help="Output directory for patched RELION build.")
+    p_build.add_argument(
+        "--preset",
+        choices=sorted(BUILD_PRESETS.keys()),
+        default="standard",
+        help="Patch set: galaxy (full EMPIAR-10028 stack), standard (portable), or cpu-fixes (no TT needed).",
+    )
+    p_build.add_argument("--avx512", action="store_true", help="Enable AVX-512 SIMD flags (-DTT_BP_AVX512) for galaxy preset.")
+    p_build.add_argument("--jobs", type=int, help="Parallel make jobs (default: half of CPU cores).")
+    p_build.add_argument("--cmake", default="cmake", help="Path to cmake executable.")
+    p_build.add_argument("--force", action="store_true", help="Remove existing --out directory before building.")
+    p_build.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
+    p_build.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_build.set_defaults(func=_cmd_build_relion)
+
+    p_pre = sub.add_parser("preprocess", help="Run host-CPU preprocessing (MotionCorr, CTFFIND, particle extraction).")
+    p_pre.add_argument("--stage", choices=["motioncorr", "ctf", "extract"], required=True, help="Preprocessing stage.")
+    p_pre.add_argument("--i", dest="input", required=True, help="Input STAR file (movies or micrographs).")
+    p_pre.add_argument("--coords", help="Coordinates STAR file (required for --stage extract).")
+    p_pre.add_argument("--o", dest="out", required=True, help="Output directory.")
+    p_pre.add_argument("--threads", type=int, default=4, help="CPU worker threads (default: 4).")
+    p_pre.add_argument("--ranks", type=int, default=1, help="MPI rank count (default: 1).")
+    p_pre.add_argument("--box-size", type=int, default=256, help="Box size in pixels (default: 256).")
+    p_pre.add_argument("--ctffind-exe", help="Path to ctffind executable.")
+    p_pre.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
+    p_pre.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_pre.set_defaults(func=_cmd_preprocess)
+
+    _add_relion_subparser(sub, "refine", "Launch RELION-5 3D auto-refinement on Tenstorrent.", 3, _cmd_refine, with_blush=True)
+    _add_relion_subparser(sub, "classify2d", "Launch RELION-5 2D classification (EM/VDAM) on Tenstorrent.", 1, _cmd_classify2d)
+    _add_relion_subparser(sub, "classify3d", "Launch RELION-5 3D classification on Tenstorrent.", 1, _cmd_classify3d)
+    _add_relion_subparser(sub, "init-model", "Launch RELION-5 ab-initio 3D InitialModel on Tenstorrent.", 1, _cmd_init_model)
+
+    for stage_name, (_, desc) in _NEURAL_STAGE_BACKENDS.items():
+        p_nn = sub.add_parser(stage_name, help=f"{desc} on Tenstorrent Blackhole.")
+        p_nn.add_argument("--i", dest="input", required=True, help="Input STAR or MRC path.")
+        p_nn.add_argument("--o", dest="out", required=True, help="Output file or directory.")
+        p_nn.add_argument("--chip", type=int, default=0, help="Tenstorrent device index (default: 0).")
+        p_nn.add_argument("--dry-run", action="store_true", help="Print plan without executing.")
+        p_nn.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+        p_nn.set_defaults(func=_cmd_neural_stage)
+
+    p_run = sub.add_parser("run", help="Run the STAR-native end-to-end cryo-EM pipeline.")
+    p_run.add_argument("--i", dest="input", required=True, help="Input STAR file (movies, micrographs, or particles).")
+    p_run.add_argument("--o", dest="out", required=True, help="Output pipeline directory.")
+    p_run.add_argument(
+        "--stages",
+        help=f"Comma-separated subset of stages (default: all: {','.join(STAGES)}).",
+    )
+    p_run.add_argument(
+        "--preset",
+        choices=sorted(REFINE_PRESETS.keys()),
+        default="workstation",
+        help="Runtime preset for RELION stages (default: workstation).",
+    )
+    p_run.add_argument("--blush", action="store_true", help="Enable Blush regularization during refine.")
+    p_run.add_argument("--dry-run", action="store_true", help="Print the pipeline plan without executing.")
+    p_run.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_run.set_defaults(func=_cmd_run)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
