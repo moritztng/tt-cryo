@@ -74,10 +74,35 @@ def pin(chip: int, env=None) -> None:
             env["TT_MESH_GRAPH_DESC_PATH"] = mgd
 
 
+def guard_concat(ttnn) -> None:
+    """Make ``ttnn.concat`` lift parts below rank 4 here, at their real rank-4 axis.
+
+    ttnn lifts such parts itself but keys the program cache on the dim it was given, so
+    ``[N, U]`` parts at dim 1 and ``[1, 1, N, U]`` parts at dim 1 share one entry and whichever
+    spelling runs second in a process returns garbage (relative rms 1.4 against ``torch.cat``).
+    Two rank-4 calls at different dims never share an entry. The lift is the view ttnn takes
+    anyway, so the program and its output do not change.
+    """
+    if getattr(ttnn.concat, "_tt_microscopy_rank4", False):
+        return
+    raw = ttnn.concat
+
+    def concat(tensors, dim=0, **kw):
+        rank = len(tensors[0].shape)
+        if rank >= 4:
+            return raw(tensors, dim, **kw)
+        out = raw([ttnn.unsqueeze_to_4D(t) for t in tensors], dim % rank + 4 - rank, **kw)
+        return ttnn.reshape(out, tuple(out.shape)[4 - rank:])
+
+    concat._tt_microscopy_rank4 = True
+    ttnn.concat = concat
+
+
 def open_device(chip: int = 0, *, l1_small_size: int = 0):
     """Open chip number `chip` (its /dev/tenstorrent index) on its own."""
     pin(chip)
     import ttnn
+    guard_concat(ttnn)
     if l1_small_size > 0:
         return ttnn.open_device(device_id=0, l1_small_size=l1_small_size)
     return ttnn.open_device(device_id=0)

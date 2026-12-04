@@ -655,11 +655,18 @@ class BlushUNetTTNN:
             up_h = self._trilinear_upsample_2(h, cur_s, align_channels(cur_ch))
             ttnn.deallocate(h)
             cur_s *= 2
-            if skip_ch < skip_pad or cur_ch < align_channels(cur_ch):
-                skip_s = ttnn.slice(skip, [0, 0, 0, 0, 0], [1, cur_s, cur_s, cur_s, skip_ch])
-                up_s = ttnn.slice(up_h, [0, 0, 0, 0, 0], [1, cur_s, cur_s, cur_s, cur_ch])
-                ttnn.deallocate(skip)
-                ttnn.deallocate(up_h)
+            cur_pad = align_channels(cur_ch)
+            if skip_ch < skip_pad or cur_ch < cur_pad:
+                if skip_ch < skip_pad:
+                    skip_s = ttnn.slice(skip, [0, 0, 0, 0, 0], [1, cur_s, cur_s, cur_s, skip_ch])
+                    ttnn.deallocate(skip)
+                else:
+                    skip_s = skip
+                if cur_ch < cur_pad:
+                    up_s = ttnn.slice(up_h, [0, 0, 0, 0, 0], [1, cur_s, cur_s, cur_s, cur_ch])
+                    ttnn.deallocate(up_h)
+                else:
+                    up_s = up_h
                 cat = ttnn.concat([skip_s, up_s], dim=-1)
                 ttnn.deallocate(skip_s)
                 ttnn.deallocate(up_s)
