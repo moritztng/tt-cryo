@@ -12,21 +12,24 @@ def test_scan_devices_reads_sysfs_without_opening_cards(monkeypatch, tmp_path: P
     dev_dir = tmp_path / "dev"
     dev_dir.mkdir()
     (dev_dir / "0").write_text("")
-    (dev_dir / "1").write_text("")
+    (dev_dir / "2").write_text("")
+    (dev_dir / "10").write_text("")
+    (dev_dir / "by-id").mkdir()
 
     sysfs = tmp_path / "sysfs"
     (sysfs / "tenstorrent!0").mkdir(parents=True)
     (sysfs / "tenstorrent!0" / "tt_aiclk").write_text("1350\n")
-    (sysfs / "tenstorrent!1").mkdir(parents=True)
-    (sysfs / "tenstorrent!1" / "tt_aiclk").write_text("1200\n")
+    (sysfs / "tenstorrent!2").mkdir(parents=True)
+    (sysfs / "tenstorrent!2" / "tt_aiclk").write_text("1200\n")
+    (sysfs / "tenstorrent!10").mkdir(parents=True)
+    (sysfs / "tenstorrent!10" / "tt_aiclk").write_text("1300\n")
 
     monkeypatch.setattr(device, "SYSFS", sysfs)
     had_ttnn = "ttnn" in sys.modules
 
     devs = device.scan_devices(str(dev_dir / "*"))
-    assert len(devs) == 2
-    assert devs[0]["index"] == "0" and devs[0]["aiclk_mhz"] == 1350
-    assert devs[1]["index"] == "1" and devs[1]["aiclk_mhz"] == 1200
+    assert [d["index"] for d in devs] == ["0", "2", "10"]
+    assert [d["aiclk_mhz"] for d in devs] == [1350, 1200, 1300]
     assert device.aiclk(0) == 1350
     if not had_ttnn:
         assert "ttnn" not in sys.modules
