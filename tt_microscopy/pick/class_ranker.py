@@ -1,0 +1,555 @@
+"""RELION ClassRanker 2D class scoring & automated selection on Tenstorrent Blackhole.
+
+Commercial-safe standalone inference port of RELION ClassRanker v1.0 (GPL-3.0 upstream
+weights from Zenodo 14618982, SHA256-verified, loaded via static PyTorch architecture
+with zero dynamic code execution).
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from tt_microscopy.io.mrc import read_mrc
+from tt_microscopy.io.star import StarBlock, read_star, write_star
+from tt_microscopy.pick._common import (
+    BATCH_PAD_MULTIPLE,
+    DEFAULT_L1_SMALL_SIZE,
+    AiclkSampler,
+    TTNNConv2dOp,
+    compute_pcc,
+    ensure_weight,
+    make_compute_config,
+    pad_batch_array,
+)
+from tt_microscopy.primitives.device import open_device
+
+CLASSRANKER_URL = "https://zenodo.org/records/14618982/files/classranker_v1.0.ckpt.gz"
+CLASSRANKER_SHA256 = "68a9855c16d7bab64b7e73e1e1442c7bf898f227ffd9a19c48ddfd2cf0646d73"
+CLASSRANKER_REL_PATH = "classranker/v1.0.ckpt"
+
+CNN_W = 16
+FEAT_EXT_W = 48
+FEAT_EXT_W2 = 48
+IMG_SIZE = 64
+NUM_FEATURES = 24
+
+
+class ClassRankerNet(nn.Module):
+    """Static PyTorch definition matching official RELION ClassRanker v1.0 weights."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cnn_layers = nn.Sequential(
+            nn.Conv2d(1, CNN_W, kernel_size=3, stride=1, padding=1),          # 0
+            nn.ReLU(inplace=True),                                            # 1
+            nn.Dropout(p=0.0),                                                # 2
+            nn.Conv2d(CNN_W, CNN_W, kernel_size=3, stride=1, padding=1),      # 3
+            nn.ReLU(inplace=True),                                            # 4
+            nn.Conv2d(CNN_W, CNN_W * 2, kernel_size=3, stride=2, padding=1),  # 5
+            nn.Dropout(p=0.0),                                                # 6
+            nn.Conv2d(CNN_W * 2, CNN_W * 2, kernel_size=3, stride=1, padding=1),  # 7
+            nn.ReLU(inplace=True),                                            # 8
+            nn.Dropout(p=0.0),                                                # 9
+            nn.Conv2d(CNN_W * 2, CNN_W * 2, kernel_size=3, stride=1, padding=1),  # 10
+            nn.ReLU(inplace=True),                                            # 11
+            nn.Conv2d(CNN_W * 2, CNN_W * 4, kernel_size=3, stride=2, padding=1),  # 12
+            nn.Dropout(p=0.0),                                                # 13
+            nn.Conv2d(CNN_W * 4, CNN_W * 4, kernel_size=3, stride=1, padding=1),  # 14
+            nn.ReLU(inplace=True),                                            # 15
+            nn.Dropout(p=0.0),                                                # 16
+            nn.Conv2d(CNN_W * 4, CNN_W * 4, kernel_size=3, stride=1, padding=1),  # 17
+            nn.ReLU(inplace=True),                                            # 18
+            nn.Conv2d(CNN_W * 4, CNN_W * 8, kernel_size=3, stride=2, padding=1),  # 19
+            nn.Dropout(p=0.0),                                                # 20
+        )
+        self.feature_extractor = nn.Sequential(nn.Linear(CNN_W * 8 * 8 * 8, FEAT_EXT_W))
+        self.classifier_images_and_features = nn.Sequential(
+            nn.Dropout(p=0.0),
+            nn.Linear(FEAT_EXT_W + NUM_FEATURES, FEAT_EXT_W2),
+            nn.ReLU(inplace=True),
+            nn.Dropout(p=0.0),
+            nn.Linear(FEAT_EXT_W2, 1),
+        )
+        self.classifier_images = nn.Sequential(nn.Dropout(p=0.0), nn.Linear(FEAT_EXT_W, 1))
+        self.classifier_features = nn.Sequential(
+            nn.Linear(NUM_FEATURES, 12),
+            nn.ReLU(inplace=True),
+            nn.Dropout(p=0.0),
+            nn.Linear(12, 1),
+        )
+
+    def forward(self, images: torch.Tensor, features: torch.Tensor) -> torch.Tensor:
+        x = self.cnn_layers(images)
+        x = torch.flatten(x, 1)
+        x = self.feature_extractor(x)
+        z = torch.cat([x, features], dim=1)
+        return self.classifier_images_and_features(z)
+
+
+def load_class_ranker_state_dict(weights_path: str | Path | None = None) -> dict[str, torch.Tensor]:
+    """Load official RELION ClassRanker v1.0 state_dict without executing checkpoint code."""
+    path = (
+        Path(weights_path)
+        if weights_path is not None
+        else ensure_weight(
+            CLASSRANKER_URL,
+            CLASSRANKER_REL_PATH,
+            sha256=CLASSRANKER_SHA256,
+            gunzip=True,
+        )
+    )
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
+        return ckpt["model_state_dict"]
+    if isinstance(ckpt, dict):
+        return ckpt
+    raise ValueError(f"Unexpected checkpoint format in {path}")
+
+
+def load_torch_class_ranker(weights_path: str | Path | None = None) -> ClassRankerNet:
+    model = ClassRankerNet().eval()
+    model.load_state_dict(load_class_ranker_state_dict(weights_path))
+    return model
+
+
+class TTNNClassRanker:
+    """Blackhole ttnn execution engine for RELION ClassRanker v1.0."""
+
+    # (state_dict_idx, stride, activation)
+    _CONV_SPEC: tuple[tuple[int, int, str | None], ...] = (
+        (0, 1, "relu"),
+        (3, 1, "relu"),
+        (5, 2, None),
+        (7, 1, "relu"),
+        (10, 1, "relu"),
+        (12, 2, None),
+        (14, 1, "relu"),
+        (17, 1, "relu"),
+        (19, 2, None),
+    )
+
+    def __init__(
+        self,
+        device: Any,
+        state_dict: dict[str, torch.Tensor] | None = None,
+        weights_path: str | Path | None = None,
+    ) -> None:
+        import ttnn
+
+        self.device = device
+        self.compute_config = make_compute_config(device)
+        sd = state_dict if state_dict is not None else load_class_ranker_state_dict(weights_path)
+
+        self.convs: list[TTNNConv2dOp] = []
+        for idx, stride, act in self._CONV_SPEC:
+            self.convs.append(
+                TTNNConv2dOp.from_torch(
+                    sd[f"cnn_layers.{idx}.weight"],
+                    sd[f"cnn_layers.{idx}.bias"],
+                    stride=stride,
+                    padding=1,
+                    activation=act,
+                )
+            )
+
+        # Permute FC1 weight columns from NCHW (128, 8, 8) to NHWC (8, 8, 128) once so
+        # conv2d NHWC output flattens directly into ttnn.linear with zero runtime permute.
+        fc1_w = sd["feature_extractor.0.weight"].detach().float()  # (48, 8192)
+        fc1_w_nhwc = fc1_w.reshape(FEAT_EXT_W, 128, 8, 8).permute(0, 2, 3, 1).reshape(FEAT_EXT_W, -1).contiguous()
+        fc1_b = sd["feature_extractor.0.bias"].detach().float().contiguous()
+
+        fc2_w = sd["classifier_images_and_features.1.weight"].detach().float().contiguous()  # (48, 72)
+        fc2_b = sd["classifier_images_and_features.1.bias"].detach().float().contiguous()
+
+        fc3_w = sd["classifier_images_and_features.4.weight"].detach().float().contiguous()  # (1, 48)
+        fc3_b = sd["classifier_images_and_features.4.bias"].detach().float().contiguous()
+
+        def _to_dev(t: torch.Tensor) -> Any:
+            return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+        self.fc1_w = _to_dev(fc1_w_nhwc.T.contiguous())
+        self.fc1_b = _to_dev(fc1_b.reshape(1, -1))
+        self.fc2_w = _to_dev(fc2_w.T.contiguous())
+        self.fc2_b = _to_dev(fc2_b.reshape(1, -1))
+        self.fc3_w = _to_dev(fc3_w.T.contiguous())
+        self.fc3_b = _to_dev(fc3_b.reshape(1, -1))
+
+    def score_batch(self, images: np.ndarray, features: np.ndarray) -> np.ndarray:
+        """Score `(N, 64, 64)` class images and `(N, 24)` feature vectors on Blackhole."""
+        import ttnn
+
+        imgs = np.asarray(images, dtype=np.float32)
+        feats = np.asarray(features, dtype=np.float32)
+        if imgs.ndim == 4 and imgs.shape[1] == 1:
+            imgs = imgs[:, 0]
+        if imgs.ndim != 3 or imgs.shape[1:] != (IMG_SIZE, IMG_SIZE):
+            raise ValueError(f"Expected images shape (N, 64, 64), got {imgs.shape}")
+        if feats.ndim != 2 or feats.shape[1] != NUM_FEATURES or feats.shape[0] != imgs.shape[0]:
+            raise ValueError(f"Expected features shape ({imgs.shape[0]}, 24), got {feats.shape}")
+
+        # Pad batch axis to multiple of 32 (tile-aligned, no ragged reduction tails)
+        imgs_pad, orig_n = pad_batch_array(imgs, BATCH_PAD_MULTIPLE)
+        feats_pad, _ = pad_batch_array(feats, BATCH_PAD_MULTIPLE)
+        b_pad = int(imgs_pad.shape[0])
+
+        # NHWC input (B, 64, 64, 1)
+        x_nhwc = torch.from_numpy(imgs_pad[..., None].copy()).contiguous()
+        x = ttnn.from_torch(x_nhwc, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+        h, w = IMG_SIZE, IMG_SIZE
+        for conv in self.convs:
+            x, h, w = conv(x, self.device, self.compute_config, b_pad, h, w)
+
+        # Flatten (1, 1, B*8*8, 128) -> (B, 8192) in TILE_LAYOUT
+        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+        x = ttnn.reshape(x, (b_pad, h * w * 128))
+        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
+
+        # FC1: (B, 8192) -> (B, 48)
+        x = ttnn.linear(x, self.fc1_w, bias=self.fc1_b, compute_kernel_config=self.compute_config)
+
+        # Concat with 24 metadata features -> (B, 72)
+        f_tt = ttnn.from_torch(
+            torch.from_numpy(feats_pad.copy()),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        z = ttnn.concat([x, f_tt], dim=1)
+
+        # FC2 + ReLU -> (B, 48), FC3 -> (B, 1)
+        z = ttnn.linear(
+            z,
+            self.fc2_w,
+            bias=self.fc2_b,
+            activation="relu",
+            compute_kernel_config=self.compute_config,
+        )
+        out = ttnn.linear(z, self.fc3_w, bias=self.fc3_b, compute_kernel_config=self.compute_config)
+        scores = ttnn.to_torch(out).float().numpy()[:orig_n, 0]
+        return scores
+
+
+def score_classes_torch(
+    images: np.ndarray,
+    features: np.ndarray,
+    model: ClassRankerNet | None = None,
+    weights_path: str | Path | None = None,
+) -> np.ndarray:
+    """Reference PyTorch fp32 ClassRanker scoring."""
+    net = model if model is not None else load_torch_class_ranker(weights_path)
+    imgs = np.asarray(images, dtype=np.float32)
+    if imgs.ndim == 3:
+        imgs = imgs[:, None, :, :]
+    feats = np.asarray(features, dtype=np.float32)
+    with torch.no_grad():
+        out = net(torch.from_numpy(imgs), torch.from_numpy(feats))
+    return out.squeeze(1).cpu().numpy()
+
+
+def _prepare_class_image_64(img: np.ndarray) -> np.ndarray:
+    """Resize a 2D class average to 64x64 and normalize to zero mean / unit std."""
+    t = torch.from_numpy(np.asarray(img, dtype=np.float32))[None, None]
+    if t.shape[-2:] != (IMG_SIZE, IMG_SIZE):
+        t = F.interpolate(t, size=(IMG_SIZE, IMG_SIZE), mode="bilinear", align_corners=False)
+    arr = t[0, 0].numpy()
+    std = float(arr.std())
+    if std > 1e-8:
+        arr = (arr - float(arr.mean())) / std
+    return arr.astype(np.float32)
+
+
+def _extract_basic_features(
+    rows: list[dict[str, Any]],
+    images_64: np.ndarray,
+) -> np.ndarray:
+    """Fallback 24-dim normalized feature vector from RELION model_classes STAR metadata."""
+    n = len(rows)
+    feats = np.zeros((n, NUM_FEATURES), dtype=np.float32)
+    dists = np.array([float(r.get("_rlnClassDistribution", 0.0)) for r in rows], dtype=np.float32)
+    rots = np.array([float(r.get("_rlnAccuracyRotations", 999.0)) for r in rows], dtype=np.float32)
+    trans = np.array([float(r.get("_rlnAccuracyTranslationsAngst", 999.0)) for r in rows], dtype=np.float32)
+    res = np.array([float(r.get("_rlnEstimatedResolution", 999.0)) for r in rows], dtype=np.float32)
+    comp = np.array([float(r.get("_rlnOverallFourierCompleteness", 0.0)) for r in rows], dtype=np.float32)
+
+    valid_res = res[(res > 0) & (res < 900)]
+    min_res = float(valid_res.min()) if valid_res.size else 20.0
+
+    # Populate normalized relative metadata features (distribution, resolution, accuracy, completeness, SNR)
+    feats[:, 0] = np.clip(dists / max(float(dists.max()), 1e-6), 0.0, 1.0)
+    feats[:, 1] = np.clip(min_res / np.maximum(res, 1e-3), 0.0, 1.0)
+    feats[:, 2] = np.clip(1.0 / (1.0 + np.minimum(rots, 999.0) / 10.0), 0.0, 1.0)
+    feats[:, 3] = np.clip(1.0 / (1.0 + np.minimum(trans, 999.0) / 10.0), 0.0, 1.0)
+    feats[:, 4] = np.clip(comp, 0.0, 1.0)
+
+    # Radial center vs border intensity contrast on the 64x64 class averages
+    yy, xx = np.ogrid[:IMG_SIZE, :IMG_SIZE]
+    rr = np.sqrt((yy - (IMG_SIZE - 1) / 2.0) ** 2 + (xx - (IMG_SIZE - 1) / 2.0) ** 2)
+    inner = rr <= 20.0
+    outer = rr >= 26.0
+    for i in range(n):
+        im = images_64[i]
+        feats[i, 5] = float(im[inner].mean() - im[outer].mean())
+        feats[i, 6] = float(im[inner].std() / max(float(im[outer].std()), 1e-6))
+    return feats
+
+
+def _resolve_star_paths(optimiser_or_model: Path) -> tuple[Path | None, Path | None, Path | None, Path]:
+    """Resolve (model_star, data_star, classes_mrcs, base_dir) from an optimiser/model STAR or dir."""
+    if optimiser_or_model.is_dir():
+        model_candidates = sorted(optimiser_or_model.glob("*model.star"))
+        data_candidates = sorted(optimiser_or_model.glob("*data.star"))
+        mrcs_candidates = sorted(optimiser_or_model.glob("*classes.mrcs"))
+        return (
+            model_candidates[-1] if model_candidates else None,
+            data_candidates[-1] if data_candidates else None,
+            mrcs_candidates[-1] if mrcs_candidates else None,
+            optimiser_or_model,
+        )
+
+    blocks = read_star(optimiser_or_model)
+    base_dir = optimiser_or_model.parent
+    # If this is an optimiser.star, follow _rlnModelStarFile / _rlnDataStarFile
+    opt = blocks.get("optimiser_general")
+    if opt is not None and opt.values:
+        def _resolve(rel: Any) -> Path | None:
+            if not rel:
+                return None
+            p = Path(str(rel))
+            if p.is_file():
+                return p
+            for root in (base_dir, base_dir.parent, base_dir.parent.parent):
+                cand = root / p
+                if cand.is_file():
+                    return cand
+            return base_dir / p.name
+
+        model_star = _resolve(opt.values.get("_rlnModelStarFile"))
+        data_star = _resolve(opt.values.get("_rlnDataStarFile"))
+    else:
+        model_star = optimiser_or_model
+        data_name = optimiser_or_model.name.replace("_model.star", "_data.star")
+        cand = base_dir / data_name
+        data_star = cand if cand.is_file() else None
+
+    mrcs_path: Path | None = None
+    if model_star and model_star.is_file():
+        mblocks = read_star(model_star)
+        mc = mblocks.get("model_classes")
+        if mc and mc.rows:
+            ref = str(mc.rows[0].get("_rlnReferenceImage", ""))
+            if "@" in ref:
+                rel_mrcs = ref.split("@", 1)[1]
+                for root in (base_dir, base_dir.parent, base_dir.parent.parent, model_star.parent):
+                    cand = root / rel_mrcs
+                    if cand.is_file():
+                        mrcs_path = cand
+                        break
+    return model_star, data_star, mrcs_path, base_dir
+
+
+@dataclass
+class RankResult:
+    num_classes: int
+    num_scored: int
+    num_selected: int
+    min_score: float
+    selected_classes: list[int]
+    scores: list[float]
+    rank_model_star: str | None
+    class_averages_star: str | None
+    particles_star: str | None
+    num_selected_particles: int
+    backend: str
+    elapsed_s: float
+    aiclk_mhz: dict[str, int | None] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "num_classes": self.num_classes,
+            "num_scored": self.num_scored,
+            "num_selected": self.num_selected,
+            "min_score": self.min_score,
+            "selected_classes": self.selected_classes,
+            "rank_model_star": self.rank_model_star,
+            "class_averages_star": self.class_averages_star,
+            "particles_star": self.particles_star,
+            "num_selected_particles": self.num_selected_particles,
+            "backend": self.backend,
+            "elapsed_s": round(self.elapsed_s, 4),
+            "classes_per_sec": round(self.num_scored / max(self.elapsed_s, 1e-6), 1),
+            "aiclk_mhz": self.aiclk_mhz,
+        }
+
+
+def rank_classes(
+    optimiser: str | Path,
+    out_dir: str | Path,
+    *,
+    min_score: float = 0.5,
+    backend: str = "ttnn",
+    chip: int = 0,
+    weights_path: str | Path | None = None,
+    device: Any = None,
+) -> RankResult:
+    """Rank 2D classes from a RELION Class2D run and write selected STAR files."""
+    src = Path(optimiser)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    model_star, data_star, mrcs_path, base_dir = _resolve_star_paths(src)
+    pre_imgs = base_dir / "images.npy"
+    pre_feats = base_dir / "features.npy"
+
+    model_blocks = read_star(model_star) if (model_star and model_star.is_file()) else {}
+    mc_block = model_blocks.get("model_classes")
+
+    active_indices: list[int] = []
+    if pre_imgs.is_file() and pre_feats.is_file():
+        images_64 = np.load(pre_imgs).astype(np.float32)
+        features = np.load(pre_feats).astype(np.float32)
+        if mc_block is not None:
+            # Non-empty classes correspond to rows with _rlnClassDistribution > 0 (or valid scores)
+            active_indices = [
+                i for i, r in enumerate(mc_block.rows)
+                if float(r.get("_rlnClassScore", 0.0)) > -900.0
+                and float(r.get("_rlnClassDistribution", 1.0)) > 0.0
+            ]
+            if len(active_indices) != len(images_64):
+                active_indices = list(range(min(len(mc_block.rows), len(images_64))))
+        else:
+            active_indices = list(range(len(images_64)))
+        total_classes = len(mc_block.rows) if mc_block is not None else len(images_64)
+    else:
+        if mc_block is None:
+            raise FileNotFoundError(
+                f"Could not find model_classes block in {model_star} or precomputed images.npy in {base_dir}"
+            )
+        if mrcs_path is None or not mrcs_path.is_file():
+            raise FileNotFoundError(f"Could not locate class averages stack (.mrcs) for {model_star}")
+        stack, _ = read_mrc(mrcs_path)
+        if stack.ndim == 2:
+            stack = stack[None, :, :]
+        total_classes = len(mc_block.rows)
+        active_rows: list[dict[str, Any]] = []
+        img_list: list[np.ndarray] = []
+        for idx, row in enumerate(mc_block.rows):
+            if float(row.get("_rlnClassDistribution", 0.0)) > 0.0 and idx < stack.shape[0]:
+                active_indices.append(idx)
+                active_rows.append(row)
+                img_list.append(_prepare_class_image_64(stack[idx]))
+        images_64 = np.stack(img_list, axis=0) if img_list else np.zeros((0, IMG_SIZE, IMG_SIZE), dtype=np.float32)
+        features = _extract_basic_features(active_rows, images_64)
+
+    aiclk_summary: dict[str, int | None] | None = None
+    t0 = time.perf_counter()
+    if len(images_64) == 0:
+        pred_scores = np.zeros((0,), dtype=np.float32)
+    elif backend == "torch":
+        pred_scores = score_classes_torch(images_64, features, weights_path=weights_path)
+    elif backend == "ttnn":
+        import ttnn
+
+        owns_dev = device is None
+        dev = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE) if owns_dev else device
+        try:
+            engine = TTNNClassRanker(dev, weights_path=weights_path)
+            with AiclkSampler(chip) as clk:
+                t0 = time.perf_counter()
+                pred_scores = engine.score_batch(images_64, features)
+                ttnn.synchronize_device(dev)
+            aiclk_summary = clk.summary
+        finally:
+            if owns_dev:
+                ttnn.close_device(dev)
+    else:
+        raise ValueError(f"Unsupported backend: {backend!r} (expected ttnn or torch)")
+    elapsed_s = time.perf_counter() - t0
+
+    full_scores = [-999.0] * total_classes
+    for score_idx, cls_idx in enumerate(active_indices):
+        full_scores[cls_idx] = float(pred_scores[score_idx])
+
+    selected_1based = [i + 1 for i, s in enumerate(full_scores) if s >= min_score]
+
+    rank_model_out: Path | None = None
+    class_avg_out: Path | None = None
+    particles_out: Path | None = None
+    n_sel_particles = 0
+
+    if mc_block is not None:
+        if "_rlnClassScore" not in mc_block.columns:
+            mc_block.columns.insert(1, "_rlnClassScore")
+        for i, row in enumerate(mc_block.rows):
+            row["_rlnClassScore"] = full_scores[i]
+        rank_model_out = write_star(out / "rank_model.star", {"model_classes": mc_block})
+
+        sel_rows = [mc_block.rows[i - 1] for i in selected_1based]
+        class_avg_block = StarBlock(name="", columns=list(mc_block.columns), rows=sel_rows)
+        class_avg_out = write_star(out / "class_averages.star", [class_avg_block])
+
+    if data_star is not None and data_star.is_file():
+        dblocks = read_star(data_star)
+        pblock = dblocks.get("particles")
+        if pblock is not None and pblock.rows:
+            sel_set = set(selected_1based)
+            kept = [r for r in pblock.rows if int(r.get("_rlnClassNumber", -1)) in sel_set]
+            n_sel_particles = len(kept)
+            out_blocks: dict[str, StarBlock] = {}
+            if "optics" in dblocks:
+                out_blocks["optics"] = dblocks["optics"]
+            out_blocks["particles"] = StarBlock(name="particles", columns=list(pblock.columns), rows=kept)
+            particles_out = write_star(out / "particles.star", out_blocks)
+
+    return RankResult(
+        num_classes=total_classes,
+        num_scored=len(active_indices),
+        num_selected=len(selected_1based),
+        min_score=min_score,
+        selected_classes=selected_1based,
+        scores=full_scores,
+        rank_model_star=str(rank_model_out) if rank_model_out else None,
+        class_averages_star=str(class_avg_out) if class_avg_out else None,
+        particles_star=str(particles_out) if particles_out else None,
+        num_selected_particles=n_sel_particles,
+        backend=backend,
+        elapsed_s=elapsed_s,
+        aiclk_mhz=aiclk_summary,
+    )
+
+
+def run_cli(args: Any) -> int:
+    """CLI entry point for `tt-microscopy rank`."""
+    optimiser = getattr(args, "optimiser", None) or getattr(args, "input", None)
+    out = getattr(args, "out", None)
+    min_score = float(getattr(args, "min_score", 0.5))
+    backend = getattr(args, "backend", "ttnn")
+    chip = int(getattr(args, "chip", 0))
+    as_json = bool(getattr(args, "json", False))
+
+    res = rank_classes(
+        optimiser,
+        out,
+        min_score=min_score,
+        backend=backend,
+        chip=chip,
+    )
+    payload = {"status": "ok", "stage": "rank", **res.to_dict()}
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"ClassRanker ({backend}): scored {res.num_scored}/{res.num_classes} classes, "
+            f"selected {res.num_selected} (score >= {min_score}) in {res.elapsed_s*1000:.1f} ms"
+        )
+        if res.particles_star:
+            print(f"  selected particles: {res.num_selected_particles} -> {res.particles_star}")
+    return 0

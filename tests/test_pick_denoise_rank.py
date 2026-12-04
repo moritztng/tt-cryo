@@ -1,0 +1,287 @@
+"""Unit and optional Blackhole device parity tests for Topaz, Topaz-Denoise, and ClassRanker."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+from tt_microscopy.cli import main as cli_main
+from tt_microscopy.io.mrc import write_mrc
+from tt_microscopy.io.star import StarBlock, read_star, write_star
+from tt_microscopy.pick._common import (
+    BATCH_PAD_MULTIPLE,
+    compute_pcc,
+    fold_stride2_conv_weights_2x2,
+    pad_batch_array,
+    space_to_depth_2x2,
+)
+from tt_microscopy.pick.class_ranker import (
+    ClassRankerNet,
+    rank_classes,
+    score_classes_torch,
+)
+from tt_microscopy.pick.denoise import (
+    UDenoiseNet,
+    UDenoiseNetSmall,
+    compute_psnr_ssim,
+    denoise_micrograph,
+)
+from tt_microscopy.pick.topaz import (
+    RESNET8_PAD,
+    TopazResNet8,
+    downsample_micrograph,
+    nms_2d,
+    normalize_micrograph,
+    pick_micrographs,
+)
+
+
+def test_space_to_depth_stride2_algebraic_equivalence():
+    """2x2 space-to-depth + folded 4x4 stride-1 conv is bit-equivalent to 7x7 stride-2 conv."""
+    torch.manual_seed(42)
+    x = torch.randn(2, 1, 64, 64)
+    w = torch.randn(16, 1, 7, 7)
+    b = torch.randn(16)
+
+    ref = F.conv2d(x, w, b, stride=2)
+    s2d = torch.from_numpy(space_to_depth_2x2(x.numpy()))
+    wf = fold_stride2_conv_weights_2x2(w)
+    got = F.conv2d(s2d, wf, b, stride=1)
+
+    assert got.shape == ref.shape
+    assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_topaz_polyphase_exact_equivalence():
+    """4x4 polyphase decomposition of strided ResNet8 matches dense model.fill() exactly."""
+    torch.manual_seed(7)
+    net = TopazResNet8(units=8).eval()
+    x = torch.randn(1, 1, 32, 32)
+    with torch.no_grad():
+        ref = net.forward_dense(x)
+        x_pad = F.pad(x, (RESNET8_PAD, RESNET8_PAD, RESNET8_PAD, RESNET8_PAD))
+        poly = torch.zeros_like(ref)
+        for dy in range(4):
+            for dx in range(4):
+                sub = x_pad[:, :, dy : dy + 32 + 2 * RESNET8_PAD - 3, dx : dx + 32 + 2 * RESNET8_PAD - 3]
+                poly[:, :, dy::4, dx::4] = net.forward_strided(sub)
+    assert ref.shape == (1, 1, 32, 32)
+    assert float((ref - poly).abs().max()) < 1e-5
+
+
+def test_downsample_and_normalize_micrograph():
+    rng = np.random.default_rng(0)
+    raw = rng.normal(loc=5.0, scale=2.0, size=(512, 480)).astype(np.float16)
+    down = downsample_micrograph(raw, scale=4)
+    assert down.shape == (128, 120)
+    assert down.dtype == np.float32
+    norm = normalize_micrograph(down)
+    assert abs(float(norm.mean())) < 1e-5
+    assert abs(float(norm.std()) - 1.0) < 1e-4
+
+
+def test_nms_2d_suppression_and_ordering():
+    sm = np.full((64, 64), -10.0, dtype=np.float32)
+    sm[20, 30] = 5.0
+    sm[22, 31] = 4.0  # within radius 5 of (30, 20) -> suppressed
+    sm[50, 10] = 3.5  # outside radius 5 -> kept
+    xy, scores = nms_2d(sm, radius=5, threshold=0.0)
+    assert xy.shape == (2, 2)
+    assert np.allclose(xy[0], [30.0, 20.0])
+    assert np.allclose(xy[1], [10.0, 50.0])
+    assert scores[0] == pytest.approx(5.0)
+    assert scores[1] == pytest.approx(3.5)
+
+
+def test_denoise_tiled_overlap_add_non32_sizes():
+    """Tiled overlap-add handles arbitrary non-32-aligned micrographs without seam or shape errors."""
+    torch.manual_seed(1)
+    net = UDenoiseNetSmall(nf=4, width=5, top_width=3).eval()
+    rng = np.random.default_rng(3)
+    img = rng.normal(loc=10.0, scale=3.0, size=(173, 197)).astype(np.float32)
+
+    out = denoise_micrograph(img, net, patch_size=64, padding=32)
+    assert out.shape == img.shape
+    assert out.dtype == np.float32
+    assert np.isfinite(out).all()
+
+    with pytest.raises(ValueError, match="multiple of 32"):
+        denoise_micrograph(img, net, patch_size=50, padding=32)
+
+
+def test_pad_batch_multiple_32():
+    arr = np.ones((36, 4), dtype=np.float32)
+    padded, orig_n = pad_batch_array(arr, BATCH_PAD_MULTIPLE)
+    assert orig_n == 36
+    assert padded.shape == (64, 4)
+    assert np.all(padded[:36] == 1.0)
+    assert np.all(padded[36:] == 0.0)
+
+
+def test_class_ranker_star_io_end_to_end(tmp_path: Path):
+    """ClassRanker reads model.star + classes.mrcs + data.star and writes ranked/selected STARs."""
+    # Save synthetic weights for deterministic offline host test
+    torch.manual_seed(0)
+    net = ClassRankerNet().eval()
+    # Bias final layer so all classes score > 0.6 -> all active classes selected at min_score=0.5
+    with torch.no_grad():
+        net.classifier_images_and_features[4].weight.zero_()
+        net.classifier_images_and_features[4].bias.fill_(0.75)
+    ckpt_path = tmp_path / "ranker.ckpt"
+    torch.save({"model_state_dict": net.state_dict()}, ckpt_path)
+
+    # Create 4 classes (class 3 empty), 48x48 stack (tests resize to 64x64)
+    stack = np.random.default_rng(0).normal(size=(4, 48, 48)).astype(np.float32)
+    mrcs_path = tmp_path / "run_it025_classes.mrcs"
+    write_mrc(mrcs_path, stack)
+
+    mc_rows = [
+        {
+            "_rlnReferenceImage": f"{i + 1:06d}@{mrcs_path.name}",
+            "_rlnClassDistribution": 0.0 if i == 2 else 0.33,
+            "_rlnAccuracyRotations": 3.5,
+            "_rlnAccuracyTranslationsAngst": 2.5,
+            "_rlnEstimatedResolution": 15.0,
+            "_rlnOverallFourierCompleteness": 1.0,
+        }
+        for i in range(4)
+    ]
+    model_star = write_star(
+        tmp_path / "run_it025_model.star",
+        {"model_classes": StarBlock(name="model_classes", columns=list(mc_rows[0].keys()), rows=mc_rows)},
+    )
+    part_rows = [{"_rlnImageName": f"{i+1:06d}@p.mrcs", "_rlnClassNumber": (i % 4) + 1} for i in range(12)]
+    write_star(
+        tmp_path / "run_it025_data.star",
+        {"particles": StarBlock(name="particles", columns=["_rlnImageName", "_rlnClassNumber"], rows=part_rows)},
+    )
+
+    out_dir = tmp_path / "rank_out"
+    res = rank_classes(
+        model_star,
+        out_dir,
+        min_score=0.5,
+        backend="torch",
+        weights_path=ckpt_path,
+    )
+    assert res.num_classes == 4
+    assert res.num_scored == 3
+    assert res.selected_classes == [1, 2, 4]
+    assert res.num_selected_particles == 9
+    assert Path(res.rank_model_star).is_file()
+    assert Path(res.class_averages_star).is_file()
+    assert Path(res.particles_star).is_file()
+    out_parts = read_star(res.particles_star)["particles"]
+    assert len(out_parts.rows) == 9
+    assert all(int(r["_rlnClassNumber"]) in {1, 2, 4} for r in out_parts.rows)
+
+
+def test_topaz_pick_star_output_torch(tmp_path: Path):
+    """pick_micrographs writes standard RELION coordinate STAR files on host torch backend."""
+    torch.manual_seed(0)
+    net = TopazResNet8(units=32).eval()
+    sd = {
+        "features.features.0.conv.weight": net.conv0.weight.detach(),
+        "features.features.0.conv.bias": net.conv0.bias.detach(),
+        "features.features.1.conv0.weight": net.res1_conv0.weight.detach(),
+        "features.features.1.conv0.bias": net.res1_conv0.bias.detach(),
+        "features.features.1.conv1.weight": net.res1_conv1.weight.detach(),
+        "features.features.1.conv1.bias": net.res1_conv1.bias.detach(),
+        "features.features.2.proj.weight": net.res2_proj.weight.detach(),
+        "features.features.2.conv0.weight": net.res2_conv0.weight.detach(),
+        "features.features.2.conv0.bias": net.res2_conv0.bias.detach(),
+        "features.features.2.conv1.weight": net.res2_conv1.weight.detach(),
+        "features.features.2.conv1.bias": net.res2_conv1.bias.detach(),
+        "features.features.3.conv0.weight": net.res3_conv0.weight.detach(),
+        "features.features.3.conv0.bias": net.res3_conv0.bias.detach(),
+        "features.features.3.conv1.weight": net.res3_conv1.weight.detach(),
+        "features.features.3.conv1.bias": net.res3_conv1.bias.detach(),
+        "features.features.4.conv.weight": net.conv4.weight.detach(),
+        "features.features.4.conv.bias": net.conv4.bias.detach(),
+        "classifier.weight": net.classifier.weight.detach(),
+        "classifier.bias": torch.tensor([2.0]),
+    }
+    wpath = tmp_path / "resnet8_u32.sav"
+    torch.save(sd, wpath)
+
+    mic_dir = tmp_path / "mics"
+    write_mrc(mic_dir / "mic_001.mrc", np.random.default_rng(1).normal(size=(256, 256)).astype(np.float32))
+    out_dir = tmp_path / "picks"
+    res = pick_micrographs(
+        mic_dir,
+        out_dir,
+        scale=2,
+        threshold=-100.0,
+        radius=8,
+        model_name="resnet8_u32",
+        mode="strided",
+        backend="torch",
+        weights_path=wpath,
+    )
+    assert res.num_micrographs == 1
+    assert res.total_particles > 0
+    star_path = Path(res.coord_files[0])
+    assert star_path.is_file()
+    blk = next(iter(read_star(star_path).values()))
+    assert blk.columns == ["_rlnCoordinateX", "_rlnCoordinateY", "_rlnAutopickFigureOfMerit"]
+    assert len(blk.rows) == res.total_particles
+
+
+def test_cli_pick_denoise_rank_dry_run_json(capsys):
+    cases = [
+        ["pick", "--micrographs", "mics/", "--out", "out/", "--backend", "ttnn", "--scale", "4", "--threshold", "0.0", "--radius", "8", "--dry-run", "--json"],
+        ["denoise", "--micrographs", "mics/", "--out", "out/", "--backend", "ttnn", "--patch-size", "512", "--dry-run", "--json"],
+        ["rank", "--optimiser", "run_it025_optimiser.star", "--out", "out/", "--min-score", "0.5", "--backend", "ttnn", "--dry-run", "--json"],
+    ]
+    for argv in cases:
+        rc = cli_main(argv)
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert data["status"] == "dry-run"
+        assert data["backend_available"] is True
+
+
+@pytest.mark.skipif(
+    os.environ.get("TT_MICROSCOPY_DEVICE_TESTS") != "1",
+    reason="Set TT_MICROSCOPY_DEVICE_TESTS=1 with TT_VISIBLE_DEVICES=<card> to run Blackhole device parity tests",
+)
+def test_blackhole_device_parity_all_three():
+    """End-to-end Blackhole ttnn parity gate for Topaz, Topaz-Denoise, and ClassRanker."""
+    import ttnn
+    from tt_microscopy.pick._common import DEFAULT_L1_SMALL_SIZE
+    from tt_microscopy.pick.class_ranker import TTNNClassRanker, load_torch_class_ranker
+    from tt_microscopy.pick.denoise import TTNNTopazDenoiser, load_torch_denoiser
+    from tt_microscopy.pick.topaz import TTNNTopazPicker, load_torch_topaz
+    from tt_microscopy.primitives.device import open_device
+
+    chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
+    rng = np.random.default_rng(123)
+    dev = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE)
+    try:
+        # 1. ClassRanker parity (PCC >= 0.995, non-32 batch size N=36)
+        imgs = rng.normal(size=(36, 64, 64)).astype(np.float32)
+        feats = rng.normal(size=(36, 24)).astype(np.float32)
+        cr_pt = score_classes_torch(imgs, feats, model=load_torch_class_ranker())
+        cr_tt = TTNNClassRanker(dev).score_batch(imgs, feats)
+        assert compute_pcc(cr_tt, cr_pt) >= 0.995
+
+        # 2. Topaz ResNet8 parity (PCC >= 0.99)
+        mic = rng.normal(size=(256, 256)).astype(np.float32)
+        with torch.no_grad():
+            top_pt = load_torch_topaz("resnet8_u64")(torch.from_numpy(mic)[None, None], mode="strided")[0, 0].numpy()
+        top_tt = TTNNTopazPicker(dev, model_name="resnet8_u64").score_micrograph(mic, mode="strided")
+        assert compute_pcc(top_tt, top_pt) >= 0.99
+
+        # 3. Topaz-Denoise parity (PCC >= 0.995, non-32 size 293x311)
+        crop = rng.normal(size=(293, 311)).astype(np.float32)
+        den_pt = denoise_micrograph(crop, load_torch_denoiser("unet-small"), patch_size=256, padding=64)
+        den_tt = denoise_micrograph(crop, TTNNTopazDenoiser(dev, model_name="unet-small"), patch_size=256, padding=64)
+        assert compute_pcc(den_tt, den_pt) >= 0.995
+    finally:
+        ttnn.close_device(dev)
