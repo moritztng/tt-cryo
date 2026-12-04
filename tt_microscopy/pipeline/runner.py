@@ -109,23 +109,46 @@ def plan_pipeline(
 
     base = Path(out_dir)
     current_input = str(input_star)
+    micrographs_input = current_input
+    coords_input: str | None = None
     steps: list[PipelineStep] = []
 
     for idx, stage in enumerate(selected, start=1):
         stage_dir = base / f"{idx:02d}_{stage}"
         if stage in _PREPROCESS_STAGES:
             dev = "cpu"
-            cmd = [
-                "tt-microscopy",
-                "preprocess",
-                "--stage",
-                stage,
-                "--i",
-                current_input,
-                "--o",
-                str(stage_dir),
-            ]
-            next_output = str(stage_dir / f"{stage}.star")
+            if stage == "extract":
+                mic_in = micrographs_input
+                coord_in = coords_input or current_input
+                cmd = [
+                    "tt-microscopy",
+                    "preprocess",
+                    "--stage",
+                    "extract",
+                    "--i",
+                    mic_in,
+                    "--coords",
+                    coord_in,
+                    "--o",
+                    str(stage_dir),
+                ]
+                next_output = str(stage_dir / "particles.star")
+            else:
+                cmd = [
+                    "tt-microscopy",
+                    "preprocess",
+                    "--stage",
+                    stage,
+                    "--i",
+                    current_input,
+                    "--o",
+                    str(stage_dir),
+                ]
+                next_output = str(
+                    stage_dir
+                    / ("corrected_micrographs.star" if stage == "motioncorr" else "micrographs_ctf.star")
+                )
+                micrographs_input = next_output
         elif stage == "blush":
             dev = "blackhole"
             next_output = str(stage_dir / "blush_denoised.mrc")
@@ -151,7 +174,14 @@ def plan_pipeline(
                 "--chip",
                 str(chip),
             ]
-            next_output = str(stage_dir / f"{stage}.star")
+            if stage == "rank":
+                next_output = str(stage_dir / "particles.star")
+            elif stage == "pick":
+                next_output = str(stage_dir)
+                coords_input = next_output
+            else:
+                # denoise writes *_denoised.mrc into stage_dir, which pick accepts directly
+                next_output = str(stage_dir)
         else:
             dev = "blackhole"
             cmd = ["tt-microscopy", stage, "--preset", preset]
@@ -164,7 +194,11 @@ def plan_pipeline(
             if stage == "refine" and blush:
                 cmd.append("--blush")
             cmd.extend(["--", "--i", current_input, "--o", str(stage_dir / "run")])
-            next_output = str(stage_dir / "run_data.star")
+            if stage == "classify2d":
+                # rank accepts the classify2d directory directly (*model.star / *data.star)
+                next_output = str(stage_dir)
+            else:
+                next_output = str(stage_dir / "run_data.star")
 
         steps.append(
             PipelineStep(
@@ -184,6 +218,18 @@ def plan_pipeline(
         preset=preset,
         steps=steps,
     )
+
+
+def _stage_output_ready(step: PipelineStep) -> bool:
+    """Return True when a stage's expected output already exists on disk."""
+    expected = Path(step.expected_output)
+    if step.stage == "denoise":
+        return expected.is_dir() and any(expected.glob("*_denoised.mrc"))
+    if step.stage == "pick":
+        return expected.is_dir() and any(expected.glob("*_topaz.star"))
+    if step.stage == "classify2d":
+        return expected.is_dir() and any(expected.glob("*_data.star"))
+    return expected.is_file()
 
 
 def run_pipeline(
@@ -209,10 +255,9 @@ def run_pipeline(
 
     for idx, step in enumerate(plan.steps, start=1):
         out_dir = Path(step.output_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
         expected = Path(step.expected_output)
 
-        if resume and expected.exists():
+        if resume and _stage_output_ready(step):
             if progress_stream is not None:
                 progress_stream.write(
                     f"[{idx}/{total}] {step.stage} ({step.device}): skipped (found {expected})\n"
@@ -230,6 +275,8 @@ def run_pipeline(
                 )
             )
             continue
+
+        out_dir.mkdir(parents=True, exist_ok=True)
 
         cmd = list(step.command)
         if cmd and cmd[0] == "tt-microscopy":
