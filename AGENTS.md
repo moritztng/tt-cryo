@@ -1,53 +1,53 @@
-# AGENTS.md — Driving `tt-relion` with AI agents
+# AGENTS.md — Driving `tt-microscopy` with AI agents
 
-This file is the machine-first reference for AI agents installing, building, running, or testing
-`tt-relion`.
+Machine-first reference for installing, building, running, and testing `tt-microscopy`.
 
 ## CLI contract
 
-Install in editable mode (`pip install -e .`) to expose `tt-relion`. Every subcommand supports
-`--json` for structured output and returns exit code `0` on success, non-zero on error.
+Install in editable mode (`pip install -e .`) to expose `tt-microscopy` (and the backward-compatible
+`tt-relion` alias). Every subcommand supports `--json` for structured output and returns exit code
+`0` on success, non-zero on error.
 
 ```bash
-tt-relion info --json
-tt-relion doctor --json
-tt-relion build-relion --preset galaxy --out ./relion-build --dry-run --json
-tt-relion refine --preset galaxy --ranks 9 --threads 288 --pool 12 --dry-run --json -- --i particles.star --o Refine3D/job001/run
+tt-microscopy info --json
+tt-microscopy doctor --json
+tt-microscopy build-relion --preset galaxy --out ./relion-build --dry-run --json
+tt-microscopy preprocess --stage motioncorr --i movies.star --o MotionCorr/job001 --dry-run --json
+tt-microscopy refine --preset galaxy --ranks 9 --threads 288 --pool 12 --dry-run --json -- --i particles.star --o Refine3D/job001/run
+tt-microscopy run --i movies.star --o pipeline_out --dry-run --json
 ```
 
-### Standard workflow
+### Subcommands
 
-1. **Preflight**: run `tt-relion doctor --json`.
-   - `status` is `"ok"`, `"warn"`, or `"error"`.
-   - `devices` lists `/dev/tenstorrent/*` entries and live `aiclk_mhz` from sysfs without opening any card.
-   - Check `cpu_scaling_driver` (want `amd-pstate-epp` on AMD hosts, not `acpi-cpufreq`).
-2. **Build RELION 5**: run `tt-relion build-relion --preset <galaxy|standard|cpu-fixes> --out <dir>`.
-   - Always preview with `--dry-run --json` first if unsure about flags or disk paths.
-   - `galaxy` applies the full EMPIAR-10028 patch stack; add `--avx512` on AVX-512 hosts.
-   - `cpu-fixes` builds RELION 5 with the bit-exact CPU speed patches only (no TT hardware needed).
-3. **Run 3D auto-refinement**: run `tt-relion refine --preset <galaxy|workstation|cpu> ... -- <relion args>`.
-   - `--cpu` is injected automatically if omitted (required for RELION to enter `src/acc/tt`).
-   - `--ranks` must be `>= 3` for gold-standard `--split_random_halves` (1 leader + 2 half-set followers).
-   - `MAX_MPI_P2P_BLOCK=1073741824` is set automatically to avoid RELION's 4 GiB MPI truncation bug.
+- `info`: version, repository paths, presets, pipeline stages, headline verified benchmarks.
+- `doctor`: host-only preflight reading `/dev/tenstorrent/*` and sysfs `tt_aiclk` without opening any card.
+- `build-relion`: clone `3dem/relion` `ver5.0`, apply verified patch stack (`galaxy`, `standard`, `cpu-fixes`), build.
+- `preprocess`: host-CPU `motioncorr`, `ctf` (CTFFIND5/4), and `extract` wrappers.
+- `denoise`, `pick`, `rank`: Tenstorrent ML micrograph denoising, particle picking, and 2D class ranking.
+- `classify2d`, `init-model`, `classify3d`, `refine`: RELION-5 stages via `src/acc/tt` (auto-injects `--cpu` and sets `MAX_MPI_P2P_BLOCK=1073741824`; `refine` accepts `--blush` and enforces `--ranks >= 3` unless `--allow-single-rank`).
+- `blush`: standalone Blush 3D U-Net map regularization on Tenstorrent.
+- `run`: STAR-native end-to-end pipeline planner and runner.
 
-## Hardware & measurement rules
+## Hardware and measurement rules
 
-- **Never open a Tenstorrent card implicitly** during host-only checks. `tt-relion doctor` reads
-  sysfs only.
-- **Record AICLK during timed runs**: Blackhole throughput scales directly with AICLK. Sample
-  `/sys/class/tenstorrent/tenstorrent!<idx>/tt_aiclk` during the run; a run below 1200 MHz is a
-  clock-throttling artifact, not a valid performance measurement.
-- **Parity bar**: final masked/unmasked resolution and map-to-map FSC against RELION CPU/GPU on
-  the same dataset (EMPIAR-10028 band: 3.2266-3.2704 Å masked, worst FSC shell within 0.02 of GPU
-  seed floor).
+- **Never open a Tenstorrent card implicitly** during host-only checks. `tt-microscopy doctor` reads sysfs only.
+- **Record AICLK during timed runs**: Blackhole throughput scales with AICLK. Sample
+  `/sys/class/tenstorrent/tenstorrent!<idx>/tt_aiclk` during the run; below 1200 MHz is a clock-throttling
+  artifact, not a valid performance measurement.
+- **Parity bar**: final masked/unmasked resolution and map-to-map FSC against RELION CPU/GPU on the same
+  dataset (EMPIAR-10028 band: 3.2266-3.2704 A masked, worst FSC shell within 0.02 of GPU seed floor).
 
 ## Repository map
 
-- `tt_relion/cli.py`: `tt-relion` CLI (`info`, `doctor`, `build-relion`, `refine`).
-- `skills/tt-relion/SKILL.md`: installable Agent Skill for driving `tt-relion`.
-- `tt_relion/resident.py`, `tt_relion/relion.py`, `tt_relion/device_server.py`: Tenstorrent E-step backend.
-- `tt_relion/fft2d.py`: box-256 bf16 2D FFT on Blackhole.
-- `integrations/relion/`: RELION 5 (`ver5.0`) patches and C++ bridge (`src_acc_tt/`).
-- `docs/resident-estep.md`, `docs/particle-prep.md`: architecture and accuracy methodology.
-- `results/full5/README.md`: full EMPIAR-10028 32-chip Galaxy benchmark record.
-- `tests/`: host-side unit tests (`pytest tests/`).
+- `tt_microscopy/cli.py`: unified `tt-microscopy` CLI.
+- `tt_microscopy/io/`: pure-Python/NumPy RELION STAR (`star.py`) and MRC2014 (`mrc.py`) helpers.
+- `tt_microscopy/primitives/`: device management (`device.py`), 2D FFT (`fft2d.py`), content-hashed kernel cache (`kdir.py`), Apache-2.0 Metalium kernels (`kernels/`).
+- `tt_microscopy/preprocess/`: host-CPU MotionCorr, CTFFIND, and particle extraction wrappers.
+- `tt_microscopy/pick/`: ML particle picking, denoising, and 2D class ranking on Blackhole.
+- `tt_microscopy/refine/`: RELION-5 Tenstorrent E-step engine (`relion.py`, `resident.py`, `device_server.py`, `splat.py`, `sums.py`, etc.) and Blush regularization.
+- `tt_microscopy/pipeline/`: STAR-native end-to-end orchestration (`runner.py`).
+- `tt_relion/`: thin backward-compatibility shim re-exporting from `tt_microscopy`.
+- `integrations/relion/`: GPL-2.0 RELION 5 (`ver5.0`) patches and C++ bridge (`src_acc_tt/`).
+- `skills/tt-microscopy/SKILL.md`: installable Agent Skill for driving `tt-microscopy`.
+- `docs/`: architecture (`architecture.md`), resident E-step (`resident-estep.md`), particle prep (`particle-prep.md`).
+- `tests/`: host-side and optional `--chip N` device pytest suite (`pytest tests/`).

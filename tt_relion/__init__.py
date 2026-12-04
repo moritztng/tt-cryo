@@ -1,3 +1,8 @@
-"""Cryo-EM primitives and CLI for RELION 5 on Tenstorrent Blackhole hardware."""
+"""Backward-compatibility shim for ``tt_microscopy``.
 
-__version__ = "0.1.0"
+Import from ``tt_microscopy`` directly in new code.
+"""
+
+from tt_microscopy import __version__
+
+__all__ = ["__version__"]

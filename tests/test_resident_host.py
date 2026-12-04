@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 
 sys.modules.setdefault("ttnn", types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object))
-for m in ("tt_relion.oz_fused", "tt_relion.proj_lerp"):
+for m in ("tt_microscopy.refine.oz_fused", "tt_microscopy.refine.proj_lerp"):
     sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, cand_compact_many=None, row_min_enqueue=None, row_min_finish=None, oz_all=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None,
                                                     corner_table=None, direct_pages=None, T_MAX=16, G_MAX=3, VP=512))
-from tt_relion.resident import Resident  # noqa: E402
+from tt_microscopy.refine.resident import Resident  # noqa: E402
 
 
 def test_operands_match_direct_form():

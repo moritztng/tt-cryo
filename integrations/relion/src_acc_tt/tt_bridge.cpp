@@ -69,6 +69,16 @@ namespace
 		std::fflush(stderr);
 	}
 
+	// Import tt_microscopy.refine.relion first, falling back to tt_relion.relion. GIL held.
+	PyObject *importRelionModule()
+	{
+		PyObject *mod = PyImport_ImportModule("tt_microscopy.refine.relion");
+		if (mod != nullptr)
+			return mod;
+		PyErr_Clear();
+		return PyImport_ImportModule("tt_relion.relion");
+	}
+
 	// Returns true when the Python entry points are ready to call.
 	bool ensureReady()
 	{
@@ -94,25 +104,25 @@ namespace
 		}
 
 		PyGILState_STATE gil = PyGILState_Ensure();
-		PyObject *mod = PyImport_ImportModule("tt_relion.relion");
+		PyObject *mod = importRelionModule();
 		if (mod == nullptr)
 		{
-			std::fprintf(stderr, "TTBridge: cannot import tt_relion.relion "
-			                     "(is PYTHONPATH set to the tt-bio checkout?)\n");
+			std::fprintf(stderr, "TTBridge: cannot import tt_microscopy.refine.relion or tt_relion.relion "
+			                     "(is PYTHONPATH set to the tt-microscopy checkout?)\n");
 			PyErr_Print();
 			PyGILState_Release(gil);
 			return false;
 		}
 		PyObject *fn = PyObject_GetAttrString(mod, "diff2_coarse");
 		PyObject *fnf = PyObject_GetAttrString(mod, "diff2_fine");
-		PyErr_Clear();                   // a tt_bio without the fine entry point is not an error
+		PyErr_Clear();                   // missing fine entry point is not an error
 		const char *win = std::getenv("TT_RELION_CAND_WINDOW");
 		PyObject *fnc = (win != nullptr && std::atof(win) > 0.) ? PyObject_GetAttrString(mod, "diff2_coarse_cand") : nullptr;
-		PyErr_Clear();                   // nor is one without the candidate entry point
+		PyErr_Clear();                   // nor is a missing candidate entry point
 		Py_DECREF(mod);
 		if (fn == nullptr || !PyCallable_Check(fn))
 		{
-			std::fprintf(stderr, "TTBridge: tt_relion.relion.diff2_coarse missing\n");
+			std::fprintf(stderr, "TTBridge: diff2_coarse missing from relion module\n");
 			PyErr_Print();
 			Py_XDECREF(fn);
 			Py_XDECREF(fnf);
@@ -137,10 +147,10 @@ namespace
 		else
 		{
 			Py_XDECREF(fnf);
-			std::fprintf(stderr, "TTBridge: tt_relion.relion.diff2_fine missing, "
+			std::fprintf(stderr, "TTBridge: diff2_fine missing, "
 			                     "the fine pass stays on RELION's own kernel\n");
 		}
-		std::fprintf(stderr, "TTBridge: tt_relion.relion loaded (fine=%s check=%s candidates=%s)\n",
+		std::fprintf(stderr, "TTBridge: tt_microscopy.refine.relion loaded (fine=%s check=%s candidates=%s)\n",
 		             g_fine_usable.load() ? "yes" : "no", g_check ? "yes" : "no", fnc ? "yes" : "no");
 		std::atexit(&TTBridge::report);  // nothing else calls it, and the no-op trap needs the line
 		return true;
@@ -539,7 +549,7 @@ namespace
 		std::lock_guard<std::mutex> lock(g_init_mutex);
 		if ((on = g_native.load(std::memory_order_acquire)) >= 0) return on == 1;
 		PyGILState_STATE gil = PyGILState_Ensure();
-		PyObject *mod = PyImport_ImportModule("tt_relion.relion");
+		PyObject *mod = importRelionModule();
 		PyObject *cfg = mod ? PyObject_CallMethod(mod, "native_config", nullptr) : nullptr;
 		long threads = 0;
 		int chips = 0;
@@ -1188,13 +1198,13 @@ bool wavgShells(
 	PyObject *f_wavg = fn.load(std::memory_order_acquire);
 	if (f_wavg == nullptr)
 	{
-		PyObject *mod = PyImport_ImportModule("tt_relion.relion");
+		PyObject *mod = importRelionModule();
 		f_wavg = mod ? PyObject_GetAttrString(mod, "wavg_shells") : nullptr;
 		Py_XDECREF(mod);
 		if (f_wavg == nullptr || !PyCallable_Check(f_wavg))
 		{
 			PyErr_Clear();
-			std::fprintf(stderr, "TTBridge: tt_relion.relion.wavg_shells missing, wavg stays on the host\n");
+			std::fprintf(stderr, "TTBridge: wavg_shells missing, wavg stays on the host\n");
 			usable.store(false, std::memory_order_release);
 			PyGILState_Release(gil);
 			return false;
@@ -1285,19 +1295,19 @@ void diff2FineCheck(const float *diff2s, long significant_num)
 
 namespace
 {
-	// tt_relion.relion.<name>, looked up once; NULL (and a line on stderr) when it is missing. GIL held.
+	// tt_microscopy.refine.relion.<name> (fallback tt_relion.relion.<name>), looked up once. GIL held.
 	PyObject *relionFn(std::atomic<PyObject*> &slot, const char *name)
 	{
 		PyObject *f = slot.load(std::memory_order_acquire);
 		if (f != nullptr)
 			return f;
-		PyObject *mod = PyImport_ImportModule("tt_relion.relion");
+		PyObject *mod = importRelionModule();
 		f = mod ? PyObject_GetAttrString(mod, name) : nullptr;
 		Py_XDECREF(mod);
 		if (f == nullptr || !PyCallable_Check(f))
 		{
 			PyErr_Clear();
-			std::fprintf(stderr, "TTBridge: tt_relion.relion.%s missing\n", name);
+			std::fprintf(stderr, "TTBridge: relion module attribute %s missing\n", name);
 			return nullptr;
 		}
 		slot.store(f, std::memory_order_release);
