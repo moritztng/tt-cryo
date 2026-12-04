@@ -29,6 +29,26 @@ namespace TTBridge
 	// Whether the coarse pass can come back in candidate form (TT_RELION_CAND_WINDOW > 0 and the entry exists).
 	bool candOn();
 
+	// Candidate window width from TT_RELION_CAND_WINDOW (0 when unset/disabled).
+	double candWindow();
+
+	// Multi-class 2D coarse squared-difference kernel (Class2D, mdlZ == 0).
+	// Scores one particle against nr_classes 2D references in a single batched call.
+	// mdlComplexes[k] is class k's padded 2D Fourier reference [mdlX * mdlY * 2].
+	// eulers[k] has orientation_nums[k] * 9 floats.
+	// diff2s_out is [sum(orientation_nums), translation_num], OVERWRITTEN.
+	// Returns false when declined (caller falls back to per-class diff2Coarse / diff2CoarseCand).
+	bool diff2CoarseMulti2D(
+			const float *const *mdlComplexes, long nr_classes,
+			int mdlX, int mdlY, int mdlInitY,
+			int maxR, int maxR2_padded, float padding_factor,
+			int imgX, int imgY,
+			const float *const *eulers, const long *orientation_nums,
+			const float *trans_x, const float *trans_y,
+			const float *Fimg_real, const float *Fimg_imag, const float *corr_img,
+			float *diff2s_out,
+			long translation_num, long image_size);
+
 	// The coarse pass in candidate form. lo [orientation_num] and lt [translation_num] are -log priors of the
 	// orientations and translations (inf = excluded). On success fills idx (orientation * translation_num +
 	// translation, ascending) and val (diff2 + lo + lt minus the particle's minimum of it) for every sample
