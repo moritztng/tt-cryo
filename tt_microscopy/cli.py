@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from tt_microscopy import __version__
-from tt_microscopy.pipeline.runner import STAGES, plan_pipeline
+from tt_microscopy.pipeline.runner import STAGES, plan_pipeline, run_pipeline
 from tt_microscopy.preprocess.ctf import run_ctf
 from tt_microscopy.preprocess.extract import run_extract
 from tt_microscopy.preprocess.motioncorr import run_motioncorr
@@ -543,13 +543,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
             stages=stages,
             preset=args.preset,
             blush=args.blush,
+            chip=args.chip,
+            relion_bin=args.relion_bin,
+            threads=args.threads,
+            ranks=args.ranks,
         )
     except ValueError as exc:
         msg = str(exc)
         _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
         return 2
 
-    payload = {
+    payload: dict[str, Any] = {
         "status": "dry-run" if args.dry_run else "ok",
         **plan.to_dict(),
     }
@@ -560,18 +564,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
         _emit(payload, args.json, lines)
         return 0
 
-    for step in plan.steps:
-        rc = subprocess.call(step.command)
-        if rc != 0:
-            err = f"Pipeline stage '{step.stage}' failed with exit code {rc}."
-            _emit(
-                {"status": "error", "error": err, "failed_stage": step.stage, "returncode": rc},
-                args.json,
-                [f"error: {err}"],
-            )
-            return rc
+    progress_stream = sys.stderr if args.json else sys.stdout
+    rc, results, err = run_pipeline(plan, resume=args.resume, progress_stream=progress_stream)
+    payload["results"] = [r.to_dict() for r in results]
+    if rc != 0:
+        payload["status"] = "error"
+        payload["error"] = err
+        if results:
+            payload["failed_stage"] = results[-1].stage
+        payload["returncode"] = rc
+        _emit(payload, args.json, [f"error: {err}"])
+        return rc
 
-    _emit(payload, args.json, [f"Completed {len(plan.steps)} pipeline stage(s) in {args.out}"])
+    _emit(payload, args.json, [f"Completed {len(results)} pipeline stage(s) in {args.out}"])
     return 0
 
 
@@ -695,6 +700,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Runtime preset for RELION stages (default: workstation).",
     )
     p_run.add_argument("--blush", action="store_true", help="Enable Blush regularization during refine.")
+    p_run.add_argument("--chip", type=int, default=0, help="Tenstorrent device index for neural stages (default: 0).")
+    p_run.add_argument("--relion-bin", help="Path to relion_refine_mpi / relion_refine for RELION stages.")
+    p_run.add_argument("--threads", type=int, help="Host CPU thread count for RELION stages (--j).")
+    p_run.add_argument("--ranks", type=int, help="MPI rank count for RELION stages.")
+    p_run.add_argument("--resume", action="store_true", help="Skip stages whose expected output already exists.")
     p_run.add_argument("--dry-run", action="store_true", help="Print the pipeline plan without executing.")
     p_run.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p_run.set_defaults(func=_cmd_run)
