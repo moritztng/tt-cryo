@@ -31,7 +31,8 @@ def aiclk(chip: int = 0) -> int:
 
 def scan_devices(dev_glob: str = "/dev/tenstorrent/*") -> list[dict[str, Any]]:
     """Inspect Tenstorrent devices via /dev and sysfs without opening any card."""
-    devs = sorted(glob.glob(dev_glob))
+    devs = [d for d in glob.glob(dev_glob) if Path(d).name.isdigit()]
+    devs.sort(key=lambda d: int(Path(d).name))
     result: list[dict[str, Any]] = []
     for dev in devs:
         idx = Path(dev).name
