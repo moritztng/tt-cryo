@@ -205,10 +205,13 @@ def main():
 
     import numpy as np
     import torch
-    import ttnn
 
     slots = int(os.environ.get("TT_RELION_OPEN_SLOTS", "4"))
     cid = os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0]
+    if cid.isdigit():
+        from tt_microscopy.primitives.device import pin
+        pin(int(cid))
+    import ttnn
     if slots > 0:
         import fcntl
         slot = (int(cid) if cid.isdigit() else os.getpid()) % slots
@@ -275,9 +278,10 @@ def main():
             from tt_microscopy.refine import wavg_wire
             P, shells = req["dims"]
             on, nt = req["on"], req["nt"]
-            if res is None or res.model_key != req["model_key"]:
+            if res is None or req["model_key"] not in res.models:
                 say("no\n")
                 continue
+            res.activate_model(req["model_key"])
             buf = np.ndarray((wavg_wire.words(P, shells, on, nt)[2],), np.float32, shm.buf)
             x, y, ires, eul, w, xr, xi, g, tx, ty, d = wavg_wire.unpack(buf, P, shells, on, nt)
             res.set_radius(req["maxR2"])
@@ -298,7 +302,7 @@ def main():
             say("ok\n")
             continue
         if req.get("op") == "d2":
-            if guest and (res is None or req.get("model_sent") or req["model"][0] != res.model_key):
+            if guest and (res is None or req.get("model_sent") or req["model"][0] not in res.models):
                 say("no\n")
                 continue
             if res is None:
@@ -320,6 +324,12 @@ def main():
             buf, sizes, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out) = _d2_views(req, shm, np)
             if req.get("model_sent"):
                 res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
+            elif key not in res.models:
+                del mdl, eul, x, y, xr, xi, w, tx, ty, pn, pri, out, buf
+                say("miss\n")
+                continue
+            else:
+                res.activate_model(key, maxR2)
             res.set_radius(maxR2)       # the pass's, not the model's: coarse and fine cut one model at two radii
             res.set_pixels(_pix_key(P, x, y, pix_cache, np), x, y)
             t1 = time.time()

@@ -85,7 +85,7 @@ index c06a122..7437eed 100644
 +#ifdef _TT_ENABLED
 +	// Whole-tensor altitude: the device gets orientation_num x translation_num x image_size in one
 +	// dispatch. Any shape the bridge declines falls straight through to the code below.
-+	if (!do_CC && projector.mdlZ != 0 && !data_is_3D)
++	if (!do_CC && !data_is_3D)
 +	{
 +		if (TTBridge::diff2Coarse(
 +				(const float*)projector.mdlComplex,
@@ -137,7 +137,7 @@ index c06a122..7437eed 100644
 +#ifdef _TT_ENABLED
 +	// The sibling of the coarse hook. RELION names significant_num entries of the
 +	// orientation x translation matrix; the bridge computes them whole-tensor and returns.
-+	if (!do_CC && projector.mdlZ != 0 && !data_is_3D)
++	if (!do_CC && !data_is_3D)
 +	{
 +		if (TTBridge::diff2Fine(
 +				(const float*)projector.mdlComplex,
@@ -163,7 +163,7 @@ index c06a122..7437eed 100644
  
 +#ifdef _TT_ENABLED
 +	// TT_RELION_CHECK=1 only: grade the private-buffer result against what RELION just wrote.
-+	if (!do_CC && projector.mdlZ != 0 && !data_is_3D)
++	if (!do_CC && !data_is_3D)
 +		TTBridge::diff2FineCheck(diff2s, (long)significant_num);
 +#endif
  }

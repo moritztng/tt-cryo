@@ -72,7 +72,7 @@ if a.threads:                                       # a particle starts at a coa
 n = len(calls)
 dg = record.Digests(n)
 arg_min, d_min, h_sig, handled = dg.arg_min, dg.d_min, dg.h_sig, dg.handled
-ref = np.load(a.ref) if a.ref and os.path.exists(a.ref) else None
+ref = dict(np.load(a.ref)) if a.ref and os.path.exists(a.ref) else None
 sig_err, sig_bias, sig_spread, diff_mass = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)
 
 
