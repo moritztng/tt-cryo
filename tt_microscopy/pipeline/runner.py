@@ -237,6 +237,7 @@ def run_pipeline(
     *,
     resume: bool = False,
     progress_stream: TextIO | None = None,
+    child_stdout: TextIO | None = None,
     runner: Callable[[list[str]], int] | None = None,
 ) -> tuple[int, list[StepResult], str | None]:
     """Execute a planned pipeline sequentially, returning (rc, step_results, error_msg)."""
@@ -249,7 +250,12 @@ def run_pipeline(
         )
 
     cli_prefix = resolve_cli_prefix()
-    exec_fn = runner if runner is not None else subprocess.call
+    if runner is not None:
+        exec_fn = runner
+    elif child_stdout is not None:
+        exec_fn = lambda c: subprocess.call(c, stdout=child_stdout)
+    else:
+        exec_fn = subprocess.call
     results: list[StepResult] = []
     total = len(plan.steps)
 

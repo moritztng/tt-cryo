@@ -32,15 +32,15 @@ Check that:
 
 ```bash
 # Preview the exact commands first
-tt-microscopy build-relion --preset standard --dest ~/relion-tt --dry-run
+tt-microscopy build-relion --preset standard --out ./relion-tt --dry-run
 
 # Build for QuietBox 2 (workstation) or 32-chip Galaxy
-tt-microscopy build-relion --preset standard --dest ~/relion-tt
+tt-microscopy build-relion --preset standard --out ./relion-tt
 # For 32-chip Blackhole Galaxy:
-tt-microscopy build-relion --preset galaxy --dest ~/relion-tt
+tt-microscopy build-relion --preset galaxy --out ./relion-tt
 ```
 
-Export `RELION_REFINE_MPI=~/relion-tt/build/bin/relion_refine_mpi` (or pass `--relion-bin` to any RELION subcommand).
+Export `RELION_REFINE_MPI=./relion-tt/build/bin/relion_refine_mpi` (or pass `--relion-bin` to any RELION subcommand).
 
 ## 4. Run individual stages
 
@@ -49,15 +49,15 @@ Export `RELION_REFINE_MPI=~/relion-tt/build/bin/relion_refine_mpi` (or pass `--r
 ```bash
 tt-microscopy preprocess --stage motioncorr --i movies.star --o MotionCorr/job001
 tt-microscopy preprocess --stage ctf --i MotionCorr/job001/corrected_micrographs.star --o CtfFind/job002
-tt-microscopy preprocess --stage extract --i particles.star --o Extract/job005
+tt-microscopy preprocess --stage extract --i CtfFind/job002/micrographs_ctf.star --coords Pick/job004 --o Extract/job005
 ```
 
 ### Denoising, picking, and 2D class ranking (Blackhole `ttnn`)
 
 ```bash
-tt-microscopy denoise --i micrographs.star --o Denoise/job003 --chip 0
-tt-microscopy pick --i Denoise/job003/micrographs.star --o Pick/job004 --chip 0
-tt-microscopy rank --i Class2D/job006/run_it025_model.star --o Select/job007 --chip 0
+tt-microscopy denoise --micrographs CtfFind/job002/micrographs_ctf.star --out Denoise/job003 --chip 0
+tt-microscopy pick --micrographs Denoise/job003 --out Pick/job004 --chip 0
+tt-microscopy rank --optimiser Class2D/job006 --out Select/job007 --chip 0
 ```
 
 ### Classification, initial model, and 3D refinement (Blackhole `src/acc/tt`)
