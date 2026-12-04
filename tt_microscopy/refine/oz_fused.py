@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 
 import ttnn
-from tt_bio import core_split
+from tt_microscopy.primitives import core_split
 from ..primitives.kdir import kernel_dir
 
 KDIR = kernel_dir("oz_fused")

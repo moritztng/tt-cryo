@@ -71,6 +71,8 @@ REFINE_PRESETS: dict[str, dict[str, str]] = {
     },
     "workstation": {
         "TT_RELION_BACKEND": "ttnn",
+        "TT_RELION_RESIDENT": "1",
+        "TT_RELION_BATCH": "32",
         "TT_RELION_NATIVE": "1",
         "TT_RELION_CAND_WINDOW": "40",
         "TT_RELION_CHIP_TABLE": "1",
@@ -281,7 +283,7 @@ def _cmd_build_relion(args: argparse.Namespace) -> int:
                 "-DFETCH_WEIGHTS=OFF",
             ]
         )
-        steps.append(["make", "-C", str(build_dir), f"-j{jobs}", "refine_mpi"])
+        steps.append(["make", "-C", str(build_dir), f"-j{jobs}", "refine", "refine_mpi"])
         env_overrides: dict[str, str] = {}
     else:
         env_overrides = dict(BUILD_PRESETS[preset])
@@ -414,9 +416,14 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
     if args.pool is not None and "--pool" not in relion_args:
         relion_args = ["--pool", str(args.pool), *relion_args]
 
+    if getattr(args, "vdam", False) and "--grad" not in relion_args:
+        relion_args = ["--grad", *relion_args]
+
     env_vars = dict(REFINE_PRESETS[args.preset])
     if args.backend:
         env_vars["TT_RELION_BACKEND"] = args.backend
+    if args.preset != "cpu":
+        env_vars.setdefault("TT_RELION_PYTHON", os.environ.get("TT_RELION_PYTHON") or sys.executable)
     if getattr(args, "blush", False):
         env_vars["RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE"] = "tt-microscopy blush"
 
@@ -574,6 +581,7 @@ def _add_relion_subparser(
     default_ranks: int,
     func: Any,
     with_blush: bool = False,
+    with_vdam: bool = False,
 ) -> None:
     p = sub.add_parser(name, help=help_text)
     p.add_argument("--relion-bin", help="Path to relion_refine_mpi / relion_refine (or set RELION_REFINE_MPI).")
@@ -591,6 +599,8 @@ def _add_relion_subparser(
     p.add_argument("--allow-single-rank", action="store_true", help="Allow --ranks < 3 for refine.")
     if with_blush:
         p.add_argument("--blush", action="store_true", help="Enable Blush 3D U-Net external regularization.")
+    if with_vdam:
+        p.add_argument("--vdam", action="store_true", help="Enable VDAM gradient algorithm (--grad).")
     p.add_argument("--dry-run", action="store_true", help="Print the command without executing.")
     p.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p.add_argument("relion_args", nargs=argparse.REMAINDER, help="Arguments passed to RELION after `--`.")
@@ -647,9 +657,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.set_defaults(func=_cmd_preprocess)
 
     _add_relion_subparser(sub, "refine", "Launch RELION-5 3D auto-refinement on Tenstorrent.", 3, _cmd_refine, with_blush=True)
-    _add_relion_subparser(sub, "classify2d", "Launch RELION-5 2D classification (EM/VDAM) on Tenstorrent.", 1, _cmd_classify2d)
+    _add_relion_subparser(sub, "classify2d", "Launch RELION-5 2D classification (EM/VDAM) on Tenstorrent.", 1, _cmd_classify2d, with_vdam=True)
     _add_relion_subparser(sub, "classify3d", "Launch RELION-5 3D classification on Tenstorrent.", 1, _cmd_classify3d)
-    _add_relion_subparser(sub, "init-model", "Launch RELION-5 ab-initio 3D InitialModel on Tenstorrent.", 1, _cmd_init_model)
+    _add_relion_subparser(sub, "init-model", "Launch RELION-5 ab-initio 3D InitialModel on Tenstorrent.", 1, _cmd_init_model, with_vdam=True)
 
     for stage_name, (_, desc) in _NEURAL_STAGE_BACKENDS.items():
         p_nn = sub.add_parser(stage_name, help=f"{desc} on Tenstorrent Blackhole.")

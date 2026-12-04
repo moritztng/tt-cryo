@@ -11,6 +11,7 @@ sends images, weights, translations and Euler matrices and reads back d2.
 One instance per chip, used by tt_relion.device_server. The steps are the ones perf/rlx/resident/global_pass.py
 measured against float64 on real particles; that script stays the precision reference.
 """
+from collections import OrderedDict
 import contextlib
 import fcntl
 import os
@@ -98,6 +99,8 @@ CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
 # Chips of a host that upload a large table at once. With CHIP_TABLE=1 the upload is 8 B/voxel (~1.5 GB at final,
 # vs 12 GB when host-built), so 8 concurrent turns use ~12-24 GB transiently without PCIe/host contention.
 TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "8" if CHIP_TABLE else "4"))
+MAX_MODELS = int(os.environ.get("TT_RELION_MAX_MODELS", "256"))
+DRAM_HEADROOM = int(os.environ.get("TT_RELION_DRAM_HEADROOM_MB", "4096")) << 20
 
 
 def _nb(tiles, most):
@@ -221,6 +224,7 @@ class Resident:
         self.nc = coarse_digits or digits
         self.nc2 = coarse_norm_digits or (self.n2 if coarse_digits is None else coarse_digits)
         self.tab = None
+        self.models = OrderedDict()  # model_key -> {tab, geom, pf, nbytes, refs, bal, ref_key}
         self.pixsets = {}       # key -> (pixel coordinates on the chip, P, NC)
         self.phase = {}         # key -> the same coordinates in the chip's K order, for _shift
         self.pages = {}         # key -> the coordinates once per image page, for _direct_pages
@@ -332,38 +336,104 @@ class Resident:
         e = np.pad(np.asarray(e, np.int32), (0, m - len(e))).reshape(-1, 32)
         return ttnn.from_torch(torch.from_numpy(e), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
 
+    def _free_model_refs(self, entry):
+        for r in entry["refs"]:
+            for v in r.values():
+                if isinstance(v, ttnn.Tensor):
+                    ttnn.deallocate(v)
+        entry["refs"], entry["bal"], entry["ref_key"] = [], None, None
+
+    def _sync_active_model(self):
+        if self.model_key is not None and self.model_key in self.models:
+            e = self.models[self.model_key]
+            e["refs"], e["bal"], e["ref_key"] = self.refs, self.bal, self.ref_key
+            e["geom"] = self.geom
+
+    def _dram_free(self):
+        if self.dev is None:
+            return 1 << 34
+        v = ttnn.get_memory_view(self.dev, ttnn.BufferType.DRAM)
+        return v.num_banks * v.total_bytes_free_per_bank
+
+    def activate_model(self, key, maxR2=None):
+        """Switch active model to an already-resident entry in self.models (O(1), no upload)."""
+        if key not in self.models:
+            return False
+        if key != self.model_key:
+            self._sync_active_model()
+            e = self.models[key]
+            self.models.move_to_end(key)
+            self.tab = e["tab"]
+            self.geom = e["geom"]
+            self.pf = e["pf"]
+            self.model_key = key
+            self.refs, self.bal, self.ref_key = e["refs"], e["bal"], e["ref_key"]
+            self._rmin_ovf = 0
+        if maxR2 is not None:
+            self.set_radius(maxR2)
+        return True
+
+    def _evict_models(self, need_bytes):
+        """Evict LRU cached refs / models until DRAM has room for need_bytes + DRAM_HEADROOM."""
+        self._sync_active_model()
+        for k, e in list(self.models.items()):
+            if self._dram_free() >= need_bytes + DRAM_HEADROOM and len(self.models) < MAX_MODELS:
+                return
+            if e["refs"]:
+                self._free_model_refs(e)
+                if k == self.model_key:
+                    self.refs, self.bal, self.ref_key = [], None, None
+        while self.models and (len(self.models) >= MAX_MODELS or self._dram_free() < need_bytes + DRAM_HEADROOM):
+            k, e = self.models.popitem(last=False)
+            self._free_model_refs(e)
+            if e["tab"] is not None:
+                ttnn.deallocate(e["tab"])
+            if k == self.model_key:
+                self.tab = None
+                self.model_key = None
+                self.refs, self.bal, self.ref_key = [], None, None
+
     def set_model(self, key, mdl, X, Y, Z, initY, initZ, maxR2, pf):
-        """mdl float32 [Z*Y*X, 2], RELION's padded half volume. Held until the key changes (once per iteration)."""
-        if key == self.model_key:
+        """mdl float32 [nvox, 2], RELION's padded half volume (3D: Z > 0) or 2D reference (Z == 0).
+        Held in an LRU multi-model cache so Class2D (K=10..200) and Class3D (K=2..8+) do not thrash."""
+        if key in self.models:
+            self.activate_model(key, maxR2)
             return
         assert maxR2 < FAR * FAR
         t0 = time.time()
-        self._drop_refs()
-        for pix, _, _ in self.pixsets.values():
-            ttnn.deallocate(pix)
-        for v in self.phase.values():
-            _free(*(v or ())[:2])
-        for v in self.pages.values():
-            _free(*v)
-        self.pixsets, self.phase, self.pages = {}, {}, {}
-        if self.tab is not None:
-            ttnn.deallocate(self.tab)
+        self._sync_active_model()
+        is_2d = (Z == 0)
+        need_bytes = len(mdl) * 16 * 4
+        self._evict_models(need_bytes)
+        if len(self.pixsets) >= 8:
+            for pix, _, _ in self.pixsets.values():
+                ttnn.deallocate(pix)
+            for v in self.phase.values():
+                _free(*(v or ())[:2])
+            for v in self.pages.values():
+                _free(*v)
+            self.pixsets, self.phase, self.pages = {}, {}, {}
         with _turn() if len(mdl) * (8 if CHIP_TABLE else 64) > 1 << 30 else contextlib.nullcontext():
             if CHIP_TABLE:      # the turn covers what passes through the host; the chips then build side by side
-                self.tab = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
-                                                          self.dev, ttnn.DRAM_MEMORY_CONFIG)
+                tab = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                                                     self.dev, ttnn.DRAM_MEMORY_CONFIG)
                 pages = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
             else:
-                self.tab = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+                tab = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
             ttnn.synchronize_device(self.dev)
         if CHIP_TABLE:
-            corner_table(pages, self.tab, X, Y)
+            corner_table(pages, tab, X, Y)
             ttnn.synchronize_device(self.dev)
             ttnn.deallocate(pages)
-        v = ttnn.get_memory_view(self.dev, ttnn.BufferType.DRAM)
-        self.free = v.num_banks * v.total_bytes_free_per_bank       # what the table leaves of the chip's memory
-        self.geom = dict(X=X, Y=Y, Z=Z, initY=initY, initZ=initZ, maxR2=maxR2)
-        self.pf, self.model_key = pf, key
+        self.free = self._dram_free()
+        # For 2D references (Z == 0), proj_rot clamps zi to [0, ZS - 2]; passing Z=2, initZ=0 with
+        # zeroed e6/e7 keeps zi = 0 and fz = 0 identically, yielding exact 2D bilinear interpolation.
+        geom = dict(X=X, Y=Y, Z=2 if is_2d else Z, initY=initY, initZ=0 if is_2d else initZ,
+                    maxR2=maxR2, is_2d=is_2d)
+        self.models[key] = dict(tab=tab, geom=geom, pf=pf, nbytes=need_bytes, refs=[], bal=None, ref_key=None)
+        self.tab, self.geom, self.pf, self.model_key = tab, geom, pf, key
+        self.refs, self.bal, self.ref_key = [], None, None
+        self._rmin_ovf = 0
         self.c["model_s"] += time.time() - t0
 
     def set_radius(self, maxR2):
@@ -402,6 +472,9 @@ class Resident:
                 if isinstance(v, ttnn.Tensor):
                     ttnn.deallocate(v)
         self.refs, self.bal, self.ref_key = [], None, None
+        if self.model_key is not None and self.model_key in self.models:
+            e = self.models[self.model_key]
+            e["refs"], e["bal"], e["ref_key"] = [], None, None
         self._rmin_ovf = 0
 
     # ---- reference side ------------------------------------------------------------------------------------
@@ -425,6 +498,13 @@ class Resident:
     def _rowmax(self, t):
         return ttnn.to_torch(ttnn.max(ttnn.abs(t), dim=-1)).double().numpy().reshape(-1)[:int(t.shape[0])]
 
+    def _rot6(self, e):
+        r = e[:, [0, 1, 3, 4, 6, 7]] * self.pf
+        if (getattr(self, "geom", None) or {}).get("is_2d"):
+            r = r.copy()
+            r[:, 4:6] = 0.0
+        return r
+
     def _project(self, eul, pad_och=False):
         """Euler matrices [O, 9] -> per chunk the projections B [O, K] and B^2, fp32 on the chip."""
         out = []
@@ -432,7 +512,7 @@ class Resident:
             e = eul[o0:o0 + OCH]
             Op = OCH if (pad_och and len(eul) > OCH and len(e) >= OCH // 2) else (-(-len(e) // OBLK) * OBLK)
             rot = np.zeros((Op, 8), np.float32)
-            rot[:len(e), :6] = e[:, [0, 1, 3, 4, 6, 7]] * self.pf
+            rot[:len(e), :6] = self._rot6(e)
             rot[len(e):] = rot[0]               # pad with a real orientation, so the maxima are the set's own
             t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
             pr = proj_rot(self.tab, self.pix, t_rot, self.geom)
@@ -1365,7 +1445,7 @@ class Resident:
                 ids = sel[p0:p0 + qmax]
                 oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
                 rot = np.zeros((len(oi), 8), np.float32)
-                rot[:, :6] = eul[oi][:, [0, 1, 3, 4, 6, 7]] * self.pf
+                rot[:, :6] = self._rot6(eul[oi])
                 rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
                 if not chip:
                     img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
@@ -1531,7 +1611,7 @@ class Resident:
                     ids = sel[p0:p0 + qmax]
                     oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
                     rot = np.zeros((len(oi), 8), np.float32)
-                    rot[:, :6] = eul[oi][:, [0, 1, 3, 4, 6, 7]] * self.pf
+                    rot[:, :6] = self._rot6(eul[oi])
                     rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
                     flat = np.zeros((len(ids), 2 * T + 1, NC * 1024), np.float32)       # per particle: g, then re, im per image
                     for j, i in enumerate(ids):
@@ -1645,7 +1725,7 @@ class Resident:
             rot = np.zeros((q, On, 8), np.float32)
             for j, i in enumerate(idx):
                 e = eul[e0[i]:e0[i + 1]]
-                rot[j, :len(e), :6] = e[:, [0, 1, 3, 4, 6, 7]] * self.pf
+                rot[j, :len(e), :6] = self._rot6(e)
                 rot[j, len(e):] = rot[j, 0]     # pad with one of its own, so the maxima are the set's
             t_rot = self._put(rot.reshape(q * On, 8), ttnn.ROW_MAJOR_LAYOUT)
             B = self._kref(proj_rot(self.tab, self.pix, t_rot, self.geom), q * On)

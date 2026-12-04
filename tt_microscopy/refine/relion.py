@@ -92,7 +92,7 @@ def _torch():
 
 def _project(t, mdl, x, y, e, mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ,
              maxR2_padded, padding_factor, inside=None):
-    """AccProjectorKernel::project3Dmodel, the 2D-data overload, PROJECTOR_NO_TEXTURES.
+    """AccProjectorKernel::project3Dmodel (mdlZ > 0) and project2Dmodel (mdlZ == 0), PROJECTOR_NO_TEXTURES.
 
     e is [C, 9], x and y are [P]. Returns ref_real, ref_imag as [C, P]. inside: the radius test [C, P] decided
     elsewhere (a float64 reference keeps RELION's float32 decision, which is a rule, not a rounding).
@@ -100,6 +100,27 @@ def _project(t, mdl, x, y, e, mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ,
     pf = padding_factor
     xp = (e[:, 0:1] * x + e[:, 1:2] * y) * pf
     yp = (e[:, 3:4] * x + e[:, 4:5] * y) * pf
+    if mdlZ == 0:
+        if inside is None:
+            inside = (xp * xp + yp * yp).trunc().to(t.int64) <= maxR2_padded
+        invers = xp < 0
+        xp = t.where(invers, -xp, xp)
+        yp = t.where(invers, -yp, yp)
+        x0 = xp.floor()
+        fx = xp - x0
+        y0 = yp.floor()
+        fy = yp - y0
+        base = (y0.to(t.int64) - mdlInitY) * mdlX + x0.to(t.int64)
+        nvox = mdlX * mdlY
+        base = base.clamp(0, max(0, nvox - mdlX - 2))
+        c = [mdl.index_select(0, (base + o).reshape(-1)).reshape(base.shape + (2,)) for o in (0, 1, mdlX, mdlX + 1)]
+        dx0 = c[0] + (c[1] - c[0]) * fx.unsqueeze(-1)
+        dx1 = c[2] + (c[3] - c[2]) * fx.unsqueeze(-1)
+        ref = dx0 + (dx1 - dx0) * fy.unsqueeze(-1)
+        ref_r = ref[..., 0]
+        ref_i = t.where(invers, -ref[..., 1], ref[..., 1])
+        zero = t.zeros((), dtype=ref_r.dtype)
+        return t.where(inside, ref_r, zero), t.where(inside, ref_i, zero)
     zp = (e[:, 6:7] * x + e[:, 7:8] * y) * pf
 
     # RELION truncates the radius test to int, so 4.9 becomes 4. trunc, not round and not floor.
@@ -181,7 +202,8 @@ class _Server:
         self.lock = threading.Lock()
         self.shm = None
         self.lhs_key = None                 # key of the lhs this server's chip holds
-        self.model_key = None               # key of the model volume it holds (resident diff2)
+        self.model_key = None               # most recently used model key (resident diff2)
+        self.held_models = set()            # model keys currently cached on this chip
         self.c = {"calls": 0, "bytes": 0, "rt_s": 0.0, "copy_s": 0.0}   # echoed into the server's exit line
         # staged hand-over (TT_RELION_STAGE): two requests may be with the server at once, each in a segment of its own
         self.segs, self.busy, self.drop = {}, [False, False], []
@@ -293,7 +315,10 @@ class _Server:
         k, held = None, True
         self.lock.acquire()
         try:
-            send = model[0] != self.model_key
+            held = getattr(self, "held_models", None)
+            if held is None:
+                held = self.held_models = ({self.model_key} if self.model_key is not None else set())
+            send = model[0] not in held
             if _STAGE:
                 if send:
                     # Keep large one-time model uploads on slot 0 so slot 1 never grows to hold a 1.4 GB volume.
@@ -344,6 +369,7 @@ class _Server:
             self.p.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
             self.p.stdin.flush()
             self.model_key = model[0]
+            self.held_models.add(model[0])
             self.t_sent = t1
             _staged()
             if k is not None:
@@ -358,6 +384,11 @@ class _Server:
                 with self.turn:
                     self.got += 1
                     self.turn.notify_all()
+            if ans[:1] == ["miss"]:
+                self.held_models.discard(model[0])
+                if self.model_key == model[0]:
+                    self.model_key = None
+                raise _ModelMiss
             if ans[:1] == ["no"]:
                 raise _NotHeld
             if ans[:1] != ["ok"]:
@@ -487,6 +518,10 @@ class _Server:
         with self.lock:
             mem = self._alone({"op": "splat_read", "dims": [*shape, *init]}, 8 * 3 * int(np.prod(shape)), lambda mem: None)
             return np.ndarray((*shape, 3), np.float64, mem).copy()
+
+
+class _ModelMiss(Exception):
+    """The chip evicted this model from its LRU cache; caller retries with model_sent=True."""
 
 
 class _NotHeld(Exception):
@@ -811,7 +846,8 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
     shell carries weight (the shell rows would not add up to d2)."""
     import hashlib
     mdlX, mdlY, mdlZ = geom[:3]
-    model = [hashlib.sha256(repr(_model_key(mdl_mv)).encode()).hexdigest(), *geom, mdlX * mdlY * mdlZ]
+    nvox = mdlX * mdlY * (mdlZ if mdlZ > 0 else 1)
+    model = [hashlib.sha256(repr(_model_key(mdl_mv, geom)).encode()).hexdigest(), *geom, nvox]
     f32 = lambda a: np.asarray(a, np.float32)  # noqa: E731
     keep = _support(x, y, corr)
     if keep is not None:
@@ -830,13 +866,16 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
     try:
         if getattr(s, "guest", False):
             try:
-                if s.model_key != model[0]:
+                if model[0] not in s.held_models:
                     raise _NotHeld
                 return wrap(s.d2(*args))
             except _NotHeld:        # the model changed since the chip was picked: one of the rank's own
                 _done(s)
                 s = _server(own=True)
-        return wrap(s.d2(*args))
+        try:
+            return wrap(s.d2(*args))
+        except _ModelMiss:
+            return wrap(s.d2(*args))
     finally:
         _done(s)
 
@@ -922,15 +961,25 @@ def _dense_diff2(t, mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv,
     return acc
 
 
-def _model_key(mdl_mv):
-    """Cheap identity for the model buffer, for the device path's upload cache.
+def _model_key(mdl_mv, geom=None):
+    """Cheap, collision-resistant identity for the model buffer (multi-class & low-pass safe).
 
-    The model is 31.68 MB and byte-identical across every call in a process, so a per-call sha256
-    (~50 ms) would cost more than the kernel it feeds. 1024 evenly spaced samples plus the length
-    take ~10 us and a miss only costs a re-upload.
+    Samples 512 evenly spaced floats across the whole buffer PLUS 512 contiguous floats starting at
+    the Fourier DC origin (where low-pass filtered InitialModel/Class3D/Class2D references concentrate
+    their energy). Takes ~10 us and distinguishes classes even under --ini_high 60.
     """
     a = np.frombuffer(mdl_mv, dtype=np.float32)
-    return (len(a), a[::max(1, len(a) // 1024)][:1024].tobytes())
+    n = len(a)
+    stride = max(1, n // 512)
+    if geom is not None and len(geom) >= 5:
+        mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ = geom[:5]
+        idx0 = 2 * ((((-mdlInitZ) * mdlY if mdlZ > 0 else 0) - mdlInitY) * mdlX)
+        c0 = max(0, min(idx0, max(0, n - 512)))
+        ztag = mdlZ
+    else:
+        c0 = max(0, (n // 2) - 256)
+        ztag = -1
+    return (n, ztag, a[::stride][:512].tobytes(), a[c0:c0 + 512].tobytes())
 
 
 def _marshal(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, orientation_num):
@@ -1727,7 +1776,7 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
     "rows" float64 [O, T + 1, S], the same sums by shell (None when its batch could not have them)."""
     _stand_back()
     eul, lo, eh = _orient(eul_mv, orientation_num, None if prior is None else prior[0])
-    key = (_model_key(mdl_mv), geom, None if prior is None else float(prior[2]), shells is not None)
+    key = (_model_key(mdl_mv, geom), geom, None if prior is None else float(prior[2]), shells is not None)
     lt = None if prior is None else np.array(prior[1], np.float32)
     item = {"eul": eul, "eh": eh, "lo": lo, "lt": lt,
             "tx": np.frombuffer(tx_mv, dtype=np.float32).copy(),

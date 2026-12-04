@@ -583,10 +583,15 @@ namespace
 	void submit(Item &it, const float *mdl, int mdlX, int mdlY, int mdlZ, int mdlInitY, int mdlInitZ,
 	            int maxR, int maxR2_padded, float pf, int imgX, int imgY, long image_size)
 	{
-		const long nvox = (long)mdlX * mdlY * mdlZ, len = nvox * 2, step = std::max<long>(1, len / 1024);
+		const long z_eff = mdlZ > 0 ? (long)mdlZ : 1L;
+		const long nvox = (long)mdlX * (long)mdlY * z_eff, len = nvox * 2;
+		const long step = std::max<long>(1, len / 512);
 		float sample[1024];
 		long ns = 0;
-		for (long i = 0; i < len && ns < 1024; i += step) sample[ns++] = mdl[i];
+		for (long i = 0; i < len && ns < 512; i += step) sample[ns++] = mdl[i];
+		const long idx0 = 2L * (((mdlZ > 0 ? (long)(-mdlInitZ) * (long)mdlY : 0L) - (long)mdlInitY) * (long)mdlX);
+		const long c0 = std::max<long>(0, std::min<long>(idx0, std::max<long>(0, len - 512)));
+		for (long i = c0; i < len && ns < 1024; i++) sample[ns++] = mdl[i];
 		const int geom[9] = {mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded, imgX, imgY};
 		it.eh = hashFloats(it.eul, it.on * 9, 0);
 		if (it.kind == 1) it.eh = hashFloats(it.lo, it.on, it.eh);
@@ -602,7 +607,7 @@ namespace
 		if (g == nullptr)
 		{
 			for (size_t i = Q.groups.size(); i-- > 0;)      // an iteration's groups go when the next one's come
-				if (Q.groups[i]->q.empty() && !Q.groups[i]->led && !Q.groups[i]->running && Q.groups.size() > 8)
+				if (Q.groups[i]->q.empty() && !Q.groups[i]->led && !Q.groups[i]->running && Q.groups.size() > 256)
 					Q.groups.erase(Q.groups.begin() + (long)i);
 			Q.groups.emplace_back(new Group);
 			g = Q.groups.back().get();
@@ -652,7 +657,7 @@ bool diff2Coarse(
 
 	PyGILState_STATE gil = PyGILState_Ensure();
 
-	const long nvox = (long)mdlX * (long)mdlY * (long)mdlZ;
+	const long nvox = (long)mdlX * (long)mdlY * (mdlZ > 0 ? (long)mdlZ : 1L);
 	const Py_ssize_t f = (Py_ssize_t)sizeof(float);
 
 	PyObject *a_mdl  = PyMemoryView_FromMemory((char*)mdlComplex, nvox * 2 * f, PyBUF_READ);
@@ -732,7 +737,7 @@ long diff2CoarseCand(
 
 	PyGILState_STATE gil = PyGILState_Ensure();
 
-	const long nvox = (long)mdlX * (long)mdlY * (long)mdlZ;
+	const long nvox = (long)mdlX * (long)mdlY * (mdlZ > 0 ? (long)mdlZ : 1L);
 	const Py_ssize_t f = (Py_ssize_t)sizeof(float);
 
 	PyObject *a_mdl  = PyMemoryView_FromMemory((char*)mdlComplex, nvox * 2 * f, PyBUF_READ);
@@ -855,7 +860,7 @@ bool diff2Fine(
 
 	PyGILState_STATE gil = PyGILState_Ensure();
 
-	const long nvox = (long)mdlX * (long)mdlY * (long)mdlZ;
+	const long nvox = (long)mdlX * (long)mdlY * (mdlZ > 0 ? (long)mdlZ : 1L);
 	const Py_ssize_t f = (Py_ssize_t)sizeof(float);
 	const Py_ssize_t u = (Py_ssize_t)sizeof(unsigned long);
 
@@ -1212,7 +1217,7 @@ bool wavgShells(
 		fn.store(f_wavg, std::memory_order_release);
 	}
 
-	const long nvox = (long)mdlX * (long)mdlY * (long)mdlZ;
+	const long nvox = (long)mdlX * (long)mdlY * (mdlZ > 0 ? (long)mdlZ : 1L);
 	const Py_ssize_t f = (Py_ssize_t)sizeof(float);
 	PyObject *a[12] = {
 		PyMemoryView_FromMemory((char*)mdlComplex, nvox * 2 * f, PyBUF_READ),
