@@ -103,4 +103,4 @@ cp "$HERE"/src_acc_tt/* src/acc/tt/
 cd build
 "$CMAKE" .. -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DALTCPU=ON -DCUDA=OFF \
   -DTT=ON -DGUI=OFF -DFETCH_WEIGHTS=OFF ${CXXFLAGS_EXTRA:+"-DCMAKE_CXX_FLAGS=$CXXFLAGS_EXTRA"}
-make -j"${JOBS:-$(( $(nproc) / 4 ))}" refine_mpi
+make -j"${JOBS:-$(( $(nproc) / 4 ))}" refine refine_mpi

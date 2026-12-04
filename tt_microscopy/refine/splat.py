@@ -186,7 +186,7 @@ class Chip:
 
     def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024, procs=1):
         import ttnn
-        from tt_bio import core_split
+        from tt_microscopy.primitives import core_split
 
         from ..primitives.kdir import kernel_dir
         self.ttnn, self.dev, self.r, self.pf, self.C, self.S, self.O, self.I = ttnn, dev, r, pf, C, C + 1, planes, images

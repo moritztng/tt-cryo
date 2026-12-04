@@ -116,7 +116,7 @@ index c29c2401..915b6274 100644
  #ifdef _SYCL_ENABLED
  #include "src/acc/sycl/sycl_virtual_dev.h"
  using deviceStream_t = virtualSYCL*;
-@@ -1009,6 +1017,234 @@ void getFourierTransformsAndCtfs(long int part_id,
+@@ -1009,6 +1017,238 @@ void getFourierTransformsAndCtfs(long int part_id,
  	GATHERGPUTIMINGS(accMLO->timer);
  }
  
@@ -243,14 +243,18 @@ index c29c2401..915b6274 100644
 +			}
 +		}
 +
++		bool any_fin_lo = false;
++		for (size_t i = 0; i < lo.size(); i++)
++			if (std::isfinite(lo[i])) { any_fin_lo = true; break; }
++		if (!any_fin_lo)
++			continue;
++
 +		AccProjectorKernel projKernel = AccProjectorKernel::makeKernel(
 +				accMLO->bundle->projectors[iclass],
 +				op.local_Minvsigma2.xdim,
 +				op.local_Minvsigma2.ydim,
 +				op.local_Minvsigma2.zdim,
 +				op.local_Minvsigma2.xdim-1);
-+		if (projKernel.mdlZ == 0)
-+			return false;
 +
 +		double best = 0.;
 +		long n = TTBridge::diff2CoarseCand(
