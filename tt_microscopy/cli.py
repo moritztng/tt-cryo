@@ -485,23 +485,26 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
     mod_name, desc = _NEURAL_STAGE_BACKENDS[stage]
     backend_available = _has_package(mod_name)
 
+    in_path = getattr(args, "input", None) or getattr(args, "star_file", None)
     payload: dict[str, Any] = {
         "status": "dry-run" if args.dry_run else ("ok" if backend_available else "error"),
         "stage": stage,
         "description": desc,
         "backend_module": mod_name,
         "backend_available": backend_available,
-        "input": args.input,
-        "out": args.out,
+        "input": in_path,
+        "out": getattr(args, "out", None),
         "chip": args.chip,
     }
+    if hasattr(args, "backend"):
+        payload["backend"] = args.backend
 
     if args.dry_run:
         lines = [
             f"tt-microscopy {stage} (dry-run)",
             f"  backend: {mod_name} ({'ready' if backend_available else 'not yet installed'})",
-            f"  input:   {args.input}",
-            f"  out:     {args.out}",
+            f"  input:   {in_path}",
+            f"  out:     {getattr(args, 'out', None)}",
         ]
         _emit(payload, args.json, lines)
         return 0
@@ -650,8 +653,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     for stage_name, (_, desc) in _NEURAL_STAGE_BACKENDS.items():
         p_nn = sub.add_parser(stage_name, help=f"{desc} on Tenstorrent Blackhole.")
-        p_nn.add_argument("--i", dest="input", required=True, help="Input STAR or MRC path.")
-        p_nn.add_argument("--o", dest="out", required=True, help="Output file or directory.")
+        if stage_name == "blush":
+            p_nn.add_argument("star_file", nargs="?", default=None, help="Optional RELION external_reconstruct.star file.")
+            p_nn.add_argument("--i", "--in-map", dest="input", help="Input 3D MRC map or RELION STAR file.")
+            p_nn.add_argument("--o", "--out-map", dest="out", help="Output denoised 3D MRC map.")
+            p_nn.add_argument("--backend", choices=["ttnn", "torch"], default="ttnn", help="Execution backend (default: ttnn).")
+            p_nn.add_argument("--model-name", default="v1.0", help="Blush checkpoint name or path (default: v1.0).")
+            p_nn.add_argument("--strides", type=int, default=20, help="Sliding-window stride in voxels (default: 20).")
+            p_nn.add_argument("--voxel-size", type=float, default=None, help="Override input voxel size in Angstroms.")
+            p_nn.add_argument("--resample", action="store_true", help="Fourier-resample standalone MRC to model 1.5 A voxel size.")
+        else:
+            p_nn.add_argument("--i", dest="input", required=True, help="Input STAR or MRC path.")
+            p_nn.add_argument("--o", dest="out", required=True, help="Output file or directory.")
         p_nn.add_argument("--chip", type=int, default=0, help="Tenstorrent device index (default: 0).")
         p_nn.add_argument("--dry-run", action="store_true", help="Print plan without executing.")
         p_nn.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")

@@ -1,0 +1,1417 @@
+"""RELION-5 Blush 3D U-Net map regularization on Tenstorrent Blackhole.
+
+Ports the MIT-licensed ``3dem/relion-blush`` 3D U-Net denoiser (Kimanius et al.,
+Nature Methods 2024) to ``ttnn`` using ``ttnn.experimental.conv3d`` with
+tile-safe 32-channel alignment, on-device InstanceNorm3d + SiLU, on-device
+MaxPool3d, and exact separable trilinear upsampling.
+
+Supports:
+  - Standalone 3D MRC volume denoising (``tt-microscopy blush --in-map ... --out-map ...``)
+  - Drop-in RELION-5 external regularization hook
+    (``RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE="tt-microscopy blush"``)
+  - Arbitrary 3D box sizes including non-32-aligned dimensions via symmetric
+    padding, cosine-weighted overlap-add tiling, and exact slicing back.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass
+import gzip
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+from typing import Any
+import urllib.request
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from tt_microscopy.io.mrc import read_mrc, write_mrc
+from tt_microscopy.io.star import read_star
+from tt_microscopy.primitives.device import aiclk, open_device
+
+BLUSH_BLOCK_SIZE = 64
+BLUSH_DEPTH = 5
+BLUSH_WIDTH = 16
+BLUSH_VOXEL_SIZE = 1.5
+CHANNEL_ALIGN = 32
+
+BLUSH_MODELS: dict[str, dict[str, str]] = {
+    "v1.0": {
+        "url": "https://zenodo.org/records/10072731/files/blush_v1.0.ckpt.gz",
+        "sha256": "6e42a7d80231418bb77170619eeedf67b59be84078972a25a39fc3b82cd9c34e",
+    },
+    "amy-v1.0": {
+        "url": "https://zenodo.org/records/17938327/files/blush_amy-v1.0.ckpt.gz",
+        "sha256": "bcae2807f1f3dd778c64bcb88ca9efa49eb72f024488e505e36edadc76791cb5",
+    },
+    "amy-v1.0-lsd": {
+        "url": "https://zenodo.org/records/17938327/files/blush_amy-v1.0-lsd.ckpt.gz",
+        "sha256": "af0c9282af1debba00556edcd6b84fd2d7653030750239c8d0a36175993b49ed",
+    },
+}
+
+
+def default_cache_dir() -> Path:
+    """Return the default cache directory for Blush weights."""
+    env = os.environ.get("TT_MICROSCOPY_CACHE_DIR")
+    if env:
+        return Path(env) / "weights" / "blush"
+    return Path.home() / ".cache" / "tt-microscopy" / "weights" / "blush"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_blush_weights(
+    model_name: str = "v1.0",
+    cache_dir: str | Path | None = None,
+    verbose: bool = False,
+) -> Path:
+    """Resolve a Blush checkpoint path, downloading and verifying SHA256 if needed."""
+    candidate = Path(model_name)
+    if candidate.is_file():
+        return candidate
+
+    if model_name not in BLUSH_MODELS:
+        known = ", ".join(sorted(BLUSH_MODELS))
+        raise ValueError(f"Unknown Blush model '{model_name}'. Known models: {known} (or pass a .ckpt path).")
+
+    dest_dir = Path(cache_dir) if cache_dir is not None else default_cache_dir()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = dest_dir / f"{model_name}.ckpt"
+    if ckpt_path.is_file() and ckpt_path.stat().st_size > 0:
+        return ckpt_path
+
+    meta = BLUSH_MODELS[model_name]
+    gz_path = dest_dir / f"{model_name}.ckpt.gz.part"
+    if verbose:
+        print(f"Downloading Blush weights '{model_name}' from {meta['url']} ...", file=sys.stderr)
+    urllib.request.urlretrieve(meta["url"], gz_path)
+    digest = _sha256_file(gz_path)
+    if digest != meta["sha256"]:
+        gz_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"SHA256 mismatch for Blush '{model_name}': expected {meta['sha256']}, got {digest}"
+        )
+
+    tmp_ckpt = dest_dir / f"{model_name}.ckpt.part"
+    with gzip.open(gz_path, "rb") as fin, tmp_ckpt.open("wb") as fout:
+        shutil.copyfileobj(fin, fout)
+    gz_path.unlink(missing_ok=True)
+    tmp_ckpt.replace(ckpt_path)
+    return ckpt_path
+
+
+# ---------------------------------------------------------------------------
+# Pure-PyTorch reference Blush 3D U-Net (matches 3dem/relion-blush v1.0)
+# ---------------------------------------------------------------------------
+
+
+class _DoubleConv(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, mid_channels: int | None = None) -> None:
+        super().__init__()
+        if mid_channels is None:
+            mid_channels = out_channels
+        self.double_conv = nn.Sequential(
+            OrderedDict(
+                [
+                    ("conv1", nn.Conv3d(in_channels, mid_channels, kernel_size=3, padding=1)),
+                    ("norm1", nn.InstanceNorm3d(mid_channels, affine=True)),
+                    ("act1", nn.SiLU(inplace=True)),
+                    ("conv2", nn.Conv3d(mid_channels, out_channels, kernel_size=3, padding=1)),
+                    ("norm2", nn.InstanceNorm3d(out_channels, affine=True)),
+                    ("act2", nn.SiLU(inplace=True)),
+                ]
+            )
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.double_conv(x)
+
+
+class _Up(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.up = nn.Upsample(scale_factor=2, mode="trilinear", align_corners=True)
+        self.conv = _DoubleConv(in_channels, out_channels, mid_channels=in_channels // 2)
+
+    def forward(self, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
+        x1 = self.up(x1)
+        x = torch.cat([x2, x1], dim=1)
+        return self.conv(x)
+
+
+class BlushUNetTorch(nn.Module):
+    """Exact static PyTorch implementation of RELION-5 Blush 3D U-Net (MIT)."""
+
+    def __init__(
+        self,
+        in_channels: int = 2,
+        out_channels: int = 2,
+        depth: int = BLUSH_DEPTH,
+        width: int = BLUSH_WIDTH,
+    ) -> None:
+        super().__init__()
+        self.depth = depth
+        self.width = width
+        self.block_size = BLUSH_BLOCK_SIZE
+        self.voxel_size = BLUSH_VOXEL_SIZE
+        self.no_mask = False
+
+        factor = 2
+        self.inc = _DoubleConv(in_channels, width)
+        self.down_pool = nn.MaxPool3d(2)
+
+        down: list[nn.Module] = []
+        for i in range(depth - 1):
+            n = 2**i
+            down.append(_DoubleConv(width * n, width * n * 2))
+        down.append(_DoubleConv(width * 2 ** (depth - 1), width * (2**depth) // factor))
+        self.down = nn.ModuleList(down)
+
+        up: list[nn.Module] = []
+        for i in range(depth - 1):
+            n = 2 ** (depth - 1 - i)
+            up.append(_Up(width * n * 2, width * n // factor))
+        up.append(_Up(width * 2, width))
+        self.up = nn.ModuleList(up)
+
+        self.outc = nn.Conv3d(width, out_channels, kernel_size=1)
+
+    def forward(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        std = torch.std(grid, (-1, -2, -3), keepdim=True)
+        mean = torch.mean(grid, (-1, -2, -3), keepdim=True)
+        grid_standard = (grid - mean) / (std + 1e-12)
+        x = torch.cat([grid_standard.unsqueeze(1), local_std.unsqueeze(1)], dim=1)
+
+        h = self.inc(x)
+        skips: list[torch.Tensor] = []
+        for i in range(self.depth):
+            skips.append(h)
+            h = self.down_pool(h)
+            h = self.down[i](h)
+
+        for i, skip in enumerate(reversed(skips)):
+            h = self.up[i](h, skip)
+
+        h = self.outc(h)
+        output = (grid_standard - h[:, 0]) * (std + 1e-12) + mean
+        mask_logit = h[:, 1]
+        return output, mask_logit
+
+
+def load_blush_torch_model(
+    model_name: str = "v1.0",
+    cache_dir: str | Path | None = None,
+    device: str = "cpu",
+    verbose: bool = False,
+) -> tuple[BlushUNetTorch, Path]:
+    """Load official Blush weights into ``BlushUNetTorch`` without executing checkpoint code."""
+    ckpt_path = ensure_blush_weights(model_name, cache_dir=cache_dir, verbose=verbose)
+    checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model = BlushUNetTorch().eval()
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.voxel_size = float(checkpoint.get("voxel_size", BLUSH_VOXEL_SIZE))
+    model.block_size = int(checkpoint.get("block_size", BLUSH_BLOCK_SIZE))
+    model.no_mask = bool(checkpoint.get("no_mask", False))
+    model.to(device)
+    return model, ckpt_path
+
+
+# ---------------------------------------------------------------------------
+# Tenstorrent Blackhole ttnn backend for Blush 3D U-Net
+# ---------------------------------------------------------------------------
+
+
+def align_channels(c: int, multiple: int = CHANNEL_ALIGN) -> int:
+    """Round channel count up to a tile-safe multiple of 32."""
+    return ((int(c) + multiple - 1) // multiple) * multiple
+
+
+def _trilinear_1d_matrix(length: int) -> torch.Tensor:
+    """Build exact 1D linear upsampling matrix (2*L, L) for scale_factor=2, align_corners=True."""
+    out_len = 2 * length
+    mat = torch.zeros((out_len, length), dtype=torch.float32)
+    denom = float(out_len - 1)
+    for j in range(out_len):
+        pos = j * (length - 1) / denom
+        i0 = int(math.floor(pos))
+        i1 = min(i0 + 1, length - 1)
+        w1 = pos - i0
+        w0 = 1.0 - w1
+        mat[j, i0] += w0
+        mat[j, i1] += w1
+    return mat
+
+
+def _conv3d_block_dims(c_in_pad: int, c_out_pad: int, d: int, h: int, w: int) -> tuple[int, int, int, int, int]:
+    """Choose L1-safe Conv3dConfig blocking for Blackhole."""
+    c_in_blk = min(c_in_pad, 32 if (h >= 16 and c_in_pad >= 64) else 64)
+    c_out_blk = min(c_out_pad, 64)
+    t_blk = 1
+    h_blk = min(h, 8 if c_in_pad >= 64 else 16)
+    w_blk = min(w, 16)
+    return t_blk, h_blk, w_blk, c_in_blk, c_out_blk
+
+
+@dataclass
+class _TTConvNormAct:
+    in_ch: int
+    out_ch: int
+    in_pad: int
+    out_pad: int
+    spatial: int
+    c_in_blk: int
+    c_out_blk: int
+    h_blk: int
+    w_blk: int
+    weight: Any
+    bias: Any
+    gamma: Any
+    beta: Any
+
+
+class BlushUNetTTNN:
+    """Tenstorrent Blackhole (ttnn) implementation of RELION-5 Blush 3D U-Net."""
+
+    def __init__(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        device: Any,
+        block_size: int = BLUSH_BLOCK_SIZE,
+        voxel_size: float = BLUSH_VOXEL_SIZE,
+        depth: int = BLUSH_DEPTH,
+        width: int = BLUSH_WIDTH,
+    ) -> None:
+        import ttnn
+
+        self.ttnn = ttnn
+        self.device = device
+        self.block_size = int(block_size)
+        self.voxel_size = float(voxel_size)
+        self.depth = int(depth)
+        self.width = int(width)
+        self.grid = device.compute_with_storage_grid_size()
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+
+        self._allocations: list[Any] = []
+
+        # Precompute transposed 1D trilinear align_corners=True matrices (L, 2*L) for right-broadcast matmul
+        self._up_mats_t: dict[int, Any] = {}
+        spatial = self.block_size
+        for _ in range(self.depth):
+            spatial //= 2
+            mat_t = _trilinear_1d_matrix(spatial).T.reshape(1, 1, spatial, 2 * spatial).contiguous()
+            t_mat = ttnn.from_torch(mat_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+            self._up_mats_t[spatial] = t_mat
+            self._allocations.append(t_mat)
+
+        # Precompute valid-row masks for any spatial volume N_vox = s^3 not divisible by 32 (e.g. 2^3 = 8)
+        self._vox_masks: dict[int, Any] = {}
+        s = self.block_size
+        for _ in range(self.depth + 1):
+            nvox = s * s * s
+            if nvox % 32 != 0:
+                m = torch.ones((1, 1, nvox, 1), dtype=torch.float32)
+                t_m = ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+                self._vox_masks[nvox] = t_m
+                self._allocations.append(t_m)
+            s //= 2
+
+        # Upload all DoubleConv blocks
+        self.inc = self._load_double_conv(state_dict, "inc.double_conv", self.block_size)
+        self.down: list[tuple[_TTConvNormAct, _TTConvNormAct]] = []
+        s = self.block_size
+        for i in range(self.depth):
+            s //= 2
+            self.down.append(self._load_double_conv(state_dict, f"down.{i}.double_conv", s))
+
+        self.up: list[tuple[_TTConvNormAct, _TTConvNormAct]] = []
+        for i in range(self.depth):
+            s *= 2
+            self.up.append(self._load_double_conv(state_dict, f"up.{i}.conv.double_conv", s))
+
+        # Upload outc (1x1x1 conv: 16 -> 2) as padded (32, 32) linear weights in TILE_LAYOUT
+        w_out = state_dict["outc.weight"].detach().float().reshape(2, self.width)  # (2, 16)
+        b_out = state_dict["outc.bias"].detach().float()  # (2,)
+        w_pad = torch.zeros((CHANNEL_ALIGN, CHANNEL_ALIGN), dtype=torch.float32)
+        w_pad[:2, : self.width] = w_out
+        b_pad = torch.zeros((1, CHANNEL_ALIGN), dtype=torch.float32)
+        b_pad[0, :2] = b_out
+        self._outc_w = ttnn.from_torch(w_pad.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        self._outc_b = ttnn.from_torch(b_pad.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        self._allocations.extend([self._outc_w, self._outc_b])
+
+    def _load_conv_norm_act(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        idx: int,
+        spatial: int,
+    ) -> _TTConvNormAct:
+        ttnn = self.ttnn
+        w = state_dict[f"{prefix}.conv{idx}.weight"].detach().float()  # (Cout, Cin, 3, 3, 3)
+        b = state_dict[f"{prefix}.conv{idx}.bias"].detach().float()  # (Cout,)
+        g = state_dict[f"{prefix}.norm{idx}.weight"].detach().float()  # (Cout,)
+        beta = state_dict[f"{prefix}.norm{idx}.bias"].detach().float()  # (Cout,)
+
+        out_ch, in_ch = int(w.shape[0]), int(w.shape[1])
+        in_pad = align_channels(in_ch)
+        out_pad = align_channels(out_ch)
+
+        if out_pad > out_ch or in_pad > in_ch:
+            w = F.pad(w, (0, 0, 0, 0, 0, 0, 0, in_pad - in_ch, 0, out_pad - out_ch))
+        if out_pad > out_ch:
+            b = F.pad(b, (0, out_pad - out_ch))
+            # Zero gamma/beta on padded channels ensures silu(0) == 0 cleanly
+            g = F.pad(g, (0, out_pad - out_ch))
+            beta = F.pad(beta, (0, out_pad - out_ch))
+
+        _, h_blk, w_blk, c_in_blk, c_out_blk = _conv3d_block_dims(in_pad, out_pad, spatial, spatial, spatial)
+        w_host = ttnn.from_torch(w.contiguous(), dtype=ttnn.bfloat16)
+        w_tt = ttnn.experimental.prepare_conv3d_weights(
+            weight_tensor=w_host,
+            C_in_block=c_in_blk,
+            alignment=CHANNEL_ALIGN,
+            device=self.device,
+        )
+        b_tt = ttnn.from_torch(
+            b.reshape(1, out_pad).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        g_tt = ttnn.from_torch(
+            g.reshape(1, 1, 1, out_pad).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        beta_tt = ttnn.from_torch(
+            beta.reshape(1, 1, 1, out_pad).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        self._allocations.extend([w_tt, b_tt, g_tt, beta_tt])
+        return _TTConvNormAct(
+            in_ch=in_ch,
+            out_ch=out_ch,
+            in_pad=in_pad,
+            out_pad=out_pad,
+            spatial=spatial,
+            c_in_blk=c_in_blk,
+            c_out_blk=c_out_blk,
+            h_blk=h_blk,
+            w_blk=w_blk,
+            weight=w_tt,
+            bias=b_tt,
+            gamma=g_tt,
+            beta=beta_tt,
+        )
+
+    def _load_double_conv(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        spatial: int,
+    ) -> tuple[_TTConvNormAct, _TTConvNormAct]:
+        return (
+            self._load_conv_norm_act(state_dict, prefix, 1, spatial),
+            self._load_conv_norm_act(state_dict, prefix, 2, spatial),
+        )
+
+    def _run_conv_norm_act(self, x: Any, layer: _TTConvNormAct) -> Any:
+        ttnn = self.ttnn
+        s = layer.spatial
+        cfg = ttnn.Conv3dConfig(
+            weights_dtype=ttnn.bfloat16,
+            output_layout=ttnn.ROW_MAJOR_LAYOUT,
+            T_out_block=1,
+            H_out_block=layer.h_blk,
+            W_out_block=layer.w_blk,
+            C_out_block=layer.c_out_blk,
+            C_in_block=layer.c_in_blk,
+            compute_with_storage_grid_size=self.grid,
+        )
+        y = ttnn.experimental.conv3d(
+            input_tensor=x,
+            weight_tensor=layer.weight,
+            bias_tensor=layer.bias,
+            config=cfg,
+            dtype=ttnn.bfloat16,
+            output_channels=layer.out_pad,
+            kernel_size=(3, 3, 3),
+            stride=(1, 1, 1),
+            padding=(1, 1, 1),
+            padding_mode="zeros",
+            groups=1,
+            compute_kernel_config=self.ckc,
+        )
+
+        # InstanceNorm3d(affine=True, eps=1e-5) + SiLU in TILE_LAYOUT
+        nvox = s * s * s
+        y_2d = ttnn.reshape(y, (1, 1, nvox, layer.out_pad))
+        y_tile = ttnn.to_layout(y_2d, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(y)
+
+        if nvox % 32 == 0:
+            mean = ttnn.mean(y_tile, dim=2, keepdim=True, compute_kernel_config=self.ckc)
+            xc = ttnn.subtract(y_tile, mean)
+            ttnn.deallocate(y_tile)
+            ttnn.deallocate(mean)
+            xc2 = ttnn.square(xc)
+            var = ttnn.mean(xc2, dim=2, keepdim=True, compute_kernel_config=self.ckc)
+            ttnn.deallocate(xc2)
+        else:
+            # Explicit masked reduction avoids reading physical TILE_LAYOUT padding rows
+            inv_n = 1.0 / float(nvox)
+            mask = self._vox_masks[nvox]
+            s_val = ttnn.sum(y_tile, dim=2, keepdim=True, compute_kernel_config=self.ckc)
+            mean = ttnn.multiply(s_val, inv_n)
+            ttnn.deallocate(s_val)
+            xc_raw = ttnn.subtract(y_tile, mean)
+            ttnn.deallocate(y_tile)
+            ttnn.deallocate(mean)
+            xc = ttnn.multiply(xc_raw, mask)
+            ttnn.deallocate(xc_raw)
+            xc2 = ttnn.square(xc)
+            v_sum = ttnn.sum(xc2, dim=2, keepdim=True, compute_kernel_config=self.ckc)
+            ttnn.deallocate(xc2)
+            var = ttnn.multiply(v_sum, inv_n)
+            ttnn.deallocate(v_sum)
+
+        var_eps = ttnn.add(var, 1e-5)
+        ttnn.deallocate(var)
+        inv_std = ttnn.rsqrt(var_eps)
+        ttnn.deallocate(var_eps)
+        normed = ttnn.multiply(xc, inv_std)
+        ttnn.deallocate(xc)
+        ttnn.deallocate(inv_std)
+        scaled = ttnn.multiply(normed, layer.gamma)
+        ttnn.deallocate(normed)
+        shifted = ttnn.add(scaled, layer.beta)
+        ttnn.deallocate(scaled)
+        act = ttnn.silu(shifted)
+        ttnn.deallocate(shifted)
+
+        act_rm = ttnn.to_layout(act, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(act)
+        out = ttnn.reshape(act_rm, (1, s, s, s, layer.out_pad))
+        return out
+
+    def _run_double_conv(self, x: Any, block: tuple[_TTConvNormAct, _TTConvNormAct], dealloc_in: bool = False) -> Any:
+        h = self._run_conv_norm_act(x, block[0])
+        if dealloc_in:
+            self.ttnn.deallocate(x)
+        out = self._run_conv_norm_act(h, block[1])
+        self.ttnn.deallocate(h)
+        return out
+
+    def _max_pool3d_2(self, x: Any, s: int, c_pad: int) -> Any:
+        ttnn = self.ttnn
+        hs = s // 2
+
+        # Pool along W
+        xw = ttnn.reshape(x, (1, s * s * hs, 2, c_pad))
+        w0 = ttnn.slice(xw, [0, 0, 0, 0], [1, s * s * hs, 1, c_pad])
+        w1 = ttnn.slice(xw, [0, 0, 1, 0], [1, s * s * hs, 2, c_pad])
+        mw = ttnn.maximum(w0, w1)
+        ttnn.deallocate(w0)
+        ttnn.deallocate(w1)
+
+        # Pool along H
+        xh = ttnn.reshape(mw, (1, s * hs, 2, hs * c_pad))
+        h0 = ttnn.slice(xh, [0, 0, 0, 0], [1, s * hs, 1, hs * c_pad])
+        h1 = ttnn.slice(xh, [0, 0, 1, 0], [1, s * hs, 2, hs * c_pad])
+        ttnn.deallocate(mw)
+        mh = ttnn.maximum(h0, h1)
+        ttnn.deallocate(h0)
+        ttnn.deallocate(h1)
+
+        # Pool along D
+        xd = ttnn.reshape(mh, (1, hs, 2, hs * hs * c_pad))
+        d0 = ttnn.slice(xd, [0, 0, 0, 0], [1, hs, 1, hs * hs * c_pad])
+        d1 = ttnn.slice(xd, [0, 0, 1, 0], [1, hs, 2, hs * hs * c_pad])
+        ttnn.deallocate(mh)
+        md = ttnn.maximum(d0, d1)
+        ttnn.deallocate(d0)
+        ttnn.deallocate(d1)
+
+        return ttnn.reshape(md, (1, hs, hs, hs, c_pad))
+
+    def _trilinear_upsample_2(self, x: Any, s: int, c_pad: int) -> Any:
+        ttnn = self.ttnn
+        s2 = s * 2
+        mat_t = self._up_mats_t[s]
+
+        # Move channel dim to front: (1, D, H, W, C) -> (1, C*D, H, W)
+        x_2d = ttnn.to_layout(ttnn.reshape(x, (1, 1, s * s * s, c_pad)), ttnn.TILE_LAYOUT)
+        x_ct = ttnn.transpose(x_2d, 2, 3)
+        ttnn.deallocate(x_2d)
+        x_ct_rm = ttnn.to_layout(x_ct, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(x_ct)
+
+        # Axis W: (1, C*D, H, W) @ (1, 1, W, 2W) -> (1, C*D, H, 2W)
+        xw = ttnn.to_layout(ttnn.reshape(x_ct_rm, (1, c_pad * s, s, s)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(x_ct_rm)
+        yw = ttnn.matmul(xw, mat_t, compute_kernel_config=self.ckc)
+        ttnn.deallocate(xw)
+
+        # Axis H: transpose -> (1, C*D, 2W, H) @ (1, 1, H, 2H) -> transpose -> (1, C*D, 2H, 2W)
+        ywt = ttnn.transpose(yw, 2, 3)
+        ttnn.deallocate(yw)
+        yh = ttnn.matmul(ywt, mat_t, compute_kernel_config=self.ckc)
+        ttnn.deallocate(ywt)
+        yht = ttnn.transpose(yh, 2, 3)
+        ttnn.deallocate(yh)
+        yht_rm = ttnn.to_layout(yht, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(yht)
+
+        # Axis D: (1, C, D, 4*H*W) -> transpose -> (1, C, 4*H*W, D) @ (1, 1, D, 2D) -> transpose -> (1, C, 2D, 4*H*W)
+        xd = ttnn.to_layout(ttnn.reshape(yht_rm, (1, c_pad, s, s2 * s2)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(yht_rm)
+        xdt = ttnn.transpose(xd, 2, 3)
+        ttnn.deallocate(xd)
+        yd = ttnn.matmul(xdt, mat_t, compute_kernel_config=self.ckc)
+        ttnn.deallocate(xdt)
+        ydt = ttnn.transpose(yd, 2, 3)
+        ttnn.deallocate(yd)
+        ydt_rm = ttnn.to_layout(ydt, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(ydt)
+
+        # Move channel dim back to last: (1, 1, C, 8*D*H*W) -> transpose -> (1, 2D, 2H, 2W, C)
+        y_c = ttnn.to_layout(ttnn.reshape(ydt_rm, (1, 1, c_pad, s2 * s2 * s2)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(ydt_rm)
+        y_last = ttnn.transpose(y_c, 2, 3)
+        ttnn.deallocate(y_c)
+        y_last_rm = ttnn.to_layout(y_last, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(y_last)
+        return ttnn.reshape(y_last_rm, (1, s2, s2, s2, c_pad))
+
+    def forward_block(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one (1, D, H, W) block through the Blush 3D U-Net on Blackhole."""
+        ttnn = self.ttnn
+        if grid.ndim == 3:
+            grid = grid.unsqueeze(0)
+            local_std = local_std.unsqueeze(0)
+        if grid.shape[0] != 1:
+            outs, masks = [], []
+            for i in range(grid.shape[0]):
+                o, m = self.forward_block(grid[i : i + 1], local_std[i : i + 1])
+                outs.append(o)
+                masks.append(m)
+            return torch.cat(outs, dim=0), torch.cat(masks, dim=0)
+
+        s = int(grid.shape[-1])
+        if tuple(grid.shape[1:]) != (self.block_size, self.block_size, self.block_size):
+            raise ValueError(
+                f"BlushUNetTTNN expects block shape ({self.block_size}, {self.block_size}, {self.block_size}), "
+                f"got {tuple(grid.shape[1:])}"
+            )
+
+        std = torch.std(grid, (-1, -2, -3), keepdim=True)
+        mean = torch.mean(grid, (-1, -2, -3), keepdim=True)
+        grid_standard = (grid - mean) / (std + 1e-12)
+
+        # Pack (1, D, H, W, 2) in bfloat16 (1 MB) and zero-pad channels to 32 on device
+        inp = torch.stack([grid_standard[0], local_std[0]], dim=-1).unsqueeze(0).to(torch.bfloat16).contiguous()
+        x_raw = ttnn.from_torch(inp, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+        x_tt = ttnn.pad(x_raw, [(0, 0), (0, 0), (0, 0), (0, 0), (0, CHANNEL_ALIGN - 2)], 0.0)
+        ttnn.deallocate(x_raw)
+
+        h = self._run_double_conv(x_tt, self.inc, dealloc_in=True)
+        skips: list[tuple[Any, int, int]] = []
+        cur_s = s
+        cur_ch = self.width
+        for i in range(self.depth):
+            skips.append((h, cur_ch, align_channels(cur_ch)))
+            pooled = self._max_pool3d_2(h, cur_s, align_channels(cur_ch))
+            cur_s //= 2
+            h = self._run_double_conv(pooled, self.down[i], dealloc_in=True)
+            cur_ch = self.down[i][1].out_ch
+
+        for i, (skip, skip_ch, skip_pad) in enumerate(reversed(skips)):
+            up_h = self._trilinear_upsample_2(h, cur_s, align_channels(cur_ch))
+            ttnn.deallocate(h)
+            cur_s *= 2
+            if skip_ch < skip_pad or cur_ch < align_channels(cur_ch):
+                skip_s = ttnn.slice(skip, [0, 0, 0, 0, 0], [1, cur_s, cur_s, cur_s, skip_ch])
+                up_s = ttnn.slice(up_h, [0, 0, 0, 0, 0], [1, cur_s, cur_s, cur_s, cur_ch])
+                ttnn.deallocate(skip)
+                ttnn.deallocate(up_h)
+                cat = ttnn.concat([skip_s, up_s], dim=-1)
+                ttnn.deallocate(skip_s)
+                ttnn.deallocate(up_s)
+            else:
+                cat = ttnn.concat([skip, up_h], dim=-1)
+                ttnn.deallocate(skip)
+                ttnn.deallocate(up_h)
+            h = self._run_double_conv(cat, self.up[i], dealloc_in=True)
+            cur_ch = self.up[i][1].out_ch
+
+        # outc: 1x1x1 linear projection (16->2, padded 32->32)
+        h_2d = ttnn.to_layout(ttnn.reshape(h, (1, 1, s * s * s, CHANNEL_ALIGN)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(h)
+        y_2d = ttnn.linear(
+            h_2d,
+            self._outc_w,
+            bias=self._outc_b,
+            transpose_b=True,
+            compute_kernel_config=self.ckc,
+        )
+        ttnn.deallocate(h_2d)
+        y_rm = ttnn.to_layout(y_2d, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(y_2d)
+        y_2ch = ttnn.slice(y_rm, [0, 0, 0, 0], [1, 1, s * s * s, 2])
+        ttnn.deallocate(y_rm)
+        y_host = ttnn.to_torch(y_2ch).float().reshape(1, s, s, s, 2)
+        ttnn.deallocate(y_2ch)
+
+        delta = y_host[:, :, :, :, 0]
+        mask_logit = y_host[:, :, :, :, 1]
+        output = (grid_standard - delta) * (std + 1e-12) + mean
+        return output, mask_logit
+
+    def __call__(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_block(grid, local_std)
+
+    def close(self) -> None:
+        for t in self._allocations:
+            try:
+                self.ttnn.deallocate(t)
+            except Exception:
+                pass
+        self._allocations.clear()
+
+
+# ---------------------------------------------------------------------------
+# Volume tiling, Fourier preprocessing, FSC, and RELION-5 external regularizer
+# ---------------------------------------------------------------------------
+
+
+def make_weight_box(size: int, margin: int = 10) -> np.ndarray:
+    """Cosine-tapered overlap-add weight box matching upstream ``relion-blush``."""
+    m = margin - 1 if margin > 0 else 1
+    s = size - m * 2
+    lin = np.linspace(-s // 2, s // 2, s)
+    z, y, x = np.meshgrid(lin, lin, lin, indexing="ij")
+    r = np.maximum(np.maximum(np.abs(x), np.abs(y)), np.abs(z))
+    r = np.cos(r / np.max(r) * np.pi / 2.0)
+    w = np.zeros((size, size, size), dtype=np.float32)
+    w[m : size - m, m : size - m, m : size - m] = r
+    return np.clip(w, 1e-6, None).astype(np.float32)
+
+
+def get_radial_mask(box_size: int, radius: float, edge_width: float = 0.0) -> torch.Tensor:
+    """Spherical soft cosine mask matching upstream ``relion-blush``."""
+    bz2 = box_size / 2.0
+    ls = torch.linspace(-bz2, bz2, box_size)
+    r = torch.stack(torch.meshgrid(ls, ls, ls, indexing="ij"), dim=-1)
+    r = torch.sqrt(torch.sum(torch.square(r), dim=-1))
+    scale = torch.ones_like(r)
+    if edge_width > 0:
+        edge_low = radius - edge_width // 2
+        edge_high = radius + edge_width // 2
+        scale[r > edge_high] = 0.0
+        band = (r >= edge_low) & (r <= edge_high)
+        scale[band] = 0.5 + 0.5 * torch.cos(math.pi * (r[band] - edge_low) / edge_width)
+    else:
+        scale[r > radius] = 0.0
+    return scale
+
+
+def get_local_std(grid: torch.Tensor, size: int = 10) -> torch.Tensor:
+    """Separable 3D Gaussian local standard deviation feature map."""
+    g = grid.unsqueeze(0).unsqueeze(0).float().clone()
+    g2 = torch.square(g)
+    ls = torch.linspace(-1.5, 1.5, 2 * size + 1, dtype=torch.float32)
+    kernel = torch.exp(-torch.square(ls))
+    kernel = kernel / kernel.sum()
+    k = kernel[None, None, :, None, None]
+    for _ in range(3):
+        g = g.permute(0, 1, 4, 2, 3)
+        g = F.conv3d(g, k, padding="same")
+        g2 = g2.permute(0, 1, 4, 2, 3)
+        g2 = F.conv3d(g2, k, padding="same")
+    std = torch.sqrt(torch.clamp(g2 - g * g, min=0.0)).squeeze(0).squeeze(0)
+    mean_std = torch.mean(std)
+    if mean_std > 0:
+        std = std / mean_std
+    return std
+
+
+def scanning_block_coords(shape: tuple[int, int, int], block_size: int, strides: int) -> list[tuple[int, int, int]]:
+    """Generate sliding-window block start coordinates covering a 3D volume."""
+    ranges: list[list[int]] = []
+    for span in shape:
+        if span <= block_size:
+            ranges.append([0])
+        else:
+            r = list(range(0, span - block_size, strides))
+            if not r or r[-1] < span - block_size:
+                r.append(span - block_size)
+            ranges.append(r)
+    coords: list[tuple[int, int, int]] = []
+    for z in ranges[0]:
+        for y in ranges[1]:
+            for x in ranges[2]:
+                coords.append((z, y, x))
+    return coords
+
+
+def pad_volume_for_blocks(
+    volume: torch.Tensor,
+    block_size: int,
+    strides: int,
+    input_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, tuple[int, int, int] | None, tuple[int, int, int]]:
+    """Symmetrically zero-pad any axis <= block_size so sliding windows fit cleanly.
+
+    Works for arbitrary cubic or non-cubic shapes, including odd and non-32-aligned sizes.
+    """
+    orig_shape = (int(volume.shape[0]), int(volume.shape[1]), int(volume.shape[2]))
+    if all(s > block_size for s in orig_shape):
+        return volume, input_mask, None, orig_shape
+
+    target = tuple(max(s, block_size + strides) for s in orig_shape)
+    pad_off = tuple((t - s) // 2 for s, t in zip(orig_shape, target))
+    padded = torch.zeros(target, dtype=volume.dtype, device=volume.device)
+    padded[
+        pad_off[0] : pad_off[0] + orig_shape[0],
+        pad_off[1] : pad_off[1] + orig_shape[1],
+        pad_off[2] : pad_off[2] + orig_shape[2],
+    ] = volume
+
+    padded_mask: torch.Tensor | None = None
+    if input_mask is not None:
+        padded_mask = torch.zeros(target, dtype=input_mask.dtype, device=input_mask.device)
+        padded_mask[
+            pad_off[0] : pad_off[0] + orig_shape[0],
+            pad_off[1] : pad_off[1] + orig_shape[1],
+            pad_off[2] : pad_off[2] + orig_shape[2],
+        ] = input_mask
+
+    return padded, padded_mask, pad_off, orig_shape
+
+
+def slice_volume_from_pad(
+    tensor: torch.Tensor,
+    pad_offset: tuple[int, int, int] | None,
+    orig_shape: tuple[int, int, int],
+) -> torch.Tensor:
+    """Slice a padded 3D volume back to its exact original shape."""
+    if pad_offset is None:
+        return tensor
+    z0, y0, x0 = pad_offset
+    dz, dy, dx = orig_shape
+    return tensor[z0 : z0 + dz, y0 : y0 + dy, x0 : x0 + dx]
+
+
+def fft3(grid: np.ndarray) -> np.ndarray:
+    return np.fft.rfftn(np.fft.fftshift(grid)).astype(np.complex64)
+
+
+def ifft3(grid_ft: np.ndarray) -> np.ndarray:
+    return np.fft.ifftshift(np.fft.irfftn(grid_ft)).astype(np.float32)
+
+
+def get_fourier_shells(shape: tuple[int, int, int]) -> np.ndarray:
+    z, y, x = shape
+    Z, Y, X = np.meshgrid(
+        np.linspace(-z // 2, z // 2 - 1, z),
+        np.linspace(-y // 2, y // 2 - 1, y),
+        np.linspace(0, x - 1, x),
+        indexing="ij",
+    )
+    r = np.sqrt(X**2 + Y**2 + Z**2)
+    return np.fft.ifftshift(r, axes=(0, 1))
+
+
+def rescaled_boxsize_from_voxelsize(
+    box_size: int, input_voxel_size: float, target_voxel_size: float
+) -> tuple[int, float]:
+    out_sz = max(2, int(round(box_size * input_voxel_size / target_voxel_size)))
+    if out_sz % 2 != 0:
+        vs1 = input_voxel_size * box_size / (out_sz + 1)
+        vs2 = input_voxel_size * box_size / max(2, out_sz - 1)
+        out_sz = out_sz + 1 if abs(vs1 - target_voxel_size) < abs(vs2 - target_voxel_size) else max(2, out_sz - 1)
+    return out_sz, input_voxel_size * box_size / out_sz
+
+
+def rescale_fourier(box: np.ndarray, out_sz: int) -> np.ndarray:
+    if out_sz % 2 != 0:
+        raise ValueError(f"Fourier rescale target size must be even, got {out_sz}")
+    if box.shape[0] != box.shape[1] or box.shape[1] != (box.shape[2] - 1) * 2:
+        raise ValueError(f"Fourier rescale expects cubic rfftn volume, got {box.shape}")
+
+    ibox = np.fft.ifftshift(box, axes=(0, 1))
+    obox = np.zeros((out_sz, out_sz, out_sz // 2 + 1), dtype=box.dtype)
+    si = np.array(ibox.shape) // 2
+    so = np.array(obox.shape) // 2
+
+    if so[0] < si[0]:
+        obox = ibox[
+            si[0] - so[0] : si[0] + so[0],
+            si[1] - so[1] : si[1] + so[1],
+            : obox.shape[2],
+        ]
+    elif so[0] > si[0]:
+        obox[
+            so[0] - si[0] : so[0] + si[0],
+            so[1] - si[1] : so[1] + si[1],
+            : ibox.shape[2],
+        ] = ibox
+    else:
+        obox = ibox
+
+    return np.fft.ifftshift(obox, axes=(0, 1))
+
+
+def normalize_voxel_size_fourier(
+    grid_ft: np.ndarray, in_voxel_sz: float, target_voxel_size: float = BLUSH_VOXEL_SIZE
+) -> tuple[np.ndarray, float]:
+    iz = grid_ft.shape[0]
+    out_sz, out_vs = rescaled_boxsize_from_voxelsize(iz, in_voxel_sz, target_voxel_size)
+    return rescale_fourier(grid_ft, out_sz), out_vs
+
+
+def compute_fsc(vol1: np.ndarray, vol2: np.ndarray, voxel_size: float = 1.0) -> dict[str, Any]:
+    """Compute 3D Fourier Shell Correlation (FSC) curve and resolution thresholds."""
+    a = np.asarray(vol1, dtype=np.float32)
+    b = np.asarray(vol2, dtype=np.float32)
+    if a.shape != b.shape:
+        raise ValueError(f"FSC shape mismatch: {a.shape} vs {b.shape}")
+    f1 = np.fft.rfftn(a)
+    f2 = np.fft.rfftn(b)
+    r = get_fourier_shells(f1.shape)
+    shell = np.rint(r).astype(np.int32)
+    max_shell = min(a.shape) // 2
+
+    fsc_vals = np.zeros(max_shell + 1, dtype=np.float64)
+    freqs = np.arange(max_shell + 1, dtype=np.float64) / (float(min(a.shape)) * float(voxel_size))
+    for k in range(max_shell + 1):
+        m = shell == k
+        if not np.any(m):
+            fsc_vals[k] = 1.0
+            continue
+        v1 = f1[m]
+        v2 = f2[m]
+        num = np.real(np.sum(v1 * np.conj(v2)))
+        den = math.sqrt(float(np.sum(np.abs(v1) ** 2) * np.sum(np.abs(v2) ** 2)))
+        fsc_vals[k] = float(num / den) if den > 1e-30 else 1.0
+
+    def _res_at(thresh: float) -> float:
+        below = np.where(fsc_vals[1:] < thresh)[0]
+        if len(below) == 0:
+            return float(2.0 * voxel_size)
+        idx = int(below[0]) + 1
+        if idx <= 1:
+            return float(min(a.shape) * voxel_size)
+        # Linear interpolation between idx-1 and idx
+        y0, y1 = fsc_vals[idx - 1], fsc_vals[idx]
+        frac = (y0 - thresh) / (y0 - y1) if abs(y0 - y1) > 1e-12 else 0.0
+        shell_interp = (idx - 1) + frac
+        return float(min(a.shape) * voxel_size / max(shell_interp, 1e-6))
+
+    return {
+        "shells": list(range(max_shell + 1)),
+        "freqs_inv_angstrom": freqs.tolist(),
+        "fsc": fsc_vals.tolist(),
+        "min_fsc": float(np.min(fsc_vals[1:])) if max_shell >= 1 else float(fsc_vals[0]),
+        "mean_fsc": float(np.mean(fsc_vals[1:])) if max_shell >= 1 else float(fsc_vals[0]),
+        "res_0143_angstrom": _res_at(0.143),
+        "res_0500_angstrom": _res_at(0.5),
+    }
+
+
+def _gridding_correct(grid: np.ndarray, padding: float, original_size: int) -> np.ndarray:
+    size = grid.shape[-1]
+    ls = np.linspace(-(size // 2), size // 2 - 1, size, dtype=np.float32)
+    z, y, x = np.meshgrid(ls, ls, ls, indexing="ij")
+    r = np.sqrt(x**2 + y**2 + z**2) / float(original_size * padding)
+    corr = np.sinc(r) ** 2
+    return (grid / np.clip(corr, 1e-6, None)).astype(np.float32)
+
+
+def _get_crossover_grid(crossover_index: float, original_size: int, filter_edge_width: int = 3) -> np.ndarray:
+    r = get_fourier_shells((original_size, original_size, original_size // 2 + 1))
+    scale = np.zeros_like(r, dtype=np.float32)
+    half_w = filter_edge_width // 2
+    edge_low = float(np.clip(crossover_index - half_w, 0.0, original_size / 2.0 + 1.0))
+    edge_high = float(np.clip(crossover_index + half_w, 0.0, original_size / 2.0 + 1.0))
+    edge_w = edge_high - edge_low
+    scale[r < edge_low] = 1.0
+    if edge_w > 0:
+        band = (r >= edge_low) & (r <= edge_high)
+        scale[band] = 0.5 + 0.5 * np.cos(np.pi * (r[band] - edge_low) / edge_w)
+    return scale
+
+
+class BlushDenoiser:
+    """High-level Blush 3D U-Net denoiser supporting ``ttnn`` (Blackhole) and ``torch`` backends."""
+
+    def __init__(
+        self,
+        backend: str = "ttnn",
+        model_name: str = "v1.0",
+        chip: int = 0,
+        strides: int = 20,
+        cache_dir: str | Path | None = None,
+        device: Any = None,
+        torch_device: str = "cpu",
+        state_dict: dict[str, torch.Tensor] | None = None,
+        verbose: bool = False,
+    ) -> None:
+        if backend not in ("ttnn", "torch"):
+            raise ValueError(f"Unsupported Blush backend '{backend}'. Choose 'ttnn' or 'torch'.")
+        self.backend = backend
+        self.model_name = model_name
+        self.chip = int(chip)
+        self.strides = int(strides)
+        self._owns_device = False
+        self.device = device
+        self.ckpt_path: Path | None = None
+
+        if state_dict is not None:
+            torch_model = BlushUNetTorch().eval()
+            torch_model.load_state_dict(state_dict)
+            self.voxel_size = BLUSH_VOXEL_SIZE
+            self.block_size = BLUSH_BLOCK_SIZE
+        else:
+            torch_model, self.ckpt_path = load_blush_torch_model(
+                model_name=model_name,
+                cache_dir=cache_dir,
+                device=torch_device if backend == "torch" else "cpu",
+                verbose=verbose,
+            )
+            self.voxel_size = float(torch_model.voxel_size)
+            self.block_size = int(torch_model.block_size)
+
+        self.torch_device = torch.device(torch_device)
+        if backend == "torch":
+            self._model: Any = torch_model.to(self.torch_device)
+        else:
+            if self.device is None:
+                self.device = open_device(self.chip)
+                self._owns_device = True
+            self._model = BlushUNetTTNN(
+                state_dict=torch_model.state_dict(),
+                device=self.device,
+                block_size=self.block_size,
+                voxel_size=self.voxel_size,
+            )
+
+    def close(self) -> None:
+        if self.backend == "ttnn":
+            self._model.close()
+            if self._owns_device and self.device is not None:
+                import ttnn
+
+                ttnn.close_device(self.device)
+                self.device = None
+                self._owns_device = False
+
+    def __enter__(self) -> BlushDenoiser:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    @torch.no_grad()
+    def denoise_volume(
+        self,
+        volume: np.ndarray,
+        input_mask: np.ndarray | None = None,
+        strides: int | None = None,
+        voxel_size: float | None = None,
+        resample_to_model_voxel: bool = False,
+        sample_aiclk: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        """Denoise a 3D volume using tiled cosine-weighted overlap-add.
+
+        Returns ``(denoised_volume, mask_volume, stats)``.
+        """
+        t0 = time.perf_counter()
+        vol_np = np.asarray(volume, dtype=np.float32)
+        if vol_np.ndim != 3:
+            raise ValueError(f"Expected 3D volume, got shape {vol_np.shape}")
+        orig_box = vol_np.shape
+        eff_strides = int(strides if strides is not None else self.strides)
+
+        did_resample = False
+        if (
+            resample_to_model_voxel
+            and voxel_size is not None
+            and abs(voxel_size - self.voxel_size) > 1e-3
+            and orig_box[0] == orig_box[1] == orig_box[2]
+            and orig_box[0] % 2 == 0
+        ):
+            v_ft = fft3(vol_np)
+            v_ft_nv, _ = normalize_voxel_size_fourier(v_ft, voxel_size, self.voxel_size)
+            v_ft_nv *= (v_ft_nv.shape[0] / v_ft.shape[0]) ** 3
+            work_np = ifft3(v_ft_nv)
+            did_resample = True
+        else:
+            work_np = vol_np
+
+        vol_t = torch.from_numpy(work_np.astype(np.float32, copy=False))
+        mask_t = torch.from_numpy(np.asarray(input_mask, dtype=np.float32)) if input_mask is not None else None
+        if mask_t is not None and mask_t.shape != vol_t.shape:
+            mask_t = None
+
+        vol_t, mask_t, pad_offset, work_shape = pad_volume_for_blocks(
+            vol_t, self.block_size, eff_strides, input_mask=mask_t
+        )
+        if mask_t is None:
+            if vol_t.shape[0] == vol_t.shape[1] == vol_t.shape[2]:
+                mask_t = get_radial_mask(vol_t.shape[0], vol_t.shape[0] / 2.0 + 1.0)
+            else:
+                mask_t = torch.ones_like(vol_t)
+
+        in_std = get_local_std(vol_t, size=10)
+        mean = torch.mean(vol_t)
+        std = torch.std(vol_t)
+        vol_norm = ((vol_t - mean) / (std + 1e-8)) * mask_t
+        in_std = in_std * mask_t
+
+        weight_block = torch.from_numpy(make_weight_box(self.block_size, margin=10))
+        infer_grid = torch.zeros_like(vol_norm)
+        mask_grid = torch.zeros_like(vol_norm)
+        count_grid = torch.zeros_like(vol_norm)
+
+        coords = scanning_block_coords(
+            (int(vol_norm.shape[0]), int(vol_norm.shape[1]), int(vol_norm.shape[2])),
+            self.block_size,
+            eff_strides,
+        )
+        bs = self.block_size
+        blocks_run = 0
+        blocks_skipped = 0
+        aiclk_samples: list[int] = []
+        t_model = 0.0
+
+        for z, y, x in coords:
+            m_blk = mask_t[z : z + bs, y : y + bs, x : x + bs]
+            if float(torch.mean(m_blk)) < 0.3:
+                blocks_skipped += 1
+                continue
+            g_blk = vol_norm[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
+            s_blk = in_std[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
+            t_b0 = time.perf_counter()
+            if self.backend == "torch":
+                out_blk, logit_blk = self._model(g_blk.to(self.torch_device), s_blk.to(self.torch_device))
+                out_blk = out_blk.cpu()
+                logit_blk = logit_blk.cpu()
+            else:
+                out_blk, logit_blk = self._model.forward_block(g_blk, s_blk)
+            t_model += time.perf_counter() - t_b0
+            if sample_aiclk and self.backend == "ttnn":
+                try:
+                    aiclk_samples.append(aiclk(self.chip))
+                except OSError:
+                    pass
+            mask_blk = torch.sigmoid(logit_blk[0])
+            infer_grid[z : z + bs, y : y + bs, x : x + bs] += out_blk[0] * weight_block
+            mask_grid[z : z + bs, y : y + bs, x : x + bs] += mask_blk * weight_block
+            count_grid[z : z + bs, y : y + bs, x : x + bs] += weight_block
+            blocks_run += 1
+
+        nonzero = count_grid > 0
+        infer_grid[nonzero] /= count_grid[nonzero]
+        mask_grid[nonzero] /= count_grid[nonzero]
+        low_cov = count_grid < 1e-1
+        infer_grid[low_cov] = 0.0
+        mask_grid[low_cov] = 0.0
+
+        infer_grid = (infer_grid * mask_t) * (std + 1e-8) + mean
+        mask_grid = mask_grid * mask_t
+
+        infer_grid = slice_volume_from_pad(infer_grid, pad_offset, work_shape)
+        mask_grid = slice_volume_from_pad(mask_grid, pad_offset, work_shape)
+
+        out_np = infer_grid.numpy().astype(np.float32, copy=False)
+        out_mask_np = mask_grid.numpy().astype(np.float32, copy=False)
+
+        if did_resample:
+            out_ft_nv = fft3(out_np)
+            out_ft = rescale_fourier(out_ft_nv, orig_box[0])
+            out_ft *= (out_ft.shape[0] / out_ft_nv.shape[0]) ** 3
+            out_np = ifft3(out_ft)
+            m_ft_nv = fft3(out_mask_np)
+            m_ft = rescale_fourier(m_ft_nv, orig_box[0])
+            m_ft *= (m_ft.shape[0] / m_ft_nv.shape[0]) ** 3
+            out_mask_np = np.clip(ifft3(m_ft), 0.0, 1.0)
+
+        elapsed_s = time.perf_counter() - t0
+        stats: dict[str, Any] = {
+            "backend": self.backend,
+            "input_shape": list(orig_box),
+            "work_shape": list(work_shape),
+            "resampled": did_resample,
+            "block_size": self.block_size,
+            "strides": eff_strides,
+            "blocks_run": blocks_run,
+            "blocks_skipped": blocks_skipped,
+            "model_time_s": round(t_model, 4),
+            "total_time_s": round(elapsed_s, 4),
+        }
+        if aiclk_samples:
+            stats["aiclk_mhz_min"] = int(min(aiclk_samples))
+            stats["aiclk_mhz_median"] = int(np.median(aiclk_samples))
+            stats["aiclk_mhz_max"] = int(max(aiclk_samples))
+        return out_np, out_mask_np, stats
+
+    def denoise_mrc(
+        self,
+        in_path: str | Path,
+        out_path: str | Path,
+        voxel_size: float | None = None,
+        strides: int | None = None,
+        resample_to_model_voxel: bool = False,
+        sample_aiclk: bool = True,
+    ) -> dict[str, Any]:
+        """Read an MRC 3D volume, denoise it with Blush, and write the output MRC."""
+        vol, hdr = read_mrc(in_path)
+        vs = float(voxel_size) if voxel_size is not None else float(hdr.voxel_size[0])
+        out_vol, _, stats = self.denoise_volume(
+            vol,
+            strides=strides,
+            voxel_size=vs,
+            resample_to_model_voxel=resample_to_model_voxel,
+            sample_aiclk=sample_aiclk,
+        )
+        write_mrc(out_path, out_vol, voxel_size=vs, origin=hdr.origin)
+        stats["in_map"] = str(in_path)
+        stats["out_map"] = str(out_path)
+        stats["voxel_size"] = vs
+        return stats
+
+    def run_relion_external_reconstruct(
+        self,
+        star_path: str | Path,
+        strides: int | None = None,
+        skip_spectral_trailing: bool = False,
+    ) -> dict[str, Any]:
+        """Drop-in RELION-5 ``--external_reconstruct_executable`` handler."""
+        star_path = Path(star_path)
+        blocks = read_star(star_path)
+
+        def _get(d: dict[str, Any], key: str) -> Any:
+            if key in d:
+                return d[key]
+            if f"_{key}" in d:
+                return d[f"_{key}"]
+            if key.startswith("_") and key[1:] in d:
+                return d[key[1:]]
+            raise KeyError(key)
+
+        gen = blocks["external_reconstruct_general"].values
+        tau_blk = blocks["external_reconstruct_tau2"]
+
+        real, _ = read_mrc(_get(gen, "rlnExtReconsDataReal"))
+        imag, _ = read_mrc(_get(gen, "rlnExtReconsDataImag"))
+        kernel, _ = read_mrc(_get(gen, "rlnExtReconsWeight"))
+
+        orig_size = int(_get(gen, "rlnOriginalImageSize"))
+        padding = float(_get(gen, "rlnPaddingFactor"))
+        cur_size = int(_get(gen, "rlnCurrentImageSize"))
+        max_r = cur_size * padding / 2.0
+        particle_diameter = float(_get(gen, "rlnParticleDiameter"))
+        output_path = Path(str(_get(gen, "rlnExtReconsResult")))
+        pixel_size = float(_get(gen, "rlnPixelSize"))
+        fudge = float(_get(gen, "rlnTau2FudgeFactor"))
+
+        spec_idx_1d = np.array([float(_get(r, "rlnSpectralIndex")) for r in tau_blk.rows], dtype=np.float64)
+        tau2_spec = np.array([float(_get(r, "rlnReferenceTau2")) for r in tau_blk.rows], dtype=np.float64)
+        fsc_spec = np.array([float(_get(r, "rlnGoldStandardFsc")) for r in tau_blk.rows], dtype=np.float64)
+
+        spec_3d = get_fourier_shells(kernel.shape)
+        spec_mask = (spec_3d < max_r).astype(np.float32)
+        shell_int = np.rint(spec_3d).astype(np.int32)
+        max_k = int(shell_int.max())
+        sums = np.bincount(shell_int.ravel(), weights=kernel.ravel(), minlength=max_k + 1)
+        cnts = np.bincount(shell_int.ravel(), minlength=max_k + 1)
+        spec_avg = sums / np.maximum(cnts, 1)
+        weight_margin = (spec_avg[shell_int] * 0.001).astype(np.float32)
+
+        idx_pad = spec_idx_1d * padding
+        if np.any(tau2_spec != 0):
+            reg_1d = 1.0 / (tau2_spec * fudge * (padding**3) + 1e-20)
+            reg_grid = np.interp(spec_3d, idx_pad, reg_1d).astype(np.float32)
+        else:
+            reg_grid = np.zeros_like(kernel, dtype=np.float32)
+
+        scale = (kernel.shape[0] / padding) ** 2
+        recons_unweight = (real.astype(np.float32) + 1j * imag.astype(np.float32)) * spec_mask * scale
+        recons_df_unfil = (recons_unweight / (kernel + weight_margin + 1e-30)).astype(np.complex64)
+        recons_df = (recons_unweight / (kernel + reg_grid + 1e-30)).astype(np.complex64)
+
+        def _pad_ifft(grid_ft: np.ndarray) -> np.ndarray:
+            g = ifft3(grid_ft)
+            if padding > 1.0:
+                in_sz = g.shape[0]
+                out_sz = round(in_sz / padding)
+                out_sz += out_sz % 2
+                lo = in_sz // 2 - out_sz // 2
+                hi = in_sz // 2 + out_sz // 2
+                g = g[lo:hi, lo:hi, lo:hi]
+            return _gridding_correct(g, padding, orig_size)
+
+        recons_unfil = _pad_ifft(recons_df_unfil)
+        recons = _pad_ifft(recons_df)
+
+        doing_half = ("half1" in star_path.name) or ("half2" in star_path.name)
+        has_fsc = bool(np.any(fsc_spec != 0))
+        mode = "refine" if doing_half else ("refine_final" if has_fsc else "classification")
+
+        def _radial(vs: float, sz: int) -> np.ndarray:
+            ew = 20.0 * vs
+            rad = min(particle_diameter * vs + ew / 2.0, (sz - ew) / 2.0)
+            return get_radial_mask(sz, rad, edge_width=ew).numpy()
+
+        src_vol = recons_unfil if mode in ("refine", "refine_final") else recons
+        src_ft = fft3(src_vol)
+        src_ft_nv, _ = normalize_voxel_size_fourier(src_ft, pixel_size, self.voxel_size)
+        src_ft_nv *= (src_ft_nv.shape[0] / src_ft.shape[0]) ** 3
+        denoise_in = ifft3(src_ft_nv)
+
+        rad_nv = _radial(self.voxel_size, denoise_in.shape[0])
+        denoised_nv, _, stats = self.denoise_volume(
+            denoise_in,
+            input_mask=rad_nv,
+            strides=strides,
+            sample_aiclk=True,
+        )
+        denoised_nv = denoised_nv * rad_nv
+        denoised_ft_nv = fft3(denoised_nv)
+        denoised_ft = rescale_fourier(denoised_ft_nv, orig_size)
+        denoised_ft *= (denoised_ft.shape[0] / denoised_ft_nv.shape[0]) ** 3
+
+        rad_orig = _radial(pixel_size, orig_size)
+        if mode in ("refine", "refine_final") and has_fsc:
+            below = np.where(fsc_spec < (1.0 / 7.0))[0]
+            max_idx = (int(below[0]) - 2) if len(below) > 0 else (len(fsc_spec) - 2)
+            if max_idx > denoised_ft_nv.shape[-1] - 3:
+                cg = _get_crossover_grid(denoised_ft_nv.shape[-1] - 3, orig_size, filter_edge_width=3)
+                out_ft = denoised_ft * cg + fft3(recons * rad_orig) * (1.0 - cg)
+            elif skip_spectral_trailing:
+                out_ft = denoised_ft
+            else:
+                cg = _get_crossover_grid(max_idx, orig_size, filter_edge_width=3)
+                out_ft = denoised_ft * cg
+        else:
+            cg = _get_crossover_grid(denoised_ft_nv.shape[-1] - 2, orig_size, filter_edge_width=3)
+            out_ft = denoised_ft * cg + fft3(recons) * (1.0 - cg)
+
+        out = ifft3(out_ft)
+        if mode == "refine_final":
+            write_mrc(output_path, recons, voxel_size=pixel_size)
+            denoised_path = output_path.with_name(output_path.stem + "_denoised.mrc")
+            write_mrc(denoised_path, out, voxel_size=pixel_size)
+        else:
+            write_mrc(output_path, out, voxel_size=pixel_size)
+
+        stats["mode"] = mode
+        stats["star_file"] = str(star_path)
+        stats["out_map"] = str(output_path)
+        return stats
+
+
+def run_cli(args: Any) -> int:
+    """Entry point invoked by ``tt-microscopy blush``."""
+    star_file = getattr(args, "star_file", None)
+    in_map = getattr(args, "input", None) or star_file
+    out_map = getattr(args, "out", None)
+    backend = getattr(args, "backend", "ttnn") or "ttnn"
+    model_name = getattr(args, "model_name", "v1.0") or "v1.0"
+    strides = int(getattr(args, "strides", 20))
+    chip = int(getattr(args, "chip", 0))
+    voxel_size = getattr(args, "voxel_size", None)
+    resample = bool(getattr(args, "resample", False))
+    as_json = bool(getattr(args, "json", False))
+
+    if not in_map:
+        msg = "Specify --in-map / --i <map.mrc> or a RELION external_reconstruct.star file."
+        if as_json:
+            print(json.dumps({"status": "error", "error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    is_star = str(in_map).endswith(".star")
+    if not is_star and not out_map:
+        msg = "--out-map / --o is required when denoising an MRC volume."
+        if as_json:
+            print(json.dumps({"status": "error", "error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    with BlushDenoiser(backend=backend, model_name=model_name, chip=chip, strides=strides) as denoiser:
+        if is_star:
+            stats = denoiser.run_relion_external_reconstruct(in_map, strides=strides)
+        else:
+            stats = denoiser.denoise_mrc(
+                in_map,
+                out_map,
+                voxel_size=voxel_size,
+                strides=strides,
+                resample_to_model_voxel=resample,
+                sample_aiclk=(backend == "ttnn"),
+            )
+
+    payload = {"status": "ok", "stage": "blush", **stats}
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        aiclk_str = (
+            f" aiclk={stats['aiclk_mhz_median']}MHz" if "aiclk_mhz_median" in stats else ""
+        )
+        print(
+            f"tt-microscopy blush ({backend}): {stats['out_map']} "
+            f"[{stats['blocks_run']} blocks, {stats['total_time_s']:.2f}s{aiclk_str}]"
+        )
+    return 0
+
+
+__all__ = [
+    "BLUSH_BLOCK_SIZE",
+    "BLUSH_MODELS",
+    "BLUSH_VOXEL_SIZE",
+    "BlushDenoiser",
+    "BlushUNetTTNN",
+    "BlushUNetTorch",
+    "align_channels",
+    "compute_fsc",
+    "default_cache_dir",
+    "ensure_blush_weights",
+    "get_local_std",
+    "get_radial_mask",
+    "load_blush_torch_model",
+    "make_weight_box",
+    "pad_volume_for_blocks",
+    "run_cli",
+    "scanning_block_coords",
+    "slice_volume_from_pad",
+]
