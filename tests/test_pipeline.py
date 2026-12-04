@@ -30,6 +30,17 @@ def test_plan_pipeline_default_and_flags(tmp_path: Path):
     assert "--threads" in refine_step.command
     assert "--ranks" in refine_step.command
 
+    ctf_step = next(s for s in plan.steps if s.stage == "ctf")
+    extract_step = next(s for s in plan.steps if s.stage == "extract")
+    assert "--coords" in extract_step.command
+    assert extract_step.command[extract_step.command.index("--coords") + 1] == pick_step.expected_output
+    assert extract_step.command[extract_step.command.index("--i") + 1] == ctf_step.expected_output
+
+    rank_step = next(s for s in plan.steps if s.stage == "rank")
+    init_step = next(s for s in plan.steps if s.stage == "init-model")
+    assert rank_step.expected_output.endswith("particles.star")
+    assert init_step.input_path == rank_step.expected_output
+
 
 def test_plan_pipeline_standalone_blush_stage(tmp_path: Path):
     assert "blush" in ALL_STAGES
@@ -65,15 +76,13 @@ def test_run_pipeline_executes_and_supports_resume(tmp_path: Path):
 
     def fake_runner(cmd: list[str]) -> int:
         seen_cmds.append(cmd)
-        # Create expected output for the stage
+        # Create expected output matching real denoise / pick outputs
         out_idx = cmd.index("--o") + 1
         out_dir = Path(cmd[out_idx])
-        stage = cmd[-7] if "denoise" in cmd else "pick"
-        for st in ("denoise", "pick"):
-            if st in cmd:
-                stage = st
-                break
-        (out_dir / f"{stage}.star").write_text("data_\n")
+        if "denoise" in cmd:
+            (out_dir / "mic01_denoised.mrc").write_bytes(b"MRC")
+        elif "pick" in cmd:
+            (out_dir / "mic01_topaz.star").write_text("data_\n")
         return 0
 
     buf = io.StringIO()
