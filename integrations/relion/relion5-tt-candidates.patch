@@ -116,7 +116,7 @@ index c29c2401..915b6274 100644
  #ifdef _SYCL_ENABLED
  #include "src/acc/sycl/sycl_virtual_dev.h"
  using deviceStream_t = virtualSYCL*;
-@@ -1009,6 +1017,238 @@ void getFourierTransformsAndCtfs(long int part_id,
+@@ -1009,6 +1017,404 @@ void getFourierTransformsAndCtfs(long int part_id,
  	GATHERGPUTIMINGS(accMLO->timer);
  }
  
@@ -181,6 +181,172 @@ index c29c2401..915b6274 100644
 +	std::vector<size_t> c_idx;
 +	std::vector<double> c_e;
 +	double d2min = std::numeric_limits<double>::max();
++	const double cand_win = TTBridge::candWindow();
++	if (baseMLO->mymodel.ref_dim == 2 && sp.iclass_max > sp.iclass_min && cand_win > 0.)
++	{
++		std::vector<const float*> m_ptrs, e_ptrs;
++		std::vector<long> o_nums;
++		std::vector<unsigned long> active_cls;
++		std::vector<std::vector<float>> lo_all, lt_all;
++		int mX = 0, mY = 0, mInitY = 0, mMaxR = 0, mMaxR2 = 0, mImgX = 0, mImgY = 0;
++		float mPf = 0.f;
++		long total_on = 0;
++		bool geom_ok = true;
++		for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
++		{
++			AccProjectorPlan &plan = projectorPlans[iclass*sp.nr_images + img_id];
++			if (plan.orientation_num == 0)
++				continue;
++			RFLOAT myprior_x = XX(baseMLO->mymodel.prior_offset_class[iclass]);
++			RFLOAT myprior_y = YY(baseMLO->mymodel.prior_offset_class[iclass]);
++			std::vector<float> lt_c(translation_num);
++			for (unsigned long itrans = 0; itrans < translation_num; itrans++)
++			{
++				RFLOAT offset_x = XX(op.old_offset) + baseMLO->sampling.translations_x[itrans];
++				RFLOAT offset_y = YY(op.old_offset) + baseMLO->sampling.translations_y[itrans];
++				double tdiff2 = (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * sigma2_x);
++				tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * sigma2_y);
++				tdiff2 *= my_pixel_size * my_pixel_size;
++				lt_c[itrans] = (sigma2_x < 0.0001) ? 0.f : (float)(-tdiff2);
++			}
++			std::vector<float> lo_c(plan.orientation_num);
++			if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
++			{
++				RFLOAT pdf = baseMLO->mymodel.pdf_class[iclass];
++				float v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++				std::fill(lo_c.begin(), lo_c.end(), v);
++			}
++			else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
++			{
++				size_t last_idir = (size_t)-1;
++				float last_v = 0.f;
++				for (size_t i = 0; i < plan.orientation_num; i++)
++				{
++					size_t idir = (plan.iorientclasses[i] - iclass * nr_orient) / sp.nr_psi;
++					if (idir != last_idir)
++					{
++						last_idir = idir;
++						RFLOAT pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[iclass], idir);
++						last_v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++					}
++					lo_c[i] = last_v;
++				}
++			}
++			else
++			{
++				for (size_t i = 0; i < plan.orientation_num; i++)
++				{
++					size_t iorient = plan.iorientclasses[i] - iclass * nr_orient;
++					size_t idir = iorient / sp.nr_psi, ipsi = iorient % sp.nr_psi;
++					RFLOAT pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
++					lo_c[i] = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++				}
++			}
++			bool any_fin = false;
++			for (size_t i = 0; i < lo_c.size(); i++)
++				if (std::isfinite(lo_c[i])) { any_fin = true; break; }
++			if (!any_fin)
++				continue;
++			AccProjectorKernel projKernel = AccProjectorKernel::makeKernel(
++					accMLO->bundle->projectors[iclass],
++					op.local_Minvsigma2.xdim,
++					op.local_Minvsigma2.ydim,
++					op.local_Minvsigma2.zdim,
++					op.local_Minvsigma2.xdim-1);
++			int curY = projKernel.mdlXY / projKernel.mdlX;
++			if (projKernel.mdlZ != 0) { geom_ok = false; break; }
++			if (m_ptrs.empty())
++			{
++				mX = projKernel.mdlX; mY = curY; mInitY = projKernel.mdlInitY;
++				mMaxR = projKernel.maxR; mMaxR2 = projKernel.maxR2_padded;
++				mPf = projKernel.padding_factor; mImgX = projKernel.imgX; mImgY = projKernel.imgY;
++			}
++			else if (projKernel.mdlX != mX || curY != mY || projKernel.mdlInitY != mInitY
++					|| projKernel.maxR != mMaxR || projKernel.maxR2_padded != mMaxR2
++					|| projKernel.padding_factor != mPf || projKernel.imgX != mImgX || projKernel.imgY != mImgY)
++			{
++				geom_ok = false;
++				break;
++			}
++			m_ptrs.push_back((const float*)projKernel.mdlComplex);
++			e_ptrs.push_back(~plan.eulers);
++			o_nums.push_back((long)plan.orientation_num);
++			active_cls.push_back(iclass);
++			lo_all.push_back(std::move(lo_c));
++			lt_all.push_back(std::move(lt_c));
++			total_on += (long)plan.orientation_num;
++		}
++		if (geom_ok && m_ptrs.size() > 1 && total_on > 0)
++		{
++			static thread_local std::vector<float> d2_all;
++			d2_all.resize((size_t)total_on * translation_num);
++			if (TTBridge::diff2CoarseMulti2D(
++					m_ptrs.data(), (long)m_ptrs.size(),
++					mX, mY, mInitY, mMaxR, mMaxR2, mPf, mImgX, mImgY,
++					e_ptrs.data(), o_nums.data(), trans_x, trans_y,
++					Fimg_real, Fimg_imag, corr_img, d2_all.data(),
++					(long)translation_num, (long)image_size))
++			{
++				double global_best = std::numeric_limits<double>::infinity();
++				long o_base = 0;
++				for (size_t c = 0; c < active_cls.size(); c++)
++				{
++					const long oc = o_nums[c];
++					const float *loc = lo_all[c].data();
++					const float *ltc = lt_all[c].data();
++					for (long i = 0; i < oc; i++)
++					{
++						const double loi = (double)loc[i];
++						if (!std::isfinite(loi)) continue;
++						const float *row = d2_all.data() + (size_t)(o_base + i) * translation_num;
++						for (unsigned long itrans = 0; itrans < translation_num; itrans++)
++						{
++							double e = (double)row[itrans] + loi + (double)ltc[itrans];
++							if (e < global_best) global_best = e;
++						}
++					}
++					o_base += oc;
++				}
++				if (std::isfinite(global_best))
++				{
++					o_base = 0;
++					for (size_t c = 0; c < active_cls.size(); c++)
++					{
++						AccProjectorPlan &plan = projectorPlans[active_cls[c]*sp.nr_images + img_id];
++						const long oc = o_nums[c];
++						const float *loc = lo_all[c].data();
++						const float *ltc = lt_all[c].data();
++						for (long i = 0; i < oc; i++)
++						{
++							const double loi = (double)loc[i];
++							if (!std::isfinite(loi)) continue;
++							const float *row = d2_all.data() + (size_t)(o_base + i) * translation_num;
++							for (unsigned long itrans = 0; itrans < translation_num; itrans++)
++							{
++								double d2v = (double)row[itrans];
++								double e = d2v + loi + (double)ltc[itrans];
++								if (e - global_best < cand_win)
++								{
++									c_idx.push_back(plan.iorientclasses[i] * translation_num + itrans);
++									c_e.push_back(e);
++									if (d2v < d2min) d2min = d2v;
++								}
++							}
++						}
++						o_base += oc;
++					}
++					if (!c_idx.empty())
++					{
++						op.tt_cand_idx.swap(c_idx);
++						op.tt_cand_e.swap(c_e);
++						op.tt_min_diff2 = d2min + op.highres_Xi2_img[img_id] / 2.;
++						op.tt_cand = true;
++						return true;
++					}
++				}
++			}
++		}
++	}
 +	for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
 +	{
 +		AccProjectorPlan &plan = projectorPlans[iclass*sp.nr_images + img_id];

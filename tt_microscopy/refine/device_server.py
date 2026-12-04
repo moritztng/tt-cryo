@@ -156,6 +156,15 @@ def _d2_views(req, shm, np):
     return buf, sizes, np.split(buf, np.cumsum(sizes)[:-1])
 
 
+def _d2_multi2d_views(req, shm, np):
+    """A d2_multi2d request's segment: mdls [K*nvox*2 or 0], eul, x, y, xr, xi, w, tx, ty, pn, out [R*O]."""
+    N, R, O, P, K = req["dims"]
+    nvox = req["geom"][5]
+    sizes = [2 * K * nvox if req.get("models_sent") else 0, 9 * O, P, P, N * P, N * P, N * P, R, R, R, R * O]
+    buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
+    return buf, sizes, np.split(buf, np.cumsum(sizes)[:-1])
+
+
 def _pix_key(P, x, y, cache, np):
     hit = cache.get(P)
     if hit is not None and np.array_equal(x, hit[1]) and np.array_equal(y, hit[2]):
@@ -299,6 +308,55 @@ def main():
                 # then the call's process cpu-s and its seconds in image build, upload, kernel + read, fold
                 print("TTW %.4f %.4f %d %d %d %.4f %s" % (t0, time.time() - t0, O, T, P, time.process_time() - c1,
                                                           " ".join("%.4f" % v for v in res.wavg_phase)), file=sys.stderr, flush=True)
+            say("ok\n")
+            continue
+        if req.get("op") == "d2_multi2d":
+            if guest:
+                say("no\n")
+                continue
+            if res is None:
+                from tt_microscopy.refine.resident import Resident
+                n = int(os.environ.get("TT_RELION_DIGITS", "13"))
+                n2 = max(n, int(os.environ.get("TT_RELION_NORM_DIGITS", "0")))
+                nc = int(os.environ.get("TT_RELION_COARSE_DIGITS", "0")) or None
+                nc2 = int(os.environ.get("TT_RELION_COARSE_NORM_DIGITS", "0")) or None
+                res = Resident(dev, n, n2, nc, nc2)
+                from tt_microscopy.refine import resident
+                if resident.OVERLAP and not guest_mode:
+                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache)
+            ref_key = req.get("ref_key")
+            if not req.get("models_sent") and not res.has_multi2d(ref_key):
+                say("miss\n")
+                continue
+            N, R, O, P, K = req["dims"]
+            X, Y, initY, maxR2, pf, nvox = req["geom"]
+            buf, sizes, (mdls, eul, x, y, xr, xi, w, tx, ty, pn, out) = _d2_multi2d_views(req, shm, np)
+            res.set_pixels(_pix_key(P, x, y, pix_cache, np), x, y)
+            t1 = time.time()
+            res.d2_multi2d(
+                ref_key,
+                mdls.reshape(K, nvox, 2) if req.get("models_sent") else None,
+                eul.reshape(O, 9),
+                req["cls_counts"],
+                X, Y, initY, maxR2, pf,
+                xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P),
+                tx, ty, pn.astype(np.int64), x, y,
+                out.reshape(R, O),
+            )
+            del mdls, eul, x, y, xr, xi, w, tx, ty, pn, out, buf
+            up, mm = up + t1 - t0, mm + time.time() - t1
+            if batchlog:
+                res.c["cpu_s"] = time.process_time() - cpu0
+                print("TTB %.4f %.4f %.4f %.4f %d %d %d %d" % (t0, time.time() - t0, res.c["host_s"], res.c["dev_s"],
+                                                             N, R, O, P), file=sys.stderr, flush=True)
+                ph = {k: v for k, v in res.c.items() if k.endswith("_s") or k == "cand_dense"}
+                print("TTP %d %d read_req=%.4f " % (N, P, t1 - t0) + " ".join(
+                    "%s=%.4f" % (k[:-2] if k.endswith("_s") else k, v - seen.get(k, 0.0))
+                    for k, v in ph.items() if v > seen.get(k, 0.0)), file=sys.stderr, flush=True)
+                seen = ph
+                print("TTC %s %.4f %.4f %d" % (cid, t0, time.time() - t0, N), file=sys.stderr, flush=True)
+            client = req.get("client", client)
+            calls += 1
             say("ok\n")
             continue
         if req.get("op") == "d2":

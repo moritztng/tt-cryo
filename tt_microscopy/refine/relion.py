@@ -439,6 +439,98 @@ class _Server:
                     self.turn.notify_all()
         return out
 
+    def d2_multi2d(self, mdls_mvs, geom6, cls_counts, eul, x, y, xr, xi, w, tx, ty, pn, ref_key):
+        """Batched multi-class 2D coarse diff2 on this chip (device_server "d2_multi2d"): float32 [R, O]."""
+        N, R = xr.shape[0], tx.size
+        O, P, K = eul.shape[0], x.shape[0], len(cls_counts)
+        k, held_lock = None, True
+        self.lock.acquire()
+        try:
+            held_m = getattr(self, "held_multi2d", None)
+            if held_m is None:
+                held_m = self.held_multi2d = set()
+            send = ref_key is None or ref_key not in held_m
+            if _STAGE:
+                if send:
+                    with self.turn:
+                        while self.got != self.sent or self.busy[0]:
+                            self.turn.wait()
+                        k = 0
+                        self.busy[0] = True
+                else:
+                    with self.turn:
+                        k = self.busy.index(False)
+                        self.busy[k] = True
+            mdl_parts = [np.frombuffer(mv, dtype=np.float32) for mv in mdls_mvs] if send else []
+            parts = mdl_parts + [eul, x, y, xr, xi, w, tx, ty, pn]
+            need = 4 * (sum(a.size for a in parts) + R * O)
+            t0 = time.time()
+            buf = self._segment(need, k)
+            o = 0
+            for a in parts:
+                buf[o:o + a.size] = a.reshape(-1)
+                o += a.size
+            t1 = time.time()
+            req = {
+                "op": "d2_multi2d",
+                "shm": (self.shm if k is None else self.segs[k]).name,
+                "dims": [N, R, O, P, K],
+                "geom": list(geom6),
+                "cls_counts": [int(c) for c in cls_counts],
+                "models_sent": send,
+                "client": self.c,
+            }
+            if ref_key is not None:
+                req["ref_key"] = ref_key
+            if k is not None:
+                req["staged"] = 1
+                if self.drop:
+                    req["drop"], self.drop = self.drop, []
+            self.p.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
+            self.p.stdin.flush()
+            if ref_key is not None:
+                held_m.clear()
+                held_m.add(ref_key)
+            self.t_sent = t1
+            _staged()
+            if k is not None:
+                my, self.sent = self.sent, self.sent + 1
+                self.lock.release()
+                held_lock = False
+                with self.turn:
+                    while self.got != my:
+                        self.turn.wait()
+            ans = self.p.stdout.readline().split()
+            if k is not None:
+                with self.turn:
+                    self.got += 1
+                    self.turn.notify_all()
+            if ans[:1] == ["miss"]:
+                if ref_key is not None:
+                    held_m.discard(ref_key)
+                raise _ModelMiss
+            if ans[:1] == ["no"]:
+                raise _NotHeld
+            if ans[:1] != ["ok"]:
+                raise RuntimeError("device server died, rc=%s" % self.p.poll())
+            t2 = time.time()
+            out = buf[o:o + R * O].reshape(R, O).copy()
+            del buf
+            with self.turn:
+                c = self.c
+                c["calls"] += 1
+                c["bytes"] += need
+                c["rt_s"] = round(c["rt_s"] + t2 - t1, 4)
+                c["copy_s"] = round(c["copy_s"] + t1 - t0 + time.time() - t2, 4)
+        finally:
+            if held_lock:
+                self.lock.release()
+            if k is not None:
+                with self.turn:
+                    self.busy[k] = False
+                    self.turn.notify_all()
+        return out
+
     def wavg(self, model_key, maxR2, x, y, ires, shells, items):
         """The wavg sums of N particles of one pixel grid as shell sums from this chip (device_server "wavg"):
         float64 [N, 3, shells] (parts, XA, AA), or None when the chip does not hold the model. items: per particle
@@ -876,6 +968,38 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
             return wrap(s.d2(*args))
         except _ModelMiss:
             return wrap(s.d2(*args))
+    finally:
+        _done(s)
+
+
+def _resident_d2_multi2d(mdls_mvs, eul, cls_counts, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared):
+    """Batched multi-class 2D coarse diff2 [R, sum(cls_counts)] on the resident chip op."""
+    import hashlib
+    mdlX, mdlY, mdlInitY, maxR2_padded, padding_factor = geom
+    nvox = mdlX * mdlY
+    geom6 = (mdlX, mdlY, mdlInitY, maxR2_padded, padding_factor, nvox)
+    f32 = lambda a: np.asarray(a, np.float32)  # noqa: E731
+    keep = _support(x, y, corr)
+    if keep is not None:
+        x, y = x[keep], y[keep]
+        img_r, img_i, corr = (np.asarray(a).reshape(-1, a.shape[-1])[:, keep] for a in (img_r, img_i, corr))
+    if shared:
+        mgeom = (mdlX, mdlY, 0, mdlInitY, 0, maxR2_padded, padding_factor)
+        mhashes = [repr(_model_key(mv, mgeom)) for mv in mdls_mvs]
+        set_hex = hashlib.sha256("|".join(mhashes).encode()).hexdigest()[:32]
+        cnt_hex = hashlib.sha256(np.asarray(cls_counts, np.int64).tobytes()).hexdigest()[:16]
+        xy_hex = hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16]
+        ref_key = "%s.%s.%s.%d.%s.%d" % (set_hex, cnt_hex, _eul_hex(eul), x.size, xy_hex, maxR2_padded)
+    else:
+        ref_key = None
+    args = (mdls_mvs, geom6, cls_counts, eul, x, y, f32(img_r), f32(img_i), f32(corr) * 0.5,
+            f32(tx), f32(ty), f32(pn), ref_key)
+    s = _server(own=True)
+    try:
+        try:
+            return s.d2_multi2d(*args)
+        except _ModelMiss:
+            return s.d2_multi2d(*args)
     finally:
         _done(s)
 
@@ -1515,6 +1639,56 @@ def diff2_coarse_batch(mdl, eul, tx, ty, pn, img_r, img_i, corr,
     return d if prior is None else _window(d, prior[0], prior[1], rows_of, len(img_r), prior[2])
 
 
+def diff2_coarse_multi2d_batch(mdls, eul, cls_counts, tx, ty, pn, img_r, img_i, corr,
+                               mdlX, mdlY, mdlInitY, maxR, maxR2_padded,
+                               padding_factor, imgX, imgY, shared=True):
+    """Batched multi-class 2D coarse diff2 for N particles across K 2D classes: float32 [R, sum(cls_counts)].
+
+    mdls: sequence of K memoryviews/arrays, each float32 [mdlX * mdlY, 2].
+    eul: float32 [O_total, 9] concatenated across classes; cls_counts: [O_0, ..., O_{K-1}].
+    Entry for entry, columns for class k match diff2_coarse_batch on mdls[k].
+    """
+    t = _torch()
+    image_size = img_r.shape[1]
+    pn = np.asarray(pn, np.int64)
+    eul_np = np.ascontiguousarray(eul, dtype=np.float32).reshape(-1, 9)
+    counts = [int(c) for c in cls_counts]
+    pix = np.arange(image_size, dtype=np.int64)
+    x_np = (pix % imgX).astype(np.float32)
+    yi = pix // imgX
+    y_np = np.where(yi > maxR, yi - imgY, yi).astype(np.float32)
+    if _RESIDENT and _BACKEND == "ttnn":
+        return _resident_d2_multi2d(
+            mdls, eul_np, counts, x_np, y_np, img_r, img_i, corr, tx, ty, pn,
+            (mdlX, mdlY, mdlInitY, maxR2_padded, padding_factor), shared=shared,
+        )
+    from .fast_ops import project_2d_multi_host
+    mdls_np = [np.frombuffer(m, dtype=np.float32).reshape(-1, 2) if isinstance(m, memoryview) else np.asarray(m, np.float32).reshape(-1, 2) for m in mdls]
+    ref_r_np, ref_i_np = project_2d_multi_host(
+        mdls_np, eul_np, counts, x_np, y_np, mdlX, mdlY, mdlInitY, maxR2_padded, padding_factor,
+    )
+    ref_r = t.from_numpy(ref_r_np)
+    ref_i = t.from_numpy(ref_i_np)
+    ref_a2 = (ref_r.double() ** 2 + ref_i.double() ** 2).T                            # [P, O_total]
+    x = t.from_numpy(x_np)
+    y = t.from_numpy(y_np)
+    pn_t = t.from_numpy(pn)
+    w = t.from_numpy(np.asarray(corr, np.float32)) * 0.5                              # [N, P]
+    ir, ii = t.from_numpy(np.asarray(img_r, np.float32))[pn_t], t.from_numpy(np.asarray(img_i, np.float32))[pn_t]
+    ph = (x[None] * t.from_numpy(np.asarray(tx, np.float32))[:, None]
+          + y[None] * t.from_numpy(np.asarray(ty, np.float32))[:, None])              # [R, P]
+    s, c = t.sin(ph), t.cos(ph)
+    sh_r = c * ir - s * ii
+    sh_i = c * ii + s * ir
+    wd = w.double()
+    sh2 = ((sh_r.double() ** 2 + sh_i.double() ** 2) * wd[pn_t]).sum(-1)              # [R]
+    ref2 = (wd @ ref_a2)[pn_t]                                                        # [R, O_total]
+    shw = t.cat([sh_r * w[pn_t], sh_i * w[pn_t]], -1)                                 # [R, 2P]
+    refc = t.cat([ref_r, ref_i], 1)                                                   # [O_total, 2P]
+    cross = refc.double() @ shw.double().T                                            # [O_total, R]
+    return (ref2 + sh2[:, None] - 2.0 * cross.T).float().numpy()
+
+
 # TT_RELION_BATCH=<n>: coarse and fine calls from RELION's --j threads on the same model and image size are
 # grouped, up to n at a time, into one diff2_coarse_batch. Particles that share an orientation set (a global
 # coarse pass) score it once; particles with their own sets (local searches, the fine pass) score the union and
@@ -2025,6 +2199,48 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
         _staged()                       # a net: the batch failed before it was sent
         s = _tl.__dict__.pop("reserved", None)
         if s is not None:               # the batch failed before it reached the chip
+            _done(s)
+
+
+def native_batch_multi2d(mdls_list, geom, eul_mv, cls_on_mv, tx_mv, ty_mv, tn_mv, ir_mv, ii_mv, w_mv, waits):
+    """One multi-class 2D coarse batch cut and stacked by tt_bridge.cpp.
+
+    mdls_list: list of K memoryviews, each float32 [mdlX * mdlY * 2].
+    geom: (mdlX, mdlY, mdlInitY, maxR, maxR2_padded, pf, imgX, imgY).
+    cls_on_mv: int64 [K], orientation count per class; eul_mv: float32 [sum(cls_on), 9].
+    Returns a list of N contiguous float32 [tn_i, sum(cls_on)] arrays.
+    """
+    t_lead, c_lead = time.time(), time.thread_time()
+    try:
+        f32 = lambda mv: np.frombuffer(mv, dtype=np.float32)  # noqa: E731
+        tn = np.frombuffer(tn_mv, dtype=np.int64)
+        cls_on = np.frombuffer(cls_on_mv, dtype=np.int64)
+        n = len(tn)
+        cuts_t = np.concatenate([[0], np.cumsum(tn)])
+        eul = f32(eul_mv).reshape(-1, 9).copy()
+        tx, ty = f32(tx_mv), f32(ty_mv)
+        ir, ii, w = (f32(mv).reshape(n, -1) for mv in (ir_mv, ii_mv, w_mv))
+        res = diff2_coarse_multi2d_batch(
+            mdls_list, eul, [int(v) for v in cls_on],
+            tx, ty, np.repeat(np.arange(n), tn), ir, ii, w,
+            *geom, shared=True,
+        )
+        t_back = time.time()
+        blocks = [np.ascontiguousarray(res[a:b], np.float32) for a, b in zip(cuts_t, cuts_t[1:])]
+        with _cpu_lock:
+            _stats["batches"] = _stats.get("batches", 0) + 1
+            _stats["batched"] = _stats.get("batched", 0) + n
+            _stats["handled"] += n
+            _stats["lead_s"] = _stats.get("lead_s", 0.0) + t_back - t_lead
+            _stats["share_s"] = _stats.get("share_s", 0.0) + time.time() - t_back
+            _stats["lead_cpu_s"] = _stats.get("lead_cpu_s", 0.0) + time.thread_time() - c_lead
+            _waits["queue"], _waits["chip"], _waits["wake"] = waits
+            _batch_line()
+        return blocks
+    finally:
+        _staged()
+        s = _tl.__dict__.pop("reserved", None)
+        if s is not None:
             _done(s)
 
 
