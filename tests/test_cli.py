@@ -33,7 +33,30 @@ def test_doctor_json_does_not_crash(capsys):
     assert rc in (0, 1)
     assert data["status"] in ("ok", "warn", "error")
     names = {c["name"] for c in data["checks"]}
-    assert {"python", "numpy", "tt_devices", "cpu_scaling_driver", "relion_refine_mpi", "ctffind"} <= names
+    assert {
+        "python",
+        "numpy",
+        "tt_devices",
+        "cpu_scaling_driver",
+        "relion_refine_mpi",
+        "ctffind",
+        "blush_hook",
+        "weights_cache",
+    } <= names
+    assert isinstance(data["stages_ready"], dict)
+    assert {"preprocess", "denoise", "pick", "rank", "blush", "classify2d", "refine", "ttnn_device"} <= set(
+        data["stages_ready"]
+    )
+    assert isinstance(data["cached_weights"], list)
+
+
+def test_doctor_detects_broken_blush_hook(monkeypatch, capsys):
+    monkeypatch.setenv("RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE", "/nonexistent/tt-blush-hook")
+    rc, data = _run_cli(["doctor", "--json"], capsys)
+    assert rc in (0, 1)
+    hook = next(c for c in data["checks"] if c["name"] == "blush_hook")
+    assert hook["status"] == "warn"
+    assert "fix" in hook
 
 
 def test_build_relion_dry_run_presets(capsys, tmp_path: Path):

@@ -26,8 +26,10 @@ tt-microscopy doctor --json
 Check:
 - `status`: `"ok"`, `"warn"`, or `"error"`.
 - `devices`: Tenstorrent nodes and live `aiclk_mhz` (timed runs require AICLK >= 1200 MHz).
+- `stages_ready`: per-stage readiness map (`preprocess`, `denoise`, `pick`, `rank`, `blush`, `classify2d`, `init_model`, `classify3d`, `refine`, `ttnn_device`).
+- `cached_weights`: neural weights already cached locally under `~/.cache/tt-microscopy/weights` (missing weights auto-download with SHA-256 verification).
 - `cpu_scaling_driver`: should be `amd-pstate-epp` on AMD hosts (not `acpi-cpufreq`).
-- `tools`: confirms `git`, `cmake`, `mpirun`, `ctffind`, and `relion_refine_mpi`.
+- `tools` and `blush_hook`: confirms `git`, `cmake`, `mpirun`, `ctffind`, `relion_refine_mpi`, and `RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE`.
 
 ## 2. Build patched RELION 5
 
