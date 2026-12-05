@@ -87,8 +87,8 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 | **RELION `Class2D` VDAM** (`K=50`, 256 px, 1k ptcls) | **18.47 s** (1x chip) | 47.11 s (1x A100) | **2.55x** raw, **14.9x/$** | Agreement 1.0000, corr 1.0000 |
 | **RELION `Class3D`** (`K=3`, 256 px, 40 Å / 15 Å) | **12.62 s / 18.88 s** (1x chip) | 22.87 s / 32.07 s (1x A100) | **1.81x / 1.70x** raw, **10.6x / 9.9x/$** | Agreement 1.0000, Pearson 1.0000 |
 | **Blush RELION hook** (EMPIAR-11807 88 kDa, `182^3`) | **1.75 s** (1x chip) | 2.33 s (1x A100 hook) | **1.33x** raw, **7.77x/$** | Recovers **3.007 Å** under 1.5x noise, 0 NaNs |
-| **Topaz-Denoise `unet`** (`3838x3710` micrograph) | **0.589 s** (1x chip) | 0.373 s (`fp16` full; 1.864 s stock) | **3.16x** vs stock, **3.69x/$** vs fair | PCC 0.999966, PSNR 61.33 dB |
-| **Topaz `resnet8_u64` picking** (`s=4` / `s=8`) | **100.7 / 34.7 mic/s** (1x chip) | 312.4 / 132.4 mic/s (`B=8`) | **1.44x / 1.51x** vs stock, **1.88x / 1.53x/$** vs fair | PCC 0.99991 / 0.99993, F1 0.988 / 0.996 |
+| **Topaz-Denoise `unet`** (`3838x3710` micrograph) | **0.587 s** (1x chip) | 0.373 s (`fp16` full; 1.864 s stock) | **3.18x** vs stock, **3.71x/$** vs fair | PCC 0.999966, PSNR 61.33 dB |
+| **Topaz `resnet8_u64` picking** (`s=4` / `s=8`) | **152.2 / 60.4 mic/s** (1x chip) | 312.4 / 132.4 mic/s (`B=8`) | **2.17x / 2.63x** vs stock, **2.84x / 2.66x/$** vs fair | PCC 0.99991 / 0.99993, F1 0.988 / 0.996 |
 | **MotionCor3** (`40x4096^2`, `1x1` / `5x5`) | **4.52 s / 6.17 s** (1x chip) | 3,188 / 2,333 mov/hr on 4-chip QB2 | **2.14x / 2.07x** vs CPU | Shift RMS **0.0041 / 0.0024 px**, PCC 0.999999 |
 
 <details>
@@ -98,7 +98,7 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 |---|---|---|---|---|
 | **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **41.28 s** | 44.64 s (1x A100) | **1.08x** raw, **6.31x/$** | Map Pearson 0.9992, FSC (>15 A) 0.9964 |
 | **Blush 3D U-Net** (`128^3` / `256^3` / `360^3`) | **0.54 s / 4.88 s / 14.22 s** | 0.43 / 2.50 / 6.53 s (`fp16 B=16`, stock 1.05 / 8.74 / 25.74 s) | **1.79x to 1.94x** vs stock, **2.68x to 4.63x/$** vs fair | PCC >= 0.9995, FSC >= 0.9993, 0 NaNs |
-| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **22,055 / 30,622 cls/s** | 67,955 (`B=64`) / 139,125 (`B=256`) (1x A100) | **1.89x/$** (`B=64`), **1.28x/$** (`B=256`) | PCC 0.999624, 100% selection match |
+| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **31,522 / 63,526 cls/s** | 67,955 (`B=64`) / 139,125 (`B=256`) (1x A100) | **2.71x/$** (`B=64`), **2.66x/$** (`B=256`) | PCC 0.999655, 100% selection match |
 | **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **7,525 / 3,318 fr/s** | 870 / 274 fr/s (16-core CPU) | **8.65x / 12.09x** vs 16-core CPU | Shift RMS 0.00048 / 0.00079 px, PCC 0.999999 |
 | **CTF Refinement** (`box 256`, defocus / all 4 modes) | **1,059 / 370 ptcl/s** | 174 / 101 ptcl/s (16-core CPU) | **6.07x / 3.67x** vs 16-core CPU | Defocus RMS 0.00076 A, 0 NaNs |
 | **Box-256 2D FFT** (on-device C2C) | **556.9k img/s** (p300c) | 628.9k (fp32) / 1,064.7k (fp16) (1x A100) | 0.52x raw, **3.05x/$** | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
