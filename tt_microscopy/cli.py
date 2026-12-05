@@ -217,7 +217,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     # relion_refine_mpi
     relion_bin = args.relion_bin or os.environ.get("RELION_REFINE_MPI") or shutil.which("relion_refine_mpi")
-    if relion_bin and Path(relion_bin).is_file():
+    has_relion = bool(relion_bin and Path(relion_bin).is_file())
+    if has_relion:
         add("relion_refine_mpi", "ok", str(relion_bin))
     else:
         add(
@@ -227,6 +228,54 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "Run `tt-microscopy build-relion --out ./relion-build` or pass --relion-bin PATH.",
         )
 
+    # RELION external reconstruct / Blush hook
+    ext_recons = os.environ.get("RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE")
+    if ext_recons:
+        ext_cmd = ext_recons.split()[0]
+        ext_ok = Path(ext_cmd).is_file() or shutil.which(ext_cmd) is not None
+        add(
+            "blush_hook",
+            "ok" if ext_ok else "warn",
+            ext_recons if ext_ok else f"executable not found: {ext_cmd}",
+            None if ext_ok else "Unset RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE or pass --blush to `tt-microscopy refine`.",
+        )
+    else:
+        add("blush_hook", "ok", "automatic via `tt-microscopy refine --blush`")
+
+    # Cached neural model weights (informational; auto-downloaded with SHA-256 on first run)
+    cache_root = Path(os.environ.get("TT_MICROSCOPY_CACHE_DIR") or (Path.home() / ".cache" / "tt-microscopy"))
+    weights_dir = cache_root / "weights"
+    cached_weights: list[str] = []
+    if weights_dir.is_dir():
+        cached_weights = sorted(
+            str(p.relative_to(weights_dir))
+            for p in weights_dir.rglob("*")
+            if p.is_file() and p.stat().st_size > 0
+        )
+    add(
+        "weights_cache",
+        "ok",
+        f"{len(cached_weights)} cached in {weights_dir}" if cached_weights else f"empty ({weights_dir}; auto-downloads on first run)",
+    )
+
+    has_ttnn = _has_package("ttnn")
+    has_torch = _has_package("torch")
+    has_dev = bool(tt_devs)
+    neural_tt_ready = has_ttnn and has_torch and has_dev
+    neural_cpu_ready = has_torch
+    stages_ready = {
+        "preprocess": bool(shutil.which("ctffind") or has_relion),
+        "denoise": neural_tt_ready or neural_cpu_ready,
+        "pick": neural_tt_ready or neural_cpu_ready,
+        "rank": neural_tt_ready or neural_cpu_ready,
+        "blush": neural_tt_ready or neural_cpu_ready,
+        "classify2d": has_relion,
+        "init_model": has_relion,
+        "classify3d": has_relion,
+        "refine": has_relion,
+        "ttnn_device": neural_tt_ready,
+    }
+
     errors = [c for c in checks if c["status"] == "error"]
     warnings = [c for c in checks if c["status"] == "warn"]
     overall = "error" if errors else ("warn" if warnings else "ok")
@@ -235,6 +284,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "status": overall,
         "version": __version__,
         "devices": tt_devs,
+        "stages_ready": stages_ready,
+        "cached_weights": cached_weights,
         "checks": checks,
     }
     lines = [f"tt-microscopy doctor ({overall})"]
