@@ -98,6 +98,127 @@ def guard_concat(ttnn) -> None:
     ttnn.concat = concat
 
 
+def wide_row_major_shape(
+    shape: tuple[int, ...],
+    *,
+    min_row_elems: int = 256,
+    max_row_elems: int = 4096,
+) -> tuple[int, int] | None:
+    """Return a wide 2D `(rows, cols)` shape with the same element count and C-order, or None.
+
+    Avoids the ttnn ROW_MAJOR H2D/D2H cliff where narrow last dimensions (e.g. C=1 or C=4)
+    issue hundreds of thousands of 2-8 byte row transfers instead of a few wide rows.
+    """
+    if not shape:
+        return None
+    numel = 1
+    for d in shape:
+        numel *= int(d)
+    if numel <= 0:
+        return None
+    last = int(shape[-1])
+    if last >= min_row_elems:
+        return None
+    if numel <= max_row_elems:
+        return (1, numel) if numel > last else None
+
+    # 1. Merge trailing dimensions up to max_row_elems
+    cols = 1
+    for d in reversed(shape):
+        cand = cols * int(d)
+        if cand <= max_row_elems:
+            cols = cand
+        else:
+            break
+    if cols >= min_row_elems and cols > last and cols % 2 == 0:
+        return (numel // cols, cols)
+
+    # 2. Largest even divisor in [min_row_elems, max_row_elems]
+    hi = min(max_row_elems, numel)
+    if hi % 2 == 1:
+        hi -= 1
+    lo = max(min_row_elems, last + 1)
+    for cand in range(hi, lo - 1, -2):
+        if numel % cand == 0:
+            return (numel // cand, cand)
+
+    # 3. Fallback: merged trailing dims if still wider than last
+    if cols > last:
+        return (numel // cols, cols)
+    return None
+
+
+def to_device_row_major_wide(
+    tensor: Any,
+    device: Any,
+    *,
+    dtype: Any = None,
+    target_shape: tuple[int, ...] | None = None,
+    min_row_elems: int = 256,
+    max_row_elems: int = 4096,
+) -> Any:
+    """Upload a host torch.Tensor to `device` in ROW_MAJOR_LAYOUT via wide rows.
+
+    When the target last dimension is narrow (< `min_row_elems`), reshapes on host to a wide
+    2D `(rows, cols)` view, uploads once in ROW_MAJOR_LAYOUT, and reshapes on device back to
+    `target_shape` (default: `tuple(tensor.shape)`).
+    """
+    import ttnn
+
+    if dtype is None:
+        dtype = ttnn.bfloat16
+    shape = tuple(int(d) for d in (target_shape if target_shape is not None else tensor.shape))
+    wide = wide_row_major_shape(shape, min_row_elems=min_row_elems, max_row_elems=max_row_elems)
+    t_contig = tensor.contiguous()
+    if wide is None:
+        if tuple(t_contig.shape) != shape:
+            t_contig = t_contig.reshape(shape)
+        return ttnn.from_torch(t_contig, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    x_wide = ttnn.from_torch(
+        t_contig.reshape(wide),
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+    )
+    if wide == shape:
+        return x_wide
+    return ttnn.reshape(x_wide, shape)
+
+
+def from_device_row_major_wide(
+    tt_tensor: Any,
+    *,
+    target_shape: tuple[int, ...] | None = None,
+    min_row_elems: int = 256,
+    max_row_elems: int = 4096,
+) -> Any:
+    """Read a ROW_MAJOR_LAYOUT ttnn tensor to host torch.Tensor via wide rows.
+
+    Reshapes narrow-last-dim tensors on device to a wide 2D `(rows, cols)` shape before
+    `ttnn.to_torch`, then reshapes on host to `target_shape` (default: `tuple(tt_tensor.shape)`).
+    """
+    import ttnn
+
+    orig_shape = tuple(int(d) for d in tt_tensor.shape)
+    out_shape = tuple(int(d) for d in (target_shape if target_shape is not None else orig_shape))
+    wide = None
+    if orig_shape and orig_shape[-1] < min_row_elems:
+        wide = wide_row_major_shape(out_shape, min_row_elems=min_row_elems, max_row_elems=max_row_elems)
+        if wide is None:
+            wide = wide_row_major_shape(orig_shape, min_row_elems=min_row_elems, max_row_elems=max_row_elems)
+
+    if wide is not None and wide != orig_shape:
+        t_wide = ttnn.reshape(tt_tensor, wide)
+        host = ttnn.to_torch(t_wide)
+    else:
+        host = ttnn.to_torch(tt_tensor)
+
+    if tuple(host.shape) != out_shape:
+        host = host.reshape(out_shape)
+    return host
+
+
 def open_device(chip: int = 0, *, l1_small_size: int = 0):
     """Open chip number `chip` (its /dev/tenstorrent index) on its own."""
     pin(chip)

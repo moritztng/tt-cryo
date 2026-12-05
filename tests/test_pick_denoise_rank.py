@@ -247,6 +247,31 @@ def test_cli_pick_denoise_rank_dry_run_json(capsys):
         assert data["backend_available"] is True
 
 
+def test_denoise_pool2x_rejects_mixed_batch_sizes(monkeypatch):
+    """TTNNTopazDenoiser._pool2x must reject mixing batch sizes (max_pool2d cache collision)."""
+    import sys
+    import types
+    from tt_microscopy.pick.denoise import TTNNTopazDenoiser
+
+    fake_ttnn = types.SimpleNamespace(
+        ROW_MAJOR_LAYOUT="RM",
+        DRAM_MEMORY_CONFIG="DRAM",
+        to_layout=lambda x, layout: x,
+        reshape=lambda x, shape: x,
+        max_pool2d=lambda **kw: kw["input_tensor"],
+        to_memory_config=lambda x, cfg: x,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+
+    eng = TTNNTopazDenoiser.__new__(TTNNTopazDenoiser)
+    eng._pool_batch_size = None
+    assert eng._pool2x("x", 1, 64, 64, 48)[1:] == (32, 32)
+    assert eng._pool2x("x", 1, 32, 32, 48)[1:] == (16, 16)
+    with pytest.raises(ValueError, match="constant batch size B"):
+        eng._pool2x("x", 2, 64, 64, 48)
+
+
+
 @pytest.mark.skipif(
     os.environ.get("TT_MICROSCOPY_DEVICE_TESTS") != "1",
     reason="Set TT_MICROSCOPY_DEVICE_TESTS=1 with TT_VISIBLE_DEVICES=<card> to run Blackhole device parity tests",
