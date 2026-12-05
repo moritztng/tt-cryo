@@ -58,9 +58,9 @@ reproduction scripts live in [`docs/benchmarks.md`](docs/benchmarks.md).
 | **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **53.30 s** (1x chip) | 44.64 s / 44.64 s | 0.84x raw, **4.89x/$** | Map Pearson 1.0000, FSC 1.0000 |
 | **Blush RELION hook** (EMPIAR-11807 88 kDa, `182^3`) | **1.75 s** (1x chip) | 2.33 s / 2.33 s (stock hook) | **1.33x** raw, **7.77x/$** | Recovers **3.007 Å** under 1.5x noise, 0 NaNs |
 | **Blush 3D U-Net** (`128^3` / `256^3`) | **0.62 s / 6.48 s** (1x chip) | 1.05 s / 8.74 s (fair fp16 B=16: 0.43 s / 2.50 s) | **1.68x / 1.35x** vs stock; **4.06x / 2.25x/$** vs fair | PCC >= 0.9995, FSC >= 0.9993, 0 NaNs |
-| **RELION `ClassRanker v1.0`** (`B=64`) | **22,324 cls/s** (1x chip) | 52,133 / 67,955 cls/s | 0.33x raw, **1.92x/$** | PCC 0.999993, 100% selection match |
-| **Topaz-Denoise `unet`** (`3838x3710` full micrograph) | **1.54 s/mic** (1x chip) | 1.86 s / 0.373 s (full-frame fp16) | **1.21x** vs stock; **1.41x/$** vs fair | PCC 0.999997, PSNR 75.16 dB |
-| **Topaz `resnet8_u64` picking** (`3838x3710`, strided / dense) | **43.3 / 8.83 mic/s** (1x chip, `B=1`) | 70.0 / 22.9 (fair B=8: 312.4 / 132.4) | 0.14x / 0.07x raw, 0.81x / 0.39x/$ (B=1 bound) | PCC 0.99999, F1 0.9980 / 1.0000 |
+| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **21,814 / 27,564 cls/s** (1x chip) | 52,133 / 67,955 (`B=64`), 139,125 (`B=256`) | 0.32x raw (`B=64`), **2.15x/$** (`B=128` vs `B=64`) / **1.16x/$** (`B=256`) | PCC 0.999624, 100% selection match |
+| **Topaz-Denoise `unet`** (`3838x3710` full micrograph) | **0.933 s/mic** (1x chip, `1280+96` tiled) | 1.864 s / 0.373 s (full-frame fp16) | **2.00x** vs stock; **2.33x/$** (DGX) / **1.07x/$** (PCIe) vs fair | PCC 0.999997, PSNR 74.74 dB |
+| **Topaz `resnet8_u64` picking** (`3838x3710`, strided / dense) | **65.4 (`B=8`) / 15.6 mic/s** (1x chip) | 70.0 / 22.9 (fair B=8: 312.4 / 132.4) | **1.22x/$** strided (`s=4`), 0.69x/$ dense (`s=8`) vs fair | PCC 0.99999, F1 0.998 / 1.000 |
 | **MotionCor3 (`40x4096^2`, `1x1` / `5x5`)** | **15.39 s / 21.99 s** (1x chip; **936 / 655 mov/hr** on 4-chip QB2) | — (L40S CUDA ref: 4.58 s for 54-fr EER) | Sub-pixel RMS **0.0042 / 0.0018 px** vs CPU | PCC 0.999996 / 0.999999 (dose-weighted) |
 | **Box-256 2D FFT** (on-device C2C) | **556.9k img/s** (p300c) | 628.9k (fp32) / 1,064.7k (fp16) | 0.52x raw, **3.05x/$** | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
 
