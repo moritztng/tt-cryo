@@ -38,16 +38,16 @@ or MotionCor2). Stages exchange standard RELION STAR and MRC2014 files.
 ## Verified benchmarks
 
 Every Blackhole timing samples `/sys/class/tenstorrent/tenstorrent!<idx>/tt_aiclk` during active
-compute (all measured at 1268 to 1350 MHz, median 1350 MHz). Baselines use the same datasets and
+compute (all measured at 1243 to 1350 MHz, median 1350 MHz). Baselines use the same datasets and
 CPU speed patches. Full protocols, energy numbers, and caveats live in [`docs/benchmarks.md`](docs/benchmarks.md).
 
 | Workload | Hardware | Measured result | Baseline | Parity |
 |---|---|---|---|---|
 | **EMPIAR-10028 `Refine3D`** (80S ribosome, 105k ptcls, box 360) | 32x BH Galaxy | **1,338 s** (**2.08x**, **3.31x/$**) | 8x A100 SXM4: 2,782.7 s (1x A100: 8,180 s) | 3.2376 Å masked (GPU seed band 3.2266 to 3.2704 Å) |
 | **EMPIAR-11807 Blush 3D U-Net** (88 kDa CAK kinase, `182^3` / `256^3`) | 1x BH chip | **2.88 s** (`182^3`) / **12.67 s** (`256^3`, **37.1 ms/blk**, **2.2x to 2.9x** vs 8-thr CPU) | PyTorch fp32: **3.007 Å** (`256^3`: 27.46 s CPU) | PCC 0.99993, recovers **3.007 Å** under 1.5x noise, 0 NaNs |
-| **Topaz `resnet8_u64` picking** (`3838x3710`, strided / dense) | 1x BH p300c | **30.48 / 6.44 mic/s** (**23.9x / 9.7x** vs CPU) | CPU: 1.27 / 0.66 mic/s | PCC 0.99999, F1 0.9980 / 1.0000 |
-| **Topaz-Denoise `unet`** (`3838x3710`, tiled `512+128`) | 1x BH p300c | **5.15 s/mic** (**10.3x** vs CPU) | CPU: 53.02 s/mic (est) | PCC 0.999997, PSNR 75.11 dB |
-| **RELION `ClassRanker v1.0`** (`B=64`, 36 active classes) | 1x BH p300c | **5,328.6 classes/s** (**2.03x** vs CPU) | CPU: 2,620.8 classes/s | PCC 0.999993, 100% selection match |
+| **Topaz `resnet8_u64` picking** (`3838x3710`, strided / dense) | 1x BH p300c | **40.27 / 8.44 mic/s** (**14.9x / 8.3x** vs CPU) | CPU: 2.71 / 1.01 mic/s | PCC 0.99999, F1 0.9980 / 1.0000 |
+| **Topaz-Denoise `unet`** (`3838x3710`, tiled `512+128`) | 1x BH p300c | **2.97 s/mic** (**15.0x** vs CPU) | CPU: 44.40 s/mic (est) | PCC 0.999997, PSNR 75.11 dB |
+| **RELION `ClassRanker v1.0`** (`B=64`, 36 active classes) | 1x BH p300c | **16,800.3 classes/s** (**4.78x** vs CPU) | CPU: 3,513.0 classes/s | PCC 0.999993, 100% selection match |
 | **RELION `Class3D`** (`K=3`, box 256, 200 to 400 ptcls) | 1x BH p300c | **16.88 s / 36.39 s** (**1.29x / 1.11x** vs CPU) | 16-core CPU: 21.74 s / 40.30 s | Class agreement 1.0000, map Pearson >= 0.99989 |
 | **RELION `Class2D` EM** (`K=50`, box 256, 200 ptcls, 2 iters) | 1x BH Galaxy chip | **11.24 s** (`2.08 s` device, **4.48x** vs unbatched; ~7.5 s init) | 16-core CPU: 7.08 s | Class agreement 1.0000, weighted corr 1.0000 |
 | **Box-256 2D FFT** (`bf16`, on-device) | 1x BH p300c / p150 | **556,900 / 616,078 img/s** | 16.2x vs stock `ttnn` matmuls | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |

@@ -55,11 +55,11 @@ Measured on real RELION 5.0 tutorial micrographs (`3838x3710`) and 2D class aver
 
 | Model | Mode | Parity vs PyTorch fp32 | 1x Blackhole | CPU baseline | Speedup vs CPU | Active AICLK |
 |---|---|---|---:|---:|---:|---|
-| Topaz `resnet8_u64` | Strided (`scale=4`) | PCC 0.999990, F1 0.9980 | **30.48 mic/s** | 1.27 mic/s | **23.9x** | 1331 to 1350 MHz |
-| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`) | PCC 0.999993, F1 1.0000 | **6.44 mic/s** | 0.66 mic/s | **9.7x** | 1318 to 1350 MHz |
-| Topaz-Denoise `unet` | Tiled `512+128` (`3838x3710`) | PCC 0.999997, 75.11 dB | **0.194 mic/s** (5.15 s) | 53.02 s (est) | **10.3x** | 1293 to 1350 MHz |
-| Topaz-Denoise `unet-small` | Tiled `512+128` (`3838x3710`) | PCC 0.999997, 71.85 dB | **0.203 mic/s** (4.92 s) | 47.64 s (est) | **9.7x** | 1287 to 1350 MHz |
-| RELION `ClassRanker v1.0` | `B=64` | PCC 0.999993, 100% match | **5,328.6 classes/s** | 2,620.8 classes/s | **2.03x** | 1350 MHz |
+| Topaz `resnet8_u64` | Strided (`scale=4`) | PCC 0.999990, F1 0.9980 | **40.27 mic/s** (24.8 ms) | 2.71 mic/s | **14.9x** | 1350 MHz |
+| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`) | PCC 0.999993, F1 1.0000 | **8.44 mic/s** (118.4 ms) | 1.01 mic/s | **8.3x** | 1318 to 1350 MHz |
+| Topaz-Denoise `unet` | Tiled `512+128` (`3838x3710`) | PCC 0.999997, 75.11 dB | **0.337 mic/s** (2.97 s) | 44.40 s (est) | **15.0x** | 1300 to 1350 MHz |
+| Topaz-Denoise `unet-small` | Tiled `512+128` (`3838x3710`) | PCC 0.999997, 71.85 dB | **0.355 mic/s** (2.82 s) | 44.63 s (est) | **15.8x** | 1243 to 1350 MHz |
+| RELION `ClassRanker v1.0` | `B=64` | PCC 0.999993, 100% match | **16,800.3 classes/s** (3.81 ms) | 3,513.0 classes/s | **4.78x** | 1343 to 1350 MHz |
 
 ## 5. Box-256 2D FFT Primitive
 

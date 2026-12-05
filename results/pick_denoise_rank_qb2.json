@@ -1,5 +1,5 @@
 {
-  "chip": 2,
+  "chip": 0,
   "micrograph": "20170629_00021_frameImage.mrc",
   "micrograph_shape": [
     3838,
@@ -21,11 +21,11 @@
       "pick_iou": 1.0,
       "picks_pt": 117,
       "picks_tt": 117,
-      "ttnn_ms_per_mic": 155.28,
-      "ttnn_mic_per_sec": 6.44,
-      "cpu_ms_per_mic": 1503.83,
-      "cpu_mic_per_sec": 0.66,
-      "speedup_vs_cpu": 9.68,
+      "ttnn_ms_per_mic": 118.44,
+      "ttnn_mic_per_sec": 8.44,
+      "cpu_ms_per_mic": 985.76,
+      "cpu_mic_per_sec": 1.01,
+      "speedup_vs_cpu": 8.32,
       "aiclk_mhz": {
         "min_mhz": 1318,
         "max_mhz": 1350,
@@ -43,13 +43,13 @@
       "pick_iou": 0.996,
       "picks_pt": 246,
       "picks_tt": 247,
-      "ttnn_ms_per_mic": 32.8,
-      "ttnn_mic_per_sec": 30.48,
-      "cpu_ms_per_mic": 785.14,
-      "cpu_mic_per_sec": 1.27,
-      "speedup_vs_cpu": 23.93,
+      "ttnn_ms_per_mic": 24.83,
+      "ttnn_mic_per_sec": 40.27,
+      "cpu_ms_per_mic": 369.63,
+      "cpu_mic_per_sec": 2.71,
+      "speedup_vs_cpu": 14.89,
       "aiclk_mhz": {
-        "min_mhz": 1331,
+        "min_mhz": 1350,
         "max_mhz": 1350,
         "median_mhz": 1350,
         "n_samples": 13
@@ -69,15 +69,15 @@
         3838,
         3710
       ],
-      "ttnn_full_s": 5.153,
-      "ttnn_mic_per_sec": 0.194,
-      "cpu_est_full_s": 53.02,
-      "speedup_vs_cpu": 10.29,
+      "ttnn_full_s": 2.968,
+      "ttnn_mic_per_sec": 0.337,
+      "cpu_est_full_s": 44.4,
+      "speedup_vs_cpu": 14.96,
       "aiclk_mhz": {
-        "min_mhz": 1293,
+        "min_mhz": 1300,
         "max_mhz": 1350,
         "median_mhz": 1350,
-        "n_samples": 75
+        "n_samples": 74
       }
     },
     "unet-small": {
@@ -92,15 +92,15 @@
         3838,
         3710
       ],
-      "ttnn_full_s": 4.92,
-      "ttnn_mic_per_sec": 0.203,
-      "cpu_est_full_s": 47.64,
-      "speedup_vs_cpu": 9.68,
+      "ttnn_full_s": 2.819,
+      "ttnn_mic_per_sec": 0.355,
+      "cpu_est_full_s": 44.63,
+      "speedup_vs_cpu": 15.83,
       "aiclk_mhz": {
-        "min_mhz": 1287,
+        "min_mhz": 1243,
         "max_mhz": 1350,
         "median_mhz": 1350,
-        "n_samples": 73
+        "n_samples": 69
       }
     }
   },
@@ -111,15 +111,15 @@
     "max_abs_diff": 0.001404,
     "sel_match_0_5": true,
     "sel_match_0_15": true,
-    "ttnn_ms_per_64_classes": 12.01,
-    "ttnn_classes_per_sec": 5328.6,
-    "cpu_classes_per_sec": 2620.8,
-    "speedup_vs_cpu": 2.03,
+    "ttnn_ms_per_64_classes": 3.81,
+    "ttnn_classes_per_sec": 16800.3,
+    "cpu_classes_per_sec": 3513.0,
+    "speedup_vs_cpu": 4.78,
     "aiclk_mhz": {
-      "min_mhz": 1350,
+      "min_mhz": 1343,
       "max_mhz": 1350,
       "median_mhz": 1350,
-      "n_samples": 13
+      "n_samples": 5
     }
   }
 }
