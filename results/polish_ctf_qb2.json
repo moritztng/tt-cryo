@@ -1,5 +1,5 @@
 {
-  "host": "tt-quietbox2",
+  "host": "quietbox2",
   "cpu_count": 16,
   "chip": 2,
   "timestamp_utc": "2026-12-05T19:47:47Z",

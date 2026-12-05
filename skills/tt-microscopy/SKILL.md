@@ -1,6 +1,6 @@
 ---
 name: tt-microscopy
-description: Install, discover, verify, build, and run zero-NVIDIA cryo-EM workflows on Tenstorrent Blackhole hardware (or CPU-only with RELION speed patches) using the `tt-microscopy` CLI. Use when setting up cryo-EM on Tenstorrent, inspecting CLI schema, diagnosing host/device readiness, building patched RELION 5, streaming live microscope data, or launching MotionCor3, denoising, picking, 2D/3D classification, ClassRanker, Blush regularization, or 3D auto-refinement jobs.
+description: Install, discover, verify, build, and run zero-NVIDIA cryo-EM workflows on Tenstorrent Blackhole hardware (or CPU-only with RELION speed patches) using the `tt-microscopy` CLI. Use when setting up cryo-EM on Tenstorrent, inspecting CLI schema, diagnosing host/device readiness, building patched RELION 5, streaming live microscope data, or launching MotionCor3, denoising, picking, 2D/3D classification, ClassRanker, Blush regularization, 3D auto-refinement, CTF refinement, or Bayesian polishing jobs.
 ---
 
 # tt-microscopy
@@ -84,6 +84,10 @@ tt-microscopy refine --preset galaxy --ranks 9 --threads 288 --pool 12 --blush -
 
 # Standalone Blush 3D U-Net map regularization (Blackhole ttnn)
 tt-microscopy blush --in-map half1_unfil.mrc --out-map half1_blush.mrc --chip 0 --strides 32 --json
+
+# CTF Refinement and Bayesian Polishing (Blackhole ttnn or --backend cpu)
+tt-microscopy ctf-refine --i Refine3D/job010/run_data.star --half1 half1.mrc --half2 half2.mrc --o CtfRefine/job011 --fit-defocus --fit-beamtilt --fit-aberrations --fit-aniso-mag --chip 0 --dry-run --json
+tt-microscopy polish --i Refine3D/job010/run_data.star --movies-dir Movies/ --half1 half1.mrc --half2 half2.mrc --o Polish/job012 --polish --chip 0 --dry-run --json
 
 # End-to-end STAR-native pipeline with idempotent receipt-based resume
 tt-microscopy run --i movies.star --o pipeline_out --preset workstation --blush --resume --dry-run --json
