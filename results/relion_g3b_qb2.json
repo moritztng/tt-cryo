@@ -1,0 +1,98 @@
+{
+  "schema": "tt-microscopy/relion-g3b/v1",
+  "date": "2026-12-05",
+  "host": "tt-quietbox2 (Blackhole p150/p300c, card 3 /dev/tenstorrent/3, AMD EPYC host)",
+  "branch": "wk/tmx2-opt-relion",
+  "baseline_commit": "c273f58",
+  "preset": "workstation (TT_RELION_MULTI2D_HIFI4=1, TT_RELION_COARSE_HIFI4=0, TT_RELION_COARSE_MIN_WORK=1000000, TT_RELION_BATCH=16, TT_RELION_BATCH_WAIT_MS=2)",
+  "a100_baseline_status": "pending (state/tmx2/GPU-BASELINE.md not yet landed)",
+  "workloads": {
+    "class2d_em_256_k50_1k_2it": {
+      "dataset": "EMPIAR-10028 subset (1,000 particles, box 256, K=50, 2 EM iters, --j 16)",
+      "cpu_wall_s": 31.33,
+      "main_tt_wall_s": 12.76,
+      "main_tt_dev_s": 2.12,
+      "opt_tt_wall_s": 10.66,
+      "opt_tt_wall_min_s": 10.44,
+      "opt_tt_dev_s": 0.55,
+      "opt_tt_prod_s": 0.087,
+      "opt_tt_imgdig_s": 0.149,
+      "speedup_vs_cpu": 2.94,
+      "speedup_vs_main_tt": 1.20,
+      "dev_speedup_vs_main_tt": 3.85,
+      "aiclk_mhz": "1343-1350",
+      "parity_vs_cpu": {
+        "class_agreement": 1.0,
+        "psi_mad_deg": 0.0,
+        "weighted_class_corr": 1.0
+      }
+    },
+    "class2d_vdam_256_k50_1k_10it": {
+      "dataset": "EMPIAR-10028 subset (1,000 particles, box 256, K=50, 10 VDAM iters, --j 16)",
+      "cpu_wall_s": 98.40,
+      "main_tt_wall_s": 30.28,
+      "main_tt_dev_s": 7.23,
+      "opt_tt_wall_s": 18.47,
+      "opt_tt_wall_min_s": 18.21,
+      "opt_tt_dev_s": 1.61,
+      "opt_tt_prod_s": 0.281,
+      "opt_tt_imgdig_s": 0.436,
+      "speedup_vs_cpu": 5.33,
+      "speedup_vs_main_tt": 1.64,
+      "dev_speedup_vs_main_tt": 4.49,
+      "aiclk_mhz": "1337-1350",
+      "parity_vs_cpu": {
+        "class_agreement": 1.0,
+        "psi_mad_deg": 0.0,
+        "weighted_class_corr": 0.999999
+      }
+    },
+    "class3d_40a_256_k3_200_2it": {
+      "dataset": "EMPIAR-10028 subset (200 particles, box 256, K=3, ini_high=40 A, 2 iters, --j 16)",
+      "cpu_wall_s": 20.13,
+      "main_tt_wall_s": 15.40,
+      "opt_tt_wall_s": 12.62,
+      "opt_tt_dev_s": 3.25,
+      "speedup_vs_cpu": 1.60,
+      "speedup_vs_main_tt": 1.22,
+      "aiclk_mhz": "1331-1350",
+      "parity_vs_cpu": {
+        "class_agreement": 1.0,
+        "max_dist": 0.0,
+        "map_pearsons": [1.0, 1.0, 1.0],
+        "fsc_gt_20a": 1.0
+      }
+    },
+    "class3d_15a_256_k3_400_3it": {
+      "dataset": "EMPIAR-10028 subset (400 particles, box 256, K=3, ini_high=15 A, 3 iters, --j 16)",
+      "cpu_wall_s": 37.67,
+      "main_tt_wall_s": 24.80,
+      "opt_tt_wall_s": 18.88,
+      "opt_tt_dev_s": 7.84,
+      "speedup_vs_cpu": 2.00,
+      "speedup_vs_main_tt": 1.31,
+      "aiclk_mhz": "1325-1350",
+      "parity_vs_cpu": {
+        "class_agreement": 1.0,
+        "max_dist": 0.0,
+        "map_pearsons": [1.0, 1.0, 1.0],
+        "fsc_gt_15a": 1.0
+      }
+    },
+    "initial_model_vdam_64_k1_500_20it": {
+      "dataset": "RELION 5.0 tutorial beta-gal (500 particles, box 64, K=1, 20 VDAM iters, --j 8)",
+      "cpu_wall_s": 87.34,
+      "main_tt_wall_s": 56.67,
+      "opt_tt_wall_s": 53.30,
+      "opt_tt_dev_s": 13.86,
+      "coarse_handled": 7780,
+      "coarse_declined": 220,
+      "speedup_vs_cpu": 1.64,
+      "aiclk_mhz": "1325-1350",
+      "parity_vs_cpu": {
+        "map_pearson": 1.0,
+        "fsc_gt_15a": 1.0
+      }
+    }
+  }
+}

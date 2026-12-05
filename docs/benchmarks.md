@@ -19,20 +19,18 @@ Measured on one 32-chip Tenstorrent Blackhole Galaxy versus a tuned 8x NVIDIA A1
 
 ## 2. RELION-5 Classification & InitialModel (Single Blackhole Card vs 16-Core CPU)
 
-Measured on one Blackhole p300c card (`workstation` preset with `OWN_DIRECT` fine-pass fusion and warm kernel cache) versus unpatched RELION 5.0 (`--j 16 --cpu`) on the same AMD EPYC host (interleaved A/B runs).
+Measured on one Blackhole card (`workstation` preset with warm kernel cache; `results/relion_g3b_qb2.json`) versus unpatched RELION 5.0 (`--j 16 --cpu`, or `--j 8 --cpu` for 64 px `InitialModel`) on the same AMD EPYC host.
 
-| Job | Dataset / Size | 1x Blackhole | 16-core CPU | Ratio | Parity vs CPU | Active AICLK |
+| Job | Dataset / Size | 1x Blackhole | CPU baseline | Ratio | Parity vs CPU | Active AICLK |
 |---|---|---:|---:|---:|---|---|
-| `Class3D` (`K=3`, 40 A) | 256 px, 200 ptcls, 2 iters | **12.04 s** (`dev=3.78-3.86 s`) | 18.27 s | **1.52x** | Agreement 1.0000, map Pearson 1.0000 | 1343 to 1350 MHz |
-| `Class3D` (`K=3`, 15 A) | 256 px, 400 ptcls, 3 iters | **19.37 s** (`dev=8.91-8.93 s`) | 35.04 s | **1.81x** | Agreement 1.0000, map Pearson >= 0.99989 | 1331 to 1350 MHz |
+| `Class2D` EM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 2 iters | **10.66 s** (`dev=0.55 s`) | 31.33 s | **2.94x** | Agreement 1.0000, psi MAD 0.0 deg, corr 1.0000 | 1343 to 1350 MHz |
+| `Class2D` VDAM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 10 iters | **18.47 s** (`dev=1.61 s`) | 98.40 s | **5.33x** | Agreement 1.0000, psi MAD 0.0 deg, corr 0.999999 | 1337 to 1350 MHz |
+| `Class3D` (`K=3`, 40 A) | 256 px, 200 ptcls, 2 iters | **12.62 s** (`dev=3.25 s`) | 20.13 s | **1.60x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1331 to 1350 MHz |
+| `Class3D` (`K=3`, 15 A) | 256 px, 400 ptcls, 3 iters | **18.88 s** (`dev=7.84 s`) | 37.67 s | **2.00x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1325 to 1350 MHz |
+| `InitialModel` VDAM | 64 px tutorial, 500 ptcls, 20 iters | **53.30 s** (`dev=13.86 s`, 7,780 calls) | 87.34 s | **1.64x** | Map Pearson 1.0000, FSC (>15 A) 1.0000 | 1325 to 1350 MHz |
 | `Refine3D` MPI (`-np 3`) | 64 px tutorial, 500 ptcls | **39.01 s** (`dev=21.89 s`) | 52.33 s | **1.34x** | Half-map Pearson 1.0000, FSC 1.0000 | 1337 to 1350 MHz |
-| `Class2D` EM (`K=50`, 200 ptcls) | 256 px, 200 ptcls, 2 iters (1x BH Galaxy chip) | **8.89 s** (`dev=1.44-1.56 s`, 32 batches) | 6.96 s | 5.67x vs unbatched (0.78x wall incl. 1.3 s JIT) | Agreement 1.0000, weighted corr 1.0000 | 1343 to 1350 MHz |
-| `Class2D` EM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 2 iters (1x BH Galaxy chip) | **20.61 s** (`dev=4.03-4.12 s`, 166 batches) | 23.47 s | **1.14x** end-to-end (**1.41x** steady-state/ptcl) | Agreement 1.0000, weighted corr 1.0000 | 1343 to 1350 MHz |
-| `Class2D` VDAM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 10 iters (1x BH Galaxy chip) | **43.17 s** (`dev=9.88 s`, warm; 54.31 s cold) | 63.49 s | **1.47x** (1.17x cold) | Agreement 1.0000, psi MAD 0.0 deg, corr 1.0000 | 1331 to 1350 MHz |
-| `Class2D` VDAM (`K=10`) | 64 px tutorial, 500 ptcls, 20 iters (1x BH Galaxy chip) | **8.29 s** (auto CPU below 5e7 work) | 8.09 s | 0.98x (was 21.57 s / 0.37x) | Agreement 1.0000, psi MAD 0.0 deg, corr 1.0000 | 1350 MHz |
-| `InitialModel` VDAM | 64 px tutorial, 500 ptcls, 20 iters (1x BH Galaxy chip) | **56.67 s** (auto CPU below 5e7 work) | 56.39 s | 1.00x (was 97.31 s / 0.58x) | Map Pearson 1.0000, FSC (>15 A) 1.0000 | 1350 MHz |
 
-Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default) collapses all `K` classes per particle into one `[K * O_psi, P]` device call, uses tight `{256, 384, 512}` row buckets, caps batch size to RELION's `--j` thread count, and overlaps `device_server` startup with RELION's pre-iteration CPU setup. Unified work-size gates (`TT_RELION_COARSE_MIN_WORK=50000000`, `TT_RELION_FINE_MIN_WORK=5000000`, set to `0` to force device) keep tiny low-resolution calls that fit in CPU L1/L2 cache on host threads while routing production 256 to 360 px iterations to Blackhole. For 3D candidate filtering, the compiled C `window_cut_fast` helper cuts candidate post-processing (`rd_post_s`) by 2.63x (10.62 to 4.04 s on 168.75M candidates, bit-exact). On 256 px `Class2D`, Blackhole reaches 1.14x end-to-end (1.41x steady-state) on EM and 1.47x end-to-end on VDAM, while tiny 64 px tutorial VDAM jobs match 16-core CPU out of the box under `--preset workstation`.
+Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default) collapses all `K` classes per particle into one device call, pairs a compiled OpenMP C reference projector (`project_2d_multi_c`) with an on-chip shift-basis cache and blocked dense-output transpose, and uses `HiFi4` on the 2D multi-class path while keeping 3D coarse passes on Ozaki (`COARSE_HIFI4=0`) for exact 1.0000 map parity at 15 A. Lowering the coarse work threshold to `1e6` (`TT_RELION_COARSE_MIN_WORK=1000000`) routes early `Class2D` VDAM iterations, `Class3D`, and 64 px `InitialModel` directly to Blackhole without CPU fallback. On 256 px `Class2D`, device compute is now 5.2% of EM wall time (0.55 s / 10.66 s) and 8.7% of VDAM wall time (1.61 s / 18.47 s); remaining wall time is RELION host-side FFT, CTF, and back-projection.
 
 ## 3. Blush 3D U-Net Regularization & Small-Particle (<100 kDa) Validation
 
