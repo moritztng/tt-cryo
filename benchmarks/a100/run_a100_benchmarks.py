@@ -61,6 +61,7 @@ from tt_microscopy.refine.blush import (
     pad_volume_for_blocks,
     rescale_fourier,
     scanning_block_coords,
+    slice_volume_from_pad,
 )
 
 
@@ -477,9 +478,7 @@ def _blush_denoise_batched_gpu(
     infer_grid[nonzero] /= count_grid[nonzero]
     infer_grid[count_grid < 1e-1] = 0.0
     infer_grid = (infer_grid * mask_t) * (std + 1e-8) + mean
-    d0, h0, w0 = pad_offset
-    D, H, W = work_shape
-    out_np = infer_grid[d0 : d0 + D, h0 : h0 + H, w0 : w0 + W].numpy().astype(np.float32)
+    out_np = slice_volume_from_pad(infer_grid, pad_offset, work_shape).numpy().astype(np.float32)
     t_total = time.perf_counter() - t0
     return out_np, {
         "blocks_run": len(active),
@@ -1039,11 +1038,200 @@ def bench_fft2d(n_images: int = 1760, box: int = 256, n_runs: int = 30) -> dict[
     return results
 
 
+# ---------------------------------------------------------------------------
+# 8b. Large-Frame FP32 2D FFT Primitive (cuFFT: 512..4096, K2 3838x3710, K3 5760x4092)
+# ---------------------------------------------------------------------------
+def bench_fft2d_4k(n_runs: int = 20) -> dict[str, Any]:
+    shapes: list[tuple[str, int, int, int]] = [
+        ("patch_512x512_b25", 25, 512, 512),
+        ("frame_1024x1024_b16", 16, 1024, 1024),
+        ("frame_2048x2048_b8", 8, 2048, 2048),
+        ("frame_4096x4096_b1", 1, 4096, 4096),
+        ("frame_4096x4096_b8", 8, 4096, 4096),
+        ("k2_3838x3710_b1", 1, 3838, 3710),
+        ("k2_3838x3710_b8", 8, 3838, 3710),
+        ("k3_5760x4092_b1", 1, 5760, 4092),
+        ("k3_5760x4092_b4", 4, 5760, 4092),
+    ]
+    out: dict[str, Any] = {}
+    rng = torch.Generator(device="cuda").manual_seed(123)
+    for label, b, h, w in shapes:
+        entry: dict[str, Any] = {"batch": b, "shape": [h, w]}
+        try:
+            xr = torch.randn((b, h, w), device="cuda", dtype=torch.float32, generator=rng)
+            for op_name, fn in [
+                ("rfft2_fp32", lambda t=xr: torch.fft.rfft2(t)),
+                ("irfft2_fp32", lambda t=torch.fft.rfft2(xr), s=(h, w): torch.fft.irfft2(t, s=s)),
+            ]:
+                for _ in range(3):
+                    fn()
+                torch.cuda.synchronize()
+                ts: list[float] = []
+                for _ in range(n_runs):
+                    t0 = time.perf_counter()
+                    fn()
+                    torch.cuda.synchronize()
+                    ts.append(time.perf_counter() - t0)
+                med_s = statistics.median(ts)
+                entry[op_name] = {
+                    "ms_per_batch": _stats(ts, 1000.0),
+                    "ms_per_frame": round(med_s * 1000.0 / b, 4),
+                    "frames_per_sec": round(b / med_s, 1),
+                }
+            # C2C fp32 (skip huge b*h*w if memory tight, fits easily on 40GB A100)
+            xc = torch.complex(xr, torch.randn((b, h, w), device="cuda", dtype=torch.float32, generator=rng))
+            for _ in range(3):
+                torch.fft.fft2(xc)
+            torch.cuda.synchronize()
+            ts = []
+            for _ in range(n_runs):
+                t0 = time.perf_counter()
+                torch.fft.fft2(xc)
+                torch.cuda.synchronize()
+                ts.append(time.perf_counter() - t0)
+            med_s = statistics.median(ts)
+            entry["c2c_fp32"] = {
+                "ms_per_batch": _stats(ts, 1000.0),
+                "ms_per_frame": round(med_s * 1000.0 / b, 4),
+                "frames_per_sec": round(b / med_s, 1),
+            }
+            del xr, xc
+            torch.cuda.empty_cache()
+            print(
+                f"[FFT2D-FP32 {label}] rfft2={entry['rfft2_fp32']['ms_per_frame']:.3f} ms/f "
+                f"({entry['rfft2_fp32']['frames_per_sec']:.1f} f/s) "
+                f"c2c={entry['c2c_fp32']['ms_per_frame']:.3f} ms/f",
+                flush=True,
+            )
+        except Exception as exc:
+            torch.cuda.empty_cache()
+            entry["error"] = str(exc)
+        out[label] = entry
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 9. MotionCor3 CUDA Benchmark (synthetic cryo-EM movies matching K2 / 4k / K3)
+# ---------------------------------------------------------------------------
+def _make_synthetic_movie_mrc(
+    dst: Path,
+    *,
+    n_frames: int,
+    ny: int,
+    nx: int,
+    voxel_size: float,
+    seed: int = 42,
+) -> list[tuple[float, float]]:
+    """Generate a deterministic float32 MRC movie stack with known smooth beam-induced drift."""
+    rng = np.random.default_rng(seed)
+    # Realistic cryo-EM-like base image (low-pass filtered random signal + blobs) on GPU for speed
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    base = torch.randn((ny, nx), device="cuda", dtype=torch.float32, generator=g)
+    # Smooth slightly in Fourier space so cross-correlation has realistic signal
+    fy = torch.fft.fftfreq(ny, device="cuda")[:, None]
+    fx = torch.fft.rfftfreq(nx, device="cuda")[None, :]
+    r2 = fy * fy + fx * fx
+    filt = torch.exp(-r2 / (2.0 * 0.08 * 0.08))
+    base_ft = torch.fft.rfft2(base) * filt
+    # Smooth curved drift trajectory (total ~6 px across movie)
+    t = np.linspace(0.0, 1.0, n_frames, dtype=np.float64)
+    shifts = [(float(4.5 * np.sqrt(ti) + 1.2 * ti), float(-3.0 * np.sqrt(ti) + 0.8 * ti * ti)) for ti in t]
+    frames = np.empty((n_frames, ny, nx), dtype=np.float32)
+    ky = (2.0 * np.pi * fy).to(torch.float32)
+    kx = (2.0 * np.pi * fx).to(torch.float32)
+    for i, (dx, dy) in enumerate(shifts):
+        phase = -(ky * dy + kx * dx)
+        shifted_ft = base_ft * torch.complex(torch.cos(phase), torch.sin(phase))
+        sig = torch.fft.irfft2(shifted_ft, s=(ny, nx))
+        noise = torch.randn((ny, nx), device="cuda", dtype=torch.float32, generator=g) * 0.5
+        frames[i] = (sig + noise + 10.0).cpu().numpy()
+    del base, base_ft, filt, fy, fx, r2, ky, kx
+    torch.cuda.empty_cache()
+    write_mrc(dst, frames, voxel_size=voxel_size)
+    return shifts
+
+
+def bench_motioncor3(motioncor3_bin: Path | None, work_dir: Path, n_runs: int = 3) -> dict[str, Any]:
+    if motioncor3_bin is None or not motioncor3_bin.is_file():
+        return {"error": f"MotionCor3 binary not available ({motioncor3_bin})"}
+
+    mc_dir = work_dir / "motioncor3"
+    mc_dir.mkdir(parents=True, exist_ok=True)
+    cases = [
+        ("k2_3838x3710_24f", 24, 3710, 3838, 0.885, 1.277, 200, None),
+        ("f4k_4096x4096_40f", 40, 4096, 4096, 0.83, 1.25, 300, None),
+        ("k3_5760x4092_40f", 40, 4092, 5760, 0.83, 1.25, 300, "1.5"),
+    ]
+    out: dict[str, Any] = {"binary": str(motioncor3_bin)}
+    for label, nf, ny, nx, pix, dose, kv, ftbin in cases:
+        in_mrc = mc_dir / f"{label}.mrc"
+        _make_synthetic_movie_mrc(in_mrc, n_frames=nf, ny=ny, nx=nx, voxel_size=pix, seed=42)
+        case_res: dict[str, Any] = {
+            "frames": nf,
+            "shape": [ny, nx],
+            "pix_size_a": pix,
+            "fm_dose": dose,
+            "kv": kv,
+        }
+        for mode_name, patch_args in [("global_only", []), ("patch_5x5", ["-Patch", "5", "5"])]:
+            times: list[float] = []
+            last_tail = ""
+            err = None
+            with NvidiaSmiSampler(0.5) as smi:
+                for idx in range(n_runs + 1):
+                    out_mrc = mc_dir / f"{label}_{mode_name}_{idx}.mrc"
+                    cmd = [
+                        str(motioncor3_bin),
+                        "-InMrc", str(in_mrc),
+                        "-OutMrc", str(out_mrc),
+                        "-PixSize", str(pix),
+                        "-FmDose", str(dose),
+                        "-Kv", str(kv),
+                        "-Gpu", "0",
+                        "-GpuMemUsage", "0.8",
+                    ] + patch_args
+                    if ftbin is not None:
+                        cmd += ["-FtBin", ftbin]
+                    t0 = time.perf_counter()
+                    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
+                    dt = time.perf_counter() - t0
+                    last_tail = p.stdout[-600:]
+                    if p.returncode != 0:
+                        err = f"rc={p.returncode}"
+                        break
+                    if idx > 0:
+                        times.append(dt)
+                    for f in mc_dir.glob(f"{label}_{mode_name}_{idx}*"):
+                        try:
+                            f.unlink()
+                        except OSError:
+                            pass
+            if err is not None:
+                case_res[mode_name] = {"error": err, "tail": last_tail}
+            else:
+                st = _stats(times)
+                st["movies_per_hour"] = round(3600.0 / st["median"], 1)
+                st["smi"] = smi.summary
+                case_res[mode_name] = st
+                print(
+                    f"[MotionCor3 {label} {mode_name}] med={st['median']:.3f}s "
+                    f"({st['movies_per_hour']:.1f} movies/hr)",
+                    flush=True,
+                )
+        try:
+            in_mrc.unlink()
+        except OSError:
+            pass
+        out[label] = case_res
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fair 1x NVIDIA A100 benchmark suite for tt-microscopy.")
     ap.add_argument("--data-dir", required=True, help="Root containing empiar_11807/ and relion50_tutorial/Tutorial5.0/")
     ap.add_argument("--relion-bin", required=True, help="Directory with CUDA-built relion_refine & relion_refine_mpi")
-    ap.add_argument("--work-dir", default="/work/bench_tmp", help="Scratch directory for RELION runs")
+    ap.add_argument("--motioncor3-bin", default="", help="Optional path to CUDA-built MotionCor3 binary")
+    ap.add_argument("--work-dir", default="/work/bench_tmp", help="Scratch directory for RELION/MotionCor3 runs")
     ap.add_argument("--out", required=True, help="Output JSON path")
     ap.add_argument("--n-runs", type=int, default=3, help="Number of steady timed runs per benchmark (default: 3)")
     args = ap.parse_args()
@@ -1068,8 +1256,11 @@ def main() -> int:
 
     _save()
 
-    # Run fastest/highest-signal GPU neural & primitive benchmarks first, then RELION CUDA
+    # Run fastest/highest-signal GPU neural & primitive benchmarks first, then RELION CUDA + MotionCor3
     payload["fft2d_box256"] = bench_fft2d(1760, 256, n_runs=30)
+    _save()
+
+    payload["fft2d_fp32_large"] = bench_fft2d_4k(n_runs=20)
     _save()
 
     payload["class_ranker_v1"] = bench_class_ranker(select_dir, n_runs=30)
@@ -1082,6 +1273,10 @@ def main() -> int:
     _save()
 
     payload["blush_3d_unet"] = bench_blush(half1_path, n_runs=args.n_runs)
+    _save()
+
+    mc3_bin = Path(args.motioncor3_bin) if args.motioncor3_bin else None
+    payload["motioncor3_cuda"] = bench_motioncor3(mc3_bin, work_dir, n_runs=args.n_runs)
     _save()
 
     payload["relion5_cuda"] = bench_relion(Path(args.relion_bin), tutorial_dir, work_dir, n_runs=args.n_runs)
