@@ -297,6 +297,11 @@ class LiveStageExecutor:
             from tt_microscopy.pick.denoise import TTNNTopazDenoiser
 
             dev = self._get_ttnn_device(chip)
+            # Keep at most one traced engine per chip to avoid cross-model trace DRAM collisions
+            for (c, _), picker in self._topaz_engines.items():
+                if c == chip:
+                    picker._trace_enabled = False
+                    picker._traces.clear()
             self._denoise_engines[key] = TTNNTopazDenoiser(dev, model_name=model_name)
         return self._denoise_engines[key]
 
@@ -306,7 +311,12 @@ class LiveStageExecutor:
             from tt_microscopy.pick.topaz import TTNNTopazPicker
 
             dev = self._get_ttnn_device(chip)
-            self._topaz_engines[key] = TTNNTopazPicker(dev, model_name=model_name)
+            engine = TTNNTopazPicker(dev, model_name=model_name)
+            # When co-resident with Topaz-Denoise on the same chip, let Denoise own trace capture
+            has_denoiser = any(c == chip for c, _ in self._denoise_engines)
+            if has_denoiser or self.config.denoise or self.config.small_particle:
+                engine._trace_enabled = False
+            self._topaz_engines[key] = engine
         return self._topaz_engines[key]
 
     def _get_ranker_engine(self, chip: int) -> Any:
