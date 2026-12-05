@@ -813,7 +813,7 @@ def build_parser() -> argparse.ArgumentParser:
             p_nn.add_argument("--out", "--o", dest="out", required=True, help="Output directory for denoised MRC files.")
             p_nn.add_argument("--backend", choices=["ttnn", "torch"], default="ttnn", help="Execution backend (default: ttnn).")
             p_nn.add_argument("--model", choices=["unet", "unet-small"], default="unet", help="Topaz-Denoise model (default: unet).")
-            p_nn.add_argument("--patch-size", type=int, default=512, help="Interior tile size, multiple of 32 (default: 512).")
+            p_nn.add_argument("--patch-size", type=int, default=1024, help="Interior tile size, multiple of 32 (default: 1024).")
             p_nn.add_argument("--padding", type=int, default=128, help="Reflect-padded halo per patch, multiple of 32 (default: 128).")
         elif stage_name == "rank":
             p_nn.add_argument("--optimiser", "--i", dest="input", required=True, help="Input optimiser.star, model.star, or Class2D/Select directory.")
