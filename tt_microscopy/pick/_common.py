@@ -20,7 +20,7 @@ import torch
 from tt_microscopy.primitives.device import aiclk
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "tt-microscopy" / "weights"
-DEFAULT_L1_SMALL_SIZE = 65536
+DEFAULT_L1_SMALL_SIZE = 131072
 DEFAULT_TRACE_REGION_SIZE = 64 * 1024 * 1024
 BATCH_PAD_MULTIPLE = 32
 
@@ -218,8 +218,13 @@ class AiclkSampler:
         }
 
 
-def make_compute_config(device: Any, *, math_fidelity: str = "HiFi4") -> Any:
-    """Standard fp32-dest-acc compute config for high-PCC Blackhole CNNs."""
+def make_compute_config(
+    device: Any,
+    *,
+    math_fidelity: str = "HiFi4",
+    fp32_dest_acc_en: bool = True,
+) -> Any:
+    """Standard compute config for high-PCC Blackhole CNNs."""
     import ttnn
 
     fid = getattr(ttnn.MathFidelity, math_fidelity)
@@ -227,7 +232,7 @@ def make_compute_config(device: Any, *, math_fidelity: str = "HiFi4") -> Any:
         device.arch(),
         math_fidelity=fid,
         math_approx_mode=False,
-        fp32_dest_acc_en=True,
+        fp32_dest_acc_en=fp32_dest_acc_en,
         packer_l1_acc=True,
     )
 
@@ -244,7 +249,10 @@ class TTNNConv2dOp:
     stride: tuple[int, int] = (1, 1)
     padding: tuple[int, int] = (0, 0)
     dilation: tuple[int, int] = (1, 1)
-    activation: str | None = None  # None or "relu"
+    activation: str | None = None  # None, "relu", or "leaky_relu"
+    leaky_relu_slope: float = 0.1
+    output_layout: str | None = None  # None (TILE) or "row_major"
+    weights_dtype: str = "bfloat16"  # "bfloat16" or "bfloat8_b"
     l1_full: bool = False
     shard_layout: str | None = None  # None, "height", or "block"
     deallocate_activation: bool = False
@@ -265,6 +273,9 @@ class TTNNConv2dOp:
         padding: int | tuple[int, int] = 0,
         dilation: int | tuple[int, int] = 1,
         activation: str | None = None,
+        leaky_relu_slope: float = 0.1,
+        output_layout: str | None = None,
+        weights_dtype: str = "bfloat16",
         l1_full: bool = False,
         shard_layout: str | None = None,
         deallocate_activation: bool = False,
@@ -297,6 +308,9 @@ class TTNNConv2dOp:
             padding=p,
             dilation=d,
             activation=activation,
+            leaky_relu_slope=leaky_relu_slope,
+            output_layout=output_layout,
+            weights_dtype=weights_dtype,
             l1_full=l1_full,
             shard_layout=shard_layout,
             deallocate_activation=deallocate_activation,
@@ -319,11 +333,16 @@ class TTNNConv2dOp:
         act_cfg = None
         if self.activation == "relu":
             act_cfg = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
+        elif self.activation == "leaky_relu":
+            act_cfg = ttnn.UnaryWithParam(ttnn.UnaryOpType.LEAKY_RELU, float(self.leaky_relu_slope))
+        w_dt = ttnn.bfloat8_b if self.weights_dtype == "bfloat8_b" else ttnn.bfloat16
         cfg_kw: dict[str, Any] = {
-            "weights_dtype": ttnn.bfloat16,
+            "weights_dtype": w_dt,
             "activation": act_cfg,
             "deallocate_activation": self.deallocate_activation,
         }
+        if self.output_layout == "row_major":
+            cfg_kw["output_layout"] = ttnn.ROW_MAJOR_LAYOUT
         if self.shard_layout == "height":
             cfg_kw["shard_layout"] = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
         elif self.shard_layout == "block":
