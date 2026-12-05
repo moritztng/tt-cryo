@@ -229,6 +229,7 @@ class Resident:
         self.free = None
         self.models = OrderedDict()  # model_key -> {tab, geom, pf, nbytes, refs, bal, ref_key}
         self.multi2d_cache = None    # (rkey, refs, bal) for batched multi-class 2D coarse passes
+        self._turn_cache = OrderedDict()  # (pkey, rows, dr, tx, ty) -> (cos, sin) on chip
         self.pixsets = {}       # key -> (pixel coordinates on the chip, P, NC)
         self.phase = {}         # key -> the same coordinates in the chip's K order, for _shift
         self.pages = {}         # key -> the coordinates once per image page, for _direct_pages
@@ -401,6 +402,10 @@ class Resident:
                 self._free_model_refs(e)
                 if k == self.model_key:
                     self.refs, self.bal, self.ref_key = [], None, None
+        if self._dram_free() < need_bytes + DRAM_HEADROOM and self._turn_cache:
+            while self._turn_cache:
+                _, (oc, os_) = self._turn_cache.popitem(last=False)
+                _free(oc, os_)
         if self._dram_free() < need_bytes + DRAM_HEADROOM and self.multi2d_cache is not None:
             self._drop_multi2d()
         while self.models and (len(self.models) >= MAX_MODELS or self._dram_free() < need_bytes + DRAM_HEADROOM):
@@ -884,6 +889,24 @@ class Resident:
             _free(ta, tb, px, py)
             return r
         tU, tV = (_rep(self._put(np.pad(v, ((0, nb - len(v)), (0, 0)))), rows // nb) for v in (U, V))
+        if self.dev is not None and rows <= 2048:
+            tkey = (self.pkey, rows, np.ascontiguousarray(dr, np.int32).tobytes(),
+                    np.ascontiguousarray(tx, np.float32).tobytes(), np.ascontiguousarray(ty, np.float32).tobytes())
+            cached = self._turn_cache.get(tkey)
+            if cached is not None:
+                self._turn_cache.move_to_end(tkey)
+                c, s = cached
+            else:
+                c, s = self._turn(tx, ty, lin)
+                self._turn_cache[tkey] = (c, s)
+                while len(self._turn_cache) > 8:
+                    _, (oc, os_) = self._turn_cache.popitem(last=False)
+                    _free(oc, os_)
+            cu, sv = ttnn.multiply(c, tU), ttnn.multiply(s, tV)
+            _free(tU, tV)
+            A = ttnn.add(cu, sv)
+            _free(cu, sv)
+            return A
         return self._turn_rows(tx, ty, lin, tU, tV)
 
     def _turn_rows(self, tx, ty, lin, tU, tV):
@@ -1375,8 +1398,8 @@ class Resident:
         return out
 
     def d2_multi2d(self, ref_key, mdls, eul, cls_counts, X, Y, initY, maxR2, pf,
-                   xr, xi, w, tx, ty, pn, x, y, out=None):
-        """Batched multi-class 2D coarse diff2: float32 [R, sum(cls_counts)].
+                   xr, xi, w, tx, ty, pn, x, y, out=None, prior=None):
+        """Batched multi-class 2D coarse diff2: float32 [R, sum(cls_counts)] or candidates when prior is set.
 
         Projects all K 2D classes into one [K * O_psi, K_chip] reference set once per iteration
         (cached in self.multi2d_cache, isolated from single-model self.models so fine passes never
@@ -1384,14 +1407,19 @@ class Resident:
         """
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
         O, R = len(eul), len(tx)
-        out = np.empty((R, O), np.float32) if out is None else out
-        if O == 0 or R == 0:
-            return out
+        if prior is None:
+            out = np.empty((R, O), np.float32) if out is None else out
+            if O == 0 or R == 0:
+                return out
+        elif O == 0 or R == 0:
+            return (np.empty(0, np.int32), np.empty(0, np.int32), np.empty(0, np.float32),
+                    np.full(xr.shape[0], np.inf, np.float64))
         if self.free is None:
             self.free = self._dram_free()
         hifi4 = MULTI2D_HIFI4
-        rkey = (ref_key, self.n, self.n2, hifi4) if ref_key is not None else None
-        ref_bytes = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * self.n2 * self.Kp if hifi4 == 2 else 2 * (self.n + self.n2) * self.Kp)
+        n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
+        rkey = (ref_key, n, n2, hifi4) if ref_key is not None else None
+        ref_bytes = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
         omax = max(OBLK, self.free // 3 // ref_bytes // OBLK * OBLK)
         can_cache = rkey is not None and O <= omax
         saved = (self.refs, self.bal, self.ref_key)
@@ -1412,13 +1440,13 @@ class Resident:
                 ref_r, ref_i = project_2d_multi_host(mdls, eul, cls_counts, x, y, X, Y, initY, maxR2, pf)
                 refs = self._pack_multi2d_refs(self._kchip(ref_r, ref_i))
                 t0 = self._mark("proj_s", t0, (self.NC,), -(-O // OBLK))
-                bal = self._balance(refs, ma, ma2, self.n, self.n2, hifi4=hifi4)
+                bal = self._balance(refs, ma, ma2, n, n2, hifi4=hifi4)
                 self._mark("refdig_s", t0, (self.Kp,), -(-O // OBLK))
                 self._drop_multi2d()
                 self.multi2d_cache = (rkey, refs, bal)
             try:
                 self.refs, self.bal, self.ref_key = refs, bal, rkey
-                return self.d2(eul, xr, xi, w, tx, ty, pn, x, y, ref_key=ref_key, out=out, pre=pre, tight_rows=True)
+                return self.d2(eul, xr, xi, w, tx, ty, pn, x, y, ref_key=ref_key, out=out, prior=prior, pre=pre, tight_rows=True)
             finally:
                 self.refs, self.bal, self.ref_key = saved
         # Uncached / oversized fallback (O > omax or ref_key is None): stream in omax chunks.
