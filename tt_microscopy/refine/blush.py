@@ -269,13 +269,18 @@ def _trilinear_1d_matrix(length: int) -> torch.Tensor:
 
 
 def _conv3d_block_dims(c_in_pad: int, c_out_pad: int, d: int, h: int, w: int) -> tuple[int, int, int, int, int]:
-    """Choose L1-safe Conv3dConfig blocking for Blackhole."""
-    c_in_blk = min(c_in_pad, 32 if (h >= 16 and c_in_pad >= 64) else 64)
+    """Choose L1-safe, throughput-tuned Conv3dConfig blocking for Blackhole."""
+    c_in_blk = min(c_in_pad, 32)
     c_out_blk = min(c_out_pad, 64)
-    t_blk = 1
-    h_blk = min(h, 8 if c_in_pad >= 64 else 16)
-    w_blk = min(w, 16)
-    return t_blk, h_blk, w_blk, c_in_blk, c_out_blk
+    if d >= 64:
+        return 4, 4, 16, c_in_blk, c_out_blk
+    if d >= 32:
+        return 4, 4, 16, c_in_blk, c_out_blk
+    if d >= 16:
+        return 1, min(h, 8), min(w, 16), c_in_blk, c_out_blk
+    if d >= 8:
+        return 4, min(h, 4), min(w, 8), c_in_blk, c_out_blk
+    return min(d, 4), min(h, 4), min(w, 4), c_in_blk, c_out_blk
 
 
 @dataclass
@@ -285,6 +290,7 @@ class _TTConvNormAct:
     in_pad: int
     out_pad: int
     spatial: int
+    t_blk: int
     c_in_blk: int
     c_out_blk: int
     h_blk: int
@@ -325,16 +331,53 @@ class BlushUNetTTNN:
 
         self._allocations: list[Any] = []
         self._use_max_pool2d = True
+        self._use_add_skip_merge = (
+            self.width < CHANNEL_ALIGN and 2 * self.width == CHANNEL_ALIGN and self.block_size >= 64
+        )
+        self._trace_id: Any = None
+        self._trace_in_dev: Any = None
+        self._trace_out_dev: Any = None
+        self._trace_failed: bool = False
+        try:
+            device.enable_program_cache()
+        except Exception:
+            pass
 
-        # Precompute transposed 1D trilinear align_corners=True matrices (L, 2*L) for right-broadcast matmul
+        # Precompute 1D trilinear align_corners=True matrices for upsampling
         self._up_mats_t: dict[int, Any] = {}
+        self._up_mat32_1: Any = None
+        self._up_mat32_64: Any = None
         spatial = self.block_size
         for _ in range(self.depth):
             spatial //= 2
-            mat_t = _trilinear_1d_matrix(spatial).T.reshape(1, 1, spatial, 2 * spatial).contiguous()
+            mat = _trilinear_1d_matrix(spatial)
+            mat_t = mat.T.reshape(1, 1, spatial, 2 * spatial).contiguous()
             t_mat = ttnn.from_torch(mat_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
             self._up_mats_t[spatial] = t_mat
             self._allocations.append(t_mat)
+            if spatial == 32:
+                m1 = ttnn.from_torch(
+                    mat.reshape(1, 1, 64, 32).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                )
+                m64 = ttnn.from_torch(
+                    mat.reshape(1, 1, 64, 32).repeat(1, 64, 1, 1).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                )
+                m4096 = ttnn.from_torch(
+                    mat.reshape(1, 1, 64, 32).repeat(1, 4096, 1, 1).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                )
+                self._up_mat32_1 = m1
+                self._up_mat32_64 = m64
+                self._up_mat32_4096 = m4096
+                self._allocations.extend([m1, m64, m4096])
 
         # Precompute valid-row masks for any spatial volume N_vox = s^3 not divisible by 32 (e.g. 2^3 = 8)
         self._vox_masks: dict[int, Any] = {}
@@ -359,7 +402,12 @@ class BlushUNetTTNN:
         self.up: list[tuple[_TTConvNormAct, _TTConvNormAct]] = []
         for i in range(self.depth):
             s *= 2
-            self.up.append(self._load_double_conv(state_dict, f"up.{i}.conv.double_conv", s))
+            # Place up[depth-2].conv2 valid channels into [16:32] so the final s=64 skip merge
+            # is a single TILE ttnn.add(skip, up_h) instead of 5D ROW_MAJOR slice+slice+concat.
+            out2_offset = self.width if (self._use_add_skip_merge and i == self.depth - 2) else 0
+            self.up.append(
+                self._load_double_conv(state_dict, f"up.{i}.conv.double_conv", s, out2_ch_offset=out2_offset)
+            )
 
         # Upload outc (1x1x1 conv: 16 -> 2) as padded (32, 32) linear weights in TILE_LAYOUT
         w_out = state_dict["outc.weight"].detach().float().reshape(2, self.width)  # (2, 16)
@@ -378,6 +426,7 @@ class BlushUNetTTNN:
         prefix: str,
         idx: int,
         spatial: int,
+        out_ch_offset: int = 0,
     ) -> _TTConvNormAct:
         ttnn = self.ttnn
         w = state_dict[f"{prefix}.conv{idx}.weight"].detach().float()  # (Cout, Cin, 3, 3, 3)
@@ -387,17 +436,25 @@ class BlushUNetTTNN:
 
         out_ch, in_ch = int(w.shape[0]), int(w.shape[1])
         in_pad = align_channels(in_ch)
-        out_pad = align_channels(out_ch)
+        out_pad = align_channels(out_ch + out_ch_offset)
 
-        if out_pad > out_ch or in_pad > in_ch:
-            w = F.pad(w, (0, 0, 0, 0, 0, 0, 0, in_pad - in_ch, 0, out_pad - out_ch))
-        if out_pad > out_ch:
-            b = F.pad(b, (0, out_pad - out_ch))
+        if out_pad > out_ch or in_pad > in_ch or out_ch_offset > 0:
+            w_p = torch.zeros((out_pad, in_pad, 3, 3, 3), dtype=torch.float32)
+            w_p[out_ch_offset : out_ch_offset + out_ch, :in_ch] = w
+            w = w_p
+        if out_pad > out_ch or out_ch_offset > 0:
+            b_p = torch.zeros((out_pad,), dtype=torch.float32)
+            b_p[out_ch_offset : out_ch_offset + out_ch] = b
+            b = b_p
             # Zero gamma/beta on padded channels ensures silu(0) == 0 cleanly
-            g = F.pad(g, (0, out_pad - out_ch))
-            beta = F.pad(beta, (0, out_pad - out_ch))
+            g_p = torch.zeros((out_pad,), dtype=torch.float32)
+            g_p[out_ch_offset : out_ch_offset + out_ch] = g
+            g = g_p
+            beta_p = torch.zeros((out_pad,), dtype=torch.float32)
+            beta_p[out_ch_offset : out_ch_offset + out_ch] = beta
+            beta = beta_p
 
-        _, h_blk, w_blk, c_in_blk, c_out_blk = _conv3d_block_dims(in_pad, out_pad, spatial, spatial, spatial)
+        t_blk, h_blk, w_blk, c_in_blk, c_out_blk = _conv3d_block_dims(in_pad, out_pad, spatial, spatial, spatial)
         w_host = ttnn.from_torch(w.contiguous(), dtype=ttnn.bfloat16)
         w_tt = ttnn.experimental.prepare_conv3d_weights(
             weight_tensor=w_host,
@@ -430,6 +487,7 @@ class BlushUNetTTNN:
             in_pad=in_pad,
             out_pad=out_pad,
             spatial=spatial,
+            t_blk=t_blk,
             c_in_blk=c_in_blk,
             c_out_blk=c_out_blk,
             h_blk=h_blk,
@@ -445,42 +503,48 @@ class BlushUNetTTNN:
         state_dict: dict[str, torch.Tensor],
         prefix: str,
         spatial: int,
+        out2_ch_offset: int = 0,
     ) -> tuple[_TTConvNormAct, _TTConvNormAct]:
         return (
             self._load_conv_norm_act(state_dict, prefix, 1, spatial),
-            self._load_conv_norm_act(state_dict, prefix, 2, spatial),
+            self._load_conv_norm_act(state_dict, prefix, 2, spatial, out_ch_offset=out2_ch_offset),
         )
 
-    def _parallel_mean(self, x_tile: Any, b: int, nvox: int, out_pad: int) -> Any:
-        """Two-stage spatial mean that fans large H reductions across Tensix cores.
-
-        Reducing `(B, 1, 262144, 32)` along `dim=2` runs on one core column per batch item.
-        Splitting `nvox` across `dim=1` fans the inner reduction across up to 128 cores, cutting
-        s=64 InstanceNorm3d mean latency by ~22x with identical numerical parity.
-        """
+    def _parallel_mean(self, x_tile: Any, b: int, nvox: int, out_pad: int, mem_cfg: Any = None) -> Any:
+        """Two-stage spatial mean that fans large H reductions across Tensix cores."""
         ttnn = self.ttnn
+        if mem_cfg is None:
+            mem_cfg = ttnn.L1_MEMORY_CONFIG
         ntiles = nvox // CHANNEL_ALIGN
         chunks = (
-            128 if ntiles >= 256 and ntiles % 128 == 0 else
             64 if ntiles >= 128 and ntiles % 64 == 0 else
             32 if ntiles >= 64 and ntiles % 32 == 0 else
             1
         )
         if chunks == 1:
-            return ttnn.mean(x_tile, dim=2, keepdim=True, compute_kernel_config=self.ckc)
+            return ttnn.mean(x_tile, dim=2, keepdim=True, memory_config=mem_cfg, compute_kernel_config=self.ckc)
         x_split = ttnn.reshape(x_tile, (b, chunks, nvox // chunks, out_pad))
-        m1 = ttnn.mean(x_split, dim=2, keepdim=True, compute_kernel_config=self.ckc)
-        m2 = ttnn.mean(m1, dim=1, keepdim=True, compute_kernel_config=self.ckc)
+        m1 = ttnn.mean(x_split, dim=2, keepdim=True, memory_config=mem_cfg, compute_kernel_config=self.ckc)
+        m2 = ttnn.mean(m1, dim=1, keepdim=True, memory_config=mem_cfg, compute_kernel_config=self.ckc)
         ttnn.deallocate(m1)
         return m2
 
-    def _run_conv_norm_act(self, x: Any, layer: _TTConvNormAct, b: int) -> Any:
+    def _run_conv_norm_act(
+        self,
+        x: Any,
+        layer: _TTConvNormAct,
+        b: int,
+        return_tile: bool = False,
+        return_both: bool = False,
+        dealloc_in: bool = False,
+    ) -> Any:
         ttnn = self.ttnn
+        l1 = ttnn.L1_MEMORY_CONFIG
         s = layer.spatial
         cfg = ttnn.Conv3dConfig(
             weights_dtype=ttnn.bfloat16,
             output_layout=ttnn.ROW_MAJOR_LAYOUT,
-            T_out_block=1,
+            T_out_block=layer.t_blk,
             H_out_block=layer.h_blk,
             W_out_block=layer.w_blk,
             C_out_block=layer.c_out_blk,
@@ -499,60 +563,79 @@ class BlushUNetTTNN:
             padding=(1, 1, 1),
             padding_mode="zeros",
             groups=1,
+            memory_config=l1,
             compute_kernel_config=self.ckc,
         )
+        if dealloc_in:
+            ttnn.deallocate(x)
 
-        # InstanceNorm3d(affine=True, eps=1e-5) + SiLU in TILE_LAYOUT
+        # Fused L1-resident in-place InstanceNorm3d(affine=True, eps=1e-5) + SiLU in TILE_LAYOUT
         nvox = s * s * s
         y_2d = ttnn.reshape(y, (b, 1, nvox, layer.out_pad))
-        y_tile = ttnn.to_layout(y_2d, ttnn.TILE_LAYOUT)
+        y_tile = ttnn.to_layout(y_2d, ttnn.TILE_LAYOUT, memory_config=l1)
         ttnn.deallocate(y)
 
+        silu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)]
         if nvox % 32 == 0:
-            mean = self._parallel_mean(y_tile, b, nvox, layer.out_pad)
-            xc = ttnn.subtract(y_tile, mean)
-            ttnn.deallocate(y_tile)
-            ttnn.deallocate(mean)
-            xc2 = ttnn.square(xc)
-            var = self._parallel_mean(xc2, b, nvox, layer.out_pad)
+            mean = self._parallel_mean(y_tile, b, nvox, layer.out_pad, mem_cfg=l1)
+            xc2 = ttnn.subtract(
+                y_tile, mean, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE)], memory_config=l1
+            )
+            var = self._parallel_mean(xc2, b, nvox, layer.out_pad, mem_cfg=l1)
             ttnn.deallocate(xc2)
+            var_eps = ttnn.add(var, 1e-5, memory_config=l1)
+            ttnn.deallocate(var)
+            inv_std = ttnn.rsqrt(var_eps, memory_config=l1)
+            ttnn.deallocate(var_eps)
+            scale = ttnn.multiply(inv_std, layer.gamma, memory_config=l1)
+            ttnn.deallocate(inv_std)
+            mean_scale = ttnn.multiply(mean, scale, memory_config=l1)
+            ttnn.deallocate(mean)
+            bias_eff = ttnn.subtract(layer.beta, mean_scale, memory_config=l1)
+            ttnn.deallocate(mean_scale)
+            ttnn.multiply_(y_tile, scale)
+            ttnn.deallocate(scale)
+            ttnn.add_(y_tile, bias_eff, activations=silu_act)
+            ttnn.deallocate(bias_eff)
+            act = y_tile
         else:
             # Explicit masked reduction avoids reading physical TILE_LAYOUT padding rows
             inv_n = 1.0 / float(nvox)
             mask = self._vox_masks[nvox]
-            s_val = ttnn.sum(y_tile, dim=2, keepdim=True, compute_kernel_config=self.ckc)
-            mean = ttnn.multiply(s_val, inv_n)
+            s_val = ttnn.sum(y_tile, dim=2, keepdim=True, memory_config=l1, compute_kernel_config=self.ckc)
+            mean = ttnn.multiply(s_val, inv_n, memory_config=l1)
             ttnn.deallocate(s_val)
-            xc_raw = ttnn.subtract(y_tile, mean)
+            xc_raw = ttnn.subtract(y_tile, mean, memory_config=l1)
             ttnn.deallocate(y_tile)
             ttnn.deallocate(mean)
-            xc = ttnn.multiply(xc_raw, mask)
+            xc = ttnn.multiply(xc_raw, mask, memory_config=l1)
             ttnn.deallocate(xc_raw)
-            xc2 = ttnn.square(xc)
-            v_sum = ttnn.sum(xc2, dim=2, keepdim=True, compute_kernel_config=self.ckc)
+            xc2 = ttnn.square(xc, memory_config=l1)
+            v_sum = ttnn.sum(xc2, dim=2, keepdim=True, memory_config=l1, compute_kernel_config=self.ckc)
             ttnn.deallocate(xc2)
-            var = ttnn.multiply(v_sum, inv_n)
+            var = ttnn.multiply(v_sum, inv_n, memory_config=l1)
             ttnn.deallocate(v_sum)
+            var_eps = ttnn.add(var, 1e-5, memory_config=l1)
+            ttnn.deallocate(var)
+            inv_std = ttnn.rsqrt(var_eps, memory_config=l1)
+            ttnn.deallocate(var_eps)
+            scale = ttnn.multiply(inv_std, layer.gamma, memory_config=l1)
+            ttnn.deallocate(inv_std)
+            ttnn.multiply_(xc, scale)
+            ttnn.deallocate(scale)
+            ttnn.add_(xc, layer.beta, activations=silu_act)
+            act = xc
 
-        var_eps = ttnn.add(var, 1e-5)
-        ttnn.deallocate(var)
-        inv_std = ttnn.rsqrt(var_eps)
-        ttnn.deallocate(var_eps)
-        # Combine channel-wise inv_std and gamma (1 tile) before scaling the full volume
-        scale = ttnn.multiply(inv_std, layer.gamma)
-        ttnn.deallocate(inv_std)
-        scaled = ttnn.multiply(xc, scale)
-        ttnn.deallocate(xc)
-        ttnn.deallocate(scale)
-        shifted = ttnn.add(scaled, layer.beta)
-        ttnn.deallocate(scaled)
-        act = ttnn.silu(shifted)
-        ttnn.deallocate(shifted)
-
-        act_rm = ttnn.to_layout(act, ttnn.ROW_MAJOR_LAYOUT)
+        if return_tile:
+            return act
+        if return_both:
+            skip_dram = ttnn.to_memory_config(act, ttnn.DRAM_MEMORY_CONFIG)
+            act_rm = ttnn.to_layout(act, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+            ttnn.deallocate(act)
+            return ttnn.reshape(act_rm, (b, s, s, s, layer.out_pad)), skip_dram
+        act_rm = ttnn.to_layout(act, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
         ttnn.deallocate(act)
-        out = ttnn.reshape(act_rm, (b, s, s, s, layer.out_pad))
-        return out
+        return ttnn.reshape(act_rm, (b, s, s, s, layer.out_pad))
 
     def _run_double_conv(
         self,
@@ -560,13 +643,11 @@ class BlushUNetTTNN:
         block: tuple[_TTConvNormAct, _TTConvNormAct],
         b: int,
         dealloc_in: bool = False,
+        return_tile: bool = False,
+        return_both: bool = False,
     ) -> Any:
-        h = self._run_conv_norm_act(x, block[0], b)
-        if dealloc_in:
-            self.ttnn.deallocate(x)
-        out = self._run_conv_norm_act(h, block[1], b)
-        self.ttnn.deallocate(h)
-        return out
+        h = self._run_conv_norm_act(x, block[0], b, dealloc_in=dealloc_in)
+        return self._run_conv_norm_act(h, block[1], b, return_tile=return_tile, return_both=return_both, dealloc_in=True)
 
     def _max_pool3d_2_slice(self, x: Any, b: int, s: int, c_pad: int) -> Any:
         """Fallback MaxPool3d(2) via slice+maximum when device has l1_small_size=0."""
@@ -615,7 +696,7 @@ class BlushUNetTTNN:
                     stride=[2, 2],
                     padding=[0, 0],
                     dilation=[1, 1],
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
                 )
                 d = ttnn.max_pool2d(
                     input_tensor=hw,
@@ -627,7 +708,7 @@ class BlushUNetTTNN:
                     stride=[2, 1],
                     padding=[0, 0],
                     dilation=[1, 1],
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
                 )
                 ttnn.deallocate(hw)
                 return ttnn.reshape(d, (b, hs, hs, hs, c_pad))
@@ -637,54 +718,244 @@ class BlushUNetTTNN:
                 self._use_max_pool2d = False
         return self._max_pool3d_2_slice(x, b, s, c_pad)
 
-    def _trilinear_upsample_2(self, x: Any, b: int, s: int, c_pad: int) -> Any:
-        """Exact separable trilinear upsampling via 2D-flattened permute + matmul.
-
-        Flattening all non-interpolated dimensions into the row axis keeps every
-        matmul as a single 2D GEMM `(1, 1, M, s) @ (1, 1, s, 2s)` and avoids
-        the 64x tile-padding bloat of batched `(s, s)` slices at small spatial sizes.
-        """
+    def _trilinear_upsample_2(self, x: Any, b: int, s: int, c_pad: int, return_tile: bool = False) -> Any:
+        """Exact separable trilinear upsampling (align_corners=True) in L1."""
         ttnn = self.ttnn
+        l1 = ttnn.L1_MEMORY_CONFIG
         s2 = s * 2
         mat_t = self._up_mats_t[s]
 
+        # Fast zero-transpose TILE-resident path for s=32 -> 64 when c_pad=32 and b=1
+        if return_tile and b == 1 and s == 32 and c_pad == 32 and self._up_mat32_1 is not None:
+            t0 = ttnn.to_layout(ttnn.reshape(x, (1, 1, 32, 32768)), ttnn.TILE_LAYOUT, memory_config=l1)
+            yd = ttnn.matmul(self._up_mat32_1, t0, memory_config=l1, compute_kernel_config=self.ckc)
+            ttnn.deallocate(t0)
+            yh = ttnn.matmul(
+                self._up_mat32_64, ttnn.reshape(yd, (1, 64, 32, 1024)), memory_config=l1, compute_kernel_config=self.ckc
+            )
+            ttnn.deallocate(yd)
+            yw = ttnn.matmul(
+                self._up_mat32_4096,
+                ttnn.reshape(yh, (1, 4096, 32, 32)),
+                memory_config=l1,
+                compute_kernel_config=self.ckc,
+            )
+            ttnn.deallocate(yh)
+            return ttnn.reshape(yw, (1, 1, 64 * 64 * 64, 32))
+
         # Axis W: (B, D, H, W, C) -> (B, D, H, C, W)
-        p1 = ttnn.permute(x, (0, 1, 2, 4, 3))
-        t1 = ttnn.to_layout(ttnn.reshape(p1, (1, 1, b * s * s * c_pad, s)), ttnn.TILE_LAYOUT)
+        p1 = ttnn.permute(x, (0, 1, 2, 4, 3), memory_config=l1)
+        t1 = ttnn.to_layout(ttnn.reshape(p1, (1, 1, b * s * s * c_pad, s)), ttnn.TILE_LAYOUT, memory_config=l1)
         ttnn.deallocate(p1)
-        y1 = ttnn.matmul(t1, mat_t, compute_kernel_config=self.ckc)
+        y1 = ttnn.matmul(t1, mat_t, memory_config=l1, compute_kernel_config=self.ckc)
         ttnn.deallocate(t1)
-        r1 = ttnn.reshape(ttnn.to_layout(y1, ttnn.ROW_MAJOR_LAYOUT), (b, s, s, c_pad, s2))
+        r1 = ttnn.reshape(ttnn.to_layout(y1, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1), (b, s, s, c_pad, s2))
         ttnn.deallocate(y1)
 
         # Axis H: (B, D, H, C, 2W) -> (B, D, 2W, C, H)
-        p2 = ttnn.permute(r1, (0, 1, 4, 3, 2))
+        p2 = ttnn.permute(r1, (0, 1, 4, 3, 2), memory_config=l1)
         ttnn.deallocate(r1)
-        t2 = ttnn.to_layout(ttnn.reshape(p2, (1, 1, b * s * s2 * c_pad, s)), ttnn.TILE_LAYOUT)
+        t2 = ttnn.to_layout(ttnn.reshape(p2, (1, 1, b * s * s2 * c_pad, s)), ttnn.TILE_LAYOUT, memory_config=l1)
         ttnn.deallocate(p2)
-        y2 = ttnn.matmul(t2, mat_t, compute_kernel_config=self.ckc)
+        y2 = ttnn.matmul(t2, mat_t, memory_config=l1, compute_kernel_config=self.ckc)
         ttnn.deallocate(t2)
-        r2 = ttnn.reshape(ttnn.to_layout(y2, ttnn.ROW_MAJOR_LAYOUT), (b, s, s2, c_pad, s2))
+        r2 = ttnn.reshape(ttnn.to_layout(y2, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1), (b, s, s2, c_pad, s2))
         ttnn.deallocate(y2)
 
         # Axis D: (B, D, 2W, C, 2H) -> (B, 2H, 2W, C, D)
-        p3 = ttnn.permute(r2, (0, 4, 2, 3, 1))
+        p3 = ttnn.permute(r2, (0, 4, 2, 3, 1), memory_config=l1)
         ttnn.deallocate(r2)
-        t3 = ttnn.to_layout(ttnn.reshape(p3, (1, 1, b * s2 * s2 * c_pad, s)), ttnn.TILE_LAYOUT)
+        t3 = ttnn.to_layout(ttnn.reshape(p3, (1, 1, b * s2 * s2 * c_pad, s)), ttnn.TILE_LAYOUT, memory_config=l1)
         ttnn.deallocate(p3)
-        y3 = ttnn.matmul(t3, mat_t, compute_kernel_config=self.ckc)
+        y3 = ttnn.matmul(t3, mat_t, memory_config=l1, compute_kernel_config=self.ckc)
         ttnn.deallocate(t3)
-        r3 = ttnn.reshape(ttnn.to_layout(y3, ttnn.ROW_MAJOR_LAYOUT), (b, s2, s2, c_pad, s2))
+        r3 = ttnn.reshape(ttnn.to_layout(y3, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1), (b, s2, s2, c_pad, s2))
         ttnn.deallocate(y3)
 
         # Restore channels-last: (B, 2H, 2W, C, 2D) -> (B, 2D, 2H, 2W, C)
-        out = ttnn.permute(r3, (0, 4, 1, 2, 3))
+        out = ttnn.permute(r3, (0, 4, 1, 2, 3), memory_config=l1)
         ttnn.deallocate(r3)
+        if return_tile:
+            out_t = ttnn.to_layout(ttnn.reshape(out, (b, 1, s2 * s2 * s2, c_pad)), ttnn.TILE_LAYOUT, memory_config=l1)
+            ttnn.deallocate(out)
+            return out_t
         return out
+
+    def _forward_device(self, x_raw: Any, dealloc_input: bool = False) -> Any:
+        """Execute the full 3D U-Net on device from `(1, s, 2, s*s)` ROW_MAJOR input to `(1, s, 2, s*s)` output."""
+        ttnn = self.ttnn
+        l1 = ttnn.L1_MEMORY_CONFIG
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        b = 1
+        s = self.block_size
+
+        x_pad = ttnn.pad(x_raw, [(0, 0), (0, 0), (0, CHANNEL_ALIGN - 2), (0, 0)], 0.0, memory_config=l1)
+        if dealloc_input:
+            ttnn.deallocate(x_raw)
+        x_tile = ttnn.to_layout(x_pad, ttnn.TILE_LAYOUT, memory_config=l1)
+        ttnn.deallocate(x_pad)
+        x_t = ttnn.transpose(x_tile, 2, 3, memory_config=l1)
+        ttnn.deallocate(x_tile)
+        x_rm = ttnn.to_layout(x_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+        ttnn.deallocate(x_t)
+        x_tt = ttnn.reshape(x_rm, (1, s, s, s, CHANNEL_ALIGN))
+
+        if self._use_add_skip_merge:
+            h, skip0_tile = self._run_double_conv(x_tt, self.inc, b, dealloc_in=True, return_both=True)
+        else:
+            h = self._run_double_conv(x_tt, self.inc, b, dealloc_in=True)
+            skip0_tile = None
+
+        skips: list[tuple[Any, int, int, bool]] = []
+        cur_s = s
+        cur_ch = self.width
+        for i in range(self.depth):
+            if i == 0 and skip0_tile is not None:
+                skips.append((skip0_tile, cur_ch, align_channels(cur_ch), True))
+                pooled = self._max_pool3d_2(h, b, cur_s, align_channels(cur_ch))
+                ttnn.deallocate(h)
+            else:
+                skip_d = ttnn.to_memory_config(h, dram)
+                skips.append((skip_d, cur_ch, align_channels(cur_ch), False))
+                pooled = self._max_pool3d_2(h, b, cur_s, align_channels(cur_ch))
+                ttnn.deallocate(h)
+            cur_s //= 2
+            h = self._run_double_conv(pooled, self.down[i], b, dealloc_in=True)
+            cur_ch = self.down[i][1].out_ch
+
+        for i, (skip, skip_ch, skip_pad, skip_is_tile) in enumerate(reversed(skips)):
+            is_last_up = i == self.depth - 1
+            if skip_is_tile and self._use_add_skip_merge:
+                up_tile = self._trilinear_upsample_2(h, b, cur_s, align_channels(cur_ch), return_tile=True)
+                ttnn.deallocate(h)
+                cur_s *= 2
+                ttnn.add_(up_tile, skip)
+                ttnn.deallocate(skip)
+                cat_rm = ttnn.to_layout(up_tile, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+                ttnn.deallocate(up_tile)
+                cat = ttnn.reshape(cat_rm, (b, cur_s, cur_s, cur_s, CHANNEL_ALIGN))
+            else:
+                up_h = self._trilinear_upsample_2(h, b, cur_s, align_channels(cur_ch))
+                ttnn.deallocate(h)
+                cur_s *= 2
+                cur_pad = align_channels(cur_ch)
+                if skip_ch < skip_pad or cur_ch < cur_pad:
+                    if skip_ch < skip_pad:
+                        skip_s = ttnn.slice(skip, [0, 0, 0, 0, 0], [b, cur_s, cur_s, cur_s, skip_ch])
+                        ttnn.deallocate(skip)
+                    else:
+                        skip_s = skip
+                    if cur_ch < cur_pad:
+                        up_s = ttnn.slice(up_h, [0, 0, 0, 0, 0], [b, cur_s, cur_s, cur_s, cur_ch])
+                        ttnn.deallocate(up_h)
+                    else:
+                        up_s = up_h
+                    cat = ttnn.concat([skip_s, up_s], dim=-1, memory_config=l1)
+                    ttnn.deallocate(skip_s)
+                    ttnn.deallocate(up_s)
+                else:
+                    cat = ttnn.concat([skip, up_h], dim=-1, memory_config=l1)
+                    ttnn.deallocate(skip)
+                    ttnn.deallocate(up_h)
+            if is_last_up:
+                h_2d = self._run_double_conv(cat, self.up[i], b, dealloc_in=True, return_tile=True)
+            else:
+                h = self._run_double_conv(cat, self.up[i], b, dealloc_in=True)
+            cur_ch = self.up[i][1].out_ch
+
+        # outc: 1x1x1 linear projection (16->2, padded 32->32), transpose to (1, s, 2, s*s)
+        y_2d = ttnn.linear(
+            h_2d,
+            self._outc_w,
+            bias=self._outc_b,
+            transpose_b=True,
+            memory_config=l1,
+            compute_kernel_config=self.ckc,
+        )
+        ttnn.deallocate(h_2d)
+        y_4d = ttnn.reshape(y_2d, (1, s, s * s, CHANNEL_ALIGN))
+        y_t = ttnn.transpose(y_4d, 2, 3, memory_config=l1)
+        ttnn.deallocate(y_2d)
+        y_rm = ttnn.to_layout(y_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+        ttnn.deallocate(y_t)
+        y_2ch = ttnn.slice(y_rm, [0, 0, 0, 0], [1, s, 2, s * s], memory_config=dram)
+        ttnn.deallocate(y_rm)
+        return y_2ch
+
+    def _prepare_block_host(
+        self, grid: torch.Tensor, local_std: torch.Tensor
+    ) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
+        s = self.block_size
+        std = torch.std(grid, (-1, -2, -3), keepdim=True)
+        mean = torch.mean(grid, (-1, -2, -3), keepdim=True)
+        grid_standard = (grid - mean) / (std + 1e-12)
+        inp = (
+            torch.stack([grid_standard[0].reshape(s, s * s), local_std[0].reshape(s, s * s)], dim=1)
+            .unsqueeze(0)
+            .to(torch.bfloat16)
+            .contiguous()
+        )
+        return inp, grid_standard, mean, std
+
+    def _ensure_trace(self, inp_torch: torch.Tensor) -> bool:
+        if self._trace_id is not None:
+            return True
+        if self._trace_failed:
+            return False
+        ttnn = self.ttnn
+        try:
+            inp_host = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            in_dev = ttnn.allocate_tensor_on_device(inp_host.spec, self.device)
+            ttnn.copy_host_to_device_tensor(inp_host, in_dev)
+            # Warmup pass (populates program cache before trace capture)
+            y_warm = self._forward_device(in_dev, dealloc_input=False)
+            ttnn.deallocate(y_warm)
+            ttnn.synchronize_device(self.device)
+            # Capture trace
+            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+            y_out = self._forward_device(in_dev, dealloc_input=False)
+            ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            ttnn.synchronize_device(self.device)
+            self._trace_id = tid
+            self._trace_in_dev = in_dev
+            self._trace_out_dev = y_out
+            return True
+        except Exception:
+            self._trace_failed = True
+            return False
+
+    def submit_block_async(self, inp_torch: torch.Tensor) -> Any:
+        """Upload prepared `(1, s, 2, s*s)` bf16 block and launch trace asynchronously if available."""
+        ttnn = self.ttnn
+        if self._ensure_trace(inp_torch):
+            inp_host = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.copy_host_to_device_tensor(inp_host, self._trace_in_dev)
+            ttnn.execute_trace(self.device, self._trace_id, cq_id=0, blocking=False)
+            return None
+        x_raw = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+        return self._forward_device(x_raw, dealloc_input=True)
+
+    def read_block_output(
+        self,
+        pending_out: Any,
+        grid_standard: torch.Tensor,
+        mean: torch.Tensor,
+        std: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ttnn = self.ttnn
+        s = self.block_size
+        if pending_out is None:
+            y_host = ttnn.to_torch(self._trace_out_dev).float().reshape(1, s, 2, s, s)
+        else:
+            y_host = ttnn.to_torch(pending_out).float().reshape(1, s, 2, s, s)
+            ttnn.deallocate(pending_out)
+        delta = y_host[:, :, 0, :, :]
+        mask_logit = y_host[:, :, 1, :, :]
+        output = (grid_standard - delta) * (std + 1e-12) + mean
+        return output, mask_logit
 
     def forward_block(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one or more `(B, D, H, W)` blocks through the Blush 3D U-Net on Blackhole."""
-        ttnn = self.ttnn
         if grid.ndim == 3:
             grid = grid.unsqueeze(0)
             local_std = local_std.unsqueeze(0)
@@ -696,105 +967,34 @@ class BlushUNetTTNN:
                 masks.append(m)
             return torch.cat(outs, dim=0), torch.cat(masks, dim=0)
 
-        b = 1
-        s = int(grid.shape[-1])
         if tuple(grid.shape[1:]) != (self.block_size, self.block_size, self.block_size):
             raise ValueError(
                 f"BlushUNetTTNN expects block shape ({self.block_size}, {self.block_size}, {self.block_size}), "
                 f"got {tuple(grid.shape[1:])}"
             )
 
-        std = torch.std(grid, (-1, -2, -3), keepdim=True)
-        mean = torch.mean(grid, (-1, -2, -3), keepdim=True)
-        grid_standard = (grid - mean) / (std + 1e-12)
-
-        # Upload as (1, s, 2, s*s) with wide 8 KB rows (avoids 262k 4-byte row copies),
-        # pad channels 2->32 on device, and transpose to channels-last (1, s, s, s, 32).
-        inp = (
-            torch.stack([grid_standard[0].reshape(s, s * s), local_std[0].reshape(s, s * s)], dim=1)
-            .unsqueeze(0)
-            .to(torch.bfloat16)
-            .contiguous()
-        )
-        x_raw = ttnn.from_torch(inp, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
-        x_pad = ttnn.pad(x_raw, [(0, 0), (0, 0), (0, CHANNEL_ALIGN - 2), (0, 0)], 0.0)
-        ttnn.deallocate(x_raw)
-        x_tile = ttnn.to_layout(x_pad, ttnn.TILE_LAYOUT)
-        ttnn.deallocate(x_pad)
-        x_t = ttnn.transpose(x_tile, 2, 3)
-        ttnn.deallocate(x_tile)
-        x_rm = ttnn.to_layout(x_t, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(x_t)
-        x_tt = ttnn.reshape(x_rm, (1, s, s, s, CHANNEL_ALIGN))
-
-        h = self._run_double_conv(x_tt, self.inc, b, dealloc_in=True)
-        skips: list[tuple[Any, int, int]] = []
-        cur_s = s
-        cur_ch = self.width
-        for i in range(self.depth):
-            skips.append((h, cur_ch, align_channels(cur_ch)))
-            pooled = self._max_pool3d_2(h, b, cur_s, align_channels(cur_ch))
-            cur_s //= 2
-            h = self._run_double_conv(pooled, self.down[i], b, dealloc_in=True)
-            cur_ch = self.down[i][1].out_ch
-
-        for i, (skip, skip_ch, skip_pad) in enumerate(reversed(skips)):
-            up_h = self._trilinear_upsample_2(h, b, cur_s, align_channels(cur_ch))
-            ttnn.deallocate(h)
-            cur_s *= 2
-            cur_pad = align_channels(cur_ch)
-            if skip_ch < skip_pad or cur_ch < cur_pad:
-                if skip_ch < skip_pad:
-                    skip_s = ttnn.slice(skip, [0, 0, 0, 0, 0], [b, cur_s, cur_s, cur_s, skip_ch])
-                    ttnn.deallocate(skip)
-                else:
-                    skip_s = skip
-                if cur_ch < cur_pad:
-                    up_s = ttnn.slice(up_h, [0, 0, 0, 0, 0], [b, cur_s, cur_s, cur_s, cur_ch])
-                    ttnn.deallocate(up_h)
-                else:
-                    up_s = up_h
-                cat = ttnn.concat([skip_s, up_s], dim=-1)
-                ttnn.deallocate(skip_s)
-                ttnn.deallocate(up_s)
-            else:
-                cat = ttnn.concat([skip, up_h], dim=-1)
-                ttnn.deallocate(skip)
-                ttnn.deallocate(up_h)
-            h = self._run_double_conv(cat, self.up[i], b, dealloc_in=True)
-            cur_ch = self.up[i][1].out_ch
-
-        # outc: 1x1x1 linear projection (16->2, padded 32->32), transpose to (1, s, 2, s*s)
-        # so D2H reads 128 wide 8 KB rows (1 MB) instead of 262k 4-byte sticks.
-        h_2d = ttnn.to_layout(ttnn.reshape(h, (1, 1, s * s * s, CHANNEL_ALIGN)), ttnn.TILE_LAYOUT)
-        ttnn.deallocate(h)
-        y_2d = ttnn.linear(
-            h_2d,
-            self._outc_w,
-            bias=self._outc_b,
-            transpose_b=True,
-            compute_kernel_config=self.ckc,
-        )
-        ttnn.deallocate(h_2d)
-        y_4d = ttnn.reshape(y_2d, (1, s, s * s, CHANNEL_ALIGN))
-        y_t = ttnn.transpose(y_4d, 2, 3)
-        ttnn.deallocate(y_2d)
-        y_rm = ttnn.to_layout(y_t, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(y_t)
-        y_2ch = ttnn.slice(y_rm, [0, 0, 0, 0], [1, s, 2, s * s])
-        ttnn.deallocate(y_rm)
-        y_host = ttnn.to_torch(y_2ch).float().reshape(1, s, 2, s, s)
-        ttnn.deallocate(y_2ch)
-
-        delta = y_host[:, :, 0, :, :]
-        mask_logit = y_host[:, :, 1, :, :]
-        output = (grid_standard - delta) * (std + 1e-12) + mean
-        return output, mask_logit
+        inp, grid_standard, mean, std = self._prepare_block_host(grid, local_std)
+        pending = self.submit_block_async(inp)
+        return self.read_block_output(pending, grid_standard, mean, std)
 
     def __call__(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self.forward_block(grid, local_std)
 
     def close(self) -> None:
+        if self._trace_id is not None:
+            try:
+                self.ttnn.release_trace(self.device, self._trace_id)
+            except Exception:
+                pass
+            self._trace_id = None
+        for attr in ("_trace_in_dev", "_trace_out_dev"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                try:
+                    self.ttnn.deallocate(t)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         for t in self._allocations:
             try:
                 self.ttnn.deallocate(t)
@@ -841,18 +1041,16 @@ def get_radial_mask(box_size: int, radius: float, edge_width: float = 0.0) -> to
 
 def get_local_std(grid: torch.Tensor, size: int = 10) -> torch.Tensor:
     """Separable 3D Gaussian local standard deviation feature map."""
-    g = grid.unsqueeze(0).unsqueeze(0).float().clone()
-    g2 = torch.square(g)
+    gf = grid.float()
+    gg = torch.stack([gf, torch.square(gf)], dim=0).unsqueeze(1)  # (2, 1, D, H, W)
     ls = torch.linspace(-1.5, 1.5, 2 * size + 1, dtype=torch.float32)
     kernel = torch.exp(-torch.square(ls))
     kernel = kernel / kernel.sum()
     k = kernel[None, None, :, None, None]
     for _ in range(3):
-        g = g.permute(0, 1, 4, 2, 3)
-        g = F.conv3d(g, k, padding="same")
-        g2 = g2.permute(0, 1, 4, 2, 3)
-        g2 = F.conv3d(g2, k, padding="same")
-    std = torch.sqrt(torch.clamp(g2 - g * g, min=0.0)).squeeze(0).squeeze(0)
+        gg = F.conv3d(gg.permute(0, 1, 4, 2, 3), k, padding="same")
+    g, g2 = gg[0, 0], gg[1, 0]
+    std = torch.sqrt(torch.clamp(g2 - g * g, min=0.0))
     mean_std = torch.mean(std)
     if mean_std > 0:
         std = std / mean_std
@@ -1111,7 +1309,7 @@ class BlushDenoiser:
             self._model: Any = torch_model.to(self.torch_device)
         else:
             if self.device is None:
-                self.device = open_device(self.chip, l1_small_size=65536)
+                self.device = open_device(self.chip, l1_small_size=65536, trace_region_size=128_000_000)
                 self._owns_device = True
             self._model = BlushUNetTTNN(
                 state_dict=torch_model.state_dict(),
@@ -1217,26 +1415,59 @@ class BlushDenoiser:
         aiclk_samples: list[int] = []
         t_model = 0.0
 
-        for z, y, x in active_coords:
-            g_blk = vol_norm[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
-            s_blk = in_std[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
-            t_b0 = time.perf_counter()
-            if self.backend == "torch":
+        if self.backend == "torch":
+            for z, y, x in active_coords:
+                g_blk = vol_norm[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
+                s_blk = in_std[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
+                t_b0 = time.perf_counter()
                 out_blk, logit_blk = self._model(g_blk.to(self.torch_device), s_blk.to(self.torch_device))
                 out_blk = out_blk.cpu()
                 logit_blk = logit_blk.cpu()
-            else:
-                out_blk, logit_blk = self._model.forward_block(g_blk, s_blk)
-            t_model += time.perf_counter() - t_b0
-            if sample_aiclk and self.backend == "ttnn":
-                try:
-                    aiclk_samples.append(aiclk(self.chip))
-                except OSError:
-                    pass
-            mask_blk = torch.sigmoid(logit_blk[0])
-            infer_grid[z : z + bs, y : y + bs, x : x + bs] += out_blk[0] * weight_block
-            mask_grid[z : z + bs, y : y + bs, x : x + bs] += mask_blk * weight_block
-            count_grid[z : z + bs, y : y + bs, x : x + bs] += weight_block
+                t_model += time.perf_counter() - t_b0
+                mask_blk = torch.sigmoid(logit_blk[0])
+                infer_grid[z : z + bs, y : y + bs, x : x + bs] += out_blk[0] * weight_block
+                mask_grid[z : z + bs, y : y + bs, x : x + bs] += mask_blk * weight_block
+                count_grid[z : z + bs, y : y + bs, x : x + bs] += weight_block
+        elif active_coords:
+            # Overlap host block prep and overlap-add with async Blackhole trace execution
+            z0, y0, x0 = active_coords[0]
+            g0 = vol_norm[z0 : z0 + bs, y0 : y0 + bs, x0 : x0 + bs].unsqueeze(0)
+            s0 = in_std[z0 : z0 + bs, y0 : y0 + bs, x0 : x0 + bs].unsqueeze(0)
+            next_prep = self._model._prepare_block_host(g0, s0)
+            prev_post: tuple[tuple[int, int, int], torch.Tensor, torch.Tensor] | None = None
+
+            t_m0 = time.perf_counter()
+            for idx_b, coord in enumerate(active_coords):
+                inp_b, gs_b, mean_b, std_b = next_prep
+                pending = self._model.submit_block_async(inp_b)
+                if sample_aiclk and (idx_b % 4 == 0 or idx_b == len(active_coords) - 1):
+                    try:
+                        aiclk_samples.append(aiclk(self.chip))
+                    except OSError:
+                        pass
+                # While device computes block idx_b, overlap-add block idx_b-1 and prep block idx_b+1
+                if prev_post is not None:
+                    pz, py, px = prev_post[0]
+                    mask_p = torch.sigmoid(prev_post[2][0])
+                    infer_grid[pz : pz + bs, py : py + bs, px : px + bs] += prev_post[1][0] * weight_block
+                    mask_grid[pz : pz + bs, py : py + bs, px : px + bs] += mask_p * weight_block
+                    count_grid[pz : pz + bs, py : py + bs, px : px + bs] += weight_block
+                    prev_post = None
+                if idx_b + 1 < len(active_coords):
+                    nz, ny, nx = active_coords[idx_b + 1]
+                    gn = vol_norm[nz : nz + bs, ny : ny + bs, nx : nx + bs].unsqueeze(0)
+                    sn = in_std[nz : nz + bs, ny : ny + bs, nx : nx + bs].unsqueeze(0)
+                    next_prep = self._model._prepare_block_host(gn, sn)
+                out_blk, logit_blk = self._model.read_block_output(pending, gs_b, mean_b, std_b)
+                prev_post = (coord, out_blk, logit_blk)
+            t_model = time.perf_counter() - t_m0
+
+            if prev_post is not None:
+                pz, py, px = prev_post[0]
+                mask_p = torch.sigmoid(prev_post[2][0])
+                infer_grid[pz : pz + bs, py : py + bs, px : px + bs] += prev_post[1][0] * weight_block
+                mask_grid[pz : pz + bs, py : py + bs, px : px + bs] += mask_p * weight_block
+                count_grid[pz : pz + bs, py : py + bs, px : px + bs] += weight_block
 
         nonzero = count_grid > 0
         infer_grid[nonzero] /= count_grid[nonzero]
