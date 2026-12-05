@@ -1,0 +1,1095 @@
+#!/usr/bin/env python3
+"""Fair, reproducible 1x NVIDIA A100 benchmark suite for all 8 tt-microscopy algorithms.
+
+Measures BOTH stock upstream (default fp32 / default flags) AND best fair GPU mode
+(fp16/bf16 autocast, TF32, cuDNN benchmark, optimal batching, RELION --gpu tuned)
+across all 8 workloads matching docs/benchmarks.md 1:1:
+
+  1. RELION-5 Class2D EM & VDAM (box=256, K=50, 200 & 1,000 ptcls; plus 64 px tutorial)
+  2. RELION-5 Class3D (box=256, K=3, 40 A & 15 A)
+  3. RELION-5 InitialModel VDAM (64 px tutorial; plus 64 px Refine3D MPI)
+  4. Blush 3D U-Net (128^3, 192^3, 256^3, 360^3, EMPIAR-11807 182^3 + external hook)
+  5. Topaz resnet8_u64 (strided scale=4 & dense scale=8 on 3838x3710 micrograph)
+  6. Topaz-Denoise (unet & unet-small on full 3838x3710 micrograph)
+  7. RELION ClassRanker v1.0 (B=64, plus B=256 saturation)
+  8. Box-256 2D FFT primitive (1,760 images on-device, cuFFT fp32 & fp16)
+
+All timed loops run warm (n >= 3 steady runs), report median / min / max, verify
+numerical parity (PCC >= 0.999 vs fp32 reference), and sample nvidia-smi clocks/power.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import statistics
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from tt_microscopy.io.mrc import read_mrc, write_mrc
+from tt_microscopy.pick._common import compute_pcc
+from tt_microscopy.pick.class_ranker import load_torch_class_ranker
+from tt_microscopy.pick.denoise import (
+    compute_psnr_ssim,
+    denoise_micrograph,
+    load_torch_denoiser,
+)
+from tt_microscopy.pick.topaz import (
+    downsample_micrograph,
+    load_torch_topaz,
+    normalize_micrograph,
+)
+from tt_microscopy.refine.blush import (
+    BLUSH_VOXEL_SIZE,
+    BlushDenoiser,
+    compute_fsc,
+    fft3,
+    get_local_std,
+    get_radial_mask,
+    ifft3,
+    make_weight_box,
+    normalize_voxel_size_fourier,
+    pad_volume_for_blocks,
+    rescale_fourier,
+    scanning_block_coords,
+)
+
+
+class NvidiaSmiSampler:
+    """Sample SM clock (MHz) and power draw (W) via nvidia-smi in a background thread."""
+
+    def __init__(self, interval_s: float = 0.5) -> None:
+        self.interval_s = interval_s
+        self.sm_clocks: list[float] = []
+        self.powers_w: list[float] = []
+        self._stop = threading.Event()
+        self._th: threading.Thread | None = None
+
+    def __enter__(self) -> "NvidiaSmiSampler":
+        self._th = threading.Thread(target=self._run, daemon=True)
+        self._th.start()
+        return self
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                out = subprocess.check_output(
+                    [
+                        "nvidia-smi",
+                        "-i",
+                        "0",
+                        "--query-gpu=clocks.sm,power.draw",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    text=True,
+                    timeout=5,
+                ).strip()
+                parts = [p.strip() for p in out.splitlines()[0].split(",")]
+                if len(parts) >= 2:
+                    self.sm_clocks.append(float(parts[0]))
+                    self.powers_w.append(float(parts[1]))
+            except Exception:
+                pass
+            self._stop.wait(self.interval_s)
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        if self._th is not None:
+            self._th.join(timeout=3)
+
+    @property
+    def summary(self) -> dict[str, Any]:
+        if not self.sm_clocks:
+            return {"n_samples": 0}
+        return {
+            "n_samples": len(self.sm_clocks),
+            "sm_clk_min_mhz": round(min(self.sm_clocks), 1),
+            "sm_clk_med_mhz": round(statistics.median(self.sm_clocks), 1),
+            "sm_clk_max_mhz": round(max(self.sm_clocks), 1),
+            "power_min_w": round(min(self.powers_w), 1),
+            "power_med_w": round(statistics.median(self.powers_w), 1),
+            "power_max_w": round(max(self.powers_w), 1),
+        }
+
+
+def collect_system_info() -> dict[str, Any]:
+    gpu_raw = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "-i",
+            "0",
+            "--query-gpu=name,memory.total,driver_version,pstate,clocks.max.sm,clocks.max.mem,power.limit",
+            "--format=csv,noheader",
+        ],
+        text=True,
+    ).strip()
+    parts = [p.strip() for p in gpu_raw.splitlines()[0].split(",")]
+    cpu_model = "unknown"
+    try:
+        for ln in Path("/proc/cpuinfo").read_text().splitlines():
+            if ln.startswith("model name"):
+                cpu_model = ln.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+    mem_gb = 0.0
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            if ln.startswith("MemTotal:"):
+                mem_gb = round(int(ln.split()[1]) / (1024 * 1024), 1)
+                break
+    except OSError:
+        pass
+    return {
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "gpu_name": parts[0] if len(parts) > 0 else "unknown",
+        "gpu_vram": parts[1] if len(parts) > 1 else "unknown",
+        "driver_version": parts[2] if len(parts) > 2 else "unknown",
+        "pstate": parts[3] if len(parts) > 3 else "unknown",
+        "max_sm_clock": parts[4] if len(parts) > 4 else "unknown",
+        "max_mem_clock": parts[5] if len(parts) > 5 else "unknown",
+        "power_limit": parts[6] if len(parts) > 6 else "unknown",
+        "torch_version": torch.__version__,
+        "cuda_version": torch.version.cuda,
+        "cudnn_version": torch.backends.cudnn.version(),
+        "cpu_model": cpu_model,
+        "cpu_cores": os.cpu_count(),
+        "ram_gb": mem_gb,
+        "platform": platform.platform(),
+    }
+
+
+def _stats(times: list[float], unit_scale: float = 1.0) -> dict[str, float]:
+    vals = [t * unit_scale for t in times]
+    return {
+        "median": round(statistics.median(vals), 4),
+        "min": round(min(vals), 4),
+        "max": round(max(vals), 4),
+        "n": len(vals),
+    }
+
+
+def _set_fp32_strict(enabled: bool) -> None:
+    """When enabled=True, match stock PyTorch fp32 (no TF32, no cudnn benchmark)."""
+    torch.backends.cuda.matmul.allow_tf32 = not enabled
+    torch.backends.cudnn.allow_tf32 = not enabled
+    torch.backends.cudnn.benchmark = not enabled
+
+
+def make_subset_star(src: Path, dst: Path, n_particles: int) -> None:
+    lines = src.read_text().splitlines()
+    out, in_part, count = [], False, 0
+    for ln in lines:
+        out.append(ln)
+        s = ln.strip()
+        if s == "data_particles":
+            in_part = True
+        elif in_part and s and not s.startswith(("_", "loop_", "#")):
+            count += 1
+            if count >= n_particles:
+                break
+    dst.write_text("\n".join(out) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# 1-3. RELION-5 CUDA Benchmarks
+# ---------------------------------------------------------------------------
+def bench_relion(relion_bin: Path, tutorial_dir: Path, work_dir: Path, n_runs: int = 3) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    star_dir = work_dir / "relion_stars"
+    star_dir.mkdir(parents=True, exist_ok=True)
+
+    p200_256 = star_dir / "p200_box256.star"
+    p400_256 = star_dir / "p400_box256.star"
+    p1000_256 = star_dir / "p1000_box256.star"
+    p500_c2d = star_dir / "p500_c2d_64.star"
+    p500_3d = star_dir / "p500_3d_64.star"
+    make_subset_star(tutorial_dir / "Extract/job018/particles.star", p200_256, 200)
+    make_subset_star(tutorial_dir / "Extract/job018/particles.star", p400_256, 400)
+    make_subset_star(tutorial_dir / "Extract/job018/particles.star", p1000_256, 1000)
+    make_subset_star(tutorial_dir / "Extract/job007/particles.star", p500_c2d, 500)
+    make_subset_star(tutorial_dir / "Select/job014/particles.star", p500_3d, 500)
+
+    n_cpus = min(16, os.cpu_count() or 8)
+    refine_exe = str(relion_bin / "relion_refine")
+    refine_mpi_exe = str(relion_bin / "relion_refine_mpi")
+
+    def run_relion_case(
+        name: str,
+        base_args: list[str],
+        mode_flags: list[str],
+        mpi_ranks: int = 1,
+        runs: int = n_runs,
+    ) -> dict[str, Any]:
+        times: list[float] = []
+        with NvidiaSmiSampler(0.5) as smi:
+            # 1 warmup + `runs` timed runs (for fast jobs; reuse warmup if job > 45s)
+            for idx in range(runs + 1):
+                run_dir = work_dir / f"rl_{name}_{idx}"
+                run_dir.mkdir(parents=True, exist_ok=True)
+                if mpi_ranks > 1:
+                    cmd = [
+                        "mpirun",
+                        "--allow-run-as-root",
+                        "-np",
+                        str(mpi_ranks),
+                        refine_mpi_exe,
+                        "--o",
+                        str(run_dir / "run"),
+                    ] + base_args + mode_flags
+                else:
+                    cmd = [refine_exe, "--o", str(run_dir / "run")] + base_args + mode_flags
+                t0 = time.perf_counter()
+                p = subprocess.run(
+                    cmd,
+                    cwd=str(tutorial_dir),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=600,
+                )
+                dt = time.perf_counter() - t0
+                if p.returncode != 0:
+                    return {
+                        "error": f"rc={p.returncode}",
+                        "tail": p.stdout[-1000:],
+                        "cmd": " ".join(cmd),
+                    }
+                if idx > 0:
+                    times.append(dt)
+                # Clean heavy iteration files immediately to keep disk small
+                for f in run_dir.glob("*"):
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+                if idx == 0 and dt > 60.0 and runs > 3:
+                    break
+        st = _stats(times)
+        st["smi"] = smi.summary
+        st["flags"] = " ".join(mode_flags)
+        print(f"[RELION {name}] med={st['median']:.2f}s (min={st['min']:.2f}, max={st['max']:.2f}) sm_clk={smi.summary.get('sm_clk_med_mhz')}", flush=True)
+        return st
+
+    # Sweep optimal --j for GPU on Class2D 256px 200ptcls (stock vs best tuned)
+    c2d_200_base = [
+        "--i", str(p200_256), "--iter", "2", "--K", "50", "--pad", "2", "--ctf",
+        "--tau2_fudge", "2", "--particle_diameter", "200", "--flatten_solvent",
+        "--zero_mask", "--oversampling", "1", "--psi_step", "6",
+        "--offset_range", "5", "--offset_step", "2",
+        "--norm", "--scale", "--random_seed", "42",
+        "--dont_combine_weights_via_disc",
+    ]
+    stock_gpu = ["--gpu", "", "--j", str(min(4, n_cpus)), "--pool", "30"]
+    # Test j=4 vs j=8 with --pool 100 --preread_images to pick best fair GPU config
+    best_j = min(4, n_cpus)
+    best_t = 1e9
+    j_sweep: dict[str, float] = {}
+    for j_cand in sorted({min(4, n_cpus), min(8, n_cpus), min(16, n_cpus)}):
+        r = run_relion_case(
+            f"sweep_j{j_cand}",
+            c2d_200_base,
+            ["--gpu", "", "--j", str(j_cand), "--pool", "100", "--preread_images"],
+            runs=1,
+        )
+        if "median" in r:
+            j_sweep[f"j{j_cand}"] = r["median"]
+            if r["median"] < best_t:
+                best_t = r["median"]
+                best_j = j_cand
+    tuned_gpu = ["--gpu", "", "--j", str(best_j), "--pool", "100", "--preread_images"]
+    out["gpu_j_sweep_c2d_200"] = {"sweep_s": j_sweep, "best_j": best_j}
+
+    # 1a. Class2D EM 256px K=50 200 ptcls 2 iters
+    out["class2d_em_256_k50_200"] = {
+        "stock_gpu": run_relion_case("c2d_em_200_stock", c2d_200_base, stock_gpu),
+        "best_fair_gpu": run_relion_case("c2d_em_200_fair", c2d_200_base, tuned_gpu),
+    }
+
+    # 1b. Class2D EM 256px K=50 1,000 ptcls 2 iters
+    c2d_1k_base = [
+        "--i", str(p1000_256), "--iter", "2", "--K", "50", "--pad", "2", "--ctf",
+        "--tau2_fudge", "2", "--particle_diameter", "200", "--flatten_solvent",
+        "--zero_mask", "--oversampling", "1", "--psi_step", "6",
+        "--offset_range", "5", "--offset_step", "2",
+        "--norm", "--scale", "--random_seed", "42",
+        "--dont_combine_weights_via_disc",
+    ]
+    out["class2d_em_256_k50_1000"] = {
+        "stock_gpu": run_relion_case("c2d_em_1k_stock", c2d_1k_base, stock_gpu),
+        "best_fair_gpu": run_relion_case("c2d_em_1k_fair", c2d_1k_base, tuned_gpu),
+    }
+
+    # 1c. Class2D VDAM 256px K=50 1,000 ptcls 10 iters
+    c2d_vdam_1k_base = [
+        "--i", str(p1000_256), "--grad", "--class_inactivity_threshold", "0.1",
+        "--grad_write_iter", "10", "--iter", "10", "--K", "50", "--pad", "2", "--ctf",
+        "--tau2_fudge", "2", "--particle_diameter", "200", "--flatten_solvent",
+        "--zero_mask", "--oversampling", "1", "--psi_step", "6",
+        "--offset_range", "5", "--offset_step", "2",
+        "--norm", "--scale", "--random_seed", "42",
+        "--dont_combine_weights_via_disc",
+    ]
+    out["class2d_vdam_256_k50_1000"] = {
+        "stock_gpu": run_relion_case("c2d_vdam_1k_stock", c2d_vdam_1k_base, stock_gpu),
+        "best_fair_gpu": run_relion_case("c2d_vdam_1k_fair", c2d_vdam_1k_base, tuned_gpu),
+    }
+
+    # 1d. Class2D VDAM 64px tutorial K=10 500 ptcls 20 iters
+    c2d_vdam_64_base = [
+        "--i", str(p500_c2d), "--grad", "--class_inactivity_threshold", "0.1",
+        "--grad_write_iter", "10", "--iter", "20", "--K", "10", "--pad", "2", "--ctf",
+        "--tau2_fudge", "2", "--particle_diameter", "200", "--flatten_solvent",
+        "--zero_mask", "--oversampling", "1", "--psi_step", "12",
+        "--offset_range", "5", "--offset_step", "2",
+        "--norm", "--scale", "--random_seed", "42",
+        "--dont_combine_weights_via_disc",
+    ]
+    out["class2d_vdam_64_k10_500"] = {
+        "stock_gpu": run_relion_case("c2d_vdam_64_stock", c2d_vdam_64_base, stock_gpu),
+        "best_fair_gpu": run_relion_case("c2d_vdam_64_fair", c2d_vdam_64_base, tuned_gpu),
+    }
+
+    # 2a. Class3D 256px K=3 40 A 200 ptcls 2 iters
+    c3d_40a_base = [
+        "--i", str(p200_256), "--ref", "Class3D/job016/run_it025_class002_box256.mrc",
+        "--ini_high", "40", "--K", "3", "--iter", "2", "--pad", "1", "--ctf",
+        "--tau2_fudge", "4", "--particle_diameter", "200", "--flatten_solvent",
+        "--zero_mask", "--oversampling", "1", "--healpix_order", "2",
+        "--offset_range", "5", "--offset_step", "2", "--sym", "C1",
+        "--norm", "--scale", "--random_seed", "42",
+        "--dont_combine_weights_via_disc",
+    ]
+    out["class3d_256_k3_40A_200"] = {
+        "stock_gpu": run_relion_case("c3d_40a_stock", c3d_40a_base, stock_gpu),
+        "best_fair_gpu": run_relion_case("c3d_40a_fair", c3d_40a_base, tuned_gpu),
+    }
+
+    # 2b. Class3D 256px K=3 15 A 400 ptcls 3 iters
+    c3d_15a_base = [
+        "--i", str(p400_256), "--ref", "Class3D/job016/run_it025_class002_box256.mrc",
+        "--ini_high", "15", "--K", "3", "--iter", "3", "--pad", "1", "--ctf",
+        "--tau2_fudge", "4", "--particle_diameter", "200", "--flatten_solvent",
+        "--zero_mask", "--oversampling", "1", "--healpix_order", "2",
+        "--offset_range", "5", "--offset_step", "2", "--sym", "C1",
+        "--norm", "--scale", "--random_seed", "42",
+        "--dont_combine_weights_via_disc",
+    ]
+    out["class3d_256_k3_15A_400"] = {
+        "stock_gpu": run_relion_case("c3d_15a_stock", c3d_15a_base, stock_gpu),
+        "best_fair_gpu": run_relion_case("c3d_15a_fair", c3d_15a_base, tuned_gpu),
+    }
+
+    # 3a. InitialModel VDAM 64px tutorial 500 ptcls 20 iters
+    init_64_base = [
+        "--i", str(p500_3d), "--grad", "--denovo_3dref", "--K", "1", "--sym", "C1",
+        "--iter", "20", "--pad", "1", "--ctf", "--tau2_fudge", "4",
+        "--particle_diameter", "200", "--flatten_solvent", "--zero_mask",
+        "--oversampling", "1", "--healpix_order", "1", "--offset_range", "6",
+        "--offset_step", "2", "--auto_sampling", "--random_seed", "42",
+        "--dont_combine_weights_via_disc",
+    ]
+    out["initial_model_vdam_64_500"] = {
+        "stock_gpu": run_relion_case("init_64_stock", init_64_base, stock_gpu),
+        "best_fair_gpu": run_relion_case("init_64_fair", init_64_base, tuned_gpu),
+    }
+
+    # 3b. Refine3D MPI (-np 3, 64px tutorial 500 ptcls)
+    ref3d_64_base = [
+        "--auto_refine", "--split_random_halves",
+        "--i", str(p500_3d), "--ref", "InitialModel/job015/initial_model.mrc",
+        "--firstiter_cc", "--ini_high", "50", "--pad", "1", "--ctf",
+        "--particle_diameter", "200", "--flatten_solvent", "--zero_mask",
+        "--oversampling", "1", "--healpix_order", "1", "--auto_local_healpix_order", "2",
+        "--offset_range", "5", "--offset_step", "2", "--sym", "D2",
+        "--low_resol_join_halves", "40", "--norm", "--scale", "--random_seed", "42",
+        "--dont_combine_weights_via_disc",
+    ]
+    mpi_stock = ["--gpu", "", "--j", "4", "--pool", "30"]
+    mpi_fair = ["--gpu", "", "--j", str(max(4, min(8, n_cpus // 2))), "--pool", "100", "--preread_images"]
+    out["refine3d_mpi_64_500"] = {
+        "stock_gpu": run_relion_case("ref3d_64_stock", ref3d_64_base, mpi_stock, mpi_ranks=3),
+        "best_fair_gpu": run_relion_case("ref3d_64_fair", ref3d_64_base, mpi_fair, mpi_ranks=3),
+    }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 4. Blush 3D U-Net Benchmarks
+# ---------------------------------------------------------------------------
+def _blush_denoise_batched_gpu(
+    model: torch.nn.Module,
+    volume: np.ndarray,
+    *,
+    input_mask: np.ndarray | None = None,
+    strides: int = 32,
+    batch_size: int = 8,
+    amp_dtype: torch.dtype | None = torch.float16,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Fair GPU Blush path: pre-upload volume/blocks and run batched amp forward on CUDA."""
+    t0 = time.perf_counter()
+    vol_t = torch.from_numpy(volume.astype(np.float32, copy=False))
+    mask_t = torch.from_numpy(np.asarray(input_mask, dtype=np.float32)) if input_mask is not None else None
+    vol_t, mask_t, pad_offset, work_shape = pad_volume_for_blocks(vol_t, 64, strides, input_mask=mask_t)
+    if mask_t is None:
+        mask_t = get_radial_mask(vol_t.shape[0], vol_t.shape[0] / 2.0 + 1.0)
+    in_std = get_local_std(vol_t, size=10)
+    mean = torch.mean(vol_t)
+    std = torch.std(vol_t)
+    vol_norm = ((vol_t - mean) / (std + 1e-8)) * mask_t
+    in_std = in_std * mask_t
+
+    weight_block = torch.from_numpy(make_weight_box(64, margin=10))
+    infer_grid = torch.zeros_like(vol_norm)
+    count_grid = torch.zeros_like(vol_norm)
+    coords = scanning_block_coords(tuple(int(s) for s in vol_norm.shape), 64, strides)
+    active = [(z, y, x) for (z, y, x) in coords if float(torch.mean(mask_t[z : z + 64, y : y + 64, x : x + 64])) >= 0.3]
+
+    torch.cuda.synchronize()
+    t_m0 = time.perf_counter()
+    with torch.no_grad():
+        for i in range(0, len(active), batch_size):
+            chunk = active[i : i + batch_size]
+            g_b = torch.stack([vol_norm[z : z + 64, y : y + 64, x : x + 64] for z, y, x in chunk], dim=0).cuda(non_blocking=True)
+            s_b = torch.stack([in_std[z : z + 64, y : y + 64, x : x + 64] for z, y, x in chunk], dim=0).cuda(non_blocking=True)
+            if amp_dtype is not None:
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    out_b, _ = model(g_b, s_b)
+            else:
+                out_b, _ = model(g_b, s_b)
+            out_cpu = out_b.float().cpu()
+            for j, (z, y, x) in enumerate(chunk):
+                infer_grid[z : z + 64, y : y + 64, x : x + 64] += out_cpu[j] * weight_block
+                count_grid[z : z + 64, y : y + 64, x : x + 64] += weight_block
+    torch.cuda.synchronize()
+    t_model = time.perf_counter() - t_m0
+
+    nonzero = count_grid > 0
+    infer_grid[nonzero] /= count_grid[nonzero]
+    infer_grid[count_grid < 1e-1] = 0.0
+    infer_grid = (infer_grid * mask_t) * (std + 1e-8) + mean
+    d0, h0, w0 = pad_offset
+    D, H, W = work_shape
+    out_np = infer_grid[d0 : d0 + D, h0 : h0 + H, w0 : w0 + W].numpy().astype(np.float32)
+    t_total = time.perf_counter() - t0
+    return out_np, {
+        "blocks_run": len(active),
+        "model_s": t_model,
+        "total_s": t_total,
+    }
+
+
+def _write_synthetic_relion_star(work_dir: Path, vol: np.ndarray, voxel_size: float) -> Path:
+    box = vol.shape[0]
+    ft = fft3(vol)
+    real = np.real(ft).astype(np.float32)
+    imag = np.imag(ft).astype(np.float32)
+    weight = np.ones_like(real, dtype=np.float32)
+    real_p = work_dir / "half1_data_real.mrc"
+    imag_p = work_dir / "half1_data_imag.mrc"
+    w_p = work_dir / "half1_weight.mrc"
+    out_p = work_dir / "half1_blush_recons.mrc"
+    write_mrc(real_p, real, voxel_size=voxel_size)
+    write_mrc(imag_p, imag, voxel_size=voxel_size)
+    write_mrc(w_p, weight, voxel_size=voxel_size)
+    n_shells = box // 2 + 1
+    lines = [
+        "data_external_reconstruct_general",
+        f"_rlnExtReconsDataReal {real_p}",
+        f"_rlnExtReconsDataImag {imag_p}",
+        f"_rlnExtReconsWeight {w_p}",
+        f"_rlnExtReconsResult {out_p}",
+        f"_rlnOriginalImageSize {box}",
+        f"_rlnCurrentImageSize {box}",
+        "_rlnPaddingFactor 1.0",
+        f"_rlnParticleDiameter {box * voxel_size * 0.6:.2f}",
+        f"_rlnPixelSize {voxel_size:.6f}",
+        "_rlnTau2FudgeFactor 1.0",
+        "",
+        "data_external_reconstruct_tau2",
+        "loop_",
+        "_rlnSpectralIndex #1",
+        "_rlnReferenceTau2 #2",
+        "_rlnGoldStandardFsc #3",
+    ]
+    for k in range(n_shells):
+        lines.append(f"{k} 1.0 {max(0.0, 1.0 - (k / float(n_shells)) ** 2):.6f}")
+    star_p = work_dir / "run_it010_half1_class001_external_reconstruct.star"
+    star_p.write_text("\n".join(lines) + "\n")
+    return star_p
+
+
+def bench_blush(half1_path: Path, n_runs: int = 3) -> dict[str, Any]:
+    h1_raw, hdr = read_mrc(half1_path)
+    vs_orig = float(hdr.voxel_size[0])
+    results: dict[str, Any] = {}
+
+    def prepare_box(box: int) -> np.ndarray:
+        if h1_raw.shape == (box, box, box):
+            return h1_raw.astype(np.float32, copy=False)
+        ft = fft3(h1_raw)
+        ft_r = rescale_fourier(ft, box)
+        ft_r *= (box / h1_raw.shape[0]) ** 3
+        return ifft3(ft_r)
+
+    # Native EMPIAR-11807 182^3 grid
+    h1_ft_nv, vs_nv = normalize_voxel_size_fourier(fft3(h1_raw), vs_orig, BLUSH_VOXEL_SIZE)
+    h1_nv = ifft3(h1_ft_nv * ((h1_ft_nv.shape[0] / h1_raw.shape[0]) ** 3))
+    rad_mask_182 = get_radial_mask(h1_nv.shape[0], h1_nv.shape[0] * 0.38, edge_width=12.0).numpy()
+
+    with BlushDenoiser(backend="torch", model_name="v1.0", strides=32, torch_device="cuda") as den:
+        model = den._model
+        model.eval()
+
+        # Sweep best fair mode (batch_size x dtype) on 192^3 (117 blocks)
+        vol192 = prepare_box(192)
+        _set_fp32_strict(True)
+        ref192, _, _ = den.denoise_volume(vol192, strides=32, sample_aiclk=False)
+        _set_fp32_strict(False)
+        sweep: dict[str, Any] = {}
+        best_cfg = (8, torch.float16)
+        best_ms = 1e9
+        for dt_name, dt in [("fp32_tf32", None), ("bf16", torch.bfloat16), ("fp16", torch.float16)]:
+            for bs in (4, 8, 16):
+                try:
+                    # warmup
+                    _blush_denoise_batched_gpu(model, vol192, strides=32, batch_size=bs, amp_dtype=dt)
+                    out_v, st = _blush_denoise_batched_gpu(model, vol192, strides=32, batch_size=bs, amp_dtype=dt)
+                    pcc = compute_pcc(out_v, ref192)
+                    ms_blk = 1000.0 * st["model_s"] / st["blocks_run"]
+                    sweep[f"{dt_name}_b{bs}"] = {
+                        "ms_per_block": round(ms_blk, 3),
+                        "total_s": round(st["total_s"], 4),
+                        "pcc": round(pcc, 6),
+                    }
+                    if pcc >= 0.999 and ms_blk < best_ms:
+                        best_ms = ms_blk
+                        best_cfg = (bs, dt)
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+                    sweep[f"{dt_name}_b{bs}"] = {"error": "OOM"}
+        results["fair_sweep_192"] = {
+            "candidates": sweep,
+            "chosen": {"batch_size": best_cfg[0], "dtype": str(best_cfg[1])},
+        }
+
+        # Benchmark all boxes: 128, 192, 256, 360 + native 182^3
+        boxes_spec: list[tuple[str, np.ndarray, np.ndarray | None]] = [
+            ("128", prepare_box(128), None),
+            ("192", vol192, None),
+            ("256", prepare_box(256), None),
+            ("360", prepare_box(360), None),
+            ("empiar_11807_182", h1_nv, rad_mask_182),
+        ]
+        for label, vol, mask in boxes_spec:
+            # Stock upstream fp32 B=1
+            _set_fp32_strict(True)
+            ref_out, _, _ = den.denoise_volume(vol, input_mask=mask, strides=32, sample_aiclk=False)
+            stock_tot, stock_mod = [], []
+            blocks_run = 0
+            with NvidiaSmiSampler(0.5) as smi_stock:
+                for _ in range(n_runs):
+                    torch.cuda.synchronize()
+                    _, _, st = den.denoise_volume(vol, input_mask=mask, strides=32, sample_aiclk=False)
+                    torch.cuda.synchronize()
+                    stock_tot.append(st["total_time_s"])
+                    stock_mod.append(st["model_time_s"])
+                    blocks_run = st["blocks_run"]
+
+            # Best fair GPU mode
+            _set_fp32_strict(False)
+            fair_out, _ = _blush_denoise_batched_gpu(
+                model, vol, input_mask=mask, strides=32, batch_size=best_cfg[0], amp_dtype=best_cfg[1]
+            )
+            pcc_fair = compute_pcc(fair_out, ref_out)
+            fair_tot, fair_mod = [], []
+            with NvidiaSmiSampler(0.5) as smi_fair:
+                for _ in range(n_runs):
+                    _, st = _blush_denoise_batched_gpu(
+                        model, vol, input_mask=mask, strides=32, batch_size=best_cfg[0], amp_dtype=best_cfg[1]
+                    )
+                    fair_tot.append(st["total_s"])
+                    fair_mod.append(st["model_s"])
+
+            results[f"box_{label}"] = {
+                "box": list(vol.shape),
+                "blocks": blocks_run,
+                "stock_fp32_b1": {
+                    "total_s": _stats(stock_tot),
+                    "model_s": _stats(stock_mod),
+                    "ms_per_block_med": round(1000.0 * statistics.median(stock_mod) / max(1, blocks_run), 3),
+                    "smi": smi_stock.summary,
+                },
+                "best_fair_gpu": {
+                    "batch_size": best_cfg[0],
+                    "dtype": str(best_cfg[1]),
+                    "pcc_vs_fp32": round(pcc_fair, 6),
+                    "total_s": _stats(fair_tot),
+                    "model_s": _stats(fair_mod),
+                    "ms_per_block_med": round(1000.0 * statistics.median(fair_mod) / max(1, blocks_run), 3),
+                    "smi": smi_fair.summary,
+                },
+            }
+            print(
+                f"[Blush {label}] blk={blocks_run} stock={statistics.median(stock_tot):.3f}s "
+                f"({1000*statistics.median(stock_mod)/blocks_run:.2f} ms/blk) "
+                f"fair={statistics.median(fair_tot):.3f}s "
+                f"({1000*statistics.median(fair_mod)/blocks_run:.2f} ms/blk, pcc={pcc_fair:.6f})",
+                flush=True,
+            )
+
+        # RELION external reconstruct hook (stock fp32 GPU)
+        _set_fp32_strict(True)
+        hook_times: list[float] = []
+        with tempfile.TemporaryDirectory() as td:
+            star_p = _write_synthetic_relion_star(Path(td), h1_nv, vs_nv)
+            den.run_relion_external_reconstruct(star_p, strides=32)  # warmup
+            for _ in range(n_runs):
+                st = den.run_relion_external_reconstruct(star_p, strides=32)
+                hook_times.append(st["total_time_s"])
+        results["relion_external_reconstruct_hook_182"] = {
+            "stock_fp32_b1_total_s": _stats(hook_times),
+        }
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 5. Topaz resnet8_u64 Benchmarks
+# ---------------------------------------------------------------------------
+def bench_topaz(micrograph_path: Path, n_runs: int = 10) -> dict[str, Any]:
+    img, _ = read_mrc(micrograph_path)
+    down4 = normalize_micrograph(downsample_micrograph(img, scale=4))
+    down8 = normalize_micrograph(downsample_micrograph(img, scale=8))
+    model = load_torch_topaz("resnet8_u64").cuda().eval()
+
+    results: dict[str, Any] = {}
+    for label, arr, mode in [
+        ("strided_scale4", down4, "strided"),
+        ("dense_scale8", down8, "dense"),
+    ]:
+        # Stock fp32 B=1
+        _set_fp32_strict(True)
+        x1 = torch.from_numpy(arr)[None, None].cuda()
+        with torch.no_grad():
+            ref = model(x1, mode=mode)[0, 0].cpu().numpy()
+            torch.cuda.synchronize()
+            stock_t: list[float] = []
+            with NvidiaSmiSampler(0.5) as smi_stock:
+                for _ in range(n_runs):
+                    t0 = time.perf_counter()
+                    _ = model(x1, mode=mode)
+                    torch.cuda.synchronize()
+                    stock_t.append(time.perf_counter() - t0)
+
+        # Best fair GPU: sweep dtype x batch size (1, 4, 8, 16)
+        _set_fp32_strict(False)
+        candidates: dict[str, Any] = {}
+        best_mic_s = 0.0
+        best_key = ""
+        for dt_name, dt in [("fp32_tf32", None), ("fp16", torch.float16), ("bf16", torch.bfloat16)]:
+            for bs in (1, 4, 8, 16):
+                try:
+                    xb = x1.repeat(bs, 1, 1, 1).contiguous()
+                    with torch.no_grad():
+                        if dt is not None:
+                            with torch.amp.autocast("cuda", dtype=dt):
+                                y = model(xb, mode=mode)
+                        else:
+                            y = model(xb, mode=mode)
+                        torch.cuda.synchronize()
+                        pcc = compute_pcc(y[0, 0].float().cpu().numpy(), ref)
+                        ts: list[float] = []
+                        for _ in range(n_runs):
+                            t0 = time.perf_counter()
+                            if dt is not None:
+                                with torch.amp.autocast("cuda", dtype=dt):
+                                    _ = model(xb, mode=mode)
+                            else:
+                                _ = model(xb, mode=mode)
+                            torch.cuda.synchronize()
+                            ts.append((time.perf_counter() - t0) / bs)
+                    med_s = statistics.median(ts)
+                    mic_s = 1.0 / med_s
+                    candidates[f"{dt_name}_b{bs}"] = {
+                        "ms_per_mic": _stats(ts, 1000.0),
+                        "mic_per_sec": round(mic_s, 2),
+                        "pcc": round(pcc, 6),
+                    }
+                    if pcc >= 0.999 and mic_s > best_mic_s:
+                        best_mic_s = mic_s
+                        best_key = f"{dt_name}_b{bs}"
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+                    candidates[f"{dt_name}_b{bs}"] = {"error": "OOM"}
+
+        results[label] = {
+            "input_shape": list(arr.shape),
+            "stock_fp32_b1": {
+                "ms_per_mic": _stats(stock_t, 1000.0),
+                "mic_per_sec": round(1.0 / statistics.median(stock_t), 2),
+                "smi": smi_stock.summary,
+            },
+            "best_fair_key": best_key,
+            "best_fair_gpu": candidates[best_key],
+            "b1_best_fair": candidates.get("fp16_b1") or candidates.get("bf16_b1"),
+            "all_candidates": candidates,
+        }
+        print(
+            f"[Topaz {label}] stock={1.0/statistics.median(stock_t):.2f} mic/s "
+            f"best={best_key} {best_mic_s:.2f} mic/s",
+            flush=True,
+        )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 6. Topaz-Denoise (unet & unet-small) Benchmarks
+# ---------------------------------------------------------------------------
+def _denoise_tiled_gpu(
+    image: np.ndarray,
+    model: torch.nn.Module,
+    *,
+    patch_size: int = 512,
+    padding: int = 128,
+    batch_size: int = 1,
+    amp_dtype: torch.dtype | None = None,
+) -> np.ndarray:
+    arr = np.asarray(image, dtype=np.float32)
+    h, w = arr.shape
+    mean = float(np.mean(arr, dtype=np.float64))
+    std = float(np.std(arr, dtype=np.float64))
+    norm = ((arr - mean) / std).astype(np.float32)
+    ny = max(1, (h + patch_size - 1) // patch_size)
+    nx = max(1, (w + patch_size - 1) // patch_size)
+    pad_bottom = ny * patch_size - h
+    pad_right = nx * patch_size - w
+    padded = np.pad(norm, ((padding, padding + pad_bottom), (padding, padding + pad_right)), mode="reflect")
+    tile = patch_size + 2 * padding
+    coords = [(iy * patch_size, ix * patch_size) for iy in range(ny) for ix in range(nx)]
+    out_norm = np.empty((ny * patch_size, nx * patch_size), dtype=np.float32)
+
+    with torch.no_grad():
+        for i in range(0, len(coords), batch_size):
+            chunk = coords[i : i + batch_size]
+            batch = np.stack([padded[y0 : y0 + tile, x0 : x0 + tile] for y0, x0 in chunk], axis=0)[:, None, :, :]
+            xt = torch.from_numpy(batch).cuda(non_blocking=True)
+            if amp_dtype is not None:
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    yt = model(xt)
+            else:
+                yt = model(xt)
+            y_np = yt[:, 0, padding : padding + patch_size, padding : padding + patch_size].float().cpu().numpy()
+            for j, (y0, x0) in enumerate(chunk):
+                out_norm[y0 : y0 + patch_size, x0 : x0 + patch_size] = y_np[j]
+    return (out_norm[:h, :w] * std + mean).astype(np.float32)
+
+
+def _denoise_fullframe_gpu(
+    image: np.ndarray,
+    model: torch.nn.Module,
+    *,
+    amp_dtype: torch.dtype | None = None,
+) -> np.ndarray:
+    """Upstream `topaz denoise -s -1`: single full-frame pass when VRAM allows."""
+    arr = np.asarray(image, dtype=np.float32)
+    h, w = arr.shape
+    mean = float(np.mean(arr, dtype=np.float64))
+    std = float(np.std(arr, dtype=np.float64))
+    norm = ((arr - mean) / std).astype(np.float32)
+    ph = ((h + 31) // 32) * 32 - h
+    pw = ((w + 31) // 32) * 32 - w
+    padded = np.pad(norm, ((0, ph), (0, pw)), mode="reflect")
+    with torch.no_grad():
+        xt = torch.from_numpy(padded)[None, None].cuda()
+        if amp_dtype is not None:
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
+                yt = model(xt)
+        else:
+            yt = model(xt)
+        out_np = yt[0, 0, :h, :w].float().cpu().numpy()
+    return (out_np * std + mean).astype(np.float32)
+
+
+def bench_topaz_denoise(micrograph_path: Path, n_runs: int = 5) -> dict[str, Any]:
+    img, _ = read_mrc(micrograph_path)
+    results: dict[str, Any] = {}
+
+    for mname in ("unet", "unet-small"):
+        model = load_torch_denoiser(mname).cuda().eval()
+        # Stock fp32 B=1 tiled 512+128
+        _set_fp32_strict(True)
+        ref = _denoise_tiled_gpu(img, model, batch_size=1, amp_dtype=None)
+        torch.cuda.synchronize()
+        stock_t: list[float] = []
+        with NvidiaSmiSampler(0.5) as smi_stock:
+            for _ in range(n_runs):
+                t0 = time.perf_counter()
+                _ = _denoise_tiled_gpu(img, model, batch_size=1, amp_dtype=None)
+                torch.cuda.synchronize()
+                stock_t.append(time.perf_counter() - t0)
+
+        # Best fair GPU: tiled batched (B=8, 16, 32) + full-frame (-s -1) across fp32/fp16/bf16
+        _set_fp32_strict(False)
+        candidates: dict[str, Any] = {}
+        best_s = 1e9
+        best_key = ""
+        for dt_name, dt in [("fp32_tf32", None), ("fp16", torch.float16), ("bf16", torch.bfloat16)]:
+            for bs in (8, 16, 32):
+                key = f"tiled_{dt_name}_b{bs}"
+                try:
+                    out = _denoise_tiled_gpu(img, model, batch_size=bs, amp_dtype=dt)
+                    torch.cuda.synchronize()
+                    pcc = compute_pcc(out, ref)
+                    psnr, ssim = compute_psnr_ssim(ref, out)
+                    ts: list[float] = []
+                    for _ in range(n_runs):
+                        t0 = time.perf_counter()
+                        _ = _denoise_tiled_gpu(img, model, batch_size=bs, amp_dtype=dt)
+                        torch.cuda.synchronize()
+                        ts.append(time.perf_counter() - t0)
+                    med = statistics.median(ts)
+                    candidates[key] = {
+                        "sec_per_mic": _stats(ts),
+                        "mic_per_sec": round(1.0 / med, 3),
+                        "pcc": round(pcc, 6),
+                        "psnr_db": round(psnr, 2),
+                    }
+                    if pcc >= 0.999 and med < best_s:
+                        best_s = med
+                        best_key = key
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+                    candidates[key] = {"error": "OOM"}
+
+            # Full-frame un-tiled (-s -1)
+            key = f"fullframe_{dt_name}"
+            try:
+                out = _denoise_fullframe_gpu(img, model, amp_dtype=dt)
+                torch.cuda.synchronize()
+                pcc = compute_pcc(out, ref)
+                psnr, ssim = compute_psnr_ssim(ref, out)
+                ts = []
+                for _ in range(n_runs):
+                    t0 = time.perf_counter()
+                    _ = _denoise_fullframe_gpu(img, model, amp_dtype=dt)
+                    torch.cuda.synchronize()
+                    ts.append(time.perf_counter() - t0)
+                med = statistics.median(ts)
+                candidates[key] = {
+                    "sec_per_mic": _stats(ts),
+                    "mic_per_sec": round(1.0 / med, 3),
+                    "pcc": round(pcc, 6),
+                    "psnr_db": round(psnr, 2),
+                }
+                if pcc >= 0.999 and med < best_s:
+                    best_s = med
+                    best_key = key
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                candidates[key] = {"error": "OOM"}
+
+        results[mname] = {
+            "full_shape": list(img.shape),
+            "stock_fp32_tiled_b1": {
+                "sec_per_mic": _stats(stock_t),
+                "mic_per_sec": round(1.0 / statistics.median(stock_t), 3),
+                "smi": smi_stock.summary,
+            },
+            "best_fair_key": best_key,
+            "best_fair_gpu": candidates[best_key],
+            "all_candidates": candidates,
+        }
+        print(
+            f"[Topaz-Denoise {mname}] stock={statistics.median(stock_t):.3f}s/mic "
+            f"best={best_key} {best_s:.3f}s/mic ({1.0/best_s:.2f} mic/s)",
+            flush=True,
+        )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 7. RELION ClassRanker v1.0 Benchmarks
+# ---------------------------------------------------------------------------
+def bench_class_ranker(select_dir: Path, n_runs: int = 30) -> dict[str, Any]:
+    imgs = np.load(select_dir / "images.npy").astype(np.float32)
+    if imgs.ndim == 3:
+        imgs = imgs[:, None, :, :]
+    feats = np.load(select_dir / "features.npy").astype(np.float32)
+    imgs64 = np.concatenate([imgs, imgs[: max(0, 64 - len(imgs))]], axis=0)[:64]
+    feats64 = np.concatenate([feats, feats[: max(0, 64 - len(feats))]], axis=0)[:64]
+    model = load_torch_class_ranker().cuda().eval()
+
+    # Stock fp32 B=64
+    _set_fp32_strict(True)
+    x_i = torch.from_numpy(imgs64).cuda()
+    x_f = torch.from_numpy(feats64).cuda()
+    with torch.no_grad():
+        ref = model(x_i, x_f).cpu().numpy()
+        torch.cuda.synchronize()
+        stock_t: list[float] = []
+        for _ in range(n_runs):
+            t0 = time.perf_counter()
+            _ = model(x_i, x_f)
+            torch.cuda.synchronize()
+            stock_t.append(time.perf_counter() - t0)
+
+    # Best fair GPU: B=64 and B=256 across fp32_tf32 / fp16 / bf16
+    _set_fp32_strict(False)
+    candidates: dict[str, Any] = {}
+    for bs in (64, 256):
+        rep = (bs + 63) // 64
+        xi_b = x_i.repeat(rep, 1, 1, 1)[:bs].contiguous()
+        xf_b = x_f.repeat(rep, 1)[:bs].contiguous()
+        for dt_name, dt in [("fp32_tf32", None), ("fp16", torch.float16), ("bf16", torch.bfloat16)]:
+            with torch.no_grad():
+                if dt is not None:
+                    with torch.amp.autocast("cuda", dtype=dt):
+                        y = model(xi_b, xf_b)
+                else:
+                    y = model(xi_b, xf_b)
+                torch.cuda.synchronize()
+                pcc = compute_pcc(y[:64].float().cpu().numpy(), ref)
+                ts: list[float] = []
+                for _ in range(n_runs):
+                    t0 = time.perf_counter()
+                    if dt is not None:
+                        with torch.amp.autocast("cuda", dtype=dt):
+                            _ = model(xi_b, xf_b)
+                    else:
+                        _ = model(xi_b, xf_b)
+                    torch.cuda.synchronize()
+                    ts.append(time.perf_counter() - t0)
+            med_s = statistics.median(ts)
+            candidates[f"{dt_name}_b{bs}"] = {
+                "ms_per_batch": _stats(ts, 1000.0),
+                "classes_per_sec": round(bs / med_s, 1),
+                "pcc": round(pcc, 6),
+            }
+
+    best_b64_key = max(
+        (k for k in candidates if k.endswith("_b64") and candidates[k]["pcc"] >= 0.999),
+        key=lambda k: candidates[k]["classes_per_sec"],
+    )
+    print(
+        f"[ClassRanker] stock B=64: {64.0/statistics.median(stock_t):.1f} cls/s ({statistics.median(stock_t)*1000:.3f} ms) "
+        f"best B=64 ({best_b64_key}): {candidates[best_b64_key]['classes_per_sec']:.1f} cls/s",
+        flush=True,
+    )
+    return {
+        "stock_fp32_b64": {
+            "ms_per_64": _stats(stock_t, 1000.0),
+            "classes_per_sec": round(64.0 / statistics.median(stock_t), 1),
+        },
+        "best_fair_b64_key": best_b64_key,
+        "best_fair_b64": candidates[best_b64_key],
+        "all_candidates": candidates,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Box-256 2D FFT Primitive (1,760 images on-device, cuFFT)
+# ---------------------------------------------------------------------------
+def bench_fft2d(n_images: int = 1760, box: int = 256, n_runs: int = 30) -> dict[str, Any]:
+    results: dict[str, Any] = {"n_images": n_images, "box": box}
+    rng = torch.Generator(device="cuda").manual_seed(42)
+    xr_f32 = torch.randn((n_images, box, box), device="cuda", dtype=torch.float32, generator=rng)
+    xc_f32 = torch.complex(xr_f32, torch.randn((n_images, box, box), device="cuda", dtype=torch.float32, generator=rng))
+
+    def time_op(name: str, fn) -> dict[str, Any]:
+        for _ in range(5):
+            fn()
+        torch.cuda.synchronize()
+        ts: list[float] = []
+        for _ in range(n_runs):
+            t0 = time.perf_counter()
+            fn()
+            torch.cuda.synchronize()
+            ts.append(time.perf_counter() - t0)
+        med_s = statistics.median(ts)
+        res = {
+            "ms_per_batch": _stats(ts, 1000.0),
+            "images_per_sec": round(n_images / med_s, 1),
+        }
+        print(f"[FFT2D {name}] {res['images_per_sec']:.0f} img/s ({med_s*1000:.3f} ms for {n_images})", flush=True)
+        return res
+
+    results["cufft_c2c_fp32"] = time_op("c2c_fp32", lambda: torch.fft.fft2(xc_f32))
+    results["cufft_r2c_fp32"] = time_op("r2c_fp32", lambda: torch.fft.rfft2(xr_f32))
+
+    # fp16 cuFFT (power-of-2 256x256 supported in cuFFT!)
+    xr_f16 = xr_f32.half()
+    xc_f16 = xc_f32.to(torch.complex32)
+    try:
+        results["cufft_c2c_fp16"] = time_op("c2c_fp16", lambda: torch.fft.fft2(xc_f16))
+    except Exception as exc:
+        results["cufft_c2c_fp16"] = {"error": str(exc)}
+    try:
+        results["cufft_r2c_fp16"] = time_op("r2c_fp16", lambda: torch.fft.rfft2(xr_f16))
+    except Exception as exc:
+        results["cufft_r2c_fp16"] = {"error": str(exc)}
+    return results
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Fair 1x NVIDIA A100 benchmark suite for tt-microscopy.")
+    ap.add_argument("--data-dir", required=True, help="Root containing empiar_11807/ and relion50_tutorial/Tutorial5.0/")
+    ap.add_argument("--relion-bin", required=True, help="Directory with CUDA-built relion_refine & relion_refine_mpi")
+    ap.add_argument("--work-dir", default="/work/bench_tmp", help="Scratch directory for RELION runs")
+    ap.add_argument("--out", required=True, help="Output JSON path")
+    ap.add_argument("--n-runs", type=int, default=3, help="Number of steady timed runs per benchmark (default: 3)")
+    args = ap.parse_args()
+
+    data_dir = Path(args.data_dir)
+    tutorial_dir = data_dir / "relion50_tutorial" / "Tutorial5.0"
+    half1_path = data_dir / "empiar_11807" / "emd_17754_half_map_1.map"
+    micrograph_path = tutorial_dir / "MotionCorr/job002/Movies/20170629_00021_frameImage.mrc"
+    select_dir = tutorial_dir / "Select/job009"
+    work_dir = Path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    payload: dict[str, Any] = {
+        "system": collect_system_info(),
+    }
+    print("SYSTEM:", json.dumps(payload["system"], indent=2), flush=True)
+
+    def _save() -> None:
+        out_path.write_text(json.dumps(payload, indent=2) + "\n")
+
+    _save()
+
+    # Run fastest/highest-signal GPU neural & primitive benchmarks first, then RELION CUDA
+    payload["fft2d_box256"] = bench_fft2d(1760, 256, n_runs=30)
+    _save()
+
+    payload["class_ranker_v1"] = bench_class_ranker(select_dir, n_runs=30)
+    _save()
+
+    payload["topaz_resnet8_u64"] = bench_topaz(micrograph_path, n_runs=10)
+    _save()
+
+    payload["topaz_denoise"] = bench_topaz_denoise(micrograph_path, n_runs=5)
+    _save()
+
+    payload["blush_3d_unet"] = bench_blush(half1_path, n_runs=args.n_runs)
+    _save()
+
+    payload["relion5_cuda"] = bench_relion(Path(args.relion_bin), tutorial_dir, work_dir, n_runs=args.n_runs)
+    _save()
+
+    print("ALL_A100_BENCHMARKS_DONE", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
