@@ -44,9 +44,13 @@ Export `RELION_REFINE_MPI=./relion-tt/build/bin/relion_refine_mpi` (or pass `--r
 
 ## 4. Run individual stages
 
-### Preprocessing (Host CPU)
+### Preprocessing (Blackhole MotionCor3 + Host CPU CTF/Extract)
 
 ```bash
+# MotionCor3 patch motion correction + dose weighting on Blackhole card 0
+tt-microscopy motioncorr --i movies.star --o MotionCorr/job001 --backend blackhole --chip 0
+
+# Host-CPU preprocessing wrappers (RELION MotionCorr, CTFFIND5/4, particle extraction)
 tt-microscopy preprocess --stage motioncorr --i movies.star --o MotionCorr/job001
 tt-microscopy preprocess --stage ctf --i MotionCorr/job001/corrected_micrographs.star --o CtfFind/job002
 tt-microscopy preprocess --stage extract --i CtfFind/job002/micrographs_ctf.star --coords Pick/job004 --o Extract/job005
@@ -88,18 +92,59 @@ tt-microscopy refine --preset workstation --ranks 3 --threads 16 --blush -- \
 tt-microscopy blush --in-map half1_unfil.mrc --out-map half1_blush.mrc --chip 0 --strides 32 --resample
 ```
 
-## 5. Run the unified STAR-native pipeline
-
-Preview or execute a multi-stage workflow with `tt-microscopy run`:
+### CTF refinement and Bayesian polishing (Blackhole `ttnn`)
 
 ```bash
+# Per-particle defocus, beam tilt, higher-order aberrations, and anisotropic magnification
+tt-microscopy ctf-refine \
+  --i Refine3D/job010/run_data.star \
+  --half1 Refine3D/job010/run_half1_class001_unfil.mrc \
+  --half2 Refine3D/job010/run_half2_class001_unfil.mrc \
+  --mask MaskCreate/job011/mask.mrc \
+  --o CtfRefine/job012 \
+  --fit-defocus --fit-beamtilt --fit-aberrations --fit-aniso-mag --chip 0
+
+# Spatial-temporal GP motion refinement and dose-weighted re-extraction
+tt-microscopy polish \
+  --i CtfRefine/job012/particles_ctf_refine.star \
+  --movies-dir Movies/ \
+  --half1 Refine3D/job010/run_half1_class001_unfil.mrc \
+  --half2 Refine3D/job010/run_half2_class001_unfil.mrc \
+  --o Polish/job013 --polish --chip 0
+```
+
+See [`docs/polish-ctf.md`](polish-ctf.md) for training (`--train`), CPU reference mode (`--backend cpu`), and parity tables.
+
+### Microscope-side live streaming and web QC (QuietBox 2)
+
+```bash
+tt-microscopy live \
+  --watch /data/krios/session_01 \
+  --out /data/live/session_01 \
+  --devices 0,1,2,3 \
+  --port 8765
+```
+
+Open `http://localhost:8765` for the 5-zone dark-room web QC dashboard (exposure inspector with raw/denoised/FFT/picks views, non-destructive curation sliders, streaming Class2D gallery, and Blackhole AICLK telemetry). See [`docs/live-streaming.md`](live-streaming.md) for details.
+
+## 5. Run the unified STAR-native pipeline and agent workflows
+
+Preview, execute, or resume a multi-stage workflow with `tt-microscopy run`, or inspect the machine-readable CLI schema with `tt-microscopy schema --json`:
+
+```bash
+# Discover all commands, flags, exit codes, and I/O contracts (host-only, no card opened)
+tt-microscopy schema --json
+
 # Dry-run the full zero-NVIDIA SPA pipeline
 tt-microscopy run --i movies.star --o spa_run/ --preset workstation --blush --dry-run
 
-# Run a subset of stages
+# Run or safely resume a subset of stages (skips stages with verified atomic receipts)
 tt-microscopy run --i particles.star --o spa_run/ \
-  --stages classify2d,rank,init-model,classify3d,refine --preset workstation --blush
+  --stages classify2d,rank,init-model,classify3d,refine,ctf-refine,polish \
+  --preset workstation --blush --resume --json
 ```
+
+See [`AGENTS.md`](../AGENTS.md) for the uniform `--json` envelope, deterministic exit codes, and live HTTP API.
 
 ## 6. Run the host test suite
 
@@ -111,4 +156,5 @@ To include live Blackhole device tests on a QuietBox 2 card:
 
 ```bash
 TT_VISIBLE_DEVICES=0 TT_RUN_DEVICE_TESTS=1 pytest tests/test_blush.py tests/test_fft2d.py -v
+TT_VISIBLE_DEVICES=0 TT_MICROSCOPY_DEVICE_TESTS=1 pytest tests/test_pick_denoise_rank.py tests/test_polish_ctf.py -v
 ```
