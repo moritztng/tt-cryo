@@ -106,7 +106,7 @@ def main() -> int:
 
         top_tt = TTNNTopazPicker(dev, model_name="resnet8_u64")
         # Dense s=8 warmup + parity + timed
-        sm_tt_d8 = top_tt.score_micrograph(down8, mode="dense", phase_batch=4)
+        sm_tt_d8 = top_tt.score_micrograph(down8, mode="dense", phase_batch=2)
         ttnn.synchronize_device(dev)
         thr_d8 = float(np.percentile(sm_pt_d8, 99.5))
         xy_pt_d8, _ = nms_2d(sm_pt_d8, radius=8, threshold=thr_d8)
@@ -115,7 +115,7 @@ def main() -> int:
         with AiclkSampler(args.chip) as clk:
             t0 = time.perf_counter()
             for _ in range(5):
-                _ = top_tt.score_micrograph(down8, mode="dense", phase_batch=4)
+                _ = top_tt.score_micrograph(down8, mode="dense", phase_batch=2)
             ttnn.synchronize_device(dev)
             tt_d8_s = (time.perf_counter() - t0) / 5
         clk_d8 = clk.summary
@@ -133,7 +133,14 @@ def main() -> int:
                 _ = top_tt.score_micrograph(down4, mode="strided")
             ttnn.synchronize_device(dev)
             tt_s4_s = (time.perf_counter() - t0) / 10
+            m4_batch = [down4, np.flip(down4, 0).copy(), np.flip(down4, 1).copy(), np.flip(down4, (0, 1)).copy()] * 2
+            t1 = time.perf_counter()
+            for _ in range(5):
+                _ = top_tt.score_batch(m4_batch, mode="strided")
+            ttnn.synchronize_device(dev)
+            tt_s4_b8_s = (time.perf_counter() - t1) / (5 * len(m4_batch))
         clk_s4 = clk.summary
+        top_tt.release_traces()
 
         results["topaz_resnet8_u64"] = {
             "dense_scale8": {
@@ -159,6 +166,8 @@ def main() -> int:
                 "picks_tt": int(len(xy_tt_s4)),
                 "ttnn_ms_per_mic": round(tt_s4_s * 1000, 2),
                 "ttnn_mic_per_sec": round(1.0 / tt_s4_s, 2),
+                "ttnn_batch8_ms_per_mic": round(tt_s4_b8_s * 1000, 2),
+                "ttnn_batch8_mic_per_sec": round(1.0 / tt_s4_b8_s, 2),
                 "cpu_ms_per_mic": round(cpu_s4_s * 1000, 2),
                 "cpu_mic_per_sec": round(1.0 / cpu_s4_s, 2),
                 "speedup_vs_cpu": round(cpu_s4_s / tt_s4_s, 2),
@@ -172,27 +181,27 @@ def main() -> int:
         for mname in ("unet", "unet-small"):
             net_d = load_torch_denoiser(mname)
             t0 = time.perf_counter()
-            ref_c = denoise_micrograph(crop, net_d, patch_size=512, padding=128)
+            ref_c = denoise_micrograph(crop, net_d, patch_size=512, padding=96)
             cpu_4p_s = time.perf_counter() - t0
 
             eng_d = TTNNTopazDenoiser(dev, model_name=mname)
-            tt_c = denoise_micrograph(crop, eng_d, patch_size=512, padding=128)
+            tt_c = denoise_micrograph(crop, eng_d, patch_size=512, padding=96)
             ttnn.synchronize_device(dev)
             pcc_d = compute_pcc(tt_c, ref_c)
             psnr_d, ssim_d = compute_psnr_ssim(ref_c, tt_c)
 
             # Warmup trace for default 1024+128 tile before timing steady-state micrograph
-            _ = denoise_micrograph(img[:1024, :1024], eng_d, patch_size=1024, padding=128)
+            _ = denoise_micrograph(img[:1280, :1280], eng_d, patch_size=1280, padding=96)
             ttnn.synchronize_device(dev)
             with AiclkSampler(args.chip) as clk:
                 t0 = time.perf_counter()
-                _ = denoise_micrograph(img, eng_d, patch_size=1024, padding=128)
+                _ = denoise_micrograph(img, eng_d, patch_size=1280, padding=96)
                 ttnn.synchronize_device(dev)
                 tt_full_s = time.perf_counter() - t0
             clk_1024 = clk.summary
             with AiclkSampler(args.chip) as clk512:
                 t0 = time.perf_counter()
-                _ = denoise_micrograph(img, eng_d, patch_size=512, padding=128)
+                _ = denoise_micrograph(img, eng_d, patch_size=512, padding=96)
                 ttnn.synchronize_device(dev)
                 tt_full_512_s = time.perf_counter() - t0
             eng_d.release_traces()
@@ -202,8 +211,8 @@ def main() -> int:
                 "psnr_db": round(psnr_d, 2),
                 "ssim": round(ssim_d, 6),
                 "full_shape": list(img.shape),
-                "patch_size": 1024,
-                "padding": 128,
+                "patch_size": 1280,
+                "padding": 96,
                 "ttnn_full_s": round(tt_full_s, 3),
                 "ttnn_mic_per_sec": round(1.0 / tt_full_s, 3),
                 "ttnn_full_512_s": round(tt_full_512_s, 3),
@@ -237,12 +246,33 @@ def main() -> int:
         feats64 = np.concatenate([feats_cr, feats_cr[: max(0, 64 - len(feats_cr))]], axis=0)[:64]
         _ = eng_cr.score_batch(imgs64, feats64)
         ttnn.synchronize_device(dev)
+        imgs128 = np.concatenate([imgs64, imgs64], axis=0)
+        feats128 = np.concatenate([feats64, feats64], axis=0)
+        imgs256 = np.concatenate([imgs128, imgs128], axis=0)
+        feats256 = np.concatenate([feats128, feats128], axis=0)
         with AiclkSampler(args.chip) as clk:
             t0 = time.perf_counter()
-            for _ in range(20):
+            for _ in range(30):
                 _ = eng_cr.score_batch(imgs64, feats64)
             ttnn.synchronize_device(dev)
-            tt_cr_batch_s = (time.perf_counter() - t0) / 20
+            tt_cr_batch_s = (time.perf_counter() - t0) / 30
+
+            _ = eng_cr.score_batch(imgs128, feats128)
+            ttnn.synchronize_device(dev)
+            t1 = time.perf_counter()
+            for _ in range(30):
+                _ = eng_cr.score_batch(imgs128, feats128)
+            ttnn.synchronize_device(dev)
+            tt_cr_b128_s = (time.perf_counter() - t1) / 30
+
+            _ = eng_cr.score_batch(imgs256, feats256)
+            ttnn.synchronize_device(dev)
+            t2 = time.perf_counter()
+            for _ in range(20):
+                _ = eng_cr.score_batch(imgs256, feats256)
+            ttnn.synchronize_device(dev)
+            tt_cr_b256_s = (time.perf_counter() - t2) / 20
+        eng_cr.release_traces()
         results["class_ranker_v1"] = {
             "num_classes_eval": int(len(imgs_cr)),
             "pcc_vs_pytorch": round(compute_pcc(cr_tt, cr_pt), 6),
@@ -252,6 +282,10 @@ def main() -> int:
             "sel_match_0_15": bool(([i for i, s in enumerate(cr_pt) if s >= 0.15]) == ([i for i, s in enumerate(cr_tt) if s >= 0.15])),
             "ttnn_ms_per_64_classes": round(tt_cr_batch_s * 1000, 2),
             "ttnn_classes_per_sec": round(64.0 / tt_cr_batch_s, 1),
+            "ttnn_ms_per_128_classes": round(tt_cr_b128_s * 1000, 2),
+            "ttnn_classes_per_sec_b128": round(128.0 / tt_cr_b128_s, 1),
+            "ttnn_ms_per_256_classes": round(tt_cr_b256_s * 1000, 2),
+            "ttnn_classes_per_sec_b256": round(256.0 / tt_cr_b256_s, 1),
             "cpu_classes_per_sec": round(len(imgs_cr) / cpu_cr_s, 1),
             "speedup_vs_cpu": round((64.0 / tt_cr_batch_s) / (len(imgs_cr) / cpu_cr_s), 2),
             "aiclk_mhz": clk.summary,
@@ -259,6 +293,60 @@ def main() -> int:
     finally:
         ttnn.close_device(dev)
 
+    # Direct A100 SXM4 (1410 MHz) comparison & per-dollar ratios (DGX A100/QB2 = 5.83x, A100 PCIe/QB2 = 2.67x)
+    dgx_ratio = 5.8333
+    pcie_ratio = 2.6667
+    s4_bh = results["topaz_resnet8_u64"]["strided_scale4"]["ttnn_batch8_mic_per_sec"]
+    d8_bh = results["topaz_resnet8_u64"]["dense_scale8"]["ttnn_mic_per_sec"]
+    den_u_bh = results["topaz_denoise"]["unet"]["ttnn_full_s"]
+    den_s_bh = results["topaz_denoise"]["unet-small"]["ttnn_full_s"]
+    cr_b64_bh = results["class_ranker_v1"]["ttnn_classes_per_sec"]
+    cr_b128_bh = results["class_ranker_v1"]["ttnn_classes_per_sec_b128"]
+    cr_b256_bh = results["class_ranker_v1"]["ttnn_classes_per_sec_b256"]
+    results["a100_comparison"] = {
+        "pricing_anchors": {"dgx_a100_over_qb2_chip": 5.83, "a100_pcie_over_qb2_chip": 2.67},
+        "topaz_strided_s4": {
+            "bh_wave1_mic_s": 43.32, "bh_wave2_b8_mic_s": s4_bh,
+            "a100_stock_mic_s": 70.04, "a100_best_fp16_b8_mic_s": 312.43,
+            "raw_vs_a100_stock": round(s4_bh / 70.04, 3),
+            "raw_vs_a100_best": round(s4_bh / 312.43, 3),
+            "perf_per_dollar_dgx_vs_a100_best": round((s4_bh / 312.43) * dgx_ratio, 2),
+            "perf_per_dollar_pcie_vs_a100_stock": round((s4_bh / 70.04) * pcie_ratio, 2),
+        },
+        "topaz_dense_s8": {
+            "bh_wave1_mic_s": 8.83, "bh_wave2_mic_s": d8_bh,
+            "a100_stock_mic_s": 22.93, "a100_best_bf16_b8_mic_s": 132.43,
+            "raw_vs_a100_stock": round(d8_bh / 22.93, 3),
+            "raw_vs_a100_best": round(d8_bh / 132.43, 3),
+            "perf_per_dollar_dgx_vs_a100_stock": round((d8_bh / 22.93) * dgx_ratio, 2),
+            "perf_per_dollar_dgx_vs_a100_best": round((d8_bh / 132.43) * dgx_ratio, 2),
+        },
+        "topaz_denoise_unet": {
+            "bh_wave1_s": 1.541, "bh_wave2_s": den_u_bh,
+            "a100_stock_s": 1.864, "a100_best_fullframe_fp16_s": 0.373,
+            "raw_vs_a100_stock": round(1.864 / den_u_bh, 2),
+            "raw_vs_a100_best": round(0.373 / den_u_bh, 3),
+            "perf_per_dollar_dgx_vs_a100_best": round((0.373 / den_u_bh) * dgx_ratio, 2),
+            "perf_per_dollar_pcie_vs_a100_best": round((0.373 / den_u_bh) * pcie_ratio, 2),
+        },
+        "topaz_denoise_unet_small": {
+            "bh_wave1_s": 1.539, "bh_wave2_s": den_s_bh,
+            "a100_stock_s": 1.814, "a100_best_fullframe_fp16_s": 0.359,
+            "raw_vs_a100_stock": round(1.814 / den_s_bh, 2),
+            "raw_vs_a100_best": round(0.359 / den_s_bh, 3),
+            "perf_per_dollar_dgx_vs_a100_best": round((0.359 / den_s_bh) * dgx_ratio, 2),
+            "perf_per_dollar_pcie_vs_a100_best": round((0.359 / den_s_bh) * pcie_ratio, 2),
+        },
+        "class_ranker_v1": {
+            "bh_wave1_b64_cls_s": 22324.0, "bh_wave2_b64_cls_s": cr_b64_bh,
+            "bh_wave2_b128_cls_s": cr_b128_bh, "bh_wave2_b256_cls_s": cr_b256_bh,
+            "a100_stock_b64_cls_s": 52133.0, "a100_best_b64_cls_s": 67955.0, "a100_best_b256_cls_s": 139125.0,
+            "raw_vs_a100_best_b64": round(cr_b128_bh / 67955.0, 3),
+            "perf_per_dollar_dgx_vs_a100_best_b64": round((cr_b128_bh / 67955.0) * dgx_ratio, 2),
+            "perf_per_dollar_pcie_vs_a100_best_b64": round((cr_b128_bh / 67955.0) * pcie_ratio, 2),
+            "perf_per_dollar_dgx_vs_a100_best_b256": round((cr_b256_bh / 139125.0) * dgx_ratio, 2),
+        },
+    }
     payload = json.dumps(results, indent=2)
     print(payload)
     if args.out:
