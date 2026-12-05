@@ -266,6 +266,28 @@ class FFT2DFP32:
             compute_kernel_config=self._compute_cfg,
         )
 
+    def _reshape_permute_2d(
+        self,
+        t: Any,
+        shape3: tuple[int, int, int],
+        perm: tuple[int, int, int],
+        shape2: tuple[int, int],
+        *,
+        tile_aligned: bool,
+    ) -> Any:
+        """Reshape ``(B, M)`` -> ``shape3`` -> ``permute`` -> ``shape2`` safely on Blackhole.
+
+        Stays purely in ``TILE_LAYOUT`` when both inner factors are multiples of 32
+        (e.g. 1024=32x32, 2048=64x32, 4096=64x64) and falls back to ``ROW_MAJOR_LAYOUT``
+        around the reshape only for non-tile-aligned detector dimensions.
+        """
+        ttnn = self._ttnn
+        if tile_aligned:
+            return ttnn.reshape(ttnn.permute(ttnn.reshape(t, shape3), perm), shape2)
+        rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+        out_rm = ttnn.reshape(ttnn.permute(ttnn.reshape(rm, shape3), perm), shape2)
+        return ttnn.to_layout(out_rm, ttnn.TILE_LAYOUT)
+
     def _fft1d_tt(
         self,
         xr: Any,
@@ -293,13 +315,15 @@ class FFT2DFP32:
                 yi = ttnn.mul(yi, inv_n)
             return yr, yi
 
+        tile_aligned = (n1 % 32 == 0) and (n2 % 32 == 0)
+
         # Step 1: (B, N) -> (B, N1, N2) -> (B, N2, N1) -> (B*N2, N1) @ (N1, N1)
-        ar = ttnn.reshape(ttnn.permute(ttnn.reshape(xr, (batch, n1, n2)), (0, 2, 1)), (batch * n2, n1))
+        ar = self._reshape_permute_2d(xr, (batch, n1, n2), (0, 2, 1), (batch * n2, n1), tile_aligned=tile_aligned)
         if xi is None:
             s1r = ttnn.reshape(self._mm(ar, plan.f1r), (batch, n2, n1))
             s1i = ttnn.reshape(self._mm(ar, plan.f1i), (batch, n2, n1))
         else:
-            ai = ttnn.reshape(ttnn.permute(ttnn.reshape(xi, (batch, n1, n2)), (0, 2, 1)), (batch * n2, n1))
+            ai = self._reshape_permute_2d(xi, (batch, n1, n2), (0, 2, 1), (batch * n2, n1), tile_aligned=tile_aligned)
             s1r = ttnn.reshape(ttnn.sub(self._mm(ar, plan.f1r), self._mm(ai, plan.f1i)), (batch, n2, n1))
             s1i = ttnn.reshape(ttnn.add(self._mm(ar, plan.f1i), self._mm(ai, plan.f1r)), (batch, n2, n1))
 
@@ -308,14 +332,34 @@ class FFT2DFP32:
         ti = ttnn.add(ttnn.mul(s1r, plan.twi), ttnn.mul(s1i, plan.twr))
 
         # Step 3: (B, N2, N1) -> (B, N1, N2) -> (B*N1, N2) @ (N2, N2)
-        br = ttnn.reshape(ttnn.permute(tr, (0, 2, 1)), (batch * n1, n2))
-        bi = ttnn.reshape(ttnn.permute(ti, (0, 2, 1)), (batch * n1, n2))
+        if tile_aligned:
+            br = ttnn.reshape(ttnn.permute(tr, (0, 2, 1)), (batch * n1, n2))
+            bi = ttnn.reshape(ttnn.permute(ti, (0, 2, 1)), (batch * n1, n2))
+        else:
+            br = ttnn.to_layout(
+                ttnn.reshape(ttnn.permute(ttnn.to_layout(tr, ttnn.ROW_MAJOR_LAYOUT), (0, 2, 1)), (batch * n1, n2)),
+                ttnn.TILE_LAYOUT,
+            )
+            bi = ttnn.to_layout(
+                ttnn.reshape(ttnn.permute(ttnn.to_layout(ti, ttnn.ROW_MAJOR_LAYOUT), (0, 2, 1)), (batch * n1, n2)),
+                ttnn.TILE_LAYOUT,
+            )
         s2r = ttnn.reshape(ttnn.sub(self._mm(br, plan.f2r), self._mm(bi, plan.f2i)), (batch, n1, n2))
         s2i = ttnn.reshape(ttnn.add(self._mm(br, plan.f2i), self._mm(bi, plan.f2r)), (batch, n1, n2))
 
         # Step 4: (B, N1, N2) -> (B, N2, N1) -> (B, N)
-        yr = ttnn.reshape(ttnn.permute(s2r, (0, 2, 1)), (batch, n))
-        yi = ttnn.reshape(ttnn.permute(s2i, (0, 2, 1)), (batch, n))
+        if tile_aligned:
+            yr = ttnn.reshape(ttnn.permute(s2r, (0, 2, 1)), (batch, n))
+            yi = ttnn.reshape(ttnn.permute(s2i, (0, 2, 1)), (batch, n))
+        else:
+            yr = ttnn.to_layout(
+                ttnn.reshape(ttnn.permute(ttnn.to_layout(s2r, ttnn.ROW_MAJOR_LAYOUT), (0, 2, 1)), (batch, n)),
+                ttnn.TILE_LAYOUT,
+            )
+            yi = ttnn.to_layout(
+                ttnn.reshape(ttnn.permute(ttnn.to_layout(s2i, ttnn.ROW_MAJOR_LAYOUT), (0, 2, 1)), (batch, n)),
+                ttnn.TILE_LAYOUT,
+            )
 
         if inverse:
             inv_n = 1.0 / float(n)
@@ -339,18 +383,46 @@ class FFT2DFP32:
     def rfft2_device(self, xr: Any, h: int, w: int) -> tuple[Any, Any]:
         """Real-to-complex 2D FFT on device-resident ``(H, W)`` tensor.
 
-        Slices to the half-spectrum ``w_half = w // 2 + 1`` after Leg 1 so Leg 2
-        performs nearly half the column work and DRAM traffic.
+        Slices to a tile-aligned half-spectrum ``w_pad = ceil((w//2+1)/32)*32``
+        before Leg 2 so all slices and transposes stay tile-aligned on Blackhole,
+        then trims to exact ``w//2+1`` columns.
         """
         ttnn = self._ttnn
         w_half = w // 2 + 1
+        w_pad = min(w, ((w_half + 31) // 32) * 32)
         r0, i0 = self._fft1d_tt(xr, None, h, w, inverse=False)
-        r0_h = ttnn.slice(r0, [0, 0], [h, w_half])
-        i0_h = ttnn.slice(i0, [0, 0], [h, w_half])
+        r0_h = ttnn.slice(r0, [0, 0], [h, w_pad]) if w_pad < w else r0
+        i0_h = ttnn.slice(i0, [0, 0], [h, w_pad]) if w_pad < w else i0
         r0t = ttnn.permute(r0_h, (1, 0))
         i0t = ttnn.permute(i0_h, (1, 0))
-        r1t, i1t = self._fft1d_tt(r0t, i0t, w_half, h, inverse=False)
-        return ttnn.permute(r1t, (1, 0)), ttnn.permute(i1t, (1, 0))
+        r1t, i1t = self._fft1d_tt(r0t, i0t, w_pad, h, inverse=False)
+        yr = ttnn.permute(r1t, (1, 0))
+        yi = ttnn.permute(i1t, (1, 0))
+        if w_pad != w_half:
+            yr = ttnn.slice(yr, [0, 0], [h, w_half])
+            yi = ttnn.slice(yi, [0, 0], [h, w_half])
+        return yr, yi
+
+    def rfft2_device_batched(self, xr: Any, b: int, h: int, w: int) -> tuple[Any, Any]:
+        """Batched real-to-complex 2D FFT on device-resident ``(B, H, W)`` tensor."""
+        ttnn = self._ttnn
+        w_half = w // 2 + 1
+        w_pad = min(w, ((w_half + 31) // 32) * 32)
+        xr_2d = ttnn.reshape(xr, (b * h, w))
+        r0_2d, i0_2d = self._fft1d_tt(xr_2d, None, b * h, w, inverse=False)
+        r0_h = ttnn.slice(r0_2d, [0, 0], [b * h, w_pad]) if w_pad < w else r0_2d
+        i0_h = ttnn.slice(i0_2d, [0, 0], [b * h, w_pad]) if w_pad < w else i0_2d
+        r0_3d = ttnn.reshape(r0_h, (b, h, w_pad))
+        i0_3d = ttnn.reshape(i0_h, (b, h, w_pad))
+        r0t = ttnn.reshape(ttnn.permute(r0_3d, (0, 2, 1)), (b * w_pad, h))
+        i0t = ttnn.reshape(ttnn.permute(i0_3d, (0, 2, 1)), (b * w_pad, h))
+        r1t, i1t = self._fft1d_tt(r0t, i0t, b * w_pad, h, inverse=False)
+        yr = ttnn.permute(ttnn.reshape(r1t, (b, w_pad, h)), (0, 2, 1))
+        yi = ttnn.permute(ttnn.reshape(i1t, (b, w_pad, h)), (0, 2, 1))
+        if w_pad != w_half:
+            yr = ttnn.slice(yr, [0, 0, 0], [b, h, w_half])
+            yi = ttnn.slice(yi, [0, 0, 0], [b, h, w_half])
+        return yr, yi
 
     def fft2(self, x: np.ndarray) -> np.ndarray:
         """Forward 2D complex FFT of shape ``(H, W)`` or ``(B, H, W)`` -> ``complex64``."""
