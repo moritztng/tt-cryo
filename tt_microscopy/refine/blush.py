@@ -593,9 +593,9 @@ class BlushUNetTTNN:
         silu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)]
         if nvox % 32 == 0:
             mean = self._parallel_mean(y_tile, b, nvox, layer.out_pad, mem_cfg=l1)
-            xc2 = ttnn.subtract(
-                y_tile, mean, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE)], memory_config=l1
-            )
+            ttnn.subtract_(y_tile, mean)
+            ttnn.deallocate(mean)
+            xc2 = ttnn.square(y_tile, memory_config=l1)
             var = self._parallel_mean(xc2, b, nvox, layer.out_pad, mem_cfg=l1)
             ttnn.deallocate(xc2)
             var_eps = ttnn.add(var, 1e-5, memory_config=l1)
@@ -604,14 +604,9 @@ class BlushUNetTTNN:
             ttnn.deallocate(var_eps)
             scale = ttnn.multiply(inv_std, layer.gamma, memory_config=l1)
             ttnn.deallocate(inv_std)
-            mean_scale = ttnn.multiply(mean, scale, memory_config=l1)
-            ttnn.deallocate(mean)
-            bias_eff = ttnn.subtract(layer.beta, mean_scale, memory_config=l1)
-            ttnn.deallocate(mean_scale)
             ttnn.multiply_(y_tile, scale)
             ttnn.deallocate(scale)
-            ttnn.add_(y_tile, bias_eff, activations=silu_act)
-            ttnn.deallocate(bias_eff)
+            ttnn.add_(y_tile, layer.beta, activations=silu_act)
             act = y_tile
         else:
             # Explicit masked reduction avoids reading physical TILE_LAYOUT padding rows
@@ -1078,15 +1073,20 @@ def get_radial_mask(box_size: int, radius: float, edge_width: float = 0.0) -> to
 
 def get_local_std(grid: torch.Tensor, size: int = 10) -> torch.Tensor:
     """Separable 3D Gaussian local standard deviation feature map."""
-    gf = grid.float()
-    gg = torch.stack([gf, torch.square(gf)], dim=0).unsqueeze(1)  # (2, 1, D, H, W)
+    gf = grid.float().contiguous()
     ls = torch.linspace(-1.5, 1.5, 2 * size + 1, dtype=torch.float32)
     kernel = torch.exp(-torch.square(ls))
     kernel = kernel / kernel.sum()
-    k = kernel[None, None, :, None, None]
-    for _ in range(3):
-        gg = F.conv3d(gg.permute(0, 1, 4, 2, 3), k, padding="same")
-    g, g2 = gg[0, 0], gg[1, 0]
+    kw = kernel.reshape(1, 1, -1)
+    d, h, w = gf.shape
+
+    def _blur3d(vol: torch.Tensor) -> torch.Tensor:
+        v = F.conv1d(vol.reshape(d * h, 1, w), kw, padding=size).reshape(d, h, w)
+        v = F.conv1d(v.transpose(1, 2).contiguous().reshape(d * w, 1, h), kw, padding=size).reshape(d, w, h).transpose(1, 2)
+        return F.conv1d(v.transpose(0, 2).contiguous().reshape(w * h, 1, d), kw, padding=size).reshape(w, h, d).transpose(0, 2).contiguous()
+
+    g = _blur3d(gf)
+    g2 = _blur3d(gf * gf)
     std = torch.sqrt(torch.clamp(g2 - g * g, min=0.0))
     mean_std = torch.mean(std)
     if mean_std > 0:
