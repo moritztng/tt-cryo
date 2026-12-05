@@ -22,6 +22,9 @@ import torch.nn.functional as F
 from tt_microscopy.io.mrc import read_mrc, write_mrc
 from tt_microscopy.pick._common import (
     DEFAULT_L1_SMALL_SIZE,
+    DEFAULT_TRACE_REGION_SIZE,
+    bf16_torch_to_float32,
+    float32_to_bf16_torch,
     AiclkSampler,
     TTNNConv2dOp,
     ensure_weight,
@@ -32,6 +35,7 @@ from tt_microscopy.primitives.device import (
     from_device_row_major_wide,
     open_device,
     to_device_row_major_wide,
+    wide_row_major_shape,
 )
 
 DENOISE_MODELS: dict[str, tuple[str, str]] = {
@@ -212,7 +216,9 @@ class TTNNTopazDenoiser:
         self.device = device
         self.model_name = model_name
         self._pool_batch_size: int | None = None
-        self.compute_config = make_compute_config(device)
+        self._trace_enabled: bool = True
+        self._traces: dict[tuple[int, int, int], tuple[int, Any, Any, tuple[int, int] | None, int, int]] = {}
+        self.compute_config = make_compute_config(device, math_fidelity="HiFi3")
         sd = state_dict if state_dict is not None else load_denoise_state_dict(model_name, weights_path)
 
         self.is_small = model_name == "unet-small"
@@ -233,11 +239,27 @@ class TTNNTopazDenoiser:
             c1 = TTNNConv2dOp.from_torch(sd[f"dec{idx}.2.weight"], sd[f"dec{idx}.2.bias"], stride=1, padding=1)
             self.dec_blocks.append((c0, c1))
 
-        # Top decoder block dec1 (3 convs)
-        top_pad = int(sd["dec1.0.weight"].shape[-1]) // 2
-        self.dec1_0 = TTNNConv2dOp.from_torch(sd["dec1.0.weight"], sd["dec1.0.bias"], stride=1, padding=top_pad)
+        # Top decoder block dec1: algebraically split dec1.0 (2*nf + 1 -> 64) into
+        # (2*nf -> 64 with bias) + (1 -> 64 no bias) to avoid narrow C=1 ROW_MAJOR concat
+        # and 97->128 tile channel padding at full resolution.
+        w_d10 = sd["dec1.0.weight"]
+        b_d10 = sd["dec1.0.bias"]
+        top_pad = int(w_d10.shape[-1]) // 2
+        c_up = int(w_d10.shape[1]) - 1
+        self.dec1_0_up = TTNNConv2dOp.from_torch(w_d10[:, :c_up].contiguous(), b_d10, stride=1, padding=top_pad)
+        self.dec1_0_x0 = TTNNConv2dOp.from_torch(w_d10[:, c_up:].contiguous(), None, stride=1, padding=top_pad)
         self.dec1_1 = TTNNConv2dOp.from_torch(sd["dec1.2.weight"], sd["dec1.2.bias"], stride=1, padding=top_pad)
         self.dec1_2 = TTNNConv2dOp.from_torch(sd["dec1.4.weight"], sd["dec1.4.bias"], stride=1, padding=top_pad)
+
+    def release_traces(self) -> None:
+        import ttnn
+
+        for tid, *_ in self._traces.values():
+            try:
+                ttnn.release_trace(self.device, tid)
+            except Exception:
+                pass
+        self._traces.clear()
 
     def _conv_lrelu(
         self,
@@ -280,7 +302,6 @@ class TTNNTopazDenoiser:
             dilation=[1, 1],
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        p = ttnn.to_memory_config(p, ttnn.DRAM_MEMORY_CONFIG)
         return p, h // 2, w // 2
 
     def _upsample_concat(
@@ -300,23 +321,8 @@ class TTNNTopazDenoiser:
         cat = ttnn.concat([up, skip_rm_4d], dim=3)
         return cat, hh * 2, hw * 2
 
-    def denoise_patch(self, patch: np.ndarray) -> np.ndarray:
-        """Denoise a single `(H, W)` or batched `(B, H, W)` patch (H, W divisible by 32)."""
+    def _run_graph(self, x0_4d: Any, b: int, h0: int, w0: int) -> tuple[Any, int, int]:
         import ttnn
-
-        arr = np.asarray(patch, dtype=np.float32)
-        squeeze = arr.ndim == 2
-        if squeeze:
-            arr = arr[None, :, :]
-        b, h0, w0 = arr.shape
-        if h0 % 32 != 0 or w0 % 32 != 0:
-            raise ValueError(f"Patch shape ({h0}, {w0}) must be divisible by 32")
-
-        x0_4d = to_device_row_major_wide(
-            torch.from_numpy(np.ascontiguousarray(arr)),
-            self.device,
-            target_shape=(b, h0, w0, 1),
-        )
 
         # Encoder
         skips: list[Any] = [x0_4d]
@@ -342,14 +348,74 @@ class TTNNTopazDenoiser:
             h_cur, hh, hw = self._conv_lrelu(c1, h_cur, b, hh, hw)
             hc = c1.out_channels
 
-        # Top decoder dec1
-        h_cur, hh, hw = self._upsample_concat(h_cur, b, hh, hw, hc, skips[0])
-        h_cur, hh, hw = self._conv_lrelu(self.dec1_0, h_cur, b, hh, hw)
-        h_cur, hh, hw = self._conv_lrelu(self.dec1_1, h_cur, b, hh, hw)
+        # Top decoder dec1 (split dec1_0 eliminates C=1 ROW_MAJOR concat)
+        h_rm = ttnn.to_layout(h_cur, ttnn.ROW_MAJOR_LAYOUT)
+        h_4d = ttnn.reshape(h_rm, (b, hh, hw, hc))
+        up = ttnn.upsample(h_4d, scale_factor=2, mode="nearest")
+        uh, uw = hh * 2, hw * 2
+        y_up, oh, ow = self.dec1_0_up(up, self.device, self.compute_config, b, uh, uw)
+        y_x0, _, _ = self.dec1_0_x0(x0_4d, self.device, self.compute_config, b, uh, uw)
+        h_cur = ttnn.leaky_relu(ttnn.add(y_up, y_x0), negative_slope=0.1)
+        h_cur, hh, hw = self._conv_lrelu(self.dec1_1, h_cur, b, oh, ow)
         out, oh, ow = self.dec1_2(h_cur, self.device, self.compute_config, b, hh, hw)
+        return ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT), oh, ow
 
-        out_rm = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
-        res = from_device_row_major_wide(out_rm, target_shape=(b, oh, ow)).float().numpy()
+    def denoise_patch(self, patch: np.ndarray) -> np.ndarray:
+        """Denoise a single `(H, W)` or batched `(B, H, W)` patch (H, W divisible by 32)."""
+        import ttnn
+
+        arr = np.asarray(patch, dtype=np.float32)
+        squeeze = arr.ndim == 2
+        if squeeze:
+            arr = arr[None, :, :]
+        b, h0, w0 = arr.shape
+        if h0 % 32 != 0 or w0 % 32 != 0:
+            raise ValueError(f"Patch shape ({h0}, {w0}) must be divisible by 32")
+
+        key = (b, h0, w0)
+        wide = wide_row_major_shape((b, h0, w0, 1))
+        t_host = float32_to_bf16_torch(arr)
+        t_in = t_host.reshape(wide).contiguous() if wide is not None else t_host.reshape(b, h0, w0, 1).contiguous()
+
+        if self._trace_enabled:
+            entry = self._traces.get(key)
+            if entry is not None:
+                tid, x_dev, out_w, _, oh, ow = entry
+                xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.copy_host_to_device_tensor(xh, x_dev)
+                ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
+                res = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(b, oh, ow)
+                return res[0] if squeeze else res
+
+            # Warmup run (prepares conv weights & program cache) then capture trace
+            xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            x_dev = ttnn.allocate_tensor_on_device(xh.spec, self.device)
+            ttnn.copy_host_to_device_tensor(xh, x_dev)
+            x0_4d = ttnn.reshape(x_dev, (b, h0, w0, 1)) if wide is not None else x_dev
+            out_rm, oh, ow = self._run_graph(x0_4d, b, h0, w0)
+            out_wide = wide_row_major_shape((b, oh, ow, 1))
+            out_w = ttnn.reshape(out_rm, out_wide) if out_wide is not None else out_rm
+            ttnn.synchronize_device(self.device)
+            res = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(b, oh, ow)
+            try:
+                tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                x0_4d_t = ttnn.reshape(x_dev, (b, h0, w0, 1)) if wide is not None else x_dev
+                out_rm_t, oh_t, ow_t = self._run_graph(x0_4d_t, b, h0, w0)
+                out_w_t = ttnn.reshape(out_rm_t, out_wide) if out_wide is not None else out_rm_t
+                ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                ttnn.synchronize_device(self.device)
+                self._traces[key] = (tid, x_dev, out_w_t, out_wide, oh_t, ow_t)
+            except RuntimeError:
+                self._trace_enabled = False
+            return res[0] if squeeze else res
+
+        x0_4d = to_device_row_major_wide(
+            t_host,
+            self.device,
+            target_shape=(b, h0, w0, 1),
+        )
+        out_rm, oh, ow = self._run_graph(x0_4d, b, h0, w0)
+        res = bf16_torch_to_float32(from_device_row_major_wide(out_rm, target_shape=(b, oh, ow)))
         return res[0] if squeeze else res
 
 
@@ -357,7 +423,7 @@ def denoise_micrograph(
     image: np.ndarray,
     engine: TTNNTopazDenoiser | nn.Module,
     *,
-    patch_size: int = 512,
+    patch_size: int = 1024,
     padding: int = 128,
 ) -> np.ndarray:
     """Denoise an arbitrary-sized 2D micrograph via reflect-padded tiled overlap-add.
@@ -465,7 +531,7 @@ def denoise_micrographs(
     out_dir: str | Path,
     *,
     model_name: str = "unet",
-    patch_size: int = 512,
+    patch_size: int = 1024,
     padding: int = 128,
     backend: str = "ttnn",
     chip: int = 0,
@@ -495,7 +561,7 @@ def denoise_micrographs(
         import ttnn
 
         owns_dev = device is None
-        dev = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE) if owns_dev else device
+        dev = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE, trace_region_size=DEFAULT_TRACE_REGION_SIZE) if owns_dev else device
         try:
             engine = TTNNTopazDenoiser(dev, model_name=model_name, weights_path=weights_path)
             with AiclkSampler(chip) as clk:
@@ -532,7 +598,7 @@ def run_cli(args: Any) -> int:
     micrographs = getattr(args, "micrographs", None) or getattr(args, "input", None)
     out = getattr(args, "out", None)
     model_name = str(getattr(args, "model", "unet"))
-    patch_size = int(getattr(args, "patch_size", 512))
+    patch_size = int(getattr(args, "patch_size", 1024))
     padding = int(getattr(args, "padding", 128))
     backend = str(getattr(args, "backend", "ttnn"))
     chip = int(getattr(args, "chip", 0))
