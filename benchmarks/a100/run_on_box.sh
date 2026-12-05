@@ -49,7 +49,28 @@ ninja -j"$(nproc)" refine refine_mpi > "$W/build.log" 2>&1 || { tail -40 "$W/bui
 cd "$W"
 st "RELION 5 CUDA built: $(ls -lh "$W/relion-src/build/bin/relion_refine" "$W/relion-src/build/bin/relion_refine_mpi" | tr '\n' ' ')"
 
-# 5. Start continuous 1 Hz nvidia-smi log and run all 8 benchmarks
+# 4b. Build MotionCor3 CUDA (sm_80, non-fatal if upstream build hits CUDA 12 issue)
+MC3_BIN=""
+st "cloning and building MotionCor3 CUDA (sm_80)"
+if git clone -q --depth 1 https://github.com/czimaginginstitute/MotionCor3 "$W/mc3-src" >> "$LOG" 2>&1; then
+  cd "$W/mc3-src"
+  # Drop -lnvToolsExt if absent on CUDA 12.4
+  if [ ! -f /usr/local/cuda/lib64/libnvToolsExt.so ] && [ ! -f /usr/lib/x86_64-linux-gnu/libnvToolsExt.so ]; then
+    sed -i 's/-lnvToolsExt//g' makefile11
+  fi
+  if make -j"$(nproc)" exe -f makefile11 CUDAHOME=/usr/local/cuda CONDA=/usr \
+      CUFLAG="-Xptxas -dlcm=ca -O2 -gencode arch=compute_80,code=sm_80" \
+      > "$W/mc3_build.log" 2>&1 && [ -x "$W/mc3-src/MotionCor3" ]; then
+    MC3_BIN="$W/mc3-src/MotionCor3"
+    st "MotionCor3 CUDA built: $(ls -lh "$MC3_BIN")"
+  else
+    st "WARN: MotionCor3 build failed (continuing without it); tail:"
+    tail -20 "$W/mc3_build.log" >> "$LOG" 2>&1 || true
+  fi
+  cd "$W"
+fi
+
+# 5. Start continuous 1 Hz nvidia-smi log and run all benchmarks
 nvidia-smi --query-gpu=timestamp,index,clocks.sm,power.draw,utilization.gpu,memory.used --format=csv -l 1 > "$W/smi.csv" 2>&1 &
 SMI_PID=$!
 
@@ -57,6 +78,7 @@ st "running run_a100_benchmarks.py"
 python3 "$W/repo/benchmarks/a100/run_a100_benchmarks.py" \
   --data-dir "$W/data" \
   --relion-bin "$W/relion-src/build/bin" \
+  --motioncor3-bin "$MC3_BIN" \
   --work-dir "$W/bench_tmp" \
   --out "$W/results_a100.json" \
   --n-runs 3 >> "$LOG" 2>&1
