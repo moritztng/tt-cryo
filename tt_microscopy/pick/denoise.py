@@ -257,14 +257,14 @@ class TTNNTopazDenoiser:
                 b0,
                 stride=1,
                 padding=1,
-                act_block_h_override=32,
+                dram_min_slices=-1,
             )
             c0_sk = TTNNConv2dOp.from_torch(
                 w0[:, up_c:].contiguous(),
                 None,
                 stride=1,
                 padding=1,
-                act_block_h_override=32,
+                dram_min_slices=-1,
             )
             c1 = TTNNConv2dOp.from_torch(
                 sd[f"dec{idx}.2.weight"],
@@ -323,7 +323,7 @@ class TTNNTopazDenoiser:
                 f"(saw B={b} after B={self._pool_batch_size}); pad tail batches to {self._pool_batch_size}."
             )
 
-        if x_rm.layout != ttnn.ROW_MAJOR_LAYOUT:
+        if getattr(x_rm, "layout", None) != ttnn.ROW_MAJOR_LAYOUT:
             x_rm = ttnn.to_layout(x_rm, ttnn.ROW_MAJOR_LAYOUT)
         x_flat = ttnn.reshape(x_rm, (1, 1, b * h * w, c))
         p = ttnn.max_pool2d(
@@ -364,15 +364,21 @@ class TTNNTopazDenoiser:
         # Decoder blocks (dec5..dec2 or dec3..dec2) — split c0 eliminates ROW_MAJOR concat
         for blk_idx, (c0_up, c0_sk, c1) in enumerate(self.dec_blocks):
             skip_4d = skips[self.n_levels - 1 - blk_idx]
-            if h_cur.layout != ttnn.ROW_MAJOR_LAYOUT:
+            if getattr(h_cur, "layout", None) != ttnn.ROW_MAJOR_LAYOUT:
                 h_cur = ttnn.to_layout(h_cur, ttnn.ROW_MAJOR_LAYOUT)
-            if h_cur.layout != ttnn.ROW_MAJOR_LAYOUT:
-            h_cur = ttnn.to_layout(h_cur, ttnn.ROW_MAJOR_LAYOUT)
-        h_4d = ttnn.reshape(h_cur, (b, hh, hw, hc))
+            h_4d = ttnn.reshape(h_cur, (b, hh, hw, hc))
             up = ttnn.upsample(h_4d, scale_factor=2, mode="nearest")
             uh, uw = hh * 2, hw * 2
             y_up, oh, ow = c0_up(up, self.device, self.compute_config, b, uh, uw)
+            if y_up.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
+                y_up_dram = ttnn.to_memory_config(y_up, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(y_up)
+                y_up = y_up_dram
             y_sk, _, _ = c0_sk(skip_4d, self.device, self.compute_config, b, uh, uw)
+            if y_sk.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
+                y_sk_dram = ttnn.to_memory_config(y_sk, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(y_sk)
+                y_sk = y_sk_dram
             h_cur = ttnn.add(y_up, y_sk, activations=[lrelu])
             ttnn.deallocate(y_up)
             ttnn.deallocate(y_sk)
@@ -380,6 +386,8 @@ class TTNNTopazDenoiser:
             hc = c1.out_channels
 
         # Top decoder dec1 (split dec1_0 eliminates C=1 ROW_MAJOR concat; dec1_2 emits ROW_MAJOR)
+        if getattr(h_cur, "layout", None) != ttnn.ROW_MAJOR_LAYOUT:
+            h_cur = ttnn.to_layout(h_cur, ttnn.ROW_MAJOR_LAYOUT)
         h_4d = ttnn.reshape(h_cur, (b, hh, hw, hc))
         up = ttnn.upsample(h_4d, scale_factor=2, mode="nearest")
         uh, uw = hh * 2, hw * 2
@@ -399,6 +407,8 @@ class TTNNTopazDenoiser:
         entry = self._traces.get(key)
         if entry is not None:
             return entry, None
+        if self._traces:
+            self.release_traces()
 
         xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
         x_dev = ttnn.allocate_tensor_on_device(xh.spec, self.device)
@@ -562,11 +572,13 @@ def denoise_micrograph(
         raise ValueError(f"Expected 2D micrograph, got shape {arr.shape}")
     h, w = arr.shape
 
-    mean = float(np.mean(arr, dtype=np.float64))
-    std = float(np.std(arr, dtype=np.float64))
+    t_arr = torch.from_numpy(np.ascontiguousarray(arr))
+    std_t, mean_t = torch.std_mean(t_arr, unbiased=False)
+    mean = float(mean_t.item())
+    std = float(std_t.item())
     if std < 1e-8:
         return arr.copy()
-    norm = ((arr - mean) / std).astype(np.float32)
+    norm = ((t_arr - mean) * (1.0 / std)).numpy()
 
     # Pad bottom/right to cover full image in patch_size steps, then reflect-pad halo `padding`
     ny = max(1, (h + patch_size - 1) // patch_size)
@@ -593,7 +605,7 @@ def denoise_micrograph(
                 pred = engine(torch.from_numpy(patch)[None, None])[0, 0].numpy()
             out_norm[y0 : y0 + step, x0 : x0 + step] = pred[padding : padding + step, padding : padding + step]
 
-    return (out_norm[:h, :w] * std + mean).astype(np.float32)
+    return (torch.from_numpy(out_norm[:h, :w]) * std + mean).numpy()
 
 
 def compute_psnr_ssim(ref: np.ndarray, test: np.ndarray) -> tuple[float, float]:
