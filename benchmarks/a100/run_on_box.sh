@@ -54,10 +54,11 @@ MC3_BIN=""
 st "cloning and building MotionCor3 CUDA (sm_80)"
 if git clone -q --depth 1 https://github.com/czimaginginstitute/MotionCor3 "$W/mc3-src" >> "$LOG" 2>&1; then
   cd "$W/mc3-src"
-  # Drop -lnvToolsExt if absent on CUDA 12.4
+  # Drop -lnvToolsExt if absent on CUDA 12.4 and link -no-pie for prebuilt libmrcfile.a on Ubuntu 22.04+
   if [ ! -f /usr/local/cuda/lib64/libnvToolsExt.so ] && [ ! -f /usr/lib/x86_64-linux-gnu/libnvToolsExt.so ]; then
     sed -i 's/-lnvToolsExt//g' makefile11
   fi
+  sed -i 's/\$(CC) /\$(CC) -no-pie /g' makefile11
   if make -j"$(nproc)" exe -f makefile11 CUDAHOME=/usr/local/cuda CONDA=/usr \
       CUFLAG="-Xptxas -dlcm=ca -O2 -gencode arch=compute_80,code=sm_80" \
       > "$W/mc3_build.log" 2>&1 && [ -x "$W/mc3-src/MotionCor3" ]; then
