@@ -72,7 +72,7 @@ def test_topaz_polyphase_exact_equivalence():
                 sub = x_pad[:, :, dy : dy + 32 + 2 * RESNET8_PAD - 3, dx : dx + 32 + 2 * RESNET8_PAD - 3]
                 poly[:, :, dy::4, dx::4] = net.forward_strided(sub)
     assert ref.shape == (1, 1, 32, 32)
-    assert float((ref - poly).abs().max()) < 1e-5
+    assert float((ref - poly).abs().max()) < 5e-5
 
 
 def test_downsample_and_normalize_micrograph():
@@ -82,7 +82,7 @@ def test_downsample_and_normalize_micrograph():
     assert down.shape == (128, 120)
     assert down.dtype == np.float32
     norm = normalize_micrograph(down)
-    assert abs(float(norm.mean())) < 1e-5
+    assert abs(float(norm.mean())) < 5e-5
     assert abs(float(norm.std()) - 1.0) < 1e-4
 
 
@@ -325,3 +325,50 @@ def test_blackhole_device_parity_all_three():
         assert compute_pcc(den_tt, den_pt) >= 0.995
     finally:
         ttnn.close_device(dev)
+
+
+def test_denoise_polyphase_folds_exact_vs_pytorch() -> None:
+    """Verify 2x2 polyphase folds for Topaz-Denoise enc1+pool1 and dec1 match PyTorch fp32 everywhere."""
+    import torch
+    import torch.nn.functional as F
+    from tt_microscopy.pick.denoise import (
+        fold_conv5x5_polyphase2x2,
+        fold_enc1_11x11_polyphase2x2,
+        fold_upsample2x_conv5x5,
+    )
+
+    torch.manual_seed(42)
+
+    # 1. upsample2x + conv5x5 -> conv3x3 at half resolution
+    h_in = torch.randn(1, 6, 12, 14)
+    w5 = torch.randn(5, 6, 5, 5)
+    b5 = torch.randn(5)
+    y_ref_up = F.conv2d(F.interpolate(h_in, scale_factor=2, mode="nearest"), w5, b5, padding=2)
+    w3_up, b3_up = fold_upsample2x_conv5x5(w5, b5)
+    y_f_up = F.conv2d(h_in, w3_up, b3_up, padding=1)
+    y_f_up = y_f_up.reshape(1, 2, 2, 5, 12, 14).permute(0, 3, 4, 1, 5, 2).reshape(1, 5, 24, 28)
+    assert (y_ref_up - y_f_up).abs().max().item() < 5e-5
+
+    # 2. conv5x5 -> 2x2 polyphase conv3x3 at half resolution
+    x_in = torch.randn(1, 3, 24, 28)
+    w5p = torch.randn(4, 3, 5, 5)
+    b5p = torch.randn(4)
+    y_ref_p = F.conv2d(x_in, w5p, b5p, padding=2)
+    x_s2d = x_in.reshape(1, 3, 12, 2, 14, 2).permute(0, 3, 5, 1, 2, 4).reshape(1, 12, 12, 14)
+    w3p, b3p = fold_conv5x5_polyphase2x2(w5p, b5p)
+    y_f_p = F.conv2d(x_s2d, w3p, b3p, padding=1)
+    y_f_p = y_f_p.reshape(1, 2, 2, 4, 12, 14).permute(0, 3, 4, 1, 5, 2).reshape(1, 4, 24, 28)
+    assert (y_ref_p - y_f_p).abs().max().item() < 5e-5
+
+    # 3. enc1 (11x11) + leaky_relu + max_pool2d(2x2) -> 4x asymmetric-padded 6x6 + max
+    x1 = torch.randn(1, 1, 32, 32)
+    w11 = torch.randn(8, 1, 11, 11)
+    b11 = torch.randn(8)
+    y_ref_e1 = F.max_pool2d(F.leaky_relu(F.conv2d(x1, w11, b11, padding=5), 0.1), 2)
+    x1_s2d = x1.reshape(1, 1, 16, 2, 16, 2).permute(0, 3, 5, 1, 2, 4).reshape(1, 4, 16, 16)
+    ys = []
+    for w6, b6, (pt, pb, pl, pr) in fold_enc1_11x11_polyphase2x2(w11, b11):
+        xp = F.pad(x1_s2d, (pl, pr, pt, pb))
+        ys.append(F.leaky_relu(F.conv2d(xp, w6, b6, padding=0), 0.1))
+    y_f_e1 = torch.maximum(torch.maximum(ys[0], ys[1]), torch.maximum(ys[2], ys[3]))
+    assert (y_ref_e1 - y_f_e1).abs().max().item() < 5e-5

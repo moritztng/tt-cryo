@@ -247,7 +247,7 @@ class TTNNConv2dOp:
     out_channels: int
     kernel_size: tuple[int, int]
     stride: tuple[int, int] = (1, 1)
-    padding: tuple[int, int] = (0, 0)
+    padding: tuple[int, int] | tuple[int, int, int, int] = (0, 0)
     dilation: tuple[int, int] = (1, 1)
     activation: str | None = None  # None, "relu", or "leaky_relu"
     leaky_relu_slope: float = 0.1
@@ -260,6 +260,7 @@ class TTNNConv2dOp:
     reallocate_halo_output: bool = False
     act_block_h_override: int = 0
     dram_min_slices: int = 0
+    dram_slice_pixels: int = 0
 
     def __post_init__(self) -> None:
         self._prepared: dict[tuple[int, int, int], tuple[Any, Any]] = {}
@@ -271,7 +272,7 @@ class TTNNConv2dOp:
         bias: torch.Tensor | None = None,
         *,
         stride: int | tuple[int, int] = 1,
-        padding: int | tuple[int, int] = 0,
+        padding: int | tuple[int, int] | tuple[int, int, int, int] = 0,
         dilation: int | tuple[int, int] = 1,
         activation: str | None = None,
         leaky_relu_slope: float = 0.1,
@@ -284,6 +285,7 @@ class TTNNConv2dOp:
         reallocate_halo_output: bool = False,
         act_block_h_override: int = 0,
         dram_min_slices: int = 0,
+        dram_slice_pixels: int = 0,
     ) -> "TTNNConv2dOp":
         import ttnn
 
@@ -320,6 +322,7 @@ class TTNNConv2dOp:
             reallocate_halo_output=reallocate_halo_output,
             act_block_h_override=act_block_h_override,
             dram_min_slices=dram_min_slices,
+            dram_slice_pixels=dram_slice_pixels,
         )
 
     def __call__(
@@ -360,6 +363,12 @@ class TTNNConv2dOp:
         extra_kw: dict[str, Any] = {}
         if self.l1_full:
             extra_kw["slice_config"] = ttnn.Conv2dL1FullSliceConfig
+        elif self.dram_slice_pixels > 0 and input_height >= 256:
+            n_sl = max(2, (batch_size * input_height * input_width + self.dram_slice_pixels - 1) // self.dram_slice_pixels)
+            extra_kw["slice_config"] = ttnn.Conv2dSliceConfig(
+                slice_type=ttnn.Conv2dDRAMSliceHeight,
+                num_slices=n_sl,
+            )
         elif self.dram_min_slices != 0 and input_height >= 256:
             n_sl = max(2, (batch_size * input_height * input_width * max(self.in_channels, 48)) // (48 * 49152)) if self.dram_min_slices < 0 else self.dram_min_slices
             extra_kw["slice_config"] = ttnn.Conv2dSliceConfig(
