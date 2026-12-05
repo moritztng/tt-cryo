@@ -8,6 +8,7 @@ import os
 import shutil
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +26,12 @@ BATCH_PAD_MULTIPLE = 32
 
 def cache_root() -> Path:
     env = os.environ.get("TT_MICROSCOPY_WEIGHTS_DIR")
-    return Path(env) if env else DEFAULT_CACHE_DIR
+    if env:
+        return Path(env)
+    cache_env = os.environ.get("TT_MICROSCOPY_CACHE_DIR")
+    if cache_env:
+        return Path(cache_env) / "weights"
+    return DEFAULT_CACHE_DIR
 
 
 def sha256_file(path: Path) -> str:
@@ -52,7 +58,14 @@ def ensure_weight(
     tmp = dest.with_suffix(dest.suffix + ".tmp")
     dl_path = dest.with_suffix(dest.suffix + ".gz.tmp") if gunzip else tmp
 
-    urllib.request.urlretrieve(url, dl_path)
+    try:
+        urllib.request.urlretrieve(url, dl_path)
+    except (urllib.error.URLError, OSError) as exc:
+        dl_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Failed to download model weights from {url}: {exc}. "
+            f"For offline hosts, place the weight file at {dest} or set TT_MICROSCOPY_CACHE_DIR."
+        ) from exc
     if sha256 is not None:
         got = sha256_file(dl_path)
         if not got.startswith(sha256):

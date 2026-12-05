@@ -15,6 +15,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,17 @@ def _emit(payload: dict[str, Any], as_json: bool, text_lines: list[str]) -> None
     else:
         for line in text_lines:
             print(line)
+
+
+def _child_stdout_for_json(as_json: bool) -> Any:
+    """Route child stdout away from JSON stdout, falling back safely if stderr has no fileno."""
+    if not as_json:
+        return None
+    try:
+        sys.stderr.fileno()
+        return sys.stderr
+    except Exception:
+        return sys.__stderr__ if sys.__stderr__ is not None else subprocess.DEVNULL
 
 
 def _has_package(pkg: str) -> bool:
@@ -377,8 +389,14 @@ def _cmd_build_relion(args: argparse.Namespace) -> int:
 
     run_env = os.environ.copy()
     run_env.update(env_overrides)
+    child_stdout = _child_stdout_for_json(args.json)
     for cmd in steps:
-        rc = subprocess.call(cmd, env=run_env)
+        try:
+            rc = subprocess.call(cmd, env=run_env, stdout=child_stdout)
+        except FileNotFoundError:
+            err = f"Executable not found: {cmd[0]}. Install it or check PATH (pass --cmake PATH for cmake)."
+            _emit({"status": "error", "error": err, "command": cmd, "returncode": 127}, args.json, [f"error: {err}"])
+            return 127
         if rc != 0:
             err = f"Command failed with exit code {rc}: {' '.join(cmd)}"
             _emit({"status": "error", "error": err, "command": cmd, "returncode": rc}, args.json, [f"error: {err}"])
@@ -390,6 +408,7 @@ def _cmd_build_relion(args: argparse.Namespace) -> int:
 
 def _cmd_preprocess(args: argparse.Namespace) -> int:
     stage = args.stage
+    child_stdout = _child_stdout_for_json(args.json)
     if stage == "motioncorr":
         payload = run_motioncorr(
             args.input,
@@ -397,6 +416,7 @@ def _cmd_preprocess(args: argparse.Namespace) -> int:
             threads=args.threads,
             ranks=args.ranks,
             dry_run=args.dry_run,
+            child_stdout=child_stdout,
         )
     elif stage == "ctf":
         payload = run_ctf(
@@ -406,6 +426,7 @@ def _cmd_preprocess(args: argparse.Namespace) -> int:
             ranks=args.ranks,
             box_size=args.box_size,
             dry_run=args.dry_run,
+            child_stdout=child_stdout,
         )
     elif stage == "extract":
         if not args.coords:
@@ -419,6 +440,7 @@ def _cmd_preprocess(args: argparse.Namespace) -> int:
             extract_size=args.box_size,
             ranks=args.ranks,
             dry_run=args.dry_run,
+            child_stdout=child_stdout,
         )
     else:
         msg = f"Unknown preprocess stage: {stage}"
@@ -429,6 +451,8 @@ def _cmd_preprocess(args: argparse.Namespace) -> int:
         f"tt-microscopy preprocess ({payload['status']}, stage={stage})",
         "  cmd: " + " ".join(payload["command"]),
     ]
+    if payload.get("error"):
+        lines.append(f"  error: {payload['error']}")
     _emit(payload, args.json, lines)
     return 0 if payload["status"] in ("ok", "dry-run") else int(payload.get("returncode", 1))
 
@@ -454,12 +478,21 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
 
     default_bin = "relion_refine_mpi" if args.ranks > 1 else "relion_refine"
     relion_bin = args.relion_bin or os.environ.get("RELION_REFINE_MPI") or shutil.which(default_bin)
-    if not relion_bin:
+    relion_bin_exists = bool(
+        relion_bin and (Path(str(relion_bin)).is_file() or shutil.which(str(relion_bin)) is not None)
+    )
+    if not relion_bin_exists:
         if args.dry_run:
-            relion_bin = default_bin
+            relion_bin = relion_bin or default_bin
         else:
-            msg = f"{default_bin} not found. Pass --relion-bin PATH or run `tt-microscopy build-relion`."
-            _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
+            missing_desc = f"{default_bin} not found"
+            if relion_bin:
+                missing_desc = f"{default_bin} not found at '{relion_bin}'"
+            msg = (
+                f"{missing_desc}. Pass --relion-bin PATH, set RELION_REFINE_MPI, "
+                "or run `tt-microscopy build-relion --out ./relion-build`."
+            )
+            _emit({"status": "error", "stage": stage, "error": msg}, args.json, [f"error: {msg}"])
             return 1
 
     # Always ensure --cpu is present so RELION enters src/acc/tt instead of silently running scalar CPU.
@@ -496,6 +529,11 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
 
     if args.ranks > 1:
         mpirun = args.mpirun or shutil.which("mpirun") or "mpirun"
+        mpirun_exists = Path(str(mpirun)).is_file() or shutil.which(str(mpirun)) is not None
+        if not args.dry_run and not mpirun_exists:
+            msg = f"mpirun not found ('{mpirun}'). Install OpenMPI or pass --mpirun PATH."
+            _emit({"status": "error", "stage": stage, "error": msg}, args.json, [f"error: {msg}"])
+            return 1
         cmd: list[str] = [mpirun, "-n", str(args.ranks)]
         for key in sorted(env_vars.keys()):
             cmd.extend(["-x", key])
@@ -528,7 +566,18 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
 
     run_env = os.environ.copy()
     run_env.update(env_vars)
-    return subprocess.call(cmd, env=run_env)
+    child_stdout = _child_stdout_for_json(args.json)
+    t0 = time.monotonic()
+    rc = subprocess.call(cmd, env=run_env, stdout=child_stdout)
+    wall_s = round(time.monotonic() - t0, 3)
+    if args.json:
+        payload["returncode"] = rc
+        payload["wall_s"] = wall_s
+        if rc != 0:
+            payload["status"] = "error"
+            payload["error"] = f"{stage} exited with code {rc}"
+        _emit(payload, True, [])
+    return rc
 
 
 def _cmd_refine(args: argparse.Namespace) -> int:
@@ -590,7 +639,14 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
         payload["error"] = msg
         _emit(payload, args.json, [f"error: {msg}"])
         return 1
-    return int(runner(args))
+    try:
+        return int(runner(args))
+    except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+        msg = str(exc)
+        payload["status"] = "error"
+        payload["error"] = msg
+        _emit(payload, args.json, [f"error: {msg}"])
+        return 1
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -624,7 +680,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 0
 
     progress_stream = sys.stderr if args.json else sys.stdout
-    child_stdout = sys.stderr if args.json else None
+    child_stdout = _child_stdout_for_json(args.json)
     rc, results, err = run_pipeline(
         plan,
         resume=args.resume,

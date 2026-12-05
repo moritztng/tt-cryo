@@ -67,6 +67,7 @@ def run_ctf(
     out_dir: str | Path,
     *,
     dry_run: bool = False,
+    child_stdout: Any = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Execute (or dry-run) CTF estimation."""
@@ -81,7 +82,13 @@ def run_ctf(
     if dry_run:
         return result
     Path(out_dir).mkdir(parents=True, exist_ok=True)
-    rc = subprocess.call(cmd)
+    try:
+        rc = subprocess.call(cmd, stdout=child_stdout)
+    except FileNotFoundError:
+        result["status"] = "error"
+        result["returncode"] = 127
+        result["error"] = f"Executable not found: {cmd[0]}. Install RELION/CTFFIND or check PATH."
+        return result
     result["returncode"] = rc
     if rc != 0:
         result["status"] = "error"
