@@ -35,18 +35,19 @@ Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default) collapses all
 
 ## 3. Blush 3D U-Net Regularization & Small-Particle (<100 kDa) Validation
 
-Measured on EMPIAR-11807 / EMD-17754 (88 kDa Human CAK-CT7030 kinase, `strides=32`) on one Blackhole card (`benchmarks/blush/results_qb2.json` and `benchmarks/empiar_11807/results_qb2.json`).
+Measured on EMPIAR-11807 / EMD-17754 (88 kDa Human CAK-CT7030 kinase, `strides=32`) on one Blackhole chip (`benchmarks/blush/results_blackhole.json` and `benchmarks/empiar_11807/results_blackhole.json`).
 
-| Box / Test | Blocks | 1x Blackhole | CPU baseline | Volume PCC | FSC mean | Active AICLK |
-|---|---:|---:|---:|---:|---:|---|
-| 128^3 | 27 | 3.37 s (115.6 ms/blk) | 3.34 s | 0.999922 | 0.999848 | 1268 to 1350 MHz |
-| 192^3 | 117 | 14.46 s (116.4 ms/blk) | 17.86 s | 0.999843 | 0.999845 | 1287 to 1350 MHz |
-| 256^3 | 287 | 35.16 s (114.9 ms/blk) | 31.25 s | 0.999527 | 0.999281 | 1306 to 1350 MHz |
-| 360^3 (non-32) | 913 | 115.30 s (117.4 ms/blk) | 0.86 s/blk ref | 0.999945 | 0.999948 | 1287 to 1350 MHz |
-| EMPIAR-11807 88 kDa native (`182^3`) | 81 | 8.21 s | Reference | 0.999934 / 0.999940 | 0.9996 | 1337 to 1350 MHz |
-| EMPIAR-11807 low-SNR stress (1.5x noise) | 81 | Recovers 8.33 A -> **3.007 A** | **3.007 A** (PyTorch fp32) | 0.999843 / 0.999848 | 0.9998 | 1300 to 1350 MHz |
+| Box / Test | Blocks | 1x Blackhole | CPU baseline | Speedup | Volume PCC | FSC mean | Active AICLK |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 128^3 | 27 | **1.36 s** (37.1 ms/blk) | 3.96 s (8-thr) | **2.91x** | 0.999917 | 0.999853 | 1350 MHz |
+| 192^3 | 117 | **5.19 s** (37.1 ms/blk) | 13.27 s (8-thr) | **2.56x** | 0.999842 | 0.999813 | 1350 MHz |
+| 256^3 | 287 | **12.67 s** (37.1 ms/blk) | 27.46 s (8-thr) | **2.17x** | 0.999527 | 0.999310 | 1343 to 1350 MHz |
+| 360^3 (non-32) | 913 | **40.12 s** (37.2 ms/blk) | 0.72 s/1-blk ref | — | 0.999942 | 0.999948 | 1343 to 1350 MHz |
+| EMPIAR-11807 88 kDa native (`182^3`) | 81 | **2.88 s** (2.35 s model) | 4.36 s (default CPU) | **1.52x** | 0.999932 / 0.999935 | 0.9995 | 1343 to 1350 MHz |
+| EMPIAR-11807 low-SNR stress (1.5x noise) | 81 | Recovers 8.33 A -> **3.007 A** | **3.007 A** (PyTorch fp32) | — | 0.999854 / 0.999851 | 0.9998 | 1343 to 1350 MHz |
+| RELION-5 `external_reconstruct.star` hook | 81 | **3.55 s** (`mode=refine`) | — | — | Verified E2E (0 NaNs) | — | 1350 MHz med |
 
-The table above reflects the initial port (~115 ms/block). Subsequent `InstanceNorm3d` parallelization, two-pass `ttnn.max_pool2d`, 2D-flattened trilinear upsampling, and wide-row H2D/D2H transfers cut per-block latency in interleaved A/B on a single Blackhole Galaxy chip (AICLK 1343 to 1350 MHz, median 1350 MHz) to **37.44 ms/block** (**3.03x** faster than 113.56 ms/block, PCC 0.999935 vs PyTorch fp32). See `docs/blush.md`.
+Per-block latency is **37.1 ms/block** across 128^3 to 360^3 (**3.03x** faster than the initial ~115 ms/block port; `182^3` drops from 8.21 s to 2.88 s and `360^3` drops from 115.30 s to 40.12 s). See `docs/blush.md`.
 
 ## 4. Picking, Denoising, and 2D Class Ranking (Single Blackhole Card)
 
