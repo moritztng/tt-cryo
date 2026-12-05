@@ -99,8 +99,8 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 | **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **41.28 s** | 44.64 s (1x A100) | **1.08x** raw, **6.31x/$** | Map Pearson 0.9992, FSC (>15 A) 0.9964 |
 | **Blush 3D U-Net** (`128^3` / `256^3` / `360^3`) | **0.54 s / 4.88 s / 14.22 s** | 0.43 / 2.50 / 6.53 s (`fp16 B=16`, stock 1.05 / 8.74 / 25.74 s) | **1.79x to 1.94x** vs stock, **2.68x to 4.63x/$** vs fair | PCC >= 0.9995, FSC >= 0.9993, 0 NaNs |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **22,055 / 30,622 cls/s** | 67,955 (`B=64`) / 139,125 (`B=256`) (1x A100) | **1.89x/$** (`B=64`), **1.28x/$** (`B=256`) | PCC 0.999624, 100% selection match |
-| **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **1,328 / 596 fr/s** | 870 / 274 fr/s (16-core CPU) | **1.53x / 2.17x** vs 16-core CPU (3.66x / 4.69x xcorr) | Shift RMS 0.00044 / 0.00078 px, PCC 1.000000 |
-| **CTF Refinement** (`box 256`, defocus / all 4 modes) | **299.8 / 196.3 ptcl/s** | 174.4 / 100.8 ptcl/s (16-core CPU) | **1.72x / 1.95x** vs 16-core CPU | Defocus RMS 0.00067 A, 0 NaNs |
+| **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **7,525 / 3,318 fr/s** | 870 / 274 fr/s (16-core CPU) | **8.65x / 12.09x** vs 16-core CPU | Shift RMS 0.00048 / 0.00079 px, PCC 0.999999 |
+| **CTF Refinement** (`box 256`, defocus / all 4 modes) | **1,059 / 370 ptcl/s** | 174 / 101 ptcl/s (16-core CPU) | **6.07x / 3.67x** vs 16-core CPU | Defocus RMS 0.00076 A, 0 NaNs |
 | **Box-256 2D FFT** (on-device C2C) | **556.9k img/s** (p300c) | 628.9k (fp32) / 1,064.7k (fp16) (1x A100) | 0.52x raw, **3.05x/$** | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
 
 </details>
