@@ -372,3 +372,96 @@ def test_denoise_polyphase_folds_exact_vs_pytorch() -> None:
         ys.append(F.leaky_relu(F.conv2d(xp, w6, b6, padding=0), 0.1))
     y_f_e1 = torch.maximum(torch.maximum(ys[0], ys[1]), torch.maximum(ys[2], ys[3]))
     assert (y_ref_e1 - y_f_e1).abs().max().item() < 5e-5
+
+
+def test_class_ranker_polyphase_folds_exact_vs_pytorch() -> None:
+    """Verify 2x2 polyphase folds for ClassRanker Conv3x3 s=1/s=2 match PyTorch fp32."""
+    import torch
+    import torch.nn.functional as F
+    from tt_microscopy.pick.class_ranker import (
+        fold_conv3x3_s1_p1_poly2x2,
+        fold_conv3x3_s2_p1_poly2x2,
+    )
+
+    torch.manual_seed(7)
+    x = torch.randn(2, 3, 16, 16)
+    x_s2d = x.reshape(2, 3, 8, 2, 8, 2).permute(0, 3, 5, 1, 2, 4).reshape(2, 12, 8, 8)
+
+    w1 = torch.randn(5, 3, 3, 3)
+    b1 = torch.randn(5)
+    y1_ref = F.conv2d(x, w1, b1, stride=1, padding=1)
+    wf1, bf1 = fold_conv3x3_s1_p1_poly2x2(w1, b1)
+    y1_f = F.conv2d(x_s2d, wf1, bf1, stride=1, padding=1)
+    y1_f = y1_f.reshape(2, 2, 2, 5, 8, 8).permute(0, 3, 4, 1, 5, 2).reshape(2, 5, 16, 16)
+    assert (y1_ref - y1_f).abs().max().item() < 5e-5
+
+    w2 = torch.randn(6, 3, 3, 3)
+    b2 = torch.randn(6)
+    y2_ref = F.conv2d(x, w2, b2, stride=2, padding=1)
+    wf2, bf2 = fold_conv3x3_s2_p1_poly2x2(w2, b2)
+    y2_f = F.conv2d(F.pad(x_s2d, (1, 0, 1, 0)), wf2, bf2, stride=1, padding=0)
+    assert (y2_ref - y2_f).abs().max().item() < 5e-5
+
+
+def test_topaz_numpy_bf16_s2d_bit_exact() -> None:
+    """Verify pure-NumPy RNE fp32->bf16 + 2x2 s2d prep matches PyTorch bit-for-bit."""
+    import torch
+    from tt_microscopy.pick.topaz import RESNET8_PAD, TTNNTopazPicker
+
+    rng = np.random.default_rng(13)
+    vals = rng.normal(size=(64, 64)).astype(np.float32)
+    # Include exact ties-to-even edge cases (odd and even mantissa LSB)
+    vals[0, 0] = np.float32(1.0 + 2.0**-8)
+    vals[0, 1] = np.float32(1.0 + 3.0 * 2.0**-8)
+    vals[0, 2] = np.float32(-0.0)
+    u16 = TTNNTopazPicker._fp32_to_bf16_u16(vals)
+    pt_u16 = torch.from_numpy(vals).to(torch.bfloat16).view(torch.uint16).numpy()
+    assert np.array_equal(u16, pt_u16)
+
+    chunk = rng.normal(size=(3, 1, 96, 128)).astype(np.float32)
+    got_s2d, b, hs, ws, exp_h, exp_w = TTNNTopazPicker._prep_nchw_chunk(chunk)
+    assert (b, hs, ws, exp_h, exp_w) == (3, 48, 64, 7, 15)
+    ref_s2d = (
+        torch.from_numpy(chunk)
+        .to(torch.bfloat16)
+        .reshape(3, 1, 48, 2, 64, 2)
+        .permute(0, 2, 4, 3, 5, 1)
+        .reshape(3, 48, 64, 4)
+        .contiguous()
+    )
+    assert torch.equal(got_s2d.reshape(3, 48, 64, 4), ref_s2d)
+
+    img = rng.normal(size=(32, 48)).astype(np.float32)
+    h4, w4 = 32, 48
+    hs_d = (h4 + 2 * RESNET8_PAD) // 2
+    ws_d = (w4 + 2 * RESNET8_PAD) // 2
+    got_phases = TTNNTopazPicker._prep_dense_outer_bf16(img, h4, w4, hs_d, ws_d)
+    assert len(got_phases) == 4
+    padded = np.pad(img, ((RESNET8_PAD, RESNET8_PAD + 2), (RESNET8_PAD, RESNET8_PAD + 2)), mode="constant")
+    for idx, (dy0, dx0) in enumerate([(0, 0), (0, 1), (1, 0), (1, 1)]):
+        sub = padded[dy0 : dy0 + 2 * hs_d, dx0 : dx0 + 2 * ws_d]
+        ref_p = (
+            torch.from_numpy(sub)
+            .to(torch.bfloat16)
+            .reshape(1, hs_d, 2, ws_d, 2)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(1, hs_d, ws_d, 4)
+            .contiguous()
+        )
+        assert torch.equal(got_phases[idx].reshape(1, hs_d, ws_d, 4), ref_p)
+
+
+def test_denoise_chfirst_unpack_exact() -> None:
+    """Verify channel-first 2x2 pixel-shuffle unpack matches channel-last unpack bit-for-bit."""
+    import torch
+    from tt_microscopy.pick.denoise import (
+        _unpack_p2s_2x2_chfirst_f32,
+        _unpack_p2s_2x2_f32,
+    )
+
+    torch.manual_seed(99)
+    hw_last = torch.randn(1, 1, 16 * 24, 4).to(torch.bfloat16)
+    ch_first = hw_last.transpose(-2, -1).contiguous()
+    out_ref = _unpack_p2s_2x2_f32(hw_last, 1, 32, 48)
+    out_got = _unpack_p2s_2x2_chfirst_f32(ch_first, 1, 32, 48)
+    assert np.array_equal(out_ref, out_got)
