@@ -18,11 +18,19 @@ from tt_microscopy.live.config import (
     LiveConfig,
     QCCriteria,
     build_lane_assignment,
+    evaluate_movie_qc,
     parse_devices_arg,
 )
 from tt_microscopy.live.export import export_star_files
 from tt_microscopy.live.pipeline import LiveSession
-from tt_microscopy.live.render import encode_grayscale_png, image_to_data_url, render_mrcs_gallery
+from tt_microscopy.live.render import (
+    encode_grayscale_png,
+    image_to_data_url,
+    read_pick_coords,
+    render_fft_power_spectrum_png,
+    render_micrograph_png,
+    render_mrcs_gallery,
+)
 from tt_microscopy.live.server import LiveDashboardServer
 from tt_microscopy.live.stages import FeedbackContext, LiveStageExecutor, estimate_ctf_numpy
 from tt_microscopy.live.state import LiveStateStore
@@ -43,9 +51,13 @@ __all__ = [
     "build_lane_assignment",
     "encode_grayscale_png",
     "estimate_ctf_numpy",
+    "evaluate_movie_qc",
     "export_star_files",
     "image_to_data_url",
     "parse_devices_arg",
+    "read_pick_coords",
+    "render_fft_power_spectrum_png",
+    "render_micrograph_png",
     "render_mrcs_gallery",
     "run_live_cli",
 ]

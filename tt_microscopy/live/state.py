@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from tt_microscopy.live.config import QCCriteria, evaluate_movie_qc
+
 
 class LiveStateStore:
     """Persist movie progress, QC metrics, 2D class rounds, and events across restarts.
@@ -61,6 +63,7 @@ class LiveStateStore:
                     ctf_fit_cc REAL,
                     ice_score REAL,
                     qc_pass INTEGER,
+                    qc_override TEXT,
                     qc_reasons_json TEXT,
                     num_particles INTEGER NOT NULL DEFAULT 0,
                     pick_round INTEGER NOT NULL DEFAULT 1,
@@ -100,6 +103,13 @@ class LiveStateStore:
                 );
                 """
             )
+            # Idempotent schema migration for pre-existing SQLite databases
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(movies)").fetchall()
+            }
+            if "qc_override" not in cols:
+                self._conn.execute("ALTER TABLE movies ADD COLUMN qc_override TEXT")
             self._conn.commit()
 
     def close(self) -> None:
@@ -225,6 +235,187 @@ class LiveStateStore:
         with self._lock:
             rows = self._conn.execute(query).fetchall()
             return [self._row_to_movie(r) for r in rows]
+
+    def list_exposures(
+        self,
+        *,
+        status: str = "all",
+        limit: int = 200,
+        offset: int = 0,
+        search: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return paginated exposures with UI/API metadata (`has_raw`, `has_denoised`, `has_picks`, `rejection_reasons`)."""
+        where: list[str] = []
+        params: list[Any] = []
+        st = (status or "all").strip().lower()
+        if st == "kept":
+            where.append("status = 'done' AND qc_pass = 1")
+        elif st == "rejected":
+            where.append("status = 'done' AND qc_pass = 0")
+        elif st == "failed":
+            where.append("status = 'failed'")
+        elif st in ("in_flight", "queued"):
+            where.append("status IN ('queued', 'motioncorr', 'ctf', 'picking')")
+
+        if search:
+            where.append("LOWER(movie_id) LIKE ?")
+            params.append(f"%{search.strip().lower()}%")
+
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        with self._lock:
+            total = int(
+                self._conn.execute(f"SELECT COUNT(*) AS n FROM movies{where_sql}", params).fetchone()["n"]
+            )
+            rows = self._conn.execute(
+                f"SELECT * FROM movies{where_sql} ORDER BY discovered_at DESC LIMIT ? OFFSET ?",
+                [*params, int(limit), max(0, int(offset))],
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            m = self._row_to_movie(r)
+            raw_p = m.get("micrograph_path")
+            den_p = m.get("denoised_path")
+            crd_p = m.get("coords_path")
+            m["has_raw"] = bool(raw_p and Path(raw_p).is_file())
+            m["has_denoised"] = bool(den_p and Path(den_p).is_file())
+            m["has_picks"] = bool(crd_p and Path(crd_p).is_file())
+            m["rejection_reasons"] = list(m.get("qc_reasons", []))
+            out.append(m)
+        return out, total
+
+    def reevaluate_qc(self, criteria: QCCriteria) -> dict[str, int]:
+        """Non-destructively re-evaluate QC pass/fail across all done movies while respecting manual overrides."""
+        now = time.time()
+        kept = 0
+        rejected = 0
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM movies WHERE status = 'done'").fetchall()
+            for row in rows:
+                movie = self._row_to_movie(row)
+                auto_pass, reasons = evaluate_movie_qc(movie, criteria)
+                override = movie.get("qc_override")
+                if override == "keep":
+                    final_pass = True
+                elif override == "reject":
+                    final_pass = False
+                    if "manual override: reject" not in reasons:
+                        reasons = [*reasons, "manual override: reject"]
+                else:
+                    final_pass = auto_pass
+
+                if final_pass:
+                    kept += 1
+                else:
+                    rejected += 1
+                self._conn.execute(
+                    "UPDATE movies SET qc_pass = ?, qc_reasons_json = ?, updated_at = ? WHERE movie_id = ?",
+                    (1 if final_pass else 0, json.dumps(reasons), now, movie["movie_id"]),
+                )
+            self._conn.commit()
+        return {"kept": kept, "rejected": rejected, "total": kept + rejected}
+
+    def set_movie_override(
+        self,
+        movie_id: str,
+        override: str | None,
+        *,
+        criteria: QCCriteria | None = None,
+    ) -> dict[str, Any] | None:
+        """Set manual QC override ('keep', 'reject', or None/'auto') on one exposure."""
+        norm = None if override in (None, "", "auto") else str(override).strip().lower()
+        if norm not in (None, "keep", "reject"):
+            raise ValueError(f"Invalid qc_override {override!r}; expected 'keep', 'reject', or 'auto'.")
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM movies WHERE movie_id = ?", (movie_id,)).fetchone()
+            if row is None:
+                return None
+            movie = self._row_to_movie(row)
+            if criteria is not None:
+                auto_pass, reasons = evaluate_movie_qc(movie, criteria)
+            else:
+                reasons = [r for r in movie.get("qc_reasons", []) if r != "manual override: reject"]
+                auto_pass = len(reasons) == 0
+
+            if norm == "keep":
+                final_pass = True
+            elif norm == "reject":
+                final_pass = False
+                if "manual override: reject" not in reasons:
+                    reasons = [*reasons, "manual override: reject"]
+            else:
+                final_pass = auto_pass
+
+            self._conn.execute(
+                "UPDATE movies SET qc_override = ?, qc_pass = ?, qc_reasons_json = ?, updated_at = ? WHERE movie_id = ?",
+                (norm, 1 if final_pass else 0, json.dumps(reasons), time.time(), movie_id),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM movies WHERE movie_id = ?", (movie_id,)).fetchone()
+            return self._row_to_movie(updated) if updated is not None else None
+
+    def update_class_selection(
+        self,
+        round_num: int | None = None,
+        *,
+        min_score: float | None = None,
+        selected_ids: list[int] | None = None,
+    ) -> dict[str, Any] | None:
+        """Update selected classes on a Class2D round by explicit class IDs or ClassRanker min_score."""
+        with self._lock:
+            if round_num is None:
+                target = self.latest_class2d_round()
+                if target is None:
+                    return None
+                round_num = int(target["round_num"])
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM class2d_rounds WHERE round_num = ?", (int(round_num),)
+                ).fetchone()
+                if row is None:
+                    return None
+                target = dict(row)
+                target["classes"] = json.loads(target.pop("classes_json") or "[]")
+
+            classes = list(target.get("classes") or [])
+            if selected_ids is not None:
+                sel_set = {int(cid) for cid in selected_ids}
+                for cls in classes:
+                    cls["selected"] = int(cls.get("class_id", -1)) in sel_set
+            elif min_score is not None:
+                thr = float(min_score)
+                for cls in classes:
+                    cls["selected"] = (
+                        float(cls.get("score", 0.0)) >= thr and int(cls.get("particle_count", 0)) > 0
+                    )
+
+            sel_classes = [c for c in classes if c.get("selected")]
+            num_sel = len(sel_classes)
+            num_part = sum(int(c.get("particle_count", 0)) for c in sel_classes)
+            mean_score = (
+                round(sum(float(c.get("score", 0.0)) for c in sel_classes) / num_sel, 4)
+                if num_sel > 0
+                else 0.0
+            )
+            self._conn.execute(
+                """
+                UPDATE class2d_rounds
+                SET num_selected_classes = ?,
+                    num_selected_particles = ?,
+                    mean_selected_score = ?,
+                    classes_json = ?
+                WHERE round_num = ?
+                """,
+                (num_sel, num_part, mean_score, json.dumps(classes), int(round_num)),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM class2d_rounds WHERE round_num = ?", (int(round_num),)
+            ).fetchone()
+            if row is None:
+                return None
+            out = dict(row)
+            out["classes"] = json.loads(out.pop("classes_json") or "[]")
+            return out
 
     def record_class2d_round(
         self,
@@ -360,4 +551,5 @@ class LiveStateStore:
         d["qc_reasons"] = json.loads(d.pop("qc_reasons_json") or "[]")
         if d["qc_pass"] is not None:
             d["qc_pass"] = bool(d["qc_pass"])
+        d.setdefault("qc_override", None)
         return d

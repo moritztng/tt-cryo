@@ -467,7 +467,8 @@ def evaluate_qc(
         ctf_vals = qc_dist.get("ctf_res_a", []) if isinstance(qc_dist, dict) else []
         if ctf_vals:
             avg_ctf = round(sum(ctf_vals) / len(ctf_vals), 2)
-            max_ctf = float(criteria.get("max_ctf_res_a", 6.0))
+            raw_max_ctf = criteria.get("max_ctf_res_a")
+            max_ctf = float(raw_max_ctf) if raw_max_ctf is not None else 8.0
             metrics["mean_ctf_res_a"] = avg_ctf
             checks.append(
                 {
@@ -476,6 +477,42 @@ def evaluate_qc(
                     "detail": f"Mean CTF max resolution {avg_ctf:.2f} A (limit {max_ctf:.1f} A).",
                 }
             )
+
+        # Hardware AICLK check (if chips are present)
+        hw = payload.get("hardware", {})
+        chips = hw.get("chips", []) if isinstance(hw, dict) else []
+        chip_clocks = [
+            (c.get("chip"), float(c["aiclk_mhz"]))
+            for c in chips
+            if isinstance(c, dict) and c.get("present") and c.get("aiclk_mhz") is not None
+        ]
+        if chip_clocks:
+            min_chip, min_clk = min(chip_clocks, key=lambda item: item[1])
+            metrics["min_aiclk_mhz"] = min_clk
+            if min_clk < 1200.0:
+                checks.append(
+                    {
+                        "name": "aiclk_discipline",
+                        "status": "fail",
+                        "detail": f"Chip {min_chip} AICLK {min_clk:.0f} MHz < 1200 MHz (throttled).",
+                    }
+                )
+            elif min_clk < 1300.0:
+                checks.append(
+                    {
+                        "name": "aiclk_discipline",
+                        "status": "warn",
+                        "detail": f"Chip {min_chip} AICLK {min_clk:.0f} MHz (below 1300 MHz target).",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "name": "aiclk_discipline",
+                        "status": "pass",
+                        "detail": f"All active chips >= 1300 MHz (min {min_clk:.0f} MHz).",
+                    }
+                )
 
         # Class2D selection check if rounds completed
         done_rounds = [r for r in rounds if r.get("status") == "done"]
