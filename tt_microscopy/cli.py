@@ -406,6 +406,37 @@ def _cmd_build_relion(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_motioncorr(args: argparse.Namespace) -> int:
+    child_stdout = _child_stdout_for_json(args.json)
+    payload = run_motioncorr(
+        args.input,
+        args.out,
+        backend=args.backend,
+        patch_x=args.patch_x,
+        patch_y=args.patch_y,
+        bfactor=args.bfactor,
+        dose_per_frame=args.dose_per_frame,
+        bin_factor=args.bin_factor,
+        pixel_size_angstrom=args.pixel_size,
+        voltage_kv=args.voltage,
+        device_id=args.chip,
+        gain_path=args.gain,
+        threads=args.threads,
+        ranks=args.ranks,
+        dry_run=args.dry_run,
+        child_stdout=child_stdout,
+    )
+    lines = [f"tt-microscopy motioncorr ({payload['status']}, backend={args.backend})"]
+    if payload.get("command"):
+        lines.append("  cmd: " + " ".join(payload["command"]))
+    if payload.get("output_star"):
+        lines.append(f"  star: {payload['output_star']} ({len(payload.get('movies', []))} movies)")
+    if payload.get("error"):
+        lines.append(f"  error: {payload['error']}")
+    _emit(payload, args.json, lines)
+    return 0 if payload["status"] in ("ok", "dry-run") else int(payload.get("returncode", 1))
+
+
 def _cmd_preprocess(args: argparse.Namespace) -> int:
     stage = args.stage
     child_stdout = _child_stdout_for_json(args.json)
@@ -413,6 +444,7 @@ def _cmd_preprocess(args: argparse.Namespace) -> int:
         payload = run_motioncorr(
             args.input,
             args.out,
+            backend=getattr(args, "backend", "relion"),
             threads=args.threads,
             ranks=args.ranks,
             dry_run=args.dry_run,
@@ -449,8 +481,9 @@ def _cmd_preprocess(args: argparse.Namespace) -> int:
 
     lines = [
         f"tt-microscopy preprocess ({payload['status']}, stage={stage})",
-        "  cmd: " + " ".join(payload["command"]),
     ]
+    if payload.get("command"):
+        lines.append("  cmd: " + " ".join(payload["command"]))
     if payload.get("error"):
         lines.append(f"  error: {payload['error']}")
     _emit(payload, args.json, lines)
@@ -770,8 +803,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p_build.set_defaults(func=_cmd_build_relion)
 
+    p_mc = sub.add_parser("motioncorr", help="Run Blackhole/CPU MotionCor3 patch-based movie motion correction.")
+    p_mc.add_argument("--i", "--movies", dest="input", required=True, help="Input movie MRC, directory of MRCs, or movies STAR file.")
+    p_mc.add_argument("--o", "--out", dest="out", required=True, help="Output directory for aligned sums and STAR metadata.")
+    p_mc.add_argument("--backend", choices=["blackhole", "cpu", "relion"], default="blackhole", help="Execution backend (default: blackhole).")
+    p_mc.add_argument("--patch-x", type=int, default=5, help="Local patch grid columns (default: 5; 1 for global-only).")
+    p_mc.add_argument("--patch-y", type=int, default=5, help="Local patch grid rows (default: 5; 1 for global-only).")
+    p_mc.add_argument("--bfactor", type=float, default=150.0, help="Gaussian lowpass B-factor for alignment (default: 150.0).")
+    p_mc.add_argument("--dose-per-frame", type=float, default=None, help="Electron dose per frame in e-/A^2 for dose weighting.")
+    p_mc.add_argument("--pixel-size", type=float, default=1.0, help="Pixel size in Angstroms (default: 1.0).")
+    p_mc.add_argument("--voltage", type=float, default=300.0, help="Microscope accelerating voltage in kV (default: 300.0).")
+    p_mc.add_argument("--bin-factor", type=int, default=1, help="Output Fourier binning factor (default: 1).")
+    p_mc.add_argument("--gain", default=None, help="Optional gain reference MRC file.")
+    p_mc.add_argument("--chip", type=int, default=0, help="Tenstorrent device index (default: 0).")
+    p_mc.add_argument("--threads", type=int, default=4, help="CPU worker threads for relion backend (default: 4).")
+    p_mc.add_argument("--ranks", type=int, default=1, help="MPI rank count for relion backend (default: 1).")
+    p_mc.add_argument("--dry-run", action="store_true", help="Print plan without executing.")
+    p_mc.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_mc.set_defaults(func=_cmd_motioncorr)
+
     p_pre = sub.add_parser("preprocess", help="Run host-CPU preprocessing (MotionCorr, CTFFIND, particle extraction).")
     p_pre.add_argument("--stage", choices=["motioncorr", "ctf", "extract"], required=True, help="Preprocessing stage.")
+    p_pre.add_argument("--backend", choices=["relion", "blackhole", "cpu"], default="relion", help="MotionCorr backend (default: relion).")
     p_pre.add_argument("--i", dest="input", required=True, help="Input STAR file (movies or micrographs).")
     p_pre.add_argument("--coords", help="Coordinates STAR file (required for --stage extract).")
     p_pre.add_argument("--o", dest="out", required=True, help="Output directory.")
