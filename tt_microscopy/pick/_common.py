@@ -259,6 +259,7 @@ class TTNNConv2dOp:
     reshard_if_not_optimal: bool = False
     reallocate_halo_output: bool = False
     act_block_h_override: int = 0
+    dram_min_slices: int = 0
 
     def __post_init__(self) -> None:
         self._prepared: dict[tuple[int, int, int], tuple[Any, Any]] = {}
@@ -282,6 +283,7 @@ class TTNNConv2dOp:
         reshard_if_not_optimal: bool = False,
         reallocate_halo_output: bool = False,
         act_block_h_override: int = 0,
+        dram_min_slices: int = 0,
     ) -> "TTNNConv2dOp":
         import ttnn
 
@@ -317,6 +319,7 @@ class TTNNConv2dOp:
             reshard_if_not_optimal=reshard_if_not_optimal,
             reallocate_halo_output=reallocate_halo_output,
             act_block_h_override=act_block_h_override,
+            dram_min_slices=dram_min_slices,
         )
 
     def __call__(
@@ -357,6 +360,12 @@ class TTNNConv2dOp:
         extra_kw: dict[str, Any] = {}
         if self.l1_full:
             extra_kw["slice_config"] = ttnn.Conv2dL1FullSliceConfig
+        elif self.dram_min_slices != 0 and input_height >= 256:
+            n_sl = max(2, (batch_size * input_height * input_width * max(self.in_channels, 48)) // (48 * 49152)) if self.dram_min_slices < 0 else self.dram_min_slices
+            extra_kw["slice_config"] = ttnn.Conv2dSliceConfig(
+                slice_type=ttnn.Conv2dDRAMSliceHeight,
+                num_slices=n_sl,
+            )
 
         shape_key = (batch_size, input_height, input_width)
         cached = self._prepared.get(shape_key)

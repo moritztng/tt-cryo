@@ -289,19 +289,34 @@ def test_blackhole_device_parity_all_three():
     rng = np.random.default_rng(123)
     dev = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE)
     try:
-        # 1. ClassRanker parity (PCC >= 0.995, non-32 batch size N=36)
+        # 1. ClassRanker parity (PCC >= 0.995, non-32 N=36 AND multi-chunk N=256)
+        cr_model = load_torch_class_ranker()
+        cr_eng = TTNNClassRanker(dev)
         imgs = rng.normal(size=(36, 64, 64)).astype(np.float32)
         feats = rng.normal(size=(36, 24)).astype(np.float32)
-        cr_pt = score_classes_torch(imgs, feats, model=load_torch_class_ranker())
-        cr_tt = TTNNClassRanker(dev).score_batch(imgs, feats)
+        cr_pt = score_classes_torch(imgs, feats, model=cr_model)
+        cr_tt = cr_eng.score_batch(imgs, feats)
         assert compute_pcc(cr_tt, cr_pt) >= 0.995
 
-        # 2. Topaz ResNet8 parity (PCC >= 0.99)
-        mic = rng.normal(size=(256, 256)).astype(np.float32)
+        imgs_big = rng.normal(size=(256, 64, 64)).astype(np.float32)
+        feats_big = rng.normal(size=(256, 24)).astype(np.float32)
+        cr_pt_big = score_classes_torch(imgs_big, feats_big, model=cr_model)
+        cr_tt_big = cr_eng.score_batch(imgs_big, feats_big)
+        assert cr_tt_big.shape == (256,)
+        assert compute_pcc(cr_tt_big, cr_pt_big) >= 0.995
+        cr_eng.release_traces()
+
+        # 2. Topaz ResNet8 parity (single + per-batch-index verification on 4 distinct micrographs)
+        top_model = load_torch_topaz("resnet8_u64")
+        top_eng = TTNNTopazPicker(dev, model_name="resnet8_u64")
+        mics = [rng.normal(size=(256, 256)).astype(np.float32) for _ in range(4)]
         with torch.no_grad():
-            top_pt = load_torch_topaz("resnet8_u64")(torch.from_numpy(mic)[None, None], mode="strided")[0, 0].numpy()
-        top_tt = TTNNTopazPicker(dev, model_name="resnet8_u64").score_micrograph(mic, mode="strided")
-        assert compute_pcc(top_tt, top_pt) >= 0.99
+            top_pts = [top_model(torch.from_numpy(m)[None, None], mode="strided")[0, 0].numpy() for m in mics]
+        top_tts = top_eng.score_batch(mics, mode="strided")
+        assert len(top_tts) == 4
+        for idx in range(4):
+            assert compute_pcc(top_tts[idx], top_pts[idx]) >= 0.99
+        top_eng.release_traces()
 
         # 3. Topaz-Denoise parity (PCC >= 0.995, non-32 size 293x311)
         crop = rng.normal(size=(293, 311)).astype(np.float32)
