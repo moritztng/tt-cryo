@@ -1,0 +1,73 @@
+#!/bin/bash
+# End-to-end 1x A100 benchmark runner executed on the rented vast.ai instance.
+# Expects /work/tmx2_a100_data.tar.gz and /work/tt-microscopy.tar.gz already pushed.
+set -uo pipefail
+
+W=/work
+cd "$W"
+rm -f DONE FAILED
+LOG=$W/box.log
+st() { echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG"; }
+
+st "starting A100 benchmark box setup"
+nvidia-smi --query-gpu=name,memory.total,driver_version,power.limit,clocks.max.sm --format=csv >> "$LOG" 2>&1
+
+# 1. Install minimal build deps for RELION-5 CUDA (PyTorch+CUDA+cuDNN already in base image)
+st "installing apt build deps"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq >> "$LOG" 2>&1 && \
+  apt-get install -y -qq --no-install-recommends \
+    cmake ninja-build git libfftw3-dev libopenmpi-dev openmpi-bin libtiff-dev libpng-dev ca-certificates \
+    >> "$LOG" 2>&1 || { st "FAIL apt-get"; touch FAILED; exit 1; }
+
+# 2. Unpack tt-microscopy + datasets in parallel
+st "unpacking tt-microscopy and datasets"
+mkdir -p "$W/repo" "$W/data"
+tar -xzf "$W/tt-microscopy.tar.gz" -C "$W/repo" & P1=$!
+tar -xzf "$W/tmx2_a100_data.tar.gz" -C "$W/data" & P2=$!
+wait $P1 $P2 || { st "FAIL unpack"; touch FAILED; exit 1; }
+
+# 3. Install tt-microscopy editable (no-deps for torch since PyTorch CUDA is preinstalled)
+st "installing tt-microscopy"
+pip install -q --no-build-isolation --no-deps -e "$W/repo" >> "$LOG" 2>&1 || \
+  pip install -q --no-deps -e "$W/repo" >> "$LOG" 2>&1 || { st "FAIL pip install"; touch FAILED; exit 1; }
+python3 -c "import torch, tt_microscopy; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0))" >> "$LOG" 2>&1 || { st "FAIL python import"; touch FAILED; exit 1; }
+
+# 4. Build pinned RELION 5.0.x CUDA (sm_80, fair CPU patches, refine + refine_mpi only)
+st "cloning and building RELION 5.0 CUDA (sm_80, refine + refine_mpi)"
+SHA=7f45a711105bc6c15976c2e47d087233d643f568
+git clone -q https://github.com/3dem/relion "$W/relion-src" >> "$LOG" 2>&1 && \
+  git -C "$W/relion-src" checkout -q "$SHA" >> "$LOG" 2>&1 || { st "FAIL git relion"; touch FAILED; exit 1; }
+for p in relion5-coarse-blocking.patch relion5-nonzeroprob.patch; do
+  git -C "$W/relion-src" apply "$W/repo/integrations/relion/$p" >> "$LOG" 2>&1 || { st "FAIL patch $p"; touch FAILED; exit 1; }
+done
+mkdir -p "$W/relion-src/build"
+cd "$W/relion-src/build"
+cmake .. -GNinja -DCUDA=ON -DCUDA_ARCH=80 -DGUI=OFF -DFETCH_WEIGHTS=OFF -DCMAKE_BUILD_TYPE=Release \
+  > "$W/cmake.log" 2>&1 || { tail -40 "$W/cmake.log" >> "$LOG"; st "FAIL cmake"; touch FAILED; exit 1; }
+ninja -j"$(nproc)" refine refine_mpi > "$W/build.log" 2>&1 || { tail -40 "$W/build.log" >> "$LOG"; st "FAIL ninja"; touch FAILED; exit 1; }
+cd "$W"
+st "RELION 5 CUDA built: $(ls -lh "$W/relion-src/build/bin/relion_refine" "$W/relion-src/build/bin/relion_refine_mpi" | tr '\n' ' ')"
+
+# 5. Start continuous 1 Hz nvidia-smi log and run all 8 benchmarks
+nvidia-smi --query-gpu=timestamp,index,clocks.sm,power.draw,utilization.gpu,memory.used --format=csv -l 1 > "$W/smi.csv" 2>&1 &
+SMI_PID=$!
+
+st "running run_a100_benchmarks.py"
+python3 "$W/repo/benchmarks/a100/run_a100_benchmarks.py" \
+  --data-dir "$W/data" \
+  --relion-bin "$W/relion-src/build/bin" \
+  --work-dir "$W/bench_tmp" \
+  --out "$W/results_a100.json" \
+  --n-runs 3 >> "$LOG" 2>&1
+RC=$?
+kill "$SMI_PID" 2>/dev/null || true
+
+if [ "$RC" -ne 0 ] || [ ! -s "$W/results_a100.json" ]; then
+  st "FAIL benchmark rc=$RC"
+  touch "$W/FAILED"
+  exit 1
+fi
+
+st "ALL DONE rc=0"
+touch "$W/DONE"
