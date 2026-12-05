@@ -28,10 +28,12 @@ Measured on one Blackhole p300c card (`workstation` preset with `OWN_DIRECT` fin
 | `Refine3D` MPI (`-np 3`) | 64 px tutorial, 500 ptcls | **39.01 s** (`dev=21.89 s`) | 52.33 s | **1.34x** | Half-map Pearson 1.0000, FSC 1.0000 | 1337 to 1350 MHz |
 | `Class2D` EM (`K=50`, 200 ptcls) | 256 px, 200 ptcls, 2 iters (1x BH Galaxy chip) | **8.89 s** (`dev=1.44-1.56 s`, 32 batches) | 6.96 s | 5.67x vs unbatched (0.78x wall incl. 1.3 s JIT) | Agreement 1.0000, weighted corr 1.0000 | 1343 to 1350 MHz |
 | `Class2D` EM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 2 iters (1x BH Galaxy chip) | **20.61 s** (`dev=4.03-4.12 s`, 166 batches) | 23.47 s | **1.14x** end-to-end (**1.41x** steady-state/ptcl) | Agreement 1.0000, weighted corr 1.0000 | 1343 to 1350 MHz |
-| `Class2D` VDAM (`K=10`) | 64 px tutorial, 500 ptcls, 10 iters | Verified parity | Reference | — | Agreement 1.0000, psi MAD 0.0 deg | 1343 to 1350 MHz |
-| `InitialModel` VDAM | 64 px tutorial, 500 ptcls, 20 iters | Verified parity | Reference | — | Map Pearson 1.0000, FSC (>15 A) 1.0000 | 1350 MHz med |
+| `Class2D` VDAM (`K=10`) | 64 px tutorial, 500 ptcls, 20 iters (1x BH Galaxy chip) | 21.57 s (`dev=5.09 s`, 499 batches) | **8.08 s** | 0.37x (64 px mini-batch dispatch-bound) | Agreement 0.9860, psi MAD 0.0 deg, corr 0.999975 | 1337 to 1350 MHz |
+| `InitialModel` VDAM | 64 px tutorial, 500 ptcls, 20 iters (1x BH Galaxy chip) | 97.31 s (`dev=37.89 s`, 1,323 batches) | **56.42 s** | 0.58x (64 px D2H readback + dispatch-bound) | Map Pearson 1.0000, FSC (>15 A) 1.0000 | 1331 to 1350 MHz |
 
 Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default) collapses all `K` classes per particle into one `[K * O_psi, P]` device call, uses tight `{256, 384, 512}` row buckets, caps batch size to RELION's `--j` thread count, overlaps `device_server` startup with RELION's pre-iteration CPU setup, and keeps tiny 2D fine calls (`significant_num * image_size < 2e6`) on CPU. On 1,000 particles (2 iters, `--j 16`), this beats 16-core CPU end-to-end (20.61 s vs 23.47 s, 1.14x) and reaches 1.41x steady-state throughput per particle-iteration (7.33 vs 10.32 ms/particle-iter).
+
+On the 64 px tutorial VDAM jobs (`Class2D` VDAM and `InitialModel` VDAM), 20 mini-batch iterations at 64 px box size fit in CPU L2 cache while generating 499 to 1,323 small host-to-device round trips (`read_s=16.70 s` D2H candidate readback and `proj_s=12.89 s` on `InitialModel`). Use `--preset cpu` for tiny 64 px tutorial VDAM jobs, or Blackhole for production 256 to 360 px datasets (`Class2D` EM, `Class3D`, `Refine3D`).
 
 ## 3. Blush 3D U-Net Regularization & Small-Particle (<100 kDa) Validation
 
