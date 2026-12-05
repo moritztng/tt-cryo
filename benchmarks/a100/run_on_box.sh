@@ -1,6 +1,6 @@
 #!/bin/bash
-# End-to-end 1x A100 benchmark runner executed on the rented vast.ai instance.
-# Expects /work/tmx2_a100_data.tar.gz and /work/tt-microscopy.tar.gz already pushed.
+# End-to-end 1x A100 benchmark runner executed on an A100 GPU host.
+# Expects /work/a100_data.tar.gz and /work/tt-microscopy.tar.gz already staged.
 set -uo pipefail
 
 W=/work
@@ -24,7 +24,7 @@ apt-get update -qq >> "$LOG" 2>&1 && \
 st "unpacking tt-microscopy and datasets"
 mkdir -p "$W/repo" "$W/data"
 tar -xzf "$W/tt-microscopy.tar.gz" -C "$W/repo" & P1=$!
-tar -xzf "$W/tmx2_a100_data.tar.gz" -C "$W/data" & P2=$!
+tar -xzf "$W/a100_data.tar.gz" -C "$W/data" & P2=$!
 wait $P1 $P2 || { st "FAIL unpack"; touch FAILED; exit 1; }
 
 # 3. Install tt-microscopy editable (no-deps for torch since PyTorch CUDA is preinstalled)
@@ -54,10 +54,11 @@ MC3_BIN=""
 st "cloning and building MotionCor3 CUDA (sm_80)"
 if git clone -q --depth 1 https://github.com/czimaginginstitute/MotionCor3 "$W/mc3-src" >> "$LOG" 2>&1; then
   cd "$W/mc3-src"
-  # Drop -lnvToolsExt if absent on CUDA 12.4
+  # Drop -lnvToolsExt if absent on CUDA 12.4 and link -no-pie for prebuilt libmrcfile.a on Ubuntu 22.04+
   if [ ! -f /usr/local/cuda/lib64/libnvToolsExt.so ] && [ ! -f /usr/lib/x86_64-linux-gnu/libnvToolsExt.so ]; then
     sed -i 's/-lnvToolsExt//g' makefile11
   fi
+  sed -i 's/\$(CC) /\$(CC) -no-pie /g' makefile11
   if make -j"$(nproc)" exe -f makefile11 CUDAHOME=/usr/local/cuda CONDA=/usr \
       CUFLAG="-Xptxas -dlcm=ca -O2 -gencode arch=compute_80,code=sm_80" \
       > "$W/mc3_build.log" 2>&1 && [ -x "$W/mc3-src/MotionCor3" ]; then
