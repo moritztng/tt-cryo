@@ -203,6 +203,104 @@ def load_torch_denoiser(
     return model
 
 
+def fold_upsample2x_conv5x5(weight: torch.Tensor, bias: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Algebraically fold 2x nearest upsample + same-padded 5x5 conv into a 3x3 sub-pixel conv.
+
+    Maps `(Cout, Cin, 5, 5)` + `(Cout,)` -> `(4*Cout, Cin, 3, 3)` + `(4*Cout,)` with
+    output channels ordered `(2_py, 2_px, Cout)` so a single 4D permute `(0, 2, 1, 3)`
+    recovers the exact `(B, 2*H, 2*W, Cout)` feature map everywhere including borders.
+    """
+    cout, cin, kh, kw = weight.shape
+    if kh != 5 or kw != 5:
+        raise ValueError(f"Expected 5x5 kernel, got {(kh, kw)}")
+    w3 = torch.zeros((4, cout, cin, 3, 3), dtype=weight.dtype)
+    for py in range(2):
+        for px in range(2):
+            p_idx = py * 2 + px
+            for ky in range(5):
+                dy = (py + ky - 2) // 2
+                for kx in range(5):
+                    dx = (px + kx - 2) // 2
+                    w3[p_idx, :, :, dy + 1, dx + 1] += weight[:, :, ky, kx]
+    return w3.reshape(4 * cout, cin, 3, 3).contiguous(), bias.repeat(4).contiguous()
+
+
+def fold_conv5x5_polyphase2x2(
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Algebraically fold a same-padded 5x5 conv into a 2x2 polyphase 3x3 conv at half resolution.
+
+    Maps `(Cout, Cin, 5, 5)` -> `(4*Cout, 4*Cin, 3, 3)` with input/output channel groups
+    ordered `(2_py, 2_px, C)`, exact everywhere including borders.
+    """
+    cout, cin, kh, kw = weight.shape
+    if kh != 5 or kw != 5:
+        raise ValueError(f"Expected 5x5 kernel, got {(kh, kw)}")
+    w3 = torch.zeros((4, cout, 4, cin, 3, 3), dtype=weight.dtype)
+    for py in range(2):
+        for px in range(2):
+            p = py * 2 + px
+            for ky in range(5):
+                dy, qy = divmod(py + ky - 2, 2)
+                for kx in range(5):
+                    dx, qx = divmod(px + kx - 2, 2)
+                    q = qy * 2 + qx
+                    w3[p, :, q, :, dy + 1, dx + 1] += weight[:, :, ky, kx]
+    w_out = w3.reshape(4 * cout, 4 * cin, 3, 3).contiguous()
+    b_out = bias.repeat(4).contiguous() if bias is not None else None
+    return w_out, b_out
+
+
+def fold_enc1_11x11_polyphase2x2(
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+) -> list[tuple[torch.Tensor, torch.Tensor, tuple[int, int, int, int]]]:
+    """Fold same-padded 11x11 conv (`1 -> C`) into four 2x2 polyphase 6x6 convs (`4 -> C`).
+
+    Combined with elementwise max across the 4 phases, this is algebraically identical to
+    `max_pool2d(leaky_relu(conv11x11(x)), 2)` everywhere including borders, without ever
+    materializing a full-resolution activation tensor.
+    """
+    cout, cin, kh, kw = weight.shape
+    if cin != 1 or kh != 11 or kw != 11:
+        raise ValueError(f"Expected (Cout, 1, 11, 11) kernel, got {tuple(weight.shape)}")
+    phases: list[tuple[torch.Tensor, torch.Tensor, tuple[int, int, int, int]]] = []
+    for py in range(2):
+        for px in range(2):
+            sy0 = 3 if py == 0 else 2
+            sx0 = 3 if px == 0 else 2
+            w6 = torch.zeros((cout, 4, 6, 6), dtype=weight.dtype)
+            for ky in range(11):
+                dy, qy = divmod(py + ky - 5, 2)
+                for kx in range(11):
+                    dx, qx = divmod(px + kx - 5, 2)
+                    w6[:, qy * 2 + qx, dy + sy0, dx + sx0] += weight[:, 0, ky, kx]
+            # ttnn.conv2d 4-tuple padding is (pad_top, pad_bottom, pad_left, pad_right)
+            pad4 = (sy0, 5 - sy0, sx0, 5 - sx0)
+            phases.append((w6.contiguous(), bias.contiguous(), pad4))
+    return phases
+
+
+def _pack_s2d_2x2_bf16(t_bf16: torch.Tensor, b: int, h0: int, w0: int) -> torch.Tensor:
+    return (
+        t_bf16.reshape(b, h0 // 2, 2, w0 // 2, 2)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(b, h0 // 2, w0 // 2, 4)
+        .contiguous()
+    )
+
+
+def _unpack_p2s_2x2_f32(t_bf16: torch.Tensor, b: int, h0: int, w0: int) -> np.ndarray:
+    t_out = (
+        t_bf16.reshape(b, h0 // 2, w0 // 2, 2, 2)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(b, h0, w0)
+        .contiguous()
+    )
+    return bf16_torch_to_float32(t_out)
+
+
 class TTNNTopazDenoiser:
     """Blackhole ttnn execution engine for Topaz-Denoise 2D U-Net (`unet` and `unet-small`)."""
 
@@ -218,11 +316,32 @@ class TTNNTopazDenoiser:
         self._pool_batch_size: int | None = None
         self._trace_enabled: bool = True
         self._traces: dict[tuple[int, int, int], tuple[int, Any, Any, tuple[int, int] | None, int, int]] = {}
-        self.compute_config = make_compute_config(device, math_fidelity="HiFi3")
+        self.compute_config = make_compute_config(device, math_fidelity="HiFi2", fp32_dest_acc_en=False)
         sd = state_dict if state_dict is not None else load_denoise_state_dict(model_name, weights_path)
 
         self.is_small = model_name == "unet-small"
         self.n_levels = 3 if self.is_small else 5
+
+        self._full_poly = (
+            int(sd["enc1.0.weight"].shape[-1]) == 11
+            and int(sd["dec1.0.weight"].shape[-1]) == 5
+        )
+        self.enc1_poly: list[TTNNConv2dOp] = []
+        if self._full_poly:
+            for w6, b6, pad4 in fold_enc1_11x11_polyphase2x2(
+                sd["enc1.0.weight"].detach().float(), sd["enc1.0.bias"].detach().float()
+            ):
+                self.enc1_poly.append(
+                    TTNNConv2dOp.from_torch(
+                        w6,
+                        b6,
+                        stride=1,
+                        padding=pad4,
+                        activation="leaky_relu",
+                        weights_dtype="bfloat8_b",
+                        dram_slice_pixels=140_000,
+                    )
+                )
 
         # Encoder convs (enc1..enc{n_levels+1}): fuse LeakyReLU(0.1) and emit ROW_MAJOR
         # directly so max_pool2d / upsample need zero layout conversions.
@@ -231,6 +350,7 @@ class TTNNTopazDenoiser:
             w = sd[f"enc{idx}.0.weight"]
             b = sd[f"enc{idx}.0.bias"]
             k = int(w.shape[-1])
+            sl_px = 185_000 if idx == 1 else (140_000 if idx == 2 else 0)
             self.enc_convs.append(
                 TTNNConv2dOp.from_torch(
                     w,
@@ -239,6 +359,8 @@ class TTNNTopazDenoiser:
                     padding=k // 2,
                     activation="leaky_relu",
                     output_layout="row_major",
+                    weights_dtype="bfloat8_b",
+                    dram_slice_pixels=sl_px,
                 )
             )
 
@@ -249,22 +371,26 @@ class TTNNTopazDenoiser:
         for blk_i, idx in enumerate(range(self.n_levels, 1, -1)):
             w0 = sd[f"dec{idx}.0.weight"]
             b0 = sd[f"dec{idx}.0.bias"]
-            # Skip channel count comes from encoder level (n_levels - 1 - blk_i)
             skip_c = int(self.enc_convs[self.n_levels - 2 - blk_i].out_channels)
             up_c = int(w0.shape[1]) - skip_c
+            is_dec2 = idx == 2
             c0_up = TTNNConv2dOp.from_torch(
                 w0[:, :up_c].contiguous(),
                 b0,
                 stride=1,
                 padding=1,
-                dram_min_slices=-1,
+                weights_dtype="bfloat8_b",
+                dram_slice_pixels=70_000 if is_dec2 else 0,
+                dram_min_slices=0 if is_dec2 else -1,
             )
             c0_sk = TTNNConv2dOp.from_torch(
                 w0[:, up_c:].contiguous(),
                 None,
                 stride=1,
                 padding=1,
-                dram_min_slices=-1,
+                weights_dtype="bfloat8_b",
+                dram_slice_pixels=140_000 if is_dec2 else 0,
+                dram_min_slices=0 if is_dec2 else -1,
             )
             c1 = TTNNConv2dOp.from_torch(
                 sd[f"dec{idx}.2.weight"],
@@ -273,33 +399,102 @@ class TTNNTopazDenoiser:
                 padding=1,
                 activation="leaky_relu",
                 output_layout="row_major",
+                weights_dtype="bfloat8_b",
+                dram_slice_pixels=70_000 if is_dec2 else 0,
             )
             self.dec_blocks.append((c0_up, c0_sk, c1))
 
-        # Top decoder block dec1: algebraically split dec1.0 (2*nf + 1 -> 64) into
-        # (2*nf -> 64 with bias) + (1 -> 64 no bias) to avoid narrow C=1 ROW_MAJOR concat
-        # and 97->128 tile channel padding at full resolution.
+        # Top decoder block dec1: when top_k == 5, fold the entire 3-layer 5x5 dec1
+        # block algebraically into 2x2 polyphase 3x3 convs at half resolution (H/2 x W/2),
+        # eliminating upsample2x and all full-resolution high-channel activations.
         w_d10 = sd["dec1.0.weight"]
         b_d10 = sd["dec1.0.bias"]
-        top_pad = int(w_d10.shape[-1]) // 2
+        top_k = int(w_d10.shape[-1])
+        top_pad = top_k // 2
         c_up = int(w_d10.shape[1]) - 1
-        self.dec1_0_up = TTNNConv2dOp.from_torch(w_d10[:, :c_up].contiguous(), b_d10, stride=1, padding=top_pad)
-        self.dec1_0_x0 = TTNNConv2dOp.from_torch(w_d10[:, c_up:].contiguous(), None, stride=1, padding=top_pad)
-        self.dec1_1 = TTNNConv2dOp.from_torch(
-            sd["dec1.2.weight"],
-            sd["dec1.2.bias"],
-            stride=1,
-            padding=top_pad,
-            activation="leaky_relu",
-        )
-        self.dec1_2 = TTNNConv2dOp.from_torch(
-            sd["dec1.4.weight"],
-            sd["dec1.4.bias"],
-            stride=1,
-            padding=top_pad,
-            output_layout="row_major",
-        )
-
+        self._dec1_0_cout = int(w_d10.shape[0])
+        self._dec1_poly = top_k == 5
+        if self._dec1_poly:
+            w_up_f, b_up_f = fold_upsample2x_conv5x5(w_d10[:, :c_up].detach().float(), b_d10.detach().float())
+            w_x0_f, _ = fold_conv5x5_polyphase2x2(w_d10[:, c_up:].detach().float(), None)
+            w_d11_f, b_d11_f = fold_conv5x5_polyphase2x2(
+                sd["dec1.2.weight"].detach().float(), sd["dec1.2.bias"].detach().float()
+            )
+            w_d12_f, b_d12_f = fold_conv5x5_polyphase2x2(
+                sd["dec1.4.weight"].detach().float(), sd["dec1.4.bias"].detach().float()
+            )
+            self.dec1_0_up = TTNNConv2dOp.from_torch(
+                w_up_f,
+                b_up_f,
+                stride=1,
+                padding=1,
+                weights_dtype="bfloat8_b",
+                dram_slice_pixels=48_000,
+            )
+            self.dec1_0_x0 = TTNNConv2dOp.from_torch(
+                w_x0_f,
+                None,
+                stride=1,
+                padding=1,
+                weights_dtype="bfloat8_b",
+                dram_slice_pixels=68_000,
+            )
+            self.dec1_1 = TTNNConv2dOp.from_torch(
+                w_d11_f,
+                b_d11_f,
+                stride=1,
+                padding=1,
+                activation="leaky_relu",
+                weights_dtype="bfloat8_b",
+                dram_slice_pixels=23_000,
+            )
+            self.dec1_2 = TTNNConv2dOp.from_torch(
+                w_d12_f,
+                b_d12_f,
+                stride=1,
+                padding=1,
+                output_layout="row_major",
+                weights_dtype="bfloat16",
+                dram_slice_pixels=68_000,
+                act_block_h_override=64,
+            )
+        else:
+            self.dec1_0_up = TTNNConv2dOp.from_torch(
+                w_d10[:, :c_up].contiguous(),
+                b_d10,
+                stride=1,
+                padding=top_pad,
+                weights_dtype="bfloat8_b",
+            )
+            self.dec1_0_x0 = TTNNConv2dOp.from_torch(
+                w_d10[:, c_up:].contiguous(),
+                None,
+                stride=1,
+                padding=top_pad,
+                weights_dtype="bfloat8_b",
+                dram_slice_pixels=185_000,
+                act_block_h_override=64,
+            )
+            self.dec1_1 = TTNNConv2dOp.from_torch(
+                sd["dec1.2.weight"],
+                sd["dec1.2.bias"],
+                stride=1,
+                padding=top_pad,
+                activation="leaky_relu",
+                weights_dtype="bfloat8_b",
+                dram_slice_pixels=185_000,
+                act_block_h_override=64,
+            )
+            self.dec1_2 = TTNNConv2dOp.from_torch(
+                sd["dec1.4.weight"],
+                sd["dec1.4.bias"],
+                stride=1,
+                padding=top_pad,
+                output_layout="row_major",
+                weights_dtype="bfloat16",
+                dram_slice_pixels=275_000,
+                act_block_h_override=64,
+            )
     def release_traces(self) -> None:
         import ttnn
 
@@ -347,9 +542,29 @@ class TTNNTopazDenoiser:
 
         # Encoder (every conv emits ROW_MAJOR with fused LeakyReLU(0.1))
         skips: list[Any] = [x0_4d]
-        cur = x0_4d
-        ch, cw = h0, w0
-        for lvl in range(self.n_levels):
+        if self._full_poly:
+            hh0, hw0 = h0 // 2, w0 // 2
+            p0, _, _ = self.enc1_poly[0](x0_4d, self.device, self.compute_config, b, hh0, hw0)
+            p1, _, _ = self.enc1_poly[1](x0_4d, self.device, self.compute_config, b, hh0, hw0)
+            m01 = ttnn.maximum(p0, p1)
+            ttnn.deallocate(p0)
+            ttnn.deallocate(p1)
+            p2, _, _ = self.enc1_poly[2](x0_4d, self.device, self.compute_config, b, hh0, hw0)
+            m012 = ttnn.maximum(m01, p2)
+            ttnn.deallocate(m01)
+            ttnn.deallocate(p2)
+            p3, _, _ = self.enc1_poly[3](x0_4d, self.device, self.compute_config, b, hh0, hw0)
+            cur = ttnn.maximum(m012, p3)
+            ttnn.deallocate(m012)
+            ttnn.deallocate(p3)
+            ch, cw = hh0, hw0
+            skips.append(cur)
+            start_lvl = 1
+        else:
+            cur = x0_4d
+            ch, cw = h0, w0
+            start_lvl = 0
+        for lvl in range(start_lvl, self.n_levels):
             op = self.enc_convs[lvl]
             cur, ch, cw = op(cur, self.device, self.compute_config, b, ch, cw)
             cur, ch, cw = self._pool2x(cur, b, ch, cw, op.out_channels)
@@ -385,20 +600,47 @@ class TTNNTopazDenoiser:
             h_cur, hh, hw = c1(h_cur, self.device, self.compute_config, b, oh, ow)
             hc = c1.out_channels
 
-        # Top decoder dec1 (split dec1_0 eliminates C=1 ROW_MAJOR concat; dec1_2 emits ROW_MAJOR)
+        # Top decoder dec1
         if getattr(h_cur, "layout", None) != ttnn.ROW_MAJOR_LAYOUT:
             h_cur = ttnn.to_layout(h_cur, ttnn.ROW_MAJOR_LAYOUT)
         h_4d = ttnn.reshape(h_cur, (b, hh, hw, hc))
-        up = ttnn.upsample(h_4d, scale_factor=2, mode="nearest")
         uh, uw = hh * 2, hw * 2
-        y_up, oh, ow = self.dec1_0_up(up, self.device, self.compute_config, b, uh, uw)
-        y_x0, _, _ = self.dec1_0_x0(x0_4d, self.device, self.compute_config, b, uh, uw)
-        h_cur = ttnn.add(y_up, y_x0, activations=[lrelu])
-        ttnn.deallocate(y_up)
-        ttnn.deallocate(y_x0)
-        h_cur, hh, hw = self.dec1_1(h_cur, self.device, self.compute_config, b, oh, ow)
-        out_rm, oh, ow = self.dec1_2(h_cur, self.device, self.compute_config, b, hh, hw)
+        if self._full_poly:
+            # Entire 3-layer 5x5 dec1 runs algebraically in 2x2 polyphase at half resolution (hh x hw);
+            # host packs x0 -> (b, hh, hw, 4) and unpacks y_poly (1, 1, b*hh*hw, 4) -> (b, uh, uw).
+            y_up, _, _ = self.dec1_0_up(h_4d, self.device, self.compute_config, b, hh, hw)
+            y_x0, _, _ = self.dec1_0_x0(x0_4d, self.device, self.compute_config, b, hh, hw)
+            h_cur = ttnn.add(y_up, y_x0, activations=[lrelu])
+            ttnn.deallocate(y_up)
+            ttnn.deallocate(y_x0)
+            h_cur, _, _ = self.dec1_1(h_cur, self.device, self.compute_config, b, hh, hw)
+            out_rm, _, _ = self.dec1_2(h_cur, self.device, self.compute_config, b, hh, hw)
+            ttnn.deallocate(h_cur)
+            oh, ow = uh, uw
+        else:
+            up = ttnn.upsample(h_4d, scale_factor=2, mode="nearest")
+            y_up, oh, ow = self.dec1_0_up(up, self.device, self.compute_config, b, uh, uw)
+            y_x0, _, _ = self.dec1_0_x0(x0_4d, self.device, self.compute_config, b, uh, uw)
+            h_cur = ttnn.add(y_up, y_x0, activations=[lrelu])
+            ttnn.deallocate(y_up)
+            ttnn.deallocate(y_x0)
+            h_cur, hh, hw = self.dec1_1(h_cur, self.device, self.compute_config, b, oh, ow)
+            out_rm, oh, ow = self.dec1_2(h_cur, self.device, self.compute_config, b, hh, hw)
         return out_rm, oh, ow
+
+    def _input_shape(self, b: int, h0: int, w0: int) -> tuple[int, int, int, int]:
+        return (b, h0 // 2, w0 // 2, 4) if self._full_poly else (b, h0, w0, 1)
+
+    def _prep_input_tensor(self, arr: np.ndarray, b: int, h0: int, w0: int, wide: tuple[int, int] | None) -> torch.Tensor:
+        t_host = float32_to_bf16_torch(arr)
+        if self._full_poly:
+            t_host = _pack_s2d_2x2_bf16(t_host, b, h0, w0)
+        return t_host.reshape(wide).contiguous() if wide is not None else t_host.reshape(self._input_shape(b, h0, w0)).contiguous()
+
+    def _unpack_output_tensor(self, out_bf16: torch.Tensor, b: int, oh: int, ow: int) -> np.ndarray:
+        if self._full_poly:
+            return _unpack_p2s_2x2_f32(out_bf16, b, oh, ow)
+        return bf16_torch_to_float32(out_bf16).reshape(b, oh, ow)
 
     def _ensure_trace(self, t_in: torch.Tensor, b: int, h0: int, w0: int, wide: tuple[int, int] | None) -> tuple[Any, np.ndarray | None]:
         import ttnn
@@ -410,18 +652,20 @@ class TTNNTopazDenoiser:
         if self._traces:
             self.release_traces()
 
+        in_shape = self._input_shape(b, h0, w0)
         xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
         x_dev = ttnn.allocate_tensor_on_device(xh.spec, self.device)
         ttnn.copy_host_to_device_tensor(xh, x_dev)
-        x0_4d = ttnn.reshape(x_dev, (b, h0, w0, 1)) if wide is not None else x_dev
+        x0_4d = ttnn.reshape(x_dev, in_shape) if wide is not None else x_dev
         out_rm, oh, ow = self._run_graph(x0_4d, b, h0, w0)
-        out_wide = wide_row_major_shape((b, oh, ow, 1))
+        out_shape = (b, oh // 2, ow // 2, 4) if self._full_poly else (b, oh, ow, 1)
+        out_wide = wide_row_major_shape(out_shape)
         out_w = ttnn.reshape(out_rm, out_wide) if out_wide is not None else out_rm
         ttnn.synchronize_device(self.device)
-        res = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(b, oh, ow)
+        res = self._unpack_output_tensor(ttnn.to_torch(out_w), b, oh, ow)
         try:
             tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-            x0_4d_t = ttnn.reshape(x_dev, (b, h0, w0, 1)) if wide is not None else x_dev
+            x0_4d_t = ttnn.reshape(x_dev, in_shape) if wide is not None else x_dev
             out_rm_t, oh_t, ow_t = self._run_graph(x0_4d_t, b, h0, w0)
             out_w_t = ttnn.reshape(out_rm_t, out_wide) if out_wide is not None else out_rm_t
             ttnn.end_trace_capture(self.device, tid, cq_id=0)
@@ -445,9 +689,9 @@ class TTNNTopazDenoiser:
         if h0 % 32 != 0 or w0 % 32 != 0:
             raise ValueError(f"Patch shape ({h0}, {w0}) must be divisible by 32")
 
-        wide = wide_row_major_shape((b, h0, w0, 1))
-        t_host = float32_to_bf16_torch(arr)
-        t_in = t_host.reshape(wide).contiguous() if wide is not None else t_host.reshape(b, h0, w0, 1).contiguous()
+        in_shape = self._input_shape(b, h0, w0)
+        wide = wide_row_major_shape(in_shape)
+        t_in = self._prep_input_tensor(arr, b, h0, w0, wide)
 
         if self._trace_enabled:
             entry, first_res = self._ensure_trace(t_in, b, h0, w0, wide)
@@ -458,16 +702,17 @@ class TTNNTopazDenoiser:
                 xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
                 ttnn.copy_host_to_device_tensor(xh, x_dev)
                 ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
-                res = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(b, oh, ow)
+                res = self._unpack_output_tensor(ttnn.to_torch(out_w), b, oh, ow)
                 return res[0] if squeeze else res
 
         x0_4d = to_device_row_major_wide(
-            t_host,
+            t_in,
             self.device,
-            target_shape=(b, h0, w0, 1),
+            target_shape=in_shape,
         )
         out_rm, oh, ow = self._run_graph(x0_4d, b, h0, w0)
-        res = bf16_torch_to_float32(from_device_row_major_wide(out_rm, target_shape=(b, oh, ow)))
+        out_shape = (b, oh // 2, ow // 2, 4) if self._full_poly else (b, oh, ow)
+        res = self._unpack_output_tensor(from_device_row_major_wide(out_rm, target_shape=out_shape), b, oh, ow)
         return res[0] if squeeze else res
 
     def denoise_tiles_pipelined(
@@ -490,12 +735,11 @@ class TTNNTopazDenoiser:
                 out_norm[y0 : y0 + step, x0 : x0 + step] = pred[padding : padding + step, padding : padding + step]
             return
 
-        wide = wide_row_major_shape((1, tile, tile, 1))
+        wide = wide_row_major_shape(self._input_shape(1, tile, tile))
 
         def _prep_host(y0: int, x0: int) -> Any:
             patch = padded[y0 : y0 + tile, x0 : x0 + tile]
-            t_host = float32_to_bf16_torch(patch)
-            t_in = t_host.reshape(wide).contiguous() if wide is not None else t_host.reshape(1, tile, tile, 1).contiguous()
+            t_in = self._prep_input_tensor(patch, 1, tile, tile, wide)
             return ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         start_idx = 0
@@ -503,8 +747,7 @@ class TTNNTopazDenoiser:
         if entry is None:
             y0, x0 = coords[0]
             patch0 = padded[y0 : y0 + tile, x0 : x0 + tile]
-            t_host0 = float32_to_bf16_torch(patch0)
-            t_in0 = t_host0.reshape(wide).contiguous() if wide is not None else t_host0.reshape(1, tile, tile, 1).contiguous()
+            t_in0 = self._prep_input_tensor(patch0, 1, tile, tile, wide)
             entry, res0 = self._ensure_trace(t_in0, 1, tile, tile, wide)
             if res0 is not None:
                 pred0 = res0[0]
@@ -536,7 +779,7 @@ class TTNNTopazDenoiser:
             ttnn.copy_host_to_device_tensor(xh_next, x_dev)
             ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
             # Overlap float32 unpack + stitch of previous tile while next tile runs on Blackhole
-            pred_prev = bf16_torch_to_float32(out_bf16_prev).reshape(oh, ow)
+            pred_prev = self._unpack_output_tensor(out_bf16_prev, 1, oh, ow)[0]
             out_norm[y_prev : y_prev + step, x_prev : x_prev + step] = pred_prev[
                 padding : padding + step, padding : padding + step
             ]
@@ -544,7 +787,7 @@ class TTNNTopazDenoiser:
 
         # Drain final tile
         out_bf16_last = ttnn.to_torch(out_w)
-        pred_last = bf16_torch_to_float32(out_bf16_last).reshape(oh, ow)
+        pred_last = self._unpack_output_tensor(out_bf16_last, 1, oh, ow)[0]
         out_norm[y_prev : y_prev + step, x_prev : x_prev + step] = pred_last[
             padding : padding + step, padding : padding + step
         ]
