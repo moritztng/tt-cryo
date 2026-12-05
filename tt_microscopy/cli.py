@@ -684,6 +684,174 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
         return 1
 
 
+def _cmd_polish(args: argparse.Namespace) -> int:
+    from .polish.bayesian import PolishConfig, polish_particles
+
+    train_only = bool(args.train) and not bool(args.polish)
+    mode = "train" if train_only else "polish"
+    payload: dict[str, Any] = {
+        "status": "dry-run" if args.dry_run else "ok",
+        "stage": "polish",
+        "mode": mode,
+        "input": args.input,
+        "out": args.out,
+        "movies_dir": args.movies_dir,
+        "half1": args.half1,
+        "half2": args.half2,
+        "mask": args.mask,
+        "backend": args.backend,
+        "chip": args.chip,
+        "params": {
+            "s_vel": args.s_vel,
+            "s_div": args.s_div,
+            "s_acc": args.s_acc,
+            "dose_per_frame": args.dose_per_frame,
+        },
+    }
+    if args.dry_run:
+        lines = [
+            f"tt-microscopy polish ({mode}, dry-run)",
+            f"  input:   {args.input}",
+            f"  out:     {args.out}",
+            f"  backend: {args.backend} (chip={args.chip})",
+            f"  prior:   s_vel={args.s_vel}, s_div={args.s_div}, s_acc={args.s_acc}",
+        ]
+        _emit(payload, args.json, lines)
+        return 0
+
+    cfg = PolishConfig(
+        s_vel=args.s_vel,
+        s_div=args.s_div,
+        s_acc=args.s_acc,
+        dose_per_frame=args.dose_per_frame,
+        pixel_size_a=args.pixel_size,
+        backend=args.backend,
+        chip=args.chip,
+        precision=args.precision,
+    )
+    try:
+        res = polish_particles(
+            args.input,
+            args.out,
+            movies_dir=args.movies_dir,
+            half1_map=args.half1,
+            half2_map=args.half2,
+            mask_map=args.mask,
+            config=cfg,
+            train_only=train_only,
+            min_particles=args.min_particles,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+        msg = str(exc)
+        payload["status"] = "error"
+        payload["error"] = msg
+        _emit(payload, args.json, [f"error: {msg}"])
+        return 1
+
+    if train_only:
+        qc = res.to_dict()
+        payload["qc"] = qc
+        lines = [
+            f"Trained polishing prior on {qc['n_particles']} particles ({qc['n_frames']} frames) in {qc['elapsed_s']:.2f}s",
+            f"  s_vel={qc['s_vel']:.4f}, s_div={qc['s_div']:.1f}, s_acc={qc['s_acc']:.4f}, aiclk={qc['aiclk_mhz']} MHz",
+        ]
+    else:
+        qc = res.to_qc_dict()
+        payload["qc"] = qc
+        bf = qc["bfactor_summary"]
+        lines = [
+            f"Polished {qc['n_particles']} particles ({qc['n_frames']} frames, box={qc['box_size']}) in {qc['elapsed_s']:.2f}s",
+            f"  trajectory RMS: {qc['mean_trajectory_rms_px']:.4f} px, B-factor mean: {bf['mean']:.1f} A^2, aiclk: {qc['aiclk_mhz']} MHz",
+            f"  output: {qc['shiny_star']}",
+        ]
+    _emit(payload, args.json, lines)
+    return 0
+
+
+def _cmd_ctf_refine(args: argparse.Namespace) -> int:
+    from .polish.ctf_refine import CtfRefineConfig, refine_ctf
+
+    fit_any = args.fit_defocus or args.fit_beamtilt or args.fit_aberrations or args.fit_aniso_mag
+    fit_defocus = bool(args.fit_defocus) or not fit_any
+    payload: dict[str, Any] = {
+        "status": "dry-run" if args.dry_run else "ok",
+        "stage": "ctf-refine",
+        "input": args.input,
+        "out": args.out,
+        "half1": args.half1,
+        "half2": args.half2,
+        "mask": args.mask,
+        "backend": args.backend,
+        "chip": args.chip,
+        "modes": {
+            "fit_defocus": fit_defocus,
+            "fit_beamtilt": bool(args.fit_beamtilt),
+            "fit_aberrations": bool(args.fit_aberrations),
+            "fit_aniso_mag": bool(args.fit_aniso_mag),
+        },
+    }
+    if args.dry_run:
+        active = [k for k, v in payload["modes"].items() if v]
+        lines = [
+            f"tt-microscopy ctf-refine (dry-run)",
+            f"  input:   {args.input}",
+            f"  out:     {args.out}",
+            f"  backend: {args.backend} (chip={args.chip})",
+            f"  modes:   {', '.join(active)}",
+        ]
+        _emit(payload, args.json, lines)
+        return 0
+
+    if not args.half1:
+        msg = "--half1 is required to execute ctf-refine (use --dry-run to preview)."
+        payload["status"] = "error"
+        payload["error"] = msg
+        _emit(payload, args.json, [f"error: {msg}"])
+        return 2
+
+    cfg = CtfRefineConfig(
+        fit_defocus=fit_defocus,
+        fit_beamtilt=bool(args.fit_beamtilt),
+        fit_aberrations=bool(args.fit_aberrations),
+        fit_aniso_mag=bool(args.fit_aniso_mag),
+        defocus_range_a=args.defocus_range,
+        min_res_a=args.min_res,
+        max_res_a=args.max_res,
+        pixel_size_a=args.pixel_size,
+        voltage_kv=args.voltage,
+        cs_mm=args.cs,
+        amp_contrast=args.amp_contrast,
+        backend=args.backend,
+        chip=args.chip,
+        precision=args.precision,
+    )
+    try:
+        res = refine_ctf(
+            args.input,
+            args.out,
+            half1_map=args.half1,
+            half2_map=args.half2,
+            mask_map=args.mask,
+            config=cfg,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+        msg = str(exc)
+        payload["status"] = "error"
+        payload["error"] = msg
+        _emit(payload, args.json, [f"error: {msg}"])
+        return 1
+
+    qc = res.to_qc_dict()
+    payload["qc"] = qc
+    lines = [
+        f"Refined CTF for {qc['n_particles']} particles (box={qc['box_size']}) in {qc['elapsed_s']:.2f}s",
+        f"  defocus shift RMS: {qc['defocus_shift_rms_a']:.2f} A, beam tilt: ({qc['beam_tilt_mrad'][0]:.4f}, {qc['beam_tilt_mrad'][1]:.4f}) mrad, aniso mag: {qc['aniso_mag_pct']:.3f}%, aiclk: {qc['aiclk_mhz']} MHz",
+        f"  output: {qc['output_star']}",
+    ]
+    _emit(payload, args.json, lines)
+    return 0
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     stages = [s.strip() for s in args.stages.split(",") if s.strip()] if args.stages else None
     try:
@@ -885,6 +1053,52 @@ def build_parser() -> argparse.ArgumentParser:
         p_nn.add_argument("--dry-run", action="store_true", help="Print plan without executing.")
         p_nn.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
         p_nn.set_defaults(func=_cmd_neural_stage)
+
+    p_pol = sub.add_parser("polish", help="Blackhole-accelerated Bayesian Polishing (RELION-5 compatible).")
+    p_pol.add_argument("--i", dest="input", required=True, help="Input particles STAR file.")
+    p_pol.add_argument("--o", dest="out", required=True, help="Output directory for shiny.star, .mrcs, and tracks.star.")
+    p_pol.add_argument("--movies-dir", help="Directory containing raw movie stacks (default: input STAR directory).")
+    p_pol.add_argument("--half1", help="Half-map 1 MRC for gold-standard reference projections.")
+    p_pol.add_argument("--half2", help="Half-map 2 MRC for gold-standard reference projections.")
+    p_pol.add_argument("--mask", help="Optional 3D solvent mask MRC.")
+    p_pol.add_argument("--train", action="store_true", help="Optimize s_vel, s_div, s_acc hyperparameters on a particle subset.")
+    p_pol.add_argument("--polish", action="store_true", help="Run full trajectory refinement and dose-weighted re-extraction.")
+    p_pol.add_argument("--s-vel", type=float, default=0.2, help="Velocity prior sigma in A/(e-/A^2) (default: 0.2).")
+    p_pol.add_argument("--s-div", type=float, default=5000.0, help="Spatial divergence length scale in A (default: 5000).")
+    p_pol.add_argument("--s-acc", type=float, default=2.0, help="Acceleration prior sigma in A/(e-/A^2) (default: 2.0).")
+    p_pol.add_argument("--dose-per-frame", type=float, default=1.0, help="Electron dose per movie frame in e-/A^2 (default: 1.0).")
+    p_pol.add_argument("--pixel-size", type=float, default=1.0, help="Fallback pixel size in A/px if absent in optics table (default: 1.0).")
+    p_pol.add_argument("--min-particles", type=int, default=1000, help="Particle count for --train subset (default: 1000).")
+    p_pol.add_argument("--precision", choices=["fast", "fp32"], default="fast", help="Blackhole FFT precision mode (default: fast).")
+    p_pol.add_argument("--backend", choices=["tt", "cpu"], default="tt", help="Execution backend: tt (Blackhole) or cpu (default: tt).")
+    p_pol.add_argument("--chip", type=int, default=0, help="Tenstorrent Blackhole chip index (default: 0).")
+    p_pol.add_argument("--dry-run", action="store_true", help="Print plan without executing.")
+    p_pol.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_pol.set_defaults(func=_cmd_polish)
+
+    p_ctf = sub.add_parser("ctf-refine", help="Blackhole-accelerated CTF Refinement (defocus, aberrations, aniso mag).")
+    p_ctf.add_argument("--i", dest="input", required=True, help="Input particles STAR file.")
+    p_ctf.add_argument("--o", dest="out", required=True, help="Output directory for particles_ctf_refine.star.")
+    p_ctf.add_argument("--half1", help="Half-map 1 MRC for gold-standard reference projections.")
+    p_ctf.add_argument("--half2", help="Half-map 2 MRC for gold-standard reference projections.")
+    p_ctf.add_argument("--mask", help="Optional 3D solvent mask MRC.")
+    p_ctf.add_argument("--fit-defocus", action="store_true", help="Refine per-particle defocus (rlnDefocusU/V).")
+    p_ctf.add_argument("--fit-beamtilt", action="store_true", help="Estimate beam tilt (rlnBeamTiltX/Y and odd Zernike).")
+    p_ctf.add_argument("--fit-aberrations", action="store_true", help="Estimate odd and even Zernike aberrations (trefoil, Cs, tetrafoil).")
+    p_ctf.add_argument("--fit-aniso-mag", action="store_true", help="Estimate 2x2 anisotropic magnification matrix (rlnMagMatrix00..11).")
+    p_ctf.add_argument("--defocus-range", type=float, default=1000.0, help="Per-particle defocus search range in A (default: 1000).")
+    p_ctf.add_argument("--min-res", type=float, default=30.0, help="Low-resolution cutoff in A (default: 30).")
+    p_ctf.add_argument("--max-res", type=float, default=None, help="Optional high-resolution cutoff in A.")
+    p_ctf.add_argument("--pixel-size", type=float, default=1.0, help="Fallback pixel size in A/px (default: 1.0).")
+    p_ctf.add_argument("--voltage", type=float, default=300.0, help="Microscope voltage in kV (default: 300).")
+    p_ctf.add_argument("--cs", type=float, default=2.7, help="Spherical aberration Cs in mm (default: 2.7).")
+    p_ctf.add_argument("--amp-contrast", type=float, default=0.1, help="Amplitude contrast Q0 (default: 0.1).")
+    p_ctf.add_argument("--precision", choices=["fast", "fp32"], default="fast", help="Blackhole FFT precision mode (default: fast).")
+    p_ctf.add_argument("--backend", choices=["tt", "cpu"], default="tt", help="Execution backend: tt (Blackhole) or cpu (default: tt).")
+    p_ctf.add_argument("--chip", type=int, default=0, help="Tenstorrent Blackhole chip index (default: 0).")
+    p_ctf.add_argument("--dry-run", action="store_true", help="Print plan without executing.")
+    p_ctf.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_ctf.set_defaults(func=_cmd_ctf_refine)
 
     p_run = sub.add_parser("run", help="Run the STAR-native end-to-end cryo-EM pipeline.")
     p_run.add_argument("--i", dest="input", required=True, help="Input STAR file (movies, micrographs, or particles).")

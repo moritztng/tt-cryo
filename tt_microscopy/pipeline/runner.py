@@ -21,12 +21,15 @@ STAGES: tuple[str, ...] = (
     "init-model",
     "classify3d",
     "refine",
+    "ctf-refine",
+    "polish",
 )
 
 ALL_STAGES: tuple[str, ...] = (*STAGES, "blush")
 
 _PREPROCESS_STAGES = frozenset({"motioncorr", "ctf", "extract"})
 _NEURAL_STAGES = frozenset({"denoise", "pick", "rank", "blush"})
+_POLISH_STAGES = frozenset({"ctf-refine", "polish"})
 _RELION_STAGES = frozenset({"classify2d", "init-model", "classify3d", "refine"})
 
 
@@ -182,6 +185,37 @@ def plan_pipeline(
             else:
                 # denoise writes *_denoised.mrc into stage_dir, which pick accepts directly
                 next_output = str(stage_dir)
+        elif stage in _POLISH_STAGES:
+            dev = "blackhole"
+            if stage == "ctf-refine":
+                next_output = str(stage_dir / "particles_ctf_refine.star")
+                cmd = [
+                    "tt-microscopy",
+                    "ctf-refine",
+                    "--i",
+                    current_input,
+                    "--o",
+                    str(stage_dir),
+                    "--fit-defocus",
+                    "--fit-beamtilt",
+                    "--fit-aberrations",
+                    "--fit-aniso-mag",
+                    "--chip",
+                    str(chip),
+                ]
+            else:
+                next_output = str(stage_dir / "shiny.star")
+                cmd = [
+                    "tt-microscopy",
+                    "polish",
+                    "--i",
+                    current_input,
+                    "--o",
+                    str(stage_dir),
+                    "--polish",
+                    "--chip",
+                    str(chip),
+                ]
         else:
             dev = "blackhole"
             cmd = ["tt-microscopy", stage, "--preset", preset]
