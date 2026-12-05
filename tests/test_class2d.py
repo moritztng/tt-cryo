@@ -358,3 +358,74 @@ def test_d2_multi2d_views_layout():
         assert len(parts) == 11
         assert parts[0].size == (2 * K * nvox if sent else 0)
         assert parts[-1].size == R * O
+
+
+def test_relion_prewarm_and_shutdown(monkeypatch):
+    """prewarm() spawns _Server(wait_ready=False), _server() reuses it, shutdown() closes stdin."""
+    from tt_microscopy.refine import relion
+
+    created = []
+    closed = []
+
+    class _FakeStdin:
+        def __init__(self, idx):
+            self.idx = idx
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            closed.append(self.idx)
+
+    class _FakeProc:
+        def __init__(self, idx):
+            self.stdin = _FakeStdin(idx)
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def wait(self, timeout=None):
+            self._rc = 0
+            return 0
+
+    class _FakeServer:
+        guest = False
+
+        def __init__(self, chip=None, wait_ready=True):
+            self.chip = chip
+            self.wait_ready_called = 0
+            self.inflight = 0
+            self.t_sent = 0.0
+            self.p = _FakeProc(len(created))
+            created.append((chip, wait_ready))
+            if wait_ready:
+                self.wait_ready()
+
+        def wait_ready(self):
+            self.wait_ready_called += 1
+
+    monkeypatch.setattr(relion, "_BACKEND", "ttnn")
+    monkeypatch.setattr(relion, "_Server", _FakeServer)
+    monkeypatch.setattr(relion, "_srv", [])
+    monkeypatch.setattr(relion, "_free", None)
+    monkeypatch.setattr(relion, "_prewarm_srvs", None)
+    monkeypatch.setattr(relion, "_STAGE", False)
+    monkeypatch.setenv("TT_RELION_PREWARM", "1")
+    monkeypatch.delenv("RLX_RANK_CHIPS", raising=False)
+
+    try:
+        assert relion.prewarm() is True
+        assert relion.prewarm() is False  # idempotent
+        assert created == [(None, False)]
+
+        s = relion._server()
+        assert s.wait_ready_called == 1
+        assert len(created) == 1  # reused prewarmed server, did not spawn a second one
+        relion._done(s)
+
+        relion.shutdown()
+        assert closed == [0]
+        assert relion._prewarm_srvs is None
+    finally:
+        relion._tl.__dict__.pop("srv", None)
+

@@ -1,0 +1,49 @@
+diff --git a/src/ml_optimiser.cpp b/src/ml_optimiser.cpp
+--- a/src/ml_optimiser.cpp
++++ b/src/ml_optimiser.cpp
+@@ -66,6 +66,9 @@
+     #include <tbb/global_control.h>
+     #include <tbb/task_arena.h>
+     #include "src/acc/cpu/cpu_ml_optimiser.h"
+ #endif
++#ifdef _TT_ENABLED
++#include "src/acc/tt/tt_bridge.h"
++#endif
+ 
+ #define NR_CLASS_MUTEXES 5
+@@ -1791,6 +1794,11 @@ void MlOptimiser::initialise()
+     fftw_plan_with_nthreads(nr_threads);
+ #endif
+ 
++#ifdef _TT_ENABLED
++    if (do_cpu)
++        TTBridge::prewarm();
++#endif
++
+     initialiseGeneral();
+ 
+     initialiseWorkLoad();
+diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
+--- a/src/ml_optimiser_mpi.cpp
++++ b/src/ml_optimiser_mpi.cpp
+@@ -33,6 +33,9 @@
+ 	#include <tbb/tbb.h>
+ 	#include "src/acc/cpu/cpu_ml_optimiser.h"
+ #endif
++#ifdef _TT_ENABLED
++#include "src/acc/tt/tt_bridge.h"
++#endif
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+@@ -112,6 +115,10 @@ void MlOptimiserMpi::initialise()
+ 	}
+ 
+ 	grad_pseudo_halfsets = gradient_refine && !do_split_random_halves;
++#ifdef _TT_ENABLED
++	if (do_cpu && !node->isLeader())
++		TTBridge::prewarm();
++#endif
+ #if defined _CUDA_ENABLED || defined _HIP_ENABLED
+     /************************************************************************/
+ 	//Setup GPU related resources

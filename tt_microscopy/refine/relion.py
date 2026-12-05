@@ -32,6 +32,7 @@ from the compute.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import sys
@@ -170,6 +171,7 @@ def _project(t, mdl, x, y, e, mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ,
 
 
 _srv = []            # this rank's device servers, one per chip
+_prewarm_srvs = None # device servers spawned asynchronously by prewarm(), before first _server()
 _free = None         # queue of idle servers; a --j thread takes one for one matmul
 _lock = threading.Lock()
 _tl = threading.local()   # the server this thread used last (its bridge seconds are booked to it)
@@ -701,15 +703,62 @@ def _guest():
     return next((g for g in _guests if g.inflight == 0 and g.claim(key, now)), None)
 
 
+def prewarm():
+    """Spawn this rank's device_server subprocess(es) asynchronously (wait_ready=False) so Python/torch/ttnn
+    import and open_device overlap with RELION's pre-iteration CPU setup (noise spectra, references).
+    Safe to call multiple times or from a background thread; no-op unless TT_RELION_BACKEND=ttnn."""
+    global _prewarm_srvs
+    if _BACKEND != "ttnn":
+        return False
+    if os.environ.get("TT_RELION_PREWARM", "1") in ("", "0"):
+        return False
+    with _lock:
+        if _free is not None or _prewarm_srvs is not None:
+            return False
+        chips = [c for c in os.environ.get("RLX_RANK_CHIPS", "").split(",") if c] or [None]
+        _prewarm_srvs = [_Server(c, wait_ready=False) for c in chips]
+        return True
+
+
+def shutdown():
+    """Close stdin on all live or prewarmed device_server subprocesses and wait for clean exit."""
+    global _prewarm_srvs
+    with _lock:
+        srvs = list(_srv) + (list(_prewarm_srvs) if _prewarm_srvs is not None else [])
+        _prewarm_srvs = None
+    for s in srvs:
+        try:
+            if s.p is not None and s.p.stdin is not None and not s.p.stdin.closed:
+                s.p.stdin.close()
+        except Exception:
+            pass
+    for s in srvs:
+        try:
+            if s.p is not None and s.p.poll() is None:
+                s.p.wait(timeout=5)
+        except Exception:
+            try:
+                s.p.terminate()
+            except Exception:
+                pass
+
+
+atexit.register(shutdown)
+
+
 def _server(own=False):
     """One of this rank's chips, taken until _free.put. RLX_RANK_CHIPS="a,b,..." gives a rank several chips
     (one server each), so fewer ranks, and so less host memory, can still drive every chip."""
-    global _free
+    global _free, _prewarm_srvs
     if _free is None:
         with _lock:
             if _free is None:
-                chips = [c for c in os.environ.get("RLX_RANK_CHIPS", "").split(",") if c] or [None]
-                srvs = [_Server(c, wait_ready=False) for c in chips]
+                if _prewarm_srvs is not None:
+                    srvs = _prewarm_srvs
+                    _prewarm_srvs = None
+                else:
+                    chips = [c for c in os.environ.get("RLX_RANK_CHIPS", "").split(",") if c] or [None]
+                    srvs = [_Server(c, wait_ready=False) for c in chips]
                 try:
                     for s in srvs:
                         s.wait_ready()

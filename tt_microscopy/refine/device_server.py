@@ -232,6 +232,18 @@ def main():
                 fcntl.flock(lfd, fcntl.LOCK_UN)
     else:
         dev = ttnn.open_device(device_id=0)
+    guest_mode = os.environ.get("TT_RELION_GUEST", "0") not in ("", "0")
+    ahead = [None, None]                # TT_RELION_OVERLAP: the request line whose host operands are made, and they
+    pix_cache = {}                      # P -> (pkey, x_copy, y_copy) to avoid per-batch tobytes() copies
+    res = None                          # the resident diff2 state of this chip
+    if os.environ.get("TT_RELION_RESIDENT", "") not in ("", "0"):
+        from tt_microscopy.refine.resident import Resident
+        n = int(os.environ.get("TT_RELION_DIGITS", "13"))
+        n2 = max(n, int(os.environ.get("TT_RELION_NORM_DIGITS", "0")))
+        nc = int(os.environ.get("TT_RELION_COARSE_DIGITS", "0")) or None
+        nc2 = int(os.environ.get("TT_RELION_COARSE_NORM_DIGITS", "0")) or None
+        res = Resident(dev, n, n2, nc, nc2)
+        res.free = res._dram_free()
     reply.write("ready\n")
     reply.flush()
     cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=getattr(ttnn.MathFidelity, sys.argv[1]),
@@ -239,18 +251,18 @@ def main():
                                           packer_l1_acc=True)
     shm = None
     held_key, held = None, None
-    res = None                          # the resident diff2 state of this chip, made on first use
     spl, spl_n, spl_s = None, 0, 0.0    # the resident back-projection volume, its requests and the seconds in them
     batchlog = os.environ.get("TT_RELION_BATCHLOG", "") not in ("", "0")
     seen = {}                           # the op's phase seconds at the last batch line
-    pix_cache = {}                      # P -> (pkey, x_copy, y_copy) to avoid per-batch tobytes() copies
     t_open, calls, client = time.time(), 0, {}
     wavg_n, wavg_s = 0, 0.0             # wavg requests and the seconds in them
     up = mm = down = 0.0
     cpu0 = None
-    guest_mode = os.environ.get("TT_RELION_GUEST", "0") not in ("", "0")
-    ahead = [None, None]                # TT_RELION_OVERLAP: the request line whose host operands are made, and they
     for line, say, segs, guest in _requests(reply, cid, lambda: (res.model_key if res is not None else None) or ""):
+        if res is not None and res.hook is None and not guest_mode:
+            from tt_microscopy.refine import resident
+            if resident.OVERLAP:
+                res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache)
         req = json.loads(line)
         t0 = time.time()
         if cpu0 is None:
@@ -525,6 +537,16 @@ def main():
         print("TTRES chip=%s %s" % (os.environ.get("TT_VISIBLE_DEVICES", "?"),
                                     json.dumps(res.c, separators=(",", ":"))), file=sys.stderr, flush=True)
     ttnn.close_device(dev)
+    if os.environ.get("TT_RELION_FAST_EXIT", "1") not in ("", "0"):
+        # Device is already closed cleanly (ttnn.close_device ~2 ms) and all stats are flushed;
+        # skip C++/UMD static destructors that add ~0.65 s of exit teardown per server.
+        try:
+            reply.flush()
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(0)
 
 
 if __name__ == "__main__":
