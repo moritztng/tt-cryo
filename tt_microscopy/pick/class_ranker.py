@@ -30,7 +30,7 @@ from tt_microscopy.pick._common import (
     make_compute_config,
     pad_batch_array,
 )
-from tt_microscopy.primitives.device import open_device
+from tt_microscopy.primitives.device import open_device, to_device_row_major_wide
 
 CLASSRANKER_URL = "https://zenodo.org/records/14618982/files/classranker_v1.0.ckpt.gz"
 CLASSRANKER_SHA256 = "68a9855c16d7bab64b7e73e1e1442c7bf898f227ffd9a19c48ddfd2cf0646d73"
@@ -201,9 +201,12 @@ class TTNNClassRanker:
         feats_pad, _ = pad_batch_array(feats, BATCH_PAD_MULTIPLE)
         b_pad = int(imgs_pad.shape[0])
 
-        # NHWC input (B, 64, 64, 1)
-        x_nhwc = torch.from_numpy(imgs_pad[..., None].copy()).contiguous()
-        x = ttnn.from_torch(x_nhwc, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+        # NHWC input (B, 64, 64, 1) uploaded via wide rows (B, 4096)
+        x = to_device_row_major_wide(
+            torch.from_numpy(np.ascontiguousarray(imgs_pad)),
+            self.device,
+            target_shape=(b_pad, IMG_SIZE, IMG_SIZE, 1),
+        )
         h, w = IMG_SIZE, IMG_SIZE
         for conv in self.convs:
             x, h, w = conv(x, self.device, self.compute_config, b_pad, h, w)

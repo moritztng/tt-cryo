@@ -32,7 +32,11 @@ from tt_microscopy.pick._common import (
     make_compute_config,
     space_to_depth_2x2,
 )
-from tt_microscopy.primitives.device import open_device
+from tt_microscopy.primitives.device import (
+    from_device_row_major_wide,
+    open_device,
+    to_device_row_major_wide,
+)
 
 TOPAZ_MODELS: dict[str, tuple[str, int]] = {
     "resnet8_u64": (
@@ -378,11 +382,10 @@ class TTNNTopazPicker:
         hs, ws = int(s2d.shape[2]), int(s2d.shape[3])
         x_nhwc = np.ascontiguousarray(np.transpose(s2d, (0, 2, 3, 1)), dtype=np.float32)
 
-        x = ttnn.from_torch(
+        x = to_device_row_major_wide(
             torch.from_numpy(x_nhwc),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.device,
+            self.device,
+            target_shape=(b, hs, ws, 4),
         )
         u = self.units
 
@@ -417,7 +420,7 @@ class TTNNTopazPicker:
         h, hh, hw = self.conv4(h, self.device, self.compute_config, b, hh, hw)
         y, yh, yw = self.classifier(h, self.device, self.compute_config, b, hh, hw)
         y_rm = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
-        out = ttnn.to_torch(y_rm).float().numpy().reshape(b, yh, yw)
+        out = from_device_row_major_wide(y_rm, target_shape=(b, yh, yw)).float().numpy()
         # Trim any 1-pixel extra output caused by odd-dim padding
         exp_h = (h_in - RESNET8_RECEPTIVE_FIELD) // 4 + 1
         exp_w = (w_in - RESNET8_RECEPTIVE_FIELD) // 4 + 1

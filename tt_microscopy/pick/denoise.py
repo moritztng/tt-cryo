@@ -28,7 +28,11 @@ from tt_microscopy.pick._common import (
     make_compute_config,
 )
 from tt_microscopy.pick.topaz import _collect_micrographs
-from tt_microscopy.primitives.device import open_device
+from tt_microscopy.primitives.device import (
+    from_device_row_major_wide,
+    open_device,
+    to_device_row_major_wide,
+)
 
 DENOISE_MODELS: dict[str, tuple[str, str]] = {
     "unet": (
@@ -207,6 +211,7 @@ class TTNNTopazDenoiser:
     ) -> None:
         self.device = device
         self.model_name = model_name
+        self._pool_batch_size: int | None = None
         self.compute_config = make_compute_config(device)
         sd = state_dict if state_dict is not None else load_denoise_state_dict(model_name, weights_path)
 
@@ -250,6 +255,16 @@ class TTNNTopazDenoiser:
 
     def _pool2x(self, x: Any, b: int, h: int, w: int, c: int) -> tuple[Any, int, int]:
         import ttnn
+
+        # ttnn.max_pool2d program-cache entries collide across differing batch sizes in one
+        # process; require constant B (pad tail batches if a batched caller is added).
+        if self._pool_batch_size is None:
+            self._pool_batch_size = b
+        elif self._pool_batch_size != b:
+            raise ValueError(
+                f"TTNNTopazDenoiser requires constant batch size B for ttnn.max_pool2d "
+                f"(saw B={b} after B={self._pool_batch_size}); pad tail batches to {self._pool_batch_size}."
+            )
 
         x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         x_rm = ttnn.reshape(x_rm, (1, 1, b * h * w, c))
@@ -297,11 +312,10 @@ class TTNNTopazDenoiser:
         if h0 % 32 != 0 or w0 % 32 != 0:
             raise ValueError(f"Patch shape ({h0}, {w0}) must be divisible by 32")
 
-        x0_4d = ttnn.from_torch(
-            torch.from_numpy(np.ascontiguousarray(arr[..., None])),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.device,
+        x0_4d = to_device_row_major_wide(
+            torch.from_numpy(np.ascontiguousarray(arr)),
+            self.device,
+            target_shape=(b, h0, w0, 1),
         )
 
         # Encoder
@@ -335,7 +349,7 @@ class TTNNTopazDenoiser:
         out, oh, ow = self.dec1_2(h_cur, self.device, self.compute_config, b, hh, hw)
 
         out_rm = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
-        res = ttnn.to_torch(out_rm).float().numpy().reshape(b, oh, ow)
+        res = from_device_row_major_wide(out_rm, target_shape=(b, oh, ow)).float().numpy()
         return res[0] if squeeze else res
 
 
