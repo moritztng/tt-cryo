@@ -1,0 +1,152 @@
+{
+  "host": "tt-quietbox2",
+  "cpu_count": 16,
+  "chip": 2,
+  "timestamp_utc": "2026-12-05T19:47:47Z",
+  "parity": {
+    "polish": {
+      "box_128": {
+        "shift_rms_vs_fp64_px": 0.000443,
+        "traj_err_vs_gt_px": 0.02084,
+        "stack_pcc_vs_fp64": 1.0,
+        "nans": 0,
+        "aiclk_mhz": 1350,
+        "aiclk_min_mhz": 1350,
+        "pass": true
+      },
+      "box_256": {
+        "shift_rms_vs_fp64_px": 0.000783,
+        "traj_err_vs_gt_px": 0.01758,
+        "stack_pcc_vs_fp64": 1.0,
+        "nans": 0,
+        "aiclk_mhz": 1350,
+        "aiclk_min_mhz": 1350,
+        "pass": true
+      },
+      "box_360": {
+        "shift_rms_vs_fp64_px": 0.000339,
+        "traj_err_vs_gt_px": 0.01733,
+        "stack_pcc_vs_fp64": 1.0,
+        "nans": 0,
+        "aiclk_mhz": 1350,
+        "aiclk_min_mhz": 1350,
+        "pass": true
+      }
+    },
+    "ctf_refine": {
+      "box_256": {
+        "defocus_rms_vs_fp64_a": 0.00067,
+        "defocus_rms_vs_gt_a": 0.1808,
+        "beamtilt_err_mrad": 0.000196,
+        "odd_zernike_rel_err": 2e-06,
+        "even_zernike_rel_err": 0.000113,
+        "aniso_mag_err_pct": 3.1e-05,
+        "nans": 0,
+        "aiclk_mhz": 1350,
+        "pass": true
+      }
+    }
+  },
+  "benchmarks": {
+    "polish": {
+      "box_128_f40": {
+        "n_particles": 256,
+        "n_frames": 40,
+        "total_frames": 10240,
+        "box_size": 128,
+        "blackhole_1chip": {
+          "elapsed_s": 7.713,
+          "xcorr_s": 1.044,
+          "gp_s": 5.439,
+          "reextract_s": 1.229,
+          "particles_per_s": 33.19,
+          "frames_per_s": 1327.7,
+          "projected_100k_min_1chip": 50.21,
+          "projected_100k_min_4chip_qb2": 12.55,
+          "projected_100k_min_32chip_galaxy": 1.57,
+          "aiclk_mhz": 1350,
+          "aiclk_min_mhz": 1337
+        },
+        "cpu_16core": {
+          "elapsed_s": 11.773,
+          "xcorr_s": 3.82,
+          "gp_s": 5.965,
+          "reextract_s": 1.988,
+          "particles_per_s": 21.74,
+          "frames_per_s": 869.8,
+          "projected_100k_min": 76.65
+        },
+        "speedup_1chip_vs_cpu16": 1.53,
+        "xcorr_speedup_1chip_vs_cpu16": 3.66
+      },
+      "box_256_f40": {
+        "n_particles": 128,
+        "n_frames": 40,
+        "total_frames": 5120,
+        "box_size": 256,
+        "blackhole_1chip": {
+          "elapsed_s": 8.592,
+          "xcorr_s": 2.554,
+          "gp_s": 2.542,
+          "reextract_s": 3.495,
+          "particles_per_s": 14.9,
+          "frames_per_s": 595.9,
+          "projected_100k_min_1chip": 111.88,
+          "projected_100k_min_4chip_qb2": 27.97,
+          "projected_100k_min_32chip_galaxy": 3.5,
+          "aiclk_mhz": 1350,
+          "aiclk_min_mhz": 1337
+        },
+        "cpu_16core": {
+          "elapsed_s": 18.665,
+          "xcorr_s": 11.973,
+          "gp_s": 2.745,
+          "reextract_s": 3.947,
+          "particles_per_s": 6.86,
+          "frames_per_s": 274.3,
+          "projected_100k_min": 243.03
+        },
+        "speedup_1chip_vs_cpu16": 2.17,
+        "xcorr_speedup_1chip_vs_cpu16": 4.69
+      }
+    },
+    "ctf_refine": {
+      "box_256_defocus_only": {
+        "n_particles": 1024,
+        "box_size": 256,
+        "blackhole_1chip": {
+          "elapsed_s": 3.415,
+          "particles_per_s": 299.83,
+          "projected_100k_min_1chip": 5.56,
+          "projected_100k_min_4chip_qb2": 1.39,
+          "aiclk_mhz": 1350,
+          "aiclk_min_mhz": 1350
+        },
+        "cpu_16core": {
+          "elapsed_s": 5.872,
+          "particles_per_s": 174.37,
+          "projected_100k_min": 9.56
+        },
+        "speedup_1chip_vs_cpu16": 1.72
+      },
+      "box_256_full_all_modes": {
+        "n_particles": 1024,
+        "box_size": 256,
+        "blackhole_1chip": {
+          "elapsed_s": 5.217,
+          "particles_per_s": 196.28,
+          "projected_100k_min_1chip": 8.49,
+          "projected_100k_min_4chip_qb2": 2.12,
+          "aiclk_mhz": 1350,
+          "aiclk_min_mhz": 1343
+        },
+        "cpu_16core": {
+          "elapsed_s": 10.156,
+          "particles_per_s": 100.83,
+          "projected_100k_min": 16.53
+        },
+        "speedup_1chip_vs_cpu16": 1.95
+      }
+    }
+  }
+}

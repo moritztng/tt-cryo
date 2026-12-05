@@ -1,0 +1,868 @@
+"""Blackhole-accelerated Bayesian Polishing (RELION-5 relion_motion_refine compatible).
+
+Implements:
+1. Batched per-particle, per-frame 2D Fourier cross-correlation on Tenstorrent Blackhole
+   at standard cryo-EM box sizes (128, 192, 256, 360).
+2. Gaussian-process spatial-temporal regularized trajectory estimation matching RELION's
+   velocity (s_vel), spatial divergence (s_div), and acceleration (s_acc) prior.
+3. Empirical hyperparameter optimization (--train) and dose-weighted Fourier re-extraction
+   (--polish) writing shiny.star, polished .mrcs stacks, tracks.star, and bfactors.star.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy.ndimage import map_coordinates
+from scipy.optimize import minimize
+
+from ..io.mrc import read_mrc, write_mrc
+from ..io.star import StarBlock, read_star, write_star
+from ..primitives.device import open_device
+from ._common import (
+    BlackholeFourierEngine,
+    eval_ctf_2d,
+    grant_grigorieff_dose_weights,
+    padded_fft_box,
+    project_volume_central_slice,
+    quadratic_subpixel_peak_batch,
+    rfft2_freq_grid,
+)
+
+
+@dataclass(frozen=True)
+class PolishConfig:
+    """Configuration for Bayesian polishing (--train and --polish)."""
+
+    s_vel: float = 0.2
+    s_div: float = 5000.0
+    s_acc: float = 2.0
+    dose_per_frame: float = 1.0
+    pixel_size_a: float = 1.0
+    bfactor_xcorr: float = 0.0
+    highpass_px: float = 2.0
+    patch_size: int = 64
+    max_shift_px: float = 20.0
+    max_lbfgs_iter: int = 35
+    backend: str = "tt"
+    chip: int = 0
+    precision: str = "fast"
+
+
+@dataclass
+class TrainResult:
+    """Result of Bayesian polishing hyperparameter training (--train)."""
+
+    s_vel: float
+    s_div: float
+    s_acc: float
+    objective_score: float
+    n_particles: int
+    n_frames: int
+    backend: str
+    elapsed_s: float
+    aiclk_mhz: int | None = None
+    params_file: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class PolishResult:
+    """Result and QC metrics of Bayesian polishing (--polish)."""
+
+    trajectories_px: np.ndarray
+    polished_particles: np.ndarray
+    bfactors: np.ndarray
+    mean_trajectory_rms_px: float
+    max_shift_px: float
+    bfactor_mean: float
+    bfactor_range: tuple[float, float]
+    n_particles: int
+    n_frames: int
+    box_size: int
+    backend: str
+    elapsed_s: float
+    xcorr_s: float
+    gp_s: float
+    reextract_s: float
+    particles_per_s: float
+    frames_per_s: float
+    aiclk_mhz: int | None = None
+    aiclk_min_mhz: int | None = None
+    shiny_star: str | None = None
+    tracks_star: str | None = None
+    bfactors_star: str | None = None
+    mrcs_path: str | None = None
+
+    def to_qc_dict(self) -> dict[str, Any]:
+        return {
+            "n_particles": self.n_particles,
+            "n_frames": self.n_frames,
+            "box_size": self.box_size,
+            "backend": self.backend,
+            "mean_trajectory_rms_px": round(self.mean_trajectory_rms_px, 4),
+            "max_shift_px": round(self.max_shift_px, 4),
+            "bfactor_summary": {
+                "mean": round(self.bfactor_mean, 2),
+                "min": round(self.bfactor_range[0], 2),
+                "max": round(self.bfactor_range[1], 2),
+            },
+            "elapsed_s": round(self.elapsed_s, 4),
+            "xcorr_s": round(self.xcorr_s, 4),
+            "gp_s": round(self.gp_s, 4),
+            "reextract_s": round(self.reextract_s, 4),
+            "particles_per_s": round(self.particles_per_s, 2),
+            "frames_per_s": round(self.frames_per_s, 2),
+            "aiclk_mhz": self.aiclk_mhz,
+            "aiclk_min_mhz": self.aiclk_min_mhz,
+            "shiny_star": self.shiny_star,
+            "tracks_star": self.tracks_star,
+            "bfactors_star": self.bfactors_star,
+            "mrcs_path": self.mrcs_path,
+        }
+
+
+def _build_temporal_operators(n_frames: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build velocity (D1^T D1) and acceleration (D2^T D2) Gram matrices of shape ``(F, F)``."""
+    d1 = np.zeros((max(0, n_frames - 1), n_frames), dtype=np.float64)
+    for t in range(n_frames - 1):
+        d1[t, t] = -1.0
+        d1[t, t + 1] = 1.0
+    d2 = np.zeros((max(0, n_frames - 2), n_frames), dtype=np.float64)
+    for t in range(n_frames - 2):
+        d2[t, t] = 1.0
+        d2[t, t + 1] = -2.0
+        d2[t, t + 2] = 1.0
+    return d1.T @ d1, d2.T @ d2
+
+
+def _spatial_precision_matrix(coords_angst: np.ndarray, s_div: float) -> np.ndarray:
+    """Compute spatial inverse covariance ``K^{-1}`` for ``K_pq = exp(-d_pq / s_div)``."""
+    coords = np.asarray(coords_angst, dtype=np.float64)
+    p = coords.shape[0]
+    if p == 1:
+        return np.ones((1, 1), dtype=np.float64)
+    diff = coords[:, None, :] - coords[None, :, :]
+    dist = np.sqrt(np.sum(diff * diff, axis=-1))
+    s_div_safe = max(float(s_div), 1.0)
+    k_mat = np.exp(-dist / s_div_safe) + 1e-4 * np.eye(p, dtype=np.float64)
+    return np.linalg.inv(k_mat)
+
+
+def _normalize_cc_patches(patches: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Normalize CC patches by peripheral noise std so data likelihood has unit noise variance."""
+    p = np.asarray(patches, dtype=np.float64)
+    n_part, n_frames, h, w = p.shape
+    cy, cx = h // 2, w // 2
+    yy, xx = np.ogrid[:h, :w]
+    bg_mask = ((yy - cy) ** 2 + (xx - cx) ** 2) > 64
+    if np.any(bg_mask):
+        bg = p[:, :, bg_mask]
+        noise_std = np.std(bg, axis=-1)
+    else:
+        noise_std = np.std(p.reshape(n_part, n_frames, -1), axis=-1)
+    median_std = float(np.median(noise_std[noise_std > 0])) if np.any(noise_std > 0) else 1.0
+    scale = np.maximum(noise_std, 0.1 * median_std)
+    normed = p / scale[:, :, None, None]
+    return normed, scale
+
+
+def _gp_smooth_initial(
+    raw_xy: np.ndarray,
+    k_inv: np.ndarray,
+    g_vel: np.ndarray,
+    g_acc: np.ndarray,
+    lam_vel: float,
+    lam_acc: float,
+    data_weight: np.ndarray,
+) -> np.ndarray:
+    """Closed-form GP-regularized linear smoother for initial trajectories ``(P, F, 2)``."""
+    n_part, n_frames, _ = raw_xy.shape
+    eigvals, eigvecs = np.linalg.eigh(k_inv)
+    w_mean = float(np.clip(np.median(data_weight), 1e-2, 1e4))
+    out = np.empty_like(raw_xy)
+    eye_f = np.eye(n_frames, dtype=np.float64)
+    for axis in range(2):
+        rhs_mode = eigvecs.T @ raw_xy[:, :, axis]
+        sol_mode = np.empty_like(rhs_mode)
+        for i in range(n_part):
+            mat = w_mean * eye_f + (lam_vel * max(eigvals[i], 0.0)) * g_vel + lam_acc * g_acc
+            sol_mode[i] = np.linalg.solve(mat, w_mean * rhs_mode[i])
+        out[:, :, axis] = eigvecs @ sol_mode
+    return out
+
+
+def estimate_trajectories_gp(
+    cc_patches: np.ndarray,
+    coords_angst: np.ndarray,
+    *,
+    s_vel: float = 0.2,
+    s_div: float = 5000.0,
+    s_acc: float = 2.0,
+    dose_per_frame: float = 1.0,
+    pixel_size_a: float = 1.0,
+    max_shift_px: float = 20.0,
+    max_lbfgs_iter: int = 35,
+) -> np.ndarray:
+    """Estimate smooth per-particle, per-frame trajectories ``(P, F, 2)`` in pixels.
+
+    Combines RELION's spatial-temporal Gaussian-process prior (velocity sigma ``s_vel``,
+    divergence length scale ``s_div``, acceleration sigma ``s_acc``) with direct L-BFGS-B
+    optimization over the interpolated 2D cross-correlation surfaces.
+    """
+    patches = np.asarray(cc_patches, dtype=np.float64)
+    n_part, n_frames, h, w = patches.shape
+    cy, cx = h // 2, w // 2
+
+    normed, _ = _normalize_cc_patches(patches)
+    dx_raw, dy_raw, peak_snr = quadratic_subpixel_peak_batch(normed.reshape(n_part * n_frames, h, w))
+    raw_xy = np.stack([dx_raw, dy_raw], axis=-1).reshape(n_part, n_frames, 2)
+    peak_snr = peak_snr.reshape(n_part, n_frames)
+
+    if n_frames <= 1:
+        return np.clip(raw_xy, -max_shift_px, max_shift_px)
+
+    sig_vel_px = max(1e-3, float(s_vel) * float(dose_per_frame) / float(pixel_size_a))
+    sig_acc_px = max(1e-3, float(s_acc) * float(dose_per_frame) / float(pixel_size_a))
+    lam_vel = 1.0 / (sig_vel_px * sig_vel_px)
+    lam_acc = 1.0 / (sig_acc_px * sig_acc_px)
+
+    k_inv = _spatial_precision_matrix(coords_angst, s_div)
+    g_vel, g_acc = _build_temporal_operators(n_frames)
+    grad_y, grad_x = np.gradient(normed, axis=(-2, -1))
+
+    snr_scale = float(np.clip(np.median(peak_snr), 1.0, 100.0))
+    init_xy = _gp_smooth_initial(
+        np.clip(raw_xy, -max_shift_px, max_shift_px),
+        k_inv,
+        g_vel,
+        g_acc,
+        lam_vel,
+        lam_acc,
+        np.full((n_part, n_frames), snr_scale, dtype=np.float64),
+    )
+
+    med_frame_xy = np.median(np.clip(raw_xy, -max_shift_px, max_shift_px), axis=0, keepdims=True)
+    med_init = np.broadcast_to(med_frame_xy, (n_part, n_frames, 2)).copy()
+
+    lim = min(float(max_shift_px), float(min(cx, cy) - 2))
+    flat_patches = normed.reshape(n_part * n_frames, h, w)
+    flat_gx = grad_x.reshape(n_part * n_frames, h, w)
+    flat_gy = grad_y.reshape(n_part * n_frames, h, w)
+    pf_idx = np.arange(n_part * n_frames, dtype=np.intp)
+
+    def _bilinear_sample(grid: np.ndarray, xf: np.ndarray, yf: np.ndarray) -> np.ndarray:
+        x0 = np.clip(np.floor(xf).astype(np.intp), 0, w - 2)
+        y0 = np.clip(np.floor(yf).astype(np.intp), 0, h - 2)
+        wx = xf - x0
+        wy = yf - y0
+        v00 = grid[pf_idx, y0, x0]
+        v01 = grid[pf_idx, y0, x0 + 1]
+        v10 = grid[pf_idx, y0 + 1, x0]
+        v11 = grid[pf_idx, y0 + 1, x0 + 1]
+        return (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01) + wy * ((1.0 - wx) * v10 + wx * v11)
+
+    def _eval_cc_and_grad(xy: np.ndarray) -> tuple[float, np.ndarray]:
+        xf = np.clip(xy[:, :, 0].ravel() + cx, 0.0, float(w - 1) - 1e-6)
+        yf = np.clip(xy[:, :, 1].ravel() + cy, 0.0, float(h - 1) - 1e-6)
+        vals = _bilinear_sample(flat_patches, xf, yf)
+        gx_v = _bilinear_sample(flat_gx, xf, yf)
+        gy_v = _bilinear_sample(flat_gy, xf, yf)
+        g_out = np.stack([-gx_v, -gy_v], axis=-1).reshape(n_part, n_frames, 2)
+        return -float(np.sum(vals)), g_out
+
+    def _objective_and_grad(vec: np.ndarray) -> tuple[float, np.ndarray]:
+        xy = vec.reshape(n_part, n_frames, 2)
+        data_loss, data_grad = _eval_cc_and_grad(xy)
+
+        prior_loss = 0.0
+        prior_grad = np.zeros_like(xy)
+        for axis in range(2):
+            m = xy[:, :, axis]
+            mg_vel = m @ g_vel
+            k_mg_vel = k_inv @ mg_vel
+            mg_acc = m @ g_acc
+            prior_loss += 0.5 * lam_vel * float(np.sum(m * k_mg_vel))
+            prior_loss += 0.5 * lam_acc * float(np.sum(m * mg_acc))
+            prior_grad[:, :, axis] = lam_vel * k_mg_vel + lam_acc * mg_acc
+
+        return data_loss + prior_loss, (data_grad + prior_grad).ravel()
+
+    loss_a, _ = _objective_and_grad(init_xy.ravel())
+    loss_b, _ = _objective_and_grad(med_init.ravel())
+    x0 = init_xy.ravel() if loss_a <= loss_b else med_init.ravel()
+
+    bounds = [(-lim, lim)] * x0.size
+    res = minimize(
+        _objective_and_grad,
+        x0,
+        method="L-BFGS-B",
+        jac=True,
+        bounds=bounds,
+        options={"maxiter": int(max_lbfgs_iter), "ftol": 1e-9, "gtol": 1e-6},
+    )
+    return res.x.reshape(n_part, n_frames, 2)
+
+
+def _separable_phase_shift_sum_and_bfactors(
+    frames_fft: np.ndarray,
+    ref_fft: np.ndarray,
+    trajectories_px: np.ndarray,
+    dose_weights: np.ndarray,
+    k2: np.ndarray,
+    *,
+    dose_per_frame: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fused separable Fourier phase-shift, dose-weighted sum, and per-frame B-factor estimate.
+
+    Exploits ``exp(2pi i (kx*dx + ky*dy)) = exp(2pi i ky*dy) * exp(2pi i kx*dx)`` to avoid
+    evaluating 2D complex exponentials, cutting re-extraction host cost by >10x.
+    """
+    n_part, n_frames, h, w_h = frames_fft.shape
+    w = (w_h - 1) * 2
+    use_f32 = frames_fft.dtype == np.complex64
+    cdtype = np.complex64 if use_f32 else np.complex128
+    rdtype = np.float32 if use_f32 else np.float64
+
+    ky_1d = (2.0 * math.pi * np.fft.fftfreq(h)).astype(rdtype)
+    kx_1d = (2.0 * math.pi * np.fft.rfftfreq(w)).astype(rdtype)
+
+    # Precompute radial shell masks for empirical B-factor fit
+    k_max = float(np.sqrt(np.max(k2)))
+    n_shells = min(12, max(4, h // 16))
+    edges = np.linspace(0.05 * k_max, 0.85 * k_max, n_shells + 1)
+    k_mag = np.sqrt(k2)
+    shell_k2 = 0.5 * (edges[:-1] ** 2 + edges[1:] ** 2)
+    shell_masks = [(k_mag >= edges[s]) & (k_mag < edges[s + 1]) for s in range(n_shells)]
+
+    ref_conj = np.conj(ref_fft).astype(cdtype, copy=False)
+    ref_pow = np.sum(ref_fft.real.astype(np.float64) ** 2 + ref_fft.imag.astype(np.float64) ** 2, axis=0)
+
+    sum_fft = np.zeros((n_part, h, w_h), dtype=cdtype)
+    shell_corr = np.zeros((n_frames, n_shells), dtype=np.float64)
+
+    dw = dose_weights.astype(rdtype, copy=False)
+    for f in range(n_frames):
+        dx = trajectories_px[:, f, 0].astype(rdtype)[:, None]
+        dy = trajectories_px[:, f, 1].astype(rdtype)[:, None]
+        px = np.exp(1j * (dx * kx_1d[None, :])).astype(cdtype)  # (P, W_h)
+        py = np.exp(1j * (dy * ky_1d[None, :])).astype(cdtype)  # (P, H)
+        aligned = frames_fft[:, f] * py[:, :, None] * px[:, None, :]
+        sum_fft += aligned * dw[f][None, :, :]
+
+        # Empirical per-frame correlation for B-factor curve
+        num = np.sum((aligned * ref_conj).real, axis=0, dtype=np.float64)
+        al_pow = np.sum(aligned.real.astype(np.float64) ** 2 + aligned.imag.astype(np.float64) ** 2, axis=0)
+        cc2d = num / np.sqrt(np.maximum(al_pow * ref_pow, 1e-24))
+        for s, sm in enumerate(shell_masks):
+            if np.any(sm):
+                shell_corr[f, s] = float(np.mean(cc2d[sm]))
+
+    bfactors = np.zeros(n_frames, dtype=np.float64)
+    base_corr = np.maximum(shell_corr[0], 1e-4)
+    for f in range(n_frames):
+        valid = (shell_corr[f] > 1e-3) & (base_corr > 1e-3)
+        if np.count_nonzero(valid) >= 3:
+            y = np.log(shell_corr[f, valid] / base_corr[valid])
+            x = -0.25 * shell_k2[valid]
+            a_mat = np.vstack([x, np.ones_like(x)]).T
+            sol, _, _, _ = np.linalg.lstsq(a_mat, y, rcond=None)
+            bfactors[f] = float(np.clip(sol[0], -200.0, 0.0))
+        else:
+            bfactors[f] = -4.0 * float(f) * float(dose_per_frame)
+
+    return sum_fft, bfactors
+
+
+def reextract_polished_particles(
+    frames: np.ndarray,
+    trajectories_px: np.ndarray,
+    dose_weights: np.ndarray,
+    *,
+    engine: BlackholeFourierEngine | None = None,
+    frames_fft: np.ndarray | None = None,
+) -> np.ndarray:
+    """Shift each frame by its refined trajectory and compute dose-weighted Fourier sum."""
+    n_part, n_frames, h, w = frames.shape
+    w_h = w // 2 + 1
+
+    if frames_fft is None:
+        arr = np.asarray(frames, dtype=np.float64 if (engine is None or engine.device is None) else np.float32)
+        if engine is not None and engine.device is not None and h == w and padded_fft_box(h) == h:
+            frames_fft = engine.batched_rfft2(arr.reshape(n_part * n_frames, h, w)).reshape(n_part, n_frames, h, w_h)
+        else:
+            frames_fft = np.fft.rfft2(arr, axes=(-2, -1))
+
+    use_f32 = frames_fft.dtype == np.complex64
+    cdtype = np.complex64 if use_f32 else np.complex128
+    rdtype = np.float32 if use_f32 else np.float64
+    ky_1d = (2.0 * math.pi * np.fft.fftfreq(h)).astype(rdtype)
+    kx_1d = (2.0 * math.pi * np.fft.rfftfreq(w)).astype(rdtype)
+    dw = dose_weights.astype(rdtype, copy=False)
+
+    sum_fft = np.zeros((n_part, h, w_h), dtype=cdtype)
+    for f in range(n_frames):
+        dx = trajectories_px[:, f, 0].astype(rdtype)[:, None]
+        dy = trajectories_px[:, f, 1].astype(rdtype)[:, None]
+        px = np.exp(1j * (dx * kx_1d[None, :])).astype(cdtype)
+        py = np.exp(1j * (dy * ky_1d[None, :])).astype(cdtype)
+        sum_fft += frames_fft[:, f] * py[:, :, None] * px[:, None, :] * dw[f][None, :, :]
+
+    polished = np.fft.irfft2(sum_fft, s=(h, w), axes=(-2, -1))
+    if engine is not None and engine.device is not None:
+        return polished.astype(np.float32, copy=False)
+    return polished
+
+
+def polish_particles_from_arrays(
+    frames: np.ndarray,
+    refs: np.ndarray,
+    coords_angst: np.ndarray,
+    *,
+    config: PolishConfig | None = None,
+    device: Any = None,
+) -> PolishResult:
+    """Run Blackhole or CPU Bayesian Polishing directly on in-memory arrays."""
+    cfg = config or PolishConfig()
+    t_total0 = time.perf_counter()
+    n_part, n_frames, h, w = frames.shape
+    if h != w:
+        raise ValueError(f"Particle boxes must be square, got {(h, w)}")
+
+    owns_device = False
+    dev = device
+    if cfg.backend == "tt" and dev is None:
+        dev = open_device(cfg.chip)
+        owns_device = True
+
+    try:
+        engine = BlackholeFourierEngine(
+            device=dev if cfg.backend == "tt" else None,
+            precision=cfg.precision,
+            chip=cfg.chip,
+        )
+
+        # 1. Batched per-particle, per-frame 2D Fourier cross-correlation on Blackhole
+        t_xc0 = time.perf_counter()
+        ref_specs = engine.prepare_ref_specs_for_xcorr(
+            refs,
+            bfactor=cfg.bfactor_xcorr,
+            highpass_px=cfg.highpass_px,
+        )
+        ref_rep = np.repeat(ref_specs, n_frames, axis=0)
+        flat_frames = np.ascontiguousarray(frames.reshape(n_part * n_frames, h, w))
+        flat_patches = engine.batched_xcorr_patches(flat_frames, ref_rep, patch_size=cfg.patch_size)
+        cc_patches = flat_patches.reshape(n_part, n_frames, cfg.patch_size, cfg.patch_size)
+        xcorr_s = time.perf_counter() - t_xc0
+
+        # 2. Spatial-temporal Gaussian-process trajectory estimation
+        t_gp0 = time.perf_counter()
+        trajectories = estimate_trajectories_gp(
+            cc_patches,
+            coords_angst,
+            s_vel=cfg.s_vel,
+            s_div=cfg.s_div,
+            s_acc=cfg.s_acc,
+            dose_per_frame=cfg.dose_per_frame,
+            pixel_size_a=cfg.pixel_size_a,
+            max_shift_px=cfg.max_shift_px,
+            max_lbfgs_iter=cfg.max_lbfgs_iter,
+        )
+        gp_s = time.perf_counter() - t_gp0
+
+        # 3. Single-pass FFT + separable phase-shift + dose-weighted re-extraction & B-factors
+        t_re0 = time.perf_counter()
+        _, _, k2 = rfft2_freq_grid(h, cfg.pixel_size_a)
+        dose_weights = grant_grigorieff_dose_weights(n_frames, cfg.dose_per_frame, k2)
+        if engine.device is not None and padded_fft_box(h) == h:
+            frames_fft = engine.batched_rfft2(flat_frames).reshape(n_part, n_frames, h, h // 2 + 1)
+            ref_fft = engine.batched_rfft2(np.ascontiguousarray(refs, dtype=np.float32))
+        else:
+            frames_fft = np.fft.rfft2(frames.astype(np.float64), axes=(-2, -1))
+            ref_fft = np.fft.rfft2(refs.astype(np.float64), axes=(-2, -1))
+
+        sum_fft, bfactors = _separable_phase_shift_sum_and_bfactors(
+            frames_fft,
+            ref_fft,
+            trajectories,
+            dose_weights,
+            k2,
+            dose_per_frame=cfg.dose_per_frame,
+        )
+        polished = np.fft.irfft2(sum_fft, s=(h, w), axes=(-2, -1))
+        if engine.device is not None:
+            polished = polished.astype(np.float32, copy=False)
+        reextract_s = time.perf_counter() - t_re0
+
+        elapsed_s = time.perf_counter() - t_total0
+        traj_norms = np.sqrt(np.sum(trajectories * trajectories, axis=-1))
+        mean_rms = float(np.sqrt(np.mean(traj_norms * traj_norms)))
+        max_shift = float(np.max(traj_norms)) if traj_norms.size else 0.0
+        clks = engine.aiclk_samples_mhz
+        clk_med = int(np.median(clks)) if clks else None
+        clk_min = int(min(clks)) if clks else None
+
+        return PolishResult(
+            trajectories_px=trajectories,
+            polished_particles=polished,
+            bfactors=bfactors,
+            mean_trajectory_rms_px=mean_rms,
+            max_shift_px=max_shift,
+            bfactor_mean=float(np.mean(bfactors)),
+            bfactor_range=(float(np.min(bfactors)), float(np.max(bfactors))),
+            n_particles=n_part,
+            n_frames=n_frames,
+            box_size=h,
+            backend=cfg.backend,
+            elapsed_s=elapsed_s,
+            xcorr_s=xcorr_s,
+            gp_s=gp_s,
+            reextract_s=reextract_s,
+            particles_per_s=n_part / max(elapsed_s, 1e-9),
+            frames_per_s=(n_part * n_frames) / max(elapsed_s, 1e-9),
+            aiclk_mhz=clk_med,
+            aiclk_min_mhz=clk_min,
+        )
+    finally:
+        if owns_device and dev is not None:
+            import ttnn
+
+            ttnn.close_device(dev)
+
+
+def train_polish_params(
+    frames: np.ndarray,
+    refs: np.ndarray,
+    coords_angst: np.ndarray,
+    *,
+    config: PolishConfig | None = None,
+    out_dir: str | Path | None = None,
+    device: Any = None,
+    max_evals: int = 18,
+) -> TrainResult:
+    """Empirically optimize ``(s_vel, s_div, s_acc)`` on a subset of particles (--train)."""
+    cfg = config or PolishConfig()
+    t0 = time.perf_counter()
+    n_part, n_frames, h, w = frames.shape
+
+    owns_device = False
+    dev = device
+    if cfg.backend == "tt" and dev is None:
+        dev = open_device(cfg.chip)
+        owns_device = True
+
+    try:
+        engine = BlackholeFourierEngine(
+            device=dev if cfg.backend == "tt" else None,
+            precision=cfg.precision,
+            chip=cfg.chip,
+        )
+        ref_specs = engine.prepare_ref_specs_for_xcorr(
+            refs,
+            bfactor=cfg.bfactor_xcorr,
+            highpass_px=cfg.highpass_px,
+        )
+        ref_rep = np.repeat(ref_specs, n_frames, axis=0)
+        flat_frames = np.ascontiguousarray(frames.reshape(n_part * n_frames, h, w))
+        flat_patches = engine.batched_xcorr_patches(flat_frames, ref_rep, patch_size=cfg.patch_size)
+        cc_patches = flat_patches.reshape(n_part, n_frames, cfg.patch_size, cfg.patch_size)
+
+        _, _, k2 = rfft2_freq_grid(h, cfg.pixel_size_a)
+        dose_weights = grant_grigorieff_dose_weights(n_frames, cfg.dose_per_frame, k2)
+        frames_fft = np.fft.rfft2(frames.astype(np.float64), axes=(-2, -1))
+        ref_fft = np.fft.rfft2(refs.astype(np.float64), axes=(-2, -1))
+        ky_1d = 2.0 * math.pi * np.fft.fftfreq(h)
+        kx_1d = 2.0 * math.pi * np.fft.rfftfreq(w)
+
+        def _score_params(log_params: np.ndarray) -> float:
+            sv = float(np.clip(math.exp(log_params[0]), 0.02, 5.0))
+            sd = float(np.clip(math.exp(log_params[1]), 200.0, 50000.0))
+            sa = float(np.clip(math.exp(log_params[2]), 0.1, 20.0))
+            traj = estimate_trajectories_gp(
+                cc_patches,
+                coords_angst,
+                s_vel=sv,
+                s_div=sd,
+                s_acc=sa,
+                dose_per_frame=cfg.dose_per_frame,
+                pixel_size_a=cfg.pixel_size_a,
+                max_shift_px=cfg.max_shift_px,
+                max_lbfgs_iter=15,
+            )
+            sum_fft = np.zeros_like(ref_fft)
+            for f in range(n_frames):
+                dx = traj[:, f, 0][:, None]
+                dy = traj[:, f, 1][:, None]
+                px = np.exp(1j * (dx * kx_1d[None, :]))
+                py = np.exp(1j * (dy * ky_1d[None, :]))
+                sum_fft += frames_fft[:, f] * py[:, :, None] * px[:, None, :] * dose_weights[f][None, :, :]
+            num = float(np.sum(np.real(sum_fft * np.conj(ref_fft))))
+            den = math.sqrt(max(float(np.sum(np.abs(sum_fft) ** 2) * np.sum(np.abs(ref_fft) ** 2)), 1e-24))
+            return -(num / den)
+
+        x0 = np.array([math.log(cfg.s_vel), math.log(cfg.s_div), math.log(cfg.s_acc)], dtype=np.float64)
+        res = minimize(_score_params, x0, method="Nelder-Mead", options={"maxfev": int(max_evals)})
+        opt_sv = float(np.clip(math.exp(res.x[0]), 0.02, 5.0))
+        opt_sd = float(np.clip(math.exp(res.x[1]), 200.0, 50000.0))
+        opt_sa = float(np.clip(math.exp(res.x[2]), 0.1, 20.0))
+
+        params_file: str | None = None
+        if out_dir is not None:
+            out_path = Path(out_dir)
+            out_path.mkdir(parents=True, exist_ok=True)
+            pf = out_path / "opt_params_all_groups.txt"
+            pf.write_text(f"{opt_sv:.4f} {opt_sd:.2f} {opt_sa:.4f}\n", encoding="utf-8")
+            params_file = str(pf)
+
+        clks = engine.aiclk_samples_mhz
+        return TrainResult(
+            s_vel=opt_sv,
+            s_div=opt_sd,
+            s_acc=opt_sa,
+            objective_score=float(-res.fun),
+            n_particles=n_part,
+            n_frames=n_frames,
+            backend=cfg.backend,
+            elapsed_s=time.perf_counter() - t0,
+            aiclk_mhz=int(np.median(clks)) if clks else None,
+            params_file=params_file,
+        )
+    finally:
+        if owns_device and dev is not None:
+            import ttnn
+
+            ttnn.close_device(dev)
+
+
+def _extract_particle_movie_frames(
+    particles_rows: list[dict[str, Any]],
+    movies_dir: Path,
+    box: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Load extracted movie frames ``(P, F, box, box)`` and coordinates ``(P, 2)`` from disk."""
+    movie_cache: dict[str, np.ndarray] = {}
+    frames_list: list[np.ndarray] = []
+    coords = np.zeros((len(particles_rows), 2), dtype=np.float64)
+    half = box // 2
+
+    for idx, row in enumerate(particles_rows):
+        mic_name = str(row.get("_rlnMicrographName", ""))
+        cx = float(row.get("_rlnCoordinateX", half))
+        cy = float(row.get("_rlnCoordinateY", half))
+        coords[idx] = (cx, cy)
+
+        cand = Path(mic_name)
+        if not cand.is_file():
+            cand = movies_dir / Path(mic_name).name
+        key = str(cand)
+        if key not in movie_cache:
+            arr, _ = read_mrc(cand)
+            if arr.ndim == 2:
+                arr = arr[None, :, :]
+            movie_cache[key] = arr.astype(np.float32, copy=False)
+        mov = movie_cache[key]
+        n_f, mh, mw = mov.shape
+        x0 = int(round(cx)) - half
+        y0 = int(round(cy)) - half
+        patch = np.zeros((n_f, box, box), dtype=np.float32)
+        sx0, sy0 = max(0, x0), max(0, y0)
+        sx1, sy1 = min(mw, x0 + box), min(mh, y0 + box)
+        dx0, dy0 = sx0 - x0, sy0 - y0
+        if sx1 > sx0 and sy1 > sy0:
+            patch[:, dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = mov[:, sy0:sy1, sx0:sx1]
+        frames_list.append(patch)
+
+    return np.stack(frames_list, axis=0), coords
+
+
+def _build_reference_projections(
+    particles_rows: list[dict[str, Any]],
+    half1_path: Path,
+    half2_path: Path | None,
+    mask_path: Path | None,
+    *,
+    pixel_size_a: float,
+    voltage_kv: float,
+    cs_mm: float,
+    amp_contrast: float,
+) -> np.ndarray:
+    """Project gold-standard half-maps along particle Euler angles and apply per-particle CTF."""
+    v1, _ = read_mrc(half1_path)
+    v2, _ = read_mrc(half2_path) if half2_path and half2_path.is_file() else (v1, None)
+    if mask_path and mask_path.is_file():
+        mask, _ = read_mrc(mask_path)
+        v1 = v1 * mask
+        v2 = v2 * mask
+    box = v1.shape[0]
+    fft1 = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(v1.astype(np.float64))))
+    fft2 = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(v2.astype(np.float64))))
+    kx, ky, _ = rfft2_freq_grid(box, pixel_size_a)
+
+    refs = np.empty((len(particles_rows), box, box), dtype=np.float32)
+    for idx, row in enumerate(particles_rows):
+        subset = int(row.get("_rlnRandomSubset", 1))
+        rot = float(row.get("_rlnAngleRot", 0.0))
+        tilt = float(row.get("_rlnAngleTilt", 0.0))
+        psi = float(row.get("_rlnAnglePsi", 0.0))
+        du = float(row.get("_rlnDefocusU", 15000.0))
+        dv = float(row.get("_rlnDefocusV", du))
+        ang = float(row.get("_rlnDefocusAngle", 0.0))
+        vfft = fft1 if subset == 1 else fft2
+        proj_f = project_volume_central_slice(vfft, rot, tilt, psi)
+        ctf = eval_ctf_2d(
+            kx,
+            ky,
+            defocus_u=du,
+            defocus_v=dv,
+            defocus_angle_deg=ang,
+            voltage_kv=voltage_kv,
+            cs_mm=cs_mm,
+            amp_contrast=amp_contrast,
+        )
+        refs[idx] = np.fft.irfft2(proj_f * ctf, s=(box, box)).astype(np.float32)
+    return refs
+
+
+def polish_particles(
+    particles_star: str | Path,
+    out_dir: str | Path,
+    *,
+    movies_dir: str | Path | None = None,
+    half1_map: str | Path | None = None,
+    half2_map: str | Path | None = None,
+    mask_map: str | Path | None = None,
+    config: PolishConfig | None = None,
+    train_only: bool = False,
+    min_particles: int = 1000,
+    device: Any = None,
+) -> PolishResult | TrainResult:
+    """STAR-native entry point for RELION-5 Bayesian Polishing (--train or --polish)."""
+    cfg = config or PolishConfig()
+    star_path = Path(particles_star)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    blocks = read_star(star_path)
+    p_block = blocks.get("particles") or next(b for b in blocks.values() if b.is_loop)
+    o_block = blocks.get("optics")
+    opt_row = o_block.rows[0] if (o_block and o_block.rows) else {}
+
+    pixel_size_a = float(opt_row.get("_rlnImagePixelSize", cfg.pixel_size_a))
+    voltage_kv = float(opt_row.get("_rlnVoltage", 300.0))
+    cs_mm = float(opt_row.get("_rlnSphericalAberration", 2.7))
+    amp_contrast = float(opt_row.get("_rlnAmplitudeContrast", 0.1))
+    box = int(opt_row.get("_rlnImageSize", 128))
+
+    rows = p_block.rows[:min_particles] if train_only else p_block.rows
+    mov_root = Path(movies_dir) if movies_dir is not None else star_path.parent
+    frames, coords_px = _extract_particle_movie_frames(rows, mov_root, box)
+    coords_angst = coords_px * pixel_size_a
+
+    if half1_map is not None:
+        refs = _build_reference_projections(
+            rows,
+            Path(half1_map),
+            Path(half2_map) if half2_map else None,
+            Path(mask_map) if mask_map else None,
+            pixel_size_a=pixel_size_a,
+            voltage_kv=voltage_kv,
+            cs_mm=cs_mm,
+            amp_contrast=amp_contrast,
+        )
+    else:
+        refs = np.mean(frames, axis=1).astype(np.float32)
+
+    run_cfg = PolishConfig(
+        s_vel=cfg.s_vel,
+        s_div=cfg.s_div,
+        s_acc=cfg.s_acc,
+        dose_per_frame=cfg.dose_per_frame,
+        pixel_size_a=pixel_size_a,
+        bfactor_xcorr=cfg.bfactor_xcorr,
+        highpass_px=cfg.highpass_px,
+        patch_size=min(cfg.patch_size, padded_fft_box(box)),
+        max_shift_px=cfg.max_shift_px,
+        max_lbfgs_iter=cfg.max_lbfgs_iter,
+        backend=cfg.backend,
+        chip=cfg.chip,
+        precision=cfg.precision,
+    )
+
+    if train_only:
+        return train_polish_params(frames, refs, coords_angst, config=run_cfg, out_dir=out_path, device=device)
+
+    result = polish_particles_from_arrays(frames, refs, coords_angst, config=run_cfg, device=device)
+
+    mrcs_file = out_path / "shiny.mrcs"
+    write_mrc(mrcs_file, result.polished_particles.astype(np.float32), voxel_size=pixel_size_a)
+
+    new_p_rows = []
+    for idx, row in enumerate(rows, start=1):
+        nr = dict(row)
+        nr["_rlnImageName"] = f"{idx:06d}@{mrcs_file.name}"
+        new_p_rows.append(nr)
+    p_cols = list(p_block.columns)
+    if "_rlnImageName" not in p_cols:
+        p_cols.insert(0, "_rlnImageName")
+    out_blocks: list[StarBlock] = []
+    if o_block is not None:
+        out_blocks.append(o_block)
+    out_blocks.append(StarBlock(name="particles", columns=p_cols, rows=new_p_rows))
+    shiny_star = out_path / "shiny.star"
+    write_star(shiny_star, out_blocks)
+
+    track_rows = []
+    for p_idx in range(result.n_particles):
+        for f_idx in range(result.n_frames):
+            track_rows.append(
+                {
+                    "_rlnParticleIndex": p_idx + 1,
+                    "_rlnFrameIndex": f_idx + 1,
+                    "_rlnCoordinateX": float(result.trajectories_px[p_idx, f_idx, 0]),
+                    "_rlnCoordinateY": float(result.trajectories_px[p_idx, f_idx, 1]),
+                }
+            )
+    tracks_star = out_path / "tracks.star"
+    write_star(
+        tracks_star,
+        [
+            StarBlock(
+                name="tracks",
+                columns=["_rlnParticleIndex", "_rlnFrameIndex", "_rlnCoordinateX", "_rlnCoordinateY"],
+                rows=track_rows,
+            )
+        ],
+    )
+
+    bf_rows = [
+        {
+            "_rlnFrameIndex": f_idx + 1,
+            "_rlnBfactor": float(result.bfactors[f_idx]),
+            "_rlnDose": float((f_idx + 1) * run_cfg.dose_per_frame),
+        }
+        for f_idx in range(result.n_frames)
+    ]
+    bfactors_star = out_path / "bfactors.star"
+    write_star(
+        bfactors_star,
+        [
+            StarBlock(
+                name="bfactors",
+                columns=["_rlnFrameIndex", "_rlnBfactor", "_rlnDose"],
+                rows=bf_rows,
+            )
+        ],
+    )
+
+    result.shiny_star = str(shiny_star)
+    result.tracks_star = str(tracks_star)
+    result.bfactors_star = str(bfactors_star)
+    result.mrcs_path = str(mrcs_file)
+    return result
