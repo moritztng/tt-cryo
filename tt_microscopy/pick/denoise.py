@@ -361,7 +361,7 @@ class TTNNTopazDenoiser:
         h_cur, hh, hw = bot_op(cur, self.device, self.compute_config, b, ch, cw)
         hc = bot_op.out_channels
 
-        # Decoder blocks (dec5..dec2 or dec3..dec2) — split c0 eliminates ROW_MAJOR concat
+        # Decoder blocks (dec5..dec2 or dec3..dec2): split c0 eliminates ROW_MAJOR concat
         for blk_idx, (c0_up, c0_sk, c1) in enumerate(self.dec_blocks):
             skip_4d = skips[self.n_levels - 1 - blk_idx]
             if getattr(h_cur, "layout", None) != ttnn.ROW_MAJOR_LAYOUT:
