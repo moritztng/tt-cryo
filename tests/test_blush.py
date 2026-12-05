@@ -88,7 +88,7 @@ def test_weight_box_and_local_std():
     w = make_weight_box(64, margin=10)
     assert w.shape == (64, 64, 64)
     assert np.isfinite(w).all()
-    assert w.min() >= 1e-6
+    assert w.min() >= np.float32(1e-6)
     assert w[32, 32, 32] > w[10, 10, 10]
 
     g = torch.randn(32, 32, 32)
