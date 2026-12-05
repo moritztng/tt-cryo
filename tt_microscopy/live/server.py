@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
 
+from tt_microscopy.ax import AX_SCHEMA_VERSION, EXIT_OK, build_next_actions, evaluate_qc
 from tt_microscopy.live.dashboard import DASHBOARD_HTML
 from tt_microscopy.live.pipeline import LiveSession
 
@@ -75,11 +76,35 @@ class LiveDashboardServer:
                 if path == "/api/status":
                     self._send_json(session.status_snapshot())
                     return
+                if path == "/api/qc-verdict":
+                    snap = session.status_snapshot()
+                    verdict = evaluate_qc("live", snap, exit_code=EXIT_OK)
+                    actions = build_next_actions("live", snap, exit_code=EXIT_OK)
+                    self._send_json(
+                        {
+                            "ok": verdict["status"] != "fail",
+                            "schema_version": AX_SCHEMA_VERSION,
+                            "command": "live",
+                            "qc_verdict": verdict,
+                            "next_actions": actions,
+                            "stats": snap.get("stats", {}),
+                        }
+                    )
+                    return
                 if path == "/api/movies":
                     self._send_json({"movies": session.store.list_movies(limit=100)})
                     return
                 if path == "/api/classes":
-                    self._send_json(session.class_gallery())
+                    gallery = session.class_gallery()
+                    if "include_images=0" in (parsed.query or ""):
+                        gallery = {
+                            **gallery,
+                            "classes": [
+                                {k: v for k, v in cls.items() if k != "image_data_url"}
+                                for cls in gallery.get("classes", [])
+                            ],
+                        }
+                    self._send_json(gallery)
                     return
                 if path == "/api/events":
                     self.send_response(HTTPStatus.OK)

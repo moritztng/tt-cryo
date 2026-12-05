@@ -924,13 +924,19 @@ def run_cli(args: Any) -> int:
         backend=backend,
         chip=chip,
     )
+    from tt_microscopy.ax import EXIT_OK, emit_output
+
     payload = {"status": "ok", "stage": "pick", **res.to_dict()}
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    else:
-        print(
+    emit_output(
+        "pick",
+        payload,
+        as_json=as_json,
+        text_lines=[
             f"Topaz ({model_name}, {mode}, {backend}): picked {res.total_particles} particles "
             f"across {res.num_micrographs} micrograph(s) in {res.elapsed_s:.2f} s "
             f"({res.num_micrographs / max(res.elapsed_s, 1e-6):.2f} micrographs/s)"
-        )
-    return 0
+        ],
+        exit_code=EXIT_OK,
+        args=args,
+    )
+    return EXIT_OK

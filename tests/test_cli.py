@@ -30,7 +30,7 @@ def test_info_json(capsys):
 
 def test_doctor_json_does_not_crash(capsys):
     rc, data = _run_cli(["doctor", "--json"], capsys)
-    assert rc in (0, 1)
+    assert rc in (0, 3)
     assert data["status"] in ("ok", "warn", "error")
     names = {c["name"] for c in data["checks"]}
     assert {
@@ -53,7 +53,7 @@ def test_doctor_json_does_not_crash(capsys):
 def test_doctor_detects_broken_blush_hook(monkeypatch, capsys):
     monkeypatch.setenv("RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE", "/nonexistent/tt-blush-hook")
     rc, data = _run_cli(["doctor", "--json"], capsys)
-    assert rc in (0, 1)
+    assert rc in (0, 3)
     hook = next(c for c in data["checks"] if c["name"] == "blush_hook")
     assert hook["status"] == "warn"
     assert "fix" in hook
@@ -267,7 +267,7 @@ def test_relion_stage_live_json_and_missing_binary_errors(capsys, tmp_path: Path
         ],
         capsys,
     )
-    assert rc == 1
+    assert rc == 3
     assert data["status"] == "error"
     assert "build-relion" in data["error"]
 
@@ -291,7 +291,7 @@ def test_relion_stage_live_json_and_missing_binary_errors(capsys, tmp_path: Path
         ],
         capsys,
     )
-    assert rc == 1
+    assert rc == 3
     assert data["status"] == "error"
     assert "mpirun" in data["error"]
 
@@ -331,7 +331,7 @@ def test_neural_stage_missing_input_emits_json_error(capsys, tmp_path: Path):
         ],
         capsys,
     )
-    assert rc == 1
+    assert rc == 2
     assert data["status"] == "error"
     assert data["stage"] == "pick"
     assert "No .mrc micrographs found" in data["error"]

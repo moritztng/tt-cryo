@@ -743,12 +743,18 @@ def run_cli(args: Any) -> int:
         backend=backend,
         chip=chip,
     )
+    from tt_microscopy.ax import EXIT_OK, emit_output
+
     payload = {"status": "ok", "stage": "denoise", **res.to_dict()}
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    else:
-        print(
+    emit_output(
+        "denoise",
+        payload,
+        as_json=as_json,
+        text_lines=[
             f"Topaz-Denoise ({model_name}, {backend}): denoised {res.num_micrographs} micrograph(s) "
             f"in {res.elapsed_s:.2f} s ({res.num_micrographs / max(res.elapsed_s, 1e-6):.2f} micrographs/s)"
-        )
-    return 0
+        ],
+        exit_code=EXIT_OK,
+        args=args,
+    )
+    return EXIT_OK

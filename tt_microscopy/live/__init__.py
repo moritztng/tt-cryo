@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from tt_microscopy.ax import EXIT_OK, EXIT_RUNTIME, EXIT_USAGE, emit_output
 from tt_microscopy.live.config import (
     SUPPORTED_MOVIE_EXTENSIONS,
     DeviceScheduler,
@@ -58,12 +59,15 @@ def _http_request(url: str, *, method: str = "GET", payload: dict[str, Any] | No
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _emit(payload: dict[str, Any], as_json: bool, lines: list[str]) -> None:
-    if as_json:
-        print(json.dumps(payload, indent=2, sort_keys=False))
-    else:
-        for line in lines:
-            print(line)
+def _emit(
+    payload: dict[str, Any],
+    as_json: bool,
+    lines: list[str],
+    *,
+    exit_code: int = EXIT_OK,
+    args: Any = None,
+) -> None:
+    emit_output("live", payload, as_json=as_json, text_lines=lines, exit_code=exit_code, args=args)
 
 
 def run_live_cli(args: Any) -> int:
@@ -87,28 +91,28 @@ def run_live_cli(args: Any) -> int:
                 f"  pick round: {snap.get('session', {}).get('pick_round', 1)} "
                 f"(paused={snap.get('session', {}).get('paused', False)})",
             ]
-            _emit(snap, as_json, lines)
-            return 0
+            _emit(snap, as_json, lines, exit_code=EXIT_OK, args=args)
+            return EXIT_OK
         except (urllib.error.URLError, OSError):
             if args.out:
                 json_path = Path(args.out) / "live_state.json"
                 if json_path.is_file():
                     snap = json.loads(json_path.read_text(encoding="utf-8"))
-                    _emit(snap, as_json, [f"Loaded offline snapshot from {json_path}"])
-                    return 0
+                    _emit(snap, as_json, [f"Loaded offline snapshot from {json_path}"], exit_code=EXIT_OK, args=args)
+                    return EXIT_OK
             err = f"No live session reachable at {base_url} (and no live_state.json in --out)."
-            _emit({"status": "error", "error": err}, as_json, [f"error: {err}"])
-            return 1
+            _emit({"status": "error", "error": err}, as_json, [f"error: {err}"], exit_code=EXIT_RUNTIME, args=args)
+            return EXIT_RUNTIME
 
     if action in ("pause", "resume"):
         try:
             res = _http_request(f"{base_url}/api/control", method="POST", payload={"action": action})
-            _emit(res, as_json, [f"tt-microscopy live {action}: ok ({base_url})"])
-            return 0
+            _emit(res, as_json, [f"tt-microscopy live {action}: ok ({base_url})"], exit_code=EXIT_OK, args=args)
+            return EXIT_OK
         except (urllib.error.URLError, OSError) as exc:
             err = f"Failed to reach live session at {base_url}: {exc}"
-            _emit({"status": "error", "error": err}, as_json, [f"error: {err}"])
-            return 1
+            _emit({"status": "error", "error": err}, as_json, [f"error: {err}"], exit_code=EXIT_RUNTIME, args=args)
+            return EXIT_RUNTIME
 
     if action == "export-star":
         try:
@@ -122,13 +126,15 @@ def run_live_cli(args: Any) -> int:
                     f"  particles:   {res['particles_star']} ({res['num_particles']})",
                     f"  classes:     {res['selected_classes_star']} ({res['num_selected_classes']})",
                 ],
+                exit_code=EXIT_OK,
+                args=args,
             )
-            return 0
+            return EXIT_OK
         except (urllib.error.URLError, OSError):
             if not args.out:
                 err = f"Live server unreachable at {base_url}; pass --out DIR to export offline."
-                _emit({"status": "error", "error": err}, as_json, [f"error: {err}"])
-                return 1
+                _emit({"status": "error", "error": err}, as_json, [f"error: {err}"], exit_code=EXIT_RUNTIME, args=args)
+                return EXIT_RUNTIME
             store = LiveStateStore(args.out)
             try:
                 cfg_meta = store.get_meta("config") or {}
@@ -147,14 +153,16 @@ def run_live_cli(args: Any) -> int:
                 {"status": "ok", **res},
                 as_json,
                 [f"Exported RELION STAR files offline to {res['export_dir']}"],
+                exit_code=EXIT_OK,
+                args=args,
             )
-            return 0
+            return EXIT_OK
 
     # action == "start"
     if not args.watch or not args.out:
         err = "--watch and --out are required to start `tt-microscopy live`."
-        _emit({"status": "error", "error": err}, as_json, [f"error: {err}"])
-        return 2
+        _emit({"status": "error", "error": err}, as_json, [f"error: {err}"], exit_code=EXIT_USAGE, args=args)
+        return EXIT_USAGE
 
     devices = parse_devices_arg(args.devices)
     config = LiveConfig(
