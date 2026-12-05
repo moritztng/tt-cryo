@@ -60,14 +60,14 @@ Preview the lane plan before starting with `--dry-run` (or `--dry-run --json`).
 
 ## Live web QC dashboard
 
-The dashboard is served locally via Python's standard library (`http.server`) with zero Node/npm build steps and zero external CDN requests, so it works on isolated microscope networks.
+The dashboard uses a 5-zone dark-room layout served locally via Python's standard library (`http.server`) with zero Node/npm build steps and zero external CDN requests, so it works on isolated microscope networks.
 
-It displays:
-- **Throughput and queues**: rolling `movies/hr`, `particles/hr`, QC pass rate, active picking round, and per-stage queue depths.
-- **Drift and CTF charts**: total motion trend across recent movies, latest frame-by-frame `(dx, dy)` drift trajectory, defocus histogram (um), and CTF fit resolution histogram (A).
-- **2D class gallery**: rendered PNG class averages sorted by `ClassRanker v1.0` score with particle counts, estimated resolution, and green borders on selected classes.
-- **Hardware panel**: per-chip lane assignment, utilization bar, temperature, and live `AICLK` (flagged yellow if a chip drops below 1300 MHz).
-- **Controls**: Pause / Resume, `<100 kDa` Denoise toggle, Run Class2D Now, and Export RELION STAR.
+It provides:
+- **Session status and verdict bar**: live `qc_verdict`, rolling `movies/hr`, `particles/hr`, QC pass rate, active picking round, and per-stage queue depths.
+- **Interactive exposure inspector**: click any micrograph to inspect the aligned image, pick overlays, CTF fit, and drift trajectory, or override accept/reject decisions (`a` / `x` shortcuts).
+- **Live QC threshold filters**: adjust defocus, CTF resolution, astigmatism, motion, and ice cutoffs interactively and see pass/fail counts update immediately.
+- **2D class curation gallery**: rendered PNG class averages sorted by `ClassRanker v1.0` score with particle counts, estimated resolution, and click-to-toggle selection.
+- **Hardware lane panel and controls**: per-chip lane assignment, utilization, temperature, live `AICLK` (flagged if below 1300 MHz), Pause/Resume, `<100 kDa` Denoise toggle, Run Class2D Now, and Export RELION STAR.
 
 ## CLI controls and STAR export
 
@@ -94,8 +94,9 @@ Exported files are written to `<out>/exports/`:
 
 Running sessions expose JSON endpoints on `http://127.0.0.1:<port>`:
 - `GET /api/qc-verdict`: single machine-readable health verdict (`qc_verdict`, `next_actions`, `stats`).
-- `GET /api/status` and `GET /api/movies`: session snapshot, throughput, queues, and per-micrograph QC metrics.
+- `GET /api/status`, `/api/movies`, `/api/exposures`: session snapshot, throughput, queues, and per-micrograph QC metrics (plus `/api/exposures/<id>/image` and `/picks`).
 - `GET /api/classes?include_images=0`: latest 2D class scores without base64 PNG thumbnails.
+- `POST /api/qc-thresholds`, `/api/exposures/<id>/override`, `/api/classes/select`: update live QC cutoffs, override micrograph accept/reject, or toggle 2D class selections.
 - `POST /api/control` and `POST /api/export-star`: pause, resume, trigger Class2D, toggle `<100 kDa` mode, or export STAR files.
 
 ## Key CLI options
