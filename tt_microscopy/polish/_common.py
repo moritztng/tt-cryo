@@ -298,7 +298,7 @@ def quadratic_subpixel_peak_batch(patches: np.ndarray) -> tuple[np.ndarray, np.n
     Zero-shift is at ``(W // 2, W // 2)``.
     Returns ``(dx, dy, peak_val)`` of shape ``(B,)`` in float64.
     """
-    p = np.asarray(patches, dtype=np.float64)
+    p = np.asarray(patches)
     b, h, w = p.shape
     cy, cx = h // 2, w // 2
     flat = p.reshape(b, h * w)
@@ -306,15 +306,17 @@ def quadratic_subpixel_peak_batch(patches: np.ndarray) -> tuple[np.ndarray, np.n
     py = idx // w
     px = idx % w
     bi = np.arange(b)
-    v0 = p[bi, py, px]
+    v0 = p[bi, py, px].astype(np.float64)
 
     py_m = np.clip(py - 1, 0, h - 1)
     py_p = np.clip(py + 1, 0, h - 1)
     px_m = np.clip(px - 1, 0, w - 1)
     px_p = np.clip(px + 1, 0, w - 1)
 
-    vym, vyp = p[bi, py_m, px], p[bi, py_p, px]
-    vxm, vxp = p[bi, py, px_m], p[bi, py, px_p]
+    vym = p[bi, py_m, px].astype(np.float64)
+    vyp = p[bi, py_p, px].astype(np.float64)
+    vxm = p[bi, py, px_m].astype(np.float64)
+    vxp = p[bi, py, px_p].astype(np.float64)
 
     denom_y = vym - 2.0 * v0 + vyp
     denom_x = vxm - 2.0 * v0 + vxp
@@ -351,6 +353,9 @@ class BlackholeFourierEngine:
         self._torch: Any = None
         self._compute_cfg: Any = None
         self._dft_cache: dict[tuple[int, bool], tuple[Any, Any, Any]] = {}
+        self._rfft_row_cache: dict[int, tuple[Any, int]] = {}
+        self._ifft_patch_cache: dict[tuple[int, int], tuple[Any, Any, Any]] = {}
+        self._irfft_half_cache: dict[int, tuple[Any, Any, Any]] = {}
         self.aiclk_samples_mhz: list[int] = []
 
         if device is not None:
@@ -364,7 +369,7 @@ class BlackholeFourierEngine:
                 math_fidelity=ttnn.MathFidelity.HiFi4,
                 math_approx_mode=False,
                 fp32_dest_acc_en=True,
-                packer_l1_acc=False,
+                packer_l1_acc=True,
             )
 
     def record_aiclk(self) -> int | None:
@@ -374,6 +379,11 @@ class BlackholeFourierEngine:
         if clk is not None:
             self.aiclk_samples_mhz.append(clk)
         return clk
+
+    @staticmethod
+    def half_width_pad(n: int) -> int:
+        w_half = n // 2 + 1
+        return ((w_half + 31) // 32) * 32
 
     def _get_dft_1d(self, n: int, inverse: bool) -> tuple[Any, Any, Any]:
         """Cached ``(F_r, F_i, F_ri)`` device tensors for direct 1-stage DFT matmul (N <= 512)."""
@@ -397,6 +407,107 @@ class BlackholeFourierEngine:
         )
         self._dft_cache[key] = (fr, fi, fri)
         return fr, fi, fri
+
+    def _get_rfft_row_1d(self, n: int) -> tuple[Any, int]:
+        """Cached half-spectrum forward row DFT ``(N, 2 * W_pad)`` for real inputs."""
+        cached = self._rfft_row_cache.get(n)
+        if cached is not None:
+            return cached
+        w_half = n // 2 + 1
+        w_pad = self.half_width_pad(n)
+        fr_np, fi_np = _dft_matrix(n, inverse=False)
+        fr_h = np.zeros((n, w_pad), dtype=np.float32)
+        fi_h = np.zeros((n, w_pad), dtype=np.float32)
+        fr_h[:, :w_half] = fr_np[:, :w_half]
+        fi_h[:, :w_half] = fi_np[:, :w_half]
+        ttnn, torch = self._ttnn, self._torch
+        fri_h = ttnn.from_torch(
+            torch.from_numpy(np.ascontiguousarray(np.concatenate([fr_h, fi_h], axis=1))),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        self._rfft_row_cache[n] = (fri_h, w_pad)
+        return fri_h, w_pad
+
+    def _get_ifft_patch_1d(self, n: int, slice_size: int) -> tuple[Any, Any, Any]:
+        """Cached cropped inverse DFT matrices for exact centered ``(slice_size, slice_size)`` patch.
+
+        Input spectrum is Hermitian-weighted half-spectrum of width ``W_pad``.
+        Returns ``(W_vx_ri [W_pad, 2*slice_size], W_uy_r [N, slice_size], W_uy_i [N, slice_size])``.
+        """
+        key = (n, slice_size)
+        cached = self._ifft_patch_cache.get(key)
+        if cached is not None:
+            return cached
+        w_half = n // 2 + 1
+        w_pad = self.half_width_pad(n)
+        s_half = slice_size // 2
+        shifts = (np.arange(-s_half, s_half, dtype=np.float64) % n)[None, :]  # (1, S)
+        v_idx = np.arange(w_half, dtype=np.float64)[:, None]  # (W_h, 1)
+        u_idx = np.arange(n, dtype=np.float64)[:, None]  # (N, 1)
+        inv_n = 1.0 / float(n)
+
+        ang_vx = (2.0 * math.pi * inv_n) * (v_idx @ shifts)
+        w_vx_r = np.zeros((w_pad, slice_size), dtype=np.float32)
+        w_vx_i = np.zeros((w_pad, slice_size), dtype=np.float32)
+        w_vx_r[:w_half, :] = (inv_n * np.cos(ang_vx)).astype(np.float32)
+        w_vx_i[:w_half, :] = (inv_n * np.sin(ang_vx)).astype(np.float32)
+
+        ang_uy = (2.0 * math.pi * inv_n) * (u_idx @ shifts)
+        w_uy_r = (inv_n * np.cos(ang_uy)).astype(np.float32)
+        w_uy_i = (inv_n * np.sin(ang_uy)).astype(np.float32)
+
+        ttnn, torch = self._ttnn, self._torch
+        w_vx_ri_tt = ttnn.from_torch(
+            torch.from_numpy(np.ascontiguousarray(np.concatenate([w_vx_r, w_vx_i], axis=1))),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        w_uy_r_tt = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(w_uy_r)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        w_uy_i_tt = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(w_uy_i)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        self._ifft_patch_cache[key] = (w_vx_ri_tt, w_uy_r_tt, w_uy_i_tt)
+        return w_vx_ri_tt, w_uy_r_tt, w_uy_i_tt
+
+    def _get_irfft_half_1d(self, n: int) -> tuple[Any, Any, Any]:
+        """Cached inverse DFT matrices from un-weighted half-spectrum ``(N, W_pad)`` to real ``(N, N)``."""
+        cached = self._irfft_half_cache.get(n)
+        if cached is not None:
+            return cached
+        w_half = n // 2 + 1
+        w_pad = self.half_width_pad(n)
+        x_idx = np.arange(n, dtype=np.float64)[None, :]
+        v_idx = np.arange(w_half, dtype=np.float64)[:, None]
+        u_idx = np.arange(n, dtype=np.float64)[:, None]
+        inv_n = 1.0 / float(n)
+
+        mult = np.full((w_half, 1), 2.0, dtype=np.float64)
+        mult[0, 0] = 1.0
+        if n % 2 == 0:
+            mult[w_half - 1, 0] = 1.0
+
+        ang_vx = (2.0 * math.pi * inv_n) * (v_idx @ x_idx)
+        w_vx_r = np.zeros((w_pad, n), dtype=np.float32)
+        w_vx_i = np.zeros((w_pad, n), dtype=np.float32)
+        w_vx_r[:w_half, :] = (inv_n * mult * np.cos(ang_vx)).astype(np.float32)
+        w_vx_i[:w_half, :] = (inv_n * mult * np.sin(ang_vx)).astype(np.float32)
+
+        ang_uy = (2.0 * math.pi * inv_n) * (u_idx @ x_idx)
+        w_uy_r = (inv_n * np.cos(ang_uy)).astype(np.float32)
+        w_uy_i = (inv_n * np.sin(ang_uy)).astype(np.float32)
+
+        ttnn, torch = self._ttnn, self._torch
+        w_vx_ri_tt = ttnn.from_torch(
+            torch.from_numpy(np.ascontiguousarray(np.concatenate([w_vx_r, w_vx_i], axis=1))),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        w_uy_r_tt = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(w_uy_r)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        w_uy_i_tt = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(w_uy_i)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        self._irfft_half_cache[n] = (w_vx_ri_tt, w_uy_r_tt, w_uy_i_tt)
+        return w_vx_ri_tt, w_uy_r_tt, w_uy_i_tt
 
     def _fft1d_direct_tt(self, xr: Any, xi: Any | None, rows: int, n: int, inverse: bool) -> tuple[Any, Any]:
         """Direct tile-aligned 1D DFT ``(rows, n)`` -> ``(yr, yi)`` on Blackhole FPU."""
@@ -423,6 +534,117 @@ class BlackholeFourierEngine:
         ttnn.deallocate(xi_fr)
         ttnn.deallocate(xi_fi)
         return yr, yi
+
+    def _rfft2_batched_device(self, xr: Any, b: int, n: int) -> tuple[Any, Any]:
+        """Batched half-spectrum 2D rfft of real ``(B, N, N)`` -> ``(yr_h, yi_h)`` of shape ``(B, N, W_pad)``."""
+        ttnn = self._ttnn
+        fri_h, w_pad = self._get_rfft_row_1d(n)
+        xr_2d = ttnn.reshape(xr, (b * n, n))
+        out0 = ttnn.matmul(xr_2d, fri_h, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        r0_2d = ttnn.slice(out0, [0, 0], [b * n, w_pad])
+        i0_2d = ttnn.slice(out0, [0, w_pad], [b * n, 2 * w_pad])
+        ttnn.deallocate(out0)
+
+        r0_3d = ttnn.reshape(r0_2d, (b, n, w_pad))
+        i0_3d = ttnn.reshape(i0_2d, (b, n, w_pad))
+        r0t = ttnn.reshape(ttnn.permute(r0_3d, (0, 2, 1)), (b * w_pad, n))
+        i0t = ttnn.reshape(ttnn.permute(i0_3d, (0, 2, 1)), (b * w_pad, n))
+        ttnn.deallocate(r0_3d)
+        ttnn.deallocate(i0_3d)
+
+        r1t, i1t = self._fft1d_direct_tt(r0t, i0t, b * w_pad, n, inverse=False)
+        ttnn.deallocate(r0t)
+        ttnn.deallocate(i0t)
+
+        yr = ttnn.permute(ttnn.reshape(r1t, (b, w_pad, n)), (0, 2, 1))
+        yi = ttnn.permute(ttnn.reshape(i1t, (b, w_pad, n)), (0, 2, 1))
+        ttnn.deallocate(r1t)
+        ttnn.deallocate(i1t)
+        return yr, yi
+
+    def _ifft2_half_to_patch_device(
+        self,
+        pr_h: Any,
+        pi_h: Any,
+        b: int,
+        n: int,
+        slice_size: int,
+    ) -> Any:
+        """Exact centered ``(B, slice_size, slice_size)`` real IFFT2 from Hermitian-weighted half-spectrum."""
+        ttnn = self._ttnn
+        w_pad = self.half_width_pad(n)
+        w_vx_ri, w_uy_r, w_uy_i = self._get_ifft_patch_1d(n, slice_size)
+
+        pr_2d = ttnn.reshape(pr_h, (b * n, w_pad))
+        pi_2d = ttnn.reshape(pi_h, (b * n, w_pad))
+        ar = ttnn.matmul(pr_2d, w_vx_ri, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        ai = ttnn.matmul(pi_2d, w_vx_ri, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+
+        tr = ttnn.subtract(
+            ttnn.slice(ar, [0, 0], [b * n, slice_size]),
+            ttnn.slice(ai, [0, slice_size], [b * n, 2 * slice_size]),
+        )
+        ti = ttnn.add(
+            ttnn.slice(ar, [0, slice_size], [b * n, 2 * slice_size]),
+            ttnn.slice(ai, [0, 0], [b * n, slice_size]),
+        )
+        ttnn.deallocate(ar)
+        ttnn.deallocate(ai)
+
+        tr_t = ttnn.reshape(ttnn.permute(ttnn.reshape(tr, (b, n, slice_size)), (0, 2, 1)), (b * slice_size, n))
+        ti_t = ttnn.reshape(ttnn.permute(ttnn.reshape(ti, (b, n, slice_size)), (0, 2, 1)), (b * slice_size, n))
+        ttnn.deallocate(tr)
+        ttnn.deallocate(ti)
+
+        # Real part only: Re((tr + i*ti) * (W_uy_r + i*W_uy_i)) = tr @ W_uy_r - ti @ W_uy_i
+        m_rr = ttnn.matmul(tr_t, w_uy_r, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        m_ii = ttnn.matmul(ti_t, w_uy_i, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        ttnn.deallocate(tr_t)
+        ttnn.deallocate(ti_t)
+        cc_t = ttnn.subtract(m_rr, m_ii)
+        ttnn.deallocate(m_rr)
+        ttnn.deallocate(m_ii)
+        cc = ttnn.permute(ttnn.reshape(cc_t, (b, slice_size, slice_size)), (0, 2, 1))
+        ttnn.deallocate(cc_t)
+        return cc
+
+    def _irfft2_half_device(self, sr_h: Any, si_h: Any, b: int, n: int) -> Any:
+        """Exact real 2D ``irfft2`` from half-spectrum ``(B, N, W_pad)`` -> ``(B, N, N)``."""
+        ttnn = self._ttnn
+        w_pad = self.half_width_pad(n)
+        w_vx_ri, w_uy_r, w_uy_i = self._get_irfft_half_1d(n)
+
+        sr_2d = ttnn.reshape(sr_h, (b * n, w_pad))
+        si_2d = ttnn.reshape(si_h, (b * n, w_pad))
+        ar = ttnn.matmul(sr_2d, w_vx_ri, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        ai = ttnn.matmul(si_2d, w_vx_ri, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+
+        tr = ttnn.subtract(
+            ttnn.slice(ar, [0, 0], [b * n, n]),
+            ttnn.slice(ai, [0, n], [b * n, 2 * n]),
+        )
+        ti = ttnn.add(
+            ttnn.slice(ar, [0, n], [b * n, 2 * n]),
+            ttnn.slice(ai, [0, 0], [b * n, n]),
+        )
+        ttnn.deallocate(ar)
+        ttnn.deallocate(ai)
+
+        tr_t = ttnn.reshape(ttnn.permute(ttnn.reshape(tr, (b, n, n)), (0, 2, 1)), (b * n, n))
+        ti_t = ttnn.reshape(ttnn.permute(ttnn.reshape(ti, (b, n, n)), (0, 2, 1)), (b * n, n))
+        ttnn.deallocate(tr)
+        ttnn.deallocate(ti)
+
+        m_rr = ttnn.matmul(tr_t, w_uy_r, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        m_ii = ttnn.matmul(ti_t, w_uy_i, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        ttnn.deallocate(tr_t)
+        ttnn.deallocate(ti_t)
+        out_t = ttnn.subtract(m_rr, m_ii)
+        ttnn.deallocate(m_rr)
+        ttnn.deallocate(m_ii)
+        out = ttnn.permute(ttnn.reshape(out_t, (b, n, n)), (0, 2, 1))
+        ttnn.deallocate(out_t)
+        return out
 
     def _fft2_batched_device(
         self,
@@ -458,11 +680,11 @@ class BlackholeFourierEngine:
 
     def _chunk_size(self, n: int) -> int:
         if n <= 128:
-            return 128
+            return 160
         if n <= 192:
-            return 64
+            return 96
         if n <= 256:
-            return 64
+            return 80
         return 32
 
     def batched_rfft2(self, images: np.ndarray) -> np.ndarray:
@@ -493,20 +715,15 @@ class BlackholeFourierEngine:
             else:
                 sub_in = np.ascontiguousarray(sub)
             xr = ttnn.from_torch(torch.from_numpy(sub_in), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
-            yr, yi = self._fft2_batched_device(xr, None, chunk, n, inverse=False)
+            yr_h, yi_h = self._rfft2_batched_device(xr, chunk, n)
             ttnn.deallocate(xr)
             self.record_aiclk()
-            # Slice half-spectrum on device before D2H (almost 2x less PCIe traffic)
-            w_pad = ((w_half + 31) // 32) * 32
-            yr_h = ttnn.slice(yr, [0, 0, 0], [chunk, n, w_pad])
-            yi_h = ttnn.slice(yi, [0, 0, 0], [chunk, n, w_pad])
-            ttnn.deallocate(yr)
-            ttnn.deallocate(yi)
             hr = ttnn.to_torch(yr_h).to(torch.float32).numpy()[:cb, :, :w_half]
             hi = ttnn.to_torch(yi_h).to(torch.float32).numpy()[:cb, :, :w_half]
             ttnn.deallocate(yr_h)
             ttnn.deallocate(yi_h)
-            out[i0 : i0 + cb] = hr + 1j * hi
+            out[i0 : i0 + cb].real = hr
+            out[i0 : i0 + cb].imag = hi
         return out
 
     def batched_xcorr_patches(
@@ -544,40 +761,48 @@ class BlackholeFourierEngine:
 
         ttnn, torch = self._ttnn, self._torch
         chunk = self._chunk_size(n)
-        # Tile-aligned slice size (64x64)
         slice_size = max(64, ((patch_size + 31) // 32) * 32)
-        s_half = slice_size // 2
-        out = np.empty((b, patch_size, patch_size), dtype=np.float32)
+        w_half = n // 2 + 1
+        w_pad = self.half_width_pad(n)
 
+        # Undo checkerboard from ref_specs_full and apply Hermitian multiplicity on half-spectrum
+        idx_y = np.arange(n)[:, None]
+        idx_x = np.arange(w_half)[None, :]
+        checker_h = (((idx_y + idx_x) % 2) * (-2.0) + 1.0).astype(np.float32)
+        mult_h = np.full((1, w_half), 2.0, dtype=np.float32)
+        mult_h[0, 0] = 1.0
+        if n % 2 == 0:
+            mult_h[0, w_half - 1] = 1.0
+        scale_h = checker_h * mult_h
+
+        out = np.empty((b, patch_size, patch_size), dtype=np.float32)
         for i0 in range(0, b, chunk):
             cb = min(chunk, b - i0)
             sub = arr[i0 : i0 + cb]
-            buf = np.zeros((chunk, n, n), dtype=np.float32)
-            buf[:cb, :h, :w] = sub
-
-            if ref_specs_full.shape[0] == 1:
-                ref_sub = np.broadcast_to(ref_specs_full, (chunk, n, n))
+            if cb == chunk and h == n and w == n:
+                buf = np.ascontiguousarray(sub, dtype=np.float32)
             else:
-                ref_sub = np.zeros((chunk, n, n), dtype=np.complex64)
-                ref_sub[:cb] = ref_specs_full[i0 : i0 + cb]
+                buf = np.zeros((chunk, n, n), dtype=np.float32)
+                buf[:cb, :h, :w] = sub
+
+            ref_r = np.zeros((chunk, n, w_pad), dtype=np.float32)
+            ref_i = np.zeros((chunk, n, w_pad), dtype=np.float32)
+            if ref_specs_full.shape[0] == 1:
+                rh = ref_specs_full[0, :, :w_half]
+                ref_r[:, :, :w_half] = rh.real * scale_h
+                ref_i[:, :, :w_half] = rh.imag * scale_h
+            else:
+                rh = ref_specs_full[i0 : i0 + cb, :, :w_half]
+                ref_r[:cb, :, :w_half] = rh.real * scale_h[None, :, :]
+                ref_i[:cb, :, :w_half] = rh.imag * scale_h[None, :, :]
 
             xr = ttnn.from_torch(torch.from_numpy(buf), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
-            fr, fi = self._fft2_batched_device(xr, None, chunk, n, inverse=False)
+            fr, fi = self._rfft2_batched_device(xr, chunk, n)
             ttnn.deallocate(xr)
 
-            rr = ttnn.from_torch(
-                torch.from_numpy(np.ascontiguousarray(ref_sub.real, dtype=np.float32)),
-                dtype=ttnn.float32,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.device,
-            )
-            ri = ttnn.from_torch(
-                torch.from_numpy(np.ascontiguousarray(ref_sub.imag, dtype=np.float32)),
-                dtype=ttnn.float32,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.device,
-            )
-            # (fr + i*fi) * (rr + i*ri) where ref_sub already stores conj(R) * weight * checkerboard
+            rr = ttnn.from_torch(torch.from_numpy(ref_r), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+            ri = ttnn.from_torch(torch.from_numpy(ref_i), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+
             pr = ttnn.subtract(ttnn.multiply(fr, rr), ttnn.multiply(fi, ri))
             pi = ttnn.add(ttnn.multiply(fr, ri), ttnn.multiply(fi, rr))
             ttnn.deallocate(fr)
@@ -585,17 +810,13 @@ class BlackholeFourierEngine:
             ttnn.deallocate(rr)
             ttnn.deallocate(ri)
 
-            cc_r, cc_i = self._fft2_batched_device(pr, pi, chunk, n, inverse=True)
+            cc_patch = self._ifft2_half_to_patch_device(pr, pi, chunk, n, slice_size)
             ttnn.deallocate(pr)
             ttnn.deallocate(pi)
-            ttnn.deallocate(cc_i)
             self.record_aiclk()
 
-            # Slice ONLY central tile-aligned window on device before D2H
-            sl = ttnn.slice(cc_r, [0, half - s_half, half - s_half], [chunk, half + s_half, half + s_half])
-            ttnn.deallocate(cc_r)
-            host_patch = ttnn.to_torch(sl).to(torch.float32).numpy()[:cb]
-            ttnn.deallocate(sl)
+            host_patch = ttnn.to_torch(cc_patch).to(torch.float32).numpy()[:cb]
+            ttnn.deallocate(cc_patch)
 
             if slice_size != patch_size:
                 off = (slice_size - patch_size) // 2
@@ -603,6 +824,320 @@ class BlackholeFourierEngine:
             out[i0 : i0 + cb] = host_patch
 
         return out
+
+    def prepare_ref_specs_half_for_xcorr(
+        self,
+        refs_real: np.ndarray,
+        *,
+        bfactor: float = 0.0,
+        highpass_px: float = 2.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Build Hermitian-weighted half-spectrum ``(P, N, W_pad)`` reference spectra for xcorr.
+
+        Returns ``(ref_xcorr_r, ref_xcorr_i, ref_rfft)`` where ``ref_rfft`` is the unweighted
+        ``(P, N, N//2+1)`` complex64 half-spectrum (reused in B-factor estimation).
+        """
+        arr = np.asarray(refs_real, dtype=np.float32)
+        p, h, w = arr.shape
+        n = padded_fft_box(max(h, w))
+        w_half = n // 2 + 1
+        w_pad = self.half_width_pad(n)
+
+        if h != n or w != n:
+            padded = np.zeros((p, n, n), dtype=np.float32)
+            padded[:, :h, :w] = arr
+            f_ref_h = np.fft.rfft2(padded.astype(np.float64), axes=(-2, -1))
+        elif self.device is not None:
+            f_ref_h = self.batched_rfft2(arr)
+        else:
+            f_ref_h = np.fft.rfft2(arr.astype(np.float64), axes=(-2, -1))
+
+        fy = np.fft.fftfreq(n)[:, None]
+        fx = np.fft.rfftfreq(n)[None, :]
+        k2 = fx * fx + fy * fy
+        weight = np.ones((n, w_half), dtype=np.float64)
+        weight[0, 0] = 0.0
+        if highpass_px > 0.0:
+            k_min = float(highpass_px) / float(n)
+            weight[k2 < k_min * k_min] = 0.0
+        if bfactor > 0.0:
+            weight *= np.exp(-0.25 * float(bfactor) * k2)
+        mult = np.full((1, w_half), 2.0, dtype=np.float64)
+        mult[0, 0] = 1.0
+        if n % 2 == 0:
+            mult[0, w_half - 1] = 1.0
+        wm = (weight * mult).astype(np.float32)
+
+        ref_r = np.zeros((p, n, w_pad), dtype=np.float32)
+        ref_i = np.zeros((p, n, w_pad), dtype=np.float32)
+        ref_r[:, :, :w_half] = f_ref_h.real.astype(np.float32, copy=False) * wm[None, :, :]
+        ref_i[:, :, :w_half] = (-f_ref_h.imag.astype(np.float32, copy=False)) * wm[None, :, :]
+        return ref_r, ref_i, f_ref_h.astype(np.complex64, copy=False)
+
+    def polish_xcorr_resident_tt(
+        self,
+        frames: np.ndarray,
+        refs_real: np.ndarray,
+        *,
+        bfactor: float = 0.0,
+        highpass_px: float = 2.0,
+        patch_size: int = 64,
+        keep_resident: bool = True,
+    ) -> tuple[np.ndarray, list[tuple[int, int, Any, Any]], np.ndarray]:
+        """Single-pass Blackhole xcorr that uploads each particle ref ONCE and caches frame half-spectra in DRAM.
+
+        Returns ``(cc_patches [P, F, patch, patch], resident_chunks, ref_rfft [P, N, W_h])``.
+        Caller MUST deallocate tensors in ``resident_chunks`` (or pass them to ``polish_reextract_resident_tt``).
+        """
+        ttnn, torch = self._ttnn, self._torch
+        arr = np.asarray(frames, dtype=np.float32)
+        n_part, n_frames, h, w = arr.shape
+        n = padded_fft_box(max(h, w))
+        w_pad = self.half_width_pad(n)
+        slice_size = max(64, ((patch_size + 31) // 32) * 32)
+
+        ref_r_all, ref_i_all, ref_rfft = self.prepare_ref_specs_half_for_xcorr(
+            refs_real,
+            bfactor=bfactor,
+            highpass_px=highpass_px,
+        )
+
+        # Particle chunk size chosen so b = p_chunk * n_frames saturates Tensix cores cleanly
+        if n <= 128:
+            p_chunk = max(1, min(n_part, 4))
+        elif n <= 256:
+            p_chunk = max(1, min(n_part, 2))
+        else:
+            p_chunk = 1
+
+        # Keep frame half-spectra resident in Blackhole DRAM if <= 4 GB and box is unpadded
+        est_bytes = n_part * n_frames * n * w_pad * 8
+        can_keep = bool(keep_resident and h == n and w == n and est_bytes <= 4 * 1024 * 1024 * 1024)
+
+        cc_patches = np.empty((n_part, n_frames, patch_size, patch_size), dtype=np.float32)
+        resident_chunks: list[tuple[int, int, Any, Any]] = []
+
+        try:
+            for p0 in range(0, n_part, p_chunk):
+                p1 = min(n_part, p0 + p_chunk)
+                cp = p1 - p0
+                # Use fixed p_chunk batch so ttnn hits program cache on every chunk (including tail)
+                b_fixed = p_chunk * n_frames
+                if cp == p_chunk and h == n and w == n:
+                    buf = np.ascontiguousarray(arr[p0:p1].reshape(b_fixed, n, n))
+                    rr_np = np.ascontiguousarray(ref_r_all[p0:p1, None, :, :])
+                    ri_np = np.ascontiguousarray(ref_i_all[p0:p1, None, :, :])
+                else:
+                    buf = np.zeros((b_fixed, n, n), dtype=np.float32)
+                    buf[: cp * n_frames, :h, :w] = arr[p0:p1].reshape(cp * n_frames, h, w)
+                    rr_np = np.zeros((p_chunk, 1, n, w_pad), dtype=np.float32)
+                    ri_np = np.zeros((p_chunk, 1, n, w_pad), dtype=np.float32)
+                    rr_np[:cp, 0] = ref_r_all[p0:p1]
+                    ri_np[:cp, 0] = ref_i_all[p0:p1]
+
+                xr = ttnn.from_torch(torch.from_numpy(buf), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+                fr_3d, fi_3d = self._rfft2_batched_device(xr, b_fixed, n)
+                ttnn.deallocate(xr)
+
+                fr_4d = ttnn.reshape(fr_3d, (p_chunk, n_frames, n, w_pad))
+                fi_4d = ttnn.reshape(fi_3d, (p_chunk, n_frames, n, w_pad))
+
+                # Upload ref_specs ONCE per particle chunk (40x less PCIe than repeating per frame)
+                rr_4d = ttnn.from_torch(torch.from_numpy(rr_np), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+                ri_4d = ttnn.from_torch(torch.from_numpy(ri_np), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+
+                pr_4d = ttnn.subtract(ttnn.multiply(fr_4d, rr_4d), ttnn.multiply(fi_4d, ri_4d))
+                pi_4d = ttnn.add(ttnn.multiply(fr_4d, ri_4d), ttnn.multiply(fi_4d, rr_4d))
+                ttnn.deallocate(rr_4d)
+                ttnn.deallocate(ri_4d)
+
+                if can_keep:
+                    resident_chunks.append((p0, p1, fr_4d, fi_4d))
+                else:
+                    ttnn.deallocate(fr_4d)
+                    ttnn.deallocate(fi_4d)
+
+                cc_patch = self._ifft2_half_to_patch_device(pr_4d, pi_4d, b_fixed, n, slice_size)
+                ttnn.deallocate(pr_4d)
+                ttnn.deallocate(pi_4d)
+                self.record_aiclk()
+
+                host_patch = ttnn.to_torch(cc_patch).to(torch.float32).numpy()[: cp * n_frames]
+                ttnn.deallocate(cc_patch)
+                if slice_size != patch_size:
+                    off = (slice_size - patch_size) // 2
+                    host_patch = host_patch[:, off : off + patch_size, off : off + patch_size]
+                cc_patches[p0:p1] = host_patch.reshape(cp, n_frames, patch_size, patch_size)
+        except Exception:
+            for _, _, fr_t, fi_t in resident_chunks:
+                ttnn.deallocate(fr_t)
+                ttnn.deallocate(fi_t)
+            raise
+
+        return cc_patches, resident_chunks, ref_rfft
+
+    def polish_reextract_resident_tt(
+        self,
+        resident_chunks: list[tuple[int, int, Any, Any]],
+        ref_rfft: np.ndarray,
+        trajectories_px: np.ndarray,
+        dose_weights: np.ndarray,
+        k2: np.ndarray,
+        *,
+        dose_per_frame: float = 1.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """On-device separable phase-shift, dose-weighted sum, B-factor reduction, and irfft2."""
+        ttnn, torch = self._ttnn, self._torch
+        n_part, n_frames, _ = trajectories_px.shape
+        n = ref_rfft.shape[1]
+        w_half = n // 2 + 1
+        w_pad = self.half_width_pad(n)
+
+        ky_1d = (2.0 * math.pi * np.fft.fftfreq(n)).astype(np.float32)
+        kx_1d = np.zeros(w_pad, dtype=np.float32)
+        kx_1d[:w_half] = (2.0 * math.pi * np.fft.rfftfreq(n)).astype(np.float32)
+
+        dw_pad = np.zeros((1, n_frames, n, w_pad), dtype=np.float32)
+        dw_pad[0, :, :, :w_half] = dose_weights.astype(np.float32, copy=False)
+        dw_tt = ttnn.from_torch(torch.from_numpy(dw_pad), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+
+        polished = np.empty((n_part, n, n), dtype=np.float32)
+        num_acc: Any = None
+        pow_acc: Any = None
+
+        try:
+            for p0, p1, fr_4d, fi_4d in resident_chunks:
+                cp = p1 - p0
+                p_chunk = int(fr_4d.shape[0])
+                try:
+                    dx = np.zeros((p_chunk, n_frames, 1), dtype=np.float32)
+                    dy = np.zeros((p_chunk, n_frames, 1), dtype=np.float32)
+                    dx[:cp, :, 0] = trajectories_px[p0:p1, :, 0].astype(np.float32)
+                    dy[:cp, :, 0] = trajectories_px[p0:p1, :, 1].astype(np.float32)
+
+                    ang_y = dy * ky_1d[None, None, :]  # (p_chunk, F, N)
+                    ang_x = dx * kx_1d[None, None, :]  # (p_chunk, F, W_pad)
+                    py_r = ttnn.from_torch(
+                        torch.from_numpy(np.ascontiguousarray(np.cos(ang_y)[:, :, :, None])),
+                        dtype=ttnn.float32,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.device,
+                    )
+                    py_i = ttnn.from_torch(
+                        torch.from_numpy(np.ascontiguousarray(np.sin(ang_y)[:, :, :, None])),
+                        dtype=ttnn.float32,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.device,
+                    )
+                    px_r = ttnn.from_torch(
+                        torch.from_numpy(np.ascontiguousarray(np.cos(ang_x)[:, :, None, :])),
+                        dtype=ttnn.float32,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.device,
+                    )
+                    px_i = ttnn.from_torch(
+                        torch.from_numpy(np.ascontiguousarray(np.sin(ang_x)[:, :, None, :])),
+                        dtype=ttnn.float32,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.device,
+                    )
+
+                    # Apply separable phase shift: aligned = frame_fft * py * px
+                    tr = ttnn.subtract(ttnn.multiply(fr_4d, py_r), ttnn.multiply(fi_4d, py_i))
+                    ti = ttnn.add(ttnn.multiply(fr_4d, py_i), ttnn.multiply(fi_4d, py_r))
+                    ttnn.deallocate(py_r)
+                    ttnn.deallocate(py_i)
+
+                    al_r = ttnn.subtract(ttnn.multiply(tr, px_r), ttnn.multiply(ti, px_i))
+                    al_i = ttnn.add(ttnn.multiply(tr, px_i), ttnn.multiply(ti, px_r))
+                    ttnn.deallocate(tr)
+                    ttnn.deallocate(ti)
+                    ttnn.deallocate(px_r)
+                    ttnn.deallocate(px_i)
+
+                    # Dose-weighted sum over frames (dim=1) -> (p_chunk, N, W_pad)
+                    sum_r = ttnn.sum(ttnn.multiply(al_r, dw_tt), dim=1)
+                    sum_i = ttnn.sum(ttnn.multiply(al_i, dw_tt), dim=1)
+
+                    # B-factor numerator & power reduction across particles (dim=0) -> (F, N, W_pad)
+                    ref_r_np = np.zeros((p_chunk, 1, n, w_pad), dtype=np.float32)
+                    ref_i_np = np.zeros((p_chunk, 1, n, w_pad), dtype=np.float32)
+                    ref_r_np[:cp, 0, :, :w_half] = ref_rfft[p0:p1].real
+                    ref_i_np[:cp, 0, :, :w_half] = ref_rfft[p0:p1].imag
+                    ref_r_4d = ttnn.from_torch(torch.from_numpy(ref_r_np), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+                    ref_i_4d = ttnn.from_torch(torch.from_numpy(ref_i_np), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+
+                    # Re(aligned * conj(ref)) = al_r * ref_r + al_i * ref_i
+                    num_c = ttnn.sum(ttnn.add(ttnn.multiply(al_r, ref_r_4d), ttnn.multiply(al_i, ref_i_4d)), dim=0)
+                    pow_c = ttnn.sum(ttnn.add(ttnn.multiply(al_r, al_r), ttnn.multiply(al_i, al_i)), dim=0)
+                    ttnn.deallocate(ref_r_4d)
+                    ttnn.deallocate(ref_i_4d)
+                    ttnn.deallocate(al_r)
+                    ttnn.deallocate(al_i)
+
+                    if num_acc is None:
+                        num_acc = num_c
+                        pow_acc = pow_c
+                    else:
+                        new_num = ttnn.add(num_acc, num_c)
+                        new_pow = ttnn.add(pow_acc, pow_c)
+                        ttnn.deallocate(num_acc)
+                        ttnn.deallocate(pow_acc)
+                        ttnn.deallocate(num_c)
+                        ttnn.deallocate(pow_c)
+                        num_acc = new_num
+                        pow_acc = new_pow
+
+                    # On-device irfft2 -> (p_chunk, N, N)
+                    pol_tt = self._irfft2_half_device(sum_r, sum_i, p_chunk, n)
+                    ttnn.deallocate(sum_r)
+                    ttnn.deallocate(sum_i)
+                    self.record_aiclk()
+
+                    polished[p0:p1] = ttnn.to_torch(pol_tt).to(torch.float32).numpy()[:cp]
+                    ttnn.deallocate(pol_tt)
+                finally:
+                    ttnn.deallocate(fr_4d)
+                    ttnn.deallocate(fi_4d)
+
+            num_host = ttnn.to_torch(num_acc).to(torch.float32).numpy()[:, :, :w_half].astype(np.float64)
+            pow_host = ttnn.to_torch(pow_acc).to(torch.float32).numpy()[:, :, :w_half].astype(np.float64)
+        finally:
+            ttnn.deallocate(dw_tt)
+            if num_acc is not None:
+                ttnn.deallocate(num_acc)
+            if pow_acc is not None:
+                ttnn.deallocate(pow_acc)
+
+        # Compute empirical B-factors from the reduced (F, N, W_h) spectra
+        k_max = float(np.sqrt(np.max(k2)))
+        n_shells = min(12, max(4, n // 16))
+        edges = np.linspace(0.05 * k_max, 0.85 * k_max, n_shells + 1)
+        k_mag = np.sqrt(k2)
+        shell_k2 = 0.5 * (edges[:-1] ** 2 + edges[1:] ** 2)
+        shell_masks = [(k_mag >= edges[s]) & (k_mag < edges[s + 1]) for s in range(n_shells)]
+
+        ref_pow = np.sum(ref_rfft.real.astype(np.float64) ** 2 + ref_rfft.imag.astype(np.float64) ** 2, axis=0)
+        cc2d = num_host / np.sqrt(np.maximum(pow_host * ref_pow[None, :, :], 1e-24))
+        shell_corr = np.zeros((n_frames, n_shells), dtype=np.float64)
+        for s, sm in enumerate(shell_masks):
+            if np.any(sm):
+                shell_corr[:, s] = np.mean(cc2d[:, sm], axis=1)
+
+        bfactors = np.zeros(n_frames, dtype=np.float64)
+        base_corr = np.maximum(shell_corr[0], 1e-4)
+        for f in range(n_frames):
+            valid = (shell_corr[f] > 1e-3) & (base_corr > 1e-3)
+            if np.count_nonzero(valid) >= 3:
+                y = np.log(shell_corr[f, valid] / base_corr[valid])
+                x = -0.25 * shell_k2[valid]
+                a_mat = np.vstack([x, np.ones_like(x)]).T
+                sol, _, _, _ = np.linalg.lstsq(a_mat, y, rcond=None)
+                bfactors[f] = float(np.clip(sol[0], -200.0, 0.0))
+            else:
+                bfactors[f] = -4.0 * float(f) * float(dose_per_frame)
+
+        return polished, bfactors
 
     def prepare_ref_specs_for_xcorr(
         self,

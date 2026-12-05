@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 from scipy.ndimage import map_coordinates
-from scipy.optimize import minimize
+from scipy.optimize import Bounds, minimize
 
 from ..io.mrc import read_mrc, write_mrc
 from ..io.star import StarBlock, read_star, write_star
@@ -158,20 +158,26 @@ def _spatial_precision_matrix(coords_angst: np.ndarray, s_div: float) -> np.ndar
 
 def _normalize_cc_patches(patches: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Normalize CC patches by peripheral noise std so data likelihood has unit noise variance."""
-    p = np.asarray(patches, dtype=np.float64)
+    p = np.asarray(patches, dtype=np.float32)
     n_part, n_frames, h, w = p.shape
     cy, cx = h // 2, w // 2
     yy, xx = np.ogrid[:h, :w]
     bg_mask = ((yy - cy) ** 2 + (xx - cx) ** 2) > 64
+    p_flat = p.reshape(n_part * n_frames, h * w)
     if np.any(bg_mask):
-        bg = p[:, :, bg_mask]
-        noise_std = np.std(bg, axis=-1)
+        mask_f = bg_mask.ravel().astype(np.float32)
+        inv_n = np.float32(1.0 / float(np.sum(mask_f)))
+        mean_bg = (p_flat @ mask_f) * inv_n
+        mean_sq = (np.square(p_flat) @ mask_f) * inv_n
+        var_bg = np.maximum(mean_sq - mean_bg * mean_bg, 0.0)
+        noise_std = np.sqrt(var_bg).reshape(n_part, n_frames)
     else:
-        noise_std = np.std(p.reshape(n_part, n_frames, -1), axis=-1)
-    median_std = float(np.median(noise_std[noise_std > 0])) if np.any(noise_std > 0) else 1.0
-    scale = np.maximum(noise_std, 0.1 * median_std)
+        noise_std = np.std(p_flat, axis=-1).reshape(n_part, n_frames)
+    pos = noise_std[noise_std > 0]
+    median_std = float(np.median(pos)) if pos.size else 1.0
+    scale = np.maximum(noise_std, np.float32(0.1 * median_std)).astype(np.float32, copy=False)
     normed = p / scale[:, :, None, None]
-    return normed, scale
+    return normed, scale.astype(np.float64)
 
 
 def _gp_smooth_initial(
@@ -187,16 +193,14 @@ def _gp_smooth_initial(
     n_part, n_frames, _ = raw_xy.shape
     eigvals, eigvecs = np.linalg.eigh(k_inv)
     w_mean = float(np.clip(np.median(data_weight), 1e-2, 1e4))
-    out = np.empty_like(raw_xy)
     eye_f = np.eye(n_frames, dtype=np.float64)
-    for axis in range(2):
-        rhs_mode = eigvecs.T @ raw_xy[:, :, axis]
-        sol_mode = np.empty_like(rhs_mode)
-        for i in range(n_part):
-            mat = w_mean * eye_f + (lam_vel * max(eigvals[i], 0.0)) * g_vel + lam_acc * g_acc
-            sol_mode[i] = np.linalg.solve(mat, w_mean * rhs_mode[i])
-        out[:, :, axis] = eigvecs @ sol_mode
-    return out
+    # Build all P (F, F) system matrices at once and solve both x and y axes in one batched call
+    e_pos = np.maximum(eigvals, 0.0)
+    base = w_mean * eye_f + lam_acc * g_acc
+    mats = base[None, :, :] + (lam_vel * e_pos)[:, None, None] * g_vel[None, :, :]  # (P, F, F)
+    rhs = np.einsum("ij,jfk->ifk", eigvecs.T, raw_xy) * w_mean  # (P, F, 2)
+    sol = np.linalg.solve(mats, rhs)  # (P, F, 2)
+    return np.einsum("ij,jfk->ifk", eigvecs, sol)
 
 
 def estimate_trajectories_gp(
@@ -217,7 +221,7 @@ def estimate_trajectories_gp(
     divergence length scale ``s_div``, acceleration sigma ``s_acc``) with direct L-BFGS-B
     optimization over the interpolated 2D cross-correlation surfaces.
     """
-    patches = np.asarray(cc_patches, dtype=np.float64)
+    patches = np.asarray(cc_patches, dtype=np.float32)
     n_part, n_frames, h, w = patches.shape
     cy, cx = h // 2, w // 2
 
@@ -236,7 +240,6 @@ def estimate_trajectories_gp(
 
     k_inv = _spatial_precision_matrix(coords_angst, s_div)
     g_vel, g_acc = _build_temporal_operators(n_frames)
-    grad_y, grad_x = np.gradient(normed, axis=(-2, -1))
 
     snr_scale = float(np.clip(np.median(peak_snr), 1.0, 100.0))
     init_xy = _gp_smooth_initial(
@@ -253,37 +256,48 @@ def estimate_trajectories_gp(
     med_init = np.broadcast_to(med_frame_xy, (n_part, n_frames, 2)).copy()
 
     lim = min(float(max_shift_px), float(min(cx, cy) - 2))
-    flat_patches = normed.reshape(n_part * n_frames, h, w)
-    flat_gx = grad_x.reshape(n_part * n_frames, h, w)
-    flat_gy = grad_y.reshape(n_part * n_frames, h, w)
-    pf_idx = np.arange(n_part * n_frames, dtype=np.intp)
-
-    def _bilinear_sample(grid: np.ndarray, xf: np.ndarray, yf: np.ndarray) -> np.ndarray:
-        x0 = np.clip(np.floor(xf).astype(np.intp), 0, w - 2)
-        y0 = np.clip(np.floor(yf).astype(np.intp), 0, h - 2)
-        wx = xf - x0
-        wy = yf - y0
-        v00 = grid[pf_idx, y0, x0]
-        v01 = grid[pf_idx, y0, x0 + 1]
-        v10 = grid[pf_idx, y0 + 1, x0]
-        v11 = grid[pf_idx, y0 + 1, x0 + 1]
-        return (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01) + wy * ((1.0 - wx) * v10 + wx * v11)
-
-    def _eval_cc_and_grad(xy: np.ndarray) -> tuple[float, np.ndarray]:
-        xf = np.clip(xy[:, :, 0].ravel() + cx, 0.0, float(w - 1) - 1e-6)
-        yf = np.clip(xy[:, :, 1].ravel() + cy, 0.0, float(h - 1) - 1e-6)
-        vals = _bilinear_sample(flat_patches, xf, yf)
-        gx_v = _bilinear_sample(flat_gx, xf, yf)
-        gy_v = _bilinear_sample(flat_gy, xf, yf)
-        g_out = np.stack([-gx_v, -gy_v], axis=-1).reshape(n_part, n_frames, 2)
-        return -float(np.sum(vals)), g_out
+    flat_1d = np.ascontiguousarray(normed.ravel(), dtype=np.float32)
+    hw = h * w
+    pf_offset = np.arange(n_part * n_frames, dtype=np.intp) * hw
+    grad_buf = np.empty((n_part, n_frames, 2), dtype=np.float64)
 
     def _objective_and_grad(vec: np.ndarray) -> tuple[float, np.ndarray]:
         xy = vec.reshape(n_part, n_frames, 2)
-        data_loss, data_grad = _eval_cc_and_grad(xy)
+        xf = np.clip(xy[:, :, 0].ravel() + cx, 1.0, float(w - 2) - 1e-6)
+        yf = np.clip(xy[:, :, 1].ravel() + cy, 1.0, float(h - 2) - 1e-6)
+        x0 = np.clip(np.floor(xf).astype(np.intp), 1, w - 3)
+        y0 = np.clip(np.floor(yf).astype(np.intp), 1, h - 3)
+        wx = xf - x0
+        wy = yf - y0
+        base = pf_offset + y0 * w + x0
+        v00 = flat_1d[base].astype(np.float64)
+        v01 = flat_1d[base + 1].astype(np.float64)
+        v10 = flat_1d[base + w].astype(np.float64)
+        v11 = flat_1d[base + w + 1].astype(np.float64)
+
+        omx = 1.0 - wx
+        omy = 1.0 - wy
+        vals = omy * (omx * v00 + wx * v01) + wy * (omx * v10 + wx * v11)
+
+        # On-the-fly central-difference gradient at the 4 bilinear corners (exact match to np.gradient)
+        gx00 = 0.5 * (v01 - flat_1d[base - 1].astype(np.float64))
+        gx01 = 0.5 * (flat_1d[base + 2].astype(np.float64) - v00)
+        gx10 = 0.5 * (v11 - flat_1d[base + w - 1].astype(np.float64))
+        gx11 = 0.5 * (flat_1d[base + w + 2].astype(np.float64) - v10)
+        dv_dx = omy * (omx * gx00 + wx * gx01) + wy * (omx * gx10 + wx * gx11)
+
+        gy00 = 0.5 * (v10 - flat_1d[base - w].astype(np.float64))
+        gy01 = 0.5 * (v11 - flat_1d[base - w + 1].astype(np.float64))
+        gy10 = 0.5 * (flat_1d[base + 2 * w].astype(np.float64) - v00)
+        gy11 = 0.5 * (flat_1d[base + 2 * w + 1].astype(np.float64) - v01)
+        dv_dy = omy * (omx * gy00 + wx * gy01) + wy * (omx * gy10 + wx * gy11)
+
+        data_loss = -float(np.sum(vals))
+
+        grad_buf[:, :, 0] = -dv_dx.reshape(n_part, n_frames)
+        grad_buf[:, :, 1] = -dv_dy.reshape(n_part, n_frames)
 
         prior_loss = 0.0
-        prior_grad = np.zeros_like(xy)
         for axis in range(2):
             m = xy[:, :, axis]
             mg_vel = m @ g_vel
@@ -291,21 +305,20 @@ def estimate_trajectories_gp(
             mg_acc = m @ g_acc
             prior_loss += 0.5 * lam_vel * float(np.sum(m * k_mg_vel))
             prior_loss += 0.5 * lam_acc * float(np.sum(m * mg_acc))
-            prior_grad[:, :, axis] = lam_vel * k_mg_vel + lam_acc * mg_acc
+            grad_buf[:, :, axis] += lam_vel * k_mg_vel + lam_acc * mg_acc
 
-        return data_loss + prior_loss, (data_grad + prior_grad).ravel()
+        return data_loss + prior_loss, grad_buf.ravel().copy()
 
     loss_a, _ = _objective_and_grad(init_xy.ravel())
     loss_b, _ = _objective_and_grad(med_init.ravel())
     x0 = init_xy.ravel() if loss_a <= loss_b else med_init.ravel()
 
-    bounds = [(-lim, lim)] * x0.size
     res = minimize(
         _objective_and_grad,
         x0,
         method="L-BFGS-B",
         jac=True,
-        bounds=bounds,
+        bounds=Bounds(-lim, lim),
         options={"maxiter": int(max_lbfgs_iter), "ftol": 1e-9, "gtol": 1e-6},
     )
     return res.x.reshape(n_part, n_frames, 2)
@@ -451,55 +464,88 @@ def polish_particles_from_arrays(
 
         # 1. Batched per-particle, per-frame 2D Fourier cross-correlation on Blackhole
         t_xc0 = time.perf_counter()
-        ref_specs = engine.prepare_ref_specs_for_xcorr(
-            refs,
-            bfactor=cfg.bfactor_xcorr,
-            highpass_px=cfg.highpass_px,
-        )
-        ref_rep = np.repeat(ref_specs, n_frames, axis=0)
-        flat_frames = np.ascontiguousarray(frames.reshape(n_part * n_frames, h, w))
-        flat_patches = engine.batched_xcorr_patches(flat_frames, ref_rep, patch_size=cfg.patch_size)
-        cc_patches = flat_patches.reshape(n_part, n_frames, cfg.patch_size, cfg.patch_size)
+        resident_chunks: list[tuple[int, int, Any, Any]] = []
+        ref_rfft_cached: np.ndarray | None = None
+        if engine.device is not None:
+            cc_patches, resident_chunks, ref_rfft_cached = engine.polish_xcorr_resident_tt(
+                frames,
+                refs,
+                bfactor=cfg.bfactor_xcorr,
+                highpass_px=cfg.highpass_px,
+                patch_size=cfg.patch_size,
+                keep_resident=True,
+            )
+        else:
+            ref_specs = engine.prepare_ref_specs_for_xcorr(
+                refs,
+                bfactor=cfg.bfactor_xcorr,
+                highpass_px=cfg.highpass_px,
+            )
+            ref_rep = np.repeat(ref_specs, n_frames, axis=0)
+            flat_frames = np.ascontiguousarray(frames.reshape(n_part * n_frames, h, w))
+            flat_patches = engine.batched_xcorr_patches(flat_frames, ref_rep, patch_size=cfg.patch_size)
+            cc_patches = flat_patches.reshape(n_part, n_frames, cfg.patch_size, cfg.patch_size)
         xcorr_s = time.perf_counter() - t_xc0
 
-        # 2. Spatial-temporal Gaussian-process trajectory estimation
-        t_gp0 = time.perf_counter()
-        trajectories = estimate_trajectories_gp(
-            cc_patches,
-            coords_angst,
-            s_vel=cfg.s_vel,
-            s_div=cfg.s_div,
-            s_acc=cfg.s_acc,
-            dose_per_frame=cfg.dose_per_frame,
-            pixel_size_a=cfg.pixel_size_a,
-            max_shift_px=cfg.max_shift_px,
-            max_lbfgs_iter=cfg.max_lbfgs_iter,
-        )
-        gp_s = time.perf_counter() - t_gp0
+        try:
+            # 2. Spatial-temporal Gaussian-process trajectory estimation
+            t_gp0 = time.perf_counter()
+            trajectories = estimate_trajectories_gp(
+                cc_patches,
+                coords_angst,
+                s_vel=cfg.s_vel,
+                s_div=cfg.s_div,
+                s_acc=cfg.s_acc,
+                dose_per_frame=cfg.dose_per_frame,
+                pixel_size_a=cfg.pixel_size_a,
+                max_shift_px=cfg.max_shift_px,
+                max_lbfgs_iter=cfg.max_lbfgs_iter,
+            )
+            gp_s = time.perf_counter() - t_gp0
 
-        # 3. Single-pass FFT + separable phase-shift + dose-weighted re-extraction & B-factors
-        t_re0 = time.perf_counter()
-        _, _, k2 = rfft2_freq_grid(h, cfg.pixel_size_a)
-        dose_weights = grant_grigorieff_dose_weights(n_frames, cfg.dose_per_frame, k2)
-        if engine.device is not None and padded_fft_box(h) == h:
-            frames_fft = engine.batched_rfft2(flat_frames).reshape(n_part, n_frames, h, h // 2 + 1)
-            ref_fft = engine.batched_rfft2(np.ascontiguousarray(refs, dtype=np.float32))
-        else:
-            frames_fft = np.fft.rfft2(frames.astype(np.float64), axes=(-2, -1))
-            ref_fft = np.fft.rfft2(refs.astype(np.float64), axes=(-2, -1))
+            # 3. Single-pass on-device separable phase-shift + dose-weighted re-extraction & B-factors
+            t_re0 = time.perf_counter()
+            _, _, k2 = rfft2_freq_grid(h, cfg.pixel_size_a)
+            dose_weights = grant_grigorieff_dose_weights(n_frames, cfg.dose_per_frame, k2)
+            if engine.device is not None and resident_chunks and ref_rfft_cached is not None:
+                chunks_to_consume = resident_chunks
+                resident_chunks = []
+                polished, bfactors = engine.polish_reextract_resident_tt(
+                    chunks_to_consume,
+                    ref_rfft_cached,
+                    trajectories,
+                    dose_weights,
+                    k2,
+                    dose_per_frame=cfg.dose_per_frame,
+                )
+            else:
+                if engine.device is not None and padded_fft_box(h) == h:
+                    flat_frames = np.ascontiguousarray(frames.reshape(n_part * n_frames, h, w))
+                    frames_fft = engine.batched_rfft2(flat_frames).reshape(n_part, n_frames, h, h // 2 + 1)
+                    ref_fft = ref_rfft_cached if ref_rfft_cached is not None else engine.batched_rfft2(np.ascontiguousarray(refs, dtype=np.float32))
+                else:
+                    frames_fft = np.fft.rfft2(frames.astype(np.float64), axes=(-2, -1))
+                    ref_fft = np.fft.rfft2(refs.astype(np.float64), axes=(-2, -1))
 
-        sum_fft, bfactors = _separable_phase_shift_sum_and_bfactors(
-            frames_fft,
-            ref_fft,
-            trajectories,
-            dose_weights,
-            k2,
-            dose_per_frame=cfg.dose_per_frame,
-        )
-        polished = np.fft.irfft2(sum_fft, s=(h, w), axes=(-2, -1))
-        if engine.device is not None:
-            polished = polished.astype(np.float32, copy=False)
-        reextract_s = time.perf_counter() - t_re0
+                sum_fft, bfactors = _separable_phase_shift_sum_and_bfactors(
+                    frames_fft,
+                    ref_fft,
+                    trajectories,
+                    dose_weights,
+                    k2,
+                    dose_per_frame=cfg.dose_per_frame,
+                )
+                polished = np.fft.irfft2(sum_fft, s=(h, w), axes=(-2, -1))
+                if engine.device is not None:
+                    polished = polished.astype(np.float32, copy=False)
+            reextract_s = time.perf_counter() - t_re0
+        finally:
+            if resident_chunks:
+                import ttnn
+
+                for _, _, fr_t, fi_t in resident_chunks:
+                    ttnn.deallocate(fr_t)
+                    ttnn.deallocate(fi_t)
 
         elapsed_s = time.perf_counter() - t_total0
         traj_norms = np.sqrt(np.sum(trajectories * trajectories, axis=-1))
