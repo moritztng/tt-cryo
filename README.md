@@ -114,8 +114,17 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 
 ## Using with AI agents
 
-Every `tt-microscopy` command supports `--json` and `--dry-run`. Read [`AGENTS.md`](AGENTS.md) for
-the machine-first CLI contract, or install [`skills/tt-microscopy/SKILL.md`](skills/tt-microscopy/SKILL.md).
+`tt-microscopy` is built for both scientists and AI agents. Every command supports `--json` (uniform
+envelope on success and error paths), `--dry-run`, deterministic exit codes (`0`, `2`, `3`, `4`, `5`, `6`),
+structured `qc_verdict` and `next_actions`, and idempotent receipt-based `run --resume`.
+
+```bash
+tt-microscopy schema --json        # discover all commands, flags, I/O contracts, and exit codes
+tt-microscopy doctor --json        # host + Blackhole AICLK preflight without opening a card
+```
+
+Read [`AGENTS.md`](AGENTS.md) for the full CLI and live HTTP API contract (`/api/qc-verdict`,
+`/api/classes?include_images=0`), or install [`skills/tt-microscopy/SKILL.md`](skills/tt-microscopy/SKILL.md).
 
 <details>
 <summary>Standalone RELION 5 CPU speed patches, tests, and migration from <code>tt-relion</code></summary>

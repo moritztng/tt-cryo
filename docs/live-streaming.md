@@ -90,6 +90,14 @@ Exported files are written to `<out>/exports/`:
 - `particles.star`: picked coordinates merged with micrograph optics and CTF metadata.
 - `selected_classes.star`: `ClassRanker`-selected 2D classes from the latest completed round.
 
+### HTTP API for scripts and AI agents
+
+Running sessions expose JSON endpoints on `http://127.0.0.1:<port>`:
+- `GET /api/qc-verdict`: single machine-readable health verdict (`qc_verdict`, `next_actions`, `stats`).
+- `GET /api/status` and `GET /api/movies`: session snapshot, throughput, queues, and per-micrograph QC metrics.
+- `GET /api/classes?include_images=0`: latest 2D class scores without base64 PNG thumbnails.
+- `POST /api/control` and `POST /api/export-star`: pause, resume, trigger Class2D, toggle `<100 kDa` mode, or export STAR files.
+
 ## Key CLI options
 
 | Flag | Default | Description |
