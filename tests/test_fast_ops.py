@@ -192,3 +192,62 @@ def test_cand_unpack_raw_bit_exact():
     idx0, val0 = cand_unpack_raw_fast(o, np.zeros(nslots, dtype=np.int64))
     assert len(idx0) == 0 and len(val0) == 0
 
+
+def test_window_cut_fast_bit_exact():
+    from tt_relion.fast_ops import window_cut_fast
+    rng = np.random.default_rng(42)
+    N = 16
+    nt = rng.integers(5, 30, size=N)
+    pn = np.repeat(np.arange(N, dtype=np.int64), nt)
+    R = len(pn)
+    total_O = 4608
+    plt = rng.uniform(0.0, 5.0, size=R).astype(np.float64)
+    window = 40.0
+    # 3 chunks: mixed sorted + unsorted rows, plus a guaranteed minimum per particle
+    rr_list, oo_list, vv_list = [], [], []
+    for c in range(3):
+        m = 4000
+        rr_c = rng.integers(0, R, size=m, dtype=np.int64)
+        oo_c = rng.integers(0, total_O, size=m, dtype=np.int64)
+        vv_c = rng.uniform(100.0, 140.0, size=m).astype(np.float32)
+        if c == 0:
+            # ensure every particle has at least one sample
+            first_r = np.searchsorted(pn, np.arange(N))
+            rr_c[:N] = first_r
+            vv_c[:N] = np.float32(95.0)
+        rr_list.append(rr_c)
+        oo_list.append(oo_c)
+        vv_list.append(vv_c)
+
+    got = window_cut_fast(rr_list, oo_list, vv_list, plt, pn, N, window)
+    assert got is not None
+    r_c, o_c, dl_c, best_c = got
+
+    # Numpy reference (exact copy of Resident._window_cut)
+    rr = np.concatenate(rr_list)
+    oo = np.concatenate(oo_list)
+    vv = 2.0 * np.concatenate(vv_list).astype(np.float64) + plt[rr]
+    best_ref = np.full(N, np.inf)
+    np.minimum.at(best_ref, pn[rr], vv)
+    dl = vv - best_ref[pn[rr]]
+    k = np.flatnonzero(dl < window)
+    k = k[np.argsort(oo[k].astype(np.uint16), kind="stable")]
+    k = k[np.argsort(rr[k].astype(np.uint16), kind="stable")]
+    r_ref = rr[k].astype(np.int32)
+    o_ref = oo[k].astype(np.int32)
+    dl_ref = dl[k].astype(np.float32)
+
+    assert np.array_equal(best_c, best_ref)
+    assert np.array_equal(r_c, r_ref)
+    assert np.array_equal(o_c, o_ref)
+    assert np.array_equal(dl_c.view(np.uint32), dl_ref.view(np.uint32))
+
+    # Error checks: missing particle best -> AssertionError
+    with pytest.raises(AssertionError):
+        window_cut_fast([np.array([0], dtype=np.int64)], [np.array([0], dtype=np.int64)],
+                        [np.array([1.0], dtype=np.float32)], plt, pn, N, window)
+    # Negative row index -> AssertionError
+    with pytest.raises(AssertionError):
+        window_cut_fast([np.array([-1], dtype=np.int64)], [np.array([0], dtype=np.int64)],
+                        [np.array([1.0], dtype=np.float32)], plt, pn, N, window)
+
