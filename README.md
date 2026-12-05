@@ -9,13 +9,16 @@
 
 Zero-NVIDIA, commercial-safe cryo-EM single-particle analysis on Tenstorrent Blackhole hardware:
 micrograph denoising, particle picking, 2D/3D classification, ab-initio modeling, Blush 3D U-Net
-regularization, and gold-standard 3D auto-refinement through one STAR-native CLI.
+regularization, gold-standard 3D auto-refinement, and microscope-side live streaming through one
+STAR-native CLI.
 
 On the standard EMPIAR-10028 80S ribosome 3D auto-refinement (105,247 particles, box 360), one
 Tenstorrent Blackhole Galaxy (32 chips, active AICLK 1318 to 1350 MHz) finishes in **1,338 s**
 (22m 18s) vs **2,782.7 s** (46m 23s) on a tuned 8x NVIDIA A100 SXM4 server (**2.08x faster**,
 **3.31x per dollar**), reaching **3.24 Å** masked resolution (within the GPU seed band; worst
-map-to-map FSC shell 0.9975 vs 0.9978 across GPU seeds).
+map-to-map FSC shell 0.9975 vs 0.9978 across GPU seeds). On a single Blackhole chip, RELION 5
+`Class2D` EM/VDAM and `Class3D` also beat a tuned 1x NVIDIA A100 SXM4 in raw wall time (**1.70x
+to 2.55x faster**).
 
 ## What it runs
 
@@ -33,24 +36,31 @@ or MotionCor2). Stages exchange standard RELION STAR and MRC2014 files.
 | 3D Classification | `tt-microscopy classify3d` | Blackhole (`src/acc/tt`) | RELION 5 `Class3D` (multi-class / decoy) | GPL-2.0 overlay |
 | 3D Auto-Refine | `tt-microscopy refine` | Blackhole (`src/acc/tt`) | RELION 5 `Refine3D` (with optional `--blush`) | GPL-2.0 overlay |
 | Map Regularization | `tt-microscopy blush` | Blackhole (`ttnn`) | RELION 5 Blush 3D U-Net (`v1.0`) | MIT |
+| Live Streaming & QC | `tt-microscopy live` | QuietBox 2 (4x BH) | On-the-fly streaming loop + local web QC dashboard | MIT |
 | End-to-End Pipeline | `tt-microscopy run` | CPU + Blackhole | STAR-native runner (`--stages`, `--resume`) | MIT |
 
-## Verified benchmarks
+## Verified benchmarks vs NVIDIA A100
 
 Every Blackhole timing samples `/sys/class/tenstorrent/tenstorrent!<idx>/tt_aiclk` during active
-compute (all measured at 1243 to 1350 MHz, median 1350 MHz). Baselines use the same datasets and
-CPU speed patches. Full protocols, energy numbers, and caveats live in [`docs/benchmarks.md`](docs/benchmarks.md).
+compute (1312 to 1350 MHz, median 1350 MHz). NVIDIA baselines were measured on an A100 SXM4 using
+the same datasets, RELION CPU speed patches, and tuned GPU settings (both stock upstream and best
+fair fp16/bf16/tf32 batched modes). Per-dollar ratios use DGX A100 ($175k, $21,875/GPU) vs QuietBox
+2 ($15k, $3,750/chip) and Galaxy ($110k). Full tables, conservative PCIe pricing, raw JSON, and
+reproduction scripts live in [`docs/benchmarks.md`](docs/benchmarks.md).
 
-| Workload | Hardware | Measured result | Baseline | Parity |
+| Workload | Blackhole | 1x A100 SXM4 (Stock / Best Fair) | vs Best Fair A100 | Parity |
 |---|---|---|---|---|
-| **EMPIAR-10028 `Refine3D`** (80S ribosome, 105k ptcls, box 360) | 32x BH Galaxy | **1,338 s** (**2.08x**, **3.31x/$**) | 8x A100 SXM4: 2,782.7 s (1x A100: 8,180 s) | 3.2376 Å masked (GPU seed band 3.2266 to 3.2704 Å) |
-| **EMPIAR-11807 Blush 3D U-Net** (88 kDa CAK kinase, `182^3` / `256^3`) | 1x BH chip | **2.88 s** (`182^3`) / **12.67 s** (`256^3`, **37.1 ms/blk**, **2.2x to 2.9x** vs 8-thr CPU) | PyTorch fp32: **3.007 Å** (`256^3`: 27.46 s CPU) | PCC 0.99993, recovers **3.007 Å** under 1.5x noise, 0 NaNs |
-| **Topaz `resnet8_u64` picking** (`3838x3710`, strided / dense) | 1x BH p300c | **40.27 / 8.44 mic/s** (**14.9x / 8.3x** vs CPU) | CPU: 2.71 / 1.01 mic/s | PCC 0.99999, F1 0.9980 / 1.0000 |
-| **Topaz-Denoise `unet`** (`3838x3710`, tiled `512+128`) | 1x BH p300c | **2.97 s/mic** (**15.0x** vs CPU) | CPU: 44.40 s/mic (est) | PCC 0.999997, PSNR 75.11 dB |
-| **RELION `ClassRanker v1.0`** (`B=64`, 36 active classes) | 1x BH p300c | **16,800.3 classes/s** (**4.78x** vs CPU) | CPU: 3,513.0 classes/s | PCC 0.999993, 100% selection match |
-| **RELION `Class3D`** (`K=3`, box 256, 200 to 400 ptcls) | 1x BH p300c | **12.04 s / 19.37 s** (**1.52x / 1.81x** vs CPU) | 16-core CPU: 18.27 s / 35.04 s | Class agreement 1.0000, map Pearson >= 0.99989 |
-| **RELION `Class2D` EM / VDAM** (`K=50`, box 256, 1,000 ptcls) | 1x BH Galaxy chip | **20.61 s** EM (**1.14x**, 1.41x steady) / **43.17 s** VDAM (**1.47x**) | 16-core CPU: 23.47 s / 63.49 s | Class agreement 1.0000, weighted corr 1.0000 |
-| **Box-256 2D FFT** (`bf16`, on-device) | 1x BH p300c / p150 | **556,900 / 616,078 img/s** | 16.2x vs stock `ttnn` matmuls | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
+| **EMPIAR-10028 `Refine3D`** (80S ribosome, 105k ptcls, box 360) | **1,338 s** (32x Galaxy) | 2,782.7 s (8x A100) / 8,180 s (1x) | **2.08x** raw, **3.31x/$** | 3.24 Å masked (within GPU seed band) |
+| **RELION `Class2D` EM** (`K=50`, box 256, 1,000 ptcls) | **10.66 s** (1x chip) | 19.66 s / 18.84 s | **1.77x** raw, **10.3x/$** | Class agreement 1.0000, corr 1.0000 |
+| **RELION `Class2D` VDAM** (`K=50`, box 256, 1,000 ptcls) | **18.47 s** (1x chip) | 47.11 s / 47.11 s | **2.55x** raw, **14.9x/$** | Class agreement 1.0000, corr 1.0000 |
+| **RELION `Class3D`** (`K=3`, box 256, 40 Å / 15 Å) | **12.62 s / 18.88 s** (1x chip) | 23.70 s / 34.35 s (fair: 22.87 s / 32.07 s) | **1.81x / 1.70x** raw, **10.6x / 9.9x/$** | Agreement 1.0000, map Pearson 1.0000 |
+| **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **53.30 s** (1x chip) | 44.64 s / 44.64 s | 0.84x raw, **4.89x/$** | Map Pearson 1.0000, FSC 1.0000 |
+| **Blush RELION hook** (EMPIAR-11807 88 kDa, `182^3`) | **1.75 s** (1x chip) | 2.33 s / 2.33 s (stock hook) | **1.33x** raw, **7.77x/$** | Recovers **3.007 Å** under 1.5x noise, 0 NaNs |
+| **Blush 3D U-Net** (`128^3` / `256^3`) | **0.62 s / 6.48 s** (1x chip) | 1.05 s / 8.74 s (fair fp16 B=16: 0.43 s / 2.50 s) | **1.68x / 1.35x** vs stock; **4.06x / 2.25x/$** vs fair | PCC >= 0.9995, FSC >= 0.9993, 0 NaNs |
+| **RELION `ClassRanker v1.0`** (`B=64`) | **22,324 cls/s** (1x chip) | 52,133 / 67,955 cls/s | 0.33x raw, **1.92x/$** | PCC 0.999993, 100% selection match |
+| **Topaz-Denoise `unet`** (`3838x3710` full micrograph) | **1.54 s/mic** (1x chip) | 1.86 s / 0.373 s (full-frame fp16) | **1.21x** vs stock; **1.41x/$** vs fair | PCC 0.999997, PSNR 75.16 dB |
+| **Topaz `resnet8_u64` picking** (`3838x3710`, strided / dense) | **43.3 / 8.83 mic/s** (1x chip, `B=1`) | 70.0 / 22.9 (fair B=8: 312.4 / 132.4) | 0.14x / 0.07x raw, 0.81x / 0.39x/$ (B=1 bound) | PCC 0.99999, F1 0.9980 / 1.0000 |
+| **Box-256 2D FFT** (on-device C2C) | **556.9k img/s** (p300c) | 628.9k (fp32) / 1,064.7k (fp16) | 0.52x raw, **3.05x/$** | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
 
 ## Quick start
 
@@ -94,6 +104,10 @@ tt-microscopy refine --preset workstation --ranks 3 --threads 16 --blush -- \
   --i Select/job007/particles.star --ref initial.mrc --o Refine3D/job010/run \
   --auto_refine --split_random_halves
 
+# Or run microscope-side live streaming with web QC on a 4-chip QuietBox 2
+tt-microscopy live --watch /data/krios/session_01 --out /data/live/session_01 \
+  --pixel-size 0.83 --voltage 300 --devices 0,1,2,3 --port 8765
+
 # Or preview / run the unified STAR-native pipeline
 tt-microscopy run --i movies.star --o spa_run/ --preset workstation --blush --dry-run
 ```
@@ -103,6 +117,7 @@ For full workstation and 32-chip Galaxy setup instructions, see [`docs/quickstar
 ## Documentation
 
 - [`docs/quickstart.md`](docs/quickstart.md): setup on QuietBox 2 (4x Blackhole) and Galaxy (32x Blackhole)
+- [`docs/live-streaming.md`](docs/live-streaming.md): microscope-side on-the-fly streaming (`tt-microscopy live`) and local web QC dashboard
 - [`docs/architecture.md`](docs/architecture.md): package layout, STAR/MRC data flow, license boundaries, and future extension points
 - [`docs/relion-engine.md`](docs/relion-engine.md): `Class2D`, `Class3D`, `InitialModel`, and `Refine3D` on Blackhole
 - [`docs/blush.md`](docs/blush.md): Blush 3D U-Net regularization and 88 kDa small-particle validation
