@@ -27,7 +27,8 @@ or MotionCor2). Stages exchange standard RELION STAR and MRC2014 files.
 
 | Stage | CLI | Runs on | Upstream / Model | License |
 |---|---|---|---|---|
-| Preprocess | `tt-microscopy preprocess` | Host CPU | RELION MotionCorr, CTFFIND5/4, Extract | GPL-2.0 / Janelia |
+| Motion Correction | `tt-microscopy motioncorr` | Blackhole (`ttnn`) / CPU | MotionCor3-compatible patch alignment + dose weighting | MIT |
+| Preprocess | `tt-microscopy preprocess` | Blackhole / Host CPU | MotionCorr (BH/RELION), CTFFIND5/4, Extract | MIT / GPL-2.0 / Janelia |
 | Denoise | `tt-microscopy denoise` | Blackhole (`ttnn`) | Topaz-Denoise 2D U-Net (`unet`, `unet-small`) | MIT port / GPL-3.0 weights |
 | Pick | `tt-microscopy pick` | Blackhole (`ttnn`) | Topaz ResNet8 (`resnet8_u64`, `resnet8_u32`) | MIT port / GPL-3.0 weights |
 | 2D Classification | `tt-microscopy classify2d` | Blackhole (`src/acc/tt`) | RELION 5 `Class2D` (EM / VDAM) | GPL-2.0 overlay |
@@ -60,6 +61,7 @@ reproduction scripts live in [`docs/benchmarks.md`](docs/benchmarks.md).
 | **RELION `ClassRanker v1.0`** (`B=64`) | **22,324 cls/s** (1x chip) | 52,133 / 67,955 cls/s | 0.33x raw, **1.92x/$** | PCC 0.999993, 100% selection match |
 | **Topaz-Denoise `unet`** (`3838x3710` full micrograph) | **1.54 s/mic** (1x chip) | 1.86 s / 0.373 s (full-frame fp16) | **1.21x** vs stock; **1.41x/$** vs fair | PCC 0.999997, PSNR 75.16 dB |
 | **Topaz `resnet8_u64` picking** (`3838x3710`, strided / dense) | **43.3 / 8.83 mic/s** (1x chip, `B=1`) | 70.0 / 22.9 (fair B=8: 312.4 / 132.4) | 0.14x / 0.07x raw, 0.81x / 0.39x/$ (B=1 bound) | PCC 0.99999, F1 0.9980 / 1.0000 |
+| **MotionCor3 (`40x4096^2`, `1x1` / `5x5`)** | **15.39 s / 21.99 s** (1x chip; **936 / 655 mov/hr** on 4-chip QB2) | — (L40S CUDA ref: 4.58 s for 54-fr EER) | Sub-pixel RMS **0.0042 / 0.0018 px** vs CPU | PCC 0.999996 / 0.999999 (dose-weighted) |
 | **Box-256 2D FFT** (on-device C2C) | **556.9k img/s** (p300c) | 628.9k (fp32) / 1,064.7k (fp16) | 0.52x raw, **3.05x/$** | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
 
 ## Quick start

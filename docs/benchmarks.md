@@ -102,17 +102,23 @@ Topaz-Denoise beats stock upstream tiled `topaz denoise` on A100 raw (1.18x to 1
 - **1x NVIDIA A100 SXM4 (cuFFT):** 628,900 images/s (fp32) and 1,064,700 images/s (fp16); Blackhole reaches **3.05x/$** (DGX / QuietBox 2) and **1.39x/$** (PCIe / QuietBox 2) vs fp16 cuFFT.
 - **Accuracy:** relative L2 error 7.0e-3 vs `numpy.fft.fft2` (0.0000 A shift in simulated gold-standard FSC 0.143).
 
-### Large FP32 2D cuFFT Reference (1x NVIDIA A100 SXM4)
+### Large FP32 2D FFT & Blackhole MotionCor3 (`benchmarks/motioncor3/results_blackhole.json`)
 
-Measured on the same A100 SXM4 (`benchmarks/a100/results_a100.json`) as the reference floor for full-frame micrograph motion correction:
+Measured on 1x Blackhole p300c at verified active AICLK 1325 to 1350 MHz (median 1350 MHz), alongside 1x NVIDIA A100 SXM4 FP32 cuFFT (`benchmarks/a100/results_a100.json`):
 
-| Shape / Detector | Batch | `rfft2` fp32 (ms/frame) | `irfft2` fp32 (ms/frame) | `c2c` fp32 (ms/frame) | `rfft2` Throughput |
-|---|---:|---:|---:|---:|---:|
-| `512x512` (5x5 patch) | 25 | 0.0046 | 0.0076 | 0.0076 | 218,390 fr/s |
-| `1024x1024` | 16 | 0.0160 | 0.0288 | 0.0273 | 62,486 fr/s |
-| `2048x2048` (alignment XCF) | 8 | 0.0658 | 0.1144 | 0.1124 | 15,189 fr/s |
-| `4096x4096` (Falcon4 / EER) | 1 | 0.3268 | 0.5270 | 0.5438 | 3,060 fr/s |
-| `4096x4096` (Falcon4 / EER) | 8 | 0.2763 | 0.4781 | 0.5386 | 3,619 fr/s |
-| `3838x3710` (K2 Summit) | 1 | 0.9323 | 1.0943 | 1.3678 | 1,073 fr/s |
-| `5760x4092` (K3) | 1 | 0.8821 | 1.1763 | 1.4044 | 1,134 fr/s |
-| `5760x4092` (K3) | 4 | 0.8841 | 1.1705 | 1.4249 | 1,131 fr/s |
+| Shape / Detector | BH FP32 `rfft2` (ms) | BH FP32 rel L2 | BH Fast `rfft2` (ms) | A100 FP32 cuFFT `rfft2` (ms) | Active AICLK |
+|---|---:|---:|---:|---:|---|
+| `512x512` (5x5 patch) | 21.02 | 6.8e-6 | 1.98 | 0.0046 (`B=25`) | 1350 MHz |
+| `1024x1024` | 17.64 | 8.3e-6 | 2.90 | 0.0160 (`B=16`) | 1350 MHz |
+| `2048x2048` (alignment XCF) | 59.28 | 9.3e-6 | 10.53 | 0.0658 (`B=8`) | 1343 to 1350 MHz |
+| `4096x4096` (Falcon4 / EER) | 203.74 | 1.17e-5 | 44.01 | 0.3268 (`B=1`) / 0.2763 (`B=8`) | 1337 to 1350 MHz |
+| `4092x5760` (K3) | 2,949.87 | 6.6e-4 | 170.80 | 0.8821 (`B=1`) / 0.8841 (`B=4`) | 1343 to 1350 MHz |
+
+End-to-end Blackhole MotionCor3 (`tt-microscopy motioncorr --backend blackhole`, `40x4096x4096` movie, active AICLK 1325 to 1350 MHz):
+
+| Mode | 1x Blackhole | 4-Chip QuietBox 2 Throughput | Shift RMS vs CPU | Dose-Weighted PCC | Active AICLK |
+|---|---:|---:|---:|---:|---|
+| Global (`1x1`) | **15.39 s/movie** | **935.8 movies/hr** | 0.0042 px | 0.999996 | 1325 to 1350 MHz |
+| Patch (`5x5`) | **21.99 s/movie** | **654.8 movies/hr** | 0.0018 px | 0.999999 | 1337 to 1350 MHz |
+
+This keeps pace with microscope-side 500 to 1,000 movies/hr acquisition on a 4-chip QuietBox 2 with sub-0.005 px shift parity against CPU reference. Further single-chip speedups toward single-digit seconds per movie depend on dedicated radix-4/8 Tensix FFT kernels rather than four-step matmul decomposition.
