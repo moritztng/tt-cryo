@@ -300,10 +300,44 @@ namespace
 		if (it.kind == 2)
 			for (long j = 0; j < it.sig; j++)
 				it.out[j] += at(it.tinv[(size_t)j], (long)it.rot[j]) + it.sum_init;
+		else if (it.kind == 3 && so == 4 && (st & 3) == 0)
+		{
+			const float *src = (const float*)base;
+			const long lds = (long)(st >> 2), O = it.on, T = it.tn;
+			float *dst = it.out;
+			for (long o0 = 0; o0 < O; o0 += 64)
+			{
+				const long len = std::min<long>(64, O - o0);
+				for (long t = 0; t < T; t++)
+				{
+					const float *sr = src + t * lds + o0;
+					float *dr = dst + o0 * T + t;
+					for (long o = 0; o < len; o++)
+						dr[o * T] = sr[o];
+				}
+			}
+		}
 		else if (it.kind == 3)
 			for (long o = 0; o < it.on; o++)
 				for (long t = 0; t < it.tn; t++)
 					it.out[o * it.tn + t] = at(t, o);
+		else if (so == 4 && (st & 3) == 0)
+		{
+			const float *src = (const float*)base;
+			const long lds = (long)(st >> 2), O = it.on, T = it.tn;
+			float *dst = it.out;
+			for (long o0 = 0; o0 < O; o0 += 64)
+			{
+				const long len = std::min<long>(64, O - o0);
+				for (long t = 0; t < T; t++)
+				{
+					const float *sr = src + t * lds + o0;
+					float *dr = dst + o0 * T + t;
+					for (long o = 0; o < len; o++)
+						dr[o * T] += sr[o];
+				}
+			}
+		}
 		else
 			for (long o = 0; o < it.on; o++)
 				for (long t = 0; t < it.tn; t++)
