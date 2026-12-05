@@ -1,0 +1,53 @@
+{
+  "dataset": "EMPIAR-11807 / EMD-17754 (Human CAK-CT7030 kinase, 88 kDa)",
+  "original_box": [
+    384,
+    384,
+    384
+  ],
+  "original_voxel_size_A": 0.7125,
+  "blush_grid_box": 182,
+  "blush_grid_voxel_size_A": 1.5033,
+  "strides": 32,
+  "native_halfmaps": {
+    "raw_gs_fsc_0143_A": 3.007,
+    "raw_gs_fsc_0500_A": 3.529,
+    "pt_blush_gs_fsc_0143_A": 3.007,
+    "tt_blush_gs_fsc_0143_A": 3.007,
+    "pcc_h1_tt_vs_pt": 0.999932,
+    "pcc_h2_tt_vs_pt": 0.999935,
+    "fsc_min_h1_tt_vs_pt": 0.957628,
+    "fsc_mean_h1_tt_vs_pt": 0.999494,
+    "fsc_min_h2_tt_vs_pt": 0.958217,
+    "fsc_mean_h2_tt_vs_pt": 0.999501,
+    "nan_count": 0,
+    "tt_half1_total_s": 2.8764,
+    "tt_half1_model_s": 2.3473,
+    "pt_half1_total_s": 4.359,
+    "pt_half1_model_s": 3.9106,
+    "aiclk_mhz_min": 1343,
+    "aiclk_mhz_median": 1350
+  },
+  "low_snr_stress_test": {
+    "noise_sigma_scale": 1.5,
+    "raw_noisy_gs_fsc_0143_A": 3.067,
+    "raw_noisy_gs_fsc_0500_A": 8.328,
+    "pt_blush_gs_fsc_0143_A": 3.007,
+    "tt_blush_gs_fsc_0143_A": 3.007,
+    "pt_blush_gs_fsc_0500_A": 3.007,
+    "tt_blush_gs_fsc_0500_A": 3.007,
+    "pcc_h1_tt_vs_pt": 0.999854,
+    "pcc_h2_tt_vs_pt": 0.999851,
+    "fsc_min_h1_tt_vs_pt": 0.989345,
+    "fsc_mean_h1_tt_vs_pt": 0.999786,
+    "nan_count": 0,
+    "aiclk_mhz_min": 1343
+  },
+  "relion_external_reconstruct_hook": {
+    "passed": true,
+    "mode": "refine",
+    "blocks_run": 81,
+    "total_time_s": 3.5517,
+    "aiclk_mhz_median": 1350
+  }
+}

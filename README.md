@@ -44,7 +44,7 @@ CPU speed patches. Full protocols, energy numbers, and caveats live in [`docs/be
 | Workload | Hardware | Measured result | Baseline | Parity |
 |---|---|---|---|---|
 | **EMPIAR-10028 `Refine3D`** (80S ribosome, 105k ptcls, box 360) | 32x BH Galaxy | **1,338 s** (**2.08x**, **3.31x/$**) | 8x A100 SXM4: 2,782.7 s (1x A100: 8,180 s) | 3.2376 Å masked (GPU seed band 3.2266 to 3.2704 Å) |
-| **EMPIAR-11807 Blush 3D U-Net** (88 kDa CAK kinase, 1.5x noise) | 1x BH chip | **37.44 ms/blk** (**3.03x** vs 113.56 ms initial; `182^3` recovers **3.007 Å**) | PyTorch fp32: **3.007 Å** | PCC 0.999935, FSC mean 0.9996, 0 NaNs |
+| **EMPIAR-11807 Blush 3D U-Net** (88 kDa CAK kinase, `182^3` / `256^3`) | 1x BH chip | **2.88 s** (`182^3`) / **12.67 s** (`256^3`, **37.1 ms/blk**, **2.2x to 2.9x** vs 8-thr CPU) | PyTorch fp32: **3.007 Å** (`256^3`: 27.46 s CPU) | PCC 0.99993, recovers **3.007 Å** under 1.5x noise, 0 NaNs |
 | **Topaz `resnet8_u64` picking** (`3838x3710`, strided / dense) | 1x BH p300c | **30.48 / 6.44 mic/s** (**23.9x / 9.7x** vs CPU) | CPU: 1.27 / 0.66 mic/s | PCC 0.99999, F1 0.9980 / 1.0000 |
 | **Topaz-Denoise `unet`** (`3838x3710`, tiled `512+128`) | 1x BH p300c | **5.15 s/mic** (**10.3x** vs CPU) | CPU: 53.02 s/mic (est) | PCC 0.999997, PSNR 75.11 dB |
 | **RELION `ClassRanker v1.0`** (`B=64`, 36 active classes) | 1x BH p300c | **5,328.6 classes/s** (**2.03x** vs CPU) | CPU: 2,620.8 classes/s | PCC 0.999993, 100% selection match |
