@@ -49,7 +49,7 @@ CPU speed patches. Full protocols, energy numbers, and caveats live in [`docs/be
 | **Topaz-Denoise `unet`** (`3838x3710`, tiled `512+128`) | 1x BH p300c | **5.15 s/mic** (**10.3x** vs CPU) | CPU: 53.02 s/mic (est) | PCC 0.999997, PSNR 75.11 dB |
 | **RELION `ClassRanker v1.0`** (`B=64`, 36 active classes) | 1x BH p300c | **5,328.6 classes/s** (**2.03x** vs CPU) | CPU: 2,620.8 classes/s | PCC 0.999993, 100% selection match |
 | **RELION `Class3D`** (`K=3`, box 256, 200 to 400 ptcls) | 1x BH p300c | **16.88 s / 36.39 s** (**1.29x / 1.11x** vs CPU) | 16-core CPU: 21.74 s / 40.30 s | Class agreement 1.0000, map Pearson >= 0.99989 |
-| **RELION `Class2D` EM** (`K=50`, box 256) | 1x BH p300c | 33.97 s (0.24x; per-class dispatch bound) | 16-core CPU: 8.22 s | Class agreement 1.0000, weighted corr 1.0000 |
+| **RELION `Class2D` EM** (`K=50`, box 256, 200 ptcls, 2 iters) | 1x BH Galaxy chip | **11.24 s** (`2.08 s` device, **4.48x** vs unbatched; ~7.5 s init) | 16-core CPU: 7.08 s | Class agreement 1.0000, weighted corr 1.0000 |
 | **Box-256 2D FFT** (`bf16`, on-device) | 1x BH p300c / p150 | **556,900 / 616,078 img/s** | 16.2x vs stock `ttnn` matmuls | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
 
 ## Quick start

@@ -791,3 +791,74 @@ def test_shift_operands_need_m_false_hypot_matches_true(monkeypatch):
     assert np.array_equal(u0, u1) and np.array_equal(v0, v1)
     assert np.array_equal(a20, a21) and np.array_equal(nx0, nx1)
 
+
+def test_d2_multi2d_cache_hit_and_isolation(monkeypatch):
+    """Resident.d2_multi2d caches multi-class refs separately from self.refs and hits without mdls."""
+    import tt_microscopy.refine.resident as rs
+    monkeypatch.setattr(rs.ttnn, "from_torch", lambda t, **k: t.numpy(), raising=False)
+    monkeypatch.setattr(rs.ttnn, "multiply", lambda a, b: a * b, raising=False)
+    monkeypatch.setattr(rs.ttnn, "deallocate", lambda t: None, raising=False)
+    monkeypatch.setattr(rs.ttnn, "float32", None, raising=False)
+
+    r = Resident(None)
+    rng = np.random.default_rng(19)
+    box, pf, K, O_psi, N, T = 16, 2, 4, 6, 2, 3
+    mdlX, mdlY = box // 2 * pf + 1, box * pf
+    mdlInitY = -(mdlY // 2)
+    maxR = box // 2 - 2
+    maxR2 = maxR * maxR * pf * pf
+    imgX, imgY = box // 2 + 1, box
+    P = imgX * imgY
+    pix = np.arange(P)
+    x = (pix % imgX).astype(np.float32)
+    yi = pix // imgX
+    y = np.where(yi > maxR, yi - imgY, yi).astype(np.float32)
+    r.set_pixels("p2d", x, y)
+    r.refs, r.bal, r.ref_key = ["sentinel"], ("b",), "single_ref"
+
+    mdls = rng.standard_normal((K, mdlY * mdlX, 2)).astype(np.float32)
+    psis = np.linspace(0, 2 * np.pi, O_psi, endpoint=False)
+    e0 = np.zeros((O_psi, 9), dtype=np.float32)
+    e0[:, 0], e0[:, 1], e0[:, 3], e0[:, 4], e0[:, 8] = np.cos(psis), np.sin(psis), -np.sin(psis), np.cos(psis), 1.0
+    eul = np.concatenate([e0] * K, axis=0)
+    cls_counts = [O_psi] * K
+    xr = rng.standard_normal((N, P)).astype(np.float32)
+    xi = rng.standard_normal((N, P)).astype(np.float32)
+    w = np.abs(rng.standard_normal((N, P))).astype(np.float32) + 0.1
+    tx = rng.uniform(-0.1, 0.1, N * T).astype(np.float32)
+    ty = rng.uniform(-0.1, 0.1, N * T).astype(np.float32)
+    pn = np.repeat(np.arange(N, dtype=np.int64), T)
+
+    bal_calls = [0]
+    d2_calls = []
+
+    def fake_balance(refs, ma, ma2, n, n2, hifi4=0):
+        bal_calls[0] += 1
+        return (np.ones(r.K, np.float32), np.ones(r.K, np.float32))
+
+    def fake_d2(e, *args, ref_key=None, out=None, pre=None, **kw):
+        d2_calls.append((ref_key, r.ref_key, pre is not None, len(r.refs), out.shape))
+        out[:] = 42.0
+        return out
+
+    monkeypatch.setattr(r, "_balance", fake_balance)
+    monkeypatch.setattr(r, "d2", fake_d2)
+
+    assert not r.has_multi2d("k_iter1")
+    out1 = r.d2_multi2d("k_iter1", mdls, eul, cls_counts, mdlX, mdlY, mdlInitY, maxR2, float(pf),
+                        xr, xi, w, tx, ty, pn, x, y)
+    assert out1.shape == (N * T, K * O_psi) and (out1 == 42.0).all()
+    assert bal_calls[0] == 1
+    assert r.has_multi2d("k_iter1")
+    assert r.refs == ["sentinel"] and r.ref_key == "single_ref"
+
+    # Second call with same ref_key and mdls=None hits cache without re-projecting or re-balancing.
+    out2 = r.d2_multi2d("k_iter1", None, eul, cls_counts, mdlX, mdlY, mdlInitY, maxR2, float(pf),
+                        xr, xi, w, tx, ty, pn, x, y)
+    assert out2.shape == (N * T, K * O_psi) and (out2 == 42.0).all()
+    assert bal_calls[0] == 1
+    assert len(d2_calls) == 2 and d2_calls[0][2] is True and d2_calls[1][2] is False
+    assert r.refs == ["sentinel"] and r.ref_key == "single_ref"
+    r._drop_multi2d()
+    assert not r.has_multi2d("k_iter1")
+

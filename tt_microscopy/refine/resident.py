@@ -22,7 +22,8 @@ import numpy as np
 import torch
 import ttnn
 
-from .fast_ops import _INV_FACE, direct_operands_fast, direct_operands_rm_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast
+from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
+                       slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
 _OZ_CAND_COMPACT = cand_compact
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
@@ -224,7 +225,9 @@ class Resident:
         self.nc = coarse_digits or digits
         self.nc2 = coarse_norm_digits or (self.n2 if coarse_digits is None else coarse_digits)
         self.tab = None
+        self.free = None
         self.models = OrderedDict()  # model_key -> {tab, geom, pf, nbytes, refs, bal, ref_key}
+        self.multi2d_cache = None    # (rkey, refs, bal) for batched multi-class 2D coarse passes
         self.pixsets = {}       # key -> (pixel coordinates on the chip, P, NC)
         self.phase = {}         # key -> the same coordinates in the chip's K order, for _shift
         self.pages = {}         # key -> the coordinates once per image page, for _direct_pages
@@ -373,6 +376,20 @@ class Resident:
             self.set_radius(maxR2)
         return True
 
+    def _drop_multi2d(self):
+        if self.multi2d_cache is not None:
+            _, refs, _ = self.multi2d_cache
+            for r in refs:
+                for v in r.values():
+                    if isinstance(v, ttnn.Tensor):
+                        ttnn.deallocate(v)
+            self.multi2d_cache = None
+
+    def has_multi2d(self, ref_key):
+        if self.multi2d_cache is None or ref_key is None:
+            return False
+        return self.multi2d_cache[0] == (ref_key, self.n, self.n2, 0)
+
     def _evict_models(self, need_bytes):
         """Evict LRU cached refs / models until DRAM has room for need_bytes + DRAM_HEADROOM."""
         self._sync_active_model()
@@ -383,6 +400,8 @@ class Resident:
                 self._free_model_refs(e)
                 if k == self.model_key:
                     self.refs, self.bal, self.ref_key = [], None, None
+        if self._dram_free() < need_bytes + DRAM_HEADROOM and self.multi2d_cache is not None:
+            self._drop_multi2d()
         while self.models and (len(self.models) >= MAX_MODELS or self._dram_free() < need_bytes + DRAM_HEADROOM):
             k, e = self.models.popitem(last=False)
             self._free_model_refs(e)
@@ -1320,6 +1339,99 @@ class Resident:
         c = self.c
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"], c["rows_padded"] = c["batches"] + 1, c["rows"] + R, c["rows_padded"] + rows
+        return out
+
+    def _pack_multi2d_refs(self, B_chunk):
+        """Pack [O_c, self.K] float32 host projections into OCH-sized on-chip (B, B2) dicts."""
+        out = []
+        for o0 in range(0, len(B_chunk), OCH):
+            bc = B_chunk[o0:o0 + OCH]
+            Op = -(-len(bc) // OBLK) * OBLK
+            if Op > len(bc):
+                bp = np.empty((Op, self.K), np.float32)
+                bp[:len(bc)] = bc
+                bp[len(bc):] = bc[0]
+            else:
+                bp = bc
+            tB = self._put(bp)
+            out.append(dict(O=len(bc), B=tB, B2=ttnn.multiply(tB, tB)))
+        return out
+
+    def d2_multi2d(self, ref_key, mdls, eul, cls_counts, X, Y, initY, maxR2, pf,
+                   xr, xi, w, tx, ty, pn, x, y, out=None):
+        """Batched multi-class 2D coarse diff2: float32 [R, sum(cls_counts)].
+
+        Projects all K 2D classes into one [K * O_psi, K_chip] reference set once per iteration
+        (cached in self.multi2d_cache, isolated from single-model self.models so fine passes never
+        evict it), then scores all R particle-translation rows in one Resident.d2 call.
+        """
+        eul = np.asarray(eul, np.float32).reshape(-1, 9)
+        O, R = len(eul), len(tx)
+        out = np.empty((R, O), np.float32) if out is None else out
+        if O == 0 or R == 0:
+            return out
+        if self.free is None:
+            self.free = self._dram_free()
+        rkey = (ref_key, self.n, self.n2, 0) if ref_key is not None else None
+        ref_bytes = 2 * (self.n + self.n2) * self.Kp
+        omax = max(OBLK, self.free // 3 // ref_bytes // OBLK * OBLK)
+        can_cache = rkey is not None and O <= omax
+        saved = (self.refs, self.bal, self.ref_key)
+        if can_cache:
+            if self.multi2d_cache is not None and self.multi2d_cache[0] == rkey:
+                refs, bal = self.multi2d_cache[1], self.multi2d_cache[2]
+                pre = None
+            else:
+                assert mdls is not None, "multi2d cache miss without models"
+                t0 = time.time()
+                pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0)
+                _, _, _, _, ops, A0, A20, _, _ = pre
+                if ops is not None:
+                    U0, V0, M0, A20 = ops
+                    if M0 is None:
+                        M0 = np.hypot(U0, V0)
+                ma, ma2 = _amax(A0 if ops is None else M0, 0), _amax(A20, 0)
+                ref_r, ref_i = project_2d_multi_host(mdls, eul, cls_counts, x, y, X, Y, initY, maxR2, pf)
+                refs = self._pack_multi2d_refs(self._kchip(ref_r, ref_i))
+                t0 = self._mark("proj_s", t0, (self.NC,), -(-O // OBLK))
+                bal = self._balance(refs, ma, ma2, self.n, self.n2, hifi4=0)
+                self._mark("refdig_s", t0, (self.Kp,), -(-O // OBLK))
+                self._drop_multi2d()
+                self.multi2d_cache = (rkey, refs, bal)
+            try:
+                self.refs, self.bal, self.ref_key = refs, bal, rkey
+                return self.d2(eul, xr, xi, w, tx, ty, pn, x, y, ref_key=ref_key, out=out, pre=pre)
+            finally:
+                self.refs, self.bal, self.ref_key = saved
+        # Uncached / oversized fallback (O > omax or ref_key is None): stream in omax chunks.
+        assert mdls is not None, "multi2d uncached path requires models"
+        pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0)
+        _, _, _, _, ops, A0, A20, _, _ = pre
+        if ops is not None:
+            U0, V0, M0, A20 = ops
+            if M0 is None:
+                M0 = np.hypot(U0, V0)
+        ma, ma2 = _amax(A0 if ops is None else M0, 0), _amax(A20, 0)
+        ref_r, ref_i = project_2d_multi_host(mdls, eul, cls_counts, x, y, X, Y, initY, maxR2, pf)
+        B_all = self._kchip(ref_r, ref_i)
+        tmp_key = "_multi2d_tmp"
+        tmp_rkey = (tmp_key, self.n, self.n2, 0)
+        try:
+            for o0 in range(0, O, omax):
+                o1 = min(O, o0 + omax)
+                refs = self._pack_multi2d_refs(B_all[o0:o1])
+                bal = self._balance(refs, ma, ma2, self.n, self.n2, hifi4=0)
+                try:
+                    self.refs, self.bal, self.ref_key = refs, bal, tmp_rkey
+                    self.d2(eul[o0:o1], xr, xi, w, tx, ty, pn, x, y, ref_key=tmp_key,
+                            out=out[:, o0:o1], pre=pre if o0 == 0 else None)
+                finally:
+                    for r in refs:
+                        for v in r.values():
+                            if isinstance(v, ttnn.Tensor):
+                                ttnn.deallocate(v)
+        finally:
+            self.refs, self.bal, self.ref_key = saved
         return out
 
     @staticmethod

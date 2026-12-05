@@ -177,3 +177,184 @@ def test_cli_classify2d_em_and_vdam(capsys):
     assert data2["ranks"] == 2
     assert "--grad" not in data2["command"]
     assert "relion_refine_mpi" in " ".join(data2["command"])
+
+
+def test_project_2d_multi_host_matches_float64_shared_and_distinct_eulers():
+    """project_2d_multi_host matches float64 reference on both shared-Euler fast path and distinct per-class Eulers."""
+    from tt_microscopy.refine.fast_ops import project_2d_multi_host
+
+    rng = np.random.default_rng(101)
+    prob = _make_2d_problem(seed=101, box=24, O=10, T=3)
+    pix = np.arange(prob["image_size"])
+    x = (pix % prob["imgX"]).astype(np.float32)
+    yi = pix // prob["imgX"]
+    y = np.where(yi > prob["maxR"], yi - prob["imgY"], yi).astype(np.float32)
+
+    K = 6
+    mdls = [rng.standard_normal(prob["mdl"].shape).astype(np.float32) for _ in range(K)]
+
+    # Case 1: all K classes share the same Euler set (Class2D EM/VDAM fast path).
+    cls_counts = [prob["O"]] * K
+    eul_shared = np.concatenate([prob["eul"]] * K, axis=0)
+    got_r, got_i = project_2d_multi_host(
+        mdls, eul_shared, cls_counts, x, y,
+        prob["mdlX"], prob["mdlY"], prob["mdlInitY"], prob["maxR2_padded"], prob["pf"],
+    )
+    o = 0
+    for k in range(K):
+        ref_r, ref_i = _ref_project2d_f64(
+            mdls[k], x, y, prob["eul"], prob["mdlX"], prob["mdlY"],
+            prob["mdlInitY"], prob["maxR2_padded"], prob["pf"],
+        )
+        np.testing.assert_allclose(got_r[o:o + prob["O"]], ref_r, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(got_i[o:o + prob["O"]], ref_i, rtol=1e-5, atol=1e-5)
+        o += prob["O"]
+
+    # Case 2: distinct orientation counts per class, including an empty class (O_k = 0).
+    counts2 = [7, 0, 5, 9, 4, 6]
+    euls2 = []
+    for c in counts2:
+        if c == 0:
+            continue
+        psis = rng.uniform(0, 2 * np.pi, c)
+        e = np.zeros((c, 9), dtype=np.float32)
+        e[:, 0] = np.cos(psis)
+        e[:, 1] = np.sin(psis)
+        e[:, 3] = -np.sin(psis)
+        e[:, 4] = np.cos(psis)
+        e[:, 8] = 1.0
+        euls2.append(e)
+    eul_cat = np.concatenate(euls2, axis=0)
+    got_r2, got_i2 = project_2d_multi_host(
+        mdls, eul_cat, counts2, x, y,
+        prob["mdlX"], prob["mdlY"], prob["mdlInitY"], prob["maxR2_padded"], prob["pf"],
+    )
+    o = 0
+    for k, c in enumerate(counts2):
+        if c == 0:
+            continue
+        ref_r, ref_i = _ref_project2d_f64(
+            mdls[k], x, y, eul_cat[o:o + c], prob["mdlX"], prob["mdlY"],
+            prob["mdlInitY"], prob["maxR2_padded"], prob["pf"],
+        )
+        np.testing.assert_allclose(got_r2[o:o + c], ref_r, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(got_i2[o:o + c], ref_i, rtol=1e-5, atol=1e-5)
+        o += c
+
+
+def test_diff2_coarse_multi2d_batch_matches_per_class_single(monkeypatch):
+    """Multi-class 2D batch matches K * N individual diff2_coarse calls across variable translations."""
+    monkeypatch.setattr(r, "_BACKEND", "torch")
+    monkeypatch.setattr(r, "_BATCH", 0)
+    monkeypatch.setattr(r, "_RESIDENT", False)
+
+    rng = np.random.default_rng(202)
+    K, N, O_psi = 8, 5, 12
+    prob = _make_2d_problem(seed=202, box=24, O=O_psi, T=5)
+    mdls = [rng.standard_normal(prob["mdl"].shape).astype(np.float32) for _ in range(K)]
+    tn_list = [3, 5, 2, 4, 3]
+    tx_list = [rng.uniform(-0.15, 0.15, tn).astype(np.float32) for tn in tn_list]
+    ty_list = [rng.uniform(-0.15, 0.15, tn).astype(np.float32) for tn in tn_list]
+    ir = rng.standard_normal((N, prob["image_size"])).astype(np.float32)
+    ii = rng.standard_normal((N, prob["image_size"])).astype(np.float32)
+    corr = np.abs(rng.standard_normal((N, prob["image_size"]))).astype(np.float32) + 0.1
+
+    cls_counts = [O_psi] * K
+    eul_all = np.concatenate([prob["eul"]] * K, axis=0)
+    pn = np.repeat(np.arange(N, dtype=np.int64), tn_list)
+    got = r.diff2_coarse_multi2d_batch(
+        [memoryview(m) for m in mdls], eul_all, cls_counts,
+        np.concatenate(tx_list), np.concatenate(ty_list), pn,
+        ir, ii, corr,
+        prob["mdlX"], prob["mdlY"], prob["mdlInitY"],
+        prob["maxR"], prob["maxR2_padded"], prob["pf"],
+        prob["imgX"], prob["imgY"], shared=True,
+    )
+    assert got.shape == (sum(tn_list), K * O_psi)
+
+    r0 = 0
+    for p_idx, tn in enumerate(tn_list):
+        for k in range(K):
+            out_s = np.zeros(O_psi * tn, dtype=np.float32)
+            assert r.diff2_coarse(
+                memoryview(mdls[k]), memoryview(prob["eul"]),
+                memoryview(tx_list[p_idx]), memoryview(ty_list[p_idx]),
+                memoryview(ir[p_idx]), memoryview(ii[p_idx]), memoryview(corr[p_idx]),
+                memoryview(out_s),
+                prob["mdlX"], prob["mdlY"], 0, prob["mdlInitY"], 0,
+                prob["maxR"], prob["maxR2_padded"], prob["pf"],
+                prob["imgX"], prob["imgY"], O_psi, tn, prob["image_size"],
+            )
+            got_block = got[r0:r0 + tn, k * O_psi:(k + 1) * O_psi].T.reshape(-1)
+            np.testing.assert_allclose(got_block, out_s, rtol=1e-5, atol=1e-4)
+        r0 += tn
+
+
+def test_native_batch_multi2d_contract(monkeypatch):
+    """native_batch_multi2d matches tt_bridge.cpp memoryview ABI and per-class diff2_coarse."""
+    monkeypatch.setattr(r, "_BACKEND", "torch")
+    monkeypatch.setattr(r, "_BATCH", 0)
+    monkeypatch.setattr(r, "_RESIDENT", False)
+
+    rng = np.random.default_rng(303)
+    K, N, O_psi, T = 4, 3, 8, 4
+    prob = _make_2d_problem(seed=303, box=24, O=O_psi, T=T)
+    mdls = [rng.standard_normal(prob["mdl"].shape).astype(np.float32) for _ in range(K)]
+    cls_on = np.array([O_psi] * K, dtype=np.int64)
+    eul_all = np.ascontiguousarray(np.concatenate([prob["eul"]] * K, axis=0), dtype=np.float32)
+    tn = np.array([T] * N, dtype=np.int64)
+    tx = rng.uniform(-0.15, 0.15, N * T).astype(np.float32)
+    ty = rng.uniform(-0.15, 0.15, N * T).astype(np.float32)
+    ir = rng.standard_normal((N, prob["image_size"])).astype(np.float32)
+    ii = rng.standard_normal((N, prob["image_size"])).astype(np.float32)
+    w = np.abs(rng.standard_normal((N, prob["image_size"]))).astype(np.float32) + 0.1
+
+    geom = (prob["mdlX"], prob["mdlY"], prob["mdlInitY"], prob["maxR"],
+            prob["maxR2_padded"], prob["pf"], prob["imgX"], prob["imgY"])
+    blocks = r.native_batch_multi2d(
+        [memoryview(m) for m in mdls], geom,
+        memoryview(eul_all), memoryview(cls_on),
+        memoryview(tx), memoryview(ty), memoryview(tn),
+        memoryview(ir), memoryview(ii), memoryview(w),
+        (0.0, 0.0, 0.0),
+    )
+    assert len(blocks) == N
+    for i in range(N):
+        assert blocks[i].shape == (T, K * O_psi)
+        assert blocks[i].dtype == np.float32 and blocks[i].flags["C_CONTIGUOUS"]
+        for k in range(K):
+            out_s = np.zeros(O_psi * T, dtype=np.float32)
+            assert r.diff2_coarse(
+                memoryview(mdls[k]), memoryview(prob["eul"]),
+                memoryview(tx[i * T:(i + 1) * T]), memoryview(ty[i * T:(i + 1) * T]),
+                memoryview(ir[i]), memoryview(ii[i]), memoryview(w[i]),
+                memoryview(out_s),
+                prob["mdlX"], prob["mdlY"], 0, prob["mdlInitY"], 0,
+                prob["maxR"], prob["maxR2_padded"], prob["pf"],
+                prob["imgX"], prob["imgY"], O_psi, T, prob["image_size"],
+            )
+            np.testing.assert_allclose(blocks[i][:, k * O_psi:(k + 1) * O_psi].T.reshape(-1),
+                                       out_s, rtol=1e-5, atol=1e-4)
+
+
+def test_d2_multi2d_views_layout():
+    """device_server._d2_multi2d_views sizes match both models_sent=True and models_sent=False."""
+    from tt_microscopy.refine.device_server import _d2_multi2d_views
+
+    class _FakeShm:
+        def __init__(self, n_floats):
+            self.buf = bytearray(n_floats * 4)
+
+    N, R, O, P, K, nvox = 4, 16, 120, 300, 6, 640
+    for sent in (True, False):
+        req = {
+            "dims": [N, R, O, P, K],
+            "geom": [20, 32, -16, 100, 2.0, nvox],
+            "models_sent": sent,
+        }
+        expected = (2 * K * nvox if sent else 0) + 9 * O + 2 * P + 3 * N * P + 3 * R + R * O
+        buf, sizes, parts = _d2_multi2d_views(req, _FakeShm(expected), np)
+        assert buf.size == expected
+        assert len(parts) == 11
+        assert parts[0].size == (2 * K * nvox if sent else 0)
+        assert parts[-1].size == R * O

@@ -164,8 +164,12 @@ namespace
 
 	struct Item
 	{
-		int kind;                               // 0 dense coarse, 1 candidates, 2 fine
+		int kind;                               // 0 dense coarse, 1 candidates, 2 fine, 3 multi2d coarse
 		const float *mdl, *eul, *tx, *ty, *re, *im, *corr, *lo, *lt;
+		const float *const *mdls = nullptr;     // kind == 3: nr_classes 2D reference pointers
+		const float *const *euls = nullptr;     // kind == 3: nr_classes Euler array pointers
+		const long *cls_on = nullptr;           // kind == 3: orientation count per class
+		long nr_classes = 0;                    // kind == 3: number of 2D classes
 		long on, tn, tnum;                      // orientations, translations handed over, translation_num
 		uint64_t eh;                            // hash of the orientation set (steers the cut; equality is memcmp)
 		const unsigned long *rot, *tidx;        // fine: the samples asked for
@@ -194,7 +198,10 @@ namespace
 
 	struct Group                                // calls that may share a batch: one model, one image geometry, one form
 	{
-		bool cand;
+		bool cand = false;
+		bool multi2d = false;
+		long nr_classes = 0;
+		uint64_t multi_eh = 0;                  // kind == 3: hash of cls_on + euls so every batch has same == true
 		long nvox, image_size;
 		int geom[9]; float pf;
 		std::vector<float> sample;              // 1024 evenly spaced model values (relion.py _model_key)
@@ -212,7 +219,7 @@ namespace
 		long batch = 0, rows = 0, own_rows = 0, min_ori = 0;
 		double wait = 0.;
 		bool chips = false;
-		PyObject *claim = nullptr, *run = nullptr;
+		PyObject *claim = nullptr, *run = nullptr, *run_multi2d = nullptr;
 		double w_queue = 0., w_chip = 0., w_wake = 0.;
 	};
 	Queue &Q = *new Queue;                      // never destroyed: its threads outlive main
@@ -289,6 +296,10 @@ namespace
 		if (it.kind == 2)
 			for (long j = 0; j < it.sig; j++)
 				it.out[j] += at(it.tinv[(size_t)j], (long)it.rot[j]) + it.sum_init;
+		else if (it.kind == 3)
+			for (long o = 0; o < it.on; o++)
+				for (long t = 0; t < it.tn; t++)
+					it.out[o * it.tn + t] = at(t, o);
 		else
 			for (long o = 0; o < it.on; o++)
 				for (long t = 0; t < it.tn; t++)
@@ -300,6 +311,82 @@ namespace
 	void runBatch(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2])
 	{
 		const long n = (long)b.size(), S = g.image_size;
+		if (g.multi2d)
+		{
+			const long K = g.nr_classes;
+			std::vector<float> &eul = buf[0], &tx = buf[2], &ty = buf[3], &ir = buf[5], &ii = buf[6], &w = buf[7];
+			std::vector<long> &cls_on = cnt[0], &tn = cnt[1];
+			eul.clear(); tx.clear(); ty.clear(); ir.clear(); ii.clear(); w.clear();
+			cls_on.clear(); tn.clear();
+			for (long k = 0; k < K; k++)
+			{
+				const long ok = b[0]->cls_on[k];
+				cls_on.push_back(ok);
+				if (ok > 0)
+					eul.insert(eul.end(), b[0]->euls[k], b[0]->euls[k] + ok * 9);
+			}
+			for (long i = 0; i < n; i++)
+			{
+				const Item &it = *b[i];
+				tn.push_back(it.tn);
+				tx.insert(tx.end(), it.tx, it.tx + it.tn);
+				ty.insert(ty.end(), it.ty, it.ty + it.tn);
+				ir.insert(ir.end(), it.re, it.re + S);
+				ii.insert(ii.end(), it.im, it.im + S);
+				w.insert(w.end(), it.corr, it.corr + S);
+			}
+			PyGILState_STATE gil = PyGILState_Ensure();
+			const Py_ssize_t f = 4, l = (Py_ssize_t)sizeof(long);
+			auto view = [&](std::vector<float> &v) { return PyMemoryView_FromMemory((char*)v.data(), (Py_ssize_t)v.size() * f, PyBUF_READ); };
+			PyObject *mdls_list = PyList_New(K);
+			bool all = mdls_list != nullptr;
+			for (long k = 0; k < K && all; k++)
+			{
+				PyObject *mv = PyMemoryView_FromMemory((char*)b[0]->mdls[k], g.nvox * 2 * f, PyBUF_READ);
+				if (mv == nullptr) { all = false; break; }
+				PyList_SET_ITEM(mdls_list, k, mv);
+			}
+			PyObject *a[8] = {
+				view(eul), PyMemoryView_FromMemory((char*)cls_on.data(), K * l, PyBUF_READ),
+				view(tx), view(ty), PyMemoryView_FromMemory((char*)tn.data(), n * l, PyBUF_READ),
+				view(ir), view(ii), view(w)};
+			for (int k = 0; k < 8; k++) all = all && a[k] != nullptr;
+			PyObject *res = nullptr;
+			if (all)
+				res = PyObject_CallFunction(Q.run_multi2d, "O(iiiiifii)OOOOOOOO(ddd)",
+						mdls_list, g.geom[0], g.geom[1], g.geom[3], g.geom[5], g.geom[6],
+						(double)g.pf, g.geom[7], g.geom[8],
+						a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+						Q.w_queue, Q.w_chip, Q.w_wake);
+			Py_XDECREF(mdls_list);
+			for (int k = 0; k < 8; k++) Py_XDECREF(a[k]);
+			if (res == nullptr)
+			{
+				PyErr_Print();
+				std::fprintf(stderr, "TTBridge: native_batch_multi2d raised, %ld calls fall back\n", n);
+			}
+			else if (PyList_Check(res) && PyList_GET_SIZE(res) == n)
+			{
+				for (long i = 0; i < n; i++)
+				{
+					Py_buffer v;
+					if (PyObject_GetBuffer(PyList_GET_ITEM(res, i), &v, PyBUF_STRIDES) != 0)
+					{
+						PyErr_Print();
+						continue;
+					}
+					Py_BEGIN_ALLOW_THREADS
+					b[i]->ok = giveDense(*b[i], v);
+					Py_END_ALLOW_THREADS
+					PyBuffer_Release(&v);
+				}
+			}
+			else
+				std::fprintf(stderr, "TTBridge: native_batch_multi2d returned no block list\n");
+			Py_XDECREF(res);
+			PyGILState_Release(gil);
+			return;
+		}
 		bool same = true;
 		for (long i = 1; i < n && same; i++)
 			same = b[i]->on == b[0]->on && b[i]->eh == b[0]->eh
@@ -560,6 +647,8 @@ namespace
 			Q.chips = chips != 0;
 			Q.claim = PyObject_GetAttrString(mod, "native_claim");
 			Q.run = PyObject_GetAttrString(mod, "native_batch");
+			Q.run_multi2d = PyObject_GetAttrString(mod, "native_batch_multi2d");
+			if (Q.run_multi2d == nullptr) PyErr_Clear();
 			on = Q.claim != nullptr && Q.run != nullptr && threads > 0;
 			const char *nf = std::getenv("TT_RELION_WAVG_FUSED_NATIVE");
 			if (on && !(nf && nf[0] == '0' && nf[1] == '\0'))
@@ -600,7 +689,7 @@ namespace
 		std::unique_lock<std::mutex> lk(Q.mu);
 		Group *g = nullptr;
 		for (auto &gp : Q.groups)
-			if (gp->cand == (it.kind == 1) && gp->nvox == nvox && gp->image_size == image_size && gp->pf == pf
+			if (!gp->multi2d && gp->cand == (it.kind == 1) && gp->nvox == nvox && gp->image_size == image_size && gp->pf == pf
 			    && std::memcmp(gp->geom, geom, sizeof geom) == 0
 			    && std::memcmp(gp->sample.data(), sample, (size_t)ns * 4) == 0)
 			{ g = gp.get(); break; }
@@ -616,6 +705,64 @@ namespace
 			g->sample.assign(sample, sample + ns);
 		}
 		it.mdl = mdl;
+		g->q.push_back(&it);
+		if (g->q.size() == 1 || take(*g).second) Q.cv.notify_all();
+		it.cv.wait(lk, [&] { return it.done; });
+		Q.w_wake += now() - it.t_out;
+	}
+
+	// Queues a multi-class 2D coarse call with its group (all K classes together) and sleeps until its batch is home.
+	void submitMulti2D(Item &it, const float *const *mdls, long K,
+	                   int mdlX, int mdlY, int mdlInitY, int maxR, int maxR2_padded, float pf,
+	                   int imgX, int imgY, long image_size)
+	{
+		const long nvox = (long)mdlX * (long)mdlY, len = nvox * 2;
+		const long step = std::max<long>(1, len / 16);
+		const long idx0 = 2L * (-(long)mdlInitY * (long)mdlX);
+		const long c0 = std::max<long>(0, std::min<long>(idx0, std::max<long>(0, len - 16)));
+		std::vector<float> sample;
+		sample.reserve((size_t)K * 32);
+		for (long k = 0; k < K; k++)
+		{
+			const float *m = mdls[k];
+			long ns = 0;
+			for (long i = 0; i < len && ns < 16; i += step, ns++) sample.push_back(m[i]);
+			for (long i = c0; i < len && ns < 32; i++, ns++) sample.push_back(m[i]);
+		}
+		const int geom[9] = {mdlX, mdlY, 0, mdlInitY, 0, maxR, maxR2_padded, imgX, imgY};
+		uint64_t eh = 0x517cc1b727220a95ull ^ (uint64_t)K;
+		for (long k = 0; k < K; k++)
+		{
+			const long ok = it.cls_on[k];
+			eh = (eh ^ (uint64_t)ok) * 0x9E3779B97F4A7C15ull;
+			if (ok > 0) eh = hashFloats(it.euls[k], ok * 9, eh);
+		}
+		it.eh = eh;
+		it.t_in = now();
+
+		std::unique_lock<std::mutex> lk(Q.mu);
+		Group *g = nullptr;
+		for (auto &gp : Q.groups)
+			if (gp->multi2d && gp->nr_classes == K && gp->nvox == nvox && gp->image_size == image_size
+			    && gp->pf == pf && gp->multi_eh == eh
+			    && std::memcmp(gp->geom, geom, sizeof geom) == 0
+			    && gp->sample.size() == sample.size()
+			    && std::memcmp(gp->sample.data(), sample.data(), sample.size() * sizeof(float)) == 0)
+			{ g = gp.get(); break; }
+		if (g == nullptr)
+		{
+			for (size_t i = Q.groups.size(); i-- > 0;)
+				if (Q.groups[i]->q.empty() && !Q.groups[i]->led && !Q.groups[i]->running && Q.groups.size() > 256)
+					Q.groups.erase(Q.groups.begin() + (long)i);
+			Q.groups.emplace_back(new Group);
+			g = Q.groups.back().get();
+			g->multi2d = true; g->nr_classes = K; g->multi_eh = eh;
+			g->nvox = nvox; g->image_size = image_size; g->pf = pf;
+			std::memcpy(g->geom, geom, sizeof geom);
+			g->sample.swap(sample);
+		}
+		it.mdls = mdls;
+		it.nr_classes = K;
 		g->q.push_back(&it);
 		if (g->q.size() == 1 || take(*g).second) Q.cv.notify_all();
 		it.cv.wait(lk, [&] { return it.done; });
@@ -704,6 +851,51 @@ bool diff2Coarse(
 bool candOn()
 {
 	return ensureReady() && g_cand.load(std::memory_order_acquire) != nullptr && !g_check;
+}
+
+double candWindow()
+{
+	const char *win = std::getenv("TT_RELION_CAND_WINDOW");
+	return (win != nullptr && win[0] != '\0') ? std::atof(win) : 0.0;
+}
+
+bool diff2CoarseMulti2D(
+		const float *const *mdlComplexes, long nr_classes,
+		int mdlX, int mdlY, int mdlInitY,
+		int maxR, int maxR2_padded, float padding_factor,
+		int imgX, int imgY,
+		const float *const *eulers, const long *orientation_nums,
+		const float *trans_x, const float *trans_y,
+		const float *Fimg_real, const float *Fimg_imag, const float *corr_img,
+		float *diff2s_out,
+		long translation_num, long image_size)
+{
+	static const bool enabled = []{
+		const char *e = std::getenv("TT_RELION_MULTI2D");
+		return !(e && e[0] == '0' && e[1] == '\0');
+	}();
+	if (!enabled || nr_classes <= 1 || translation_num <= 0 || image_size <= 0)
+		return false;
+	if (!ensureReady() || !nativeOn() || Q.run_multi2d == nullptr)
+		return false;
+	long total_on = 0;
+	for (long k = 0; k < nr_classes; k++) total_on += orientation_nums[k];
+	if (total_on <= 0)
+		return false;
+	Item it;
+	it.kind = 3;
+	it.euls = eulers;
+	it.cls_on = orientation_nums;
+	it.tx = trans_x; it.ty = trans_y;
+	it.re = Fimg_real; it.im = Fimg_imag; it.corr = corr_img;
+	it.on = total_on; it.tn = it.tnum = translation_num;
+	it.out = diff2s_out;
+	t_small = Q.min_ori && total_on < Q.min_ori;
+	if (!t_small)
+		submitMulti2D(it, mdlComplexes, nr_classes, mdlX, mdlY, mdlInitY,
+		              maxR, maxR2_padded, padding_factor, imgX, imgY, image_size);
+	if (it.ok) g_handled.fetch_add(1); else g_declined.fetch_add(1);
+	return it.ok;
 }
 
 long diff2CoarseCand(
@@ -801,6 +993,15 @@ bool diff2Fine(
 {
 	t_ours_valid = false;
 	if (!ensureReady() || !g_fine_usable.load(std::memory_order_acquire) || significant_num <= 0)
+	{
+		g_fine_declined.fetch_add(1);
+		return false;
+	}
+	static const long fine_min_work = []{
+		const char *e = std::getenv("TT_RELION_FINE_MIN_WORK");
+		return (e && e[0]) ? std::atol(e) : 2000000L;
+	}();
+	if (fine_min_work > 0 && mdlZ == 0 && significant_num * image_size < fine_min_work)
 	{
 		g_fine_declined.fetch_add(1);
 		return false;

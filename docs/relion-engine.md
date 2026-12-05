@@ -74,8 +74,8 @@ All Blackhole timings below were measured on a single Blackhole p300c card with 
 |---|---|---|---|---|
 | `Class3D` (`K=3`, 40 A, 200 ptcls, 2 iters) | 16.88 s (`dev=6.76 s`) | 21.74 s | 1.29x faster | Agreement 1.0000, map Pearson 1.0000 |
 | `Class3D` (`K=3`, 15 A, 400 ptcls, 3 iters) | 36.39 s (`dev=22.96 s`) | 40.30 s | 1.11x faster | Agreement 1.0000, map Pearson >= 0.99989 |
-| `Class2D` EM (`K=50`, 200 ptcls, 2 iters) | 33.97 s (`dev=22.48 s`) | 8.22 s | 0.24x (unfinished opt) | Agreement 1.0000, weighted corr 1.0000 |
+| `Class2D` EM (`K=50`, 200 ptcls, 2 iters, 1x BH Galaxy chip) | 11.24 s (`ttb=2.08 s`, 32 batches) | 7.08 s | 4.48x vs unbatched (0.63x wall incl. ~7.5 s init) | Agreement 1.0000, weighted corr 1.0000 |
 
-**Note on `Class2D` throughput:** RELION dispatches each `(particle, class)` separately and the bridge groups by reference pointer, producing 2,561 small launches (`O = 40..60`, `P <= 1275`) at ~8.6 ms/launch host dispatch overhead versus <0.1 ms of Tensix compute. Batching all `K` 2D classes into one `[K * O_psi, P]` device call is the planned optimization to remove this dispatch overhead.
+**Note on `Class2D` throughput:** Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default; disable with `TT_RELION_MULTI2D=0`) packs all `K` classes per particle into one `[K * O_psi, P]` device call and keeps tiny 2D fine calls (`significant_num * image_size < 2e6`, configurable via `TT_RELION_FINE_MIN_WORK`) on CPU. On `K=50` at 256 px (AICLK 1331 to 1350 MHz, median 1350 MHz), this cuts device launches from 3,185 to 32 and wall time from 50.36 s to 11.24 s (`ttb=2.08 s`, 4.48x faster); at 1,000 particles marginal throughput is 1.14x faster than 16-core CPU (`9.03` vs `10.25` ms/particle-iter) once the ~7.5 s one-time device open is amortized.
 
 For full 32-chip Blackhole Galaxy `Refine3D` scaling (1,338 s on EMPIAR-10028 80S ribosome, 2.08x vs 8x A100 at 3.24 A), see [benchmarks.md](benchmarks.md).
