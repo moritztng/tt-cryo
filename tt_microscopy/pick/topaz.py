@@ -306,7 +306,7 @@ class TTNNTopazPicker:
             ),
             "res1_conv0": TTNNConv2dOp.from_torch(
                 sd["features.features.1.conv0.weight"], sd["features.features.1.conv0.bias"],
-                stride=1, padding=1, dilation=1, activation="relu", deallocate_activation=True, **kw_l1
+                stride=1, padding=1, dilation=1, activation="relu", deallocate_activation=False, **kw_l1
             ),
             "res1_conv1": TTNNConv2dOp.from_torch(
                 sd["features.features.1.conv1.weight"], sd["features.features.1.conv1.bias"],
@@ -348,7 +348,7 @@ class TTNNTopazPicker:
             ),
             "classifier": TTNNConv2dOp.from_torch(
                 sd["classifier.weight"], sd["classifier.bias"],
-                stride=1, padding=0, dilation=1, activation=None, output_layout="row_major",
+                stride=1, padding=0, dilation=1, activation=None, output_layout="tile",
                 deallocate_activation=True, reshard_if_not_optimal=True, **kw_l1
             ),
         }
@@ -427,15 +427,14 @@ class TTNNTopazPicker:
         # conv0 via space-to-depth (HEIGHT_SHARDED L1)
         h, hh, hw = ops["conv0_s2d"](x, self.device, cc, b, hs, ws)
 
-        # res1 (same-padded, zero intermediate border crop)
-        skip1 = ttnn.sharded_to_interleaved(h, ttnn.DRAM_MEMORY_CONFIG)
+        # res1 (same-padded, in-L1 sharded skip add; zero intermediate border crop)
         r, rh, rw = ops["res1_conv0"](h, self.device, cc, b, hh, hw)
         r, rh, rw = ops["res1_conv1"](r, self.device, cc, b, rh, rw)
-        r_dram = ttnn.sharded_to_interleaved(r, ttnn.DRAM_MEMORY_CONFIG)
+        h_l1 = ttnn.add(r, h, activations=relu_act, memory_config=r.memory_config())
         ttnn.deallocate(r)
-        h = ttnn.add(r_dram, skip1, activations=relu_act)
-        ttnn.deallocate(r_dram)
-        ttnn.deallocate(skip1)
+        ttnn.deallocate(h)
+        h = ttnn.sharded_to_interleaved(h_l1, ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(h_l1)
 
         # res2 (same-padded stride=2 + 1x1 stride=2 proj on ROW_MAJOR)
         r, rh, rw = ops["res2_conv0"](h, self.device, cc, b, hh, hw)
@@ -472,11 +471,11 @@ class TTNNTopazPicker:
         y, yh, yw = ops["classifier"](h, self.device, cc, b, hh, hw)
         y_dram = ttnn.sharded_to_interleaved(y, ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(y)
-        if y_dram.layout != ttnn.ROW_MAJOR_LAYOUT:
-            y_rm = ttnn.to_layout(y_dram, ttnn.ROW_MAJOR_LAYOUT)
-            ttnn.deallocate(y_dram)
-            y_dram = y_rm
-        return y_dram, yh, yw
+        y_t = ttnn.transpose(y_dram, -2, -1)
+        ttnn.deallocate(y_dram)
+        y_rm = ttnn.to_layout(y_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(y_t)
+        return y_rm, yh, yw
 
     def _run_dense_hier_graph_l1(
         self, x: Any, hs: int, ws: int, h4: int, w4: int
@@ -496,16 +495,15 @@ class TTNNTopazPicker:
         cc4 = self._conv4_compute_config
         relu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]
 
-        # Stage 1 (b=1 outer phase): conv0 + res1 + res2 (stride=1)
+        # Stage 1 (b=1 outer phase): conv0 + in-L1 res1 + res2 (stride=1)
         h, hh, hw = ops["conv0_s2d"](x, self.device, cc, 1, hs, ws)
-        skip1 = ttnn.sharded_to_interleaved(h, ttnn.DRAM_MEMORY_CONFIG)
         r, rh, rw = ops["res1_conv0"](h, self.device, cc, 1, hh, hw)
         r, rh, rw = ops["res1_conv1"](r, self.device, cc, 1, rh, rw)
-        r_dram = ttnn.sharded_to_interleaved(r, ttnn.DRAM_MEMORY_CONFIG)
+        h_l1 = ttnn.add(r, h, activations=relu_act, memory_config=r.memory_config())
         ttnn.deallocate(r)
-        h = ttnn.add(r_dram, skip1, activations=relu_act)
-        ttnn.deallocate(r_dram)
-        ttnn.deallocate(skip1)
+        ttnn.deallocate(h)
+        h = ttnn.sharded_to_interleaved(h_l1, ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(h_l1)
 
         r, rh, rw = ops["res2_conv0"](h, self.device, cc, 1, hh, hw)
         r, rh, rw = ops["res2_conv1_s1"](r, self.device, cc, 1, rh, rw)
@@ -517,65 +515,55 @@ class TTNNTopazPicker:
         ttnn.deallocate(r_dram)
         ttnn.deallocate(p_dram)
 
-        # On-device 2x2 sub-phase split (cropping 6-px border from res1 + res2)
-        sub2_h = h4 // 4 + 10
-        sub2_w = w4 // 4 + 10
+        # Single-permute 2x2 sub-phase split: (hh, hw, c2) -> (4, sh, sw, c2).
+        # Because h4, w4 are multiples of 4, hh = h4//2 + 32 and hw = w4//2 + 32 are always even.
+        # Skipping intermediate 128-ch border crops and cropping the 1-ch output on host
+        # (valid interior [6 : 6 + h4//4, 6 : 6 + w4//4]) is mathematically identical.
+        sh, sw = hh // 2, hw // 2
         h2_rm = ttnn.to_layout(h2, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(h2)
-        h2_4d = ttnn.reshape(h2_rm, (1, hh, hw, c2))
+        h2_5d = ttnn.reshape(h2_rm, (sh, 2, sw, 2, c2))
+        h2_p = ttnn.permute(h2_5d, (1, 3, 0, 2, 4))
+        ttnn.deallocate(h2_5d)
+        h2_4 = ttnn.reshape(h2_p, (4, sh, sw, c2))
 
-        subs = []
-        for sy in range(2):
-            for sx in range(2):
-                s_rm = ttnn.slice(
-                    h2_4d,
-                    [0, 6 + sy, 6 + sx, 0],
-                    [1, 6 + sy + 2 * sub2_h, 6 + sx + 2 * sub2_w, c2],
-                    [1, 2, 2, 1],
-                )
-                subs.append(s_rm)
-        ttnn.deallocate(h2_4d)
-
-        # Stage 2: batch 2 sub-phases at a time (B=2) through res3 + L1-full conv4 + classifier
+        # Stage 2: B=1 per sub-phase through res3 + L1-full conv4 + classifier (zero device crops)
         outs = []
         yh = yw = 0
-        for pair_i in range(2):
-            pair_rm = ttnn.concat([subs[pair_i * 2], subs[pair_i * 2 + 1]], dim=0)
-            ttnn.deallocate(subs[pair_i * 2])
-            ttnn.deallocate(subs[pair_i * 2 + 1])
+        for s_i in range(4):
+            sub = ttnn.slice(h2_4, [s_i, 0, 0, 0], [s_i + 1, sh, sw, c2])
             sub_tile = ttnn.to_layout(
-                ttnn.reshape(pair_rm, (1, 1, 2 * sub2_h * sub2_w, c2)),
+                ttnn.reshape(sub, (1, 1, sh * sw, c2)),
                 ttnn.TILE_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            ttnn.deallocate(pair_rm)
-            r3, r3h, r3w = ops["res3_conv0"](sub_tile, self.device, cc, 2, sub2_h, sub2_w)
-            r3, r3h, r3w = ops["res3_conv1"](r3, self.device, cc, 2, r3h, r3w)
+            ttnn.deallocate(sub)
+            r3, r3h, r3w = ops["res3_conv0"](sub_tile, self.device, cc, 1, sh, sw)
+            r3, r3h, r3w = ops["res3_conv1"](r3, self.device, cc, 1, r3h, r3w)
             r3_dram = ttnn.sharded_to_interleaved(r3, ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(r3)
             h3 = ttnn.add(r3_dram, sub_tile, activations=relu_act)
             ttnn.deallocate(r3_dram)
             ttnn.deallocate(sub_tile)
 
-            h3_c, c4h, c4w = self._crop_border_nhwc(h3, 2, sub2_h, sub2_w, c2, 3, to_tile=True)
-            ttnn.deallocate(h3)
-            if (2 * c4h * c4w) <= self._CONV4_L1_MAX_PIXELS:
-                h4_t, h4h, h4w = ops["conv4_l1"](h3_c, self.device, cc4, 2, c4h, c4w)
+            if (sh * sw) <= self._CONV4_L1_MAX_PIXELS:
+                h4_t, h4h, h4w = ops["conv4_l1"](h3, self.device, cc4, 1, sh, sw)
             else:
-                h4_t, h4h, h4w = ops["conv4_dram"](h3_c, self.device, cc4, 2, c4h, c4w)
-            y, yh, yw = ops["classifier"](h4_t, self.device, cc, 2, h4h, h4w)
+                h4_t, h4h, h4w = ops["conv4_dram"](h3, self.device, cc4, 1, sh, sw)
+            y, yh, yw = ops["classifier"](h4_t, self.device, cc, 1, h4h, h4w)
             y_dram = ttnn.sharded_to_interleaved(y, ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(y)
-            if y_dram.layout != ttnn.ROW_MAJOR_LAYOUT:
-                y_rm = ttnn.to_layout(y_dram, ttnn.ROW_MAJOR_LAYOUT)
-                ttnn.deallocate(y_dram)
-                y_dram = y_rm
             outs.append(y_dram)
+        ttnn.deallocate(h2_4)
 
         cat = ttnn.concat(outs, dim=2)
         for o in outs:
             ttnn.deallocate(o)
-        return cat, yh, yw
+        cat_t = ttnn.transpose(cat, -2, -1)
+        ttnn.deallocate(cat)
+        cat_rm = ttnn.to_layout(cat_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(cat_t)
+        return cat_rm, yh, yw
 
     def _run_strided_graph_dram(self, x: Any, b: int, hs: int, ws: int) -> tuple[Any, int, int]:
         import ttnn
@@ -615,48 +603,57 @@ class TTNNTopazPicker:
         return self._run_strided_graph_dram(x, b, hs, ws)
 
     @staticmethod
-    def _prep_nchw_chunk(x_nchw: np.ndarray) -> tuple[torch.Tensor, int, int, int, int, int]:
+    def _fp32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+        u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+        return ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(
+            np.uint16
+        )
+
+    @classmethod
+    def _prep_nchw_chunk(cls, x_nchw: np.ndarray) -> tuple[torch.Tensor, int, int, int, int, int]:
         b, _, h_in, w_in = x_nchw.shape
         pad_h = h_in % 2
         pad_w = w_in % 2
+        hs = (h_in + pad_h) // 2
+        ws = (w_in + pad_w) // 2
+        bf16 = cls._fp32_to_bf16_u16(x_nchw[:, 0, :, :])
         if pad_h or pad_w:
-            x_nchw = np.pad(x_nchw, ((0, 0), (0, 0), (0, pad_h), (0, pad_w)), mode="constant")
-        x_nhwc = space_to_depth_2x2_nhwc(np.asarray(x_nchw, dtype=np.float32))
-        hs, ws = int(x_nhwc.shape[1]), int(x_nhwc.shape[2])
+            bf16_pad = np.zeros((b, 2 * hs, 2 * ws), dtype=np.uint16)
+            bf16_pad[:, :h_in, :w_in] = bf16
+            bf16 = bf16_pad
+        u32 = bf16.view(np.uint32)
+        s2d_u32 = np.empty((b, hs, ws, 2), dtype=np.uint32)
+        s2d_u32[:, :, :, 0] = u32[:, 0::2, :]
+        s2d_u32[:, :, :, 1] = u32[:, 1::2, :]
+        t_host = torch.from_numpy(s2d_u32.view(np.uint16).reshape(b, hs, ws, 4)).view(torch.bfloat16)
         wide = wide_row_major_shape((b, hs, ws, 4))
-        t_host = float32_to_bf16_torch(x_nhwc)
-        t_in = t_host.reshape(wide).contiguous() if wide is not None else t_host.contiguous()
+        t_in = t_host.reshape(wide) if wide is not None else t_host
         exp_h = (h_in - RESNET8_RECEPTIVE_FIELD) // 4 + 1
         exp_w = (w_in - RESNET8_RECEPTIVE_FIELD) // 4 + 1
         return t_in, b, hs, ws, exp_h, exp_w
 
-    @staticmethod
+    @classmethod
     def _prep_dense_outer_bf16(
-        arr: np.ndarray, h4: int, w4: int, hs: int, ws: int
+        cls, arr: np.ndarray, h4: int, w4: int, hs: int, ws: int
     ) -> list[torch.Tensor]:
         """Convert padded micrograph to bf16 once and extract 4 space-to-depth outer phases."""
         h, w = arr.shape
-        x_pad = np.pad(
-            arr,
-            (
-                (RESNET8_PAD, RESNET8_PAD + (h4 - h) + 2),
-                (RESNET8_PAD, RESNET8_PAD + (w4 - w) + 2),
-            ),
-            mode="constant",
-        )
-        # Single float32 -> bf16 (uint16) conversion for the entire padded micrograph
-        bf16_u16 = float32_to_bf16_torch(x_pad).view(torch.uint16).numpy()
+        h_pad = h + 2 * RESNET8_PAD + (h4 - h) + 2
+        w_pad = w + 2 * RESNET8_PAD + (w4 - w) + 2
+        bf16_u16 = np.zeros((h_pad, w_pad), dtype=np.uint16)
+        bf16_u16[RESNET8_PAD : RESNET8_PAD + h, RESNET8_PAD : RESNET8_PAD + w] = cls._fp32_to_bf16_u16(arr)
         wide = wide_row_major_shape((1, hs, ws, 4))
         chunks: list[torch.Tensor] = []
         h2, w2 = hs * 2, ws * 2
         for dy0 in (0, 1):
             for dx0 in (0, 1):
                 sub = bf16_u16[dy0 : dy0 + h2, dx0 : dx0 + w2]
-                s2d = np.ascontiguousarray(
-                    sub.reshape(hs, 2, ws, 2).transpose(0, 2, 1, 3).reshape(1, hs, ws, 4)
-                )
-                t = torch.from_numpy(s2d).view(torch.bfloat16)
-                chunks.append(t.reshape(wide).contiguous() if wide is not None else t.contiguous())
+                u32 = np.ascontiguousarray(sub).view(np.uint32)
+                s2d_u32 = np.empty((hs, ws, 2), dtype=np.uint32)
+                s2d_u32[:, :, 0] = u32[0::2, :]
+                s2d_u32[:, :, 1] = u32[1::2, :]
+                t = torch.from_numpy(s2d_u32.view(np.uint16).reshape(1, hs, ws, 4)).view(torch.bfloat16)
+                chunks.append(t.reshape(wide) if wide is not None else t)
         return chunks
 
     def _ensure_trace(
@@ -682,7 +679,7 @@ class TTNNTopazPicker:
         ttnn.copy_host_to_device_tensor(xh, x_dev)
         x_4d = ttnn.reshape(x_dev, (b, hs, ws, 4)) if wide is not None else x_dev
         y_rm, yh, yw = self._run_strided_graph(x_4d, b, hs, ws, use_l1=use_l1)
-        out_wide = wide_row_major_shape((b, yh, yw, 1))
+        out_wide = None if use_l1 else wide_row_major_shape((b, yh, yw, 1))
         out_w = ttnn.reshape(y_rm, out_wide) if out_wide is not None else y_rm
         ttnn.synchronize_device(self.device)
         out = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(b, yh, yw)
@@ -725,8 +722,7 @@ class TTNNTopazPicker:
         ttnn.copy_host_to_device_tensor(xh, x_dev)
         x_4d = ttnn.reshape(x_dev, (1, hs, ws, 4)) if wide is not None else x_dev
         y_cat, yh, yw = self._run_dense_hier_graph_l1(x_4d, hs, ws, h4, w4)
-        out_wide = wide_row_major_shape((4, yh, yw, 1))
-        out_w = ttnn.reshape(y_cat, out_wide) if out_wide is not None else y_cat
+        out_w = y_cat
         ttnn.synchronize_device(self.device)
         out = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(4, yh, yw)
         try:
@@ -734,7 +730,7 @@ class TTNNTopazPicker:
             try:
                 x_4d_t = ttnn.reshape(x_dev, (1, hs, ws, 4)) if wide is not None else x_dev
                 y_cat_t, yh_t, yw_t = self._run_dense_hier_graph_l1(x_4d_t, hs, ws, h4, w4)
-                out_w_t = ttnn.reshape(y_cat_t, out_wide) if out_wide is not None else y_cat_t
+                out_w_t = y_cat_t
             finally:
                 ttnn.end_trace_capture(self.device, tid, cq_id=0)
             ttnn.synchronize_device(self.device)
@@ -956,8 +952,9 @@ class TTNNTopazPicker:
                         out = np.empty((h4, w4), dtype=np.float32)
                         for o_i, (dy0, dx0) in enumerate(outer_phases):
                             p_arr = preds[k * 4 + o_i]
+                            qh, qw = h4 // 4, w4 // 4
                             for s_i, (sy, sx) in enumerate(sub_phases):
-                                out[dy0 + 2 * sy :: 4, dx0 + 2 * sx :: 4] = p_arr[s_i]
+                                out[dy0 + 2 * sy :: 4, dx0 + 2 * sx :: 4] = p_arr[s_i, 6 : 6 + qh, 6 : 6 + qw]
                         outputs[idx] = out[:h, :w]
                 else:
                     sub_h = h4 + 2 * RESNET8_PAD - 3
