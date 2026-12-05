@@ -28,7 +28,7 @@ See [resident-estep.md](resident-estep.md) and [particle-prep.md](particle-prep.
 
 Select a preset with `--preset`:
 
-- `workstation` (default): 1 to 4 Blackhole cards (QuietBox 2). Enables the resident engine, `TT_RELION_BATCH=32` (automatically capped to `--j` threads), and `TT_RELION_BATCH_WAIT_MS=6` to coalesce full worker batches cleanly.
+- `workstation` (default): 1 to 4 Blackhole cards (QuietBox 2). Enables the resident engine, fused direct fine-pass scoring (`TT_RELION_OWN_FORM=1`, `TT_RELION_OWN_DIRECT=1`, `TT_RELION_OWN_FOLD=1`), `TT_RELION_BATCH=32` (automatically capped to `--j` threads), and `TT_RELION_BATCH_WAIT_MS=6` to coalesce full worker batches cleanly while keeping exact Ozaki coarse scoring (`TT_RELION_COARSE_HIFI4=0`) for multi-class `Class3D` parity.
 - `galaxy`: 32-chip Blackhole Galaxy. Tunes batch sizing, candidate windows, and host worker threads for 32-card MPI runs.
 - `cpu`: runs the RELION CPU fixes without opening a Tenstorrent device.
 
@@ -72,8 +72,8 @@ All Blackhole timings below were measured on a single Blackhole p300c card with 
 
 | Job | 1x Blackhole | 16-core CPU | Ratio | Parity vs CPU |
 |---|---|---|---|---|
-| `Class3D` (`K=3`, 40 A, 200 ptcls, 2 iters) | 16.88 s (`dev=6.76 s`) | 21.74 s | 1.29x faster | Agreement 1.0000, map Pearson 1.0000 |
-| `Class3D` (`K=3`, 15 A, 400 ptcls, 3 iters) | 36.39 s (`dev=22.96 s`) | 40.30 s | 1.11x faster | Agreement 1.0000, map Pearson >= 0.99989 |
+| `Class3D` (`K=3`, 40 A, 200 ptcls, 2 iters) | 12.04 s (`dev=3.78-3.86 s`) | 18.27 s | **1.52x** faster | Agreement 1.0000, map Pearson 1.0000 |
+| `Class3D` (`K=3`, 15 A, 400 ptcls, 3 iters) | 19.37 s (`dev=8.91-8.93 s`) | 35.04 s | **1.81x** faster | Agreement 1.0000, map Pearson >= 0.99989 |
 | `Class2D` EM (`K=50`, 200 ptcls, 2 iters, 1x BH Galaxy chip) | 8.89 s (`dev=1.44-1.56 s`, 32 batches) | 6.96 s | 5.67x vs unbatched (0.78x wall incl. 1.3 s JIT) | Agreement 1.0000, weighted corr 1.0000 |
 | `Class2D` EM (`K=50`, 1,000 ptcls, 2 iters, 1x BH Galaxy chip) | 20.61 s (`dev=4.03-4.12 s`, 166 batches) | 23.47 s | **1.14x faster** (1.41x steady state) | Agreement 1.0000, weighted corr 1.0000 |
 

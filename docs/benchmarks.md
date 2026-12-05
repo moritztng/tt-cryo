@@ -19,12 +19,12 @@ Measured on one 32-chip Tenstorrent Blackhole Galaxy versus a tuned 8x NVIDIA A1
 
 ## 2. RELION-5 Classification & InitialModel (Single Blackhole Card vs 16-Core CPU)
 
-Measured on one Blackhole p300c card (`TT_RELION_BATCH_WAIT_MS=2`, warm kernel cache) versus unpatched RELION 5.0 (`--j 16 --cpu`) on the same AMD EPYC host.
+Measured on one Blackhole p300c card (`workstation` preset with `OWN_DIRECT` fine-pass fusion and warm kernel cache) versus unpatched RELION 5.0 (`--j 16 --cpu`) on the same AMD EPYC host (interleaved A/B runs).
 
 | Job | Dataset / Size | 1x Blackhole | 16-core CPU | Ratio | Parity vs CPU | Active AICLK |
 |---|---|---:|---:|---:|---|---|
-| `Class3D` (`K=3`, 40 A) | 256 px, 200 ptcls, 2 iters | **16.88 s** (`dev=6.76 s`) | 21.74 s | **1.29x** | Agreement 1.0000, map Pearson 1.0000 | 1325 to 1350 MHz |
-| `Class3D` (`K=3`, 15 A) | 256 px, 400 ptcls, 3 iters | **36.39 s** (`dev=22.96 s`) | 40.30 s | **1.11x** | Agreement 1.0000, map Pearson >= 0.99989 | 1331 to 1350 MHz |
+| `Class3D` (`K=3`, 40 A) | 256 px, 200 ptcls, 2 iters | **12.04 s** (`dev=3.78-3.86 s`) | 18.27 s | **1.52x** | Agreement 1.0000, map Pearson 1.0000 | 1343 to 1350 MHz |
+| `Class3D` (`K=3`, 15 A) | 256 px, 400 ptcls, 3 iters | **19.37 s** (`dev=8.91-8.93 s`) | 35.04 s | **1.81x** | Agreement 1.0000, map Pearson >= 0.99989 | 1331 to 1350 MHz |
 | `Refine3D` MPI (`-np 3`) | 64 px tutorial, 500 ptcls | **39.01 s** (`dev=21.89 s`) | 52.33 s | **1.34x** | Half-map Pearson 1.0000, FSC 1.0000 | 1337 to 1350 MHz |
 | `Class2D` EM (`K=50`, 200 ptcls) | 256 px, 200 ptcls, 2 iters (1x BH Galaxy chip) | **8.89 s** (`dev=1.44-1.56 s`, 32 batches) | 6.96 s | 5.67x vs unbatched (0.78x wall incl. 1.3 s JIT) | Agreement 1.0000, weighted corr 1.0000 | 1343 to 1350 MHz |
 | `Class2D` EM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 2 iters (1x BH Galaxy chip) | **20.61 s** (`dev=4.03-4.12 s`, 166 batches) | 23.47 s | **1.14x** end-to-end (**1.41x** steady-state/ptcl) | Agreement 1.0000, weighted corr 1.0000 | 1343 to 1350 MHz |

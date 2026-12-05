@@ -234,3 +234,18 @@ def test_version_flag():
         check=True,
     )
     assert f"tt-microscopy {__version__}" in proc.stdout
+
+
+def test_refine_presets_enable_own_direct_and_guard_hifi4():
+    from tt_microscopy.cli import REFINE_PRESETS
+
+    ws = REFINE_PRESETS["workstation"]
+    for key in ("TT_RELION_RESIDENT", "TT_RELION_OWN_FORM", "TT_RELION_OWN_DIRECT", "TT_RELION_OWN_FOLD"):
+        assert ws.get(key) == "1", f"workstation preset missing {key}=1"
+    assert ws.get("TT_RELION_RMIN_EXACT") == "auto"
+    # Coarse HiFi4 bf16 breaks multi-class Class3D parity (0.73 agreement) and must stay off in workstation
+    assert "TT_RELION_COARSE_HIFI4" not in ws
+
+    glx = REFINE_PRESETS["galaxy"]
+    for key in ("TT_RELION_RESIDENT", "TT_RELION_OWN_FORM", "TT_RELION_OWN_DIRECT", "TT_RELION_OWN_FOLD"):
+        assert glx.get(key) == "1", f"galaxy preset missing {key}=1"
