@@ -718,14 +718,14 @@ def run_cli(args: Any) -> int:
         backend=backend,
         chip=chip,
     )
+    from tt_microscopy.ax import EXIT_OK, emit_output
+
     payload = {"status": "ok", "stage": "rank", **res.to_dict()}
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    else:
-        print(
-            f"ClassRanker ({backend}): scored {res.num_scored}/{res.num_classes} classes, "
-            f"selected {res.num_selected} (score >= {min_score}) in {res.elapsed_s*1000:.1f} ms"
-        )
-        if res.particles_star:
-            print(f"  selected particles: {res.num_selected_particles} -> {res.particles_star}")
-    return 0
+    lines = [
+        f"ClassRanker ({backend}): scored {res.num_scored}/{res.num_classes} classes, "
+        f"selected {res.num_selected} (score >= {min_score}) in {res.elapsed_s*1000:.1f} ms"
+    ]
+    if res.particles_star:
+        lines.append(f"  selected particles: {res.num_selected_particles} -> {res.particles_star}")
+    emit_output("rank", payload, as_json=as_json, text_lines=lines, exit_code=EXIT_OK, args=args)
+    return EXIT_OK

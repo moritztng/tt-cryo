@@ -361,7 +361,7 @@ class TTNNTopazDenoiser:
         h_cur, hh, hw = bot_op(cur, self.device, self.compute_config, b, ch, cw)
         hc = bot_op.out_channels
 
-        # Decoder blocks (dec5..dec2 or dec3..dec2) — split c0 eliminates ROW_MAJOR concat
+        # Decoder blocks (dec5..dec2 or dec3..dec2): split c0 eliminates ROW_MAJOR concat
         for blk_idx, (c0_up, c0_sk, c1) in enumerate(self.dec_blocks):
             skip_4d = skips[self.n_levels - 1 - blk_idx]
             if getattr(h_cur, "layout", None) != ttnn.ROW_MAJOR_LAYOUT:
@@ -743,12 +743,18 @@ def run_cli(args: Any) -> int:
         backend=backend,
         chip=chip,
     )
+    from tt_microscopy.ax import EXIT_OK, emit_output
+
     payload = {"status": "ok", "stage": "denoise", **res.to_dict()}
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    else:
-        print(
+    emit_output(
+        "denoise",
+        payload,
+        as_json=as_json,
+        text_lines=[
             f"Topaz-Denoise ({model_name}, {backend}): denoised {res.num_micrographs} micrograph(s) "
             f"in {res.elapsed_s:.2f} s ({res.num_micrographs / max(res.elapsed_s, 1e-6):.2f} micrographs/s)"
-        )
-    return 0
+        ],
+        exit_code=EXIT_OK,
+        args=args,
+    )
+    return EXIT_OK

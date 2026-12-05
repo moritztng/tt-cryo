@@ -1,7 +1,9 @@
 """Command-line interface for tt-microscopy.
 
 Designed for both cryo-EM users and AI agents: every subcommand supports
-``--json`` for structured output and ``--dry-run`` where applicable.
+``--json`` for a uniform structured envelope, deterministic exit codes,
+self-describing ``schema`` / ``--help-json`` introspection, and ``--dry-run``
+where applicable.
 """
 
 from __future__ import annotations
@@ -20,6 +22,19 @@ from pathlib import Path
 from typing import Any
 
 from tt_microscopy import __version__
+from tt_microscopy.ax import (
+    AXArgumentParser,
+    AXParseError,
+    EXIT_OK,
+    EXIT_PREFLIGHT,
+    EXIT_RUNTIME,
+    EXIT_USAGE,
+    classify_exception,
+    detect_subcommand,
+    emit_output,
+    introspect_parser,
+    wants_json,
+)
 from tt_microscopy.pipeline.runner import STAGES, plan_pipeline, run_pipeline
 from tt_microscopy.preprocess.ctf import run_ctf
 from tt_microscopy.preprocess.extract import run_extract
@@ -103,12 +118,25 @@ _NEURAL_STAGE_BACKENDS: dict[str, tuple[str, str]] = {
 }
 
 
-def _emit(payload: dict[str, Any], as_json: bool, text_lines: list[str]) -> None:
-    if as_json:
-        print(json.dumps(payload, indent=2, sort_keys=False))
-    else:
-        for line in text_lines:
-            print(line)
+def _emit(
+    command: str,
+    payload: dict[str, Any],
+    as_json: bool,
+    text_lines: list[str],
+    *,
+    exit_code: int = EXIT_OK,
+    error: str | None = None,
+    args: Any = None,
+) -> None:
+    emit_output(
+        command,
+        payload,
+        as_json=as_json,
+        text_lines=text_lines,
+        exit_code=exit_code,
+        error=error,
+        args=args,
+    )
 
 
 def _child_stdout_for_json(as_json: bool) -> Any:
@@ -167,8 +195,62 @@ def _cmd_info(args: argparse.Namespace) -> int:
         f"  pipeline stages: {', '.join(STAGES)}",
         "  EMPIAR-10028:    1,338 s on 32 BH chips (2.08x vs 8x A100, 3.31x/$, 3.24 A)",
     ]
-    _emit(payload, args.json, lines)
-    return 0
+    _emit("info", payload, args.json, lines, exit_code=EXIT_OK, args=args)
+    return EXIT_OK
+
+
+def _cmd_schema(args: argparse.Namespace) -> int:
+    parser = build_parser()
+    subcmd = getattr(args, "subcommand_name", None)
+    try:
+        spec = introspect_parser(parser, subcommand=subcmd)
+    except ValueError as exc:
+        msg = str(exc)
+        _emit(
+            "schema",
+            {"status": "error", "error": msg},
+            args.json,
+            [f"error: {msg}"],
+            exit_code=EXIT_USAGE,
+            error=msg,
+            args=args,
+        )
+        return EXIT_USAGE
+
+    if args.json:
+        _emit("schema", spec, True, [], exit_code=EXIT_OK, args=args)
+        return EXIT_OK
+
+    if subcmd is not None:
+        cs = spec["command_spec"]
+        lines = [
+            f"tt-microscopy {cs['name']} ({cs['status']}, hardware={cs.get('hardware', 'cpu')})",
+            f"  description: {cs.get('description', '')}",
+        ]
+        if cs.get("inputs"):
+            lines.append("  inputs:      " + ", ".join(cs["inputs"]))
+        if cs.get("outputs"):
+            lines.append("  outputs:     " + ", ".join(cs["outputs"]))
+        for opt in cs.get("options", []):
+            flags = ", ".join(opt["flags"])
+            req = " (required)" if opt.get("required") else ""
+            lines.append(f"  {flags:26s} {opt.get('type', 'string')}{req}: {opt.get('help', '')}")
+        _emit("schema", spec, False, lines, exit_code=EXIT_OK, args=args)
+        return EXIT_OK
+
+    lines = [
+        f"tt-microscopy {__version__} CLI schema (v{spec['schema_version']})",
+        "Available commands:",
+    ]
+    for name, cs in spec["commands"].items():
+        lines.append(f"  {name:14s} [{cs['hardware']:16s}] {cs['description']}")
+    if spec.get("planned_commands"):
+        lines.append("Forward-compatible planned commands:")
+        for name, cs in spec["planned_commands"].items():
+            lines.append(f"  {name:14s} [{cs['hardware']:16s}] {cs['description']}")
+    lines.append("Run `tt-microscopy schema <command> --json` for full machine-readable flags and contracts.")
+    _emit("schema", spec, False, lines, exit_code=EXIT_OK, args=args)
+    return EXIT_OK
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -301,6 +383,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     errors = [c for c in checks if c["status"] == "error"]
     warnings = [c for c in checks if c["status"] == "warn"]
     overall = "error" if errors else ("warn" if warnings else "ok")
+    exit_code = EXIT_PREFLIGHT if errors else EXIT_OK
 
     payload = {
         "status": overall,
@@ -316,8 +399,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         lines.append(f"  [{tag}] {c['name']}: {c['detail']}")
         if "fix" in c:
             lines.append(f"         fix: {c['fix']}")
-    _emit(payload, args.json, lines)
-    return 1 if errors else 0
+    _emit("doctor", payload, args.json, lines, exit_code=exit_code, args=args)
+    return exit_code
 
 
 def _cmd_build_relion(args: argparse.Namespace) -> int:
@@ -327,8 +410,16 @@ def _cmd_build_relion(args: argparse.Namespace) -> int:
 
     if out_dir.exists() and not args.force and not args.dry_run:
         msg = f"Output directory already exists: {out_dir} (pass --force to overwrite)."
-        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
-        return 1
+        _emit(
+            "build-relion",
+            {"status": "error", "error": msg},
+            args.json,
+            [f"error: {msg}"],
+            exit_code=EXIT_USAGE,
+            error=msg,
+            args=args,
+        )
+        return EXIT_USAGE
 
     if preset == "cpu-fixes":
         patches = [str(INTEGRATIONS_DIR / p) for p in CPU_FIX_PATCHES]
@@ -383,8 +474,8 @@ def _cmd_build_relion(args: argparse.Namespace) -> int:
         for cmd in steps:
             lines.append("  cmd: " + " ".join(cmd))
         lines.append(f"  out: {payload['binary']}")
-        _emit(payload, args.json, lines)
-        return 0
+        _emit("build-relion", payload, args.json, lines, exit_code=EXIT_OK, args=args)
+        return EXIT_OK
 
     if out_dir.exists() and args.force:
         shutil.rmtree(out_dir)
@@ -397,15 +488,31 @@ def _cmd_build_relion(args: argparse.Namespace) -> int:
             rc = subprocess.call(cmd, env=run_env, stdout=child_stdout)
         except FileNotFoundError:
             err = f"Executable not found: {cmd[0]}. Install it or check PATH (pass --cmake PATH for cmake)."
-            _emit({"status": "error", "error": err, "command": cmd, "returncode": 127}, args.json, [f"error: {err}"])
-            return 127
+            _emit(
+                "build-relion",
+                {"status": "error", "error": err, "command": cmd, "returncode": 127},
+                args.json,
+                [f"error: {err}"],
+                exit_code=EXIT_PREFLIGHT,
+                error=err,
+                args=args,
+            )
+            return EXIT_PREFLIGHT
         if rc != 0:
             err = f"Command failed with exit code {rc}: {' '.join(cmd)}"
-            _emit({"status": "error", "error": err, "command": cmd, "returncode": rc}, args.json, [f"error: {err}"])
-            return rc
+            _emit(
+                "build-relion",
+                {"status": "error", "error": err, "command": cmd, "returncode": rc},
+                args.json,
+                [f"error: {err}"],
+                exit_code=EXIT_RUNTIME,
+                error=err,
+                args=args,
+            )
+            return EXIT_RUNTIME
 
-    _emit(payload, args.json, [f"Built {payload['binary']}"])
-    return 0
+    _emit("build-relion", payload, args.json, [f"Built {payload['binary']}"], exit_code=EXIT_OK, args=args)
+    return EXIT_OK
 
 
 def _cmd_motioncorr(args: argparse.Namespace) -> int:
@@ -428,6 +535,14 @@ def _cmd_motioncorr(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         child_stdout=child_stdout,
     )
+    ok = payload["status"] in ("ok", "dry-run")
+    raw_rc = int(payload.get("returncode", 0 if ok else 1))
+    if ok:
+        exit_code = EXIT_OK
+    elif raw_rc == 127 or "not found" in str(payload.get("error", "")).lower():
+        exit_code = EXIT_PREFLIGHT
+    else:
+        exit_code = EXIT_RUNTIME
     lines = [f"tt-microscopy motioncorr ({payload['status']}, backend={args.backend})"]
     if payload.get("command"):
         lines.append("  cmd: " + " ".join(payload["command"]))
@@ -435,8 +550,8 @@ def _cmd_motioncorr(args: argparse.Namespace) -> int:
         lines.append(f"  star: {payload['output_star']} ({len(payload.get('movies', []))} movies)")
     if payload.get("error"):
         lines.append(f"  error: {payload['error']}")
-    _emit(payload, args.json, lines)
-    return 0 if payload["status"] in ("ok", "dry-run") else int(payload.get("returncode", 1))
+    _emit("motioncorr", payload, args.json, lines, exit_code=exit_code, error=payload.get("error"), args=args)
+    return exit_code
 
 
 def _cmd_preprocess(args: argparse.Namespace) -> int:
@@ -465,8 +580,16 @@ def _cmd_preprocess(args: argparse.Namespace) -> int:
     elif stage == "extract":
         if not args.coords:
             msg = "--coords is required for --stage extract."
-            _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
-            return 2
+            _emit(
+                "preprocess",
+                {"status": "error", "stage": "extract", "error": msg},
+                args.json,
+                [f"error: {msg}"],
+                exit_code=EXIT_USAGE,
+                error=msg,
+                args=args,
+            )
+            return EXIT_USAGE
         payload = run_extract(
             args.input,
             args.coords,
@@ -478,9 +601,25 @@ def _cmd_preprocess(args: argparse.Namespace) -> int:
         )
     else:
         msg = f"Unknown preprocess stage: {stage}"
-        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
-        return 2
+        _emit(
+            "preprocess",
+            {"status": "error", "error": msg},
+            args.json,
+            [f"error: {msg}"],
+            exit_code=EXIT_USAGE,
+            error=msg,
+            args=args,
+        )
+        return EXIT_USAGE
 
+    ok = payload["status"] in ("ok", "dry-run")
+    raw_rc = int(payload.get("returncode", 0 if ok else 1))
+    if ok:
+        exit_code = EXIT_OK
+    elif raw_rc == 127 or "not found" in str(payload.get("error", "")).lower():
+        exit_code = EXIT_PREFLIGHT
+    else:
+        exit_code = EXIT_RUNTIME
     lines = [
         f"tt-microscopy preprocess ({payload['status']}, stage={stage})",
     ]
@@ -488,8 +627,8 @@ def _cmd_preprocess(args: argparse.Namespace) -> int:
         lines.append("  cmd: " + " ".join(payload["command"]))
     if payload.get("error"):
         lines.append(f"  error: {payload['error']}")
-    _emit(payload, args.json, lines)
-    return 0 if payload["status"] in ("ok", "dry-run") else int(payload.get("returncode", 1))
+    _emit("preprocess", payload, args.json, lines, exit_code=exit_code, error=payload.get("error"), args=args)
+    return exit_code
 
 
 def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks: bool) -> int:
@@ -499,8 +638,16 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
 
     if not relion_args:
         msg = f"Pass RELION arguments after `--`, e.g.: tt-microscopy {stage} -- --i particles.star --o out/run ..."
-        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
-        return 2
+        _emit(
+            stage,
+            {"status": "error", "stage": stage, "error": msg},
+            args.json,
+            [f"error: {msg}"],
+            exit_code=EXIT_USAGE,
+            error=msg,
+            args=args,
+        )
+        return EXIT_USAGE
 
     if require_three_ranks and args.ranks < 3 and not args.allow_single_rank:
         msg = (
@@ -508,8 +655,16 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
             "(RELION requires >= 3 ranks: 1 leader + 2 half-set followers). "
             "Pass --allow-single-rank to override."
         )
-        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
-        return 2
+        _emit(
+            stage,
+            {"status": "error", "stage": stage, "error": msg},
+            args.json,
+            [f"error: {msg}"],
+            exit_code=EXIT_USAGE,
+            error=msg,
+            args=args,
+        )
+        return EXIT_USAGE
 
     default_bin = "relion_refine_mpi" if args.ranks > 1 else "relion_refine"
     relion_bin = args.relion_bin or os.environ.get("RELION_REFINE_MPI") or shutil.which(default_bin)
@@ -527,8 +682,16 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
                 f"{missing_desc}. Pass --relion-bin PATH, set RELION_REFINE_MPI, "
                 "or run `tt-microscopy build-relion --out ./relion-build`."
             )
-            _emit({"status": "error", "stage": stage, "error": msg}, args.json, [f"error: {msg}"])
-            return 1
+            _emit(
+                stage,
+                {"status": "error", "stage": stage, "error": msg},
+                args.json,
+                [f"error: {msg}"],
+                exit_code=EXIT_PREFLIGHT,
+                error=msg,
+                args=args,
+            )
+            return EXIT_PREFLIGHT
 
     # Always ensure --cpu is present so RELION enters src/acc/tt instead of silently running scalar CPU.
     injected_cpu = False
@@ -567,8 +730,16 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
         mpirun_exists = Path(str(mpirun)).is_file() or shutil.which(str(mpirun)) is not None
         if not args.dry_run and not mpirun_exists:
             msg = f"mpirun not found ('{mpirun}'). Install OpenMPI or pass --mpirun PATH."
-            _emit({"status": "error", "stage": stage, "error": msg}, args.json, [f"error: {msg}"])
-            return 1
+            _emit(
+                stage,
+                {"status": "error", "stage": stage, "error": msg},
+                args.json,
+                [f"error: {msg}"],
+                exit_code=EXIT_PREFLIGHT,
+                error=msg,
+                args=args,
+            )
+            return EXIT_PREFLIGHT
         cmd: list[str] = [mpirun, "-n", str(args.ranks)]
         for key in sorted(env_vars.keys()):
             cmd.extend(["-x", key])
@@ -596,8 +767,8 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
         for k in sorted(env_vars.keys()):
             lines.append(f"  env: {k}={env_vars[k]}")
         lines.append("  cmd: " + " ".join(cmd))
-        _emit(payload, args.json, lines)
-        return 0
+        _emit(stage, payload, args.json, lines, exit_code=EXIT_OK, args=args)
+        return EXIT_OK
 
     run_env = os.environ.copy()
     run_env.update(env_vars)
@@ -605,14 +776,15 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
     t0 = time.monotonic()
     rc = subprocess.call(cmd, env=run_env, stdout=child_stdout)
     wall_s = round(time.monotonic() - t0, 3)
+    exit_code = EXIT_OK if rc == 0 else EXIT_RUNTIME
     if args.json:
         payload["returncode"] = rc
         payload["wall_s"] = wall_s
         if rc != 0:
             payload["status"] = "error"
             payload["error"] = f"{stage} exited with code {rc}"
-        _emit(payload, True, [])
-    return rc
+        _emit(stage, payload, True, [], exit_code=exit_code, error=payload.get("error"), args=args)
+    return exit_code
 
 
 def _cmd_refine(args: argparse.Namespace) -> int:
@@ -657,14 +829,14 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
             f"  input:   {in_path}",
             f"  out:     {getattr(args, 'out', None)}",
         ]
-        _emit(payload, args.json, lines)
-        return 0
+        _emit(stage, payload, args.json, lines, exit_code=EXIT_OK, args=args)
+        return EXIT_OK
 
     if not backend_available:
         msg = f"{desc} backend ({mod_name}) is not installed in this build."
         payload["error"] = msg
-        _emit(payload, args.json, [f"error: {msg}"])
-        return 1
+        _emit(stage, payload, args.json, [f"error: {msg}"], exit_code=EXIT_PREFLIGHT, error=msg, args=args)
+        return EXIT_PREFLIGHT
 
     mod = importlib.import_module(mod_name)
     runner = getattr(mod, "run_cli", None)
@@ -672,16 +844,17 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
         msg = f"{mod_name} does not expose a run_cli(args) entry point."
         payload["status"] = "error"
         payload["error"] = msg
-        _emit(payload, args.json, [f"error: {msg}"])
-        return 1
+        _emit(stage, payload, args.json, [f"error: {msg}"], exit_code=EXIT_PREFLIGHT, error=msg, args=args)
+        return EXIT_PREFLIGHT
     try:
         return int(runner(args))
-    except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+    except (FileNotFoundError, RuntimeError, ValueError, OSError, ImportError) as exc:
         msg = str(exc)
+        exit_code = classify_exception(exc)
         payload["status"] = "error"
         payload["error"] = msg
-        _emit(payload, args.json, [f"error: {msg}"])
-        return 1
+        _emit(stage, payload, args.json, [f"error: {msg}"], exit_code=exit_code, error=msg, args=args)
+        return exit_code
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -700,8 +873,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
     except ValueError as exc:
         msg = str(exc)
-        _emit({"status": "error", "error": msg}, args.json, [f"error: {msg}"])
-        return 2
+        _emit("run", {"status": "error", "error": msg}, args.json, [f"error: {msg}"], exit_code=EXIT_USAGE, error=msg, args=args)
+        return EXIT_USAGE
 
     payload: dict[str, Any] = {
         "status": "dry-run" if args.dry_run else "ok",
@@ -711,8 +884,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         lines = [f"tt-microscopy run (dry-run, preset={args.preset}, steps={len(plan.steps)})"]
         for step in plan.steps:
             lines.append(f"  [{step.device:9s}] {step.stage}: {' '.join(step.command)}")
-        _emit(payload, args.json, lines)
-        return 0
+        _emit("run", payload, args.json, lines, exit_code=EXIT_OK, args=args)
+        return EXIT_OK
 
     progress_stream = sys.stderr if args.json else sys.stdout
     child_stdout = _child_stdout_for_json(args.json)
@@ -723,17 +896,30 @@ def _cmd_run(args: argparse.Namespace) -> int:
         child_stdout=child_stdout,
     )
     payload["results"] = [r.to_dict() for r in results]
+    payload["executed"] = [r.stage for r in results if not r.resumed and r.status == "ok"]
+    payload["skipped_resumed"] = [r.stage for r in results if r.resumed]
     if rc != 0:
+        exit_code = EXIT_USAGE if rc == EXIT_USAGE else EXIT_RUNTIME
         payload["status"] = "error"
         payload["error"] = err
         if results:
             payload["failed_stage"] = results[-1].stage
         payload["returncode"] = rc
-        _emit(payload, args.json, [f"error: {err}"])
-        return rc
+        _emit("run", payload, args.json, [f"error: {err}"], exit_code=exit_code, error=err, args=args)
+        return exit_code
 
-    _emit(payload, args.json, [f"Completed {len(results)} pipeline stage(s) in {args.out}"])
-    return 0
+    _emit(
+        "run",
+        payload,
+        args.json,
+        [
+            f"Completed {len(results)} pipeline stage(s) in {args.out} "
+            f"({len(payload['executed'])} executed, {len(payload['skipped_resumed'])} skipped_resumed)"
+        ],
+        exit_code=EXIT_OK,
+        args=args,
+    )
+    return EXIT_OK
 
 
 def _cmd_live(args: argparse.Namespace) -> int:
@@ -743,7 +929,7 @@ def _cmd_live(args: argparse.Namespace) -> int:
 
 
 def _add_relion_subparser(
-    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    sub: argparse._SubParsersAction[AXArgumentParser],
     name: str,
     help_text: str,
     default_ranks: int,
@@ -775,14 +961,19 @@ def _add_relion_subparser(
     p.set_defaults(func=func)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+def build_parser() -> AXArgumentParser:
+    parser = AXArgumentParser(
         prog="tt-microscopy",
         description="Zero-NVIDIA cryo-EM platform on Tenstorrent Blackhole hardware.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"tt-microscopy {__version__}")
+    parser.add_argument(
+        "--help-json",
+        action="store_true",
+        help="Emit machine-readable CLI schema as JSON and exit.",
+    )
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=AXArgumentParser)
 
     p_info = sub.add_parser("info", help="Show version, paths, presets, and headline benchmarks.")
     p_info.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
@@ -792,6 +983,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--relion-bin", help="Path to relion_refine_mpi binary to check.")
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p_doc.set_defaults(func=_cmd_doctor)
+
+    p_schema = sub.add_parser(
+        "schema",
+        help="Emit machine-readable CLI schema, options, I/O contracts, exit codes, and JSON envelope spec.",
+    )
+    p_schema.add_argument(
+        "subcommand_name",
+        nargs="?",
+        default=None,
+        help="Optional subcommand to inspect in detail (omit for full CLI schema).",
+    )
+    p_schema.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_schema.set_defaults(func=_cmd_schema)
 
     p_build = sub.add_parser("build-relion", help="Clone, patch, and build RELION 5 with the Tenstorrent backend.")
     p_build.add_argument("--src", help="Local RELION git repo to clone from (default: github.com/3dem/relion).")
@@ -904,7 +1108,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--relion-bin", help="Path to relion_refine_mpi / relion_refine for RELION stages.")
     p_run.add_argument("--threads", type=int, help="Host CPU thread count for RELION stages (--j).")
     p_run.add_argument("--ranks", type=int, help="MPI rank count for RELION stages.")
-    p_run.add_argument("--resume", action="store_true", help="Skip stages whose expected output already exists.")
+    p_run.add_argument("--resume", action="store_true", help="Skip completed stages with valid receipts and outputs.")
     p_run.add_argument("--dry-run", action="store_true", help="Print the pipeline plan without executing.")
     p_run.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p_run.set_defaults(func=_cmd_run)
@@ -982,9 +1186,56 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    as_json = wants_json(raw_argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
-    return int(args.func(args))
+
+    # Global or per-subcommand --help-json bypasses required argument validation
+    pre_dd = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    if "--help-json" in pre_dd:
+        sub_tok = detect_subcommand([t for t in pre_dd if t != "--help-json"])
+        target = None if sub_tok in ("cli", "schema") else sub_tok
+        try:
+            spec = introspect_parser(parser, subcommand=target)
+        except ValueError as exc:
+            msg = str(exc)
+            _emit("schema", {"status": "error", "error": msg}, True, [], exit_code=EXIT_USAGE, error=msg)
+            return EXIT_USAGE
+        _emit("schema", spec, True, [], exit_code=EXIT_OK)
+        return EXIT_OK
+
+    try:
+        args = parser.parse_args(raw_argv)
+        return int(args.func(args))
+    except AXParseError as exc:
+        if as_json:
+            _emit(
+                exc.command,
+                {"status": "error", "error": exc.message},
+                True,
+                [],
+                exit_code=EXIT_USAGE,
+                error=exc.message,
+            )
+        else:
+            print(f"error: {exc.message}", file=sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:
+        cmd_name = detect_subcommand(raw_argv)
+        exit_code = classify_exception(exc)
+        msg = f"{type(exc).__name__}: {exc}"
+        if as_json:
+            _emit(
+                cmd_name,
+                {"status": "error", "error": msg},
+                True,
+                [],
+                exit_code=exit_code,
+                error=msg,
+            )
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return exit_code
 
 
 if __name__ == "__main__":
