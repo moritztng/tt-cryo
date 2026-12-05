@@ -35,7 +35,7 @@ def factor_length(n: int) -> tuple[int, int]:
     """
     if n <= 0:
         raise ValueError(f"FFT length must be positive, got {n}")
-    if n <= 64:
+    if n <= 256:
         return (n, 1)
 
     root = math.isqrt(n)
@@ -257,8 +257,17 @@ class FFT2DFP32:
         return self._ttnn.to_torch(tensor).to(self._torch.float32).numpy()
 
     def _make_ozaki_ri(self, fr_np: np.ndarray, fi_np: np.ndarray) -> tuple[Any, Any, Any, Any]:
+        n_dim = fr_np.shape[1]
+        n_pad = ((n_dim + 31) // 32) * 32
+        pad_cols = n_pad - n_dim
         fr0, fr1, fr2, fr3 = _ozaki_split_np(fr_np)
         fi0, fi1, fi2, fi3 = _ozaki_split_np(fi_np)
+        if pad_cols > 0:
+            z = np.zeros((fr_np.shape[0], pad_cols), dtype=np.float32)
+            fr0 = np.concatenate([fr0, z], axis=1)
+            fr1 = np.concatenate([fr1, z], axis=1)
+            fr2 = np.concatenate([fr2, z], axis=1)
+            fr3 = np.concatenate([fr3, z], axis=1)
         ttnn = self._ttnn
         return (
             self._to_tt(np.concatenate([fr0, fi0], axis=1), tile=True, dtype=ttnn.bfloat16),
@@ -337,6 +346,19 @@ class FFT2DFP32:
     def _mm_ozaki(self, a_f32: Any, b_slices: tuple[Any, Any, Any, Any]) -> Any:
         """4-slice 5-bit fixed-point Ozaki matmul: ``a_f32 @ sum(b_slices)`` -> FP32."""
         ttnn = self._ttnn
+        rows, cols = int(a_f32.shape[0]), int(a_f32.shape[1])
+        max_rows = 262144
+        if rows > max_rows:
+            parts = []
+            for r0 in range(0, rows, max_rows):
+                r1 = min(r0 + max_rows, rows)
+                sub = ttnn.slice(a_f32, [r0, 0], [r1, cols])
+                parts.append(self._mm_ozaki(sub, b_slices))
+                ttnn.deallocate(sub)
+            out = ttnn.concat(parts, dim=0)
+            for p in parts:
+                ttnn.deallocate(p)
+            return out
         abs_a = ttnn.abs(a_f32)
         max_val = float(ttnn.to_torch(ttnn.max(abs_a)).item())
         ttnn.deallocate(abs_a)
@@ -404,15 +426,16 @@ class FFT2DFP32:
         ttnn = self._ttnn
         rows = int(ar.shape[0])
         if self.precision == "fp32" and f_ri_oz is not None:
+            n_pad = ((n_dim + 31) // 32) * 32
             pr = self._mm_ozaki(ar, f_ri_oz)
             ar_fr = ttnn.slice(pr, [0, 0], [rows, n_dim])
-            ar_fi = ttnn.slice(pr, [0, n_dim], [rows, 2 * n_dim])
+            ar_fi = ttnn.slice(pr, [0, n_pad], [rows, n_pad + n_dim])
             ttnn.deallocate(pr)
             if ai is None:
                 return ar_fr, ar_fi
             pi = self._mm_ozaki(ai, f_ri_oz)
             ai_fr = ttnn.slice(pi, [0, 0], [rows, n_dim])
-            ai_fi = ttnn.slice(pi, [0, n_dim], [rows, 2 * n_dim])
+            ai_fi = ttnn.slice(pi, [0, n_pad], [rows, n_pad + n_dim])
             ttnn.deallocate(pi)
             yr = ttnn.sub(ar_fr, ai_fi)
             yi = ttnn.add(ar_fi, ai_fr)
@@ -497,6 +520,17 @@ class FFT2DFP32:
         ttnn.deallocate(pr)
         return out
 
+    def _reshape_safe(self, t: Any, shape: tuple[int, ...], *, tile_aligned: bool) -> Any:
+        """Reshape a TILE_LAYOUT tensor safely when inner dims are non-tile-aligned."""
+        ttnn = self._ttnn
+        if tile_aligned:
+            return ttnn.reshape(t, shape)
+        rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+        rm_r = ttnn.reshape(rm, shape)
+        out = ttnn.to_layout(rm_r, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(rm)
+        return out
+
     def _fft1d_3d_tt(
         self,
         xr3: Any,
@@ -518,10 +552,14 @@ class FFT2DFP32:
 
         # Step 1: (B, N1, N2) -> (B, N2, N1) -> (B*N2, N1) @ F1 -> (B, N2, N1)
         ar_t = self._transpose_last2(xr3, tile_aligned=tile_aligned)
-        ar = ttnn.reshape(ar_t, (batch * n2, n1))
+        ar = self._reshape_safe(ar_t, (batch * n2, n1), tile_aligned=tile_aligned)
+        if not tile_aligned:
+            ttnn.deallocate(ar_t)
         if xi3 is not None:
             ai_t = self._transpose_last2(xi3, tile_aligned=tile_aligned)
-            ai = ttnn.reshape(ai_t, (batch * n2, n1))
+            ai = self._reshape_safe(ai_t, (batch * n2, n1), tile_aligned=tile_aligned)
+            if not tile_aligned:
+                ttnn.deallocate(ai_t)
         else:
             ai = None
 
@@ -529,8 +567,11 @@ class FFT2DFP32:
         ttnn.deallocate(ar)
         if ai is not None:
             ttnn.deallocate(ai)
-        s1r = ttnn.reshape(s1r_2d, (batch, n2, n1))
-        s1i = ttnn.reshape(s1i_2d, (batch, n2, n1))
+        s1r = self._reshape_safe(s1r_2d, (batch, n2, n1), tile_aligned=tile_aligned)
+        s1i = self._reshape_safe(s1i_2d, (batch, n2, n1), tile_aligned=tile_aligned)
+        if not tile_aligned:
+            ttnn.deallocate(s1r_2d)
+            ttnn.deallocate(s1i_2d)
 
         # Step 2: twiddle multiply (B, N2, N1) * (1, N2, N1)
         tr = ttnn.sub(ttnn.mul(s1r, plan.twr), ttnn.mul(s1i, plan.twi))
@@ -539,16 +580,24 @@ class FFT2DFP32:
         ttnn.deallocate(s1i)
 
         # Step 3: (B, N2, N1) -> (B, N1, N2) -> (B*N1, N2) @ F2 -> (B, N1, N2)
-        br = ttnn.reshape(self._transpose_last2(tr, tile_aligned=tile_aligned), (batch * n1, n2))
-        bi = ttnn.reshape(self._transpose_last2(ti, tile_aligned=tile_aligned), (batch * n1, n2))
+        br_t = self._transpose_last2(tr, tile_aligned=tile_aligned)
+        bi_t = self._transpose_last2(ti, tile_aligned=tile_aligned)
         ttnn.deallocate(tr)
         ttnn.deallocate(ti)
+        br = self._reshape_safe(br_t, (batch * n1, n2), tile_aligned=tile_aligned)
+        bi = self._reshape_safe(bi_t, (batch * n1, n2), tile_aligned=tile_aligned)
+        if not tile_aligned:
+            ttnn.deallocate(br_t)
+            ttnn.deallocate(bi_t)
 
         s2r_2d, s2i_2d = self._project_dft(br, bi, n2, plan.f2_ri, plan.f2_ri_oz, plan.f2r, plan.f2i)
         ttnn.deallocate(br)
         ttnn.deallocate(bi)
-        s2r = ttnn.reshape(s2r_2d, (batch, n1, n2))
-        s2i = ttnn.reshape(s2i_2d, (batch, n1, n2))
+        s2r = self._reshape_safe(s2r_2d, (batch, n1, n2), tile_aligned=tile_aligned)
+        s2i = self._reshape_safe(s2i_2d, (batch, n1, n2), tile_aligned=tile_aligned)
+        if not tile_aligned:
+            ttnn.deallocate(s2r_2d)
+            ttnn.deallocate(s2i_2d)
 
         # Step 4: (B, N1, N2) -> (B, N2, N1)
         yr3 = self._transpose_last2(s2r, tile_aligned=tile_aligned)
@@ -892,7 +941,7 @@ class FFT2DFP32:
                 for i0 in range(0, b, max_chunk):
                     sub = arr[i0 : i0 + max_chunk]
                     cb = sub.shape[0]
-                    full = np.stack([_expand_hermitian_2d(sub[i], h, w) for i in range(cb)], axis=0)
+                    full = _expand_hermitian_2d(sub, h, w)
                     xr = self._to_tt(full.real, tile=True)
                     xi = self._to_tt(full.imag, tile=True)
                     yr, yi = self.fft2_device_batched(xr, xi, cb, h, w, inverse=True)
@@ -927,18 +976,32 @@ class FFT2DFP32:
 
 
 def _expand_hermitian_2d(half: np.ndarray, h: int, w: int) -> np.ndarray:
-    """Expand a half-spectrum ``(H, W//2+1)`` into a full ``(H, W)`` Hermitian spectrum."""
+    """Expand a half-spectrum ``(..., H, W//2+1)`` into a full ``(..., H, W)`` Hermitian spectrum."""
     w_half = w // 2 + 1
-    if half.shape != (h, w_half):
-        raise ValueError(f"Expected half-spectrum shape {(h, w_half)}, got {half.shape}")
-    full = np.empty((h, w), dtype=np.complex64)
-    full[:, :w_half] = half
-    neg_cols = w - w_half
-    if neg_cols > 0:
-        y_neg = (-np.arange(h)) % h
-        src = half[y_neg, 1 : 1 + neg_cols]
-        full[:, w_half:] = np.conj(src[:, ::-1])
-    return full
+    if half.ndim == 2:
+        if half.shape != (h, w_half):
+            raise ValueError(f"Expected half-spectrum shape {(h, w_half)}, got {half.shape}")
+        full = np.empty((h, w), dtype=np.complex64)
+        full[:, :w_half] = half
+        neg_cols = w - w_half
+        if neg_cols > 0:
+            y_neg = (-np.arange(h)) % h
+            src = half[y_neg, 1 : 1 + neg_cols]
+            full[:, w_half:] = np.conj(src[:, ::-1])
+        return full
+    if half.ndim == 3:
+        b = half.shape[0]
+        if half.shape[1:] != (h, w_half):
+            raise ValueError(f"Expected half-spectrum shape {(b, h, w_half)}, got {half.shape}")
+        full = np.empty((b, h, w), dtype=np.complex64)
+        full[:, :, :w_half] = half
+        neg_cols = w - w_half
+        if neg_cols > 0:
+            y_neg = (-np.arange(h)) % h
+            src = half[:, y_neg, 1 : 1 + neg_cols]
+            full[:, :, w_half:] = np.conj(src[:, :, ::-1])
+        return full
+    raise ValueError(f"Expected 2D or 3D half-spectrum, got shape {half.shape}")
 
 
 def phase_correlation_shift(
