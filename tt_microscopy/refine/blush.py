@@ -348,6 +348,7 @@ class BlushUNetTTNN:
         self._up_mat32_4096: Any = None
         self._up_mat32_b2_2: Any = None
         self._up_mat32_b2_128: Any = None
+        self._up_mat32_b2_8192: Any = None
         spatial = self.block_size
         for _ in range(self.depth):
             spatial //= 2
@@ -390,9 +391,16 @@ class BlushUNetTTNN:
                 self._up_mat32_1 = m1
                 self._up_mat32_64 = m64
                 self._up_mat32_4096 = m4096
+                m_b2_8192 = ttnn.from_torch(
+                    mat.reshape(1, 1, 64, 32).repeat(1, 8192, 1, 1).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                )
                 self._up_mat32_b2_2 = m_b2_2
                 self._up_mat32_b2_128 = m_b2_128
-                self._allocations.extend([m1, m64, m4096, m_b2_2, m_b2_128])
+                self._up_mat32_b2_8192 = m_b2_8192
+                self._allocations.extend([m1, m64, m4096, m_b2_2, m_b2_128, m_b2_8192])
 
         # Precompute valid-row masks for any spatial volume N_vox = s^3 not divisible by 32 (e.g. 2^3 = 8)
         self._vox_masks: dict[int, Any] = {}
@@ -752,7 +760,7 @@ class BlushUNetTTNN:
             )
             ttnn.deallocate(yh)
             return ttnn.reshape(yw, (1, 1, 64 * 64 * 64, 32))
-        if return_tile and b == 2 and s == 32 and c_pad == 32 and self._up_mat32_b2_2 is not None:
+        if return_tile and b == 2 and s == 32 and c_pad == 32 and self._up_mat32_b2_8192 is not None:
             t0 = ttnn.to_layout(ttnn.reshape(x, (1, 2, 32, 32768)), ttnn.TILE_LAYOUT, memory_config=l1)
             yd = ttnn.matmul(self._up_mat32_b2_2, t0, memory_config=l1, compute_kernel_config=self.ckc)
             ttnn.deallocate(t0)
@@ -763,17 +771,13 @@ class BlushUNetTTNN:
                 compute_kernel_config=self.ckc,
             )
             ttnn.deallocate(yd)
-            yh_t = ttnn.transpose(ttnn.reshape(yh, (2, 4096, 32, 32)), 2, 3, memory_config=l1)
-            ttnn.deallocate(yh)
-            yw_t = ttnn.matmul(
-                ttnn.reshape(yh_t, (1, 1, 2 * 4096 * 32, 32)),
-                mat_t,
+            yw = ttnn.matmul(
+                self._up_mat32_b2_8192,
+                ttnn.reshape(yh, (1, 8192, 32, 32)),
                 memory_config=l1,
                 compute_kernel_config=self.ckc,
             )
-            ttnn.deallocate(yh_t)
-            yw = ttnn.transpose(ttnn.reshape(yw_t, (2, 4096, 32, 64)), 2, 3, memory_config=l1)
-            ttnn.deallocate(yw_t)
+            ttnn.deallocate(yh)
             return ttnn.reshape(yw, (2, 1, 64 * 64 * 64, 32))
 
         # Axis W: (B, D, H, W, C) -> (B, D, H, C, W)
@@ -964,6 +968,15 @@ class BlushUNetTTNN:
         x_raw = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
         return self._forward_device(x_raw, b=b, dealloc_input=True)
 
+    def read_block_raw(self, pending_out: Any, b: int = 1) -> torch.Tensor:
+        ttnn = self.ttnn
+        if pending_out is None:
+            _, _, out_dev = self._traces[b]
+            return ttnn.to_torch(out_dev)
+        y_raw = ttnn.to_torch(pending_out)
+        ttnn.deallocate(pending_out)
+        return y_raw
+
     def read_block_output(
         self,
         pending_out: Any,
@@ -972,14 +985,8 @@ class BlushUNetTTNN:
         std: torch.Tensor,
         b: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        ttnn = self.ttnn
         s = self.block_size
-        if pending_out is None:
-            _, _, out_dev = self._traces[b]
-            y_host = ttnn.to_torch(out_dev).float().reshape(b, s, 2, s, s)
-        else:
-            y_host = ttnn.to_torch(pending_out).float().reshape(b, s, 2, s, s)
-            ttnn.deallocate(pending_out)
+        y_host = self.read_block_raw(pending_out, b=b).float().reshape(b, s, 2, s, s)
         delta = y_host[:, :, 0, :, :]
         mask_logit = y_host[:, :, 1, :, :]
         output = (grid_standard - delta) * (std + 1e-12) + mean
@@ -1056,41 +1063,52 @@ def make_weight_box(size: int, margin: int = 10) -> np.ndarray:
 def get_radial_mask(box_size: int, radius: float, edge_width: float = 0.0) -> torch.Tensor:
     """Spherical soft cosine mask matching upstream ``relion-blush``."""
     bz2 = box_size / 2.0
-    ls = torch.linspace(-bz2, bz2, box_size)
-    r = torch.stack(torch.meshgrid(ls, ls, ls, indexing="ij"), dim=-1)
-    r = torch.sqrt(torch.sum(torch.square(r), dim=-1))
-    scale = torch.ones_like(r)
+    ls = torch.linspace(-bz2, bz2, box_size, dtype=torch.float32)
+    ls2 = ls * ls
+    r2 = ls2[:, None, None] + ls2[None, :, None] + ls2[None, None, :]
     if edge_width > 0:
+        r = torch.sqrt(r2)
+        scale = torch.ones_like(r)
         edge_low = radius - edge_width // 2
         edge_high = radius + edge_width // 2
         scale[r > edge_high] = 0.0
         band = (r >= edge_low) & (r <= edge_high)
         scale[band] = 0.5 + 0.5 * torch.cos(math.pi * (r[band] - edge_low) / edge_width)
-    else:
-        scale[r > radius] = 0.0
-    return scale
+        return scale
+    return (r2 <= (radius * radius)).to(torch.float32)
+
+
+def _gaussian_blur_matrix(n: int, size: int = 10) -> torch.Tensor:
+    ls = torch.linspace(-1.5, 1.5, 2 * size + 1, dtype=torch.float32)
+    kernel = torch.exp(-torch.square(ls))
+    kernel = kernel / kernel.sum()
+    idx = torch.arange(n)
+    diff = idx[:, None] - idx[None, :] + size
+    valid = (diff >= 0) & (diff < len(kernel))
+    mat = torch.zeros((n, n), dtype=torch.float32)
+    mat[valid] = kernel[diff[valid]]
+    return mat
 
 
 def get_local_std(grid: torch.Tensor, size: int = 10) -> torch.Tensor:
     """Separable 3D Gaussian local standard deviation feature map."""
     gf = grid.float().contiguous()
-    ls = torch.linspace(-1.5, 1.5, 2 * size + 1, dtype=torch.float32)
-    kernel = torch.exp(-torch.square(ls))
-    kernel = kernel / kernel.sum()
-    kw = kernel.reshape(1, 1, -1)
-    d, h, w = gf.shape
+    d, h, w = int(gf.shape[0]), int(gf.shape[1]), int(gf.shape[2])
+    mw = _gaussian_blur_matrix(w, size)
+    mh = _gaussian_blur_matrix(h, size) if h != w else mw
+    md = _gaussian_blur_matrix(d, size) if d != w else mw
 
     def _blur3d(vol: torch.Tensor) -> torch.Tensor:
-        v = F.conv1d(vol.reshape(d * h, 1, w), kw, padding=size).reshape(d, h, w)
-        v = F.conv1d(v.transpose(1, 2).contiguous().reshape(d * w, 1, h), kw, padding=size).reshape(d, w, h).transpose(1, 2)
-        return F.conv1d(v.transpose(0, 2).contiguous().reshape(w * h, 1, d), kw, padding=size).reshape(w, h, d).transpose(0, 2).contiguous()
+        v = torch.matmul(vol, mw)
+        v = torch.matmul(mh, v)
+        return torch.matmul(md, v.reshape(d, h * w)).reshape(d, h, w)
 
     g = _blur3d(gf)
     g2 = _blur3d(gf * gf)
     std = torch.sqrt(torch.clamp(g2 - g * g, min=0.0))
     mean_std = torch.mean(std)
     if mean_std > 0:
-        std = std / mean_std
+        std.div_(mean_std)
     return std
 
 
@@ -1426,7 +1444,7 @@ class BlushDenoiser:
         mean = torch.mean(vol_t)
         std = torch.std(vol_t)
         vol_norm = ((vol_t - mean) / (std + 1e-8)) * mask_t
-        in_std = in_std * mask_t
+        in_std.mul_(mask_t)
 
         weight_block = torch.from_numpy(make_weight_box(self.block_size, margin=10))
         infer_grid = torch.zeros_like(vol_norm)
@@ -1490,49 +1508,50 @@ class BlushDenoiser:
                 return self._model._prepare_block_host(g_b, s_b)
 
             next_prep = _prep_batch(batches[0])
-            prev_post: tuple[list[tuple[int, int, int]], torch.Tensor, torch.Tensor] | None = None
+            prev_post: tuple[list[tuple[int, int, int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+            def _accumulate_raw(
+                p_chunk: list[tuple[int, int, int]],
+                p_raw: torch.Tensor,
+                p_gs: torch.Tensor,
+                p_mean: torch.Tensor,
+                p_std: torch.Tensor,
+            ) -> None:
+                y_host = p_raw.float().reshape(batch_sz, bs, 2, bs, bs)
+                delta = y_host[:, :, 0, :, :]
+                logit = y_host[:, :, 1, :, :]
+                out_blk = (p_gs - delta) * (p_std + 1e-12) + p_mean
+                for k, (pz, py, px) in enumerate(p_chunk):
+                    mask_blk = torch.sigmoid(logit[k])
+                    infer_grid[pz : pz + bs, py : py + bs, px : px + bs].addcmul_(out_blk[k], weight_block)
+                    mask_grid[pz : pz + bs, py : py + bs, px : px + bs].addcmul_(mask_blk, weight_block)
+                    count_grid[pz : pz + bs, py : py + bs, px : px + bs].add_(weight_block)
 
             t_m0 = time.perf_counter()
             for idx_b, chunk in enumerate(batches):
                 inp_b, gs_b, mean_b, std_b = next_prep
                 pending = self._model.submit_block_async(inp_b, b=batch_sz)
-                if sample_aiclk and (idx_b % 2 == 0 or idx_b == len(batches) - 1):
+                if sample_aiclk and (idx_b % 4 == 0 or idx_b == len(batches) - 1):
                     try:
                         aiclk_samples.append(aiclk(self.chip))
                     except OSError:
                         pass
-                # While device computes batch idx_b, overlap-add batch idx_b-1 and prep batch idx_b+1
+                # While device computes batch idx_b, post-process/overlap-add batch idx_b-1 and prep idx_b+1
                 if prev_post is not None:
-                    prev_chunk, prev_out, prev_logit = prev_post
-                    for k, (pz, py, px) in enumerate(prev_chunk):
-                        mask_blk = torch.sigmoid(prev_logit[k])
-                        infer_grid[pz : pz + bs, py : py + bs, px : px + bs] += prev_out[k] * weight_block
-                        mask_grid[pz : pz + bs, py : py + bs, px : px + bs] += mask_blk * weight_block
-                        count_grid[pz : pz + bs, py : py + bs, px : px + bs] += weight_block
+                    _accumulate_raw(*prev_post)
                     prev_post = None
                 if idx_b + 1 < len(batches):
                     next_prep = _prep_batch(batches[idx_b + 1])
-                out_blk, logit_blk = self._model.read_block_output(pending, gs_b, mean_b, std_b, b=batch_sz)
-                prev_post = (chunk, out_blk, logit_blk)
+                y_raw = self._model.read_block_raw(pending, b=batch_sz)
+                prev_post = (chunk, y_raw, gs_b, mean_b, std_b)
             t_model = time.perf_counter() - t_m0
 
             if prev_post is not None:
-                prev_chunk, prev_out, prev_logit = prev_post
-                for k, (pz, py, px) in enumerate(prev_chunk):
-                    mask_blk = torch.sigmoid(prev_logit[k])
-                    infer_grid[pz : pz + bs, py : py + bs, px : px + bs] += prev_out[k] * weight_block
-                    mask_grid[pz : pz + bs, py : py + bs, px : px + bs] += mask_blk * weight_block
-                    count_grid[pz : pz + bs, py : py + bs, px : px + bs] += weight_block
+                _accumulate_raw(*prev_post)
 
-        nonzero = count_grid > 0
-        infer_grid[nonzero] /= count_grid[nonzero]
-        mask_grid[nonzero] /= count_grid[nonzero]
-        low_cov = count_grid < 1e-1
-        infer_grid[low_cov] = 0.0
-        mask_grid[low_cov] = 0.0
-
-        infer_grid = (infer_grid * mask_t) * (std + 1e-8) + mean
-        mask_grid = mask_grid * mask_t
+        inv_count = torch.where(count_grid >= 1e-1, 1.0 / count_grid.clamp_min(1e-1), 0.0)
+        infer_grid.mul_(inv_count).mul_(mask_t).mul_(std + 1e-8).add_(mean)
+        mask_grid.mul_(inv_count).mul_(mask_t)
 
         infer_grid = slice_volume_from_pad(infer_grid, pad_offset, work_shape)
         mask_grid = slice_volume_from_pad(mask_grid, pad_offset, work_shape)

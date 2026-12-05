@@ -93,8 +93,8 @@ REFINE_PRESETS: dict[str, dict[str, str]] = {
     "workstation": {
         "TT_RELION_BACKEND": "ttnn",
         "TT_RELION_RESIDENT": "1",
-        "TT_RELION_BATCH": "32",
-        "TT_RELION_BATCH_WAIT_MS": "6",
+        "TT_RELION_BATCH": "16",
+        "TT_RELION_BATCH_WAIT_MS": "1",
         "TT_RELION_NATIVE": "1",
         "TT_RELION_CAND_WINDOW": "40",
         "TT_RELION_CHIP_TABLE": "1",
@@ -104,6 +104,7 @@ REFINE_PRESETS: dict[str, dict[str, str]] = {
         "TT_RELION_RMIN_EXACT": "auto",
         "TT_RELION_PROJ_OB_G3": "2",
         "TT_RELION_COARSE_PIPE": "1",
+        "TT_RELION_FINE_MIN_WORK": "1000000",
         "MAX_MPI_P2P_BLOCK": "1073741824",
     },
     "cpu": {
@@ -879,6 +880,8 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
         env_vars["TT_RELION_BACKEND"] = args.backend
     if preset != "cpu":
         env_vars.setdefault("TT_RELION_PYTHON", os.environ.get("TT_RELION_PYTHON") or sys.executable)
+    if args.preset != "cpu" and "--denovo_3dref" in relion_args:
+        env_vars.setdefault("TT_RELION_COARSE_HIFI4", "2")
     if getattr(args, "blush", False):
         env_vars["RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE"] = "tt-microscopy blush"
 
