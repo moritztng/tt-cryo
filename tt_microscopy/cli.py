@@ -889,8 +889,8 @@ def _cmd_polish(args: argparse.Namespace) -> int:
             f"  backend: {args.backend} (chip={args.chip})",
             f"  prior:   s_vel={args.s_vel}, s_div={args.s_div}, s_acc={args.s_acc}",
         ]
-        _emit(payload, args.json, lines)
-        return 0
+        _emit("polish", payload, args.json, lines, exit_code=EXIT_OK, args=args)
+        return EXIT_OK
 
     cfg = PolishConfig(
         s_vel=args.s_vel,
@@ -916,10 +916,11 @@ def _cmd_polish(args: argparse.Namespace) -> int:
         )
     except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
         msg = str(exc)
+        exit_code = classify_exception(exc)
         payload["status"] = "error"
         payload["error"] = msg
-        _emit(payload, args.json, [f"error: {msg}"])
-        return 1
+        _emit("polish", payload, args.json, [f"error: {msg}"], exit_code=exit_code, error=msg, args=args)
+        return exit_code
 
     if train_only:
         qc = res.to_dict()
@@ -937,8 +938,8 @@ def _cmd_polish(args: argparse.Namespace) -> int:
             f"  trajectory RMS: {qc['mean_trajectory_rms_px']:.4f} px, B-factor mean: {bf['mean']:.1f} A^2, aiclk: {qc['aiclk_mhz']} MHz",
             f"  output: {qc['shiny_star']}",
         ]
-    _emit(payload, args.json, lines)
-    return 0
+    _emit("polish", payload, args.json, lines, exit_code=EXIT_OK, args=args)
+    return EXIT_OK
 
 
 def _cmd_ctf_refine(args: argparse.Namespace) -> int:
@@ -966,21 +967,21 @@ def _cmd_ctf_refine(args: argparse.Namespace) -> int:
     if args.dry_run:
         active = [k for k, v in payload["modes"].items() if v]
         lines = [
-            f"tt-microscopy ctf-refine (dry-run)",
+            "tt-microscopy ctf-refine (dry-run)",
             f"  input:   {args.input}",
             f"  out:     {args.out}",
             f"  backend: {args.backend} (chip={args.chip})",
             f"  modes:   {', '.join(active)}",
         ]
-        _emit(payload, args.json, lines)
-        return 0
+        _emit("ctf-refine", payload, args.json, lines, exit_code=EXIT_OK, args=args)
+        return EXIT_OK
 
     if not args.half1:
         msg = "--half1 is required to execute ctf-refine (use --dry-run to preview)."
         payload["status"] = "error"
         payload["error"] = msg
-        _emit(payload, args.json, [f"error: {msg}"])
-        return 2
+        _emit("ctf-refine", payload, args.json, [f"error: {msg}"], exit_code=EXIT_USAGE, error=msg, args=args)
+        return EXIT_USAGE
 
     cfg = CtfRefineConfig(
         fit_defocus=fit_defocus,
@@ -1009,10 +1010,11 @@ def _cmd_ctf_refine(args: argparse.Namespace) -> int:
         )
     except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
         msg = str(exc)
+        exit_code = classify_exception(exc)
         payload["status"] = "error"
         payload["error"] = msg
-        _emit(payload, args.json, [f"error: {msg}"])
-        return 1
+        _emit("ctf-refine", payload, args.json, [f"error: {msg}"], exit_code=exit_code, error=msg, args=args)
+        return exit_code
 
     qc = res.to_qc_dict()
     payload["qc"] = qc
@@ -1021,8 +1023,8 @@ def _cmd_ctf_refine(args: argparse.Namespace) -> int:
         f"  defocus shift RMS: {qc['defocus_shift_rms_a']:.2f} A, beam tilt: ({qc['beam_tilt_mrad'][0]:.4f}, {qc['beam_tilt_mrad'][1]:.4f}) mrad, aniso mag: {qc['aniso_mag_pct']:.3f}%, aiclk: {qc['aiclk_mhz']} MHz",
         f"  output: {qc['output_star']}",
     ]
-    _emit(payload, args.json, lines)
-    return 0
+    _emit("ctf-refine", payload, args.json, lines, exit_code=EXIT_OK, args=args)
+    return EXIT_OK
 
 
 def _cmd_run(args: argparse.Namespace) -> int:

@@ -122,3 +122,14 @@ End-to-end Blackhole MotionCor3 (`tt-microscopy motioncorr --backend blackhole`,
 | Patch (`5x5`) | **21.99 s/movie** | **654.8 movies/hr** | 0.0018 px | 0.999999 | 1337 to 1350 MHz |
 
 This keeps pace with microscope-side 500 to 1,000 movies/hr acquisition on a 4-chip QuietBox 2 with sub-0.005 px shift parity against CPU reference. Further single-chip speedups toward single-digit seconds per movie depend on dedicated radix-4/8 Tensix FFT kernels rather than four-step matmul decomposition.
+
+## 6. Bayesian Polishing & CTF Refinement (1x Blackhole vs 16-Core Host CPU)
+
+Measured on 1x Blackhole p300c (QuietBox 2, active AICLK 1350 MHz, min sampled >= 1337 MHz) versus the float64 16-core host CPU reference (`results/polish_ctf_qb2.json`). Full usage and parity breakdown live in [`docs/polish-ctf.md`](polish-ctf.md).
+
+| Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles (1x BH / 4x QB2 / 32x Galaxy) | Parity vs fp64 |
+|---|---:|---:|---:|---:|---|
+| Polish `box 128`, 40 fr (256 ptcl) | **7.71 s** (1,328 fr/s) | 11.77 s (870 fr/s) | **1.53x** (3.66x xcorr) | 50.2 / 12.6 / 1.6 min | Shift RMS 0.00044 px, PCC 1.000000 |
+| Polish `box 256`, 40 fr (128 ptcl) | **8.59 s** (596 fr/s) | 18.67 s (274 fr/s) | **2.17x** (4.69x xcorr) | 111.9 / 28.0 / 3.5 min | Shift RMS 0.00078 px, PCC 1.000000 |
+| CTF Refine `box 256`, defocus (1,024 ptcl) | **3.42 s** (299.8 ptcl/s) | 5.87 s (174.4 ptcl/s) | **1.72x** | 5.6 / 1.4 / 0.2 min | Defocus RMS 0.00067 A, 0 NaNs |
+| CTF Refine `box 256`, all 4 modes (1,024 ptcl) | **5.22 s** (196.3 ptcl/s) | 10.16 s (100.8 ptcl/s) | **1.95x** | 8.5 / 2.1 / 0.3 min | Beam tilt 0.00020 mrad, mag 0.00003% |

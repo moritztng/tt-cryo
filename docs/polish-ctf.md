@@ -66,7 +66,7 @@ Use `--backend cpu` on either command to run the float64 NumPy/SciPy reference i
 
 ## Accuracy Parity (Blackhole vs Float64 Reference)
 
-Measured on `tt-quietbox2` (Blackhole chip 2, active `AICLK 1350 MHz`, full JSON in `results/polish_ctf_qb2.json`):
+Measured on QuietBox 2 (Blackhole chip 2, active `AICLK 1350 MHz`, full JSON in `results/polish_ctf_qb2.json`):
 
 | Stage | Workload | Metric | Measured | Gate |
 |---|---|---|---:|---:|
@@ -84,7 +84,7 @@ All parity runs produced 0 NaNs.
 
 ## Throughput Benchmarks (Blackhole vs 16-Core Host CPU)
 
-Measured on `tt-quietbox2` (single Blackhole chip at `AICLK 1350 MHz`, min sampled `>= 1337 MHz`, vs 16-core host CPU):
+Measured on QuietBox 2 (single Blackhole chip at `AICLK 1350 MHz`, min sampled `>= 1337 MHz`, vs 16-core host CPU):
 
 | Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles (1x BH / 4x QB2 / 32x Galaxy) |
 |---|---:|---:|---:|---:|

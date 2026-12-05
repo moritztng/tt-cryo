@@ -9,8 +9,8 @@
 
 Zero-NVIDIA, commercial-safe cryo-EM single-particle analysis on Tenstorrent Blackhole. Run motion
 correction, denoising, particle picking, 2D/3D classification, ab-initio modeling, Blush 3D
-regularization, gold-standard 3D auto-refinement, and microscope-side live QC through one
-RELION STAR-native CLI.
+regularization, gold-standard 3D auto-refinement, CTF refinement, Bayesian polishing, and
+microscope-side live QC through one RELION STAR-native CLI.
 
 - **2.08x faster, 3.31x per dollar vs 8x NVIDIA A100** on full EMPIAR-10028 80S ribosome `Refine3D` (22m 18s on 1x Blackhole Galaxy vs 46m 23s on 8x A100, 3.24 Å masked).
 - **1.70x to 2.55x faster raw vs 1x NVIDIA A100** on RELION 5 `Class2D` (EM/VDAM) and `Class3D` on a single Blackhole chip.
@@ -67,6 +67,8 @@ Every stage exchanges standard RELION STAR and MRC2014 files.
 | 3D Classification | `tt-microscopy classify3d` | Blackhole (`src/acc/tt`) | RELION 5 `Class3D` (multi-class / decoy) | GPL-2.0 overlay |
 | 3D Auto-Refine | `tt-microscopy refine` | Blackhole (`src/acc/tt`) | RELION 5 `Refine3D` (optional `--blush`) | GPL-2.0 overlay |
 | Map Regularization | `tt-microscopy blush` | Blackhole (`ttnn`) | RELION 5 Blush 3D U-Net (`v1.0`) | MIT |
+| CTF Refinement | `tt-microscopy ctf-refine` | Blackhole (`ttnn`) / CPU | Per-particle defocus, beam tilt, aberrations, aniso mag | MIT |
+| Bayesian Polishing | `tt-microscopy polish` | Blackhole (`ttnn`) / CPU | Spatial-temporal GP motion refinement + dose weighting | MIT |
 | Live Streaming & QC | `tt-microscopy live` | QuietBox 2 (4x BH) | On-the-fly streaming loop + local web QC dashboard | MIT |
 | Unified Pipeline | `tt-microscopy run` | CPU + Blackhole | STAR-native runner (`--stages`, `--resume`) | MIT |
 
@@ -90,14 +92,16 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 | **MotionCor3** (`40x4096^2`, `1x1` / `5x5`) | **15.39 s / 21.99 s** (1x chip) | 936 / 655 mov/hr on 4-chip QB2 | Keeps pace with live Krios | Shift RMS **0.0042 / 0.0018 px**, PCC 0.999999 |
 
 <details>
-<summary>More benchmarks (InitialModel, Blush box-size sweep, ClassRanker, Box-256 2D FFT)</summary>
+<summary>More benchmarks (InitialModel, Blush box-size sweep, ClassRanker, Polish &amp; CTF-Refine, Box-256 2D FFT)</summary>
 
-| Workload | 1x Blackhole | 1x A100 SXM4 (Stock / Best Fair) | vs Best Fair A100 | Parity |
+| Workload | 1x Blackhole | Reference (1x A100 Fair or 16-Core CPU) | Speedup | Parity |
 |---|---|---|---|---|
-| **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **53.30 s** | 44.64 s / 44.64 s | 0.84x raw, **4.89x/$** | Map Pearson 1.0000, FSC 1.0000 |
-| **Blush 3D U-Net** (`128^3` / `256^3`) | **0.62 s / 6.48 s** | 1.05 s / 8.74 s (`fp16 B=16`: 0.43 s / 2.50 s) | **1.68x / 1.35x** vs stock, **4.06x / 2.25x/$** vs fair | PCC >= 0.9995, FSC >= 0.9993, 0 NaNs |
-| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **21,814 / 27,564 cls/s** | 52,133 / 67,955 (`B=64`), 139,125 (`B=256`) | **1.87x/$** (`B=64`), **1.16x/$** (`B=256`) | PCC 0.999624, 100% selection match |
-| **Box-256 2D FFT** (on-device C2C) | **556.9k img/s** (p300c) | 628.9k (fp32) / 1,064.7k (fp16) | 0.52x raw, **3.05x/$** | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
+| **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **53.30 s** | 44.64 s (1x A100) | 0.84x raw, **4.89x/$** | Map Pearson 1.0000, FSC 1.0000 |
+| **Blush 3D U-Net** (`128^3` / `256^3`) | **0.62 s / 6.48 s** | 0.43 s / 2.50 s (`fp16 B=16`, stock 1.05 / 8.74 s) | **1.68x / 1.35x** vs stock, **4.06x / 2.25x/$** vs fair | PCC >= 0.9995, FSC >= 0.9993, 0 NaNs |
+| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **21,814 / 27,564 cls/s** | 67,955 (`B=64`) / 139,125 (`B=256`) (1x A100) | **1.87x/$** (`B=64`), **1.16x/$** (`B=256`) | PCC 0.999624, 100% selection match |
+| **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **1,328 / 596 fr/s** | 870 / 274 fr/s (16-core CPU) | **1.53x / 2.17x** vs 16-core CPU (3.66x / 4.69x xcorr) | Shift RMS 0.00044 / 0.00078 px, PCC 1.000000 |
+| **CTF Refinement** (`box 256`, defocus / all 4 modes) | **299.8 / 196.3 ptcl/s** | 174.4 / 100.8 ptcl/s (16-core CPU) | **1.72x / 1.95x** vs 16-core CPU | Defocus RMS 0.00067 A, 0 NaNs |
+| **Box-256 2D FFT** (on-device C2C) | **556.9k img/s** (p300c) | 628.9k (fp32) / 1,064.7k (fp16) (1x A100) | 0.52x raw, **3.05x/$** | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
 
 </details>
 
@@ -108,6 +112,7 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 - [`docs/benchmarks.md`](docs/benchmarks.md): full A100 vs Blackhole tables, PCIe pricing, AICLK protocol, and repro scripts
 - [`docs/relion-engine.md`](docs/relion-engine.md): `Class2D`, `Class3D`, `InitialModel`, and `Refine3D` on Blackhole
 - [`docs/blush.md`](docs/blush.md): Blush 3D U-Net regularization and 88 kDa small-particle validation
+- [`docs/polish-ctf.md`](docs/polish-ctf.md): Blackhole Bayesian Polishing and CTF Refinement usage, parity, and throughput
 - [`docs/picking-denoising.md`](docs/picking-denoising.md): Topaz, Topaz-Denoise, and ClassRanker on Blackhole
 - [`docs/architecture.md`](docs/architecture.md): package layout, STAR/MRC data flow, and license boundaries
 - [`docs/resident-estep.md`](docs/resident-estep.md) and [`docs/particle-prep.md`](docs/particle-prep.md): resident E-step and particle preparation internals
@@ -157,7 +162,7 @@ package and `tt-relion` console alias remain available so existing scripts keep 
 
 ## License
 
-- `tt_microscopy/` (core package, CLI, `io/`, `preprocess/`, `pipeline/`, `pick/`, `refine/*.py`, `primitives/*.py`): **MIT**
+- `tt_microscopy/` (core package, CLI, `io/`, `preprocess/`, `pipeline/`, `pick/`, `polish/`, `refine/*.py`, `primitives/*.py`): **MIT**
 - `tt_microscopy/primitives/kernels/`: **Apache-2.0**
 - `integrations/relion/`: **GPL-2.0** (RELION 5 patches and `src_acc_tt/` bridge)
 - Upstream Topaz, Topaz-Denoise, and ClassRanker weights: **GPL-3.0** (downloaded on demand with SHA-256 verification)

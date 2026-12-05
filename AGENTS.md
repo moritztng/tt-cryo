@@ -19,7 +19,7 @@ tt-microscopy --help-json
 tt-microscopy refine --help-json
 ```
 
-`schema` inspects the live `argparse` tree plus stage I/O contracts (including forward-compatible entries for `polish` and `ctf-refine`).
+`schema` inspects the live `argparse` tree plus stage I/O contracts for every subcommand.
 
 ### 2. Uniform JSON envelope and structured errors
 
@@ -64,6 +64,8 @@ tt-microscopy classify2d --preset workstation --vdam --dry-run --json -- --i par
 tt-microscopy init-model --preset workstation --vdam --dry-run --json -- --i particles.star --o InitialModel/job008/run --denovo_3dref
 tt-microscopy classify3d --preset workstation --dry-run --json -- --i particles.star --ref init.mrc --o Class3D/job009/run --K 3
 tt-microscopy refine --preset galaxy --ranks 9 --threads 288 --pool 12 --blush --dry-run --json -- --i particles.star --o Refine3D/job010/run
+tt-microscopy ctf-refine --i Refine3D/job010/run_data.star --half1 half1.mrc --half2 half2.mrc --o CtfRefine/job011 --fit-defocus --fit-beamtilt --fit-aberrations --fit-aniso-mag --chip 0 --dry-run --json
+tt-microscopy polish --i Refine3D/job010/run_data.star --movies-dir Movies/ --half1 half1.mrc --half2 half2.mrc --o Polish/job012 --polish --chip 0 --dry-run --json
 tt-microscopy run --i movies.star --o pipeline_out --preset workstation --blush --resume --dry-run --json
 tt-microscopy live start --watch ./movies --out ./live_out --devices 0,1,2,3 --dry-run --json
 ```
@@ -79,6 +81,8 @@ tt-microscopy live start --watch ./movies --out ./live_out --devices 0,1,2,3 --d
 - `rank`: RELION ClassRanker v1.0 on Blackhole -> `rank_model.star`, `class_averages.star`, `particles.star`.
 - `classify2d`, `init-model`, `classify3d`, `refine`: RELION-5 stages via `src/acc/tt` (auto-injects `--cpu` and sets `MAX_MPI_P2P_BLOCK=1073741824`; `classify2d`/`init-model` accept `--vdam`; `refine` accepts `--blush` and enforces `--ranks >= 3` unless `--allow-single-rank`).
 - `blush`: standalone Blush 3D U-Net map regularization (`--in-map`/`--out-map` or positional `external_reconstruct.star`) on Blackhole.
+- `ctf-refine`: per-particle defocus, beam tilt, higher-order optical aberrations, and anisotropic magnification on Blackhole or CPU -> `particles_ctf_refine.star`.
+- `polish`: Bayesian Polishing (`--train` prior optimization and `--polish` trajectory refinement + dose-weighted re-extraction) on Blackhole or CPU -> `shiny.star`, `shiny.mrcs`, `tracks.star`, `bfactors.star`.
 - `run`: STAR-native end-to-end pipeline planner and runner with idempotent receipt-based `--resume`.
 - `live`: microscope-side streaming pipeline (`start`, `status`, `pause`, `resume`, `export-star`) and local HTTP/SSE QC dashboard.
 
@@ -119,6 +123,7 @@ When `tt-microscopy live start` is running, agents can poll or control it over H
 - `tt_microscopy/primitives/`: device management (`device.py`), 2D FFT (`fft2d.py`), kernel cache (`kdir.py`), Apache-2.0 Metalium kernels (`kernels/`).
 - `tt_microscopy/preprocess/`: MotionCor3 (`motioncorr.py`), CTFFIND (`ctf.py`), and particle extraction (`extract.py`).
 - `tt_microscopy/pick/`: Topaz (`topaz.py`), Topaz-Denoise (`denoise.py`), and ClassRanker (`class_ranker.py`) on Blackhole.
+- `tt_microscopy/polish/`: Blackhole-accelerated Bayesian Polishing (`bayesian.py`) and CTF Refinement (`ctf_refine.py`).
 - `tt_microscopy/refine/`: RELION-5 Tenstorrent E-step engine (`relion.py`, `resident.py`, `device_server.py`, ...) and Blush 3D U-Net (`blush.py`).
 - `tt_microscopy/pipeline/`: STAR-native end-to-end orchestration and receipt-based resume (`runner.py`).
 - `tt_microscopy/live/`: microscope-side streaming pipeline and local QC dashboard (`server.py`, `pipeline.py`, `dashboard.py`).
