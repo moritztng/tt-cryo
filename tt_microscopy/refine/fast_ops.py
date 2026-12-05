@@ -423,6 +423,181 @@ int window_cut_scatter_sort_c(int n_chunks,
     free(last_o);
     return 0;
 }
+
+/*
+ * Exact float32 2D bilinear projection for K classes (mdlZ == 0).
+ * mdls: K * nvox * 2 float32 (contiguous [K, X*Y, 2])
+ * eul:  O_tot * 9 float32
+ * cls_counts: K int32
+ * x, y: P float32
+ * out_r, out_i: O_tot * P float32
+ */
+void project_2d_multi_c(
+    const float * __restrict__ mdls,
+    const float * __restrict__ eul,
+    const int32_t * __restrict__ cls_counts,
+    int K,
+    const float * __restrict__ x,
+    const float * __restrict__ y,
+    int P,
+    int X,
+    int Y,
+    int initY,
+    int maxR2,
+    float pf,
+    float * __restrict__ out_r,
+    float * __restrict__ out_i
+) {
+    const int64_t nvox = (int64_t)X * (int64_t)Y;
+    const int64_t max_base = nvox > (int64_t)X + 2 ? (nvox - (int64_t)X - 2) : 0;
+
+    int *cls_off = (int *)malloc((size_t)(K + 1) * sizeof(int));
+    if (!cls_off) return;
+    cls_off[0] = 0;
+    for (int k = 0; k < K; k++) cls_off[k + 1] = cls_off[k] + cls_counts[k];
+
+    /* Check if all non-empty classes share identical orientation matrices (common Class2D case). */
+    int first_k = -1;
+    int shared_eul = 1;
+    for (int k = 0; k < K; k++) {
+        if (cls_counts[k] <= 0) continue;
+        if (first_k < 0) { first_k = k; continue; }
+        if (cls_counts[k] != cls_counts[first_k] ||
+            memcmp(eul + (size_t)cls_off[k] * 9, eul + (size_t)cls_off[first_k] * 9,
+                   (size_t)cls_counts[k] * 9 * sizeof(float)) != 0) {
+            shared_eul = 0;
+            break;
+        }
+    }
+    if (first_k < 0) {
+        free(cls_off);
+        return;
+    }
+
+    if (shared_eul) {
+        const int cnt = cls_counts[first_k];
+        const size_t np = (size_t)cnt * (size_t)P;
+        int32_t *base_arr = (int32_t *)malloc(np * sizeof(int32_t));
+        float *fx_arr = (float *)malloc(np * sizeof(float));
+        float *fy_arr = (float *)malloc(np * sizeof(float));
+        uint8_t *flags = (uint8_t *)malloc(np * sizeof(uint8_t)); /* bit0=inside, bit1=invers */
+        if (base_arr && fx_arr && fy_arr && flags) {
+            const float *ek = eul + (size_t)cls_off[first_k] * 9;
+            #pragma omp parallel for schedule(static) if(cnt >= 8)
+            for (int oi = 0; oi < cnt; oi++) {
+                const float e0 = ek[oi * 9 + 0], e1 = ek[oi * 9 + 1];
+                const float e3 = ek[oi * 9 + 3], e4 = ek[oi * 9 + 4];
+                const size_t row = (size_t)oi * (size_t)P;
+                for (int pi = 0; pi < P; pi++) {
+                    const float xx = x[pi], yy = y[pi];
+                    float xp = (e0 * xx + e1 * yy) * pf;
+                    float yp = (e3 * xx + e4 * yy) * pf;
+                    const int inside = ((int64_t)truncf(xp * xp + yp * yp) <= (int64_t)maxR2) ? 1 : 0;
+                    const int invers = (xp < 0.0f) ? 1 : 0;
+                    if (invers) { xp = -xp; yp = -yp; }
+                    const float x0f = floorf(xp);
+                    const float y0f = floorf(yp);
+                    int64_t b = ((int64_t)y0f - (int64_t)initY) * (int64_t)X + (int64_t)x0f;
+                    if (b < 0) b = 0;
+                    else if (b > max_base) b = max_base;
+                    base_arr[row + pi] = (int32_t)b;
+                    fx_arr[row + pi] = xp - x0f;
+                    fy_arr[row + pi] = yp - y0f;
+                    flags[row + pi] = (uint8_t)(inside | (invers << 1));
+                }
+            }
+            #pragma omp parallel for schedule(static) if(K >= 2)
+            for (int k = 0; k < K; k++) {
+                if (cls_counts[k] <= 0) continue;
+                const float *mk = mdls + (size_t)k * (size_t)nvox * 2;
+                float *orr = out_r + (size_t)cls_off[k] * (size_t)P;
+                float *ori = out_i + (size_t)cls_off[k] * (size_t)P;
+                for (size_t idx = 0; idx < np; idx++) {
+                    const uint8_t fl = flags[idx];
+                    if (!(fl & 1)) {
+                        orr[idx] = 0.0f;
+                        ori[idx] = 0.0f;
+                        continue;
+                    }
+                    const int32_t b = base_arr[idx];
+                    const float fx = fx_arr[idx];
+                    const float fy = fy_arr[idx];
+                    const int64_t i00 = (int64_t)b * 2;
+                    const int64_t i01 = i00 + 2;
+                    const int64_t i10 = i00 + (int64_t)X * 2;
+                    const int64_t i11 = i10 + 2;
+                    const float r00 = mk[i00],     im00 = mk[i00 + 1];
+                    const float r01 = mk[i01],     im01 = mk[i01 + 1];
+                    const float r10 = mk[i10],     im10 = mk[i10 + 1];
+                    const float r11 = mk[i11],     im11 = mk[i11 + 1];
+                    const float rx0 = r00 + (r01 - r00) * fx;
+                    const float rx1 = r10 + (r11 - r10) * fx;
+                    const float ix0 = im00 + (im01 - im00) * fx;
+                    const float ix1 = im10 + (im11 - im10) * fx;
+                    const float vr = rx0 + (rx1 - rx0) * fy;
+                    const float vi = ix0 + (ix1 - ix0) * fy;
+                    orr[idx] = vr;
+                    ori[idx] = (fl & 2) ? -vi : vi;
+                }
+            }
+            free(base_arr); free(fx_arr); free(fy_arr); free(flags);
+            free(cls_off);
+            return;
+        }
+        free(base_arr); free(fx_arr); free(fy_arr); free(flags);
+    }
+
+    /* General per-class orientation sets. */
+    #pragma omp parallel for schedule(dynamic) if(K >= 2)
+    for (int k = 0; k < K; k++) {
+        const int cnt = cls_counts[k];
+        if (cnt <= 0) continue;
+        const float *ek = eul + (size_t)cls_off[k] * 9;
+        const float *mk = mdls + (size_t)k * (size_t)nvox * 2;
+        float *orr = out_r + (size_t)cls_off[k] * (size_t)P;
+        float *ori = out_i + (size_t)cls_off[k] * (size_t)P;
+        for (int oi = 0; oi < cnt; oi++) {
+            const float e0 = ek[oi * 9 + 0], e1 = ek[oi * 9 + 1];
+            const float e3 = ek[oi * 9 + 3], e4 = ek[oi * 9 + 4];
+            const size_t row = (size_t)oi * (size_t)P;
+            for (int pi = 0; pi < P; pi++) {
+                const float xx = x[pi], yy = y[pi];
+                float xp = (e0 * xx + e1 * yy) * pf;
+                float yp = (e3 * xx + e4 * yy) * pf;
+                if ((int64_t)truncf(xp * xp + yp * yp) > (int64_t)maxR2) {
+                    orr[row + pi] = 0.0f;
+                    ori[row + pi] = 0.0f;
+                    continue;
+                }
+                const int invers = (xp < 0.0f) ? 1 : 0;
+                if (invers) { xp = -xp; yp = -yp; }
+                const float x0f = floorf(xp);
+                const float y0f = floorf(yp);
+                const float fx = xp - x0f;
+                const float fy = yp - y0f;
+                int64_t b = ((int64_t)y0f - (int64_t)initY) * (int64_t)X + (int64_t)x0f;
+                if (b < 0) b = 0;
+                else if (b > max_base) b = max_base;
+                const int64_t i00 = b * 2;
+                const int64_t i01 = i00 + 2;
+                const int64_t i10 = i00 + (int64_t)X * 2;
+                const int64_t i11 = i10 + 2;
+                const float r00 = mk[i00],     im00 = mk[i00 + 1];
+                const float r01 = mk[i01],     im01 = mk[i01 + 1];
+                const float r10 = mk[i10],     im10 = mk[i10 + 1];
+                const float r11 = mk[i11],     im11 = mk[i11 + 1];
+                const float rx0 = r00 + (r01 - r00) * fx;
+                const float rx1 = r10 + (r11 - r10) * fx;
+                const float ix0 = im00 + (im01 - im00) * fx;
+                const float ix1 = im10 + (im11 - im10) * fx;
+                orr[row + pi] = rx0 + (rx1 - rx0) * fy;
+                const float vi = ix0 + (ix1 - ix0) * fy;
+                ori[row + pi] = invers ? -vi : vi;
+            }
+        }
+    }
+    free(cls_off);
+}
 """
 
 _LIB = None
@@ -447,11 +622,18 @@ def _load_lib():
             try:
                 with os.fdopen(fd, "w") as f:
                     f.write(_C_SRC)
-                subprocess.check_call(
-                    ["cc", "-O3", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+                try:
+                    subprocess.check_call(
+                        ["cc", "-O3", "-fopenmp", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except subprocess.CalledProcessError:
+                    subprocess.check_call(
+                        ["cc", "-O3", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
                 os.replace(tmp_so, so)
             finally:
                 for p in (tmp_c, tmp_so):
@@ -497,6 +679,13 @@ def _load_lib():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.window_cut_scatter_sort_c.restype = ctypes.c_int
+        lib.project_2d_multi_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.project_2d_multi_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -695,6 +884,20 @@ def project_2d_multi_host(mdls, eul, cls_counts, x, y, X, Y, initY, maxR2, pf):
     out_r = np.zeros((O_tot, P), np.float32)
     out_i = np.zeros((O_tot, P), np.float32)
     if O_tot == 0 or P == 0:
+        return out_r, out_i
+    lib = _load_lib()
+    if lib is not None:
+        m_arr = np.ascontiguousarray(mdls, dtype=np.float32)
+        e_arr = np.ascontiguousarray(eul, dtype=np.float32)
+        c_arr = np.ascontiguousarray(counts, dtype=np.int32)
+        x_arr = np.ascontiguousarray(x, dtype=np.float32)
+        y_arr = np.ascontiguousarray(y, dtype=np.float32)
+        lib.project_2d_multi_c(
+            m_arr.ctypes.data, e_arr.ctypes.data, c_arr.ctypes.data, len(counts),
+            x_arr.ctypes.data, y_arr.ctypes.data, int(P),
+            int(X), int(Y), int(initY), int(maxR2), float(pf),
+            out_r.ctypes.data, out_i.ctypes.data,
+        )
         return out_r, out_i
     pf32 = np.float32(pf)
     nvox = int(X) * int(Y)

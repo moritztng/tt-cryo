@@ -71,7 +71,6 @@ REFINE_PRESETS: dict[str, dict[str, str]] = {
         "TT_RELION_RMIN_EXACT": "auto",
         "TT_RELION_PROJ_OB_G3": "2",
         "TT_RELION_COARSE_PIPE": "1",
-        "TT_RELION_COARSE_HIFI4": "1",
         "MAX_MPI_P2P_BLOCK": "1073741824",
     },
     "workstation": {
@@ -86,6 +85,8 @@ REFINE_PRESETS: dict[str, dict[str, str]] = {
         "TT_RELION_OWN_DIRECT": "1",
         "TT_RELION_OWN_FOLD": "1",
         "TT_RELION_RMIN_EXACT": "auto",
+        "TT_RELION_PROJ_OB_G3": "2",
+        "TT_RELION_COARSE_PIPE": "1",
         "MAX_MPI_P2P_BLOCK": "1073741824",
     },
     "cpu": {

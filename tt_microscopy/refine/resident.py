@@ -38,6 +38,7 @@ OZ_ALL = os.environ.get("TT_RELION_OZ_ALL", "1") not in ("", "0")
 # TT_RELION_COARSE_HIFI4: 0=off (Ozaki), 1=single-pass HiFi4 fp32_dest_acc matmul for coarse cross+norm,
 # 2=HiFi4 matmul for coarse cross + Ozaki for coarse norm (zero same-sign bias on norm).
 COARSE_HIFI4 = int(os.environ.get("TT_RELION_COARSE_HIFI4", "0"))
+MULTI2D_HIFI4 = int(os.environ.get("TT_RELION_MULTI2D_HIFI4", "1"))
 # 1: for COARSE_HIFI4=1, do not round rows up to oz_fused's RBLK=512 in _layout; minimize (rows + nb, nb) instead so
 # N=22..32 x T=21 batches stay on chip _shift with nb=32, rows=672 rather than falling back to host _operands (nb=512).
 HIFI4_LAYOUT = os.environ.get("TT_RELION_HIFI4_LAYOUT", "1") not in ("", "0")
@@ -388,7 +389,7 @@ class Resident:
     def has_multi2d(self, ref_key):
         if self.multi2d_cache is None or ref_key is None:
             return False
-        return self.multi2d_cache[0] == (ref_key, self.n, self.n2, 0)
+        return self.multi2d_cache[0] == (ref_key, self.n, self.n2, MULTI2D_HIFI4)
 
     def _evict_models(self, need_bytes):
         """Evict LRU cached refs / models until DRAM has room for need_bytes + DRAM_HEADROOM."""
@@ -1112,7 +1113,7 @@ class Resident:
         R = len(tx)
         t0 = time.time()
         n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
-        hifi4 = COARSE_HIFI4 if prior is not None else 0
+        hifi4 = self.ref_key[3] if (isinstance(self.ref_key, tuple) and len(self.ref_key) >= 4 and self.ref_key[0] == ref_key) else COARSE_HIFI4
         need_m = not (hifi4 and ref_key is not None and self.ref_key == (ref_key, n, n2, hifi4))
         dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4, tight_rows=tight_rows) if pre is None else pre
         if ops is not None:
@@ -1209,22 +1210,23 @@ class Resident:
                         ts = self._sub("pn_oz_s", ts)
                         sh = ttnn.add(ttnn.multiply(Nh, 0.5), t_nxh)
                         ttnn.deallocate(Nh)
-                        Op = int(sh.shape[1])
-                        p_chunk = plo[oo:oo + r["O"]]
-                        if r["O"] < Op or p_chunk.any():
-                            if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
-                                t_ph = r["_tph"]
-                            else:
-                                ph = np.full(Op, FARP, np.float32)
-                                ph[:r["O"]] = p_chunk
-                                t_ph = self._put(ph[None])
-                                if rkey is not None:
-                                    if "_tph" in r:
-                                        ttnn.deallocate(r["_tph"])
-                                    r["_p"], r["_tph"] = p_chunk.copy(), t_ph
-                            sh = ttnn.add(sh, t_ph)
-                            if rkey is None:
-                                ttnn.deallocate(t_ph)
+                        if prior is not None:
+                            Op = int(sh.shape[1])
+                            p_chunk = plo[oo:oo + r["O"]]
+                            if r["O"] < Op or p_chunk.any():
+                                if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
+                                    t_ph = r["_tph"]
+                                else:
+                                    ph = np.full(Op, FARP, np.float32)
+                                    ph[:r["O"]] = p_chunk
+                                    t_ph = self._put(ph[None])
+                                    if rkey is not None:
+                                        if "_tph" in r:
+                                            ttnn.deallocate(r["_tph"])
+                                        r["_p"], r["_tph"] = p_chunk.copy(), t_ph
+                                sh = ttnn.add(sh, t_ph)
+                                if rkey is None:
+                                    ttnn.deallocate(t_ph)
                         sh = _rep(sh, rows // nb)
                         D = ttnn.subtract(sh, Ch)
                         Cl = lo = None
@@ -1235,27 +1237,28 @@ class Resident:
                         lo = ttnn.add(ttnn.add(se, ttnn.multiply(Nl, 0.5)), t_nxl)
                         for t in (Nh, Nl):
                             ttnn.deallocate(t)
-                        Op = int(sh.shape[1])
-                        p_chunk = plo[oo:oo + r["O"]]
-                        if r["O"] < Op or p_chunk.any():
-                            if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
-                                t_ph, t_pl = r["_tph"], r["_tpl"]
-                            else:
-                                ph = np.full(Op, FARP, np.float32)
-                                ph[:r["O"]] = p_chunk
-                                pl = np.zeros(Op, np.float32)
-                                pl[:r["O"]] = p_chunk - ph[:r["O"]].astype(np.float64)
-                                t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
-                                if rkey is not None:
-                                    for old_k in ("_tph", "_tpl"):
-                                        if old_k in r:
-                                            ttnn.deallocate(r[old_k])
-                                    r["_p"], r["_tph"], r["_tpl"] = p_chunk.copy(), t_ph, t_pl
-                            sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
-                            lo = ttnn.add(ttnn.add(lo, sp), t_pl)
-                            if rkey is None:
-                                for t in (t_ph, t_pl):
-                                    ttnn.deallocate(t)
+                        if prior is not None:
+                            Op = int(sh.shape[1])
+                            p_chunk = plo[oo:oo + r["O"]]
+                            if r["O"] < Op or p_chunk.any():
+                                if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
+                                    t_ph, t_pl = r["_tph"], r["_tpl"]
+                                else:
+                                    ph = np.full(Op, FARP, np.float32)
+                                    ph[:r["O"]] = p_chunk
+                                    pl = np.zeros(Op, np.float32)
+                                    pl[:r["O"]] = p_chunk - ph[:r["O"]].astype(np.float64)
+                                    t_ph, t_pl = self._put(ph[None]), self._put(pl[None])
+                                    if rkey is not None:
+                                        for old_k in ("_tph", "_tpl"):
+                                            if old_k in r:
+                                                ttnn.deallocate(r[old_k])
+                                        r["_p"], r["_tph"], r["_tpl"] = p_chunk.copy(), t_ph, t_pl
+                                sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
+                                lo = ttnn.add(ttnn.add(lo, sp), t_pl)
+                                if rkey is None:
+                                    for t in (t_ph, t_pl):
+                                        ttnn.deallocate(t)
                         sh, lo = _rep(sh, rows // nb), _rep(lo, rows // nb)
                         D = ttnn.subtract(ttnn.add(sh, lo), Ch)
                         Cl = None
@@ -1386,8 +1389,9 @@ class Resident:
             return out
         if self.free is None:
             self.free = self._dram_free()
-        rkey = (ref_key, self.n, self.n2, 0) if ref_key is not None else None
-        ref_bytes = 2 * (self.n + self.n2) * self.Kp
+        hifi4 = MULTI2D_HIFI4
+        rkey = (ref_key, self.n, self.n2, hifi4) if ref_key is not None else None
+        ref_bytes = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * self.n2 * self.Kp if hifi4 == 2 else 2 * (self.n + self.n2) * self.Kp)
         omax = max(OBLK, self.free // 3 // ref_bytes // OBLK * OBLK)
         can_cache = rkey is not None and O <= omax
         saved = (self.refs, self.bal, self.ref_key)
@@ -1398,7 +1402,7 @@ class Resident:
             else:
                 assert mdls is not None, "multi2d cache miss without models"
                 t0 = time.time()
-                pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0, tight_rows=True)
+                pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=hifi4, tight_rows=True)
                 _, _, _, _, ops, A0, A20, _, _ = pre
                 if ops is not None:
                     U0, V0, M0, A20 = ops
@@ -1408,7 +1412,7 @@ class Resident:
                 ref_r, ref_i = project_2d_multi_host(mdls, eul, cls_counts, x, y, X, Y, initY, maxR2, pf)
                 refs = self._pack_multi2d_refs(self._kchip(ref_r, ref_i))
                 t0 = self._mark("proj_s", t0, (self.NC,), -(-O // OBLK))
-                bal = self._balance(refs, ma, ma2, self.n, self.n2, hifi4=0)
+                bal = self._balance(refs, ma, ma2, self.n, self.n2, hifi4=hifi4)
                 self._mark("refdig_s", t0, (self.Kp,), -(-O // OBLK))
                 self._drop_multi2d()
                 self.multi2d_cache = (rkey, refs, bal)
@@ -1419,7 +1423,7 @@ class Resident:
                 self.refs, self.bal, self.ref_key = saved
         # Uncached / oversized fallback (O > omax or ref_key is None): stream in omax chunks.
         assert mdls is not None, "multi2d uncached path requires models"
-        pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0, tight_rows=True)
+        pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=hifi4, tight_rows=True)
         _, _, _, _, ops, A0, A20, _, _ = pre
         if ops is not None:
             U0, V0, M0, A20 = ops
@@ -1429,12 +1433,12 @@ class Resident:
         ref_r, ref_i = project_2d_multi_host(mdls, eul, cls_counts, x, y, X, Y, initY, maxR2, pf)
         B_all = self._kchip(ref_r, ref_i)
         tmp_key = "_multi2d_tmp"
-        tmp_rkey = (tmp_key, self.n, self.n2, 0)
+        tmp_rkey = (tmp_key, self.n, self.n2, hifi4)
         try:
             for o0 in range(0, O, omax):
                 o1 = min(O, o0 + omax)
                 refs = self._pack_multi2d_refs(B_all[o0:o1])
-                bal = self._balance(refs, ma, ma2, self.n, self.n2, hifi4=0)
+                bal = self._balance(refs, ma, ma2, self.n, self.n2, hifi4=hifi4)
                 try:
                     self.refs, self.bal, self.ref_key = refs, bal, tmp_rkey
                     self.d2(eul[o0:o1], xr, xi, w, tx, ty, pn, x, y, ref_key=tmp_key,
