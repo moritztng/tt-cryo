@@ -301,6 +301,16 @@ def _unpack_p2s_2x2_f32(t_bf16: torch.Tensor, b: int, h0: int, w0: int) -> np.nd
     return bf16_torch_to_float32(t_out)
 
 
+def _unpack_p2s_2x2_chfirst_f32(t_bf16: torch.Tensor, b: int, h0: int, w0: int) -> np.ndarray:
+    t_out = (
+        t_bf16.reshape(b, 2, 2, h0 // 2, w0 // 2)
+        .permute(0, 3, 1, 4, 2)
+        .reshape(b, h0, w0)
+        .contiguous()
+    )
+    return bf16_torch_to_float32(t_out)
+
+
 class TTNNTopazDenoiser:
     """Blackhole ttnn execution engine for Topaz-Denoise 2D U-Net (`unet` and `unet-small`)."""
 
@@ -339,7 +349,7 @@ class TTNNTopazDenoiser:
                         padding=pad4,
                         activation="leaky_relu",
                         weights_dtype="bfloat8_b",
-                        dram_slice_pixels=140_000,
+                        dram_slice_pixels=280_000,
                     )
                 )
 
@@ -453,9 +463,9 @@ class TTNNTopazDenoiser:
                 b_d12_f,
                 stride=1,
                 padding=1,
-                output_layout="row_major",
+                output_layout="tile",
                 weights_dtype="bfloat16",
-                dram_slice_pixels=68_000,
+                dram_slice_pixels=140_000,
                 act_block_h_override=64,
             )
         else:
@@ -614,8 +624,16 @@ class TTNNTopazDenoiser:
             ttnn.deallocate(y_up)
             ttnn.deallocate(y_x0)
             h_cur, _, _ = self.dec1_1(h_cur, self.device, self.compute_config, b, hh, hw)
-            out_rm, _, _ = self.dec1_2(h_cur, self.device, self.compute_config, b, hh, hw)
+            out_t, _, _ = self.dec1_2(h_cur, self.device, self.compute_config, b, hh, hw)
             ttnn.deallocate(h_cur)
+            if b == 1:
+                out_tr = ttnn.transpose(out_t, -2, -1)
+                ttnn.deallocate(out_t)
+                out_rm = ttnn.to_layout(out_tr, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(out_tr)
+            else:
+                out_rm = ttnn.to_layout(out_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(out_t)
             oh, ow = uh, uw
         else:
             up = ttnn.upsample(h_4d, scale_factor=2, mode="nearest")
@@ -639,6 +657,8 @@ class TTNNTopazDenoiser:
 
     def _unpack_output_tensor(self, out_bf16: torch.Tensor, b: int, oh: int, ow: int) -> np.ndarray:
         if self._full_poly:
+            if b == 1:
+                return _unpack_p2s_2x2_chfirst_f32(out_bf16, b, oh, ow)
             return _unpack_p2s_2x2_f32(out_bf16, b, oh, ow)
         return bf16_torch_to_float32(out_bf16).reshape(b, oh, ow)
 
@@ -659,7 +679,7 @@ class TTNNTopazDenoiser:
         x0_4d = ttnn.reshape(x_dev, in_shape) if wide is not None else x_dev
         out_rm, oh, ow = self._run_graph(x0_4d, b, h0, w0)
         out_shape = (b, oh // 2, ow // 2, 4) if self._full_poly else (b, oh, ow, 1)
-        out_wide = wide_row_major_shape(out_shape)
+        out_wide = None if (self._full_poly and b == 1) else wide_row_major_shape(out_shape)
         out_w = ttnn.reshape(out_rm, out_wide) if out_wide is not None else out_rm
         ttnn.synchronize_device(self.device)
         res = self._unpack_output_tensor(ttnn.to_torch(out_w), b, oh, ow)
@@ -711,8 +731,11 @@ class TTNNTopazDenoiser:
             target_shape=in_shape,
         )
         out_rm, oh, ow = self._run_graph(x0_4d, b, h0, w0)
-        out_shape = (b, oh // 2, ow // 2, 4) if self._full_poly else (b, oh, ow)
-        res = self._unpack_output_tensor(from_device_row_major_wide(out_rm, target_shape=out_shape), b, oh, ow)
+        if self._full_poly and b == 1:
+            res = self._unpack_output_tensor(ttnn.to_torch(out_rm), b, oh, ow)
+        else:
+            out_shape = (b, oh // 2, ow // 2, 4) if self._full_poly else (b, oh, ow)
+            res = self._unpack_output_tensor(from_device_row_major_wide(out_rm, target_shape=out_shape), b, oh, ow)
         return res[0] if squeeze else res
 
     def denoise_tiles_pipelined(
@@ -722,41 +745,57 @@ class TTNNTopazDenoiser:
         tile: int,
         step: int,
         padding: int,
-        out_norm: np.ndarray,
+        out_arr: np.ndarray,
+        *,
+        mean: float = 0.0,
+        std: float = 1.0,
     ) -> None:
-        """Execute all tiles with host prep + unpack overlapped against non-blocking trace replay."""
+        """Execute all tiles with host norm/prep + unpack/denorm overlapped against trace replay."""
         import ttnn
 
         if not coords:
             return
+        inv_std = 1.0 / std
+        do_affine = (mean != 0.0) or (std != 1.0)
+
+        def _norm_patch(y0: int, x0: int) -> np.ndarray:
+            patch = padded[y0 : y0 + tile, x0 : x0 + tile]
+            if do_affine:
+                return (patch - mean) * inv_std
+            return patch
+
+        def _write_tile(y0: int, x0: int, pred: np.ndarray) -> None:
+            crop = pred[padding : padding + step, padding : padding + step]
+            if do_affine:
+                out_arr[y0 : y0 + step, x0 : x0 + step] = crop * std + mean
+            else:
+                out_arr[y0 : y0 + step, x0 : x0 + step] = crop
+
         if not self._trace_enabled:
             for y0, x0 in coords:
-                pred = self.denoise_patch(padded[y0 : y0 + tile, x0 : x0 + tile])
-                out_norm[y0 : y0 + step, x0 : x0 + step] = pred[padding : padding + step, padding : padding + step]
+                pred = self.denoise_patch(_norm_patch(y0, x0))
+                _write_tile(y0, x0, pred)
             return
 
         wide = wide_row_major_shape(self._input_shape(1, tile, tile))
 
         def _prep_host(y0: int, x0: int) -> Any:
-            patch = padded[y0 : y0 + tile, x0 : x0 + tile]
-            t_in = self._prep_input_tensor(patch, 1, tile, tile, wide)
+            t_in = self._prep_input_tensor(_norm_patch(y0, x0), 1, tile, tile, wide)
             return ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         start_idx = 0
         entry = self._traces.get((1, tile, tile))
         if entry is None:
             y0, x0 = coords[0]
-            patch0 = padded[y0 : y0 + tile, x0 : x0 + tile]
-            t_in0 = self._prep_input_tensor(patch0, 1, tile, tile, wide)
+            t_in0 = self._prep_input_tensor(_norm_patch(y0, x0), 1, tile, tile, wide)
             entry, res0 = self._ensure_trace(t_in0, 1, tile, tile, wide)
             if res0 is not None:
-                pred0 = res0[0]
-                out_norm[y0 : y0 + step, x0 : x0 + step] = pred0[padding : padding + step, padding : padding + step]
+                _write_tile(y0, x0, res0[0])
                 start_idx = 1
             if entry is None:
                 for y0, x0 in coords[start_idx:]:
-                    pred = self.denoise_patch(padded[y0 : y0 + tile, x0 : x0 + tile])
-                    out_norm[y0 : y0 + step, x0 : x0 + step] = pred[padding : padding + step, padding : padding + step]
+                    pred = self.denoise_patch(_norm_patch(y0, x0))
+                    _write_tile(y0, x0, pred)
                 return
 
         if start_idx >= len(coords):
@@ -771,26 +810,22 @@ class TTNNTopazDenoiser:
 
         for idx in range(start_idx + 1, len(coords)):
             y_next, x_next = coords[idx]
-            # Overlap host bf16 conversion of next tile while current tile runs on Blackhole
+            # Overlap host norm + bf16 conversion of next tile while current tile runs on Blackhole
             xh_next = _prep_host(y_next, x_next)
-            # Read previous tile's bf16 output from device (blocks until device finishes)
+            # Read previous tile bf16 output from device (blocks until device finishes)
             out_bf16_prev = ttnn.to_torch(out_w)
             # Immediately enqueue next tile on Blackhole
             ttnn.copy_host_to_device_tensor(xh_next, x_dev)
             ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
-            # Overlap float32 unpack + stitch of previous tile while next tile runs on Blackhole
+            # Overlap float32 unpack + denorm + stitch of previous tile while next runs on Blackhole
             pred_prev = self._unpack_output_tensor(out_bf16_prev, 1, oh, ow)[0]
-            out_norm[y_prev : y_prev + step, x_prev : x_prev + step] = pred_prev[
-                padding : padding + step, padding : padding + step
-            ]
+            _write_tile(y_prev, x_prev, pred_prev)
             y_prev, x_prev = y_next, x_next
 
         # Drain final tile
         out_bf16_last = ttnn.to_torch(out_w)
         pred_last = self._unpack_output_tensor(out_bf16_last, 1, oh, ow)[0]
-        out_norm[y_prev : y_prev + step, x_prev : x_prev + step] = pred_last[
-            padding : padding + step, padding : padding + step
-        ]
+        _write_tile(y_prev, x_prev, pred_last)
 
 
 def denoise_micrograph(
@@ -821,32 +856,37 @@ def denoise_micrograph(
     std = float(std_t.item())
     if std < 1e-8:
         return arr.copy()
-    norm = ((t_arr - mean) * (1.0 / std)).numpy()
-
     # Pad bottom/right to cover full image in patch_size steps, then reflect-pad halo `padding`
     ny = max(1, (h + patch_size - 1) // patch_size)
     nx = max(1, (w + patch_size - 1) // patch_size)
     pad_bottom = ny * patch_size - h
     pad_right = nx * patch_size - w
+    step = patch_size
+    tile = patch_size + 2 * padding
+    coords = [(iy * step, ix * step) for iy in range(ny) for ix in range(nx)]
+
+    if isinstance(engine, TTNNTopazDenoiser):
+        padded = np.pad(
+            arr,
+            ((padding, padding + pad_bottom), (padding, padding + pad_right)),
+            mode="reflect",
+        )
+        out_full = np.empty((ny * patch_size, nx * patch_size), dtype=np.float32)
+        engine.denoise_tiles_pipelined(padded, coords, tile, step, padding, out_full, mean=mean, std=std)
+        return np.ascontiguousarray(out_full[:h, :w])
+
+    norm = ((t_arr - mean) * (1.0 / std)).numpy()
     padded = np.pad(
         norm,
         ((padding, padding + pad_bottom), (padding, padding + pad_right)),
         mode="reflect",
     )
-
     out_norm = np.empty((ny * patch_size, nx * patch_size), dtype=np.float32)
-    step = patch_size
-    tile = patch_size + 2 * padding
-
-    coords = [(iy * step, ix * step) for iy in range(ny) for ix in range(nx)]
-    if isinstance(engine, TTNNTopazDenoiser):
-        engine.denoise_tiles_pipelined(padded, coords, tile, step, padding, out_norm)
-    else:
-        for y0, x0 in coords:
-            patch = padded[y0 : y0 + tile, x0 : x0 + tile]
-            with torch.no_grad():
-                pred = engine(torch.from_numpy(patch)[None, None])[0, 0].numpy()
-            out_norm[y0 : y0 + step, x0 : x0 + step] = pred[padding : padding + step, padding : padding + step]
+    for y0, x0 in coords:
+        patch = padded[y0 : y0 + tile, x0 : x0 + tile]
+        with torch.no_grad():
+            pred = engine(torch.from_numpy(patch)[None, None])[0, 0].numpy()
+        out_norm[y0 : y0 + step, x0 : x0 + step] = pred[padding : padding + step, padding : padding + step]
 
     return (torch.from_numpy(out_norm[:h, :w]) * std + mean).numpy()
 
