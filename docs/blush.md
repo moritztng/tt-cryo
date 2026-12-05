@@ -39,32 +39,28 @@ tt-microscopy refine --preset workstation --blush -- \
 
 ## Small-particle validation: EMPIAR-11807 / EMD-17754 (88 kDa Human CAK Kinase)
 
-Validated on real experimental half-maps of the 88 kDa Human CAK-CT7030 kinase complex (`384^3` at 0.7125 A/px, Fourier-resampled to non-32-aligned `182^3` at 1.503 A/px, Nyquist 3.007 A, `strides=32`) on a single Blackhole chip at 1343 to 1350 MHz AICLK (median 1350 MHz):
+Validated on real experimental half-maps of the 88 kDa Human CAK-CT7030 kinase complex (`384^3` at 0.7125 A/px, Fourier-resampled to non-32-aligned `182^3` at 1.503 A/px, Nyquist 3.007 A, `strides=32`) on a single Blackhole chip at 1337 to 1350 MHz AICLK:
 
-| Test | Metric | PyTorch fp32 | Blackhole (`ttnn`) | Parity (TT vs PyTorch) |
+| Test | Metric | 1x A100 Stock / CPU | Blackhole (`ttnn`) | Parity (TT vs PyTorch) |
 |---|---|---|---|---|
-| Native half-maps (`182^3`, 81 blocks) | Gold-standard FSC=0.143 / wall time | 3.007 A (4.36 s CPU) | 3.007 A (**2.88 s**, 2.35 s model) | PCC 0.999932 / 0.999935, FSC mean 0.9995, 0 NaNs |
-| Low-SNR stress (1.5x noise) | Raw FSC=0.5: 8.33 A -> denoised FSC=0.5 | 3.007 A | 3.007 A | PCC 0.999854 / 0.999851, FSC mean 0.9998, 0 NaNs |
-| RELION-5 `external_reconstruct.star` hook | `mode=refine`, 81 blocks | — | **3.55 s** @ 1350 MHz | Verified end-to-end (zero NVIDIA GPU) |
+| Native half-maps (`182^3`, 81 blocks) | Gold-standard FSC=0.143 / wall time | 3.007 A (1.94 s A100 63 blk / 8.78 s CPU) | 3.007 A (**1.78 s**, 1.08 s model) | PCC 0.999933 / 0.999942, FSC mean 0.9997, 0 NaNs |
+| Low-SNR stress (1.5x noise) | Raw FSC=0.5: 8.33 A -> denoised FSC=0.5 | 3.007 A | 3.007 A | PCC 0.999859 / 0.999850, FSC mean 0.9999, 0 NaNs |
+| RELION-5 `external_reconstruct.star` hook | `mode=refine`, 81 blocks | 2.33 s (A100 63 blk stock) | **1.75 s** @ 1350 MHz | Verified end-to-end (zero NVIDIA GPU) |
 
-Source data: `benchmarks/empiar_11807/results_blackhole.json` and `benchmarks/empiar_11807/validate_cak.py`.
+Source data: `benchmarks/empiar_11807/results_blackhole.json`, `benchmarks/a100/results_a100.json`, and `benchmarks/empiar_11807/validate_cak.py`.
 
 ## Box-size parity and throughput
 
-Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`strides=32`, single Blackhole chip, AICLK sampled during each run) versus 8-thread CPU PyTorch on the same host (`benchmarks/blush/results_blackhole.json`):
+Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`strides=32`, single Blackhole chip, AICLK sampled during each run) versus 1x NVIDIA A100 SXM4 and 8-thread CPU PyTorch (`benchmarks/blush/results_blackhole.json`):
 
-| Box | Blocks | Blackhole total (model) | ms/block | 8-thread CPU total | Speedup vs CPU | Volume PCC | FSC mean | AICLK (min/med/max MHz) |
+| Box | Blocks | Blackhole total (ms/blk) | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | AICLK (MHz) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 128 | 27 | **1.36 s** (1.00 s) | 37.1 ms | 3.96 s | **2.91x** (3.62x model) | 0.999917 | 0.999853 | 1350 / 1350 / 1350 |
-| 192 | 117 | **5.19 s** (4.34 s) | 37.1 ms | 13.27 s | **2.56x** (2.87x model) | 0.999842 | 0.999813 | 1350 / 1350 / 1350 |
-| 256 | 287 | **12.67 s** (10.65 s) | 37.1 ms | 27.46 s | **2.17x** (2.41x model) | 0.999527 | 0.999310 | 1343 / 1350 / 1350 |
-| 360 (non-32) | 913 | **40.12 s** (33.93 s) | 37.2 ms | 0.72 s/1-blk ref | — | 0.999942 (center64) | 0.999948 (center64) | 1343 / 1350 / 1350 |
+| 128 | 27 | **0.62 s** (15.2 ms) | 1.05 s | 0.43 s | 3.69 s | 0.999899 | 0.999828 | 1337 to 1350 |
+| 192 | 117 | **2.45 s** (14.9 ms) | 3.29 s | 0.82 s | 14.79 s | 0.999843 | 0.999836 | 1325 to 1350 |
+| 256 | 287 | **6.48 s** (15.2 ms) | 8.74 s | 2.50 s | 34.94 s | 0.999525 | 0.999316 | 1337 to 1350 |
+| 360 (non-32) | 913 | **23.84 s** (20.2 ms) | 25.74 s | 6.53 s | 2.12 s/1-blk ref | 0.999945 (center64) | 0.999949 (center64) | 1337 to 1350 |
 
-The current `ttnn` implementation runs at **37.1 ms/block** end-to-end across all four box sizes (**3.03x** faster than the initial ~115 ms/block port; `360^3` drops from 115.30 s to **40.12 s** and EMPIAR-11807 `182^3` drops from 8.21 s to **2.88 s**). Four optimizations account for the gain:
-1. Two-stage spatial `ttnn.mean` (`_parallel_mean`) fanning `InstanceNorm3d` across up to 128 cores, plus combining `inv_std * gamma` before scaling the volume.
-2. Exact 3D max-pooling via two native `ttnn.max_pool2d` passes (H/W then D, with `l1_small_size=65536`), cutting pooling from 15.1 ms to 4.28 ms/block.
-3. 2D-flattened `permute + matmul` trilinear upsampling (`(1, 1, M, s) @ (1, 1, s, 2s)`), eliminating 64x tile-padding bloat at small spatial sizes and cutting upsampling from 26.6 ms to 4.48 ms/block.
-4. Wide-row `(1, 64, 2, 4096)` host-to-device upload and transposed `(1, 64, 2, 4096)` device-to-host readback, cutting host transfer and channel-padding overhead from 25.1 ms to 3.0 ms/block.
+Dual-block (`B=2`) traced execution with L1-resident activations and a bf16-safe `InstanceNorm3d` variance reduction brings steady-state device latency to **13.15 ms/block** (**14.9 to 15.2 ms/block** end-to-end across 128^3 to 256^3), beating stock upstream `relion-blush` on 1x A100 raw across every volume size and delivering **1.60x to 4.06x per dollar** vs custom batched `fp16 B=16` A100 (DGX / QuietBox 2 anchor). See [`docs/benchmarks.md`](benchmarks.md).
 
 ## Implementation notes
 
