@@ -54,11 +54,11 @@ Measured on a single Blackhole p300c card with live AICLK sampled during inferen
 
 | Model | Mode / Input | Parity vs PyTorch fp32 | 1x Blackhole | CPU baseline | Speedup vs CPU | Active AICLK (MHz) |
 |---|---|---|---|---|---|---|
-| Topaz `resnet8_u64` | Strided (`scale=4`, `960x928`) | PCC 0.999990, F1 0.9980, IoU 0.9960 | 30.48 mic/s (32.8 ms) | 1.27 mic/s (785 ms) | 23.9x | 1331 to 1350 (med 1350) |
-| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`, `480x464`) | PCC 0.999993, F1 1.0000, IoU 1.0000 | 6.44 mic/s (155.3 ms) | 0.66 mic/s (1504 ms) | 9.7x | 1318 to 1350 (med 1350) |
-| Topaz-Denoise `unet` | Tiled `512+128` (`3838x3710` full) | PCC 0.999997, PSNR 75.11 dB, SSIM 0.999997 | 0.194 mic/s (5.15 s) | 53.02 s (est) | 10.3x | 1293 to 1350 (med 1350) |
-| Topaz-Denoise `unet-small` | Tiled `512+128` (`3838x3710` full) | PCC 0.999997, PSNR 71.85 dB, SSIM 0.999996 | 0.203 mic/s (4.92 s) | 47.64 s (est) | 9.7x | 1287 to 1350 (med 1350) |
-| RELION `ClassRanker v1.0` | `B=64` timed (36 active classes parity) | PCC 0.999993, 100% selection match at 0.5 & 0.15 | 5,328.6 classes/s (12.0 ms/64) | 2,620.8 classes/s | 2.03x | 1350 (med 1350) |
+| Topaz `resnet8_u64` | Strided (`scale=4`, `960x928`) | PCC 0.999990, F1 0.9980, IoU 0.9960 | 40.27 mic/s (24.8 ms) | 2.71 mic/s (370 ms) | 14.9x | 1350 (med 1350) |
+| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`, `480x464`) | PCC 0.999993, F1 1.0000, IoU 1.0000 | 8.44 mic/s (118.4 ms) | 1.01 mic/s (986 ms) | 8.3x | 1318 to 1350 (med 1350) |
+| Topaz-Denoise `unet` | Tiled `512+128` (`3838x3710` full) | PCC 0.999997, PSNR 75.11 dB, SSIM 0.999997 | 0.337 mic/s (2.97 s) | 44.40 s (est) | 15.0x | 1300 to 1350 (med 1350) |
+| Topaz-Denoise `unet-small` | Tiled `512+128` (`3838x3710` full) | PCC 0.999997, PSNR 71.85 dB, SSIM 0.999996 | 0.355 mic/s (2.82 s) | 44.63 s (est) | 15.8x | 1243 to 1350 (med 1350) |
+| RELION `ClassRanker v1.0` | `B=64` timed (36 active classes parity) | PCC 0.999993, 100% selection match at 0.5 & 0.15 | 16,800.3 classes/s (3.81 ms/64) | 3,513.0 classes/s | 4.78x | 1343 to 1350 (med 1350) |
 
 ## Commercial license notes
 
