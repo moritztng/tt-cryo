@@ -21,6 +21,7 @@ from tt_microscopy.primitives.device import aiclk
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "tt-microscopy" / "weights"
 DEFAULT_L1_SMALL_SIZE = 65536
+DEFAULT_TRACE_REGION_SIZE = 64 * 1024 * 1024
 BATCH_PAD_MULTIPLE = 32
 
 
@@ -137,6 +138,17 @@ def space_to_depth_2x2(x: np.ndarray) -> np.ndarray:
     )
 
 
+def space_to_depth_2x2_nhwc(x: np.ndarray) -> np.ndarray:
+    """Exact 2x2 space-to-depth on NCHW `(N, 1, H, W)` -> NHWC `(N, H//2, W//2, 4)`."""
+    n, c, h, w = x.shape
+    if c != 1:
+        raise ValueError(f"Expected Cin=1, got {c}")
+    h2 = (h // 2) * 2
+    w2 = (w // 2) * 2
+    view = x[:, 0, :h2, :w2].reshape(n, h2 // 2, 2, w2 // 2, 2)
+    return np.ascontiguousarray(view.transpose(0, 1, 3, 2, 4).reshape(n, h2 // 2, w2 // 2, 4))
+
+
 def fold_stride2_conv_weights_2x2(weight: torch.Tensor) -> torch.Tensor:
     """Fold a `(Cout, 1, kH, kW)` stride-2 conv into an exact `(Cout, 4, kH2, kW2)` stride-1 conv.
 
@@ -206,13 +218,14 @@ class AiclkSampler:
         }
 
 
-def make_compute_config(device: Any) -> Any:
-    """Standard HiFi4 + fp32-dest-acc compute config for high-PCC Blackhole CNNs."""
+def make_compute_config(device: Any, *, math_fidelity: str = "HiFi4") -> Any:
+    """Standard fp32-dest-acc compute config for high-PCC Blackhole CNNs."""
     import ttnn
 
+    fid = getattr(ttnn.MathFidelity, math_fidelity)
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=fid,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
@@ -232,6 +245,12 @@ class TTNNConv2dOp:
     padding: tuple[int, int] = (0, 0)
     dilation: tuple[int, int] = (1, 1)
     activation: str | None = None  # None or "relu"
+    l1_full: bool = False
+    shard_layout: str | None = None  # None, "height", or "block"
+    deallocate_activation: bool = False
+    reshard_if_not_optimal: bool = False
+    reallocate_halo_output: bool = False
+    act_block_h_override: int = 0
 
     def __post_init__(self) -> None:
         self._prepared: dict[tuple[int, int, int], tuple[Any, Any]] = {}
@@ -246,6 +265,12 @@ class TTNNConv2dOp:
         padding: int | tuple[int, int] = 0,
         dilation: int | tuple[int, int] = 1,
         activation: str | None = None,
+        l1_full: bool = False,
+        shard_layout: str | None = None,
+        deallocate_activation: bool = False,
+        reshard_if_not_optimal: bool = False,
+        reallocate_halo_output: bool = False,
+        act_block_h_override: int = 0,
     ) -> "TTNNConv2dOp":
         import ttnn
 
@@ -272,6 +297,12 @@ class TTNNConv2dOp:
             padding=p,
             dilation=d,
             activation=activation,
+            l1_full=l1_full,
+            shard_layout=shard_layout,
+            deallocate_activation=deallocate_activation,
+            reshard_if_not_optimal=reshard_if_not_optimal,
+            reallocate_halo_output=reallocate_halo_output,
+            act_block_h_override=act_block_h_override,
         )
 
     def __call__(
@@ -288,11 +319,26 @@ class TTNNConv2dOp:
         act_cfg = None
         if self.activation == "relu":
             act_cfg = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
-        conv_cfg = ttnn.Conv2dConfig(
-            weights_dtype=ttnn.bfloat16,
-            activation=act_cfg,
-            deallocate_activation=False,
-        )
+        cfg_kw: dict[str, Any] = {
+            "weights_dtype": ttnn.bfloat16,
+            "activation": act_cfg,
+            "deallocate_activation": self.deallocate_activation,
+        }
+        if self.shard_layout == "height":
+            cfg_kw["shard_layout"] = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+        elif self.shard_layout == "block":
+            cfg_kw["shard_layout"] = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+        if self.reshard_if_not_optimal:
+            cfg_kw["reshard_if_not_optimal"] = True
+        if self.reallocate_halo_output:
+            cfg_kw["reallocate_halo_output"] = True
+        if self.act_block_h_override > 0:
+            cfg_kw["act_block_h_override"] = self.act_block_h_override
+        conv_cfg = ttnn.Conv2dConfig(**cfg_kw)
+        extra_kw: dict[str, Any] = {}
+        if self.l1_full:
+            extra_kw["slice_config"] = ttnn.Conv2dL1FullSliceConfig
+
         shape_key = (batch_size, input_height, input_width)
         cached = self._prepared.get(shape_key)
         if cached is not None:
@@ -315,6 +361,7 @@ class TTNNConv2dOp:
                 compute_config=compute_config,
                 return_output_dim=True,
                 dtype=ttnn.bfloat16,
+                **extra_kw,
             )
             return out, int(oh), int(ow)
 
@@ -337,6 +384,26 @@ class TTNNConv2dOp:
             return_output_dim=True,
             return_weights_and_bias=True,
             dtype=ttnn.bfloat16,
+            **extra_kw,
         )
         self._prepared[shape_key] = (wd, bd)
         return out, int(oh), int(ow)
+
+
+def float32_to_bf16_torch(arr: np.ndarray) -> torch.Tensor:
+    """Convert float32 ndarray to torch.bfloat16 (bit-exact RNE) without OpenMP thread-pool spin."""
+    buf = np.array(arr, dtype=np.float32, copy=True, order="C")
+    u32 = buf.view(np.uint32)
+    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
+    u32 += np.uint32(0x7FFF)
+    u32 += lsb
+    u16 = np.ascontiguousarray(buf.view(np.uint16).reshape(-1, 2)[:, 1]).reshape(buf.shape)
+    return torch.from_numpy(u16).view(torch.bfloat16)
+
+
+def bf16_torch_to_float32(t: torch.Tensor) -> np.ndarray:
+    """Convert torch.bfloat16 tensor to float32 ndarray without PyTorch OpenMP thread-pool spin."""
+    if t.dtype == torch.bfloat16:
+        u16 = t.contiguous().view(torch.uint16).numpy()
+        return (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    return t.float().numpy()
