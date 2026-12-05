@@ -219,11 +219,14 @@ def from_device_row_major_wide(
     return host
 
 
-def open_device(chip: int = 0, *, l1_small_size: int = 0):
+def open_device(chip: int = 0, *, l1_small_size: int = 0, trace_region_size: int = 0):
     """Open chip number `chip` (its /dev/tenstorrent index) on its own."""
     pin(chip)
     import ttnn
     guard_concat(ttnn)
+    kw: dict[str, Any] = {}
     if l1_small_size > 0:
-        return ttnn.open_device(device_id=0, l1_small_size=l1_small_size)
-    return ttnn.open_device(device_id=0)
+        kw["l1_small_size"] = l1_small_size
+    if trace_region_size > 0:
+        kw["trace_region_size"] = trace_region_size
+    return ttnn.open_device(device_id=0, **kw)
