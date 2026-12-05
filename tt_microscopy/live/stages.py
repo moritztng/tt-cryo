@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import math
 import shutil
 import time
@@ -17,6 +18,8 @@ from tt_microscopy.io.star import StarBlock, read_star, write_star
 from tt_microscopy.live.config import LiveConfig
 from tt_microscopy.preprocess.ctf import run_ctf
 from tt_microscopy.preprocess.motioncorr import run_motioncorr
+
+logger = logging.getLogger(__name__)
 
 
 def _has_pkg(name: str) -> bool:
@@ -239,8 +242,8 @@ class LiveStageExecutor:
         self._has_torch = _has_pkg("torch")
         self._has_ttnn = _has_pkg("ttnn")
         self._neural_devices: dict[int, Any] = {}
-        self._topaz_engines: dict[int, Any] = {}
-        self._denoise_engines: dict[int, Any] = {}
+        self._topaz_engines: dict[tuple[int, str], Any] = {}
+        self._denoise_engines: dict[tuple[int, str], Any] = {}
         self._ranker_engines: dict[int, Any] = {}
 
     def close(self) -> None:
@@ -278,11 +281,41 @@ class LiveStageExecutor:
 
     def _get_ttnn_device(self, chip: int) -> Any:
         if chip not in self._neural_devices:
-            from tt_microscopy.pick._common import DEFAULT_L1_SMALL_SIZE
+            from tt_microscopy.pick._common import DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE
             from tt_microscopy.primitives.device import open_device
 
-            self._neural_devices[chip] = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE)
+            self._neural_devices[chip] = open_device(
+                chip,
+                l1_small_size=DEFAULT_L1_SMALL_SIZE,
+                trace_region_size=DEFAULT_TRACE_REGION_SIZE,
+            )
         return self._neural_devices[chip]
+
+    def _get_denoise_engine(self, chip: int, model_name: str) -> Any:
+        key = (chip, model_name)
+        if key not in self._denoise_engines:
+            from tt_microscopy.pick.denoise import TTNNTopazDenoiser
+
+            dev = self._get_ttnn_device(chip)
+            self._denoise_engines[key] = TTNNTopazDenoiser(dev, model_name=model_name)
+        return self._denoise_engines[key]
+
+    def _get_topaz_engine(self, chip: int, model_name: str) -> Any:
+        key = (chip, model_name)
+        if key not in self._topaz_engines:
+            from tt_microscopy.pick.topaz import TTNNTopazPicker
+
+            dev = self._get_ttnn_device(chip)
+            self._topaz_engines[key] = TTNNTopazPicker(dev, model_name=model_name)
+        return self._topaz_engines[key]
+
+    def _get_ranker_engine(self, chip: int) -> Any:
+        if chip not in self._ranker_engines:
+            from tt_microscopy.pick.class_ranker import TTNNClassRanker
+
+            dev = self._get_ttnn_device(chip)
+            self._ranker_engines[chip] = TTNNClassRanker(dev)
+        return self._ranker_engines[chip]
 
     # ---- Stage 1: MotionCorr ----
 
@@ -508,23 +541,39 @@ class LiveStageExecutor:
             den_dir = self.config.out_dir / "denoise"
             den_dir.mkdir(parents=True, exist_ok=True)
             den_out = den_dir / f"{stem}_denoised.mrc"
-            if backend in ("ttnn", "torch"):
+            if backend == "ttnn" and chip is not None:
+                try:
+                    import ttnn
+                    from tt_microscopy.pick.denoise import denoise_micrograph
+
+                    engine = self._get_denoise_engine(chip, self.config.denoise_model)
+                    img, hdr = read_mrc(mic_path)
+                    if img.ndim == 3:
+                        img = img[0]
+                    den = denoise_micrograph(img, engine)
+                    ttnn.synchronize_device(self._neural_devices[chip])
+                    write_mrc(den_out, den.astype(np.float32), voxel_size=hdr.voxel_size, origin=hdr.origin)
+                    denoised_path = str(den_out)
+                    pick_input = den_out
+                except Exception as exc:
+                    logger.warning("Blackhole Topaz-Denoise failed on chip %s (%s); falling back to CPU filter", chip, exc)
+                    denoised_path = str(self._denoise_local_fallback(mic_path, den_out))
+                    pick_input = Path(denoised_path)
+            elif backend == "torch":
                 try:
                     from tt_microscopy.pick.denoise import denoise_micrographs
 
-                    dev = self._get_ttnn_device(chip) if (backend == "ttnn" and chip is not None) else None
                     res = denoise_micrographs(
                         mic_path,
                         den_dir,
                         model_name=self.config.denoise_model,
-                        backend=backend,
-                        chip=chip or 0,
-                        device=dev,
+                        backend="torch",
                     )
                     if res.out_files:
                         denoised_path = res.out_files[0]
                         pick_input = Path(denoised_path)
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Torch Topaz-Denoise failed (%s); falling back to CPU filter", exc)
                     denoised_path = str(self._denoise_local_fallback(mic_path, den_out))
                     pick_input = Path(denoised_path)
             else:
@@ -544,11 +593,50 @@ class LiveStageExecutor:
         num_particles = 0
         used_backend = backend
 
-        if backend in ("ttnn", "torch"):
+        if backend == "ttnn" and chip is not None:
+            try:
+                import ttnn
+                from tt_microscopy.pick.topaz import (
+                    downsample_micrograph,
+                    nms_2d,
+                    normalize_micrograph,
+                )
+
+                engine = self._get_topaz_engine(chip, self.config.pick_model)
+                img, _ = read_mrc(pick_input)
+                if img.ndim == 3:
+                    img = img[0]
+                down = normalize_micrograph(downsample_micrograph(img, scale=self.config.pick_scale))
+                sm = engine.score_micrograph(down, mode="strided")
+                ttnn.synchronize_device(self._neural_devices[chip])
+                coord_stride = 4
+                coord_scale = float(self.config.pick_scale * coord_stride)
+                nms_radius = max(1, int(round(self.config.pick_radius / coord_stride)))
+                xy, scores = nms_2d(sm, radius=nms_radius, threshold=threshold)
+                xy_full = xy * coord_scale
+                rows = [
+                    {
+                        "_rlnCoordinateX": float(x),
+                        "_rlnCoordinateY": float(y),
+                        "_rlnAutopickFigureOfMerit": float(s),
+                    }
+                    for (x, y), s in zip(xy_full, scores)
+                ]
+                block = StarBlock(
+                    name="",
+                    columns=["_rlnCoordinateX", "_rlnCoordinateY", "_rlnAutopickFigureOfMerit"],
+                    rows=rows,
+                )
+                cpath = write_star(pick_dir / f"{stem}_topaz.star", [block])
+                coords_path = str(cpath)
+                num_particles = len(rows)
+            except Exception as exc:
+                logger.warning("Blackhole Topaz pick failed on chip %s (%s); falling back to CPU picker", chip, exc)
+                used_backend = "numpy-dog"
+        elif backend == "torch":
             try:
                 from tt_microscopy.pick.topaz import pick_micrographs
 
-                dev = self._get_ttnn_device(chip) if (backend == "ttnn" and chip is not None) else None
                 res = pick_micrographs(
                     pick_input,
                     pick_dir,
@@ -556,14 +644,13 @@ class LiveStageExecutor:
                     threshold=threshold,
                     radius=self.config.pick_radius,
                     model_name=self.config.pick_model,
-                    backend=backend,
-                    chip=chip or 0,
-                    device=dev,
+                    backend="torch",
                 )
                 if res.coord_files:
                     coords_path = res.coord_files[0]
                     num_particles = res.total_particles
-            except Exception:
+            except Exception as exc:
+                logger.warning("Torch Topaz pick failed (%s); falling back to CPU picker", exc)
                 used_backend = "numpy-dog"
 
         if coords_path is None:
@@ -795,21 +882,48 @@ class LiveStageExecutor:
         scores: list[float] | None = None
         used_backend = f"streaming-class2d+{rank_backend}"
 
-        if rank_backend in ("ttnn", "torch"):
+        if rank_backend == "ttnn" and rank_chip is not None:
+            try:
+                import ttnn
+                from tt_microscopy.pick.class_ranker import (
+                    _extract_basic_features,
+                    _prepare_class_image_64,
+                )
+
+                engine = self._get_ranker_engine(rank_chip)
+                active_indices: list[int] = []
+                active_rows: list[dict[str, Any]] = []
+                img_list: list[np.ndarray] = []
+                for c_idx, row in enumerate(model_rows):
+                    if float(row.get("_rlnClassDistribution", 0.0)) > 0.0 and c_idx < stack.shape[0]:
+                        active_indices.append(c_idx)
+                        active_rows.append(row)
+                        img_list.append(_prepare_class_image_64(stack[c_idx]))
+                full_scores = [0.0] * k_classes
+                if img_list:
+                    images_64 = np.stack(img_list, axis=0)
+                    features = _extract_basic_features(active_rows, images_64)
+                    pred = engine.score_batch(images_64, features)
+                    ttnn.synchronize_device(self._neural_devices[rank_chip])
+                    for s_idx, c_idx in enumerate(active_indices):
+                        full_scores[c_idx] = max(0.0, float(pred[s_idx]))
+                scores = full_scores
+            except Exception as exc:
+                logger.warning("Blackhole ClassRanker failed on chip %s (%s); falling back to SNR rank", rank_chip, exc)
+                scores = None
+        elif rank_backend == "torch":
             try:
                 from tt_microscopy.pick.class_ranker import rank_classes
 
-                dev = self._get_ttnn_device(rank_chip) if (rank_backend == "ttnn" and rank_chip is not None) else None
                 rank_res = rank_classes(
                     model_star_path,
                     rank_dir,
                     min_score=self.config.rank_threshold,
-                    backend=rank_backend,
-                    chip=rank_chip or 0,
-                    device=dev,
+                    backend="torch",
                 )
-                scores = [float(s) for s in rank_res.scores]
-            except Exception:
+                scores = [max(0.0, float(s)) for s in rank_res.scores]
+            except Exception as exc:
+                logger.warning("Torch ClassRanker failed (%s); falling back to SNR rank", exc)
                 scores = None
 
         if scores is None:
