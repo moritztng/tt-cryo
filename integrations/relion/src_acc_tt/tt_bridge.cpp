@@ -781,7 +781,7 @@ namespace
 			const char *e = std::getenv("TT_RELION_COARSE_MIN_WORK");
 			if (e && e[0]) return std::atol(e);
 			const char *be = std::getenv("TT_RELION_BACKEND");
-			return (be && std::strcmp(be, "ttnn") == 0) ? 50000000L : 0L;
+			return (be && std::strcmp(be, "ttnn") == 0) ? 1000000L : 0L;
 		}();
 		return v;
 	}
