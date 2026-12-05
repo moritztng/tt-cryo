@@ -1,7 +1,7 @@
 """Benchmark Blackhole FP32 2D FFT and MotionCor3 backend with active AICLK sampling.
 
-Usage (on qb2 with leased card):
-    TT_VISIBLE_DEVICES=<card> /home/ttuser/bcx_e2e_venv/bin/python \
+Usage:
+    TT_VISIBLE_DEVICES=<card> python \
         benchmarks/motioncor3/bench_blackhole.py --chip <card> \
         --out benchmarks/motioncor3/results_blackhole.json
 """

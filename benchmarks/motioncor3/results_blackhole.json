@@ -1,5 +1,5 @@
 {
-  "host": "tt-quietbox2",
+  "host": "quietbox-2",
   "chip": 1,
   "fft2d_fp32": [
     {
