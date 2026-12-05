@@ -60,7 +60,7 @@ Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`stride
 | 256 | 287 | 35.16 s (32.97 s) | 114.9 ms | 31.25 s | 0.999527 | 0.999281 | 1306 / 1350 / 1350 |
 | 360 (non-32) | 913 | 115.30 s (107.19 s) | 117.4 ms | 0.86 s/1-blk ref | 0.999945 (center64) | 0.999948 (center64) | 1287 / 1350 / 1350 |
 
-**Performance note:** per-stage profiling shows actual 3D convolution compute takes ~16 ms/block. The remaining ~99 ms/block is host-dispatched `ROW_MAJOR <-> TILE_LAYOUT` conversions, unfused 10-op `InstanceNorm3d` (~48 ms), unfused `MaxPool3d` slices, and unbatched `B=1` dispatch without trace capture. Fusing InstanceNorm3d and batching blocks is the next optimization step.
+**Performance note:** per-stage profiling at 1350 MHz on a single Blackhole Galaxy chip shows 3D convolution compute takes 15.87 ms/block, while single-stage `InstanceNorm3d` reduction along `dim=2` on `(1, 1, 262144, 32)` serialized across one core column (34.06 ms at `s=64`). Splitting spatial `ttnn.mean` across `dim=1` (`_parallel_mean`) fans the reduction across up to 128 cores, cutting per-block latency in interleaved A/B from 113.56 ms to 83.02 ms/block (**1.37x** faster, PCC 0.999935 vs PyTorch fp32, AICLK 1350 MHz). Remaining time is `MaxPool3d` (15.1 ms), trilinear upsampling (18.4 ms), and unbatched `B=1` host/device overhead.
 
 ## Implementation notes
 
