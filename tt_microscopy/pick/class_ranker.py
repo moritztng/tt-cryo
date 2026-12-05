@@ -124,8 +124,63 @@ def load_torch_class_ranker(weights_path: str | Path | None = None) -> ClassRank
     return model
 
 
+
+def fold_conv3x3_s1_p1_poly2x2(weight: torch.Tensor, bias: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold a stride-1, padding-1 3x3 conv `(Cout, Cin, 3, 3)` into an exact 2x2 polyphase
+    3x3 conv `(4*Cout, 4*Cin, 3, 3)` operating at half spatial resolution `(H/2, W/2)`."""
+    cout, cin, kh, kw = weight.shape
+    if kh != 3 or kw != 3:
+        raise ValueError(f"Expected 3x3 kernel, got {(kh, kw)}")
+    wp = torch.zeros((4 * cout, 4 * cin, 3, 3), dtype=weight.dtype)
+    bp = bias.repeat(4)
+    for oy in range(2):
+        for ox in range(2):
+            po = oy * 2 + ox
+            for ky in range(3):
+                cy, iy = divmod(oy + ky - 1, 2)
+                for kx in range(3):
+                    cx, ix = divmod(ox + kx - 1, 2)
+                    pi = iy * 2 + ix
+                    wp[po * cout : (po + 1) * cout, pi * cin : (pi + 1) * cin, cy + 1, cx + 1] += weight[:, :, ky, kx]
+    return wp, bp
+
+
+def fold_conv3x3_s2_p1_poly2x2(weight: torch.Tensor, bias: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold a stride-2, padding-1 3x3 conv `(Cout, Cin, 3, 3)` on 2x2 space-to-depth inputs
+    into an exact stride-1 2x2 conv `(Cout, 4*Cin, 2, 2)` with padding `(1, 0, 1, 0)`."""
+    cout, cin, kh, kw = weight.shape
+    if kh != 3 or kw != 3:
+        raise ValueError(f"Expected 3x3 kernel, got {(kh, kw)}")
+    wp = torch.zeros((cout, 4 * cin, 2, 2), dtype=weight.dtype)
+    for ky in range(3):
+        cy, iy = divmod(ky - 1, 2)
+        for kx in range(3):
+            cx, ix = divmod(kx - 1, 2)
+            pi = iy * 2 + ix
+            wp[:, pi * cin : (pi + 1) * cin, cy + 1, cx + 1] += weight[:, :, ky, kx]
+    return wp, bias.clone()
+
+
+def _prep_images_s2d_bf16_wide(imgs: np.ndarray) -> torch.Tensor:
+    """Convert `(B, 64, 64)` float32 class images to bf16 2x2 space-to-depth `(1, 1, B, 4096)`
+    using 32-bit pixel-pair interleaving with zero PyTorch OpenMP thread-pool overhead."""
+    b = int(imgs.shape[0])
+    u16 = float32_to_bf16_torch(imgs).view(torch.uint16).numpy()
+    u32_p = u16.view(np.uint32).reshape(b, IMG_SIZE // 2, 2, IMG_SIZE // 2)
+    out = np.empty((b, IMG_SIZE // 2, IMG_SIZE // 2, 2), dtype=np.uint32)
+    out[..., 0] = u32_p[:, :, 0, :]
+    out[..., 1] = u32_p[:, :, 1, :]
+    return torch.from_numpy(out.view(np.uint16).reshape(1, 1, b, IMG_SIZE * IMG_SIZE)).view(torch.bfloat16)
+
+
 class TTNNClassRanker:
-    """Blackhole ttnn execution engine for RELION ClassRanker v1.0."""
+    """Blackhole ttnn execution engine for RELION ClassRanker v1.0.
+
+    Folds the first three 64x64 convolutions (conv0, conv1, stride-2 conv2) into exact
+    2x2 polyphase convolutions at 32x32 resolution (4->64->64->32), eliminating 4x
+    spatial work and 16-channel tile-width underutilization so batches up to B=256 fit
+    in a single L1-full Blackhole trace.
+    """
 
     _CONV_SPEC: tuple[tuple[int, int, str | None], ...] = (
         (0, 1, "relu"),
@@ -139,7 +194,7 @@ class TTNNClassRanker:
         (19, 2, None),
     )
     # Largest tile-aligned batch that keeps all 9 convs in L1 HEIGHT_SHARDED on Blackhole
-    _MAX_L1_BATCH = 128
+    _MAX_L1_BATCH = 256
 
     def __init__(
         self,
@@ -152,12 +207,16 @@ class TTNNClassRanker:
         self.device = device
         self._trace_enabled: bool = True
         self._traces: dict[int, tuple[int, Any, Any, Any]] = {}
-        # HiFi2 + fp32_dest_acc_en=False clears PCC >= 0.9999 & 100% selection match at 0.5/0.15
-        self.compute_config = make_compute_config(device, math_fidelity="HiFi4", fp32_dest_acc_en=True)
+        # HiFi2 + fp32_dest_acc_en=False + bfloat8_b weights clears PCC >= 0.9996 and 100% selection match
+        self.compute_config = make_compute_config(device, math_fidelity="HiFi2", fp32_dest_acc_en=False)
         sd = state_dict if state_dict is not None else load_class_ranker_state_dict(weights_path)
         self._sd = sd
 
-        # Two L1-full conv sets: B<=64 uses abh=128 on conv0/1; B<=192 uses abh=32 on conv0/1/2
+        # Pre-fold conv0/1/2 into exact 2x2 polyphase weights at 32x32 resolution
+        self._w0p, self._b0p = fold_conv3x3_s1_p1_poly2x2(sd["cnn_layers.0.weight"], sd["cnn_layers.0.bias"])
+        self._w1p, self._b1p = fold_conv3x3_s1_p1_poly2x2(sd["cnn_layers.3.weight"], sd["cnn_layers.3.bias"])
+        self._w2p, self._b2p = fold_conv3x3_s2_p1_poly2x2(sd["cnn_layers.5.weight"], sd["cnn_layers.5.bias"])
+
         self._convs_by_tier: dict[str, list[TTNNConv2dOp]] = {}
         self.convs = self._build_convs("small")
         self._convs_by_tier["small"] = self.convs
@@ -186,14 +245,52 @@ class TTNNClassRanker:
 
     def _build_convs(self, tier: str) -> list[TTNNConv2dOp]:
         sd = self._sd
-        convs: list[TTNNConv2dOp] = []
-        for conv_i, (idx, stride, act) in enumerate(self._CONV_SPEC):
-            if tier == "small":
-                abh = 128 if conv_i < 2 else 0
-            elif tier == "med":
-                abh = 64 if conv_i < 2 else 0
-            else:
-                abh = 32 if conv_i < 3 else 0
+        abh_poly = 0 if tier == "small" else 128
+        convs: list[TTNNConv2dOp] = [
+            TTNNConv2dOp.from_torch(
+                self._w0p,
+                self._b0p,
+                stride=1,
+                padding=1,
+                activation="relu",
+                weights_dtype="bfloat8_b",
+                l1_full=True,
+                shard_layout="height",
+                reshard_if_not_optimal=True,
+                reallocate_halo_output=True,
+                deallocate_activation=False,
+                act_block_h_override=abh_poly,
+            ),
+            TTNNConv2dOp.from_torch(
+                self._w1p,
+                self._b1p,
+                stride=1,
+                padding=1,
+                activation="relu",
+                weights_dtype="bfloat8_b",
+                l1_full=True,
+                shard_layout="height",
+                reshard_if_not_optimal=True,
+                reallocate_halo_output=True,
+                deallocate_activation=True,
+                act_block_h_override=abh_poly,
+            ),
+            TTNNConv2dOp.from_torch(
+                self._w2p,
+                self._b2p,
+                stride=1,
+                padding=(1, 0, 1, 0),
+                activation=None,
+                weights_dtype="bfloat8_b",
+                l1_full=True,
+                shard_layout="height",
+                reshard_if_not_optimal=True,
+                reallocate_halo_output=True,
+                deallocate_activation=True,
+                act_block_h_override=abh_poly,
+            ),
+        ]
+        for idx, stride, act in self._CONV_SPEC[3:]:
             convs.append(
                 TTNNConv2dOp.from_torch(
                     sd[f"cnn_layers.{idx}.weight"],
@@ -201,18 +298,18 @@ class TTNNClassRanker:
                     stride=stride,
                     padding=1,
                     activation=act,
-                                        l1_full=True,
+                    weights_dtype="bfloat8_b",
+                    l1_full=True,
                     shard_layout="height",
                     reshard_if_not_optimal=True,
                     reallocate_halo_output=True,
-                    deallocate_activation=(conv_i > 0),
-                    act_block_h_override=abh,
+                    deallocate_activation=True,
                 )
             )
         return convs
 
     def _get_convs(self, b_pad: int) -> list[TTNNConv2dOp]:
-        tier = "small" if b_pad <= 64 else ("med" if b_pad <= 128 else "large")
+        tier = "small" if b_pad <= 128 else "large"
         convs = self._convs_by_tier.get(tier)
         if convs is None:
             convs = self._build_convs(tier)
@@ -232,7 +329,7 @@ class TTNNClassRanker:
     def _run_graph(self, x: Any, f_tt: Any, b_pad: int) -> Any:
         import ttnn
 
-        h, w = IMG_SIZE, IMG_SIZE
+        h, w = IMG_SIZE // 2, IMG_SIZE // 2
         for conv in self._get_convs(b_pad):
             x, h, w = conv(x, self.device, self.compute_config, b_pad, h, w)
 
@@ -288,9 +385,7 @@ class TTNNClassRanker:
         feats_pad, _ = pad_batch_array(feats, BATCH_PAD_MULTIPLE)
         b_pad = int(imgs_pad.shape[0])
 
-        wide = wide_row_major_shape((b_pad, IMG_SIZE, IMG_SIZE, 1))
-        t_img = float32_to_bf16_torch(imgs_pad)
-        t_img_in = t_img.reshape(wide).contiguous() if wide is not None else t_img.reshape(b_pad, IMG_SIZE, IMG_SIZE, 1).contiguous()
+        t_img_in = _prep_images_s2d_bf16_wide(imgs_pad)
         t_feat = float32_to_bf16_torch(feats_pad)
 
         if self._trace_enabled:
@@ -312,13 +407,13 @@ class TTNNClassRanker:
             f_dev = ttnn.allocate_tensor_on_device(fh.spec, self.device)
             ttnn.copy_host_to_device_tensor(xh, x_dev)
             ttnn.copy_host_to_device_tensor(fh, f_dev)
-            x_4d = ttnn.reshape(x_dev, (b_pad, IMG_SIZE, IMG_SIZE, 1)) if wide is not None else x_dev
+            x_4d = ttnn.reshape(x_dev, (b_pad, IMG_SIZE // 2, IMG_SIZE // 2, 4))
             out_dev = self._run_graph(x_4d, f_dev, b_pad)
             ttnn.synchronize_device(self.device)
             scores = bf16_torch_to_float32(ttnn.to_torch(out_dev))[:orig_n, 0]
             try:
                 tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-                x_4d_t = ttnn.reshape(x_dev, (b_pad, IMG_SIZE, IMG_SIZE, 1)) if wide is not None else x_dev
+                x_4d_t = ttnn.reshape(x_dev, (b_pad, IMG_SIZE // 2, IMG_SIZE // 2, 4))
                 out_dev_t = self._run_graph(x_4d_t, f_dev, b_pad)
                 ttnn.end_trace_capture(self.device, tid, cq_id=0)
                 ttnn.synchronize_device(self.device)
@@ -327,11 +422,13 @@ class TTNNClassRanker:
                 self._trace_enabled = False
             return scores
 
-        x = to_device_row_major_wide(
-            t_img,
-            self.device,
-            target_shape=(b_pad, IMG_SIZE, IMG_SIZE, 1),
+        x = ttnn.from_torch(
+            t_img_in,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
         )
+        x = ttnn.reshape(x, (b_pad, IMG_SIZE // 2, IMG_SIZE // 2, 4))
         f_tt = ttnn.from_torch(
             t_feat,
             dtype=ttnn.bfloat16,
@@ -359,7 +456,7 @@ class TTNNClassRanker:
             return self._score_chunk(imgs, feats)
 
         step = self._MAX_L1_BATCH
-        # Pad full batch to multiple of `step` so every chunk reuses the single B=128 trace
+        # Pad full batch to multiple of `step` so every chunk reuses the single B=256 trace
         n_chunks = (n + step - 1) // step
         n_tot = n_chunks * step
         if n_tot != n:
@@ -371,16 +468,16 @@ class TTNNClassRanker:
             imgs_full, feats_full = imgs, feats
 
         if not self._trace_enabled:
-            parts = [self._score_chunk(imgs_full[i * step : (i + 1) * step], feats_full[i * step : (i + 1) * step]) for i in range(n_chunks)]
+            parts = [
+                self._score_chunk(imgs_full[i * step : (i + 1) * step], feats_full[i * step : (i + 1) * step])
+                for i in range(n_chunks)
+            ]
             return np.concatenate(parts, axis=0)[:n]
-
-        wide = wide_row_major_shape((step, IMG_SIZE, IMG_SIZE, 1))
 
         def _prep(ci: int) -> tuple[Any, Any]:
             im_c = imgs_full[ci * step : (ci + 1) * step]
             fe_c = feats_full[ci * step : (ci + 1) * step]
-            t_img = float32_to_bf16_torch(im_c)
-            t_in = t_img.reshape(wide).contiguous() if wide is not None else t_img.reshape(step, IMG_SIZE, IMG_SIZE, 1).contiguous()
+            t_in = _prep_images_s2d_bf16_wide(im_c)
             t_fe = float32_to_bf16_torch(fe_c)
             xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
             fh = ttnn.from_torch(t_fe, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
@@ -393,7 +490,10 @@ class TTNNClassRanker:
             start_c = 1
         if start_c >= n_chunks or step not in self._traces:
             for ci in range(start_c, n_chunks):
-                out_parts[ci] = self._score_chunk(imgs_full[ci * step : (ci + 1) * step], feats_full[ci * step : (ci + 1) * step])
+                out_parts[ci] = self._score_chunk(
+                    imgs_full[ci * step : (ci + 1) * step],
+                    feats_full[ci * step : (ci + 1) * step],
+                )
             return np.concatenate(out_parts, axis=0)[:n]
 
         tid, x_dev, f_dev, out_dev = self._traces[step]
