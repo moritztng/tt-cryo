@@ -43,10 +43,18 @@ def _pcc(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a0, b0) / (np.linalg.norm(a0) * np.linalg.norm(b0) + 1e-12))
 
 
-def bench_fft2d(dev: Any, chip: int, sizes: list[tuple[int, int]], warmup: int, iters: int) -> list[dict[str, Any]]:
+def bench_fft2d(
+    dev: Any,
+    chip: int,
+    sizes: list[tuple[int, int]],
+    warmup: int,
+    iters: int,
+    *,
+    precision: str = "fp32",
+) -> list[dict[str, Any]]:
     import ttnn
 
-    fft = FFT2DFP32(device=dev)
+    fft = FFT2DFP32(device=dev, precision=precision)
     results: list[dict[str, Any]] = []
 
     for h, w in sizes:
@@ -106,6 +114,7 @@ def bench_fft2d(dev: Any, chip: int, sizes: list[tuple[int, int]], warmup: int, 
 
         rec = {
             "shape": [h, w],
+            "precision": precision,
             "rfft2_device_ms_median": round(med_ms, 3),
             "rfft2_device_ms_min": round(min(times_ms), 3),
             "effective_gb_s": round(eff_gbs, 2),
@@ -115,7 +124,7 @@ def bench_fft2d(dev: Any, chip: int, sizes: list[tuple[int, int]], warmup: int, 
             "aiclk_mhz_median": round(med_clk, 1),
             "aiclk_mhz_min": round(min(clks), 1) if clks else round(med_clk, 1),
         }
-        print(f"FFT2DFP32 {h}x{w}: {med_ms:.2f} ms ({eff_gbs:.1f} GB/s) rel_fwd={rel_fwd:.2e} rel_inv={rel_inv:.2e} clk={med_clk:.0f} MHz")
+        print(f"FFT2DFP32[{precision}] {h}x{w}: {med_ms:.2f} ms ({eff_gbs:.1f} GB/s) rel_fwd={rel_fwd:.2e} rel_inv={rel_inv:.2e} clk={med_clk:.0f} MHz")
         results.append(rec)
 
     return results
@@ -217,7 +226,8 @@ def main() -> int:
     dev = open_device(args.chip)
     try:
         sizes = [(512, 512), (1024, 1024), (2048, 2048), (4096, 4096), (4092, 5760)]
-        fft_res = bench_fft2d(dev, args.chip, sizes, args.warmup, args.iters)
+        fft_res_fp32 = bench_fft2d(dev, args.chip, sizes, args.warmup, args.iters, precision="fp32")
+        fft_res_fast = bench_fft2d(dev, args.chip, sizes, args.warmup, args.iters, precision="fast")
         mc_res: list[dict[str, Any]] = []
         if not args.skip_motioncor:
             mc_res.append(bench_motioncor3(dev, args.chip, 40, 4096, 4096, patch=1))
@@ -226,7 +236,8 @@ def main() -> int:
         payload = {
             "host": os.uname().nodename,
             "chip": args.chip,
-            "fft2d_fp32": fft_res,
+            "fft2d_fp32": fft_res_fp32,
+            "fft2d_fast": fft_res_fast,
             "motioncor3": mc_res,
         }
         args.out.parent.mkdir(parents=True, exist_ok=True)
