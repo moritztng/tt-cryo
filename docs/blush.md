@@ -60,7 +60,11 @@ Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`stride
 | 256 | 287 | 35.16 s (32.97 s) | 114.9 ms | 31.25 s | 0.999527 | 0.999281 | 1306 / 1350 / 1350 |
 | 360 (non-32) | 913 | 115.30 s (107.19 s) | 117.4 ms | 0.86 s/1-blk ref | 0.999945 (center64) | 0.999948 (center64) | 1287 / 1350 / 1350 |
 
-**Performance note:** per-stage profiling at 1350 MHz on a single Blackhole Galaxy chip shows 3D convolution compute takes 15.87 ms/block, while single-stage `InstanceNorm3d` reduction along `dim=2` on `(1, 1, 262144, 32)` serialized across one core column (34.06 ms at `s=64`). Splitting spatial `ttnn.mean` across `dim=1` (`_parallel_mean`) fans the reduction across up to 128 cores, cutting per-block latency in interleaved A/B from 113.56 ms to 83.02 ms/block (**1.37x** faster, PCC 0.999935 vs PyTorch fp32, AICLK 1350 MHz). Remaining time is `MaxPool3d` (15.1 ms), trilinear upsampling (18.4 ms), and unbatched `B=1` host/device overhead.
+**Performance note:** On a single Blackhole Galaxy chip at 1343 to 1350 MHz AICLK (median 1350 MHz), interleaved A/B timing cuts per-block latency from the original 113.56 ms to **37.44 ms/block** (**3.03x** faster overall; **2.22x** faster than the 83.11 ms/block parallel-norm baseline, with identical parity: PCC 0.999935 output and 0.999364 mask vs PyTorch fp32). The four changes that close the gap toward the ~16 ms/block 3D convolution floor are:
+1. Two-stage spatial `ttnn.mean` (`_parallel_mean`) fanning `InstanceNorm3d` across up to 128 cores, plus combining `inv_std * gamma` before scaling the volume.
+2. Exact 3D max-pooling via two native `ttnn.max_pool2d` passes (H/W then D, with `l1_small_size=65536`), cutting pooling from 15.1 ms to 4.28 ms/block.
+3. 2D-flattened `permute + matmul` trilinear upsampling (`(1, 1, M, s) @ (1, 1, s, 2s)`), eliminating 64x tile-padding bloat at small spatial sizes and cutting upsampling from 26.6 ms to 4.48 ms/block.
+4. Wide-row `(1, 64, 2, 4096)` host-to-device upload and transposed `(1, 64, 2, 4096)` device-to-host readback, cutting host transfer and channel-padding overhead from 25.1 ms to 3.0 ms/block.
 
 ## Implementation notes
 
