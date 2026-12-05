@@ -73,7 +73,7 @@ REFINE_PRESETS: dict[str, dict[str, str]] = {
         "TT_RELION_BACKEND": "ttnn",
         "TT_RELION_RESIDENT": "1",
         "TT_RELION_BATCH": "32",
-        "TT_RELION_BATCH_WAIT_MS": "2",
+        "TT_RELION_BATCH_WAIT_MS": "6",
         "TT_RELION_NATIVE": "1",
         "TT_RELION_CAND_WINDOW": "40",
         "TT_RELION_CHIP_TABLE": "1",
