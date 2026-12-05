@@ -49,7 +49,7 @@ CPU speed patches. Full protocols, energy numbers, and caveats live in [`docs/be
 | **Topaz-Denoise `unet`** (`3838x3710`, tiled `512+128`) | 1x BH p300c | **2.97 s/mic** (**15.0x** vs CPU) | CPU: 44.40 s/mic (est) | PCC 0.999997, PSNR 75.11 dB |
 | **RELION `ClassRanker v1.0`** (`B=64`, 36 active classes) | 1x BH p300c | **16,800.3 classes/s** (**4.78x** vs CPU) | CPU: 3,513.0 classes/s | PCC 0.999993, 100% selection match |
 | **RELION `Class3D`** (`K=3`, box 256, 200 to 400 ptcls) | 1x BH p300c | **12.04 s / 19.37 s** (**1.52x / 1.81x** vs CPU) | 16-core CPU: 18.27 s / 35.04 s | Class agreement 1.0000, map Pearson >= 0.99989 |
-| **RELION `Class2D` EM** (`K=50`, box 256, 1,000 ptcls, 2 iters) | 1x BH Galaxy chip | **20.61 s** (**1.14x** vs 16-core CPU end-to-end; **1.41x** steady state) | 16-core CPU: 23.47 s | Class agreement 1.0000, weighted corr 1.0000 |
+| **RELION `Class2D` EM / VDAM** (`K=50`, box 256, 1,000 ptcls) | 1x BH Galaxy chip | **20.61 s** EM (**1.14x**, 1.41x steady) / **43.17 s** VDAM (**1.47x**) | 16-core CPU: 23.47 s / 63.49 s | Class agreement 1.0000, weighted corr 1.0000 |
 | **Box-256 2D FFT** (`bf16`, on-device) | 1x BH p300c / p150 | **556,900 / 616,078 img/s** | 16.2x vs stock `ttnn` matmuls | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
 
 ## Quick start

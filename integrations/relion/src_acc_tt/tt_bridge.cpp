@@ -775,6 +775,27 @@ namespace
 		it.cv.wait(lk, [&] { return it.done; });
 		Q.w_wake += now() - it.t_out;
 	}
+	static long coarseMinWork()
+	{
+		static const long v = []{
+			const char *e = std::getenv("TT_RELION_COARSE_MIN_WORK");
+			if (e && e[0]) return std::atol(e);
+			const char *be = std::getenv("TT_RELION_BACKEND");
+			return (be && std::strcmp(be, "ttnn") == 0) ? 50000000L : 0L;
+		}();
+		return v;
+	}
+
+	static long fineMinWork()
+	{
+		static const long v = []{
+			const char *e = std::getenv("TT_RELION_FINE_MIN_WORK");
+			if (e && e[0]) return std::atol(e);
+			const char *be = std::getenv("TT_RELION_BACKEND");
+			return (be && std::strcmp(be, "ttnn") == 0) ? 5000000L : 0L;
+		}();
+		return v;
+	}
 }
 
 namespace TTBridge
@@ -791,6 +812,12 @@ bool diff2Coarse(
 		float *diff2s,
 		long orientation_num, long translation_num, long image_size)
 {
+	const long min_work = coarseMinWork();
+	if (min_work > 0 && (double)orientation_num * (double)translation_num * (double)image_size < (double)min_work)
+	{
+		g_declined.fetch_add(1);
+		return false;
+	}
 	if (!ensureReady())
 	{
 		g_declined.fetch_add(1);
@@ -883,11 +910,17 @@ bool diff2CoarseMulti2D(
 	}();
 	if (!enabled || nr_classes <= 1 || translation_num <= 0 || image_size <= 0)
 		return false;
-	if (!ensureReady() || !nativeOn() || Q.run_multi2d == nullptr)
-		return false;
 	long total_on = 0;
 	for (long k = 0; k < nr_classes; k++) total_on += orientation_nums[k];
 	if (total_on <= 0)
+		return false;
+	const long min_work = coarseMinWork();
+	if (min_work > 0 && (double)total_on * (double)translation_num * (double)image_size < (double)min_work)
+	{
+		g_declined.fetch_add(1);
+		return false;
+	}
+	if (!ensureReady() || !nativeOn() || Q.run_multi2d == nullptr)
 		return false;
 	Item it;
 	it.kind = 3;
@@ -917,6 +950,12 @@ long diff2CoarseCand(
 		unsigned long *idx, float *val, long cap, double *best,
 		long orientation_num, long translation_num, long image_size)
 {
+	const long min_work = coarseMinWork();
+	if (min_work > 0 && (double)orientation_num * (double)translation_num * (double)image_size < (double)min_work)
+	{
+		g_cand_declined.fetch_add(1);
+		return -1;
+	}
 	PyObject *fn = ensureReady() && !g_check ? g_cand.load(std::memory_order_acquire) : nullptr;
 	if (fn == nullptr || !g_usable.load(std::memory_order_acquire))
 		return -1;
@@ -999,16 +1038,18 @@ bool diff2Fine(
 		long image_size, long job_num_count)
 {
 	t_ours_valid = false;
-	if (!ensureReady() || !g_fine_usable.load(std::memory_order_acquire) || significant_num <= 0)
+	if (significant_num <= 0)
 	{
 		g_fine_declined.fetch_add(1);
 		return false;
 	}
-	static const long fine_min_work = []{
-		const char *e = std::getenv("TT_RELION_FINE_MIN_WORK");
-		return (e && e[0]) ? std::atol(e) : 2000000L;
-	}();
-	if (fine_min_work > 0 && mdlZ == 0 && significant_num * image_size < fine_min_work)
+	const long fine_min_work = fineMinWork();
+	if (fine_min_work > 0 && (double)significant_num * (double)image_size < (double)fine_min_work)
+	{
+		g_fine_declined.fetch_add(1);
+		return false;
+	}
+	if (!ensureReady() || !g_fine_usable.load(std::memory_order_acquire))
 	{
 		g_fine_declined.fetch_add(1);
 		return false;

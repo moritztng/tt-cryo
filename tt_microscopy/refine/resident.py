@@ -23,7 +23,7 @@ import torch
 import ttnn
 
 from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
-                       slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast)
+                       slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
 _OZ_CAND_COMPACT = cand_compact
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
@@ -747,6 +747,11 @@ class Resident:
             r_ = i[k] // total_O
             self.c["cand"] = self.c.get("cand", 0) + len(k)
             return r_.astype(np.int32), (i[k] - r_ * total_O).astype(np.int32), dl[k].astype(np.float32), best
+        fast = window_cut_fast(rr, oo, vv, plt, pn, N, window)
+        if fast is not None:
+            r_out, o_out, dl_out, best = fast
+            self.c["cand"] = self.c.get("cand", 0) + len(r_out)
+            return r_out, o_out, dl_out, best
         rr = np.concatenate(rr)
         oo = np.concatenate(oo)
         vv = 2.0 * np.concatenate(vv).astype(np.float64) + plt[rr]
