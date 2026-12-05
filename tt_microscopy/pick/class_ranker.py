@@ -23,6 +23,7 @@ from tt_microscopy.io.star import StarBlock, read_star, write_star
 from tt_microscopy.pick._common import (
     BATCH_PAD_MULTIPLE,
     DEFAULT_L1_SMALL_SIZE,
+    DEFAULT_TRACE_REGION_SIZE,
     AiclkSampler,
     TTNNConv2dOp,
     compute_pcc,
@@ -30,7 +31,7 @@ from tt_microscopy.pick._common import (
     make_compute_config,
     pad_batch_array,
 )
-from tt_microscopy.primitives.device import open_device, to_device_row_major_wide
+from tt_microscopy.primitives.device import open_device, to_device_row_major_wide, wide_row_major_shape
 
 CLASSRANKER_URL = "https://zenodo.org/records/14618982/files/classranker_v1.0.ckpt.gz"
 CLASSRANKER_SHA256 = "68a9855c16d7bab64b7e73e1e1442c7bf898f227ffd9a19c48ddfd2cf0646d73"
@@ -146,11 +147,13 @@ class TTNNClassRanker:
         import ttnn
 
         self.device = device
+        self._trace_enabled: bool = True
+        self._traces: dict[int, tuple[int, Any, Any, Any]] = {}
         self.compute_config = make_compute_config(device)
         sd = state_dict if state_dict is not None else load_class_ranker_state_dict(weights_path)
 
         self.convs: list[TTNNConv2dOp] = []
-        for idx, stride, act in self._CONV_SPEC:
+        for conv_i, (idx, stride, act) in enumerate(self._CONV_SPEC):
             self.convs.append(
                 TTNNConv2dOp.from_torch(
                     sd[f"cnn_layers.{idx}.weight"],
@@ -158,6 +161,12 @@ class TTNNClassRanker:
                     stride=stride,
                     padding=1,
                     activation=act,
+                    l1_full=True,
+                    shard_layout="height",
+                    reshard_if_not_optimal=True,
+                    reallocate_halo_output=True,
+                    deallocate_activation=(conv_i > 0),
+                    act_block_h_override=128 if conv_i < 2 else 0,
                 )
             )
 
@@ -183,6 +192,44 @@ class TTNNClassRanker:
         self.fc3_w = _to_dev(fc3_w.T.contiguous())
         self.fc3_b = _to_dev(fc3_b.reshape(1, -1))
 
+    def release_traces(self) -> None:
+        import ttnn
+
+        for tid, *_ in self._traces.values():
+            try:
+                ttnn.release_trace(self.device, tid)
+            except Exception:
+                pass
+        self._traces.clear()
+
+    def _run_graph(self, x: Any, f_tt: Any, b_pad: int) -> Any:
+        import ttnn
+
+        h, w = IMG_SIZE, IMG_SIZE
+        for conv in self.convs:
+            x, h, w = conv(x, self.device, self.compute_config, b_pad, h, w)
+
+        if x.is_sharded():
+            x = ttnn.sharded_to_interleaved(x, ttnn.DRAM_MEMORY_CONFIG)
+        # Flatten (1, 1, B*8*8, 128) -> (B, 8192) in TILE_LAYOUT
+        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+        x = ttnn.reshape(x, (b_pad, h * w * 128))
+        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
+
+        # FC1: (B, 8192) -> (B, 48)
+        x = ttnn.linear(x, self.fc1_w, bias=self.fc1_b, compute_kernel_config=self.compute_config)
+        z = ttnn.concat([x, f_tt], dim=1)
+
+        # FC2 + ReLU -> (B, 48), FC3 -> (B, 1)
+        z = ttnn.linear(
+            z,
+            self.fc2_w,
+            bias=self.fc2_b,
+            activation="relu",
+            compute_kernel_config=self.compute_config,
+        )
+        return ttnn.linear(z, self.fc3_w, bias=self.fc3_b, compute_kernel_config=self.compute_config)
+
     def score_batch(self, images: np.ndarray, features: np.ndarray) -> np.ndarray:
         """Score `(N, 64, 64)` class images and `(N, 24)` feature vectors on Blackhole."""
         import ttnn
@@ -201,44 +248,56 @@ class TTNNClassRanker:
         feats_pad, _ = pad_batch_array(feats, BATCH_PAD_MULTIPLE)
         b_pad = int(imgs_pad.shape[0])
 
-        # NHWC input (B, 64, 64, 1) uploaded via wide rows (B, 4096)
+        wide = wide_row_major_shape((b_pad, IMG_SIZE, IMG_SIZE, 1))
+        t_img = torch.from_numpy(np.ascontiguousarray(imgs_pad)).to(torch.bfloat16)
+        t_img_in = t_img.reshape(wide).contiguous() if wide is not None else t_img.reshape(b_pad, IMG_SIZE, IMG_SIZE, 1).contiguous()
+        t_feat = torch.from_numpy(np.ascontiguousarray(feats_pad)).to(torch.bfloat16)
+
+        if self._trace_enabled:
+            entry = self._traces.get(b_pad)
+            if entry is not None:
+                tid, x_dev, f_dev, out_dev = entry
+                xh = ttnn.from_torch(t_img_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                fh = ttnn.from_torch(t_feat, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+                ttnn.copy_host_to_device_tensor(xh, x_dev)
+                ttnn.copy_host_to_device_tensor(fh, f_dev)
+                ttnn.execute_trace(self.device, tid, cq_id=0, blocking=True)
+                return ttnn.to_torch(out_dev).float().numpy()[:orig_n, 0]
+
+            xh = ttnn.from_torch(t_img_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            fh = ttnn.from_torch(t_feat, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            x_dev = ttnn.allocate_tensor_on_device(xh.spec, self.device)
+            f_dev = ttnn.allocate_tensor_on_device(fh.spec, self.device)
+            ttnn.copy_host_to_device_tensor(xh, x_dev)
+            ttnn.copy_host_to_device_tensor(fh, f_dev)
+            x_4d = ttnn.reshape(x_dev, (b_pad, IMG_SIZE, IMG_SIZE, 1)) if wide is not None else x_dev
+            out_dev = self._run_graph(x_4d, f_dev, b_pad)
+            ttnn.synchronize_device(self.device)
+            scores = ttnn.to_torch(out_dev).float().numpy()[:orig_n, 0]
+            try:
+                tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                x_4d_t = ttnn.reshape(x_dev, (b_pad, IMG_SIZE, IMG_SIZE, 1)) if wide is not None else x_dev
+                out_dev_t = self._run_graph(x_4d_t, f_dev, b_pad)
+                ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                ttnn.synchronize_device(self.device)
+                self._traces[b_pad] = (tid, x_dev, f_dev, out_dev_t)
+            except RuntimeError:
+                self._trace_enabled = False
+            return scores
+
         x = to_device_row_major_wide(
-            torch.from_numpy(np.ascontiguousarray(imgs_pad)),
+            t_img,
             self.device,
             target_shape=(b_pad, IMG_SIZE, IMG_SIZE, 1),
         )
-        h, w = IMG_SIZE, IMG_SIZE
-        for conv in self.convs:
-            x, h, w = conv(x, self.device, self.compute_config, b_pad, h, w)
-
-        # Flatten (1, 1, B*8*8, 128) -> (B, 8192) in TILE_LAYOUT
-        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
-        x = ttnn.reshape(x, (b_pad, h * w * 128))
-        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
-
-        # FC1: (B, 8192) -> (B, 48)
-        x = ttnn.linear(x, self.fc1_w, bias=self.fc1_b, compute_kernel_config=self.compute_config)
-
-        # Concat with 24 metadata features -> (B, 72)
         f_tt = ttnn.from_torch(
-            torch.from_numpy(feats_pad.copy()),
+            t_feat,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=self.device,
         )
-        z = ttnn.concat([x, f_tt], dim=1)
-
-        # FC2 + ReLU -> (B, 48), FC3 -> (B, 1)
-        z = ttnn.linear(
-            z,
-            self.fc2_w,
-            bias=self.fc2_b,
-            activation="relu",
-            compute_kernel_config=self.compute_config,
-        )
-        out = ttnn.linear(z, self.fc3_w, bias=self.fc3_b, compute_kernel_config=self.compute_config)
-        scores = ttnn.to_torch(out).float().numpy()[:orig_n, 0]
-        return scores
+        out = self._run_graph(x, f_tt, b_pad)
+        return ttnn.to_torch(out).float().numpy()[:orig_n, 0]
 
 
 def score_classes_torch(
@@ -462,7 +521,7 @@ def rank_classes(
         import ttnn
 
         owns_dev = device is None
-        dev = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE) if owns_dev else device
+        dev = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE, trace_region_size=DEFAULT_TRACE_REGION_SIZE) if owns_dev else device
         try:
             engine = TTNNClassRanker(dev, weights_path=weights_path)
             with AiclkSampler(chip) as clk:

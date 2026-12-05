@@ -24,6 +24,7 @@ from tt_microscopy.io.mrc import read_mrc
 from tt_microscopy.io.star import read_star
 from tt_microscopy.pick._common import (
     DEFAULT_L1_SMALL_SIZE,
+    DEFAULT_TRACE_REGION_SIZE,
     AiclkSampler,
     compute_pcc,
 )
@@ -88,7 +89,7 @@ def main() -> int:
         "voxel_size_angstrom": list(hdr.voxel_size),
     }
 
-    dev = open_device(args.chip, l1_small_size=DEFAULT_L1_SMALL_SIZE)
+    dev = open_device(args.chip, l1_small_size=DEFAULT_L1_SMALL_SIZE, trace_region_size=DEFAULT_TRACE_REGION_SIZE)
     try:
         # 1. Topaz ResNet8 (dense scale=8 & strided scale=4)
         down8 = normalize_micrograph(downsample_micrograph(img, scale=8))
@@ -105,7 +106,7 @@ def main() -> int:
 
         top_tt = TTNNTopazPicker(dev, model_name="resnet8_u64")
         # Dense s=8 warmup + parity + timed
-        sm_tt_d8 = top_tt.score_micrograph(down8, mode="dense", phase_batch=4)
+        sm_tt_d8 = top_tt.score_micrograph(down8, mode="dense", phase_batch=8)
         ttnn.synchronize_device(dev)
         thr_d8 = float(np.percentile(sm_pt_d8, 99.5))
         xy_pt_d8, _ = nms_2d(sm_pt_d8, radius=8, threshold=thr_d8)
@@ -114,7 +115,7 @@ def main() -> int:
         with AiclkSampler(args.chip) as clk:
             t0 = time.perf_counter()
             for _ in range(5):
-                _ = top_tt.score_micrograph(down8, mode="dense", phase_batch=4)
+                _ = top_tt.score_micrograph(down8, mode="dense", phase_batch=8)
             ttnn.synchronize_device(dev)
             tt_d8_s = (time.perf_counter() - t0) / 5
         clk_d8 = clk.summary
@@ -180,22 +181,37 @@ def main() -> int:
             pcc_d = compute_pcc(tt_c, ref_c)
             psnr_d, ssim_d = compute_psnr_ssim(ref_c, tt_c)
 
+            # Warmup trace for default 1024+128 tile before timing steady-state micrograph
+            _ = denoise_micrograph(img[:1024, :1024], eng_d, patch_size=1024, padding=128)
+            ttnn.synchronize_device(dev)
             with AiclkSampler(args.chip) as clk:
+                t0 = time.perf_counter()
+                _ = denoise_micrograph(img, eng_d, patch_size=1024, padding=128)
+                ttnn.synchronize_device(dev)
+                tt_full_s = time.perf_counter() - t0
+            clk_1024 = clk.summary
+            with AiclkSampler(args.chip) as clk512:
                 t0 = time.perf_counter()
                 _ = denoise_micrograph(img, eng_d, patch_size=512, padding=128)
                 ttnn.synchronize_device(dev)
-                tt_full_s = time.perf_counter() - t0
+                tt_full_512_s = time.perf_counter() - t0
+            eng_d.release_traces()
             den_results[mname] = {
                 "crop_shape": list(crop.shape),
                 "pcc": round(pcc_d, 6),
                 "psnr_db": round(psnr_d, 2),
                 "ssim": round(ssim_d, 6),
                 "full_shape": list(img.shape),
+                "patch_size": 1024,
+                "padding": 128,
                 "ttnn_full_s": round(tt_full_s, 3),
                 "ttnn_mic_per_sec": round(1.0 / tt_full_s, 3),
+                "ttnn_full_512_s": round(tt_full_512_s, 3),
+                "ttnn_mic_per_sec_512": round(1.0 / tt_full_512_s, 3),
                 "cpu_est_full_s": round(cpu_4p_s * 16.0, 2),
                 "speedup_vs_cpu": round((cpu_4p_s * 16.0) / tt_full_s, 2),
-                "aiclk_mhz": clk.summary,
+                "aiclk_mhz": clk_1024,
+                "aiclk_mhz_512": clk512.summary,
             }
         results["topaz_denoise"] = den_results
 

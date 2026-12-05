@@ -25,17 +25,20 @@ from tt_microscopy.io.mrc import read_mrc
 from tt_microscopy.io.star import StarBlock, read_star, write_star
 from tt_microscopy.pick._common import (
     DEFAULT_L1_SMALL_SIZE,
+    DEFAULT_TRACE_REGION_SIZE,
     AiclkSampler,
     TTNNConv2dOp,
     ensure_weight,
     fold_stride2_conv_weights_2x2,
     make_compute_config,
     space_to_depth_2x2,
+    space_to_depth_2x2_nhwc,
 )
 from tt_microscopy.primitives.device import (
     from_device_row_major_wide,
     open_device,
     to_device_row_major_wide,
+    wide_row_major_shape,
 )
 
 TOPAZ_MODELS: dict[str, tuple[str, int]] = {
@@ -267,6 +270,8 @@ class TTNNTopazPicker:
     ) -> None:
         self.device = device
         self.model_name = model_name
+        self._trace_enabled: bool = True
+        self._traces: dict[tuple[int, int, int], tuple[int, Any, Any, int, int]] = {}
         self.compute_config = make_compute_config(device)
         if state_dict is not None:
             sd = state_dict
@@ -367,6 +372,54 @@ class TTNNTopazPicker:
         cw = w - 2 * edge
         return cropped, ch, cw
 
+    def release_traces(self) -> None:
+        import ttnn
+
+        for tid, *_ in self._traces.values():
+            try:
+                ttnn.release_trace(self.device, tid)
+            except Exception:
+                pass
+        self._traces.clear()
+
+    def _run_strided_graph(self, x: Any, b: int, hs: int, ws: int) -> tuple[Any, int, int]:
+        import ttnn
+
+        u = self.units
+        relu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]
+
+        # conv0 via space-to-depth
+        h, hh, hw = self.conv0_s2d(x, self.device, self.compute_config, b, hs, ws)
+
+        # res1
+        r, rh, rw = self.res1_conv0(h, self.device, self.compute_config, b, hh, hw)
+        r, rh, rw = self.res1_conv1(r, self.device, self.compute_config, b, rh, rw)
+        skip, sh, sw = self._crop_border_nhwc(h, b, hh, hw, u, 3)
+        skip = ttnn.to_layout(ttnn.reshape(skip, (1, 1, b * sh * sw, u)), ttnn.TILE_LAYOUT)
+        h = ttnn.add(r, skip, activations=relu_act)
+        hh, hw = rh, rw
+
+        # res2 (stride=2 + 1x1 proj)
+        r, rh, rw = self.res2_conv0(h, self.device, self.compute_config, b, hh, hw)
+        r, rh, rw = self.res2_conv1(r, self.device, self.compute_config, b, rh, rw)
+        skip, sh, sw = self._crop_border_nhwc(h, b, hh, hw, u, 3)
+        p, ph, pw = self.res2_proj(skip, self.device, self.compute_config, b, sh, sw)
+        h = ttnn.add(r, p, activations=relu_act)
+        hh, hw = rh, rw
+
+        # res3
+        r, rh, rw = self.res3_conv0(h, self.device, self.compute_config, b, hh, hw)
+        r, rh, rw = self.res3_conv1(r, self.device, self.compute_config, b, rh, rw)
+        skip, sh, sw = self._crop_border_nhwc(h, b, hh, hw, 2 * u, 3)
+        skip = ttnn.to_layout(ttnn.reshape(skip, (1, 1, b * sh * sw, 2 * u)), ttnn.TILE_LAYOUT)
+        h = ttnn.add(r, skip, activations=relu_act)
+        hh, hw = rh, rw
+
+        # conv4 + classifier
+        h, hh, hw = self.conv4(h, self.device, self.compute_config, b, hh, hw)
+        y, yh, yw = self.classifier(h, self.device, self.compute_config, b, hh, hw)
+        return ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT), yh, yw
+
     def _forward_strided_batch(self, x_nchw: np.ndarray) -> np.ndarray:
         """Run unfilled stride-4 ResNet8 on an `(B, 1, H, W)` batch via 2x2 space-to-depth."""
         import ttnn
@@ -377,53 +430,51 @@ class TTNNTopazPicker:
         pad_w = w_in % 2
         if pad_h or pad_w:
             x_nchw = np.pad(x_nchw, ((0, 0), (0, 0), (0, pad_h), (0, pad_w)), mode="constant")
-        # Exact 2x2 space-to-depth: (B, 1, H, W) -> (B, 4, H//2, W//2)
-        s2d = space_to_depth_2x2(x_nchw)
-        hs, ws = int(s2d.shape[2]), int(s2d.shape[3])
-        x_nhwc = np.ascontiguousarray(np.transpose(s2d, (0, 2, 3, 1)), dtype=np.float32)
+        # Exact 2x2 space-to-depth directly to NHWC (B, H//2, W//2, 4)
+        x_nhwc = space_to_depth_2x2_nhwc(np.asarray(x_nchw, dtype=np.float32))
+        hs, ws = int(x_nhwc.shape[1]), int(x_nhwc.shape[2])
 
-        x = to_device_row_major_wide(
-            torch.from_numpy(x_nhwc),
-            self.device,
-            target_shape=(b, hs, ws, 4),
-        )
-        u = self.units
-
-        # conv0 via space-to-depth
-        h, hh, hw = self.conv0_s2d(x, self.device, self.compute_config, b, hs, ws)
-
-        # res1
-        r, rh, rw = self.res1_conv0(h, self.device, self.compute_config, b, hh, hw)
-        r, rh, rw = self.res1_conv1(r, self.device, self.compute_config, b, rh, rw)
-        skip, sh, sw = self._crop_border_nhwc(h, b, hh, hw, u, 3)
-        skip = ttnn.to_layout(ttnn.reshape(skip, (1, 1, b * sh * sw, u)), ttnn.TILE_LAYOUT)
-        h = ttnn.relu(ttnn.add(r, skip))
-        hh, hw = rh, rw
-
-        # res2 (stride=2 + 1x1 proj)
-        r, rh, rw = self.res2_conv0(h, self.device, self.compute_config, b, hh, hw)
-        r, rh, rw = self.res2_conv1(r, self.device, self.compute_config, b, rh, rw)
-        skip, sh, sw = self._crop_border_nhwc(h, b, hh, hw, u, 3)
-        p, ph, pw = self.res2_proj(skip, self.device, self.compute_config, b, sh, sw)
-        h = ttnn.relu(ttnn.add(r, p))
-        hh, hw = rh, rw
-
-        # res3
-        r, rh, rw = self.res3_conv0(h, self.device, self.compute_config, b, hh, hw)
-        r, rh, rw = self.res3_conv1(r, self.device, self.compute_config, b, rh, rw)
-        skip, sh, sw = self._crop_border_nhwc(h, b, hh, hw, 2 * u, 3)
-        skip = ttnn.to_layout(ttnn.reshape(skip, (1, 1, b * sh * sw, 2 * u)), ttnn.TILE_LAYOUT)
-        h = ttnn.relu(ttnn.add(r, skip))
-        hh, hw = rh, rw
-
-        # conv4 + classifier
-        h, hh, hw = self.conv4(h, self.device, self.compute_config, b, hh, hw)
-        y, yh, yw = self.classifier(h, self.device, self.compute_config, b, hh, hw)
-        y_rm = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
-        out = from_device_row_major_wide(y_rm, target_shape=(b, yh, yw)).float().numpy()
-        # Trim any 1-pixel extra output caused by odd-dim padding
+        key = (b, hs, ws)
+        wide = wide_row_major_shape((b, hs, ws, 4))
+        t_host = torch.from_numpy(x_nhwc).to(torch.bfloat16)
+        t_in = t_host.reshape(wide).contiguous() if wide is not None else t_host.contiguous()
         exp_h = (h_in - RESNET8_RECEPTIVE_FIELD) // 4 + 1
         exp_w = (w_in - RESNET8_RECEPTIVE_FIELD) // 4 + 1
+
+        if self._trace_enabled:
+            entry = self._traces.get(key)
+            if entry is not None:
+                tid, x_dev, out_w, yh, yw = entry
+                xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.copy_host_to_device_tensor(xh, x_dev)
+                ttnn.execute_trace(self.device, tid, cq_id=0, blocking=True)
+                out = ttnn.to_torch(out_w).float().reshape(b, yh, yw).numpy()
+                return out[:, :exp_h, :exp_w]
+
+            xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            x_dev = ttnn.allocate_tensor_on_device(xh.spec, self.device)
+            ttnn.copy_host_to_device_tensor(xh, x_dev)
+            x_4d = ttnn.reshape(x_dev, (b, hs, ws, 4)) if wide is not None else x_dev
+            y_rm, yh, yw = self._run_strided_graph(x_4d, b, hs, ws)
+            out_wide = wide_row_major_shape((b, yh, yw))
+            out_w = ttnn.reshape(y_rm, out_wide) if out_wide is not None else y_rm
+            ttnn.synchronize_device(self.device)
+            out = ttnn.to_torch(out_w).float().reshape(b, yh, yw).numpy()
+            try:
+                tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                x_4d_t = ttnn.reshape(x_dev, (b, hs, ws, 4)) if wide is not None else x_dev
+                y_rm_t, yh_t, yw_t = self._run_strided_graph(x_4d_t, b, hs, ws)
+                out_w_t = ttnn.reshape(y_rm_t, out_wide) if out_wide is not None else y_rm_t
+                ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                ttnn.synchronize_device(self.device)
+                self._traces[key] = (tid, x_dev, out_w_t, yh_t, yw_t)
+            except RuntimeError:
+                self._trace_enabled = False
+            return out[:, :exp_h, :exp_w]
+
+        x = to_device_row_major_wide(t_host, self.device, target_shape=(b, hs, ws, 4))
+        y_rm, yh, yw = self._run_strided_graph(x, b, hs, ws)
+        out = from_device_row_major_wide(y_rm, target_shape=(b, yh, yw)).float().numpy()
         return out[:, :exp_h, :exp_w]
 
     def score_micrograph(
@@ -431,7 +482,7 @@ class TTNNTopazPicker:
         image: np.ndarray,
         *,
         mode: str = "dense",
-        phase_batch: int = 4,
+        phase_batch: int = 8,
     ) -> np.ndarray:
         """Score a normalized 2D micrograph `(H, W)` on Blackhole.
 
@@ -598,7 +649,7 @@ def pick_micrographs(
         import ttnn
 
         owns_dev = device is None
-        dev = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE) if owns_dev else device
+        dev = open_device(chip, l1_small_size=DEFAULT_L1_SMALL_SIZE, trace_region_size=DEFAULT_TRACE_REGION_SIZE) if owns_dev else device
         try:
             engine = TTNNTopazPicker(dev, model_name=model_name, weights_path=weights_path)
             with AiclkSampler(chip) as clk:
