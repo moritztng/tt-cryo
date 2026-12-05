@@ -17,7 +17,7 @@ Every performance number in `tt-microscopy` follows two rules:
 
 | Workload | 1x Blackhole | 1x A100 Stock | 1x A100 Best Fair | Raw vs Fair | Per-$ (DGX / QuietBox 2) | Per-$ (PCIe / QuietBox 2) |
 |---|---:|---:|---:|---:|---:|---:|
-| **EMPIAR-10028 `Refine3D`** (32x Galaxy vs 8x A100) | **1,338 s** | — | 2,782.7 s (1x: 8,180 s) | **2.08x** | **3.31x** | — |
+| **EMPIAR-10028 `Refine3D`** (32x Galaxy vs 8x A100) | **1,338 s** | n/a | 2,782.7 s (1x: 8,180 s) | **2.08x** | **3.31x** | n/a |
 | **RELION `Class2D` EM 1k** (`256 px, K=50, 2 it`) | **10.66 s** | 19.66 s | 18.84 s (`--j 16 --preread`) | **1.77x** | **10.31x** | **4.71x** |
 | **RELION `Class2D` VDAM 1k** (`256 px, K=50, 10 it`) | **18.47 s** | 47.11 s | 47.11 s (`--j 4`) | **2.55x** | **14.88x** | **6.80x** |
 | **RELION `Class3D` 40 A** (`256 px, K=3, 200 ptcls`) | **12.62 s** | 23.70 s | 22.87 s (`--j 16 --preread`) | **1.81x** | **10.57x** | **4.83x** |
@@ -43,8 +43,8 @@ Measured on one 32-chip Tenstorrent Blackhole Galaxy versus a tuned 8x NVIDIA A1
 | System | Config | Wall time | Speedup | Per dollar | Masked resolution | Active AICLK |
 |---|---|---:|---:|---:|---:|---|
 | 1x Tenstorrent Blackhole Galaxy (32 chips) | 9 ranks, 4 chips/rank, `--j 288 --pool 12` | **1,338 s** (22m 18s) | **2.08x** vs 8x A100 | **3.31x** vs DGX A100 | **3.2376 A** (FSC worst shell 0.9975) | 1318 to 1350 MHz (med 1350) |
-| 8x NVIDIA A100 SXM4 | 17 ranks, `--j 11 --pool 100`, MPS on, CPU patches | 2,782.7 s (46m 23s) | 1.00x | 1.00x | 3.2266 to 3.2704 A (seed band) | — |
-| 1x NVIDIA A100 SXM4 | Tuned single-GPU RELION 5.0 | 8,180 s (2h 16m) | 0.34x (6.12x slower than Galaxy) | — | 3.24 A | — |
+| 8x NVIDIA A100 SXM4 | 17 ranks, `--j 11 --pool 100`, MPS on, CPU patches | 2,782.7 s (46m 23s) | 1.00x | 1.00x | 3.2266 to 3.2704 A (seed band) | n/a |
+| 1x NVIDIA A100 SXM4 | Tuned single-GPU RELION 5.0 | 8,180 s (2h 16m) | 0.34x (6.12x slower than Galaxy) | n/a | 3.24 A | n/a |
 
 8x A100 drew 507.3 W measured GPU power (0.39 kWh GPU-only); Galaxy Blackhole is rated at 8 to 10 kW system average (3.0 to 3.7 kWh system energy over 1,338 s).
 
@@ -75,7 +75,7 @@ Measured on EMPIAR-11807 / EMD-17754 (88 kDa Human CAK-CT7030 kinase, `strides=3
 | 360^3 (non-32) | 913 | **23.84 s** (20.2 ms/blk) | 25.74 s (20.5 ms/blk) | 6.53 s (2.15 ms/blk) | 2.12 s/1-blk ref | 0.999945 | 0.999949 | 1337 to 1350 MHz |
 | EMPIAR-11807 88 kDa (`182^3`) | 81 | **1.78 s** (1.08 s model) | 1.94 s (63 blk) | 0.88 s (63 blk) | 8.78 s | 0.999933 / 0.999942 | 0.9997 | 1337 to 1343 MHz |
 | EMPIAR-11807 low-SNR (1.5x noise) | 81 | Recovers 8.33 A -> **3.007 A** | **3.007 A** | **3.007 A** | **3.007 A** | 0.999859 / 0.999850 | 0.9999 | 1343+ MHz |
-| RELION-5 `external_reconstruct.star` hook | 81 | **1.75 s** (`mode=refine`) | 2.33 s (63 blk stock) | 2.33 s (stock hook) | — | Verified E2E (0 NaNs) | — | 1350 MHz med |
+| RELION-5 `external_reconstruct.star` hook | 81 | **1.75 s** (`mode=refine`) | 2.33 s (63 blk stock) | 2.33 s (stock hook) | n/a | Verified E2E (0 NaNs) | n/a | 1350 MHz med |
 
 On 1x Blackhole, Blush beats stock upstream `relion-blush` on A100 raw across every volume size (1.08x to 1.68x, and 1.33x on the RELION external reconstruct hook) and beats custom batched `fp16 B=16` A100 per dollar on the DGX / QuietBox 2 anchor (1.60x to 4.06x/$). Steady-state device compute is 13.15 ms/block (`B=2` traced dual-block batching with L1-resident activations); on large volumes, host overlap-add and local-standard-deviation normalization account for the remaining gap against `fp16 B=16` A100. See [`docs/blush.md`](blush.md).
 

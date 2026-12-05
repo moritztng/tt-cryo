@@ -1,4 +1,4 @@
-# AGENTS.md — Driving `tt-microscopy` with AI agents
+# AGENTS.md: Driving `tt-microscopy` with AI agents
 
 Machine-first reference for installing, building, running, and testing `tt-microscopy`.
 
