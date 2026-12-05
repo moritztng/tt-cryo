@@ -15,7 +15,7 @@ import numpy as np
 
 from tt_microscopy.io.mrc import read_mrc, write_mrc
 from tt_microscopy.io.star import StarBlock, read_star, write_star
-from tt_microscopy.live.config import LiveConfig
+from tt_microscopy.live.config import LiveConfig, evaluate_movie_qc
 from tt_microscopy.preprocess.ctf import run_ctf
 from tt_microscopy.preprocess.motioncorr import run_motioncorr
 
@@ -497,19 +497,17 @@ class LiveStageExecutor:
                 cs_mm=self.config.cs_mm,
             )
 
-        qc = self.config.qc
-        reasons: list[str] = []
-        mean_df = 0.5 * (metrics["defocus_u_a"] + metrics["defocus_v_a"])
-        if total_motion_a > qc.max_total_motion_a:
-            reasons.append(f"motion {total_motion_a:.1f}A > {qc.max_total_motion_a:.1f}A")
-        if metrics["astigmatism_a"] > qc.max_astigmatism_a:
-            reasons.append(f"astigmatism {metrics['astigmatism_a']:.0f}A > {qc.max_astigmatism_a:.0f}A")
-        if metrics["ctf_max_res_a"] > qc.max_ctf_res_a:
-            reasons.append(f"ctf_res {metrics['ctf_max_res_a']:.2f}A > {qc.max_ctf_res_a:.2f}A")
-        if mean_df < qc.defocus_min_a or mean_df > qc.defocus_max_a:
-            reasons.append(f"defocus {mean_df:.0f}A outside [{qc.defocus_min_a:.0f}, {qc.defocus_max_a:.0f}]A")
-        if metrics["ice_score"] > qc.max_ice_score:
-            reasons.append(f"ice_score {metrics['ice_score']:.2f} > {qc.max_ice_score:.2f}")
+        qc_pass, reasons = evaluate_movie_qc(
+            {
+                "total_motion_a": total_motion_a,
+                "astigmatism_a": metrics["astigmatism_a"],
+                "ctf_max_res_a": metrics["ctf_max_res_a"],
+                "defocus_u_a": metrics["defocus_u_a"],
+                "defocus_v_a": metrics["defocus_v_a"],
+                "ice_score": metrics["ice_score"],
+            },
+            self.config.qc,
+        )
 
         return CTFOutput(
             defocus_u_a=metrics["defocus_u_a"],
@@ -519,7 +517,7 @@ class LiveStageExecutor:
             ctf_max_res_a=metrics["ctf_max_res_a"],
             ctf_fit_cc=metrics["ctf_fit_cc"],
             ice_score=metrics["ice_score"],
-            qc_pass=len(reasons) == 0,
+            qc_pass=qc_pass,
             qc_reasons=reasons,
             elapsed_s=round(time.perf_counter() - t0, 4),
             backend=backend,

@@ -159,6 +159,69 @@ class LiveSession:
         )
         return res
 
+    def update_qc_thresholds(self, partial: dict[str, Any]) -> dict[str, Any]:
+        """Update QC thresholds (allowing None for unbounded bounds) and non-destructively re-evaluate."""
+        with self._lock:
+            self.config.qc.update_from_dict(partial)
+            self.store.set_meta("config", self.config.to_dict())
+            counts = self.store.reevaluate_qc(self.config.qc)
+            self.store.write_json_snapshot(self.status_snapshot())
+        self.store.log_event(
+            "qc",
+            f"Updated QC cutoffs: kept {counts['kept']}/{counts['total']} exposures "
+            f"({counts['rejected']} rejected)",
+        )
+        return {
+            "ok": True,
+            "qc_criteria": self.config.qc.to_dict(),
+            "kept": counts["kept"],
+            "rejected": counts["rejected"],
+            "total": counts["total"],
+        }
+
+    def set_movie_override(self, movie_id: str, override: str | None) -> dict[str, Any] | None:
+        """Apply manual keep/reject/auto override on one exposure."""
+        with self._lock:
+            movie = self.store.set_movie_override(movie_id, override, criteria=self.config.qc)
+            if movie is None:
+                return None
+            stats = self.store.summary_stats()
+            self.store.write_json_snapshot(self.status_snapshot())
+        label = movie.get("qc_override") or "auto"
+        self.store.log_event("qc", f"Override {movie_id} -> {label} (qc_pass={movie.get('qc_pass')})")
+        return {
+            "ok": True,
+            "movie": movie,
+            "counts": {
+                "kept": stats["qc_pass_movies"],
+                "rejected": stats["qc_fail_movies"],
+                "total": stats["done_movies"],
+            },
+        }
+
+    def update_class_selection(
+        self,
+        *,
+        min_score: float | None = None,
+        selected_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Update selected classes on the latest Class2D round and return the refreshed gallery summary."""
+        with self._lock:
+            if min_score is not None:
+                self.config.rank_threshold = float(min_score)
+                self.store.set_meta("config", self.config.to_dict())
+            updated = self.store.update_class_selection(min_score=min_score, selected_ids=selected_ids)
+            if updated is None:
+                return {"ok": False, "error": "No Class2D round available to select."}
+            self.store.write_json_snapshot(self.status_snapshot())
+        self.store.log_event(
+            "class2d",
+            f"Updated Round {updated['round_num']} selection: "
+            f"{updated['num_selected_classes']}/{updated['num_classes']} classes "
+            f"({updated['num_selected_particles']} particles)",
+        )
+        return {"ok": True, "gallery": self.class_gallery()}
+
     # ---- Deterministic single-pass helper (great for tests & scripted dogfooding) ----
 
     def process_movie_sync(self, movie_id: str, movie_path: Path) -> dict[str, Any]:
@@ -506,6 +569,7 @@ class LiveSession:
         ]
         ctf_res = [m["ctf_max_res_a"] for m in done_movies if m.get("ctf_max_res_a") is not None]
         ice_scores = [m["ice_score"] for m in done_movies if m.get("ice_score") is not None]
+        astigmatism = [m["astigmatism_a"] for m in done_movies if m.get("astigmatism_a") is not None]
         latest_drift = next(
             (
                 {"movie_id": m["movie_id"], "trajectory": m["drift_trajectory"]}
@@ -523,6 +587,8 @@ class LiveSession:
                 "voltage_kv": self.config.voltage_kv,
                 "cs_mm": self.config.cs_mm,
                 "dose_e_per_a2": self.config.dose_e_per_a2,
+                "stable_seconds": self.config.stable_seconds,
+                "rank_threshold": self.config.rank_threshold,
                 "paused": self.is_paused,
                 "small_particle": self.config.small_particle,
                 "denoise": self.config.denoise,
@@ -545,6 +611,7 @@ class LiveSession:
                 "defocus_um": defocus_um[:100],
                 "ctf_res_a": ctf_res[:100],
                 "ice_score": ice_scores[:100],
+                "astigmatism_a": astigmatism[:100],
                 "latest_drift": latest_drift,
                 "criteria": self.config.qc.to_dict(),
             },
