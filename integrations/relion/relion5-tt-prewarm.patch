@@ -17,7 +17,7 @@ diff --git a/src/ml_optimiser.cpp b/src/ml_optimiser.cpp
  
 +#ifdef _TT_ENABLED
 +    if (do_cpu)
-+        TTBridge::prewarm();
++        TTBridge::prewarm(nr_threads);
 +#endif
 +
      initialiseGeneral();
@@ -42,7 +42,7 @@ diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
  	grad_pseudo_halfsets = gradient_refine && !do_split_random_halves;
 +#ifdef _TT_ENABLED
 +	if (do_cpu && !node->isLeader())
-+		TTBridge::prewarm();
++		TTBridge::prewarm(nr_threads);
 +#endif
  #if defined _CUDA_ENABLED || defined _HIP_ENABLED
      /************************************************************************/

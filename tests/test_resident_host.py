@@ -766,6 +766,13 @@ def test_layout_hifi4_keeps_coarse_batches_on_chip_shift():
     pn24 = np.repeat(np.arange(24, dtype=np.int64), 21)
     _, _, nb0, rows0 = Resident._layout(pn24, 24, hifi4=0)
     assert rows0 == 512 and nb0 == 512
+    # tight_rows=True (d2_multi2d) uses {256, 384, 512} buckets divisible by nb and 64.
+    for N, want_rows in ((1, 256), (8, 256), (12, 384), (16, 384), (24, 512)):
+        pn = np.repeat(np.arange(N, dtype=np.int64), 21)
+        dr, sel, nb, rows = Resident._layout(pn, N, hifi4=0, tight_rows=True)
+        assert rows == want_rows and rows % nb == 0 and rows % 64 == 0
+        assert len(set(dr.tolist())) == len(pn) and int(dr.max()) < rows
+        assert (sel[dr % nb] == pn).all()
 
 
 def test_shift_operands_need_m_false_hypot_matches_true(monkeypatch):

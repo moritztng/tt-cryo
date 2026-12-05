@@ -34,6 +34,7 @@ namespace
 	std::once_flag g_prewarm_once;
 	std::thread g_prewarm_thread;
 	std::atomic<bool> g_shutdown_done{false};
+	std::atomic<long> g_nr_threads{0};
 	std::atomic<bool> g_fine_usable{false}; // separate: a fine-side bug must not silently switch
 	                                        // the coarse arm back to CPU mid-refinement
 	PyObject *g_diff2 = nullptr;            // set once under g_init_mutex, read-only after
@@ -647,6 +648,9 @@ namespace
 		if (cfg != nullptr && cfg != Py_None
 		    && PyArg_ParseTuple(cfg, "ldlllli", &Q.batch, &Q.wait, &Q.rows, &Q.own_rows, &threads, &Q.min_ori, &chips))
 		{
+			const long nt = g_nr_threads.load(std::memory_order_acquire);
+			if (nt > 0 && Q.batch > nt)
+				Q.batch = nt;
 			Q.chips = chips != 0;
 			Q.claim = PyObject_GetAttrString(mod, "native_claim");
 			Q.run = PyObject_GetAttrString(mod, "native_batch");
@@ -1602,8 +1606,10 @@ static void shutdownPrewarm()
 		}
 	}
 
-void prewarm()
+void prewarm(int nr_threads)
 {
+	if (nr_threads > 0)
+		g_nr_threads.store((long)nr_threads, std::memory_order_release);
 	const char *pw = std::getenv("TT_RELION_PREWARM");
 	if (pw != nullptr && pw[0] == '0' && pw[1] == '\0')
 		return;

@@ -141,7 +141,9 @@ namespace TTBridge
 
 	// Eagerly initialize Python and asynchronously spawn device_server subprocess(es)
 	// in a background thread so boot overlaps with RELION's pre-iteration CPU setup.
-	void prewarm();
+	// nr_threads (>0): RELION's --j thread count, used to cap Q.batch so a rank's
+	// batch size never exceeds the maximum simultaneous particles it can submit.
+	void prewarm(int nr_threads = 0);
 }
 
 #endif /* ACC_TT_BRIDGE_H_ */

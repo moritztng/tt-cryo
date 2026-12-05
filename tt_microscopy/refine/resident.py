@@ -765,7 +765,7 @@ class Resident:
         return rr[k].astype(np.int32), oo[k].astype(np.int32), dl[k].astype(np.float32), best
 
     @staticmethod
-    def _layout(pn, N, hifi4=0):
+    def _layout(pn, N, hifi4=0, tight_rows=False):
         """Where the rows go on the chip: (device row of each row, particle of each norm row, norm rows, rows).
 
         sum w |P_o|^2 depends on the particle alone, so its product runs on a few norm rows and whole-tile copies
@@ -777,18 +777,27 @@ class Resident:
 
         When hifi4 == 1 (and HIFI4_LAYOUT), oz_fused is not called so rows need only be S * nb (multiple of 32), not
         a multiple of RBLK=512; minimizing (rows + nb, nb) keeps N=22..32 x T=21 on chip _shift (nb=32, rows=672)
-        instead of collapsing to S=1, nb=512 (host _operands + 16x norm matmul)."""
+        instead of collapsing to S=1, nb=512 (host _operands + 16x norm matmul).
+
+        When tight_rows=True (used by d2_multi2d), rows <= RBLK round up to {256, 384, 512} (divisible by nb and 64)
+        to cut padding on 2D batches while keeping at most two extra kernel shapes in the program cache."""
         R = len(pn)
         assert (np.diff(pn) >= 0).all()
         blk = lambda v: -(-v // RBLK) * RBLK  # noqa: E731
         slot = np.arange(R) - np.searchsorted(pn, pn)       # a row's place among the rows of its particle
         nt, best = np.bincount(pn, minlength=N), None
         unrounded = (hifi4 == 1) and HIFI4_LAYOUT
+        tight = tight_rows and (os.environ.get("TT_RELION_TIGHT_ROWS", "1") not in ("", "0"))
         for S in range(int(nt.max()), 0, -1):
             m = int((-(-nt // S)).sum())
             nb = blk(m) if m > RBLK else 32 << int(np.ceil(np.log2(max(m, 32) / 32)))    # a row block oz_fused has
-            r_tot = S * nb if unrounded else blk(S * nb)
-            key = (r_tot + nb, nb) if unrounded else (r_tot, nb)
+            if unrounded:
+                r_tot = S * nb
+            elif tight and S * nb <= RBLK:
+                r_tot = next((b for b in (256, 384, 512) if b >= S * nb and b % nb == 0), blk(S * nb))
+            else:
+                r_tot = blk(S * nb)
+            key = (r_tot + nb, nb) if (unrounded or tight) else (r_tot, nb)
             if best is None or key < best[0]:
                 best = key, r_tot, nb, S
         _, rows, nb, S = best
@@ -1044,10 +1053,10 @@ class Resident:
             _free(old, t_m)
         return A
 
-    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0):
+    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0, tight_rows=False):
         """d2's host part: the row layout, then the particle side (U, V, M, A2 when the chip makes the rows, else
         A, A2) and the norms as float32 hi + lo halves."""
-        dr, sel, nb, rows = self._layout(pn, len(xr), hifi4=hifi4)
+        dr, sel, nb, rows = self._layout(pn, len(xr), hifi4=hifi4, tight_rows=tight_rows)
         # the chip makes the rows itself where its two images per norm row are a small upload beside the rows
         ops = self._shift_operands(xr, xi, w, x, y, sel, need_m=need_m) if SHIFT and 4 * nb <= rows else None
         A0 = None
@@ -1082,7 +1091,7 @@ class Resident:
         with self._on(pkey):
             return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4)
 
-    def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None):
+    def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None, tight_rows=False):
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
         (tx[r], ty[r]) (phase = x tx + y ty, RELION's units), so particles may bring different numbers of translations.
 
@@ -1100,7 +1109,7 @@ class Resident:
         n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
         hifi4 = COARSE_HIFI4 if prior is not None else 0
         need_m = not (hifi4 and ref_key is not None and self.ref_key == (ref_key, n, n2, hifi4))
-        dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4) if pre is None else pre
+        dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4, tight_rows=tight_rows) if pre is None else pre
         if ops is not None:
             U0, V0, M0, A20 = ops
         pad = lambda v: np.pad(v, (0, nb - len(v)))[:, None]    # noqa: E731
@@ -1384,7 +1393,7 @@ class Resident:
             else:
                 assert mdls is not None, "multi2d cache miss without models"
                 t0 = time.time()
-                pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0)
+                pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0, tight_rows=True)
                 _, _, _, _, ops, A0, A20, _, _ = pre
                 if ops is not None:
                     U0, V0, M0, A20 = ops
@@ -1400,12 +1409,12 @@ class Resident:
                 self.multi2d_cache = (rkey, refs, bal)
             try:
                 self.refs, self.bal, self.ref_key = refs, bal, rkey
-                return self.d2(eul, xr, xi, w, tx, ty, pn, x, y, ref_key=ref_key, out=out, pre=pre)
+                return self.d2(eul, xr, xi, w, tx, ty, pn, x, y, ref_key=ref_key, out=out, pre=pre, tight_rows=True)
             finally:
                 self.refs, self.bal, self.ref_key = saved
         # Uncached / oversized fallback (O > omax or ref_key is None): stream in omax chunks.
         assert mdls is not None, "multi2d uncached path requires models"
-        pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0)
+        pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0, tight_rows=True)
         _, _, _, _, ops, A0, A20, _, _ = pre
         if ops is not None:
             U0, V0, M0, A20 = ops
@@ -1424,7 +1433,7 @@ class Resident:
                 try:
                     self.refs, self.bal, self.ref_key = refs, bal, tmp_rkey
                     self.d2(eul[o0:o1], xr, xi, w, tx, ty, pn, x, y, ref_key=tmp_key,
-                            out=out[:, o0:o1], pre=pre if o0 == 0 else None)
+                            out=out[:, o0:o1], pre=pre if o0 == 0 else None, tight_rows=True)
                 finally:
                     for r in refs:
                         for v in r.values():
