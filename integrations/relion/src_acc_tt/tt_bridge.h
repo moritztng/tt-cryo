@@ -138,6 +138,10 @@ namespace TTBridge
 
 	// Diagnostics: how many calls were handled on device and how many declined.
 	void report();
+
+	// Eagerly initialize Python and asynchronously spawn device_server subprocess(es)
+	// in a background thread so boot overlaps with RELION's pre-iteration CPU setup.
+	void prewarm();
 }
 
 #endif /* ACC_TT_BRIDGE_H_ */

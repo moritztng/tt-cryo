@@ -31,6 +31,9 @@ namespace
 	std::mutex g_init_mutex;
 	bool g_tried  = false;                  // init attempted, guarded by g_init_mutex
 	std::atomic<bool> g_usable{false};      // read on every call, so atomic
+	std::once_flag g_prewarm_once;
+	std::thread g_prewarm_thread;
+	std::atomic<bool> g_shutdown_done{false};
 	std::atomic<bool> g_fine_usable{false}; // separate: a fine-side bug must not silently switch
 	                                        // the coarse arm back to CPU mid-refinement
 	PyObject *g_diff2 = nullptr;            // set once under g_init_mutex, read-only after
@@ -1578,8 +1581,57 @@ bool splatVolume(double *out, int Z, int Y, int X, int initZ, int initY)
 	return ok;
 }
 
+static void shutdownPrewarm()
+	{
+		if (g_shutdown_done.exchange(true, std::memory_order_acq_rel))
+			return;
+		if (g_prewarm_thread.joinable())
+			g_prewarm_thread.join();
+		if (g_usable.load(std::memory_order_acquire) && Py_IsInitialized())
+		{
+			PyGILState_STATE gil = PyGILState_Ensure();
+			PyObject *mod = importRelionModule();
+			if (mod != nullptr)
+			{
+				PyObject *res = PyObject_CallMethod(mod, "shutdown", nullptr);
+				Py_XDECREF(res);
+				Py_DECREF(mod);
+			}
+			PyErr_Clear();
+			PyGILState_Release(gil);
+		}
+	}
+
+void prewarm()
+{
+	const char *pw = std::getenv("TT_RELION_PREWARM");
+	if (pw != nullptr && pw[0] == '0' && pw[1] == '\0')
+		return;
+	const char *be = std::getenv("TT_RELION_BACKEND");
+	if (be == nullptr || std::strcmp(be, "ttnn") != 0)
+		return;
+	std::call_once(g_prewarm_once, [] {
+		std::atexit(&shutdownPrewarm);
+		g_prewarm_thread = std::thread([] {
+			if (!ensureReady())
+				return;
+			PyGILState_STATE gil = PyGILState_Ensure();
+			PyObject *mod = importRelionModule();
+			if (mod != nullptr)
+			{
+				PyObject *res = PyObject_CallMethod(mod, "prewarm", nullptr);
+				Py_XDECREF(res);
+				Py_DECREF(mod);
+			}
+			PyErr_Clear();
+			PyGILState_Release(gil);
+		});
+	});
+}
+
 void report()
 {
+	shutdownPrewarm();
 	std::fprintf(stderr, "TTBridge: diff2Coarse handled=%ld declined=%ld\n",
 	             g_handled.load(), g_declined.load());
 	std::fprintf(stderr, "TTBridge: diff2Fine   handled=%ld declined=%ld\n",
