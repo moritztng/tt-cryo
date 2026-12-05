@@ -28,6 +28,7 @@ import shutil
 import sys
 import time
 from typing import Any
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -101,7 +102,15 @@ def ensure_blush_weights(
     gz_path = dest_dir / f"{model_name}.ckpt.gz.part"
     if verbose:
         print(f"Downloading Blush weights '{model_name}' from {meta['url']} ...", file=sys.stderr)
-    urllib.request.urlretrieve(meta["url"], gz_path)
+    try:
+        urllib.request.urlretrieve(meta["url"], gz_path)
+    except (urllib.error.URLError, OSError) as exc:
+        gz_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Failed to download Blush '{model_name}' weights from {meta['url']}: {exc}. "
+            f"For offline hosts, place the checkpoint at {ckpt_path}, pass --model-name /path/to/model.ckpt, "
+            "or set TT_MICROSCOPY_CACHE_DIR."
+        ) from exc
     digest = _sha256_file(gz_path)
     if digest != meta["sha256"]:
         gz_path.unlink(missing_ok=True)

@@ -249,3 +249,119 @@ def test_refine_presets_enable_own_direct_and_guard_hifi4():
     glx = REFINE_PRESETS["galaxy"]
     for key in ("TT_RELION_RESIDENT", "TT_RELION_OWN_FORM", "TT_RELION_OWN_DIRECT", "TT_RELION_OWN_FOLD"):
         assert glx.get(key) == "1", f"galaxy preset missing {key}=1"
+
+
+def test_relion_stage_live_json_and_missing_binary_errors(capsys, tmp_path: Path):
+    # Missing explicit --relion-bin gives actionable JSON error instead of FileNotFoundError
+    rc, data = _run_cli(
+        [
+            "classify2d",
+            "--relion-bin",
+            str(tmp_path / "no_such_relion"),
+            "--json",
+            "--",
+            "--i",
+            "particles.star",
+            "--o",
+            "out/run",
+        ],
+        capsys,
+    )
+    assert rc == 1
+    assert data["status"] == "error"
+    assert "build-relion" in data["error"]
+
+    # Missing explicit --mpirun gives actionable JSON error
+    stub = tmp_path / "stub_relion.sh"
+    stub.write_text("#!/bin/sh\necho child-log-line\nexit 0\n")
+    stub.chmod(0o755)
+    rc, data = _run_cli(
+        [
+            "refine",
+            "--relion-bin",
+            str(stub),
+            "--mpirun",
+            str(tmp_path / "no_such_mpirun"),
+            "--ranks",
+            "3",
+            "--json",
+            "--",
+            "--i",
+            "particles.star",
+        ],
+        capsys,
+    )
+    assert rc == 1
+    assert data["status"] == "error"
+    assert "mpirun" in data["error"]
+
+    # Live --json run emits structured JSON on stdout while child logs go to stderr
+    rc, data = _run_cli(
+        [
+            "classify2d",
+            "--relion-bin",
+            str(stub),
+            "--json",
+            "--",
+            "--i",
+            "particles.star",
+            "--o",
+            "out/run",
+        ],
+        capsys,
+    )
+    assert rc == 0
+    assert data["status"] == "ok"
+    assert data["stage"] == "classify2d"
+    assert data["returncode"] == 0
+    assert isinstance(data["wall_s"], float)
+
+
+def test_neural_stage_missing_input_emits_json_error(capsys, tmp_path: Path):
+    rc, data = _run_cli(
+        [
+            "pick",
+            "--micrographs",
+            str(tmp_path / "does_not_exist"),
+            "--out",
+            str(tmp_path / "out"),
+            "--backend",
+            "torch",
+            "--json",
+        ],
+        capsys,
+    )
+    assert rc == 1
+    assert data["status"] == "error"
+    assert data["stage"] == "pick"
+    assert "No .mrc micrographs found" in data["error"]
+
+
+def test_weight_download_offline_error_is_actionable(monkeypatch, tmp_path: Path):
+    import urllib.error
+    import urllib.request
+
+    from tt_microscopy.pick import _common
+    from tt_microscopy.refine import blush
+
+    def _fail_urlretrieve(url, filename):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(urllib.request, "urlretrieve", _fail_urlretrieve)
+    monkeypatch.setenv("TT_MICROSCOPY_CACHE_DIR", str(tmp_path))
+
+    try:
+        _common.ensure_weight("https://example.invalid/w.pt", "topaz/w.pt")
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        msg = str(exc)
+        assert "TT_MICROSCOPY_CACHE_DIR" in msg
+        assert str(tmp_path / "weights" / "topaz" / "w.pt") in msg
+
+    try:
+        blush.ensure_blush_weights("v1.0", cache_dir=tmp_path / "blush")
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        msg = str(exc)
+        assert "TT_MICROSCOPY_CACHE_DIR" in msg
+        assert "--model-name" in msg

@@ -7,7 +7,7 @@ description: Install, verify, build, and run zero-NVIDIA cryo-EM workflows on Te
 
 Run zero-NVIDIA single-particle cryo-EM workflows on Tenstorrent Blackhole hardware (32-chip Galaxy or 1 to 4 card QuietBox 2) and apply standalone RELION 5 CPU speed patches through the `tt-microscopy` CLI.
 
-Every `tt-microscopy` subcommand supports `--json` for structured output and `--dry-run` for previewing commands before touching disk or launching jobs.
+Every `tt-microscopy` subcommand supports `--json` for structured output (including live RELION runs, routing child logs to stderr so stdout stays valid JSON) and `--dry-run` for previewing commands before touching disk or launching jobs.
 
 ## 1. Install and preflight
 
@@ -27,7 +27,7 @@ Check:
 - `status`: `"ok"`, `"warn"`, or `"error"`.
 - `devices`: Tenstorrent nodes and live `aiclk_mhz` (timed runs require AICLK >= 1200 MHz).
 - `stages_ready`: per-stage readiness map (`preprocess`, `denoise`, `pick`, `rank`, `blush`, `classify2d`, `init_model`, `classify3d`, `refine`, `ttnn_device`).
-- `cached_weights`: neural weights already cached locally under `~/.cache/tt-microscopy/weights` (missing weights auto-download with SHA-256 verification).
+- `cached_weights`: neural weights already cached locally under `~/.cache/tt-microscopy/weights` (missing weights auto-download with SHA-256 verification; set `TT_MICROSCOPY_CACHE_DIR` or pass `--model-name PATH` on offline hosts).
 - `cpu_scaling_driver`: should be `amd-pstate-epp` on AMD hosts (not `acpi-cpufreq`).
 - `tools` and `blush_hook`: confirms `git`, `cmake`, `mpirun`, `ctffind`, `relion_refine_mpi`, and `RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE`.
 
