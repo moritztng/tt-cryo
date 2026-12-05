@@ -89,15 +89,15 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 | **Blush RELION hook** (EMPIAR-11807 88 kDa, `182^3`) | **1.75 s** (1x chip) | 2.33 s (1x A100 hook) | **1.33x** raw, **7.77x/$** | Recovers **3.007 Å** under 1.5x noise, 0 NaNs |
 | **Topaz-Denoise `unet`** (`3838x3710` micrograph) | **0.589 s** (1x chip) | 0.373 s (`fp16` full; 1.864 s stock) | **3.16x** vs stock, **3.69x/$** vs fair | PCC 0.999966, PSNR 61.33 dB |
 | **Topaz `resnet8_u64` picking** (`s=4` / `s=8`) | **100.7 / 34.7 mic/s** (1x chip) | 312.4 / 132.4 mic/s (`B=8`) | **1.44x / 1.51x** vs stock, **1.88x / 1.53x/$** vs fair | PCC 0.99991 / 0.99993, F1 0.988 / 0.996 |
-| **MotionCor3** (`40x4096^2`, `1x1` / `5x5`) | **15.39 s / 21.99 s** (1x chip) | 936 / 655 mov/hr on 4-chip QB2 | Keeps pace with live Krios | Shift RMS **0.0042 / 0.0018 px**, PCC 0.999999 |
+| **MotionCor3** (`40x4096^2`, `1x1` / `5x5`) | **4.52 s / 6.17 s** (1x chip) | 3,188 / 2,333 mov/hr on 4-chip QB2 | **2.14x / 2.07x** vs CPU | Shift RMS **0.0041 / 0.0024 px**, PCC 0.999999 |
 
 <details>
 <summary>More benchmarks (InitialModel, Blush box-size sweep, ClassRanker, Polish &amp; CTF-Refine, Box-256 2D FFT)</summary>
 
 | Workload | 1x Blackhole | Reference (1x A100 Fair or 16-Core CPU) | Speedup | Parity |
 |---|---|---|---|---|
-| **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **53.30 s** | 44.64 s (1x A100) | 0.84x raw, **4.89x/$** | Map Pearson 1.0000, FSC 1.0000 |
-| **Blush 3D U-Net** (`128^3` / `256^3`) | **0.62 s / 6.48 s** | 0.43 s / 2.50 s (`fp16 B=16`, stock 1.05 / 8.74 s) | **1.68x / 1.35x** vs stock, **4.06x / 2.25x/$** vs fair | PCC >= 0.9995, FSC >= 0.9993, 0 NaNs |
+| **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **41.28 s** | 44.64 s (1x A100) | **1.08x** raw, **6.31x/$** | Map Pearson 0.9992, FSC (>15 A) 0.9964 |
+| **Blush 3D U-Net** (`128^3` / `256^3` / `360^3`) | **0.54 s / 4.88 s / 14.22 s** | 0.43 / 2.50 / 6.53 s (`fp16 B=16`, stock 1.05 / 8.74 / 25.74 s) | **1.79x to 1.94x** vs stock, **2.68x to 4.63x/$** vs fair | PCC >= 0.9995, FSC >= 0.9993, 0 NaNs |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **22,055 / 30,622 cls/s** | 67,955 (`B=64`) / 139,125 (`B=256`) (1x A100) | **1.89x/$** (`B=64`), **1.28x/$** (`B=256`) | PCC 0.999624, 100% selection match |
 | **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **1,328 / 596 fr/s** | 870 / 274 fr/s (16-core CPU) | **1.53x / 2.17x** vs 16-core CPU (3.66x / 4.69x xcorr) | Shift RMS 0.00044 / 0.00078 px, PCC 1.000000 |
 | **CTF Refinement** (`box 256`, defocus / all 4 modes) | **299.8 / 196.3 ptcl/s** | 174.4 / 100.8 ptcl/s (16-core CPU) | **1.72x / 1.95x** vs 16-core CPU | Defocus RMS 0.00067 A, 0 NaNs |
