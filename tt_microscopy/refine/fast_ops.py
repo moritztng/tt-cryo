@@ -453,3 +453,61 @@ def cand_unpack_raw_fast(o, cnt):
         )
     return idx, val
 
+
+def project_2d_multi_host(mdls, eul, cls_counts, x, y, X, Y, initY, maxR2, pf):
+    """Exact float32 2D bilinear projection for K classes (mdlZ == 0).
+
+    mdls: [K, X*Y, 2] float32 array or sequence of K [X*Y, 2] float32 arrays.
+    eul: [O_total, 9] float32, cls_counts: length-K int sequence summing to O_total.
+    x, y: [P] float32 pixel coordinates.
+    Returns (ref_r, ref_i) float32 [O_total, P], matching RELION AccProjectorKernel::project2Dmodel.
+    """
+    x = np.asarray(x, np.float32)
+    y = np.asarray(y, np.float32)
+    eul = np.asarray(eul, np.float32).reshape(-1, 9)
+    counts = [int(c) for c in cls_counts]
+    O_tot, P = sum(counts), x.size
+    out_r = np.zeros((O_tot, P), np.float32)
+    out_i = np.zeros((O_tot, P), np.float32)
+    if O_tot == 0 or P == 0:
+        return out_r, out_i
+    pf32 = np.float32(pf)
+    nvox = int(X) * int(Y)
+    max_base = max(0, nvox - int(X) - 2)
+    last_e = None
+    last_c = None
+    o = 0
+    for k, cnt in enumerate(counts):
+        if cnt <= 0:
+            continue
+        ek = eul[o:o + cnt]
+        if last_e is None or ek.shape != last_e.shape or not np.array_equal(ek, last_e):
+            xp = (ek[:, 0:1] * x[None, :] + ek[:, 1:2] * y[None, :]) * pf32
+            yp = (ek[:, 3:4] * x[None, :] + ek[:, 4:5] * y[None, :]) * pf32
+            inside = np.trunc(xp * xp + yp * yp).astype(np.int64) <= int(maxR2)
+            invers = xp < np.float32(0.0)
+            xp = np.where(invers, -xp, xp)
+            yp = np.where(invers, -yp, yp)
+            x0 = np.floor(xp)
+            y0 = np.floor(yp)
+            fx = (xp - x0).astype(np.float32)[..., None]
+            fy = (yp - y0).astype(np.float32)[..., None]
+            base = (y0.astype(np.int64) - int(initY)) * int(X) + x0.astype(np.int64)
+            base = np.clip(base, 0, max_base)
+            last_e = ek
+            last_c = (base, fx, fy, invers, inside)
+        else:
+            base, fx, fy, invers, inside = last_c
+        m = np.asarray(mdls[k], np.float32).reshape(-1, 2)
+        d00 = m[base]
+        d01 = m[base + 1]
+        d10 = m[base + int(X)]
+        d11 = m[base + int(X) + 1]
+        dx0 = d00 + (d01 - d00) * fx
+        dx1 = d10 + (d11 - d10) * fx
+        val = dx0 + (dx1 - dx0) * fy
+        out_r[o:o + cnt] = np.where(inside, val[..., 0], np.float32(0.0))
+        out_i[o:o + cnt] = np.where(inside, np.where(invers, -val[..., 1], val[..., 1]), np.float32(0.0))
+        o += cnt
+    return out_r, out_i
+
