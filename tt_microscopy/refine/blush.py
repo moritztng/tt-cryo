@@ -1738,22 +1738,24 @@ def run_cli(args: Any) -> int:
     resample = bool(getattr(args, "resample", False))
     as_json = bool(getattr(args, "json", False))
 
+    from tt_microscopy.ax import EXIT_OK, EXIT_USAGE, emit_output
+
     if not in_map:
         msg = "Specify --in-map / --i <map.mrc> or a RELION external_reconstruct.star file."
         if as_json:
-            print(json.dumps({"status": "error", "error": msg}, indent=2))
+            emit_output("blush", {"status": "error", "stage": "blush", "error": msg}, as_json=True, text_lines=[], exit_code=EXIT_USAGE, error=msg, args=args)
         else:
             print(f"error: {msg}", file=sys.stderr)
-        return 2
+        return EXIT_USAGE
 
     is_star = str(in_map).endswith(".star")
     if not is_star and not out_map:
         msg = "--out-map / --o is required when denoising an MRC volume."
         if as_json:
-            print(json.dumps({"status": "error", "error": msg}, indent=2))
+            emit_output("blush", {"status": "error", "stage": "blush", "error": msg}, as_json=True, text_lines=[], exit_code=EXIT_USAGE, error=msg, args=args)
         else:
             print(f"error: {msg}", file=sys.stderr)
-        return 2
+        return EXIT_USAGE
 
     with BlushDenoiser(backend=backend, model_name=model_name, chip=chip, strides=strides) as denoiser:
         if is_star:
@@ -1769,17 +1771,19 @@ def run_cli(args: Any) -> int:
             )
 
     payload = {"status": "ok", "stage": "blush", **stats}
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    else:
-        aiclk_str = (
-            f" aiclk={stats['aiclk_mhz_median']}MHz" if "aiclk_mhz_median" in stats else ""
-        )
-        print(
+    aiclk_str = f" aiclk={stats['aiclk_mhz_median']}MHz" if "aiclk_mhz_median" in stats else ""
+    emit_output(
+        "blush",
+        payload,
+        as_json=as_json,
+        text_lines=[
             f"tt-microscopy blush ({backend}): {stats['out_map']} "
             f"[{stats['blocks_run']} blocks, {stats['total_time_s']:.2f}s{aiclk_str}]"
-        )
-    return 0
+        ],
+        exit_code=EXIT_OK,
+        args=args,
+    )
+    return EXIT_OK
 
 
 __all__ = [

@@ -896,7 +896,12 @@ def run_motioncorr(
 ) -> dict[str, Any]:
     """Execute (or dry-run) motion correction on Blackhole, CPU, or RELION."""
     if backend in ("blackhole", "cpu"):
-        movies = _discover_movies(input_star)
+        try:
+            movies = _discover_movies(input_star)
+        except FileNotFoundError:
+            if not dry_run:
+                raise
+            movies = []
         cfg = MotionCorrConfig(
             patch_x=patch_x,
             patch_y=patch_y,
