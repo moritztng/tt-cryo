@@ -703,6 +703,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_live(args: argparse.Namespace) -> int:
+    from tt_microscopy.live import run_live_cli
+
+    return int(run_live_cli(args))
+
+
 def _add_relion_subparser(
     sub: argparse._SubParsersAction[argparse.ArgumentParser],
     name: str,
@@ -849,6 +855,75 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--dry-run", action="store_true", help="Print the pipeline plan without executing.")
     p_run.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p_run.set_defaults(func=_cmd_run)
+
+    p_live = sub.add_parser(
+        "live",
+        help="Microscope-side on-the-fly cryo-EM streaming pipeline and local web QC dashboard.",
+    )
+    p_live.add_argument(
+        "live_action",
+        nargs="?",
+        choices=["start", "status", "pause", "resume", "export-star"],
+        default="start",
+        help="Action: start (default), status, pause, resume, or export-star.",
+    )
+    p_live.add_argument("--watch", help="Directory to watch for incoming EER/TIFF/MRC movies.")
+    p_live.add_argument("--out", "--o", dest="out", help="Output directory for live state, micrographs, and STAR files.")
+    p_live.add_argument("--pixel-size", type=float, default=1.0, help="Detector pixel size in Angstroms (default: 1.0).")
+    p_live.add_argument("--voltage", type=float, default=300.0, help="Microscope voltage in kV (default: 300).")
+    p_live.add_argument("--cs", type=float, default=2.7, help="Spherical aberration Cs in mm (default: 2.7).")
+    p_live.add_argument("--dose", type=float, default=40.0, help="Total electron dose in e-/A^2 (default: 40.0).")
+    p_live.add_argument(
+        "--devices",
+        default="0,1,2,3",
+        help="Comma-separated Blackhole chip indices for lane partitioning (default: 0,1,2,3; use 'cpu' for CPU-only).",
+    )
+    p_live.add_argument("--host", default="127.0.0.1", help="Dashboard HTTP bind host (default: 127.0.0.1).")
+    p_live.add_argument("--port", type=int, default=8765, help="Dashboard HTTP port (default: 8765).")
+    p_live.add_argument("--url", help="Target live dashboard URL for status/pause/resume/export-star controls.")
+    p_live.add_argument(
+        "--small-particle",
+        action="store_true",
+        help="Enable <100 kDa denoise-assisted preset (Topaz-Denoise + tighter diameter/QC thresholds).",
+    )
+    p_live.add_argument("--denoise", action="store_true", help="Run Topaz-Denoise before particle picking.")
+    p_live.add_argument("--box-size", type=int, default=256, help="Particle box size in pixels (default: 256).")
+    p_live.add_argument("--particle-diameter", type=float, default=180.0, help="Particle diameter in Angstroms (default: 180).")
+    p_live.add_argument(
+        "--class2d-min-particles",
+        type=int,
+        default=500,
+        help="Minimum QC-passing particles before first Class2D round (default: 500).",
+    )
+    p_live.add_argument(
+        "--class2d-interval-particles",
+        type=int,
+        default=500,
+        help="New particles required between subsequent Class2D rounds (default: 500).",
+    )
+    p_live.add_argument(
+        "--rank-threshold",
+        type=float,
+        default=0.5,
+        help="ClassRanker minimum score threshold for Round 2+ selection (default: 0.5).",
+    )
+    p_live.add_argument("--poll-interval", type=float, default=1.0, help="Watcher poll interval in seconds (default: 1.0).")
+    p_live.add_argument(
+        "--stable-seconds",
+        type=float,
+        default=2.0,
+        help="Seconds a movie file size must stay unchanged before processing (default: 2.0).",
+    )
+    p_live.add_argument(
+        "--backend",
+        choices=["auto", "ttnn", "torch", "cpu"],
+        default="auto",
+        help="Execution backend for neural stages (default: auto).",
+    )
+    p_live.add_argument("--max-seconds", type=float, default=None, help="Optional duration limit before clean exit.")
+    p_live.add_argument("--dry-run", action="store_true", help="Print live lane plan and configuration without starting.")
+    p_live.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_live.set_defaults(func=_cmd_live)
 
     return parser
 
