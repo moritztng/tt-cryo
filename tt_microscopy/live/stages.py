@@ -333,7 +333,7 @@ class LiveStageExecutor:
         mc_dir.mkdir(parents=True, exist_ok=True)
         out_mrc = mc_dir / f"{stem}_aligned.mrc"
 
-        # 1. Forward-compatible hook for Blackhole MotionCor3 backend when landed by G2
+        # 1. Forward-compatible hook for Blackhole MotionCor3 backend
         if self.config.motioncorr_backend in ("auto", "blackhole") and chip is not None:
             bh_fn = getattr(
                 __import__("tt_microscopy.preprocess.motioncorr", fromlist=["*"]),
