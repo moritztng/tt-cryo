@@ -106,7 +106,7 @@ def main() -> int:
 
         top_tt = TTNNTopazPicker(dev, model_name="resnet8_u64")
         # Dense s=8 warmup + parity + timed
-        sm_tt_d8 = top_tt.score_micrograph(down8, mode="dense", phase_batch=8)
+        sm_tt_d8 = top_tt.score_micrograph(down8, mode="dense", phase_batch=4)
         ttnn.synchronize_device(dev)
         thr_d8 = float(np.percentile(sm_pt_d8, 99.5))
         xy_pt_d8, _ = nms_2d(sm_pt_d8, radius=8, threshold=thr_d8)
@@ -115,7 +115,7 @@ def main() -> int:
         with AiclkSampler(args.chip) as clk:
             t0 = time.perf_counter()
             for _ in range(5):
-                _ = top_tt.score_micrograph(down8, mode="dense", phase_batch=8)
+                _ = top_tt.score_micrograph(down8, mode="dense", phase_batch=4)
             ttnn.synchronize_device(dev)
             tt_d8_s = (time.perf_counter() - t0) / 5
         clk_d8 = clk.summary

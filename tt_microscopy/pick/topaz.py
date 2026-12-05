@@ -26,6 +26,8 @@ from tt_microscopy.io.star import StarBlock, read_star, write_star
 from tt_microscopy.pick._common import (
     DEFAULT_L1_SMALL_SIZE,
     DEFAULT_TRACE_REGION_SIZE,
+    bf16_torch_to_float32,
+    float32_to_bf16_torch,
     AiclkSampler,
     TTNNConv2dOp,
     ensure_weight,
@@ -436,7 +438,7 @@ class TTNNTopazPicker:
 
         key = (b, hs, ws)
         wide = wide_row_major_shape((b, hs, ws, 4))
-        t_host = torch.from_numpy(x_nhwc).to(torch.bfloat16)
+        t_host = float32_to_bf16_torch(x_nhwc)
         t_in = t_host.reshape(wide).contiguous() if wide is not None else t_host.contiguous()
         exp_h = (h_in - RESNET8_RECEPTIVE_FIELD) // 4 + 1
         exp_w = (w_in - RESNET8_RECEPTIVE_FIELD) // 4 + 1
@@ -447,8 +449,8 @@ class TTNNTopazPicker:
                 tid, x_dev, out_w, yh, yw = entry
                 xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
                 ttnn.copy_host_to_device_tensor(xh, x_dev)
-                ttnn.execute_trace(self.device, tid, cq_id=0, blocking=True)
-                out = ttnn.to_torch(out_w).float().reshape(b, yh, yw).numpy()
+                ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
+                out = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(b, yh, yw)
                 return out[:, :exp_h, :exp_w]
 
             xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -456,10 +458,10 @@ class TTNNTopazPicker:
             ttnn.copy_host_to_device_tensor(xh, x_dev)
             x_4d = ttnn.reshape(x_dev, (b, hs, ws, 4)) if wide is not None else x_dev
             y_rm, yh, yw = self._run_strided_graph(x_4d, b, hs, ws)
-            out_wide = wide_row_major_shape((b, yh, yw))
+            out_wide = wide_row_major_shape((b, yh, yw, 1))
             out_w = ttnn.reshape(y_rm, out_wide) if out_wide is not None else y_rm
             ttnn.synchronize_device(self.device)
-            out = ttnn.to_torch(out_w).float().reshape(b, yh, yw).numpy()
+            out = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(b, yh, yw)
             try:
                 tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                 x_4d_t = ttnn.reshape(x_dev, (b, hs, ws, 4)) if wide is not None else x_dev
@@ -474,7 +476,7 @@ class TTNNTopazPicker:
 
         x = to_device_row_major_wide(t_host, self.device, target_shape=(b, hs, ws, 4))
         y_rm, yh, yw = self._run_strided_graph(x, b, hs, ws)
-        out = from_device_row_major_wide(y_rm, target_shape=(b, yh, yw)).float().numpy()
+        out = bf16_torch_to_float32(from_device_row_major_wide(y_rm, target_shape=(b, yh, yw)))
         return out[:, :exp_h, :exp_w]
 
     def score_micrograph(
@@ -482,7 +484,7 @@ class TTNNTopazPicker:
         image: np.ndarray,
         *,
         mode: str = "dense",
-        phase_batch: int = 8,
+        phase_batch: int = 4,
     ) -> np.ndarray:
         """Score a normalized 2D micrograph `(H, W)` on Blackhole.
 

@@ -24,6 +24,8 @@ from tt_microscopy.pick._common import (
     BATCH_PAD_MULTIPLE,
     DEFAULT_L1_SMALL_SIZE,
     DEFAULT_TRACE_REGION_SIZE,
+    bf16_torch_to_float32,
+    float32_to_bf16_torch,
     AiclkSampler,
     TTNNConv2dOp,
     compute_pcc,
@@ -147,7 +149,7 @@ class TTNNClassRanker:
         import ttnn
 
         self.device = device
-        self._trace_enabled: bool = True
+        self._trace_enabled: bool = False
         self._traces: dict[int, tuple[int, Any, Any, Any]] = {}
         self.compute_config = make_compute_config(device)
         sd = state_dict if state_dict is not None else load_class_ranker_state_dict(weights_path)
@@ -249,9 +251,9 @@ class TTNNClassRanker:
         b_pad = int(imgs_pad.shape[0])
 
         wide = wide_row_major_shape((b_pad, IMG_SIZE, IMG_SIZE, 1))
-        t_img = torch.from_numpy(np.ascontiguousarray(imgs_pad)).to(torch.bfloat16)
+        t_img = float32_to_bf16_torch(imgs_pad)
         t_img_in = t_img.reshape(wide).contiguous() if wide is not None else t_img.reshape(b_pad, IMG_SIZE, IMG_SIZE, 1).contiguous()
-        t_feat = torch.from_numpy(np.ascontiguousarray(feats_pad)).to(torch.bfloat16)
+        t_feat = float32_to_bf16_torch(feats_pad)
 
         if self._trace_enabled:
             entry = self._traces.get(b_pad)
@@ -262,7 +264,7 @@ class TTNNClassRanker:
                 ttnn.copy_host_to_device_tensor(xh, x_dev)
                 ttnn.copy_host_to_device_tensor(fh, f_dev)
                 ttnn.execute_trace(self.device, tid, cq_id=0, blocking=True)
-                return ttnn.to_torch(out_dev).float().numpy()[:orig_n, 0]
+                return bf16_torch_to_float32(ttnn.to_torch(out_dev))[:orig_n, 0]
 
             xh = ttnn.from_torch(t_img_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
             fh = ttnn.from_torch(t_feat, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
@@ -273,7 +275,7 @@ class TTNNClassRanker:
             x_4d = ttnn.reshape(x_dev, (b_pad, IMG_SIZE, IMG_SIZE, 1)) if wide is not None else x_dev
             out_dev = self._run_graph(x_4d, f_dev, b_pad)
             ttnn.synchronize_device(self.device)
-            scores = ttnn.to_torch(out_dev).float().numpy()[:orig_n, 0]
+            scores = bf16_torch_to_float32(ttnn.to_torch(out_dev))[:orig_n, 0]
             try:
                 tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                 x_4d_t = ttnn.reshape(x_dev, (b_pad, IMG_SIZE, IMG_SIZE, 1)) if wide is not None else x_dev
@@ -297,7 +299,7 @@ class TTNNClassRanker:
             device=self.device,
         )
         out = self._run_graph(x, f_tt, b_pad)
-        return ttnn.to_torch(out).float().numpy()[:orig_n, 0]
+        return bf16_torch_to_float32(ttnn.to_torch(out))[:orig_n, 0]
 
 
 def score_classes_torch(

@@ -388,3 +388,22 @@ class TTNNConv2dOp:
         )
         self._prepared[shape_key] = (wd, bd)
         return out, int(oh), int(ow)
+
+
+def float32_to_bf16_torch(arr: np.ndarray) -> torch.Tensor:
+    """Convert float32 ndarray to torch.bfloat16 (bit-exact RNE) without OpenMP thread-pool spin."""
+    buf = np.array(arr, dtype=np.float32, copy=True, order="C")
+    u32 = buf.view(np.uint32)
+    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
+    u32 += np.uint32(0x7FFF)
+    u32 += lsb
+    u16 = np.ascontiguousarray(buf.view(np.uint16).reshape(-1, 2)[:, 1]).reshape(buf.shape)
+    return torch.from_numpy(u16).view(torch.bfloat16)
+
+
+def bf16_torch_to_float32(t: torch.Tensor) -> np.ndarray:
+    """Convert torch.bfloat16 tensor to float32 ndarray without PyTorch OpenMP thread-pool spin."""
+    if t.dtype == torch.bfloat16:
+        u16 = t.contiguous().view(torch.uint16).numpy()
+        return (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    return t.float().numpy()

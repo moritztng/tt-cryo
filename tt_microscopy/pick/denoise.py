@@ -23,6 +23,8 @@ from tt_microscopy.io.mrc import read_mrc, write_mrc
 from tt_microscopy.pick._common import (
     DEFAULT_L1_SMALL_SIZE,
     DEFAULT_TRACE_REGION_SIZE,
+    bf16_torch_to_float32,
+    float32_to_bf16_torch,
     AiclkSampler,
     TTNNConv2dOp,
     ensure_weight,
@@ -372,7 +374,7 @@ class TTNNTopazDenoiser:
 
         key = (b, h0, w0)
         wide = wide_row_major_shape((b, h0, w0, 1))
-        t_host = torch.from_numpy(np.ascontiguousarray(arr)).to(torch.bfloat16)
+        t_host = float32_to_bf16_torch(arr)
         t_in = t_host.reshape(wide).contiguous() if wide is not None else t_host.reshape(b, h0, w0, 1).contiguous()
 
         if self._trace_enabled:
@@ -381,8 +383,8 @@ class TTNNTopazDenoiser:
                 tid, x_dev, out_w, _, oh, ow = entry
                 xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
                 ttnn.copy_host_to_device_tensor(xh, x_dev)
-                ttnn.execute_trace(self.device, tid, cq_id=0, blocking=True)
-                res = ttnn.to_torch(out_w).float().reshape(b, oh, ow).numpy()
+                ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
+                res = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(b, oh, ow)
                 return res[0] if squeeze else res
 
             # Warmup run (prepares conv weights & program cache) then capture trace
@@ -391,10 +393,10 @@ class TTNNTopazDenoiser:
             ttnn.copy_host_to_device_tensor(xh, x_dev)
             x0_4d = ttnn.reshape(x_dev, (b, h0, w0, 1)) if wide is not None else x_dev
             out_rm, oh, ow = self._run_graph(x0_4d, b, h0, w0)
-            out_wide = wide_row_major_shape((b, oh, ow))
+            out_wide = wide_row_major_shape((b, oh, ow, 1))
             out_w = ttnn.reshape(out_rm, out_wide) if out_wide is not None else out_rm
             ttnn.synchronize_device(self.device)
-            res = ttnn.to_torch(out_w).float().reshape(b, oh, ow).numpy()
+            res = bf16_torch_to_float32(ttnn.to_torch(out_w)).reshape(b, oh, ow)
             try:
                 tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                 x0_4d_t = ttnn.reshape(x_dev, (b, h0, w0, 1)) if wide is not None else x_dev
@@ -413,7 +415,7 @@ class TTNNTopazDenoiser:
             target_shape=(b, h0, w0, 1),
         )
         out_rm, oh, ow = self._run_graph(x0_4d, b, h0, w0)
-        res = from_device_row_major_wide(out_rm, target_shape=(b, oh, ow)).float().numpy()
+        res = bf16_torch_to_float32(from_device_row_major_wide(out_rm, target_shape=(b, oh, ow)))
         return res[0] if squeeze else res
 
 
