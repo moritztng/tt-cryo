@@ -15,17 +15,96 @@ SUPPORTED_MOVIE_EXTENSIONS: tuple[str, ...] = (".eer", ".tif", ".tiff", ".mrc", 
 
 @dataclass
 class QCCriteria:
-    """Micrograph quality-control thresholds for live filtering."""
+    """Micrograph quality-control thresholds for live filtering.
 
-    max_total_motion_a: float = 150.0
-    max_astigmatism_a: float = 1000.0
-    max_ctf_res_a: float = 8.0
-    defocus_min_a: float = 3000.0
-    defocus_max_a: float = 40000.0
-    max_ice_score: float = 1.5
+    Every min/max bound is independently optional (``None`` means unbounded),
+    avoiding accidental two-sided cutoffs when an operator sets only one bound.
+    """
+
+    max_total_motion_a: float | None = 150.0
+    min_total_motion_a: float | None = None
+    max_astigmatism_a: float | None = 1000.0
+    min_astigmatism_a: float | None = None
+    max_ctf_res_a: float | None = 8.0
+    min_ctf_res_a: float | None = None
+    defocus_min_a: float | None = 3000.0
+    defocus_max_a: float | None = 40000.0
+    max_ice_score: float | None = 1.5
+    min_ice_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def update_from_dict(self, partial: dict[str, Any]) -> QCCriteria:
+        """Apply partial threshold updates; ``None`` clears a bound without touching the opposite bound."""
+        valid_fields = {
+            "max_total_motion_a",
+            "min_total_motion_a",
+            "max_astigmatism_a",
+            "min_astigmatism_a",
+            "max_ctf_res_a",
+            "min_ctf_res_a",
+            "defocus_min_a",
+            "defocus_max_a",
+            "max_ice_score",
+            "min_ice_score",
+        }
+        for key, raw in partial.items():
+            if key not in valid_fields:
+                continue
+            if raw is None or raw == "":
+                setattr(self, key, None)
+            else:
+                setattr(self, key, float(raw))
+        return self
+
+
+def evaluate_movie_qc(movie: dict[str, Any], criteria: QCCriteria) -> tuple[bool, list[str]]:
+    """Evaluate a movie record against ``QCCriteria`` and return ``(qc_pass, reasons)``."""
+    reasons: list[str] = []
+
+    motion = movie.get("total_motion_a")
+    if motion is not None:
+        mval = float(motion)
+        if criteria.max_total_motion_a is not None and mval > criteria.max_total_motion_a:
+            reasons.append(f"motion {mval:.1f} A > {criteria.max_total_motion_a:.1f} A")
+        if criteria.min_total_motion_a is not None and mval < criteria.min_total_motion_a:
+            reasons.append(f"motion {mval:.1f} A < {criteria.min_total_motion_a:.1f} A")
+
+    astig = movie.get("astigmatism_a")
+    if astig is not None:
+        aval = float(astig)
+        if criteria.max_astigmatism_a is not None and aval > criteria.max_astigmatism_a:
+            reasons.append(f"astigmatism {aval:.0f} A > {criteria.max_astigmatism_a:.0f} A")
+        if criteria.min_astigmatism_a is not None and aval < criteria.min_astigmatism_a:
+            reasons.append(f"astigmatism {aval:.0f} A < {criteria.min_astigmatism_a:.0f} A")
+
+    ctf_res = movie.get("ctf_max_res_a")
+    if ctf_res is not None:
+        cval = float(ctf_res)
+        if criteria.max_ctf_res_a is not None and cval > criteria.max_ctf_res_a:
+            reasons.append(f"ctf_fit {cval:.2f} A > {criteria.max_ctf_res_a:.2f} A")
+        if criteria.min_ctf_res_a is not None and cval < criteria.min_ctf_res_a:
+            reasons.append(f"ctf_fit {cval:.2f} A < {criteria.min_ctf_res_a:.2f} A")
+
+    df_u = movie.get("defocus_u_a")
+    df_v = movie.get("defocus_v_a")
+    if df_u is not None and df_v is not None:
+        mean_df = 0.5 * (float(df_u) + float(df_v))
+        if criteria.defocus_min_a is not None and mean_df < criteria.defocus_min_a:
+            reasons.append(f"defocus {mean_df:.0f} A < {criteria.defocus_min_a:.0f} A")
+        if criteria.defocus_max_a is not None and mean_df > criteria.defocus_max_a:
+            reasons.append(f"defocus {mean_df:.0f} A > {criteria.defocus_max_a:.0f} A")
+
+    ice = movie.get("ice_score")
+    if ice is not None:
+        ival = float(ice)
+        if criteria.max_ice_score is not None and ival > criteria.max_ice_score:
+            reasons.append(f"ice_score {ival:.2f} > {criteria.max_ice_score:.2f}")
+        if criteria.min_ice_score is not None and ival < criteria.min_ice_score:
+            reasons.append(f"ice_score {ival:.2f} < {criteria.min_ice_score:.2f}")
+
+    return len(reasons) == 0, reasons
 
 
 @dataclass
@@ -90,7 +169,7 @@ class LiveConfig:
             self.particle_diameter_a = 120.0
         if self.pick_radius > 6:
             self.pick_radius = 6
-        if self.qc.max_ctf_res_a > 6.0:
+        if self.qc.max_ctf_res_a is None or self.qc.max_ctf_res_a > 6.0:
             self.qc.max_ctf_res_a = 6.0
 
     def to_dict(self) -> dict[str, Any]:

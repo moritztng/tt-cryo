@@ -36,6 +36,7 @@ from tt_microscopy.ax import (
     wants_json,
 )
 from tt_microscopy.pipeline.runner import STAGES, plan_pipeline, run_pipeline
+from tt_microscopy.io.star import read_star
 from tt_microscopy.preprocess.ctf import run_ctf
 from tt_microscopy.preprocess.extract import run_extract
 from tt_microscopy.preprocess.motioncorr import run_motioncorr
@@ -168,6 +169,138 @@ def _cpu_scaling_driver() -> str | None:
         return None
 
 
+def _detect_default_preset() -> str:
+    """Auto-select runtime preset from detected Blackhole chips (>=16 galaxy, 1..15 workstation, 0 cpu)."""
+    n_chips = len(scan_devices())
+    if n_chips >= 16:
+        return "galaxy"
+    if n_chips >= 1:
+        return "workstation"
+    return "cpu"
+
+
+def _is_conda_path(path_str: str) -> bool:
+    low = path_str.lower()
+    conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()
+    if conda_prefix and path_str.startswith(conda_prefix):
+        return True
+    return any(tok in low for tok in ("/conda/", "/miniconda", "/anaconda", "/mamba", "/micromamba"))
+
+
+def _linked_mpi_library(binary_path: str | Path) -> str | None:
+    """Inspect an ELF binary via ``ldd`` and return its resolved ``libmpi.so`` path if present."""
+    p = Path(binary_path)
+    if not p.is_file():
+        return None
+    try:
+        with p.open("rb") as fh:
+            if fh.read(4) != b"\x7fELF":
+                return None
+    except OSError:
+        return None
+    ldd_bin = shutil.which("ldd")
+    if not ldd_bin:
+        return None
+    try:
+        proc = subprocess.run([ldd_bin, str(p)], capture_output=True, text=True, timeout=5.0, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in proc.stdout.splitlines():
+        if "libmpi" in line and "=>" in line:
+            rhs = line.split("=>", 1)[1].strip()
+            resolved = rhs.split()[0] if rhs else ""
+            if resolved.startswith("/"):
+                return resolved
+    return None
+
+
+def _check_mpirun_mismatch(mpirun_path: str | None, relion_bin: str | None) -> dict[str, str] | None:
+    """Detect conda/mamba ``mpirun`` paired with a system-OpenMPI-linked ``relion_refine_mpi``."""
+    if not mpirun_path or not relion_bin:
+        return None
+    resolved_mpi = shutil.which(mpirun_path) or mpirun_path
+    if not _is_conda_path(resolved_mpi):
+        return None
+    libmpi = _linked_mpi_library(relion_bin)
+    if not libmpi or _is_conda_path(libmpi):
+        return None
+    return {
+        "mpirun": resolved_mpi,
+        "libmpi": libmpi,
+        "message": (
+            f"Conda/mamba mpirun ({resolved_mpi}) mismatches system OpenMPI linked by "
+            f"{relion_bin} ({libmpi}), which causes RELION MPI ranks to collapse to 1."
+        ),
+        "fix": "Pass --mpirun /usr/bin/mpirun or deactivate your conda environment.",
+    }
+
+
+def _extract_relion_input_star(relion_args: list[str]) -> str | None:
+    for idx, tok in enumerate(relion_args):
+        if tok in ("--i", "-i") and idx + 1 < len(relion_args):
+            return relion_args[idx + 1]
+        if tok.startswith("--i="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _validate_star_preflight(star_path: str | Path, stage: str) -> str | None:
+    """Validate required STAR blocks/columns before launching RELION or ClassRanker."""
+    p = Path(star_path)
+    if not p.is_file() or p.suffix.lower() != ".star":
+        return None
+    try:
+        blocks = read_star(p)
+    except Exception as exc:
+        return f"Failed to parse input STAR file '{p}': {exc}"
+    if not blocks:
+        return f"Input STAR file '{p}' contains no data blocks."
+
+    if stage in ("refine", "classify2d", "classify3d", "init-model"):
+        pblock = blocks.get("particles")
+        if pblock is None and len(blocks) == 1:
+            pblock = next(iter(blocks.values()))
+        if pblock is None:
+            return (
+                f"Input STAR '{p}' for {stage} is missing a data_particles block "
+                f"(found: {', '.join(sorted(blocks.keys()))}). "
+                "Produce particles.star with `tt-microscopy preprocess --stage extract`."
+            )
+        cols = set(pblock.columns)
+        missing = [c for c in ("_rlnImageName",) if c not in cols]
+        if missing:
+            return (
+                f"Input STAR '{p}' for {stage} is missing required column(s): {', '.join(missing)}. "
+                "Produce extracted particles with `tt-microscopy preprocess --stage extract`."
+            )
+        if "_rlnOpticsGroup" in cols and "optics" not in blocks:
+            return (
+                f"Input STAR '{p}' for {stage} references _rlnOpticsGroup but is missing the data_optics block. "
+                "Re-export with `tt-microscopy preprocess --stage extract` or `tt-microscopy live export-star`."
+            )
+        return None
+
+    if stage == "rank":
+        # Accepts either optimiser.star or model.star
+        opt_blk = blocks.get("optimiser_general")
+        if opt_blk is not None and "_rlnModelStarFile" in opt_blk.values:
+            return None
+        mblock = blocks.get("model_classes")
+        if mblock is None:
+            return (
+                f"Input STAR '{p}' for rank is missing data_model_classes (or data_optimiser_general). "
+                "Pass a Class2D optimiser.star or model.star produced by `tt-microscopy classify2d`."
+            )
+        cols = set(mblock.columns)
+        missing = [c for c in ("_rlnReferenceImage", "_rlnClassDistribution") if c not in cols]
+        if missing:
+            return (
+                f"Input STAR '{p}' for rank is missing required column(s): {', '.join(missing)}. "
+                "Produce Class2D model.star with `tt-microscopy classify2d`."
+            )
+    return None
+
+
 def _cmd_info(args: argparse.Namespace) -> int:
     payload = {
         "package": "tt-microscopy",
@@ -287,6 +420,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         clocks = [d["aiclk_mhz"] for d in tt_devs if d["aiclk_mhz"] is not None]
         clk_str = f", aiclk={min(clocks)}..{max(clocks)} MHz" if clocks else ""
         add("tt_devices", "ok", f"{len(tt_devs)} device(s) under /dev/tenstorrent{clk_str}")
+        if clocks and min(clocks) < 1200:
+            add(
+                "aiclk_guard",
+                "warn",
+                f"minimum AICLK is {min(clocks)} MHz (< 1200 MHz; idle or throttled)",
+                "Run `tt-smi -s` to check chip clocks and reset wedged cards before timed runs.",
+            )
     else:
         add(
             "tt_devices",
@@ -331,6 +471,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "not found",
             "Run `tt-microscopy build-relion --out ./relion-build` or pass --relion-bin PATH.",
         )
+
+    # Conda mpirun vs system OpenMPI mismatch check
+    mpirun_found = shutil.which("mpirun")
+    mpi_mismatch = _check_mpirun_mismatch(mpirun_found, str(relion_bin) if has_relion else None)
+    if mpi_mismatch:
+        add("mpi_consistency", "warn", mpi_mismatch["message"], mpi_mismatch["fix"])
 
     # RELION external reconstruct / Blush hook
     ext_recons = os.environ.get("RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE")
@@ -710,10 +856,28 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
     if getattr(args, "vdam", False) and "--grad" not in relion_args:
         relion_args = ["--grad", *relion_args]
 
-    env_vars = dict(REFINE_PRESETS[args.preset])
+    # Input STAR preflight validation before launching RELION
+    if not args.dry_run:
+        in_star = _extract_relion_input_star(relion_args)
+        if in_star:
+            star_err = _validate_star_preflight(in_star, stage)
+            if star_err:
+                _emit(
+                    stage,
+                    {"status": "error", "stage": stage, "error": star_err},
+                    args.json,
+                    [f"error: {star_err}"],
+                    exit_code=EXIT_USAGE,
+                    error=star_err,
+                    args=args,
+                )
+                return EXIT_USAGE
+
+    preset = args.preset or _detect_default_preset()
+    env_vars = dict(REFINE_PRESETS[preset])
     if args.backend:
         env_vars["TT_RELION_BACKEND"] = args.backend
-    if args.preset != "cpu":
+    if preset != "cpu":
         env_vars.setdefault("TT_RELION_PYTHON", os.environ.get("TT_RELION_PYTHON") or sys.executable)
     if getattr(args, "blush", False):
         env_vars["RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE"] = "tt-microscopy blush"
@@ -740,6 +904,20 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
                 args=args,
             )
             return EXIT_PREFLIGHT
+        if not args.dry_run:
+            mpi_mismatch = _check_mpirun_mismatch(str(mpirun), str(relion_bin))
+            if mpi_mismatch:
+                msg = f"{mpi_mismatch['message']} {mpi_mismatch['fix']}"
+                _emit(
+                    stage,
+                    {"status": "error", "stage": stage, "error": msg, "fix": mpi_mismatch["fix"]},
+                    args.json,
+                    [f"error: {msg}"],
+                    exit_code=EXIT_PREFLIGHT,
+                    error=msg,
+                    args=args,
+                )
+                return EXIT_PREFLIGHT
         cmd: list[str] = [mpirun, "-n", str(args.ranks)]
         for key in sorted(env_vars.keys()):
             cmd.extend(["-x", key])
@@ -748,20 +926,34 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
         cmd = [str(relion_bin)]
     cmd.extend(relion_args)
 
+    warnings: list[str] = []
+    if not args.dry_run and preset != "cpu":
+        clocks = [d["aiclk_mhz"] for d in scan_devices() if d.get("aiclk_mhz") is not None]
+        if clocks and min(clocks) < 1200:
+            warn_msg = (
+                f"Detected Blackhole AICLK {min(clocks)} MHz (< 1200 MHz). "
+                "Run `tt-smi -s` or `tt-microscopy doctor --json` before relying on timings."
+            )
+            warnings.append(warn_msg)
+            if not args.json:
+                print(f"warning: {warn_msg}", file=sys.stderr)
+
     payload: dict[str, Any] = {
         "status": "dry-run" if args.dry_run else "ok",
         "stage": stage,
-        "preset": args.preset,
+        "preset": preset,
         "ranks": args.ranks,
         "injected_cpu_flag": injected_cpu,
         "env": env_vars,
         "command": cmd,
     }
+    if warnings:
+        payload["warnings"] = warnings
     if getattr(args, "blush", False):
         payload["blush"] = True
 
     if args.dry_run:
-        lines = [f"tt-microscopy {stage} (dry-run, preset={args.preset}, ranks={args.ranks})"]
+        lines = [f"tt-microscopy {stage} (dry-run, preset={preset}, ranks={args.ranks})"]
         if injected_cpu:
             lines.append("  note: added --cpu automatically (required for src/acc/tt dispatch)")
         for k in sorted(env_vars.keys()):
@@ -838,6 +1030,14 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
         _emit(stage, payload, args.json, [f"error: {msg}"], exit_code=EXIT_PREFLIGHT, error=msg, args=args)
         return EXIT_PREFLIGHT
 
+    if stage == "rank" and in_path:
+        star_err = _validate_star_preflight(in_path, "rank")
+        if star_err:
+            payload["status"] = "error"
+            payload["error"] = star_err
+            _emit(stage, payload, args.json, [f"error: {star_err}"], exit_code=EXIT_USAGE, error=star_err, args=args)
+            return EXIT_USAGE
+
     mod = importlib.import_module(mod_name)
     runner = getattr(mod, "run_cli", None)
     if not callable(runner):
@@ -859,12 +1059,13 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     stages = [s.strip() for s in args.stages.split(",") if s.strip()] if args.stages else None
+    preset = args.preset or _detect_default_preset()
     try:
         plan = plan_pipeline(
             args.input,
             args.out,
             stages=stages,
-            preset=args.preset,
+            preset=preset,
             blush=args.blush,
             chip=args.chip,
             relion_bin=args.relion_bin,
@@ -881,7 +1082,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         **plan.to_dict(),
     }
     if args.dry_run:
-        lines = [f"tt-microscopy run (dry-run, preset={args.preset}, steps={len(plan.steps)})"]
+        lines = [f"tt-microscopy run (dry-run, preset={preset}, steps={len(plan.steps)})"]
         for step in plan.steps:
             lines.append(f"  [{step.device:9s}] {step.stage}: {' '.join(step.command)}")
         _emit("run", payload, args.json, lines, exit_code=EXIT_OK, args=args)
@@ -946,8 +1147,8 @@ def _add_relion_subparser(
     p.add_argument(
         "--preset",
         choices=sorted(REFINE_PRESETS.keys()),
-        default="workstation",
-        help="Runtime preset: galaxy (32-chip), workstation (1-4 chips), or cpu (CPU fixes only).",
+        default=None,
+        help="Runtime preset: galaxy (>=16 chips), workstation (1-15 chips), or cpu (0 chips). Auto-selected if omitted.",
     )
     p.add_argument("--backend", choices=["ttnn", "torch"], help="Override TT_RELION_BACKEND.")
     p.add_argument("--allow-single-rank", action="store_true", help="Allow --ranks < 3 for refine.")
@@ -1100,8 +1301,8 @@ def build_parser() -> AXArgumentParser:
     p_run.add_argument(
         "--preset",
         choices=sorted(REFINE_PRESETS.keys()),
-        default="workstation",
-        help="Runtime preset for RELION stages (default: workstation).",
+        default=None,
+        help="Runtime preset for RELION stages (auto-selected from detected chips if omitted).",
     )
     p_run.add_argument("--blush", action="store_true", help="Enable Blush regularization during refine.")
     p_run.add_argument("--chip", type=int, default=0, help="Tenstorrent device index for neural stages (default: 0).")
