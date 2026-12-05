@@ -334,10 +334,8 @@ class BlushUNetTTNN:
         self._use_add_skip_merge = (
             self.width < CHANNEL_ALIGN and 2 * self.width == CHANNEL_ALIGN and self.block_size >= 64
         )
-        self._trace_id: Any = None
-        self._trace_in_dev: Any = None
-        self._trace_out_dev: Any = None
-        self._trace_failed: bool = False
+        self._traces: dict[int, tuple[Any, Any, Any]] = {}
+        self._trace_failed: set[int] = set()
         try:
             device.enable_program_cache()
         except Exception:
@@ -347,6 +345,9 @@ class BlushUNetTTNN:
         self._up_mats_t: dict[int, Any] = {}
         self._up_mat32_1: Any = None
         self._up_mat32_64: Any = None
+        self._up_mat32_4096: Any = None
+        self._up_mat32_b2_2: Any = None
+        self._up_mat32_b2_128: Any = None
         spatial = self.block_size
         for _ in range(self.depth):
             spatial //= 2
@@ -374,10 +375,24 @@ class BlushUNetTTNN:
                     layout=ttnn.TILE_LAYOUT,
                     device=device,
                 )
+                m_b2_2 = ttnn.from_torch(
+                    mat.reshape(1, 1, 64, 32).repeat(1, 2, 1, 1).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                )
+                m_b2_128 = ttnn.from_torch(
+                    mat.reshape(1, 1, 64, 32).repeat(1, 128, 1, 1).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                )
                 self._up_mat32_1 = m1
                 self._up_mat32_64 = m64
                 self._up_mat32_4096 = m4096
-                self._allocations.extend([m1, m64, m4096])
+                self._up_mat32_b2_2 = m_b2_2
+                self._up_mat32_b2_128 = m_b2_128
+                self._allocations.extend([m1, m64, m4096, m_b2_2, m_b2_128])
 
         # Precompute valid-row masks for any spatial volume N_vox = s^3 not divisible by 32 (e.g. 2^3 = 8)
         self._vox_masks: dict[int, Any] = {}
@@ -742,6 +757,29 @@ class BlushUNetTTNN:
             )
             ttnn.deallocate(yh)
             return ttnn.reshape(yw, (1, 1, 64 * 64 * 64, 32))
+        if return_tile and b == 2 and s == 32 and c_pad == 32 and self._up_mat32_b2_2 is not None:
+            t0 = ttnn.to_layout(ttnn.reshape(x, (1, 2, 32, 32768)), ttnn.TILE_LAYOUT, memory_config=l1)
+            yd = ttnn.matmul(self._up_mat32_b2_2, t0, memory_config=l1, compute_kernel_config=self.ckc)
+            ttnn.deallocate(t0)
+            yh = ttnn.matmul(
+                self._up_mat32_b2_128,
+                ttnn.reshape(yd, (1, 128, 32, 1024)),
+                memory_config=l1,
+                compute_kernel_config=self.ckc,
+            )
+            ttnn.deallocate(yd)
+            yh_t = ttnn.transpose(ttnn.reshape(yh, (2, 4096, 32, 32)), 2, 3, memory_config=l1)
+            ttnn.deallocate(yh)
+            yw_t = ttnn.matmul(
+                ttnn.reshape(yh_t, (1, 1, 2 * 4096 * 32, 32)),
+                mat_t,
+                memory_config=l1,
+                compute_kernel_config=self.ckc,
+            )
+            ttnn.deallocate(yh_t)
+            yw = ttnn.transpose(ttnn.reshape(yw_t, (2, 4096, 32, 64)), 2, 3, memory_config=l1)
+            ttnn.deallocate(yw_t)
+            return ttnn.reshape(yw, (2, 1, 64 * 64 * 64, 32))
 
         # Axis W: (B, D, H, W, C) -> (B, D, H, C, W)
         p1 = ttnn.permute(x, (0, 1, 2, 4, 3), memory_config=l1)
@@ -781,12 +819,11 @@ class BlushUNetTTNN:
             return out_t
         return out
 
-    def _forward_device(self, x_raw: Any, dealloc_input: bool = False) -> Any:
-        """Execute the full 3D U-Net on device from `(1, s, 2, s*s)` ROW_MAJOR input to `(1, s, 2, s*s)` output."""
+    def _forward_device(self, x_raw: Any, b: int = 1, dealloc_input: bool = False) -> Any:
+        """Execute the full 3D U-Net on device from `(b, s, 2, s*s)` ROW_MAJOR input to `(b, s, 2, s*s)` output."""
         ttnn = self.ttnn
         l1 = ttnn.L1_MEMORY_CONFIG
         dram = ttnn.DRAM_MEMORY_CONFIG
-        b = 1
         s = self.block_size
 
         x_pad = ttnn.pad(x_raw, [(0, 0), (0, 0), (0, CHANNEL_ALIGN - 2), (0, 0)], 0.0, memory_config=l1)
@@ -798,7 +835,7 @@ class BlushUNetTTNN:
         ttnn.deallocate(x_tile)
         x_rm = ttnn.to_layout(x_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
         ttnn.deallocate(x_t)
-        x_tt = ttnn.reshape(x_rm, (1, s, s, s, CHANNEL_ALIGN))
+        x_tt = ttnn.reshape(x_rm, (b, s, s, s, CHANNEL_ALIGN))
 
         if self._use_add_skip_merge:
             h, skip0_tile = self._run_double_conv(x_tt, self.inc, b, dealloc_in=True, return_both=True)
@@ -873,67 +910,64 @@ class BlushUNetTTNN:
             compute_kernel_config=self.ckc,
         )
         ttnn.deallocate(h_2d)
-        y_4d = ttnn.reshape(y_2d, (1, s, s * s, CHANNEL_ALIGN))
+        y_4d = ttnn.reshape(y_2d, (b, s, s * s, CHANNEL_ALIGN))
         y_t = ttnn.transpose(y_4d, 2, 3, memory_config=l1)
         ttnn.deallocate(y_2d)
         y_rm = ttnn.to_layout(y_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
         ttnn.deallocate(y_t)
-        y_2ch = ttnn.slice(y_rm, [0, 0, 0, 0], [1, s, 2, s * s], memory_config=dram)
+        y_2ch = ttnn.slice(y_rm, [0, 0, 0, 0], [b, s, 2, s * s], memory_config=dram)
         ttnn.deallocate(y_rm)
         return y_2ch
 
     def _prepare_block_host(
         self, grid: torch.Tensor, local_std: torch.Tensor
     ) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
+        b = int(grid.shape[0])
         s = self.block_size
         std = torch.std(grid, (-1, -2, -3), keepdim=True)
         mean = torch.mean(grid, (-1, -2, -3), keepdim=True)
         grid_standard = (grid - mean) / (std + 1e-12)
         inp = (
-            torch.stack([grid_standard[0].reshape(s, s * s), local_std[0].reshape(s, s * s)], dim=1)
-            .unsqueeze(0)
+            torch.stack([grid_standard.reshape(b, s, s * s), local_std.reshape(b, s, s * s)], dim=2)
             .to(torch.bfloat16)
             .contiguous()
         )
         return inp, grid_standard, mean, std
 
-    def _ensure_trace(self, inp_torch: torch.Tensor) -> bool:
-        if self._trace_id is not None:
+    def _ensure_trace(self, inp_torch: torch.Tensor, b: int = 1) -> bool:
+        if b in self._traces:
             return True
-        if self._trace_failed:
+        if b in self._trace_failed:
             return False
         ttnn = self.ttnn
         try:
             inp_host = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
             in_dev = ttnn.allocate_tensor_on_device(inp_host.spec, self.device)
             ttnn.copy_host_to_device_tensor(inp_host, in_dev)
-            # Warmup pass (populates program cache before trace capture)
-            y_warm = self._forward_device(in_dev, dealloc_input=False)
+            y_warm = self._forward_device(in_dev, b=b, dealloc_input=False)
             ttnn.deallocate(y_warm)
             ttnn.synchronize_device(self.device)
-            # Capture trace
             tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-            y_out = self._forward_device(in_dev, dealloc_input=False)
+            y_out = self._forward_device(in_dev, b=b, dealloc_input=False)
             ttnn.end_trace_capture(self.device, tid, cq_id=0)
             ttnn.synchronize_device(self.device)
-            self._trace_id = tid
-            self._trace_in_dev = in_dev
-            self._trace_out_dev = y_out
+            self._traces[b] = (tid, in_dev, y_out)
             return True
         except Exception:
-            self._trace_failed = True
+            self._trace_failed.add(b)
             return False
 
-    def submit_block_async(self, inp_torch: torch.Tensor) -> Any:
-        """Upload prepared `(1, s, 2, s*s)` bf16 block and launch trace asynchronously if available."""
+    def submit_block_async(self, inp_torch: torch.Tensor, b: int = 1) -> Any:
+        """Upload prepared `(b, s, 2, s*s)` bf16 batch and launch trace asynchronously if available."""
         ttnn = self.ttnn
-        if self._ensure_trace(inp_torch):
+        if self._ensure_trace(inp_torch, b=b):
+            tid, in_dev, _ = self._traces[b]
             inp_host = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-            ttnn.copy_host_to_device_tensor(inp_host, self._trace_in_dev)
-            ttnn.execute_trace(self.device, self._trace_id, cq_id=0, blocking=False)
+            ttnn.copy_host_to_device_tensor(inp_host, in_dev)
+            ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
             return None
         x_raw = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
-        return self._forward_device(x_raw, dealloc_input=True)
+        return self._forward_device(x_raw, b=b, dealloc_input=True)
 
     def read_block_output(
         self,
@@ -941,13 +975,15 @@ class BlushUNetTTNN:
         grid_standard: torch.Tensor,
         mean: torch.Tensor,
         std: torch.Tensor,
+        b: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ttnn = self.ttnn
         s = self.block_size
         if pending_out is None:
-            y_host = ttnn.to_torch(self._trace_out_dev).float().reshape(1, s, 2, s, s)
+            _, _, out_dev = self._traces[b]
+            y_host = ttnn.to_torch(out_dev).float().reshape(b, s, 2, s, s)
         else:
-            y_host = ttnn.to_torch(pending_out).float().reshape(1, s, 2, s, s)
+            y_host = ttnn.to_torch(pending_out).float().reshape(b, s, 2, s, s)
             ttnn.deallocate(pending_out)
         delta = y_host[:, :, 0, :, :]
         mask_logit = y_host[:, :, 1, :, :]
@@ -959,42 +995,43 @@ class BlushUNetTTNN:
         if grid.ndim == 3:
             grid = grid.unsqueeze(0)
             local_std = local_std.unsqueeze(0)
-        if grid.shape[0] != 1:
-            outs, masks = [], []
-            for i in range(grid.shape[0]):
-                o, m = self.forward_block(grid[i : i + 1], local_std[i : i + 1])
-                outs.append(o)
-                masks.append(m)
-            return torch.cat(outs, dim=0), torch.cat(masks, dim=0)
-
         if tuple(grid.shape[1:]) != (self.block_size, self.block_size, self.block_size):
             raise ValueError(
                 f"BlushUNetTTNN expects block shape ({self.block_size}, {self.block_size}, {self.block_size}), "
                 f"got {tuple(grid.shape[1:])}"
             )
 
-        inp, grid_standard, mean, std = self._prepare_block_host(grid, local_std)
-        pending = self.submit_block_async(inp)
-        return self.read_block_output(pending, grid_standard, mean, std)
+        b_total = int(grid.shape[0])
+        if b_total in (1, 2):
+            inp, grid_standard, mean, std = self._prepare_block_host(grid, local_std)
+            pending = self.submit_block_async(inp, b=b_total)
+            return self.read_block_output(pending, grid_standard, mean, std, b=b_total)
+
+        outs, masks = [], []
+        i = 0
+        while i < b_total:
+            step = 2 if (i + 2 <= b_total) else 1
+            o, m = self.forward_block(grid[i : i + step], local_std[i : i + step])
+            outs.append(o)
+            masks.append(m)
+            i += step
+        return torch.cat(outs, dim=0), torch.cat(masks, dim=0)
 
     def __call__(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self.forward_block(grid, local_std)
 
     def close(self) -> None:
-        if self._trace_id is not None:
+        for tid, in_dev, out_dev in list(self._traces.values()):
             try:
-                self.ttnn.release_trace(self.device, self._trace_id)
+                self.ttnn.release_trace(self.device, tid)
             except Exception:
                 pass
-            self._trace_id = None
-        for attr in ("_trace_in_dev", "_trace_out_dev"):
-            t = getattr(self, attr, None)
-            if t is not None:
+            for t in (in_dev, out_dev):
                 try:
                     self.ttnn.deallocate(t)
                 except Exception:
                     pass
-                setattr(self, attr, None)
+        self._traces.clear()
         for t in self._allocations:
             try:
                 self.ttnn.deallocate(t)
@@ -1429,45 +1466,63 @@ class BlushDenoiser:
                 mask_grid[z : z + bs, y : y + bs, x : x + bs] += mask_blk * weight_block
                 count_grid[z : z + bs, y : y + bs, x : x + bs] += weight_block
         elif active_coords:
-            # Overlap host block prep and overlap-add with async Blackhole trace execution
-            z0, y0, x0 = active_coords[0]
-            g0 = vol_norm[z0 : z0 + bs, y0 : y0 + bs, x0 : x0 + bs].unsqueeze(0)
-            s0 = in_std[z0 : z0 + bs, y0 : y0 + bs, x0 : x0 + bs].unsqueeze(0)
-            next_prep = self._model._prepare_block_host(g0, s0)
-            prev_post: tuple[tuple[int, int, int], torch.Tensor, torch.Tensor] | None = None
+            # Batch blocks in pairs (B=2) when >=2 blocks so one trace amortizes s<=32 latency
+            # and overlaps host prep + overlap-add with async Blackhole trace execution.
+            batch_sz = 2 if len(active_coords) >= 2 else 1
+            batches: list[list[tuple[int, int, int]]] = []
+            for idx_c in range(0, len(active_coords), batch_sz):
+                batches.append(active_coords[idx_c : idx_c + batch_sz])
+
+            def _prep_batch(chunk: list[tuple[int, int, int]]) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
+                if len(chunk) == batch_sz:
+                    g_b = torch.stack(
+                        [vol_norm[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
+                    )
+                    s_b = torch.stack(
+                        [in_std[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
+                    )
+                else:
+                    z, y, x = chunk[0]
+                    g0 = vol_norm[z : z + bs, y : y + bs, x : x + bs]
+                    s0 = in_std[z : z + bs, y : y + bs, x : x + bs]
+                    g_b = torch.stack([g0, g0], dim=0)
+                    s_b = torch.stack([s0, s0], dim=0)
+                return self._model._prepare_block_host(g_b, s_b)
+
+            next_prep = _prep_batch(batches[0])
+            prev_post: tuple[list[tuple[int, int, int]], torch.Tensor, torch.Tensor] | None = None
 
             t_m0 = time.perf_counter()
-            for idx_b, coord in enumerate(active_coords):
+            for idx_b, chunk in enumerate(batches):
                 inp_b, gs_b, mean_b, std_b = next_prep
-                pending = self._model.submit_block_async(inp_b)
-                if sample_aiclk and (idx_b % 4 == 0 or idx_b == len(active_coords) - 1):
+                pending = self._model.submit_block_async(inp_b, b=batch_sz)
+                if sample_aiclk and (idx_b % 2 == 0 or idx_b == len(batches) - 1):
                     try:
                         aiclk_samples.append(aiclk(self.chip))
                     except OSError:
                         pass
-                # While device computes block idx_b, overlap-add block idx_b-1 and prep block idx_b+1
+                # While device computes batch idx_b, overlap-add batch idx_b-1 and prep batch idx_b+1
                 if prev_post is not None:
-                    pz, py, px = prev_post[0]
-                    mask_p = torch.sigmoid(prev_post[2][0])
-                    infer_grid[pz : pz + bs, py : py + bs, px : px + bs] += prev_post[1][0] * weight_block
-                    mask_grid[pz : pz + bs, py : py + bs, px : px + bs] += mask_p * weight_block
-                    count_grid[pz : pz + bs, py : py + bs, px : px + bs] += weight_block
+                    prev_chunk, prev_out, prev_logit = prev_post
+                    for k, (pz, py, px) in enumerate(prev_chunk):
+                        mask_blk = torch.sigmoid(prev_logit[k])
+                        infer_grid[pz : pz + bs, py : py + bs, px : px + bs] += prev_out[k] * weight_block
+                        mask_grid[pz : pz + bs, py : py + bs, px : px + bs] += mask_blk * weight_block
+                        count_grid[pz : pz + bs, py : py + bs, px : px + bs] += weight_block
                     prev_post = None
-                if idx_b + 1 < len(active_coords):
-                    nz, ny, nx = active_coords[idx_b + 1]
-                    gn = vol_norm[nz : nz + bs, ny : ny + bs, nx : nx + bs].unsqueeze(0)
-                    sn = in_std[nz : nz + bs, ny : ny + bs, nx : nx + bs].unsqueeze(0)
-                    next_prep = self._model._prepare_block_host(gn, sn)
-                out_blk, logit_blk = self._model.read_block_output(pending, gs_b, mean_b, std_b)
-                prev_post = (coord, out_blk, logit_blk)
+                if idx_b + 1 < len(batches):
+                    next_prep = _prep_batch(batches[idx_b + 1])
+                out_blk, logit_blk = self._model.read_block_output(pending, gs_b, mean_b, std_b, b=batch_sz)
+                prev_post = (chunk, out_blk, logit_blk)
             t_model = time.perf_counter() - t_m0
 
             if prev_post is not None:
-                pz, py, px = prev_post[0]
-                mask_p = torch.sigmoid(prev_post[2][0])
-                infer_grid[pz : pz + bs, py : py + bs, px : px + bs] += prev_post[1][0] * weight_block
-                mask_grid[pz : pz + bs, py : py + bs, px : px + bs] += mask_p * weight_block
-                count_grid[pz : pz + bs, py : py + bs, px : px + bs] += weight_block
+                prev_chunk, prev_out, prev_logit = prev_post
+                for k, (pz, py, px) in enumerate(prev_chunk):
+                    mask_blk = torch.sigmoid(prev_logit[k])
+                    infer_grid[pz : pz + bs, py : py + bs, px : px + bs] += prev_out[k] * weight_block
+                    mask_grid[pz : pz + bs, py : py + bs, px : px + bs] += mask_blk * weight_block
+                    count_grid[pz : pz + bs, py : py + bs, px : px + bs] += weight_block
 
         nonzero = count_grid > 0
         infer_grid[nonzero] /= count_grid[nonzero]
