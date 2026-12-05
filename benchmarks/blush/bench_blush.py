@@ -53,6 +53,7 @@ def main() -> int:
     parser.add_argument("--chip", type=int, default=0, help="Tenstorrent card index.")
     parser.add_argument("--cpu-threads", type=int, default=None, help="Optional torch.set_num_threads for CPU baseline.")
     parser.add_argument("--skip-cpu-above", type=int, default=256, help="Skip full CPU pass above this box size (use per-block extrapolation if needed).")
+    parser.add_argument("--unfused-norm", action="store_true", help="Disable fused group_norm InstanceNorm3d path for A/B timing.")
     parser.add_argument("--out", type=str, default=None, help="Write JSON results to this path.")
     args = parser.parse_args()
 
@@ -70,7 +71,13 @@ def main() -> int:
 
     with (
         BlushDenoiser(backend="torch", model_name="v1.0", strides=args.strides, torch_device="cpu") as pt_den,
-        BlushDenoiser(backend="ttnn", model_name="v1.0", chip=args.chip, strides=args.strides) as tt_den,
+        BlushDenoiser(
+            backend="ttnn",
+            model_name="v1.0",
+            chip=args.chip,
+            strides=args.strides,
+            fused_norm=not args.unfused_norm,
+        ) as tt_den,
     ):
         # Warm up Blackhole kernels on a single 64^3 block before timing
         warm = np.zeros((64, 64, 64), dtype=np.float32)

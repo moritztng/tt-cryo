@@ -269,6 +269,58 @@ def _conv3d_block_dims(c_in_pad: int, c_out_pad: int, d: int, h: int, w: int) ->
     return t_blk, h_blk, w_blk, c_in_blk, c_out_blk
 
 
+def _group_norm_virtual_cols(grid_x: int, num_channels: int, num_groups: int) -> int:
+    """Mirror ttnn's compute_num_virtual_cols for DRAM group_norm."""
+    nvc = min(int(grid_x), int(num_groups))
+    while nvc > 0 and (
+        num_channels % nvc != 0
+        or (num_channels // nvc) % CHANNEL_ALIGN != 0
+        or num_groups % nvc != 0
+    ):
+        nvc -= 1
+    return nvc
+
+
+def _group_norm_dram_grid(
+    max_x: int,
+    max_y: int,
+    num_channels: int,
+    num_groups: int,
+    input_nhw: int,
+) -> tuple[int, int] | None:
+    """Return the largest valid DRAM group_norm (gx, gy) grid, or None if unsupported."""
+    if input_nhw <= 0 or input_nhw % CHANNEL_ALIGN != 0:
+        return None
+    if num_channels <= 0 or num_channels % CHANNEL_ALIGN != 0 or num_channels % num_groups != 0:
+        return None
+    ht = input_nhw // CHANNEL_ALIGN
+    for gx in range(int(max_x), 0, -1):
+        nvc = _group_norm_virtual_cols(gx, num_channels, num_groups)
+        if nvc == 0:
+            continue
+        rows_per_y = gx // nvc
+        if rows_per_y == 0:
+            continue
+        max_gy = min(ht // rows_per_y, int(max_y))
+        for gy in range(max_gy, 0, -1):
+            if ht % (rows_per_y * gy) == 0:
+                return gx, gy
+    return None
+
+
+def _group_norm_num_out_blocks(per_core_mt: int, max_block_tiles: int = 64) -> int:
+    """Pick the smallest L1-safe num_out_blocks dividing per_core_mt."""
+    mt = max(1, int(per_core_mt))
+    cap = max(1, int(max_block_tiles))
+    if mt <= cap:
+        return 1
+    min_blocks = (mt + cap - 1) // cap
+    for b in range(min_blocks, mt + 1):
+        if mt % b == 0:
+            return b
+    return min(mt, min_blocks)
+
+
 @dataclass
 class _TTConvNormAct:
     in_ch: int
@@ -284,6 +336,11 @@ class _TTConvNormAct:
     bias: Any
     gamma: Any
     beta: Any
+    gn_gamma: Any = None
+    gn_beta: Any = None
+    gn_mask: Any = None
+    gn_grid: Any = None
+    gn_num_out_blocks: int = 1
 
 
 class BlushUNetTTNN:
@@ -297,6 +354,7 @@ class BlushUNetTTNN:
         voxel_size: float = BLUSH_VOXEL_SIZE,
         depth: int = BLUSH_DEPTH,
         width: int = BLUSH_WIDTH,
+        fused_norm: bool = True,
     ) -> None:
         import ttnn
 
@@ -306,6 +364,7 @@ class BlushUNetTTNN:
         self.voxel_size = float(voxel_size)
         self.depth = int(depth)
         self.width = int(width)
+        self.fused_norm = bool(fused_norm)
         self.grid = device.compute_with_storage_grid_size()
         self.ckc = ttnn.init_device_compute_kernel_config(
             device.arch(),
@@ -315,6 +374,7 @@ class BlushUNetTTNN:
         )
 
         self._allocations: list[Any] = []
+        self._gn_masks: dict[tuple[int, int], Any] = {}
 
         # Precompute transposed 1D trilinear align_corners=True matrices (L, 2*L) for right-broadcast matmul
         self._up_mats_t: dict[int, Any] = {}
@@ -401,19 +461,67 @@ class BlushUNetTTNN:
             layout=ttnn.TILE_LAYOUT,
             device=self.device,
         )
-        g_tt = ttnn.from_torch(
-            g.reshape(1, 1, 1, out_pad).contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
+        self._allocations.extend([w_tt, b_tt])
+
+        nvox = spatial * spatial * spatial
+        gn_dims = (
+            _group_norm_dram_grid(self.grid.x, self.grid.y, out_pad, out_pad, nvox)
+            if self.fused_norm
+            else None
         )
-        beta_tt = ttnn.from_torch(
-            beta.reshape(1, 1, 1, out_pad).contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-        )
-        self._allocations.extend([w_tt, b_tt, g_tt, beta_tt])
+        g_tt: Any = None
+        beta_tt: Any = None
+        gn_gamma: Any = None
+        gn_beta: Any = None
+        gn_mask: Any = None
+        gn_grid: Any = None
+        gn_num_out_blocks = 1
+
+        if gn_dims is not None:
+            gx, gy = gn_dims
+            gn_grid = ttnn.CoreGrid(y=gy, x=gx)
+            nvc = _group_norm_virtual_cols(gx, out_pad, out_pad)
+            per_core_mt = (nvox // CHANNEL_ALIGN) // ((gx // nvc) * gy)
+            gn_num_out_blocks = _group_norm_num_out_blocks(per_core_mt)
+            g_rm = ttnn.create_group_norm_weight_bias_rm(g, out_pad, nvc)
+            beta_rm = ttnn.create_group_norm_weight_bias_rm(beta, out_pad, nvc)
+            gn_gamma = ttnn.from_torch(
+                g_rm.contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device,
+            )
+            gn_beta = ttnn.from_torch(
+                beta_rm.contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device,
+            )
+            self._allocations.extend([gn_gamma, gn_beta])
+            mask_key = (out_pad, nvc)
+            gn_mask = self._gn_masks.get(mask_key)
+            if gn_mask is None:
+                gn_mask = ttnn.to_device(
+                    ttnn.create_group_norm_input_mask(out_pad, out_pad, nvc, ttnn.bfloat16),
+                    self.device,
+                )
+                self._gn_masks[mask_key] = gn_mask
+                self._allocations.append(gn_mask)
+        else:
+            g_tt = ttnn.from_torch(
+                g.reshape(1, 1, 1, out_pad).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+            )
+            beta_tt = ttnn.from_torch(
+                beta.reshape(1, 1, 1, out_pad).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+            )
+            self._allocations.extend([g_tt, beta_tt])
+
         return _TTConvNormAct(
             in_ch=in_ch,
             out_ch=out_ch,
@@ -428,6 +536,11 @@ class BlushUNetTTNN:
             bias=b_tt,
             gamma=g_tt,
             beta=beta_tt,
+            gn_gamma=gn_gamma,
+            gn_beta=gn_beta,
+            gn_mask=gn_mask,
+            gn_grid=gn_grid,
+            gn_num_out_blocks=gn_num_out_blocks,
         )
 
     def _load_double_conv(
@@ -469,9 +582,28 @@ class BlushUNetTTNN:
             compute_kernel_config=self.ckc,
         )
 
-        # InstanceNorm3d(affine=True, eps=1e-5) + SiLU in TILE_LAYOUT
+        # InstanceNorm3d(affine=True, eps=1e-5) + SiLU
         nvox = s * s * s
         y_2d = ttnn.reshape(y, (1, 1, nvox, layer.out_pad))
+        if layer.gn_grid is not None:
+            normed = ttnn.group_norm(
+                y_2d,
+                num_groups=layer.out_pad,
+                epsilon=1e-5,
+                input_mask=layer.gn_mask,
+                weight=layer.gn_gamma,
+                bias=layer.gn_beta,
+                core_grid=layer.gn_grid,
+                inplace=False,
+                output_layout=ttnn.ROW_MAJOR_LAYOUT,
+                num_out_blocks=layer.gn_num_out_blocks,
+                compute_kernel_config=self.ckc,
+            )
+            ttnn.deallocate(y)
+            act = ttnn.silu(normed)
+            ttnn.deallocate(normed)
+            return ttnn.reshape(act, (1, s, s, s, layer.out_pad))
+
         y_tile = ttnn.to_layout(y_2d, ttnn.TILE_LAYOUT)
         ttnn.deallocate(y)
 
@@ -710,6 +842,7 @@ class BlushUNetTTNN:
             except Exception:
                 pass
         self._allocations.clear()
+        self._gn_masks.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -988,6 +1121,7 @@ class BlushDenoiser:
         device: Any = None,
         torch_device: str = "cpu",
         state_dict: dict[str, torch.Tensor] | None = None,
+        fused_norm: bool = True,
         verbose: bool = False,
     ) -> None:
         if backend not in ("ttnn", "torch"):
@@ -1027,6 +1161,7 @@ class BlushDenoiser:
                 device=self.device,
                 block_size=self.block_size,
                 voxel_size=self.voxel_size,
+                fused_norm=fused_norm,
             )
 
     def close(self) -> None:
