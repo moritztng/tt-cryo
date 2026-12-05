@@ -46,7 +46,7 @@ Measured on EMPIAR-11807 / EMD-17754 (88 kDa Human CAK-CT7030 kinase, `strides=3
 | EMPIAR-11807 88 kDa native (`182^3`) | 81 | 8.21 s | Reference | 0.999934 / 0.999940 | 0.9996 | 1337 to 1350 MHz |
 | EMPIAR-11807 low-SNR stress (1.5x noise) | 81 | Recovers 8.33 A -> **3.007 A** | **3.007 A** (PyTorch fp32) | 0.999843 / 0.999848 | 0.9998 | 1300 to 1350 MHz |
 
-Actual 3D conv compute is ~16 ms/block; the remaining ~99 ms/block is unfused `InstanceNorm3d` and layout conversion overhead.
+The table above reflects the initial port (~115 ms/block). Subsequent `InstanceNorm3d` parallelization, two-pass `ttnn.max_pool2d`, 2D-flattened trilinear upsampling, and wide-row H2D/D2H transfers cut per-block latency in interleaved A/B on a single Blackhole Galaxy chip (AICLK 1343 to 1350 MHz, median 1350 MHz) to **37.44 ms/block** (**3.03x** faster than 113.56 ms/block, PCC 0.999935 vs PyTorch fp32). See `docs/blush.md`.
 
 ## 4. Picking, Denoising, and 2D Class Ranking (Single Blackhole Card)
 

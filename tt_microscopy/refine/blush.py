@@ -315,6 +315,7 @@ class BlushUNetTTNN:
         )
 
         self._allocations: list[Any] = []
+        self._use_max_pool2d = True
 
         # Precompute transposed 1D trilinear align_corners=True matrices (L, 2*L) for right-broadcast matmul
         self._up_mats_t: dict[int, Any] = {}
@@ -441,10 +442,10 @@ class BlushUNetTTNN:
             self._load_conv_norm_act(state_dict, prefix, 2, spatial),
         )
 
-    def _parallel_mean(self, x_tile: Any, nvox: int, out_pad: int) -> Any:
+    def _parallel_mean(self, x_tile: Any, b: int, nvox: int, out_pad: int) -> Any:
         """Two-stage spatial mean that fans large H reductions across Tensix cores.
 
-        Reducing `(1, 1, 262144, 32)` along `dim=2` runs on a single core column (1 tile wide).
+        Reducing `(B, 1, 262144, 32)` along `dim=2` runs on one core column per batch item.
         Splitting `nvox` across `dim=1` fans the inner reduction across up to 128 cores, cutting
         s=64 InstanceNorm3d mean latency by ~22x with identical numerical parity.
         """
@@ -458,13 +459,13 @@ class BlushUNetTTNN:
         )
         if chunks == 1:
             return ttnn.mean(x_tile, dim=2, keepdim=True, compute_kernel_config=self.ckc)
-        x_split = ttnn.reshape(x_tile, (1, chunks, nvox // chunks, out_pad))
+        x_split = ttnn.reshape(x_tile, (b, chunks, nvox // chunks, out_pad))
         m1 = ttnn.mean(x_split, dim=2, keepdim=True, compute_kernel_config=self.ckc)
         m2 = ttnn.mean(m1, dim=1, keepdim=True, compute_kernel_config=self.ckc)
         ttnn.deallocate(m1)
         return m2
 
-    def _run_conv_norm_act(self, x: Any, layer: _TTConvNormAct) -> Any:
+    def _run_conv_norm_act(self, x: Any, layer: _TTConvNormAct, b: int) -> Any:
         ttnn = self.ttnn
         s = layer.spatial
         cfg = ttnn.Conv3dConfig(
@@ -494,17 +495,17 @@ class BlushUNetTTNN:
 
         # InstanceNorm3d(affine=True, eps=1e-5) + SiLU in TILE_LAYOUT
         nvox = s * s * s
-        y_2d = ttnn.reshape(y, (1, 1, nvox, layer.out_pad))
+        y_2d = ttnn.reshape(y, (b, 1, nvox, layer.out_pad))
         y_tile = ttnn.to_layout(y_2d, ttnn.TILE_LAYOUT)
         ttnn.deallocate(y)
 
         if nvox % 32 == 0:
-            mean = self._parallel_mean(y_tile, nvox, layer.out_pad)
+            mean = self._parallel_mean(y_tile, b, nvox, layer.out_pad)
             xc = ttnn.subtract(y_tile, mean)
             ttnn.deallocate(y_tile)
             ttnn.deallocate(mean)
             xc2 = ttnn.square(xc)
-            var = self._parallel_mean(xc2, nvox, layer.out_pad)
+            var = self._parallel_mean(xc2, b, nvox, layer.out_pad)
             ttnn.deallocate(xc2)
         else:
             # Explicit masked reduction avoids reading physical TILE_LAYOUT padding rows
@@ -528,11 +529,12 @@ class BlushUNetTTNN:
         ttnn.deallocate(var)
         inv_std = ttnn.rsqrt(var_eps)
         ttnn.deallocate(var_eps)
-        normed = ttnn.multiply(xc, inv_std)
-        ttnn.deallocate(xc)
+        # Combine channel-wise inv_std and gamma (1 tile) before scaling the full volume
+        scale = ttnn.multiply(inv_std, layer.gamma)
         ttnn.deallocate(inv_std)
-        scaled = ttnn.multiply(normed, layer.gamma)
-        ttnn.deallocate(normed)
+        scaled = ttnn.multiply(xc, scale)
+        ttnn.deallocate(xc)
+        ttnn.deallocate(scale)
         shifted = ttnn.add(scaled, layer.beta)
         ttnn.deallocate(scaled)
         act = ttnn.silu(shifted)
@@ -540,100 +542,139 @@ class BlushUNetTTNN:
 
         act_rm = ttnn.to_layout(act, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(act)
-        out = ttnn.reshape(act_rm, (1, s, s, s, layer.out_pad))
+        out = ttnn.reshape(act_rm, (b, s, s, s, layer.out_pad))
         return out
 
-    def _run_double_conv(self, x: Any, block: tuple[_TTConvNormAct, _TTConvNormAct], dealloc_in: bool = False) -> Any:
-        h = self._run_conv_norm_act(x, block[0])
+    def _run_double_conv(
+        self,
+        x: Any,
+        block: tuple[_TTConvNormAct, _TTConvNormAct],
+        b: int,
+        dealloc_in: bool = False,
+    ) -> Any:
+        h = self._run_conv_norm_act(x, block[0], b)
         if dealloc_in:
             self.ttnn.deallocate(x)
-        out = self._run_conv_norm_act(h, block[1])
+        out = self._run_conv_norm_act(h, block[1], b)
         self.ttnn.deallocate(h)
         return out
 
-    def _max_pool3d_2(self, x: Any, s: int, c_pad: int) -> Any:
+    def _max_pool3d_2_slice(self, x: Any, b: int, s: int, c_pad: int) -> Any:
+        """Fallback MaxPool3d(2) via slice+maximum when device has l1_small_size=0."""
         ttnn = self.ttnn
         hs = s // 2
 
-        # Pool along W
-        xw = ttnn.reshape(x, (1, s * s * hs, 2, c_pad))
-        w0 = ttnn.slice(xw, [0, 0, 0, 0], [1, s * s * hs, 1, c_pad])
-        w1 = ttnn.slice(xw, [0, 0, 1, 0], [1, s * s * hs, 2, c_pad])
+        xw = ttnn.reshape(x, (1, b * s * s * hs, 2, c_pad))
+        w0 = ttnn.slice(xw, [0, 0, 0, 0], [1, b * s * s * hs, 1, c_pad])
+        w1 = ttnn.slice(xw, [0, 0, 1, 0], [1, b * s * s * hs, 2, c_pad])
         mw = ttnn.maximum(w0, w1)
         ttnn.deallocate(w0)
         ttnn.deallocate(w1)
 
-        # Pool along H
-        xh = ttnn.reshape(mw, (1, s * hs, 2, hs * c_pad))
-        h0 = ttnn.slice(xh, [0, 0, 0, 0], [1, s * hs, 1, hs * c_pad])
-        h1 = ttnn.slice(xh, [0, 0, 1, 0], [1, s * hs, 2, hs * c_pad])
+        xh = ttnn.reshape(mw, (1, b * s * hs, 2, hs * c_pad))
+        h0 = ttnn.slice(xh, [0, 0, 0, 0], [1, b * s * hs, 1, hs * c_pad])
+        h1 = ttnn.slice(xh, [0, 0, 1, 0], [1, b * s * hs, 2, hs * c_pad])
         ttnn.deallocate(mw)
         mh = ttnn.maximum(h0, h1)
         ttnn.deallocate(h0)
         ttnn.deallocate(h1)
 
-        # Pool along D
-        xd = ttnn.reshape(mh, (1, hs, 2, hs * hs * c_pad))
-        d0 = ttnn.slice(xd, [0, 0, 0, 0], [1, hs, 1, hs * hs * c_pad])
-        d1 = ttnn.slice(xd, [0, 0, 1, 0], [1, hs, 2, hs * hs * c_pad])
+        xd = ttnn.reshape(mh, (1, b * hs, 2, hs * hs * c_pad))
+        d0 = ttnn.slice(xd, [0, 0, 0, 0], [1, b * hs, 1, hs * hs * c_pad])
+        d1 = ttnn.slice(xd, [0, 0, 1, 0], [1, b * hs, 2, hs * hs * c_pad])
         ttnn.deallocate(mh)
         md = ttnn.maximum(d0, d1)
         ttnn.deallocate(d0)
         ttnn.deallocate(d1)
 
-        return ttnn.reshape(md, (1, hs, hs, hs, c_pad))
+        return ttnn.reshape(md, (b, hs, hs, hs, c_pad))
 
-    def _trilinear_upsample_2(self, x: Any, s: int, c_pad: int) -> Any:
+    def _max_pool3d_2(self, x: Any, b: int, s: int, c_pad: int) -> Any:
+        """Exact MaxPool3d(2) via two native ttnn.max_pool2d passes (H,W then D)."""
+        ttnn = self.ttnn
+        hs = s // 2
+        if self._use_max_pool2d:
+            try:
+                flat = ttnn.reshape(x, (1, 1, b * s * s * s, c_pad))
+                hw = ttnn.max_pool2d(
+                    input_tensor=flat,
+                    batch_size=b * s,
+                    input_h=s,
+                    input_w=s,
+                    channels=c_pad,
+                    kernel_size=[2, 2],
+                    stride=[2, 2],
+                    padding=[0, 0],
+                    dilation=[1, 1],
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                d = ttnn.max_pool2d(
+                    input_tensor=hw,
+                    batch_size=b,
+                    input_h=s,
+                    input_w=hs * hs,
+                    channels=c_pad,
+                    kernel_size=[2, 1],
+                    stride=[2, 1],
+                    padding=[0, 0],
+                    dilation=[1, 1],
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(hw)
+                return ttnn.reshape(d, (b, hs, hs, hs, c_pad))
+            except RuntimeError as exc:
+                if "L1_SMALL" not in str(exc):
+                    raise
+                self._use_max_pool2d = False
+        return self._max_pool3d_2_slice(x, b, s, c_pad)
+
+    def _trilinear_upsample_2(self, x: Any, b: int, s: int, c_pad: int) -> Any:
+        """Exact separable trilinear upsampling via 2D-flattened permute + matmul.
+
+        Flattening all non-interpolated dimensions into the row axis keeps every
+        matmul as a single 2D GEMM `(1, 1, M, s) @ (1, 1, s, 2s)` and avoids
+        the 64x tile-padding bloat of batched `(s, s)` slices at small spatial sizes.
+        """
         ttnn = self.ttnn
         s2 = s * 2
         mat_t = self._up_mats_t[s]
 
-        # Move channel dim to front: (1, D, H, W, C) -> (1, C*D, H, W)
-        x_2d = ttnn.to_layout(ttnn.reshape(x, (1, 1, s * s * s, c_pad)), ttnn.TILE_LAYOUT)
-        x_ct = ttnn.transpose(x_2d, 2, 3)
-        ttnn.deallocate(x_2d)
-        x_ct_rm = ttnn.to_layout(x_ct, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(x_ct)
+        # Axis W: (B, D, H, W, C) -> (B, D, H, C, W)
+        p1 = ttnn.permute(x, (0, 1, 2, 4, 3))
+        t1 = ttnn.to_layout(ttnn.reshape(p1, (1, 1, b * s * s * c_pad, s)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(p1)
+        y1 = ttnn.matmul(t1, mat_t, compute_kernel_config=self.ckc)
+        ttnn.deallocate(t1)
+        r1 = ttnn.reshape(ttnn.to_layout(y1, ttnn.ROW_MAJOR_LAYOUT), (b, s, s, c_pad, s2))
+        ttnn.deallocate(y1)
 
-        # Axis W: (1, C*D, H, W) @ (1, 1, W, 2W) -> (1, C*D, H, 2W)
-        xw = ttnn.to_layout(ttnn.reshape(x_ct_rm, (1, c_pad * s, s, s)), ttnn.TILE_LAYOUT)
-        ttnn.deallocate(x_ct_rm)
-        yw = ttnn.matmul(xw, mat_t, compute_kernel_config=self.ckc)
-        ttnn.deallocate(xw)
+        # Axis H: (B, D, H, C, 2W) -> (B, D, 2W, C, H)
+        p2 = ttnn.permute(r1, (0, 1, 4, 3, 2))
+        ttnn.deallocate(r1)
+        t2 = ttnn.to_layout(ttnn.reshape(p2, (1, 1, b * s * s2 * c_pad, s)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(p2)
+        y2 = ttnn.matmul(t2, mat_t, compute_kernel_config=self.ckc)
+        ttnn.deallocate(t2)
+        r2 = ttnn.reshape(ttnn.to_layout(y2, ttnn.ROW_MAJOR_LAYOUT), (b, s, s2, c_pad, s2))
+        ttnn.deallocate(y2)
 
-        # Axis H: transpose -> (1, C*D, 2W, H) @ (1, 1, H, 2H) -> transpose -> (1, C*D, 2H, 2W)
-        ywt = ttnn.transpose(yw, 2, 3)
-        ttnn.deallocate(yw)
-        yh = ttnn.matmul(ywt, mat_t, compute_kernel_config=self.ckc)
-        ttnn.deallocate(ywt)
-        yht = ttnn.transpose(yh, 2, 3)
-        ttnn.deallocate(yh)
-        yht_rm = ttnn.to_layout(yht, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(yht)
+        # Axis D: (B, D, 2W, C, 2H) -> (B, 2H, 2W, C, D)
+        p3 = ttnn.permute(r2, (0, 4, 2, 3, 1))
+        ttnn.deallocate(r2)
+        t3 = ttnn.to_layout(ttnn.reshape(p3, (1, 1, b * s2 * s2 * c_pad, s)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(p3)
+        y3 = ttnn.matmul(t3, mat_t, compute_kernel_config=self.ckc)
+        ttnn.deallocate(t3)
+        r3 = ttnn.reshape(ttnn.to_layout(y3, ttnn.ROW_MAJOR_LAYOUT), (b, s2, s2, c_pad, s2))
+        ttnn.deallocate(y3)
 
-        # Axis D: (1, C, D, 4*H*W) -> transpose -> (1, C, 4*H*W, D) @ (1, 1, D, 2D) -> transpose -> (1, C, 2D, 4*H*W)
-        xd = ttnn.to_layout(ttnn.reshape(yht_rm, (1, c_pad, s, s2 * s2)), ttnn.TILE_LAYOUT)
-        ttnn.deallocate(yht_rm)
-        xdt = ttnn.transpose(xd, 2, 3)
-        ttnn.deallocate(xd)
-        yd = ttnn.matmul(xdt, mat_t, compute_kernel_config=self.ckc)
-        ttnn.deallocate(xdt)
-        ydt = ttnn.transpose(yd, 2, 3)
-        ttnn.deallocate(yd)
-        ydt_rm = ttnn.to_layout(ydt, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(ydt)
-
-        # Move channel dim back to last: (1, 1, C, 8*D*H*W) -> transpose -> (1, 2D, 2H, 2W, C)
-        y_c = ttnn.to_layout(ttnn.reshape(ydt_rm, (1, 1, c_pad, s2 * s2 * s2)), ttnn.TILE_LAYOUT)
-        ttnn.deallocate(ydt_rm)
-        y_last = ttnn.transpose(y_c, 2, 3)
-        ttnn.deallocate(y_c)
-        y_last_rm = ttnn.to_layout(y_last, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(y_last)
-        return ttnn.reshape(y_last_rm, (1, s2, s2, s2, c_pad))
+        # Restore channels-last: (B, 2H, 2W, C, 2D) -> (B, 2D, 2H, 2W, C)
+        out = ttnn.permute(r3, (0, 4, 1, 2, 3))
+        ttnn.deallocate(r3)
+        return out
 
     def forward_block(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run one (1, D, H, W) block through the Blush 3D U-Net on Blackhole."""
+        """Run one or more `(B, D, H, W)` blocks through the Blush 3D U-Net on Blackhole."""
         ttnn = self.ttnn
         if grid.ndim == 3:
             grid = grid.unsqueeze(0)
@@ -646,6 +687,7 @@ class BlushUNetTTNN:
                 masks.append(m)
             return torch.cat(outs, dim=0), torch.cat(masks, dim=0)
 
+        b = 1
         s = int(grid.shape[-1])
         if tuple(grid.shape[1:]) != (self.block_size, self.block_size, self.block_size):
             raise ValueError(
@@ -657,36 +699,49 @@ class BlushUNetTTNN:
         mean = torch.mean(grid, (-1, -2, -3), keepdim=True)
         grid_standard = (grid - mean) / (std + 1e-12)
 
-        # Pack (1, D, H, W, 2) in bfloat16 (1 MB) and zero-pad channels to 32 on device
-        inp = torch.stack([grid_standard[0], local_std[0]], dim=-1).unsqueeze(0).to(torch.bfloat16).contiguous()
+        # Upload as (1, s, 2, s*s) with wide 8 KB rows (avoids 262k 4-byte row copies),
+        # pad channels 2->32 on device, and transpose to channels-last (1, s, s, s, 32).
+        inp = (
+            torch.stack([grid_standard[0].reshape(s, s * s), local_std[0].reshape(s, s * s)], dim=1)
+            .unsqueeze(0)
+            .to(torch.bfloat16)
+            .contiguous()
+        )
         x_raw = ttnn.from_torch(inp, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
-        x_tt = ttnn.pad(x_raw, [(0, 0), (0, 0), (0, 0), (0, 0), (0, CHANNEL_ALIGN - 2)], 0.0)
+        x_pad = ttnn.pad(x_raw, [(0, 0), (0, 0), (0, CHANNEL_ALIGN - 2), (0, 0)], 0.0)
         ttnn.deallocate(x_raw)
+        x_tile = ttnn.to_layout(x_pad, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(x_pad)
+        x_t = ttnn.transpose(x_tile, 2, 3)
+        ttnn.deallocate(x_tile)
+        x_rm = ttnn.to_layout(x_t, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(x_t)
+        x_tt = ttnn.reshape(x_rm, (1, s, s, s, CHANNEL_ALIGN))
 
-        h = self._run_double_conv(x_tt, self.inc, dealloc_in=True)
+        h = self._run_double_conv(x_tt, self.inc, b, dealloc_in=True)
         skips: list[tuple[Any, int, int]] = []
         cur_s = s
         cur_ch = self.width
         for i in range(self.depth):
             skips.append((h, cur_ch, align_channels(cur_ch)))
-            pooled = self._max_pool3d_2(h, cur_s, align_channels(cur_ch))
+            pooled = self._max_pool3d_2(h, b, cur_s, align_channels(cur_ch))
             cur_s //= 2
-            h = self._run_double_conv(pooled, self.down[i], dealloc_in=True)
+            h = self._run_double_conv(pooled, self.down[i], b, dealloc_in=True)
             cur_ch = self.down[i][1].out_ch
 
         for i, (skip, skip_ch, skip_pad) in enumerate(reversed(skips)):
-            up_h = self._trilinear_upsample_2(h, cur_s, align_channels(cur_ch))
+            up_h = self._trilinear_upsample_2(h, b, cur_s, align_channels(cur_ch))
             ttnn.deallocate(h)
             cur_s *= 2
             cur_pad = align_channels(cur_ch)
             if skip_ch < skip_pad or cur_ch < cur_pad:
                 if skip_ch < skip_pad:
-                    skip_s = ttnn.slice(skip, [0, 0, 0, 0, 0], [1, cur_s, cur_s, cur_s, skip_ch])
+                    skip_s = ttnn.slice(skip, [0, 0, 0, 0, 0], [b, cur_s, cur_s, cur_s, skip_ch])
                     ttnn.deallocate(skip)
                 else:
                     skip_s = skip
                 if cur_ch < cur_pad:
-                    up_s = ttnn.slice(up_h, [0, 0, 0, 0, 0], [1, cur_s, cur_s, cur_s, cur_ch])
+                    up_s = ttnn.slice(up_h, [0, 0, 0, 0, 0], [b, cur_s, cur_s, cur_s, cur_ch])
                     ttnn.deallocate(up_h)
                 else:
                     up_s = up_h
@@ -697,10 +752,11 @@ class BlushUNetTTNN:
                 cat = ttnn.concat([skip, up_h], dim=-1)
                 ttnn.deallocate(skip)
                 ttnn.deallocate(up_h)
-            h = self._run_double_conv(cat, self.up[i], dealloc_in=True)
+            h = self._run_double_conv(cat, self.up[i], b, dealloc_in=True)
             cur_ch = self.up[i][1].out_ch
 
-        # outc: 1x1x1 linear projection (16->2, padded 32->32)
+        # outc: 1x1x1 linear projection (16->2, padded 32->32), transpose to (1, s, 2, s*s)
+        # so D2H reads 128 wide 8 KB rows (1 MB) instead of 262k 4-byte sticks.
         h_2d = ttnn.to_layout(ttnn.reshape(h, (1, 1, s * s * s, CHANNEL_ALIGN)), ttnn.TILE_LAYOUT)
         ttnn.deallocate(h)
         y_2d = ttnn.linear(
@@ -711,15 +767,18 @@ class BlushUNetTTNN:
             compute_kernel_config=self.ckc,
         )
         ttnn.deallocate(h_2d)
-        y_rm = ttnn.to_layout(y_2d, ttnn.ROW_MAJOR_LAYOUT)
+        y_4d = ttnn.reshape(y_2d, (1, s, s * s, CHANNEL_ALIGN))
+        y_t = ttnn.transpose(y_4d, 2, 3)
         ttnn.deallocate(y_2d)
-        y_2ch = ttnn.slice(y_rm, [0, 0, 0, 0], [1, 1, s * s * s, 2])
+        y_rm = ttnn.to_layout(y_t, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(y_t)
+        y_2ch = ttnn.slice(y_rm, [0, 0, 0, 0], [1, s, 2, s * s])
         ttnn.deallocate(y_rm)
-        y_host = ttnn.to_torch(y_2ch).float().reshape(1, s, s, s, 2)
+        y_host = ttnn.to_torch(y_2ch).float().reshape(1, s, 2, s, s)
         ttnn.deallocate(y_2ch)
 
-        delta = y_host[:, :, :, :, 0]
-        mask_logit = y_host[:, :, :, :, 1]
+        delta = y_host[:, :, 0, :, :]
+        mask_logit = y_host[:, :, 1, :, :]
         output = (grid_standard - delta) * (std + 1e-12) + mean
         return output, mask_logit
 
@@ -1043,7 +1102,7 @@ class BlushDenoiser:
             self._model: Any = torch_model.to(self.torch_device)
         else:
             if self.device is None:
-                self.device = open_device(self.chip)
+                self.device = open_device(self.chip, l1_small_size=65536)
                 self._owns_device = True
             self._model = BlushUNetTTNN(
                 state_dict=torch_model.state_dict(),
@@ -1136,16 +1195,20 @@ class BlushDenoiser:
             eff_strides,
         )
         bs = self.block_size
-        blocks_run = 0
+        active_coords: list[tuple[int, int, int]] = []
         blocks_skipped = 0
-        aiclk_samples: list[int] = []
-        t_model = 0.0
-
         for z, y, x in coords:
             m_blk = mask_t[z : z + bs, y : y + bs, x : x + bs]
             if float(torch.mean(m_blk)) < 0.3:
                 blocks_skipped += 1
                 continue
+            active_coords.append((z, y, x))
+
+        blocks_run = len(active_coords)
+        aiclk_samples: list[int] = []
+        t_model = 0.0
+
+        for z, y, x in active_coords:
             g_blk = vol_norm[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
             s_blk = in_std[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
             t_b0 = time.perf_counter()
@@ -1165,7 +1228,6 @@ class BlushDenoiser:
             infer_grid[z : z + bs, y : y + bs, x : x + bs] += out_blk[0] * weight_block
             mask_grid[z : z + bs, y : y + bs, x : x + bs] += mask_blk * weight_block
             count_grid[z : z + bs, y : y + bs, x : x + bs] += weight_block
-            blocks_run += 1
 
         nonzero = count_grid > 0
         infer_grid[nonzero] /= count_grid[nonzero]
