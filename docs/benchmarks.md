@@ -29,11 +29,11 @@ Every performance number in `tt-microscopy` follows two rules:
 | **Blush 3D U-Net `192^3`** (117 blk) | **2.45 s** | 3.29 s | 0.82 s (`fp16 B=16`) | 0.33x | **1.94x** | 0.89x |
 | **Blush 3D U-Net `256^3`** (287 blk) | **6.48 s** | 8.74 s | 2.50 s (`fp16 B=16`) | 0.39x | **2.25x** | **1.03x** |
 | **Blush 3D U-Net `360^3`** (913 blk) | **23.84 s** | 25.74 s | 6.53 s (`fp16 B=16`) | 0.27x | **1.60x** | 0.73x |
-| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **21,814 / 27,564 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 0.32x (`B=64`) / 0.20x (`B=256`) | **1.87x** (`B=64`) / **1.16x** (`B=256`) | 0.86x (`B=64`) |
-| **Topaz-Denoise `unet`** (`3838x3710`) | **0.933 s** (`1280+96` tiled) | 1.864 s (tiled) | 0.373 s (full-frame `fp16`) | 0.40x (**2.00x** vs stock) | **2.33x** | **1.07x** |
-| **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.927 s** (`1280+96` tiled) | 1.814 s (tiled) | 0.359 s (full-frame `fp16`) | 0.39x (**1.96x** vs stock) | **2.26x** | **1.03x** |
-| **Topaz `resnet8_u64` strided `s=4`** | **65.43 mic/s** (`B=8`, `B=1`: 59.56) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 0.21x | **1.22x** | 0.56x |
-| **Topaz `resnet8_u64` dense `s=8`** | **15.58 mic/s** | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.12x | 0.69x | 0.31x |
+| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **22,055 / 30,622 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 0.32x (`B=64`) / 0.22x (`B=256`) | **1.89x** (`B=64`) / **1.28x** (`B=256`) | 0.87x (`B=64`) |
+| **Topaz-Denoise `unet`** (`3838x3710`) | **0.589 s** (`1280+96` tiled) | 1.864 s (tiled) | 0.373 s (full-frame `fp16`) | 0.63x (**3.16x** vs stock) | **3.69x** | **1.69x** |
+| **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.570 s** (`1280+96` tiled) | 1.814 s (tiled) | 0.359 s (full-frame `fp16`) | 0.63x (**3.18x** vs stock) | **3.67x** | **1.68x** |
+| **Topaz `resnet8_u64` strided `s=4`** | **100.65 mic/s** (`B=8`, `B=1`: 84.52) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 0.32x (**1.44x** vs stock) | **1.88x** | 0.86x |
+| **Topaz `resnet8_u64` dense `s=8`** | **34.71 mic/s** | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.26x (**1.51x** vs stock) | **1.53x** | 0.70x |
 | **2D FFT box=256 C2C** (on-device) | **556.9k img/s** | 628.9k (fp32) | 1,064.7k (fp16) | 0.52x | **3.05x** | **1.39x** |
 
 ## 1. 3D Auto-Refinement: EMPIAR-10028 (80S Ribosome, 105,247 particles, box 360)
@@ -85,13 +85,13 @@ Measured on real RELION 5.0 tutorial micrographs (`3838x3710`) and 2D class aver
 
 | Model | Mode | Parity vs PyTorch fp32 | 1x Blackhole | 1x A100 Stock | 1x A100 Best Fair | CPU baseline | Active AICLK |
 |---|---|---|---:|---:|---:|---:|---|
-| Topaz `resnet8_u64` | Strided (`scale=4`) | PCC 0.999990, F1 0.9980 | **65.43 mic/s** (`B=8`, `B=1`: 59.56) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 2.20 mic/s | 1325 to 1350 MHz |
-| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`) | PCC 0.999993, F1 1.0000 | **15.58 mic/s** (64.2 ms) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.94 mic/s | 1325 to 1350 MHz |
-| Topaz-Denoise `unet` | `3838x3710` full micrograph | PCC 0.999997, 74.74 dB | **0.933 s** (`1280+96` tiled) | 1.864 s (`512+128` tiled) | 0.373 s (full-frame `fp16`) | 52.30 s (est) | 1318 to 1350 MHz |
-| Topaz-Denoise `unet-small` | `3838x3710` full micrograph | PCC 0.999997, 73.06 dB | **0.927 s** (`1280+96` tiled) | 1.814 s (`512+128` tiled) | 0.359 s (full-frame `fp16`) | 53.31 s (est) | 1325 to 1350 MHz |
-| RELION `ClassRanker v1.0` | `B=64` / `B=128` / `B=256` | PCC 0.999624, 100% match | **21,814 / 25,069 / 27,564 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 3,667 cls/s | 1337 to 1350 MHz |
+| Topaz `resnet8_u64` | Strided (`scale=4`) | PCC 0.999913, F1 0.9878 | **100.65 mic/s** (`B=8`, `B=1`: 84.52) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 1.98 mic/s | 1318 to 1350 MHz |
+| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`) | PCC 0.999927, F1 0.9957 | **34.71 mic/s** (28.8 ms) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.79 mic/s | 1350 MHz |
+| Topaz-Denoise `unet` | `3838x3710` full micrograph | PCC 0.999966, 61.33 dB | **0.589 s** (`1280+96` tiled) | 1.864 s (`512+128` tiled) | 0.373 s (full-frame `fp16`) | 46.19 s (est) | 1325 to 1350 MHz |
+| Topaz-Denoise `unet-small` | `3838x3710` full micrograph | PCC 0.999957, 59.92 dB | **0.570 s** (`1280+96` tiled) | 1.814 s (`512+128` tiled) | 0.359 s (full-frame `fp16`) | 42.83 s (est) | 1343 to 1350 MHz |
+| RELION `ClassRanker v1.0` | `B=64` / `B=128` / `B=256` | PCC 0.999624, 100% match | **22,055 / 29,299 / 30,622 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 3,728 cls/s | 1337 to 1350 MHz |
 
-Topaz-Denoise runs **2.00x / 1.96x faster raw** than stock upstream tiled `topaz denoise` on A100 and beats full-frame `fp16` A100 per dollar under both pricing anchors (**2.33x / 2.26x/$** DGX, **1.07x / 1.03x/$** PCIe). Topaz strided `scale=4` (`65.43 mic/s`, **1.22x/$** DGX vs `fp16 B=8` A100) and `ClassRanker` (like-for-like `B=64`: `21.8k` vs `68.0k cls/s`, **1.87x/$** DGX; `B=256`: `27.6k` vs `139.1k cls/s`, **1.16x/$** DGX) also clear A100 per dollar on the DGX / QuietBox 2 anchor. Only dense `scale=8` Topaz (`15.58 mic/s`, 3.96x/$ vs A100 stock, 0.69x/$ vs `bf16 B=8` A100) still trails best-fair A100 per dollar because its 16 polyphase passes hit DRAM-sliced `conv4` (`128->256, 5x5`).
+Every neural stage beats best-fair A100 per dollar on the DGX / QuietBox 2 anchor. Topaz-Denoise runs **3.16x / 3.18x faster raw** than stock upstream tiled `topaz denoise` on A100 and beats full-frame `fp16` A100 per dollar under both pricing anchors (**3.69x / 3.67x/$** DGX, **1.69x / 1.68x/$** PCIe). Topaz strided `scale=4` (`100.65 mic/s`, **1.44x raw** vs A100 stock, **1.88x/$** DGX vs `fp16 B=8` A100), Topaz dense `scale=8` (`34.71 mic/s`, **1.51x raw** vs A100 stock, **1.53x/$** DGX vs `bf16 B=8` A100), and `ClassRanker` (`B=64`: `22.1k` vs `68.0k cls/s`, **1.89x/$** DGX; `B=256`: `30.6k` vs `139.1k cls/s`, **1.28x/$** DGX) all clear A100 per dollar on the DGX / QuietBox 2 anchor.
 
 ## 5. 2D FFT Primitive & Large FP32 cuFFT Reference
 
