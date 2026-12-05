@@ -997,6 +997,15 @@ bool diff2Fine(
 		g_fine_declined.fetch_add(1);
 		return false;
 	}
+	static const long fine_min_work = []{
+		const char *e = std::getenv("TT_RELION_FINE_MIN_WORK");
+		return (e && e[0]) ? std::atol(e) : 2000000L;
+	}();
+	if (fine_min_work > 0 && mdlZ == 0 && significant_num * image_size < fine_min_work)
+	{
+		g_fine_declined.fetch_add(1);
+		return false;
+	}
 
 	if (nativeOn())
 	{

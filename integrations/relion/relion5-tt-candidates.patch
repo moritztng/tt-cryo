@@ -1,5 +1,5 @@
 diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_impl.h
-index 7437eedb..011945d2 100644
+index 4672b1b7..def8aed1 100644
 --- a/src/acc/acc_helper_functions_impl.h
 +++ b/src/acc/acc_helper_functions_impl.h
 @@ -59,7 +59,14 @@ long int makeJobsForDiff2Fine(
@@ -99,7 +99,7 @@ index 94888eee..0f140afc 100644
  };
  
 diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
-index c29c2401..915b6274 100644
+index c29c2401..e975b0d4 100644
 --- a/src/acc/acc_ml_optimiser_impl.h
 +++ b/src/acc/acc_ml_optimiser_impl.h
 @@ -1,5 +1,13 @@
@@ -521,7 +521,7 @@ index c29c2401..915b6274 100644
  // ----------------------------------------------------------------------------
  // ------------------ getAllSquaredDifferencesCoarse --------------------------
  // ----------------------------------------------------------------------------
-@@ -1142,27 +1378,36 @@ void getAllSquaredDifferencesCoarse(
+@@ -1142,27 +1548,36 @@ void getAllSquaredDifferencesCoarse(
  	else
          projectorPlans = accMLO->bundle->coarseProjectionPlans;
  
@@ -567,7 +567,7 @@ index c29c2401..915b6274 100644
  
      unsigned long image_size = op.local_Minvsigma2.nzyxdim;
  
-@@ -1285,7 +1530,11 @@ void getAllSquaredDifferencesCoarse(
+@@ -1285,7 +1700,11 @@ void getAllSquaredDifferencesCoarse(
  		corr_img.cpToDevice();
  
          // do_CC does not seem Xi2 in the input allWeights!
@@ -580,7 +580,7 @@ index c29c2401..915b6274 100644
          {
              AccUtilities::add<XFLOAT>(
                  BLOCK_SIZE,
-@@ -1311,6 +1560,44 @@ void getAllSquaredDifferencesCoarse(
+@@ -1311,6 +1730,128 @@ void getAllSquaredDifferencesCoarse(
  		devAcc->waitAll();
      #endif
  
@@ -620,12 +620,96 @@ index c29c2401..915b6274 100644
 +					);
 +			}
 +		}
-+		if (!op.tt_cand)
++		bool tt_dense_multi2d = false;
++		if (!op.tt_cand && !do_CC && !accMLO->dataIs3D && baseMLO->mymodel.ref_dim == 2 && baseMLO->mymodel.nr_bodies <= 1 && sp.iclass_max > sp.iclass_min)
++		{
++			std::vector<const float*> m_ptrs, e_ptrs;
++			std::vector<long> o_nums;
++			std::vector<unsigned long> active_cls;
++			std::vector<size_t> w_pos;
++			int mX = 0, mY = 0, mInitY = 0, mMaxR = 0, mMaxR2 = 0, mImgX = 0, mImgY = 0;
++			float mPf = 0.f;
++			long total_on = 0;
++			bool geom_ok = true;
++			size_t cur_pos = 0;
++			for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
++			{
++				AccProjectorPlan &plan = projectorPlans[iclass*sp.nr_images + img_id];
++				if (plan.orientation_num == 0)
++					continue;
++				AccProjectorKernel projKernel = AccProjectorKernel::makeKernel(
++						accMLO->bundle->projectors[iclass],
++						op.local_Minvsigma2.xdim,
++						op.local_Minvsigma2.ydim,
++						op.local_Minvsigma2.zdim,
++						op.local_Minvsigma2.xdim-1);
++				int curY = projKernel.mdlXY / projKernel.mdlX;
++				if (projKernel.mdlZ != 0) { geom_ok = false; break; }
++				if (m_ptrs.empty())
++				{
++					mX = projKernel.mdlX; mY = curY; mInitY = projKernel.mdlInitY;
++					mMaxR = projKernel.maxR; mMaxR2 = projKernel.maxR2_padded;
++					mPf = projKernel.padding_factor; mImgX = projKernel.imgX; mImgY = projKernel.imgY;
++				}
++				else if (projKernel.mdlX != mX || curY != mY || projKernel.mdlInitY != mInitY
++						|| projKernel.maxR != mMaxR || projKernel.maxR2_padded != mMaxR2
++						|| projKernel.padding_factor != mPf || projKernel.imgX != mImgX || projKernel.imgY != mImgY)
++				{
++					geom_ok = false;
++					break;
++				}
++				m_ptrs.push_back((const float*)projKernel.mdlComplex);
++				e_ptrs.push_back(~plan.eulers);
++				o_nums.push_back((long)plan.orientation_num);
++				active_cls.push_back(iclass);
++				w_pos.push_back(cur_pos);
++				total_on += (long)plan.orientation_num;
++				cur_pos += plan.orientation_num * translation_num;
++			}
++			if (geom_ok && m_ptrs.size() > 1 && total_on > 0)
++			{
++				static thread_local std::vector<float> d2_all;
++				d2_all.resize((size_t)total_on * translation_num);
++				if (TTBridge::diff2CoarseMulti2D(
++						m_ptrs.data(), (long)m_ptrs.size(),
++						mX, mY, mInitY, mMaxR, mMaxR2, mPf, mImgX, mImgY,
++						e_ptrs.data(), o_nums.data(),
++						&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset],
++						&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset], ~corr_img,
++						d2_all.data(), (long)translation_num, (long)image_size))
++				{
++					long o_base = 0;
++					for (size_t c = 0; c < active_cls.size(); c++)
++					{
++						const unsigned long iclass = active_cls[c];
++						const size_t n_el = (size_t)o_nums[c] * translation_num;
++						XFLOAT *dst = &(~allWeights)[w_pos[c]];
++						const float *src = d2_all.data() + (size_t)o_base * translation_num;
++						for (size_t k = 0; k < n_el; k++)
++							dst[k] += (XFLOAT)src[k];
++#if !defined(_SYCL_ENABLED) || defined(USE_ONEDPL)
++						if (img_id == sp.nr_images - 1)
++							mapAllWeightsToMweights(
++								~projectorPlans[iclass*sp.nr_images + img_id].iorientclasses,
++								&(~allWeights)[w_pos[c]],
++								&(~Mweight)[0],
++								projectorPlans[iclass*sp.nr_images + img_id].orientation_num,
++								translation_num,
++								accMLO->classStreams[iclass]
++							);
++#endif
++						o_base += o_nums[c];
++					}
++					tt_dense_multi2d = true;
++				}
++			}
++		}
++		if (!op.tt_cand && !tt_dense_multi2d)
 +#endif
  		for (unsigned long iclass = sp.iclass_min, allWeights_pos=0; iclass <= sp.iclass_max; iclass++)
  		{
  			int iproj;
-@@ -1403,6 +1690,11 @@ void getAllSquaredDifferencesCoarse(
+@@ -1403,6 +1944,11 @@ void getAllSquaredDifferencesCoarse(
  
  #if defined(_SYCL_ENABLED) && ! defined(USE_ONEDPL)
  	allWeights.setAccType(accCPU);
@@ -637,7 +721,7 @@ index c29c2401..915b6274 100644
  #endif
      op.min_diff2 = AccUtilities::getMinOnDevice<XFLOAT>(allWeights);
      //std::cerr << " min_diff2 coarse= " << op.min_diff2 << std::endl;
-@@ -1904,6 +2196,13 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
+@@ -1904,6 +2450,13 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
  											AccPtrFactory ptrFactory,
  											int ibody)
  {
@@ -651,7 +735,7 @@ index c29c2401..915b6274 100644
  #ifdef TIMING
  	if (op.part_id == baseMLO->exp_my_first_part_id)
  	{
-@@ -3836,20 +4135,26 @@ baseMLO->timer.toc(baseMLO->TIMING_ESP_DIFF2_B);
+@@ -3836,20 +4389,26 @@ baseMLO->timer.toc(baseMLO->TIMING_ESP_DIFF2_B);
  			{
  				unsigned long weightsPerPart(baseMLO->mymodel.nr_classes * sp.nr_dir * sp.nr_psi * sp.nr_trans * sp.nr_oversampled_rot * sp.nr_oversampled_trans);
  
