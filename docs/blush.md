@@ -55,12 +55,12 @@ Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`stride
 
 | Box | Blocks | Blackhole total (ms/blk) | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | AICLK (MHz) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 128 | 27 | **0.62 s** (15.2 ms) | 1.05 s | 0.43 s | 3.69 s | 0.999899 | 0.999828 | 1337 to 1350 |
-| 192 | 117 | **2.45 s** (14.9 ms) | 3.29 s | 0.82 s | 14.79 s | 0.999843 | 0.999836 | 1325 to 1350 |
-| 256 | 287 | **6.48 s** (15.2 ms) | 8.74 s | 2.50 s | 34.94 s | 0.999525 | 0.999316 | 1337 to 1350 |
-| 360 (non-32) | 913 | **23.84 s** (20.2 ms) | 25.74 s | 6.53 s | 2.12 s/1-blk ref | 0.999945 (center64) | 0.999949 (center64) | 1337 to 1350 |
+| 128 | 27 | **0.54 s** (18.7 ms) | 1.05 s | 0.43 s | 4.62 s | 0.999901 | 0.999833 | 1337 to 1350 |
+| 192 | 117 | **1.84 s** (14.6 ms) | 3.29 s | 0.82 s | 19.07 s | 0.999846 | 0.999858 | 1343 to 1350 |
+| 256 | 287 | **4.88 s** (15.6 ms) | 8.74 s | 2.50 s | 38.70 s | 0.999514 | 0.999311 | 1337 to 1350 |
+| 360 (non-32) | 913 | **14.22 s** (14.2 ms) | 25.74 s | 6.53 s | 1.08 s/1-blk ref | 0.999946 (center64) | 0.999950 (center64) | 1337 to 1350 |
 
-Dual-block (`B=2`) traced execution with L1-resident activations and a bf16-safe `InstanceNorm3d` variance reduction brings steady-state device latency to **13.15 ms/block** (**14.9 to 15.2 ms/block** end-to-end across 128^3 to 256^3), beating stock upstream `relion-blush` on 1x A100 raw across every volume size and delivering **1.60x to 4.06x per dollar** vs custom batched `fp16 B=16` A100 (DGX / QuietBox 2 anchor). See [`docs/benchmarks.md`](benchmarks.md).
+Dual-block (`B=2`) traced execution with L1-resident activations and a bf16-safe `InstanceNorm3d` variance reduction brings end-to-end throughput to **14.2 to 18.7 ms/block** across 128^3 to 360^3, beating stock upstream `relion-blush` on 1x A100 raw across every volume size (**1.79x to 1.94x**) and delivering **2.60x to 4.63x per dollar** (DGX / QuietBox 2) and **1.19x to 2.12x per dollar** (PCIe / QuietBox 2) vs custom batched `fp16 B=16` A100. See [`docs/benchmarks.md`](benchmarks.md).
 
 ## Implementation notes
 

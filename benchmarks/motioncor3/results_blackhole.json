@@ -1,5 +1,5 @@
 {
-  "host": "tt-quietbox2",
+  "host": "Tenstorrent Blackhole QuietBox 2 (1x p300c)",
   "chip": 2,
   "fft2d_fp32": [
     {
