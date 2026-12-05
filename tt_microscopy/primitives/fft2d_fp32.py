@@ -218,6 +218,7 @@ class FFT2DFP32:
         self._compute_cfg: Any = None
         self._ozaki_cfg: Any = None
         self._plans: dict[tuple[int, bool], _TTPlan1D] = {}
+        self._hermitian_weights: dict[tuple[int, int], Any] = {}
 
         if device is not None:
             import torch
@@ -243,15 +244,53 @@ class FFT2DFP32:
     def _to_tt(self, arr: np.ndarray, *, tile: bool = True, dtype: Any = None) -> Any:
         ttnn, torch = self._ttnn, self._torch
         dt = ttnn.float32 if dtype is None else dtype
-        t = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
+        if isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.flags.c_contiguous:
+            t = torch.from_numpy(arr)
+        else:
+            t = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
         if dt == ttnn.bfloat16:
             t = t.to(torch.bfloat16)
+        if (
+            tile
+            and dt == ttnn.float32
+            and t.ndim >= 2
+            and t.shape[-2] % 32 == 0
+            and t.shape[-1] % 32 == 0
+            and t.numel() >= 1024 * 1024
+        ):
+            rm = ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+            out = ttnn.tilize(rm)
+            ttnn.deallocate(rm)
+            return out
         return ttnn.from_torch(
             t,
             dtype=dt,
             layout=ttnn.TILE_LAYOUT if tile else ttnn.ROW_MAJOR_LAYOUT,
             device=self.device,
         )
+
+    def _get_hermitian_weights(self, w: int, w_pad: int) -> Any:
+        key = (w, w_pad)
+        hw_tt = self._hermitian_weights.get(key)
+        if hw_tt is None:
+            hw = np.zeros((1, w_pad), dtype=np.float32)
+            hw[0, 0] = 1.0
+            hw[0, 1 : w // 2] = 2.0
+            if w % 2 == 0:
+                hw[0, w // 2] = 1.0
+            elif w > 1:
+                hw[0, w // 2] = 2.0
+            hw_tt = self._to_tt(hw, tile=True)
+            self._hermitian_weights[key] = hw_tt
+        return hw_tt
+
+    def rfft2_padded_width(self, h: int, w: int) -> int:
+        w_half = w // 2 + 1
+        if self._is_4d_tile_aligned(h, w):
+            w1, w2 = factor_length(w)
+            w2_keep = min(w2, (w_half + w1 - 1) // w1)
+            return w2_keep * w1
+        return min(w, ((w_half + 31) // 32) * 32)
 
     def _from_tt(self, tensor: Any) -> np.ndarray:
         return self._ttnn.to_torch(tensor).to(self._torch.float32).numpy()
@@ -723,7 +762,7 @@ class FFT2DFP32:
         ttnn.deallocate(i1t)
         return yr, yi
 
-    def rfft2_device(self, xr: Any, h: int, w: int) -> tuple[Any, Any]:
+    def rfft2_device(self, xr: Any, h: int, w: int, *, keep_padded: bool = False) -> tuple[Any, Any]:
         """Real-to-complex 2D FFT on device-resident ``(H, W)`` tensor."""
         ttnn = self._ttnn
         w_half = w // 2 + 1
@@ -768,7 +807,7 @@ class FFT2DFP32:
             yi_full = ttnn.reshape(yi4, (h, w_keep))
             ttnn.deallocate(yr4)
             ttnn.deallocate(yi4)
-            if w_keep != w_half:
+            if not keep_padded and w_keep != w_half:
                 yr = ttnn.slice(yr_full, [0, 0], [h, w_half])
                 yi = ttnn.slice(yi_full, [0, 0], [h, w_half])
                 ttnn.deallocate(yr_full)
@@ -794,7 +833,7 @@ class FFT2DFP32:
         yi = self._transpose_last2(i1t, tile_aligned=True)
         ttnn.deallocate(r1t)
         ttnn.deallocate(i1t)
-        if w_pad != w_half:
+        if not keep_padded and w_pad != w_half:
             yr_s = ttnn.slice(yr, [0, 0], [h, w_half])
             yi_s = ttnn.slice(yi, [0, 0], [h, w_half])
             ttnn.deallocate(yr)
@@ -802,7 +841,7 @@ class FFT2DFP32:
             return yr_s, yi_s
         return yr, yi
 
-    def rfft2_device_batched(self, xr: Any, b: int, h: int, w: int) -> tuple[Any, Any]:
+    def rfft2_device_batched(self, xr: Any, b: int, h: int, w: int, *, keep_padded: bool = False) -> tuple[Any, Any]:
         """Batched real-to-complex 2D FFT on device-resident ``(B, H, W)`` tensor."""
         ttnn = self._ttnn
         w_half = w // 2 + 1
@@ -827,7 +866,7 @@ class FFT2DFP32:
         yi = self._transpose_last2(ttnn.reshape(i1t, (b, w_pad, h)), tile_aligned=True)
         ttnn.deallocate(r1t)
         ttnn.deallocate(i1t)
-        if w_pad != w_half:
+        if not keep_padded and w_pad != w_half:
             yr_s = ttnn.slice(yr, [0, 0, 0], [b, h, w_half])
             yi_s = ttnn.slice(yi, [0, 0, 0], [b, h, w_half])
             ttnn.deallocate(yr)
@@ -862,6 +901,82 @@ class FFT2DFP32:
         ttnn.deallocate(r1t)
         ttnn.deallocate(i1t)
         return yr, yi
+
+    def irfft2_device(self, sr: Any, si: Any, h: int, w: int) -> Any:
+        """Hermitian-to-real 2D IFFT on device-resident half-spectrum ``(H, W_pad)``."""
+        ttnn = self._ttnn
+        w_pad = int(sr.shape[-1])
+        hw_tt = self._get_hermitian_weights(w, w_pad)
+        wr = ttnn.mul(sr, hw_tt)
+        wi = ttnn.mul(si, hw_tt)
+
+        # 1D IFFT along H on half-width W_pad
+        wrt = self._transpose_last2(wr, tile_aligned=True)
+        wit = self._transpose_last2(wi, tile_aligned=True)
+        ttnn.deallocate(wr)
+        ttnn.deallocate(wi)
+        r0t, i0t = self._fft1d_tt(wrt, wit, w_pad, h, inverse=True)
+        ttnn.deallocate(wrt)
+        ttnn.deallocate(wit)
+        r0 = self._transpose_last2(r0t, tile_aligned=True)
+        i0 = self._transpose_last2(i0t, tile_aligned=True)
+        ttnn.deallocate(r0t)
+        ttnn.deallocate(i0t)
+
+        # Zero-pad W_pad -> W and run 1D IFFT along W; real part is exact irfft2
+        if w_pad < w:
+            r0p = ttnn.pad(r0, [(0, 0), (0, w - w_pad)], 0.0)
+            i0p = ttnn.pad(i0, [(0, 0), (0, w - w_pad)], 0.0)
+            ttnn.deallocate(r0)
+            ttnn.deallocate(i0)
+        else:
+            r0p, i0p = r0, i0
+        yr, yi = self._fft1d_tt(r0p, i0p, h, w, inverse=True)
+        ttnn.deallocate(r0p)
+        ttnn.deallocate(i0p)
+        ttnn.deallocate(yi)
+        return yr
+
+    def irfft2_device_batched(self, sr: Any, si: Any, b: int, h: int, w: int) -> Any:
+        """Batched Hermitian-to-real 2D IFFT on device-resident ``(B, H, W_pad)``."""
+        ttnn = self._ttnn
+        w_pad = int(sr.shape[-1])
+        hw_tt = self._get_hermitian_weights(w, w_pad)
+        wr = ttnn.mul(sr, hw_tt)
+        wi = ttnn.mul(si, hw_tt)
+
+        # 1D IFFT along H on half-width W_pad
+        wrt = ttnn.reshape(self._transpose_last2(wr, tile_aligned=True), (b * w_pad, h))
+        wit = ttnn.reshape(self._transpose_last2(wi, tile_aligned=True), (b * w_pad, h))
+        ttnn.deallocate(wr)
+        ttnn.deallocate(wi)
+        r0t, i0t = self._fft1d_tt(wrt, wit, b * w_pad, h, inverse=True)
+        ttnn.deallocate(wrt)
+        ttnn.deallocate(wit)
+        r0 = self._transpose_last2(ttnn.reshape(r0t, (b, w_pad, h)), tile_aligned=True)
+        i0 = self._transpose_last2(ttnn.reshape(i0t, (b, w_pad, h)), tile_aligned=True)
+        ttnn.deallocate(r0t)
+        ttnn.deallocate(i0t)
+
+        # Zero-pad W_pad -> W and run 1D IFFT along W
+        if w_pad < w:
+            r0p = ttnn.pad(r0, [(0, 0), (0, 0), (0, w - w_pad)], 0.0)
+            i0p = ttnn.pad(i0, [(0, 0), (0, 0), (0, w - w_pad)], 0.0)
+            ttnn.deallocate(r0)
+            ttnn.deallocate(i0)
+        else:
+            r0p, i0p = r0, i0
+        yr_2d, yi_2d = self._fft1d_tt(
+            ttnn.reshape(r0p, (b * h, w)),
+            ttnn.reshape(i0p, (b * h, w)),
+            b * h,
+            w,
+            inverse=True,
+        )
+        ttnn.deallocate(r0p)
+        ttnn.deallocate(i0p)
+        ttnn.deallocate(yi_2d)
+        return ttnn.reshape(yr_2d, (b, h, w))
 
     def fft2(self, x: np.ndarray) -> np.ndarray:
         """Forward 2D complex FFT of shape ``(H, W)`` or ``(B, H, W)`` -> ``complex64``."""
@@ -921,6 +1036,21 @@ class FFT2DFP32:
         if arr.ndim == 2:
             h = s[0] if s is not None else arr.shape[0]
             w = s[1] if s is not None else (arr.shape[1] - 1) * 2
+            if h % 32 == 0 and w % 32 == 0:
+                w_half = arr.shape[1]
+                w_pad = min(w, ((w_half + 31) // 32) * 32)
+                sr_np = np.zeros((h, w_pad), dtype=np.float32)
+                si_np = np.zeros((h, w_pad), dtype=np.float32)
+                sr_np[:, :w_half] = arr.real
+                si_np[:, :w_half] = arr.imag
+                sr = self._to_tt(sr_np, tile=True)
+                si = self._to_tt(si_np, tile=True)
+                yr = self.irfft2_device(sr, si, h, w)
+                self._ttnn.deallocate(sr)
+                self._ttnn.deallocate(si)
+                out = self._from_tt(yr).astype(np.float32, copy=False)
+                self._ttnn.deallocate(yr)
+                return out
             full = _expand_hermitian_2d(arr, h, w)
             xr = self._to_tt(full.real, tile=True)
             xi = self._to_tt(full.imag, tile=True)
@@ -937,17 +1067,21 @@ class FFT2DFP32:
             w = s[1] if s is not None else (arr.shape[2] - 1) * 2
             if b > 1 and h % 32 == 0 and w % 32 == 0 and h * w <= 1024 * 1024:
                 max_chunk = max(1, (16 * 1024 * 1024) // (h * w))
+                w_half = arr.shape[2]
+                w_pad = min(w, ((w_half + 31) // 32) * 32)
                 chunks = []
                 for i0 in range(0, b, max_chunk):
                     sub = arr[i0 : i0 + max_chunk]
                     cb = sub.shape[0]
-                    full = _expand_hermitian_2d(sub, h, w)
-                    xr = self._to_tt(full.real, tile=True)
-                    xi = self._to_tt(full.imag, tile=True)
-                    yr, yi = self.fft2_device_batched(xr, xi, cb, h, w, inverse=True)
-                    self._ttnn.deallocate(xr)
-                    self._ttnn.deallocate(xi)
-                    self._ttnn.deallocate(yi)
+                    sr_np = np.zeros((cb, h, w_pad), dtype=np.float32)
+                    si_np = np.zeros((cb, h, w_pad), dtype=np.float32)
+                    sr_np[:, :, :w_half] = sub.real
+                    si_np[:, :, :w_half] = sub.imag
+                    sr = self._to_tt(sr_np, tile=True)
+                    si = self._to_tt(si_np, tile=True)
+                    yr = self.irfft2_device_batched(sr, si, cb, h, w)
+                    self._ttnn.deallocate(sr)
+                    self._ttnn.deallocate(si)
                     chunks.append(self._from_tt(yr).astype(np.float32, copy=False))
                     self._ttnn.deallocate(yr)
                 return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
