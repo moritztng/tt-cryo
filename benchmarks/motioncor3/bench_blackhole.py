@@ -19,9 +19,9 @@ from typing import Any
 
 import numpy as np
 
-from tt_microscopy.primitives.device import aiclk, open_device
-from tt_microscopy.primitives.fft2d_fp32 import FFT2DFP32, phase_correlation_shift
-from tt_microscopy.preprocess.motioncorr import (
+from tt_cryo.primitives.device import aiclk, open_device
+from tt_cryo.primitives.fft2d_fp32 import FFT2DFP32, phase_correlation_shift
+from tt_cryo.preprocess.motioncorr import (
     MotionCor3Engine,
     MotionCorrConfig,
     fourier_shift_rfft2,

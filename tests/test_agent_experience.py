@@ -1,4 +1,4 @@
-"""End-to-end autonomous agent dogfood tests for the tt-microscopy AX contract."""
+"""End-to-end autonomous agent dogfood tests for the tt-cryo AX contract."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from tt_microscopy.ax import (
+from tt_cryo.ax import (
     AX_SCHEMA_VERSION,
     EXIT_HARDWARE,
     EXIT_OK,
@@ -24,10 +24,10 @@ from tt_microscopy.ax import (
     emit_output,
     sanitize_json_value,
 )
-from tt_microscopy.cli import main
-from tt_microscopy.live import LiveConfig, LiveDashboardServer, LiveSession
-from tt_microscopy.live.state import LiveStateStore
-from tt_microscopy.pipeline.runner import (
+from tt_cryo.cli import main
+from tt_cryo.live import LiveConfig, LiveDashboardServer, LiveSession
+from tt_cryo.live.state import LiveStateStore
+from tt_cryo.pipeline.runner import (
     RECEIPT_FILENAME,
     plan_pipeline,
     run_pipeline,
@@ -95,7 +95,7 @@ def test_agent_discovers_full_schema_and_help_json(capsys):
     _assert_valid_envelope(env, expected_rc=EXIT_OK, expected_subcommand="schema")
 
     data = env["data"]
-    assert data["cli"] == "tt-microscopy"
+    assert data["cli"] == "tt-cryo"
     cmds = data["commands"]
     expected_cmds = {
         "info",
@@ -156,7 +156,7 @@ def test_agent_runs_doctor_and_parses_qc_verdict_and_next_actions(capsys):
     _assert_valid_envelope(env, expected_rc=rc, expected_subcommand="doctor")
     assert env["qc_verdict"]["metrics"]["checks_ok"] >= 1
     assert len(env["next_actions"]) >= 1
-    assert any("tt-microscopy" in a["command"] for a in env["next_actions"])
+    assert any("tt-cryo" in a["command"] for a in env["next_actions"])
 
 
 # ---- 3. Structured JSON errors on EVERY failure path ----
@@ -205,7 +205,7 @@ def test_agent_missing_binary_emits_json_exit_3(capsys, tmp_path: Path):
 
 
 def test_agent_uncaught_exception_emits_json_without_traceback(monkeypatch, capsys):
-    import tt_microscopy.cli as cli_mod
+    import tt_cryo.cli as cli_mod
 
     def _boom(_args):
         raise RuntimeError("Simulated Tenstorrent device AICLK fault")
@@ -333,7 +333,7 @@ def test_pipeline_receipts_idempotent_resume_and_invalidation(tmp_path: Path, mo
     assert "denoise" in calls
 
     # Verify CLI `run --resume --json` exposes skipped_resumed and executed lists
-    import tt_microscopy.cli as cli_mod
+    import tt_cryo.cli as cli_mod
 
     monkeypatch.setattr(cli_mod, "run_pipeline", lambda p, **kw: run_pipeline(p, runner=fake_runner, **kw))
     rc_cli, env_cli = _run_cli_json(
@@ -384,7 +384,7 @@ def test_live_server_qc_verdict_endpoint(tmp_path: Path):
 def test_subprocess_agent_dogfood_strict_json_stdout():
     # Verify real subprocess invocation has zero stray stdout noise on both success and error
     ok_proc = subprocess.run(
-        [sys.executable, "-m", "tt_microscopy.cli", "schema", "--json"],
+        [sys.executable, "-m", "tt_cryo.cli", "schema", "--json"],
         capture_output=True,
         text=True,
         check=False,
@@ -395,7 +395,7 @@ def test_subprocess_agent_dogfood_strict_json_stdout():
     assert "pick" in ok_data["data"]["commands"]
 
     err_proc = subprocess.run(
-        [sys.executable, "-m", "tt_microscopy.cli", "pick", "--not-a-real-flag", "--json"],
+        [sys.executable, "-m", "tt_cryo.cli", "pick", "--not-a-real-flag", "--json"],
         capture_output=True,
         text=True,
         check=False,
@@ -505,12 +505,12 @@ def test_strict_json_sanitization_ax_receipt_and_live(tmp_path: Path, capsys, mo
 def test_zero_em_dashes_in_ax_files():
     repo_root = Path(__file__).resolve().parent.parent
     checked = [
-        repo_root / "tt_microscopy" / "ax.py",
-        repo_root / "tt_microscopy" / "cli.py",
-        repo_root / "tt_microscopy" / "pipeline" / "runner.py",
-        repo_root / "tt_microscopy" / "live" / "server.py",
+        repo_root / "tt_cryo" / "ax.py",
+        repo_root / "tt_cryo" / "cli.py",
+        repo_root / "tt_cryo" / "pipeline" / "runner.py",
+        repo_root / "tt_cryo" / "live" / "server.py",
         repo_root / "AGENTS.md",
-        repo_root / "skills" / "tt-microscopy" / "SKILL.md",
+        repo_root / "skills" / "tt-cryo" / "SKILL.md",
         repo_root / "tests" / "test_agent_experience.py",
     ]
     for path in checked:

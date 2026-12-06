@@ -1,6 +1,6 @@
-"""Backward-compatibility shim for ``tt_microscopy.refine.sums``."""
+"""Backward-compatibility shim for ``tt_cryo.refine.sums``."""
 
 import sys
-from tt_microscopy.refine import sums as _target
+from tt_cryo.refine import sums as _target
 
 sys.modules[__name__] = _target

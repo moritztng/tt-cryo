@@ -6,8 +6,8 @@ import math
 import numpy as np
 import torch
 
-from tt_microscopy.cli import main as cli_main
-from tt_microscopy.refine import relion as r
+from tt_cryo.cli import main as cli_main
+from tt_cryo.refine import relion as r
 
 
 def _ref_project2d_f64(mdl, x, y, eul, mdlX, mdlY, mdlInitY, maxR2_padded, pf):
@@ -181,7 +181,7 @@ def test_cli_classify2d_em_and_vdam(capsys):
 
 def test_project_2d_multi_host_matches_float64_shared_and_distinct_eulers():
     """project_2d_multi_host matches float64 reference on both shared-Euler fast path and distinct per-class Eulers."""
-    from tt_microscopy.refine.fast_ops import project_2d_multi_host
+    from tt_cryo.refine.fast_ops import project_2d_multi_host
 
     rng = np.random.default_rng(101)
     prob = _make_2d_problem(seed=101, box=24, O=10, T=3)
@@ -339,7 +339,7 @@ def test_native_batch_multi2d_contract(monkeypatch):
 
 def test_d2_multi2d_views_layout():
     """device_server._d2_multi2d_views sizes match both models_sent=True and models_sent=False."""
-    from tt_microscopy.refine.device_server import _d2_multi2d_views
+    from tt_cryo.refine.device_server import _d2_multi2d_views
 
     class _FakeShm:
         def __init__(self, n_floats):
@@ -362,7 +362,7 @@ def test_d2_multi2d_views_layout():
 
 def test_relion_prewarm_and_shutdown(monkeypatch):
     """prewarm() spawns _Server(wait_ready=False), _server() reuses it, shutdown() closes stdin."""
-    from tt_microscopy.refine import relion
+    from tt_cryo.refine import relion
 
     created = []
     closed = []

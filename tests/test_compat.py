@@ -8,24 +8,24 @@ import sys
 
 import pytest
 
-import tt_microscopy
+import tt_cryo
 import tt_relion
 
 
 @pytest.mark.parametrize(
     "legacy_name,canonical_name",
     [
-        ("tt_relion.cli", "tt_microscopy.cli"),
-        ("tt_relion.device", "tt_microscopy.primitives.device"),
-        ("tt_relion.kdir", "tt_microscopy.primitives.kdir"),
-        ("tt_relion.relion", "tt_microscopy.refine.relion"),
-        ("tt_relion.device_server", "tt_microscopy.refine.device_server"),
-        ("tt_relion.fast_ops", "tt_microscopy.refine.fast_ops"),
-        ("tt_relion.prep", "tt_microscopy.refine.prep"),
-        ("tt_relion.record", "tt_microscopy.refine.record"),
-        ("tt_relion.splat", "tt_microscopy.refine.splat"),
-        ("tt_relion.sums", "tt_microscopy.refine.sums"),
-        ("tt_relion.wavg_wire", "tt_microscopy.refine.wavg_wire"),
+        ("tt_relion.cli", "tt_cryo.cli"),
+        ("tt_relion.device", "tt_cryo.primitives.device"),
+        ("tt_relion.kdir", "tt_cryo.primitives.kdir"),
+        ("tt_relion.relion", "tt_cryo.refine.relion"),
+        ("tt_relion.device_server", "tt_cryo.refine.device_server"),
+        ("tt_relion.fast_ops", "tt_cryo.refine.fast_ops"),
+        ("tt_relion.prep", "tt_cryo.refine.prep"),
+        ("tt_relion.record", "tt_cryo.refine.record"),
+        ("tt_relion.splat", "tt_cryo.refine.splat"),
+        ("tt_relion.sums", "tt_cryo.refine.sums"),
+        ("tt_relion.wavg_wire", "tt_cryo.refine.wavg_wire"),
     ],
 )
 def test_legacy_module_aliases_canonical(legacy_name: str, canonical_name: str):
@@ -35,7 +35,7 @@ def test_legacy_module_aliases_canonical(legacy_name: str, canonical_name: str):
 
 
 def test_legacy_version_matches():
-    assert tt_relion.__version__ == tt_microscopy.__version__
+    assert tt_relion.__version__ == tt_cryo.__version__
 
 
 def test_legacy_cli_entrypoint():
@@ -45,4 +45,4 @@ def test_legacy_cli_entrypoint():
         text=True,
         check=True,
     )
-    assert f"tt-microscopy {tt_microscopy.__version__}" in proc.stdout
+    assert f"tt-cryo {tt_cryo.__version__}" in proc.stdout

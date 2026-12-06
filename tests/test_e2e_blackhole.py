@@ -4,7 +4,7 @@ Run host-safe regression tests:
     pytest -q tests/test_e2e_blackhole.py
 
 Run full Blackhole hardware E2E rehearsal (pinned to your leased chip):
-    TT_VISIBLE_DEVICES=2 TT_MICROSCOPY_DEVICE_TESTS=1 pytest -q tests/test_e2e_blackhole.py
+    TT_VISIBLE_DEVICES=2 TT_CRYO_DEVICE_TESTS=1 pytest -q tests/test_e2e_blackhole.py
 """
 
 from __future__ import annotations
@@ -25,16 +25,16 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tt_microscopy.cli import main
-from tt_microscopy.io.mrc import write_mrc
-from tt_microscopy.io.star import StarBlock, write_star
-from tt_microscopy.live.config import LiveConfig
-from tt_microscopy.live.pipeline import LiveSession
-from tt_microscopy.live.server import LiveDashboardServer
-from tt_microscopy.live.stages import LiveStageExecutor
-from tt_microscopy.pipeline.runner import plan_pipeline
+from tt_cryo.cli import main
+from tt_cryo.io.mrc import write_mrc
+from tt_cryo.io.star import StarBlock, write_star
+from tt_cryo.live.config import LiveConfig
+from tt_cryo.live.pipeline import LiveSession
+from tt_cryo.live.server import LiveDashboardServer
+from tt_cryo.live.stages import LiveStageExecutor
+from tt_cryo.pipeline.runner import plan_pipeline
 
-DEVICE_TESTS = os.environ.get("TT_MICROSCOPY_DEVICE_TESTS") == "1"
+DEVICE_TESTS = os.environ.get("TT_CRYO_DEVICE_TESTS") == "1"
 ENVELOPE_KEYS = (
     "ok",
     "schema_version",
@@ -283,7 +283,7 @@ def test_error_envelope_includes_remediation_and_real_subcommand(
 def test_json_stdout_redirection_isolates_native_fd1_logs() -> None:
     script = (
         "import os\n"
-        "from tt_microscopy.ax import redirect_c_stdout_to_stderr_for_json, emit_output\n"
+        "from tt_cryo.ax import redirect_c_stdout_to_stderr_for_json, emit_output\n"
         "redirect_c_stdout_to_stderr_for_json()\n"
         "os.write(1, b'2026-12-06 | info | UMD | simulated native log on fd 1\\n')\n"
         "emit_output('doctor', {'status': 'ok', 'devices': []}, as_json=True, text_lines=[])\n"
@@ -306,13 +306,13 @@ def test_plan_pipeline_routes_motioncorr_to_native_engine(tmp_path: Path) -> Non
     bh_plan = plan_pipeline("movies.star", tmp_path / "bh", stages=["motioncorr"], preset="workstation", chip=2)
     step = bh_plan.steps[0]
     assert step.device == "blackhole"
-    assert step.command[:5] == ["tt-microscopy", "motioncorr", "--backend", "blackhole", "--chip"]
+    assert step.command[:5] == ["tt-cryo", "motioncorr", "--backend", "blackhole", "--chip"]
     assert step.command[5] == "2"
 
     cpu_plan = plan_pipeline("movies.star", tmp_path / "cpu", stages=["motioncorr"], preset="cpu")
     cpu_step = cpu_plan.steps[0]
     assert cpu_step.device == "cpu"
-    assert cpu_step.command[:4] == ["tt-microscopy", "motioncorr", "--backend", "cpu"]
+    assert cpu_step.command[:4] == ["tt-cryo", "motioncorr", "--backend", "cpu"]
 
 
 def test_live_preopen_devices_invoked_on_calling_thread(tmp_path: Path) -> None:
@@ -341,10 +341,10 @@ def test_live_preopen_devices_invoked_on_calling_thread(tmp_path: Path) -> None:
         session.stop()
 
 
-# ---- Real Blackhole hardware E2E tests (TT_MICROSCOPY_DEVICE_TESTS=1) ----
+# ---- Real Blackhole hardware E2E tests (TT_CRYO_DEVICE_TESTS=1) ----
 
 
-@pytest.mark.skipif(not DEVICE_TESTS, reason="Set TT_MICROSCOPY_DEVICE_TESTS=1 for Blackhole E2E tests")
+@pytest.mark.skipif(not DEVICE_TESTS, reason="Set TT_CRYO_DEVICE_TESTS=1 for Blackhole E2E tests")
 def test_blackhole_live_streaming_and_web_qc_endpoints(tmp_path: Path) -> None:
     chip = _active_chip()
     movies_dir = tmp_path / "movies"
@@ -370,7 +370,7 @@ def test_blackhole_live_streaming_and_web_qc_endpoints(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"Live subprocess failed rc={proc.returncode}\nstderr:\n{proc.stderr[-1500:]}"
 
 
-@pytest.mark.skipif(not DEVICE_TESTS, reason="Set TT_MICROSCOPY_DEVICE_TESTS=1 for Blackhole E2E tests")
+@pytest.mark.skipif(not DEVICE_TESTS, reason="Set TT_CRYO_DEVICE_TESTS=1 for Blackhole E2E tests")
 def test_blackhole_agent_cli_json_dogfood_and_resume(tmp_path: Path) -> None:
     chip = _active_chip()
     movies_dir = tmp_path / "movies"
@@ -398,7 +398,7 @@ def test_blackhole_agent_cli_json_dogfood_and_resume(tmp_path: Path) -> None:
 
     def _run_cli(args: list[str], expect_rc: int = 0) -> dict[str, Any]:
         proc = subprocess.run(
-            [sys.executable, "-m", "tt_microscopy.cli", *args],
+            [sys.executable, "-m", "tt_cryo.cli", *args],
             capture_output=True,
             text=True,
             timeout=180,

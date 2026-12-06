@@ -1,6 +1,6 @@
 #!/bin/bash
 # End-to-end 1x A100 benchmark runner executed on an A100 GPU host.
-# Expects /work/a100_data.tar.gz and /work/tt-microscopy.tar.gz already staged.
+# Expects /work/a100_data.tar.gz and /work/tt-cryo.tar.gz already staged.
 set -uo pipefail
 
 W=/work
@@ -20,18 +20,18 @@ apt-get update -qq >> "$LOG" 2>&1 && \
     cmake ninja-build git libfftw3-dev libopenmpi-dev openmpi-bin libtiff-dev libpng-dev ca-certificates \
     >> "$LOG" 2>&1 || { st "FAIL apt-get"; touch FAILED; exit 1; }
 
-# 2. Unpack tt-microscopy + datasets in parallel
-st "unpacking tt-microscopy and datasets"
+# 2. Unpack tt-cryo + datasets in parallel
+st "unpacking tt-cryo and datasets"
 mkdir -p "$W/repo" "$W/data"
-tar -xzf "$W/tt-microscopy.tar.gz" -C "$W/repo" & P1=$!
+tar -xzf "$W/tt-cryo.tar.gz" -C "$W/repo" & P1=$!
 tar -xzf "$W/a100_data.tar.gz" -C "$W/data" & P2=$!
 wait $P1 $P2 || { st "FAIL unpack"; touch FAILED; exit 1; }
 
-# 3. Install tt-microscopy editable (no-deps for torch since PyTorch CUDA is preinstalled)
-st "installing tt-microscopy"
+# 3. Install tt-cryo editable (no-deps for torch since PyTorch CUDA is preinstalled)
+st "installing tt-cryo"
 pip install -q --no-build-isolation --no-deps -e "$W/repo" >> "$LOG" 2>&1 || \
   pip install -q --no-deps -e "$W/repo" >> "$LOG" 2>&1 || { st "FAIL pip install"; touch FAILED; exit 1; }
-python3 -c "import torch, tt_microscopy; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0))" >> "$LOG" 2>&1 || { st "FAIL python import"; touch FAILED; exit 1; }
+python3 -c "import torch, tt_cryo; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0))" >> "$LOG" 2>&1 || { st "FAIL python import"; touch FAILED; exit 1; }
 
 # 4. Build pinned RELION 5.0.x CUDA (sm_80, fair CPU patches, refine + refine_mpi only)
 st "cloning and building RELION 5.0 CUDA (sm_80, refine + refine_mpi)"

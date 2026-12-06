@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-import tt_microscopy
+import tt_cryo
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,21 +37,21 @@ def _run_module_schema() -> dict:
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing}" if existing else str(REPO_ROOT)
     proc = subprocess.run(
-        [sys.executable, "-m", "tt_microscopy", "schema", "--json"],
+        [sys.executable, "-m", "tt_cryo", "schema", "--json"],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"python -m tt_microscopy schema --json failed ({proc.returncode}): {proc.stderr}"
+    assert proc.returncode == 0, f"python -m tt_cryo schema --json failed ({proc.returncode}): {proc.stderr}"
     payload = json.loads(proc.stdout, parse_constant=_reject_non_rfc8259_constant)
     json.dumps(payload, allow_nan=False)
     return payload
 
 
-def test_python_m_tt_microscopy_schema_rfc8259_json() -> None:
-    """python -m tt_microscopy schema --json exits 0 and emits strict RFC-8259 JSON."""
+def test_python_m_tt_cryo_schema_rfc8259_json() -> None:
+    """python -m tt_cryo schema --json exits 0 and emits strict RFC-8259 JSON."""
     payload = _run_module_schema()
     assert payload["ok"] is True
     assert payload["exit_code"] == 0
@@ -61,8 +61,8 @@ def test_python_m_tt_microscopy_schema_rfc8259_json() -> None:
 
 
 def test_version_matches_pyproject() -> None:
-    """tt_microscopy.__version__ matches [project].version in pyproject.toml."""
-    assert tt_microscopy.__version__ == _read_pyproject_version()
+    """tt_cryo.__version__ matches [project].version in pyproject.toml."""
+    assert tt_cryo.__version__ == _read_pyproject_version()
 
 
 def test_readme_doc_links_resolve() -> None:
@@ -75,13 +75,13 @@ def test_readme_doc_links_resolve() -> None:
 
 
 def test_readme_pipeline_stages_commands_exist_in_schema() -> None:
-    """Every tt-microscopy <subcmd> in README.md's Pipeline stages table exists in schema --json."""
+    """Every tt-cryo <subcmd> in README.md's Pipeline stages table exists in schema --json."""
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     m = re.search(r"(?ms)^## Pipeline stages\b(.*?)(?=^## |\Z)", readme)
     assert m is not None, "README.md is missing '## Pipeline stages' section"
     section = m.group(1)
 
-    documented = sorted(set(re.findall(r"`tt-microscopy\s+([a-z0-9-]+)`", section)))
+    documented = sorted(set(re.findall(r"`tt-cryo\s+([a-z0-9-]+)`", section)))
     assert len(documented) >= 10, f"Expected >=10 subcommands in Pipeline stages table, found {documented}"
 
     payload = _run_module_schema()

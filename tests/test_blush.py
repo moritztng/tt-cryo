@@ -13,9 +13,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tt_microscopy import cli
-from tt_microscopy.io.mrc import read_mrc, write_mrc
-from tt_microscopy.refine.blush import (
+from tt_cryo import cli
+from tt_cryo.io.mrc import read_mrc, write_mrc
+from tt_cryo.refine.blush import (
     BLUSH_BLOCK_SIZE,
     BlushDenoiser,
     BlushUNetTorch,
@@ -153,8 +153,8 @@ def test_blush_cli_dry_run_flags(capsys):
     reason="Set TT_RUN_DEVICE_TESTS=1 with TT_VISIBLE_DEVICES=<card> to run Blackhole Blush parity test.",
 )
 def test_blush_ttnn_device_block_parity():
-    from tt_microscopy.refine.blush import BlushUNetTTNN
-    from tt_microscopy.primitives.device import aiclk, open_device
+    from tt_cryo.refine.blush import BlushUNetTTNN
+    from tt_cryo.primitives.device import aiclk, open_device
 
     chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     torch.manual_seed(0)

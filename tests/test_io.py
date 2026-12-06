@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tt_microscopy.io import StarBlock, read_mrc, read_star, write_mrc, write_star
+from tt_cryo.io import StarBlock, read_mrc, read_star, write_mrc, write_star
 
 
 def test_star_roundtrip_multi_block_and_quotes(tmp_path: Path):

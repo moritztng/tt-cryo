@@ -1,10 +1,10 @@
 ```text
-████████╗████████╗        ███╗   ███╗██╗ ██████╗██████╗  ██████╗ ███████╗ ██████╗ ██████╗ ██████╗ ██╗   ██╗
-╚══██╔══╝╚══██╔══╝        ████╗ ████║██║██╔════╝██╔══██╗██╔═══██╗██╔════╝██╔════╝██╔═══██╗██╔══██╗╚██╗ ██╔╝
-   ██║      ██║    █████╗ ██╔████╔██║██║██║     ██████╔╝██║   ██║███████╗██║     ██║   ██║██████╔╝ ╚████╔╝
-   ██║      ██║    ╚════╝ ██║╚██╔╝██║██║██║     ██╔══██╗██║   ██║╚════██║██║     ██║   ██║██╔═══╝   ╚██╔╝
-   ██║      ██║           ██║ ╚═╝ ██║██║╚██████╗██║  ██║╚██████╔╝███████║╚██████╗╚██████╔╝██║        ██║
-   ╚═╝      ╚═╝           ╚═╝     ╚═╝╚═╝ ╚═════╝╚═╝  ╚═╝ ╚═════╝ ╚══════╝ ╚═════╝ ╚═════╝ ╚═╝        ╚═╝
+████████╗████████╗         ██████╗██████╗ ██╗   ██╗ ██████╗
+╚══██╔══╝╚══██╔══╝        ██╔════╝██╔══██╗╚██╗ ██╔╝██╔═══██╗
+   ██║      ██║    █████╗ ██║     ██████╔╝ ╚████╔╝ ██║   ██║
+   ██║      ██║    ╚════╝ ██║     ██╔══██╗  ╚██╔╝  ██║   ██║
+   ██║      ██║           ╚██████╗██║  ██║   ██║   ╚██████╔╝
+   ╚═╝      ╚═╝            ╚═════╝╚═╝  ╚═╝   ╚═╝    ╚═════╝
 ```
 
 Zero-NVIDIA, commercial-safe cryo-EM single-particle analysis on Tenstorrent Blackhole. Run motion
@@ -20,15 +20,15 @@ microscope-side live QC through one RELION STAR-native CLI.
 
 ```bash
 # 1. Install and inspect your host (reads sysfs only, never opens a card)
-git clone https://github.com/moritztng/tt-microscopy.git && cd tt-microscopy
-pip install -e . && tt-microscopy doctor
+git clone https://github.com/moritztng/tt-cryo.git && cd tt-cryo
+pip install -e . && tt-cryo doctor
 
 # 2. Build patched RELION 5 (use --preset galaxy on a 32-chip Galaxy, or cpu-fixes without TT hardware)
-tt-microscopy build-relion --preset standard --out ./relion-build
+tt-cryo build-relion --preset standard --out ./relion-build
 
 # 3. Preview a full STAR-native pipeline, or start microscope-side live streaming + web QC
-tt-microscopy run --i movies.star --o spa_run/ --preset workstation --blush --dry-run
-tt-microscopy live --watch /data/krios/session_01 --out /data/live/session_01 --devices 0,1,2,3 --port 8765
+tt-cryo run --i movies.star --o spa_run/ --preset workstation --blush --dry-run
+tt-cryo live --watch /data/krios/session_01 --out /data/live/session_01 --devices 0,1,2,3 --port 8765
 ```
 
 <details>
@@ -36,15 +36,15 @@ tt-microscopy live --watch /data/krios/session_01 --out /data/live/session_01 --
 
 ```bash
 # Motion correction, denoising, and particle picking on Blackhole card 0
-tt-microscopy motioncorr --i movies.star --o MotionCorr/job001 --backend blackhole --chip 0
-tt-microscopy denoise --micrographs micrographs.star --out Denoise/job003 --chip 0
-tt-microscopy pick --micrographs Denoise/job003 --out Pick/job004 --chip 0
+tt-cryo motioncorr --i movies.star --o MotionCorr/job001 --backend blackhole --chip 0
+tt-cryo denoise --micrographs micrographs.star --out Denoise/job003 --chip 0
+tt-cryo pick --micrographs Denoise/job003 --out Pick/job004 --chip 0
 
 # 2D classification, automated class curation, and 3D auto-refinement with Blush
-tt-microscopy classify2d --preset workstation --vdam --threads 16 -- \
+tt-cryo classify2d --preset workstation --vdam --threads 16 -- \
   --i particles.star --o Class2D/job006/run --K 50 --particle_diameter 200 --iter 200
-tt-microscopy rank --optimiser Class2D/job006 --out Select/job007 --chip 0
-tt-microscopy refine --preset workstation --ranks 3 --threads 16 --blush -- \
+tt-cryo rank --optimiser Class2D/job006 --out Select/job007 --chip 0
+tt-cryo refine --preset workstation --ranks 3 --threads 16 --blush -- \
   --i Select/job007/particles.star --ref initial.mrc --o Refine3D/job010/run \
   --auto_refine --split_random_halves
 ```
@@ -57,20 +57,20 @@ Every stage exchanges standard RELION STAR and MRC2014 files.
 
 | Stage | Command | Accelerator | Implementation / Model | License |
 |---|---|---|---|---|
-| Motion Correction | `tt-microscopy motioncorr` | Blackhole / CPU | MotionCor3-compatible patch alignment + dose weighting | MIT |
-| Preprocess | `tt-microscopy preprocess` | Blackhole / CPU | MotionCorr, CTFFIND5/4, Particle Extract | MIT / GPL-2.0 / Janelia |
-| Denoise | `tt-microscopy denoise` | Blackhole (`ttnn`) | Topaz-Denoise 2D U-Net (`unet`, `unet-small`) | MIT port / GPL-3.0 weights |
-| Pick | `tt-microscopy pick` | Blackhole (`ttnn`) | Topaz ResNet8 (`resnet8_u64`, `resnet8_u32`) | MIT port / GPL-3.0 weights |
-| 2D Classification | `tt-microscopy classify2d` | Blackhole (`src/acc/tt`) | RELION 5 `Class2D` (EM / VDAM) | GPL-2.0 overlay |
-| 2D Class Curation | `tt-microscopy rank` | Blackhole (`ttnn`) | RELION `ClassRanker v1.0` | MIT port / GPL-3.0 weights |
-| Ab-initio 3D | `tt-microscopy init-model` | Blackhole (`src/acc/tt`) | RELION 5 `InitialModel` (VDAM) | GPL-2.0 overlay |
-| 3D Classification | `tt-microscopy classify3d` | Blackhole (`src/acc/tt`) | RELION 5 `Class3D` (multi-class / decoy) | GPL-2.0 overlay |
-| 3D Auto-Refine | `tt-microscopy refine` | Blackhole (`src/acc/tt`) | RELION 5 `Refine3D` (optional `--blush`) | GPL-2.0 overlay |
-| Map Regularization | `tt-microscopy blush` | Blackhole (`ttnn`) | RELION 5 Blush 3D U-Net (`v1.0`) | MIT |
-| CTF Refinement | `tt-microscopy ctf-refine` | Blackhole (`ttnn`) / CPU | Per-particle defocus, beam tilt, aberrations, aniso mag | MIT |
-| Bayesian Polishing | `tt-microscopy polish` | Blackhole (`ttnn`) / CPU | Spatial-temporal GP motion refinement + dose weighting | MIT |
-| Live Streaming & QC | `tt-microscopy live` | QuietBox 2 (4x BH) | On-the-fly streaming loop + local web QC dashboard | MIT |
-| Unified Pipeline | `tt-microscopy run` | CPU + Blackhole | STAR-native runner (`--stages`, `--resume`) | MIT |
+| Motion Correction | `tt-cryo motioncorr` | Blackhole / CPU | MotionCor3-compatible patch alignment + dose weighting | MIT |
+| Preprocess | `tt-cryo preprocess` | Blackhole / CPU | MotionCorr, CTFFIND5/4, Particle Extract | MIT / GPL-2.0 / Janelia |
+| Denoise | `tt-cryo denoise` | Blackhole (`ttnn`) | Topaz-Denoise 2D U-Net (`unet`, `unet-small`) | MIT port / GPL-3.0 weights |
+| Pick | `tt-cryo pick` | Blackhole (`ttnn`) | Topaz ResNet8 (`resnet8_u64`, `resnet8_u32`) | MIT port / GPL-3.0 weights |
+| 2D Classification | `tt-cryo classify2d` | Blackhole (`src/acc/tt`) | RELION 5 `Class2D` (EM / VDAM) | GPL-2.0 overlay |
+| 2D Class Curation | `tt-cryo rank` | Blackhole (`ttnn`) | RELION `ClassRanker v1.0` | MIT port / GPL-3.0 weights |
+| Ab-initio 3D | `tt-cryo init-model` | Blackhole (`src/acc/tt`) | RELION 5 `InitialModel` (VDAM) | GPL-2.0 overlay |
+| 3D Classification | `tt-cryo classify3d` | Blackhole (`src/acc/tt`) | RELION 5 `Class3D` (multi-class / decoy) | GPL-2.0 overlay |
+| 3D Auto-Refine | `tt-cryo refine` | Blackhole (`src/acc/tt`) | RELION 5 `Refine3D` (optional `--blush`) | GPL-2.0 overlay |
+| Map Regularization | `tt-cryo blush` | Blackhole (`ttnn`) | RELION 5 Blush 3D U-Net (`v1.0`) | MIT |
+| CTF Refinement | `tt-cryo ctf-refine` | Blackhole (`ttnn`) / CPU | Per-particle defocus, beam tilt, aberrations, aniso mag | MIT |
+| Bayesian Polishing | `tt-cryo polish` | Blackhole (`ttnn`) / CPU | Spatial-temporal GP motion refinement + dose weighting | MIT |
+| Live Streaming & QC | `tt-cryo live` | QuietBox 2 (4x BH) | On-the-fly streaming loop + local web QC dashboard | MIT |
+| Unified Pipeline | `tt-cryo run` | CPU + Blackhole | STAR-native runner (`--stages`, `--resume`) | MIT |
 
 ## Verified benchmarks vs NVIDIA A100
 
@@ -108,7 +108,7 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 ## Documentation
 
 - [`docs/quickstart.md`](docs/quickstart.md): workstation (QuietBox 2) and 32-chip Galaxy setup
-- [`docs/live-streaming.md`](docs/live-streaming.md): microscope-side streaming (`tt-microscopy live`) and web QC dashboard
+- [`docs/live-streaming.md`](docs/live-streaming.md): microscope-side streaming (`tt-cryo live`) and web QC dashboard
 - [`docs/benchmarks.md`](docs/benchmarks.md): full A100 vs Blackhole tables, PCIe pricing, AICLK protocol, and repro scripts
 - [`docs/relion-engine.md`](docs/relion-engine.md): `Class2D`, `Class3D`, `InitialModel`, and `Refine3D` on Blackhole
 - [`docs/blush.md`](docs/blush.md): Blush 3D U-Net regularization and 88 kDa small-particle validation
@@ -119,24 +119,24 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 
 ## Using with AI agents
 
-`tt-microscopy` is built for both scientists and AI agents. Every command supports `--json` (uniform
+`tt-cryo` is built for both scientists and AI agents. Every command supports `--json` (uniform
 envelope on success and error paths), `--dry-run`, deterministic exit codes (`0`, `2`, `3`, `4`, `5`, `6`),
 structured `qc_verdict` and `next_actions`, and idempotent receipt-based `run --resume`.
 
 ```bash
-tt-microscopy schema --json        # discover all commands, flags, I/O contracts, and exit codes
-tt-microscopy doctor --json        # host + Blackhole AICLK preflight without opening a card
+tt-cryo schema --json        # discover all commands, flags, I/O contracts, and exit codes
+tt-cryo doctor --json        # host + Blackhole AICLK preflight without opening a card
 ```
 
 Read [`AGENTS.md`](AGENTS.md) for the full CLI and live HTTP API contract (`/api/qc-verdict`,
-`/api/classes?include_images=0`), or install [`skills/tt-microscopy/SKILL.md`](skills/tt-microscopy/SKILL.md).
+`/api/classes?include_images=0`), or install [`skills/tt-cryo/SKILL.md`](skills/tt-cryo/SKILL.md).
 
 <details>
 <summary>Standalone RELION 5 CPU speed patches, tests, and migration from <code>tt-relion</code></summary>
 
 ### Standalone RELION 5 CPU speed fixes (no Tenstorrent hardware required)
 
-Build with `tt-microscopy build-relion --preset cpu-fixes --out ./relion-cpu-build` to apply three
+Build with `tt-cryo build-relion --preset cpu-fixes --out ./relion-cpu-build` to apply three
 verified patches from [`integrations/relion/`](integrations/relion/) on any CPU or GPU host:
 
 - `relion5-coarse-blocking.patch`: fixes a modulo bug in `src/acc/acc_helper_functions_impl.h` (2.99x faster coarse pass, bit-identical output).
@@ -149,20 +149,20 @@ verified patches from [`integrations/relion/`](integrations/relion/) on any CPU 
 pip install -e '.[torch,dev]'
 pytest tests/                                                        # host only, never opens a card
 TT_RUN_DEVICE_TESTS=1 pytest tests/test_blush.py                     # live Blackhole Blush parity
-TT_MICROSCOPY_DEVICE_TESTS=1 pytest tests/test_pick_denoise_rank.py  # live pick/denoise/rank parity
+TT_CRYO_DEVICE_TESTS=1 pytest tests/test_pick_denoise_rank.py  # live pick/denoise/rank parity
 pytest tests/test_fft2d.py --chip 0                                  # live Blackhole 2D FFT parity
 ```
 
 ### Migration from `tt-relion`
 
-`moritztng/tt-relion` was renamed to `moritztng/tt-microscopy`. The `tt_relion` compatibility
+`moritztng/tt-relion` was renamed to `moritztng/tt-cryo`. The `tt_relion` compatibility
 package and `tt-relion` console alias remain available so existing scripts keep working.
 
 </details>
 
 ## License
 
-- `tt_microscopy/` (core package, CLI, `io/`, `preprocess/`, `pipeline/`, `pick/`, `polish/`, `refine/*.py`, `primitives/*.py`): **MIT**
-- `tt_microscopy/primitives/kernels/`: **Apache-2.0**
+- `tt_cryo/` (core package, CLI, `io/`, `preprocess/`, `pipeline/`, `pick/`, `polish/`, `refine/*.py`, `primitives/*.py`): **MIT**
+- `tt_cryo/primitives/kernels/`: **Apache-2.0**
 - `integrations/relion/`: **GPL-2.0** (RELION 5 patches and `src_acc_tt/` bridge)
 - Upstream Topaz, Topaz-Denoise, and ClassRanker weights: **GPL-3.0** (downloaded on demand with SHA-256 verification)

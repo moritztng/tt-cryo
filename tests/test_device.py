@@ -1,11 +1,11 @@
-"""Host-only sysfs tests for tt_microscopy.primitives.device (never opens a card)."""
+"""Host-only sysfs tests for tt_cryo.primitives.device (never opens a card)."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-from tt_microscopy.primitives import device
+from tt_cryo.primitives import device
 
 
 def test_scan_devices_reads_sysfs_without_opening_cards(monkeypatch, tmp_path: Path):

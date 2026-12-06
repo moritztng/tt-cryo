@@ -1,5 +1,5 @@
 {
-  "schema": "tt-microscopy/relion-blackhole/v1",
+  "schema": "tt-cryo/relion-blackhole/v1",
   "date": "2026-12-06",
   "host": "Tenstorrent Blackhole QuietBox (1x Blackhole card, AMD EPYC host)",
   "baseline_commit": "c273f58",

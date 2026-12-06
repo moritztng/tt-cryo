@@ -73,10 +73,10 @@ namespace
 		std::fflush(stderr);
 	}
 
-	// Import tt_microscopy.refine.relion first, falling back to tt_relion.relion. GIL held.
+	// Import tt_cryo.refine.relion first, falling back to tt_relion.relion. GIL held.
 	PyObject *importRelionModule()
 	{
-		PyObject *mod = PyImport_ImportModule("tt_microscopy.refine.relion");
+		PyObject *mod = PyImport_ImportModule("tt_cryo.refine.relion");
 		if (mod != nullptr)
 			return mod;
 		PyErr_Clear();
@@ -111,8 +111,8 @@ namespace
 		PyObject *mod = importRelionModule();
 		if (mod == nullptr)
 		{
-			std::fprintf(stderr, "TTBridge: cannot import tt_microscopy.refine.relion or tt_relion.relion "
-			                     "(is PYTHONPATH set to the tt-microscopy checkout?)\n");
+			std::fprintf(stderr, "TTBridge: cannot import tt_cryo.refine.relion or tt_relion.relion "
+			                     "(is PYTHONPATH set to the tt-cryo checkout?)\n");
 			PyErr_Print();
 			PyGILState_Release(gil);
 			return false;
@@ -154,7 +154,7 @@ namespace
 			std::fprintf(stderr, "TTBridge: diff2_fine missing, "
 			                     "the fine pass stays on RELION's own kernel\n");
 		}
-		std::fprintf(stderr, "TTBridge: tt_microscopy.refine.relion loaded (fine=%s check=%s candidates=%s)\n",
+		std::fprintf(stderr, "TTBridge: tt_cryo.refine.relion loaded (fine=%s check=%s candidates=%s)\n",
 		             g_fine_usable.load() ? "yes" : "no", g_check ? "yes" : "no", fnc ? "yes" : "no");
 		std::atexit(&TTBridge::report);  // nothing else calls it, and the no-op trap needs the line
 		return true;
@@ -1583,7 +1583,7 @@ void diff2FineCheck(const float *diff2s, long significant_num)
 
 namespace
 {
-	// tt_microscopy.refine.relion.<name> (fallback tt_relion.relion.<name>), looked up once. GIL held.
+	// tt_cryo.refine.relion.<name> (fallback tt_relion.relion.<name>), looked up once. GIL held.
 	PyObject *relionFn(std::atomic<PyObject*> &slot, const char *name)
 	{
 		PyObject *f = slot.load(std::memory_order_acquire);

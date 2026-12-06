@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 
 sys.modules.setdefault("ttnn", types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object))
-for m in ("tt_microscopy.refine.oz_fused", "tt_microscopy.refine.proj_lerp"):
+for m in ("tt_cryo.refine.oz_fused", "tt_cryo.refine.proj_lerp"):
     sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, cand_compact_many=None, row_min_enqueue=None, row_min_finish=None, oz_all=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None,
                                                     corner_table=None, direct_pages=None, T_MAX=16, G_MAX=3, VP=512))
-from tt_microscopy.refine.resident import Resident  # noqa: E402
+from tt_cryo.refine.resident import Resident  # noqa: E402
 
 
 def test_operands_match_direct_form():
@@ -801,7 +801,7 @@ def test_shift_operands_need_m_false_hypot_matches_true(monkeypatch):
 
 def test_d2_multi2d_cache_hit_and_isolation(monkeypatch):
     """Resident.d2_multi2d caches multi-class refs separately from self.refs and hits without mdls."""
-    import tt_microscopy.refine.resident as rs
+    import tt_cryo.refine.resident as rs
     monkeypatch.setattr(rs.ttnn, "from_torch", lambda t, **k: t.numpy(), raising=False)
     monkeypatch.setattr(rs.ttnn, "multiply", lambda a, b: a * b, raising=False)
     monkeypatch.setattr(rs.ttnn, "deallocate", lambda t: None, raising=False)
@@ -873,7 +873,7 @@ def test_d2_multi2d_cache_hit_and_isolation(monkeypatch):
 
 def test_dense_window_cut_fast_exact_parity():
     """OpenMP branchless float32 dense_window_cut_fast matches exact fp64 reference, including ULP boundaries."""
-    from tt_microscopy.refine.fast_ops import dense_window_cut_fast
+    from tt_cryo.refine.fast_ops import dense_window_cut_fast
 
     rng = np.random.default_rng(7)
     N, R = 12, 97
@@ -911,9 +911,9 @@ def test_dense_window_cut_fast_exact_parity():
 def test_on_disk_kernel_paths_exist():
     """On-disk FILE_PATH kernels for proj_rot_fused and d2_assemble exist and are non-empty."""
     from pathlib import Path
-    from tt_microscopy.refine import d2_assemble
-    from tt_microscopy.primitives.kdir import kernel_dir; ROT_DIR = kernel_dir("proj_rot")
-    from tt_microscopy.refine.proj_rot_fused import get_fused_fold_paths, get_fused_fold_sources
+    from tt_cryo.refine import d2_assemble
+    from tt_cryo.primitives.kdir import kernel_dir; ROT_DIR = kernel_dir("proj_rot")
+    from tt_cryo.refine.proj_rot_fused import get_fused_fold_paths, get_fused_fold_sources
 
     for name in ("reader.cpp", "compute.cpp", "writer.cpp"):
         p = Path(d2_assemble.__file__).resolve().parent / "kernels" / "d2_assemble" / name

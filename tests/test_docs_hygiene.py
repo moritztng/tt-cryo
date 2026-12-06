@@ -14,6 +14,30 @@ LEAKED_LOCAL_PATTERNS = (
     "tt-quietbox",
 )
 
+# Built dynamically so this test file does not self-match.
+STALE_BRAND_PATTERNS = (
+    "tt-" + "microscopy",
+    "tt_" + "microscopy",
+    "TT_" + "MICROSCOPY",
+)
+
+
+def _iter_repo_text_files() -> list[Path]:
+    files: list[Path] = []
+    skip_dirs = {".git", ".pytest_cache", "__pycache__", ".egg-info", "build", "dist"}
+    text_suffixes = {
+        ".py", ".md", ".txt", ".json", ".sh", ".toml",
+        ".html", ".css", ".js", ".cpp", ".hpp", ".h", ".c", ".yaml", ".yml",
+    }
+    for p in sorted(REPO_ROOT.rglob("*")):
+        if not p.is_file():
+            continue
+        if any(part in skip_dirs or part.endswith(".egg-info") for part in p.parts):
+            continue
+        if p.suffix.lower() in text_suffixes:
+            files.append(p)
+    return files
+
 
 def _iter_doc_and_ui_files() -> list[Path]:
     files: list[Path] = []
@@ -27,7 +51,7 @@ def _iter_doc_and_ui_files() -> list[Path]:
             for p in sorted(d.rglob("*")):
                 if p.is_file() and p.suffix in {".md", ".txt", ".json"}:
                     files.append(p)
-    pkg = REPO_ROOT / "tt_microscopy"
+    pkg = REPO_ROOT / "tt_cryo"
     if pkg.is_dir():
         for p in sorted(pkg.rglob("*.py")):
             files.append(p)
@@ -62,3 +86,19 @@ def test_no_leaked_local_paths_in_docs() -> None:
                     rel = path.relative_to(REPO_ROOT)
                     offenders.append(f"{rel}:{lineno}: contains {pat!r}")
     assert not offenders, "Leaked local paths in docs:\n" + "\n".join(offenders)
+
+
+def test_no_stale_brand_references() -> None:
+    """Ensure zero stale pre-rename brand references remain anywhere in the repository."""
+    offenders: list[str] = []
+    for path in _iter_repo_text_files():
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for pat in STALE_BRAND_PATTERNS:
+                if pat in line:
+                    rel = path.relative_to(REPO_ROOT)
+                    offenders.append(f"{rel}:{lineno}: contains {pat!r}")
+    assert not offenders, "Stale brand references found:\n" + "\n".join(offenders)

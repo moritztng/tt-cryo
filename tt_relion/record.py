@@ -1,6 +1,6 @@
-"""Backward-compatibility shim for ``tt_microscopy.refine.record``."""
+"""Backward-compatibility shim for ``tt_cryo.refine.record``."""
 
 import sys
-from tt_microscopy.refine import record as _target
+from tt_cryo.refine import record as _target
 
 sys.modules[__name__] = _target

@@ -1,4 +1,4 @@
-"""Host-only unit tests for the tt-microscopy CLI."""
+"""Host-only unit tests for the tt-cryo CLI."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tt_microscopy import __version__
-from tt_microscopy.cli import main
+from tt_cryo import __version__
+from tt_cryo.cli import main
 
 
 def _run_cli(argv: list[str], capsys) -> tuple[int, dict]:
@@ -20,7 +20,7 @@ def _run_cli(argv: list[str], capsys) -> tuple[int, dict]:
 def test_info_json(capsys):
     rc, data = _run_cli(["info", "--json"], capsys)
     assert rc == 0
-    assert data["package"] == "tt-microscopy"
+    assert data["package"] == "tt-cryo"
     assert data["version"] == __version__
     assert "galaxy" in data["build_presets"]
     assert "galaxy" in data["refine_presets"]
@@ -127,7 +127,7 @@ def test_refine_blush_flag(capsys):
     assert rc == 0
     assert data["blush"] is True
     assert "--external_reconstruct" in data["command"]
-    assert data["env"]["RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE"] == "tt-microscopy blush"
+    assert data["env"]["RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE"] == "tt-cryo blush"
 
 
 def test_refine_rejects_too_few_ranks(capsys):
@@ -228,16 +228,16 @@ def test_pipeline_run_dry_run(capsys, tmp_path: Path):
 
 def test_version_flag():
     proc = subprocess.run(
-        [sys.executable, "-m", "tt_microscopy.cli", "--version"],
+        [sys.executable, "-m", "tt_cryo.cli", "--version"],
         capture_output=True,
         text=True,
         check=True,
     )
-    assert f"tt-microscopy {__version__}" in proc.stdout
+    assert f"tt-cryo {__version__}" in proc.stdout
 
 
 def test_refine_presets_enable_own_direct_and_guard_hifi4():
-    from tt_microscopy.cli import REFINE_PRESETS
+    from tt_cryo.cli import REFINE_PRESETS
 
     ws = REFINE_PRESETS["workstation"]
     for key in ("TT_RELION_RESIDENT", "TT_RELION_OWN_FORM", "TT_RELION_OWN_DIRECT", "TT_RELION_OWN_FOLD"):
@@ -341,21 +341,21 @@ def test_weight_download_offline_error_is_actionable(monkeypatch, tmp_path: Path
     import urllib.error
     import urllib.request
 
-    from tt_microscopy.pick import _common
-    from tt_microscopy.refine import blush
+    from tt_cryo.pick import _common
+    from tt_cryo.refine import blush
 
     def _fail_urlretrieve(url, filename):
         raise urllib.error.URLError("offline")
 
     monkeypatch.setattr(urllib.request, "urlretrieve", _fail_urlretrieve)
-    monkeypatch.setenv("TT_MICROSCOPY_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("TT_CRYO_CACHE_DIR", str(tmp_path))
 
     try:
         _common.ensure_weight("https://example.invalid/w.pt", "topaz/w.pt")
         raise AssertionError("expected RuntimeError")
     except RuntimeError as exc:
         msg = str(exc)
-        assert "TT_MICROSCOPY_CACHE_DIR" in msg
+        assert "TT_CRYO_CACHE_DIR" in msg
         assert str(tmp_path / "weights" / "topaz" / "w.pt") in msg
 
     try:
@@ -363,5 +363,5 @@ def test_weight_download_offline_error_is_actionable(monkeypatch, tmp_path: Path
         raise AssertionError("expected RuntimeError")
     except RuntimeError as exc:
         msg = str(exc)
-        assert "TT_MICROSCOPY_CACHE_DIR" in msg
+        assert "TT_CRYO_CACHE_DIR" in msg
         assert "--model-name" in msg

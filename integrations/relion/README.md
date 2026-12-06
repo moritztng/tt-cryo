@@ -16,7 +16,7 @@ skipped. Every other shape, and any failure, falls through to the existing code,
 degrades to CPU instead of failing the refinement.
 
 `src/acc/tt/tt_bridge.cpp` is the only file in RELION that knows about Python. It embeds one CPython
-interpreter per process and imports `tt_microscopy.refine.relion` (falling back to the `tt_relion.relion`
+interpreter per process and imports `tt_cryo.refine.relion` (falling back to the `tt_relion.relion`
 compatibility shim), passing RELION's own buffers as memoryviews so nothing is copied. The interface is
 plain C++ over plain arrays, so replacing the embedded interpreter with a C++ libttnn implementation later
 needs no change anywhere else in RELION.
@@ -62,7 +62,7 @@ Needs Python development headers (`python3-dev`).
 ## Run
 
 ```sh
-export PYTHONPATH=/path/to/tt-microscopy
+export PYTHONPATH=/path/to/tt-cryo
 export TT_RELION_BACKEND=torch        # or ttnn
 mpirun -n 3 -x PYTHONPATH -x TT_RELION_BACKEND \
     build/bin/relion_refine_mpi --cpu --j 6 ... 
@@ -89,7 +89,7 @@ Environment read by the Python side:
 | `TT_RELION_READ_THREADS` | `0`: RELION reads all images of a job on one thread before the job's threads start (its own behaviour). Default, with the `relion5-read-threads` patch that `build_relion.sh` applies: each thread reads the image of the particle it takes, so the cards do not wait at every job boundary. On 32 cards the E-step of a global iteration fell from 31.5-33.4 s to 30.3-30.4 s and every particle kept its orientation. |
 | `TT_RELION_YIELD_MS` | `<ms>`: threads whose result is in, or that bring a new particle, wait at most this long while a batch leader with a chip reserved sends its batch. Default 250; 0 turns it off. |
 | `TT_RELION_STAGE` | `1` (default): a full batch is written to a chip that still runs the batch before it (its own shared segment, the request waiting in the server's pipe), so the server starts it without a thread being woken in between. A batch that is not full waits for an idle chip as before. Warm two-chip runs cut chip idle from 30 ms to 7 ms a batch at batch 96 (144 s to 132-135 s) and from 11 ms to 3 ms at `--j 160` batch 32 (150 s to 143 s, warm it017 93 s to 83 s). Set `0` to turn off. |
-| `TT_MICROSCOPY_KERNEL_CACHE` / `TT_RELION_KERNEL_CACHE` | `1` (default) or a directory: the chip kernels' sources are copied once to a directory named by their content (`1` = `~/.cache/tt-microscopy/kernels`) and read from there. tt-metal keys a kernel build on the source file's path, so without it the first run from every new copy of the tree builds all kernels again (31 to 83 chip seconds of slow batches in one iteration on two chips; 7 s with the cache on a fresh tree). Set `0` to read sources in place. |
+| `TT_CRYO_KERNEL_CACHE` / `TT_RELION_KERNEL_CACHE` | `1` (default) or a directory: the chip kernels' sources are copied once to a directory named by their content (`1` = `~/.cache/tt-cryo/kernels`) and read from there. tt-metal keys a kernel build on the source file's path, so without it the first run from every new copy of the tree builds all kernels again (31 to 83 chip seconds of slow batches in one iteration on two chips; 7 s with the cache on a fresh tree). Set `0` to read sources in place. |
 | `TT_RELION_SYNC_SLEEP` | `<f>`: the device server sleeps f times a phase's shortest time so far before it waits for the card, instead of holding a host thread busy through the wait. Default `0.85` (cuts coarse server CPU 2.6-3.3x at no wall penalty; set `0` to turn off). |
 | `TT_RELION_OZ_ZIG` | `1` (default): zigzag digit-unit order in `oz_fused` so cores share the heavy high-digit units evenly instead of the last cores setting the wall. Cuts global coarse product ~19 % (E-step 146 s to 118 s warm on two chips). Set `0` for plain k-major order. |
 | `TT_RELION_CHIP_SHIFT` | The card builds a batch's translated images itself from one upload per particle. `0`: the host builds every (particle, translation) row and uploads all of them (84 MB for a fine batch of 21 particles). 17.5 ms against about 250 ms per 1024-row batch on one Blackhole chip; the rows differ from the host's by 9e-8 rms and RELION assigns the same orientations either way. Default 1. |

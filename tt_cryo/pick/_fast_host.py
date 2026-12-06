@@ -1,0 +1,462 @@
+"""Compiled C/OpenMP host prep & unpack helpers for tt_cryo.pick.
+
+All kernels are bit-exact with the pure-NumPy RNE bfloat16 helpers and fall back
+cleanly to None when a C compiler is unavailable.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import subprocess
+import tempfile
+from typing import Any
+
+import numpy as np
+
+_C_SRC = r"""
+#include <math.h>
+#include <stdint.h>
+#include <stddef.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+static inline int pick_num_threads(int cap) {
+#ifdef _OPENMP
+    int nt = omp_get_max_threads();
+    return (nt > cap) ? cap : (nt < 1 ? 1 : nt);
+#else
+    (void)cap;
+    return 1;
+#endif
+}
+
+static inline uint16_t f32_to_bf16_rne(float v) {
+    union { float f; uint32_t u; } x;
+    x.f = v;
+    uint32_t lsb = (x.u >> 16) & 1u;
+    return (uint16_t)((x.u + 0x7FFFu + lsb) >> 16);
+}
+
+static inline float bf16_to_f32(uint16_t u16) {
+    union { uint32_t u; float f; } x;
+    x.u = ((uint32_t)u16) << 16;
+    return x.f;
+}
+
+void std_mean_f32_c(const float *src, int64_t n, double *out_mean, double *out_std) {
+    int nt = pick_num_threads(8);
+    double sum = 0.0;
+    #pragma omp parallel for num_threads(nt) reduction(+:sum) schedule(static) if(n >= 65536)
+    for (int64_t i = 0; i < n; ++i) {
+        sum += (double)src[i];
+    }
+    double mean = (n > 0) ? (sum / (double)n) : 0.0;
+    double sq = 0.0;
+    #pragma omp parallel for num_threads(nt) reduction(+:sq) schedule(static) if(n >= 65536)
+    for (int64_t i = 0; i < n; ++i) {
+        double d = (double)src[i] - mean;
+        sq += d * d;
+    }
+    *out_mean = mean;
+    *out_std = (n > 0) ? sqrt(sq / (double)n) : 0.0;
+}
+
+void denoise_prep_tile_s2d_bf16_c(
+    const float *src,
+    int src_h,
+    int src_w,
+    const int64_t *iy_map,
+    const int64_t *ix_map,
+    int y0,
+    int x0,
+    int padding,
+    int tile,
+    float mean_f,
+    float inv_std,
+    int do_affine,
+    uint16_t *out_u16
+) {
+    int hh = tile / 2;
+    int hw = tile / 2;
+    int sx0 = x0 - padding;
+    int fast_x = (ix_map == NULL) || (sx0 >= 0 && sx0 + tile <= src_w);
+    int nt = pick_num_threads(8);
+
+    #pragma omp parallel for num_threads(nt) schedule(static) if(hh >= 64)
+    for (int ry = 0; ry < hh; ++ry) {
+        int64_t sy0 = (iy_map != NULL) ? iy_map[y0 + 2 * ry] : (int64_t)(y0 + 2 * ry);
+        int64_t sy1 = (iy_map != NULL) ? iy_map[y0 + 2 * ry + 1] : (int64_t)(y0 + 2 * ry + 1);
+        const float *row0 = src + sy0 * (int64_t)src_w;
+        const float *row1 = src + sy1 * (int64_t)src_w;
+        uint16_t *dst = out_u16 + (int64_t)ry * hw * 4;
+
+        if (fast_x) {
+            int base_x = (ix_map != NULL) ? sx0 : x0;
+            const float *r0 = row0 + base_x;
+            const float *r1 = row1 + base_x;
+            if (do_affine) {
+                for (int rx = 0; rx < hw; ++rx) {
+                    int c = 2 * rx;
+                    dst[4 * rx + 0] = f32_to_bf16_rne((r0[c + 0] - mean_f) * inv_std);
+                    dst[4 * rx + 1] = f32_to_bf16_rne((r0[c + 1] - mean_f) * inv_std);
+                    dst[4 * rx + 2] = f32_to_bf16_rne((r1[c + 0] - mean_f) * inv_std);
+                    dst[4 * rx + 3] = f32_to_bf16_rne((r1[c + 1] - mean_f) * inv_std);
+                }
+            } else {
+                for (int rx = 0; rx < hw; ++rx) {
+                    int c = 2 * rx;
+                    dst[4 * rx + 0] = f32_to_bf16_rne(r0[c + 0]);
+                    dst[4 * rx + 1] = f32_to_bf16_rne(r0[c + 1]);
+                    dst[4 * rx + 2] = f32_to_bf16_rne(r1[c + 0]);
+                    dst[4 * rx + 3] = f32_to_bf16_rne(r1[c + 1]);
+                }
+            }
+        } else {
+            if (do_affine) {
+                for (int rx = 0; rx < hw; ++rx) {
+                    int64_t c0 = ix_map[x0 + 2 * rx];
+                    int64_t c1 = ix_map[x0 + 2 * rx + 1];
+                    dst[4 * rx + 0] = f32_to_bf16_rne((row0[c0] - mean_f) * inv_std);
+                    dst[4 * rx + 1] = f32_to_bf16_rne((row0[c1] - mean_f) * inv_std);
+                    dst[4 * rx + 2] = f32_to_bf16_rne((row1[c0] - mean_f) * inv_std);
+                    dst[4 * rx + 3] = f32_to_bf16_rne((row1[c1] - mean_f) * inv_std);
+                }
+            } else {
+                for (int rx = 0; rx < hw; ++rx) {
+                    int64_t c0 = ix_map[x0 + 2 * rx];
+                    int64_t c1 = ix_map[x0 + 2 * rx + 1];
+                    dst[4 * rx + 0] = f32_to_bf16_rne(row0[c0]);
+                    dst[4 * rx + 1] = f32_to_bf16_rne(row0[c1]);
+                    dst[4 * rx + 2] = f32_to_bf16_rne(row1[c0]);
+                    dst[4 * rx + 3] = f32_to_bf16_rne(row1[c1]);
+                }
+            }
+        }
+    }
+}
+
+void denoise_unpack_p2s_chfirst_write_f32_c(
+    const uint16_t *in_u16,
+    int hh,
+    int hw,
+    int pad,
+    int bh,
+    int bw,
+    float *out_f32,
+    int out_w,
+    int y0,
+    int x0,
+    float std_f,
+    float mean_f,
+    int do_affine
+) {
+    int64_t plane = (int64_t)hh * (int64_t)hw;
+    const uint16_t *p00 = in_u16;
+    const uint16_t *p01 = in_u16 + plane;
+    const uint16_t *p10 = in_u16 + 2 * plane;
+    const uint16_t *p11 = in_u16 + 3 * plane;
+    int nt = pick_num_threads(8);
+
+    #pragma omp parallel for num_threads(nt) schedule(static) if(bh >= 128)
+    for (int r = 0; r < bh; ++r) {
+        int py = pad + r;
+        int hy = py >> 1;
+        int ey = py & 1;
+        const uint16_t *r_even = (ey == 0 ? p00 : p10) + (int64_t)hy * hw;
+        const uint16_t *r_odd  = (ey == 0 ? p01 : p11) + (int64_t)hy * hw;
+        float *dst = out_f32 + (int64_t)(y0 + r) * out_w + x0;
+        int px0 = pad;
+        if ((px0 & 1) == 0) {
+            int hx0 = px0 >> 1;
+            int n_pairs = bw >> 1;
+            if (do_affine) {
+                for (int k = 0; k < n_pairs; ++k) {
+                    dst[2 * k + 0] = bf16_to_f32(r_even[hx0 + k]) * std_f + mean_f;
+                    dst[2 * k + 1] = bf16_to_f32(r_odd[hx0 + k])  * std_f + mean_f;
+                }
+                if (bw & 1) {
+                    dst[bw - 1] = bf16_to_f32(r_even[hx0 + n_pairs]) * std_f + mean_f;
+                }
+            } else {
+                for (int k = 0; k < n_pairs; ++k) {
+                    dst[2 * k + 0] = bf16_to_f32(r_even[hx0 + k]);
+                    dst[2 * k + 1] = bf16_to_f32(r_odd[hx0 + k]);
+                }
+                if (bw & 1) {
+                    dst[bw - 1] = bf16_to_f32(r_even[hx0 + n_pairs]);
+                }
+            }
+        } else {
+            for (int c = 0; c < bw; ++c) {
+                int px = px0 + c;
+                uint16_t u = (px & 1) ? r_odd[px >> 1] : r_even[px >> 1];
+                float v = bf16_to_f32(u);
+                dst[c] = do_affine ? (v * std_f + mean_f) : v;
+            }
+        }
+    }
+}
+
+void batch_s2d_2x2_bf16_c(
+    const float *src,
+    int b,
+    int h,
+    int w,
+    uint16_t *out_u16
+) {
+    int hs = h / 2;
+    int ws = w / 2;
+    int64_t total_rows = (int64_t)b * hs;
+    int nt = pick_num_threads(8);
+    #pragma omp parallel for num_threads(nt) schedule(static) if(total_rows >= 256)
+    for (int64_t tr = 0; tr < total_rows; ++tr) {
+        int bi = (int)(tr / hs);
+        int ry = (int)(tr % hs);
+        const float *row0 = src + ((int64_t)bi * h + 2 * ry) * w;
+        const float *row1 = row0 + w;
+        uint16_t *dst = out_u16 + tr * ws * 4;
+        for (int rx = 0; rx < ws; ++rx) {
+            int c = 2 * rx;
+            dst[4 * rx + 0] = f32_to_bf16_rne(row0[c + 0]);
+            dst[4 * rx + 1] = f32_to_bf16_rne(row0[c + 1]);
+            dst[4 * rx + 2] = f32_to_bf16_rne(row1[c + 0]);
+            dst[4 * rx + 3] = f32_to_bf16_rne(row1[c + 1]);
+        }
+    }
+}
+
+void topaz_prep_zero_padded_s2d_bf16_c(
+    const float *src,
+    int src_h,
+    int src_w,
+    int y_off,
+    int x_off,
+    int hs,
+    int ws,
+    uint16_t *out_u16
+) {
+    int nt = pick_num_threads(8);
+    #pragma omp parallel for num_threads(nt) schedule(static) if(hs >= 64)
+    for (int ry = 0; ry < hs; ++ry) {
+        int sy0 = y_off + 2 * ry;
+        int sy1 = sy0 + 1;
+        int v0 = (sy0 >= 0 && sy0 < src_h);
+        int v1 = (sy1 >= 0 && sy1 < src_h);
+        const float *row0 = v0 ? (src + (int64_t)sy0 * src_w) : NULL;
+        const float *row1 = v1 ? (src + (int64_t)sy1 * src_w) : NULL;
+        uint16_t *dst = out_u16 + (int64_t)ry * ws * 4;
+        for (int rx = 0; rx < ws; ++rx) {
+            int sx0 = x_off + 2 * rx;
+            int sx1 = sx0 + 1;
+            float p00 = (v0 && sx0 >= 0 && sx0 < src_w) ? row0[sx0] : 0.0f;
+            float p01 = (v0 && sx1 >= 0 && sx1 < src_w) ? row0[sx1] : 0.0f;
+            float p10 = (v1 && sx0 >= 0 && sx0 < src_w) ? row1[sx0] : 0.0f;
+            float p11 = (v1 && sx1 >= 0 && sx1 < src_w) ? row1[sx1] : 0.0f;
+            dst[4 * rx + 0] = f32_to_bf16_rne(p00);
+            dst[4 * rx + 1] = f32_to_bf16_rne(p01);
+            dst[4 * rx + 2] = f32_to_bf16_rne(p10);
+            dst[4 * rx + 3] = f32_to_bf16_rne(p11);
+        }
+    }
+}
+"""
+
+_LIB: Any = None
+_TRIED = False
+
+
+def _load_lib() -> Any:
+    global _LIB, _TRIED
+    if _TRIED:
+        return _LIB
+    _TRIED = True
+    if os.environ.get("TT_CRYO_FAST_HOST", "1") in ("0", ""):
+        return None
+    h = hashlib.sha256(_C_SRC.encode()).hexdigest()[:12]
+    cache = os.path.join(os.path.expanduser("~"), ".cache", "tt-cryo")
+    so = os.path.join(cache, f"pick_fast_host_{h}.so")
+    try:
+        if not os.path.exists(so):
+            os.makedirs(cache, exist_ok=True)
+            fd, tmp_c = tempfile.mkstemp(suffix=".c", dir=cache)
+            tmp_so = tmp_c[:-2] + ".so"
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(_C_SRC)
+                try:
+                    subprocess.check_call(
+                        ["cc", "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except subprocess.CalledProcessError:
+                    subprocess.check_call(
+                        ["cc", "-O3", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                os.replace(tmp_so, so)
+            finally:
+                for p in (tmp_c, tmp_so):
+                    if os.path.exists(p):
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+        lib = ctypes.CDLL(so)
+        lib.std_mean_f32_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ]
+        lib.std_mean_f32_c.restype = None
+        lib.denoise_prep_tile_s2d_bf16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.denoise_prep_tile_s2d_bf16_c.restype = None
+        lib.denoise_unpack_p2s_chfirst_write_f32_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_int,
+        ]
+        lib.denoise_unpack_p2s_chfirst_write_f32_c.restype = None
+        lib.batch_s2d_2x2_bf16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.batch_s2d_2x2_bf16_c.restype = None
+        lib.topaz_prep_zero_padded_s2d_bf16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.topaz_prep_zero_padded_s2d_bf16_c.restype = None
+        _LIB = lib
+    except Exception:
+        _LIB = None
+    return _LIB
+
+
+def std_mean_f32_fast(arr: np.ndarray) -> tuple[float, float] | None:
+    lib = _load_lib()
+    if lib is None or arr.dtype != np.float32 or not arr.flags["C_CONTIGUOUS"]:
+        return None
+    m = ctypes.c_double(0.0)
+    s = ctypes.c_double(0.0)
+    lib.std_mean_f32_c(arr.ctypes.data, ctypes.c_int64(arr.size), ctypes.byref(m), ctypes.byref(s))
+    return float(s.value), float(m.value)
+
+
+def denoise_prep_tile_s2d_bf16_fast(
+    src_img: np.ndarray,
+    iy_map: np.ndarray | None,
+    ix_map: np.ndarray | None,
+    y0: int,
+    x0: int,
+    padding: int,
+    tile: int,
+    mean_f: float,
+    inv_std: float,
+    do_affine: bool,
+    out_u16: np.ndarray,
+) -> bool:
+    lib = _load_lib()
+    if lib is None or src_img.dtype != np.float32 or not src_img.flags["C_CONTIGUOUS"]:
+        return False
+    if iy_map is not None and (iy_map.dtype != np.int64 or not iy_map.flags["C_CONTIGUOUS"]):
+        return False
+    if ix_map is not None and (ix_map.dtype != np.int64 or not ix_map.flags["C_CONTIGUOUS"]):
+        return False
+    iy_ptr = iy_map.ctypes.data if iy_map is not None else 0
+    ix_ptr = ix_map.ctypes.data if ix_map is not None else 0
+    lib.denoise_prep_tile_s2d_bf16_c(
+        src_img.ctypes.data,
+        int(src_img.shape[0]),
+        int(src_img.shape[1]),
+        iy_ptr,
+        ix_ptr,
+        int(y0),
+        int(x0),
+        int(padding),
+        int(tile),
+        float(mean_f),
+        float(inv_std),
+        1 if do_affine else 0,
+        out_u16.ctypes.data,
+    )
+    return True
+
+
+def denoise_unpack_p2s_chfirst_write_f32_fast(
+    in_u16: np.ndarray,
+    hh: int,
+    hw: int,
+    padding: int,
+    bh: int,
+    bw: int,
+    out_arr: np.ndarray,
+    y0: int,
+    x0: int,
+    std_f: float,
+    mean_f: float,
+    do_affine: bool,
+) -> bool:
+    lib = _load_lib()
+    if lib is None or not in_u16.flags["C_CONTIGUOUS"] or not out_arr.flags["C_CONTIGUOUS"]:
+        return False
+    lib.denoise_unpack_p2s_chfirst_write_f32_c(
+        in_u16.ctypes.data,
+        int(hh),
+        int(hw),
+        int(padding),
+        int(bh),
+        int(bw),
+        out_arr.ctypes.data,
+        int(out_arr.shape[1]),
+        int(y0),
+        int(x0),
+        float(std_f),
+        float(mean_f),
+        1 if do_affine else 0,
+    )
+    return True
+
+
+def batch_s2d_2x2_bf16_fast(src: np.ndarray, out_u16: np.ndarray) -> bool:
+    lib = _load_lib()
+    if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"]:
+        return False
+    b, h, w = src.shape
+    if (h & 1) or (w & 1):
+        return False
+    lib.batch_s2d_2x2_bf16_c(src.ctypes.data, int(b), int(h), int(w), out_u16.ctypes.data)
+    return True
+
+
+def topaz_prep_zero_padded_s2d_bf16_fast(
+    src: np.ndarray,
+    y_off: int,
+    x_off: int,
+    hs: int,
+    ws: int,
+    out_u16: np.ndarray,
+) -> bool:
+    lib = _load_lib()
+    if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"]:
+        return False
+    lib.topaz_prep_zero_padded_s2d_bf16_c(
+        src.ctypes.data,
+        int(src.shape[0]),
+        int(src.shape[1]),
+        int(y_off),
+        int(x_off),
+        int(hs),
+        int(ws),
+        out_u16.ctypes.data,
+    )
+    return True

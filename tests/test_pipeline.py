@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from tt_microscopy.pipeline.runner import ALL_STAGES, STAGES, plan_pipeline, run_pipeline
+from tt_cryo.pipeline.runner import ALL_STAGES, STAGES, plan_pipeline, run_pipeline
 
 
 def test_plan_pipeline_default_and_flags(tmp_path: Path):

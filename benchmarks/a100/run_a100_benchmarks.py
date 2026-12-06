@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fair, reproducible 1x NVIDIA A100 benchmark suite for all 8 tt-microscopy algorithms.
+"""Fair, reproducible 1x NVIDIA A100 benchmark suite for all 8 tt-cryo algorithms.
 
 Measures BOTH stock upstream (default fp32 / default flags) AND best fair GPU mode
 (fp16/bf16 autocast, TF32, cuDNN benchmark, optimal batching, RELION --gpu tuned)
@@ -35,20 +35,20 @@ from typing import Any
 import numpy as np
 import torch
 
-from tt_microscopy.io.mrc import read_mrc, write_mrc
-from tt_microscopy.pick._common import compute_pcc
-from tt_microscopy.pick.class_ranker import load_torch_class_ranker
-from tt_microscopy.pick.denoise import (
+from tt_cryo.io.mrc import read_mrc, write_mrc
+from tt_cryo.pick._common import compute_pcc
+from tt_cryo.pick.class_ranker import load_torch_class_ranker
+from tt_cryo.pick.denoise import (
     compute_psnr_ssim,
     denoise_micrograph,
     load_torch_denoiser,
 )
-from tt_microscopy.pick.topaz import (
+from tt_cryo.pick.topaz import (
     downsample_micrograph,
     load_torch_topaz,
     normalize_micrograph,
 )
-from tt_microscopy.refine.blush import (
+from tt_cryo.refine.blush import (
     BLUSH_VOXEL_SIZE,
     BlushDenoiser,
     compute_fsc,
@@ -1227,7 +1227,7 @@ def bench_motioncor3(motioncor3_bin: Path | None, work_dir: Path, n_runs: int = 
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Fair 1x NVIDIA A100 benchmark suite for tt-microscopy.")
+    ap = argparse.ArgumentParser(description="Fair 1x NVIDIA A100 benchmark suite for tt-cryo.")
     ap.add_argument("--data-dir", required=True, help="Root containing empiar_11807/ and relion50_tutorial/Tutorial5.0/")
     ap.add_argument("--relion-bin", required=True, help="Directory with CUDA-built relion_refine & relion_refine_mpi")
     ap.add_argument("--motioncor3-bin", default="", help="Optional path to CUDA-built MotionCor3 binary")

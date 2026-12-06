@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tt_microscopy.primitives.fft2d_fp32 import (
+from tt_cryo.primitives.fft2d_fp32 import (
     FFT2DFP32,
     _expand_hermitian_2d,
     factor_length,
@@ -94,7 +94,7 @@ def test_next_fast_fft_size() -> None:
 @pytest.mark.parametrize("size", [512, 1024])
 def test_device_fft2d_fp32_parity(chip, size: int) -> None:
     ttnn = pytest.importorskip("ttnn")
-    from tt_microscopy.primitives.device import open_device
+    from tt_cryo.primitives.device import open_device
 
     try:
         dev = open_device(chip)

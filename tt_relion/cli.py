@@ -1,11 +1,11 @@
-"""Backward-compatibility shim for ``tt_microscopy.cli``."""
+"""Backward-compatibility shim for ``tt_cryo.cli``."""
 
 if __name__ == "__main__":
-    from tt_microscopy.cli import main
+    from tt_cryo.cli import main
 
     raise SystemExit(main())
 else:
     import sys
-    from tt_microscopy import cli as _target
+    from tt_cryo import cli as _target
 
     sys.modules[__name__] = _target

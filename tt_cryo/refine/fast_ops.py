@@ -1,0 +1,1131 @@
+"""Small compiled C helpers for bit-exact host array packing in resident.py.
+
+Compiled once on demand into ~/.cache/tt-relion/ with an atomic rename so concurrent device
+servers share one .so without racing. Falls back to pure numpy if no C compiler is available.
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import subprocess
+import tempfile
+
+import numpy as np
+
+_C_SRC = r"""
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+void direct_operands_c(const float *xr, const float *xi, const float *w,
+                       const int32_t *pix, const int32_t *dst_flat,
+                       float *out, int N, int P, int n_pix, int stride) {
+    memset(out, 0, (size_t)N * (size_t)stride * sizeof(float));
+    if (pix == NULL) {
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * stride;
+            for (int j = 0; j < n_pix; j++) {
+                double g = sqrt((double)wx[j]);
+                int d = dst_flat[j];
+                o[d]      = (float)g;
+                o[d + 32] = (float)(g * (double)rx[j]);
+                o[d + 64] = (float)(g * (double)ix[j]);
+            }
+        }
+    } else {
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * stride;
+            for (int j = 0; j < n_pix; j++) {
+                int p = pix[j];
+                double g = sqrt((double)wx[p]);
+                int d = dst_flat[j];
+                o[d]      = (float)g;
+                o[d + 32] = (float)(g * (double)rx[p]);
+                o[d + 64] = (float)(g * (double)ix[p]);
+            }
+        }
+    }
+}
+
+void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
+                          const int32_t *pix, const int32_t *dst_rm,
+                          float *out, int N, int N_pad, int P, int n_pix, int NC) {
+    const size_t pstride = (size_t)NC * 3072;
+    if (pix == NULL) {
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * pstride;
+            for (int c = 0; c < NC; c++) {
+                int j0 = c * 1024;
+                int rem = P - j0;
+                int cnt = rem > 1024 ? 1024 : (rem > 0 ? rem : 0);
+                float *og  = o + (size_t)c * 3072;
+                float *or_ = og + 1024;
+                float *oi_ = og + 2048;
+                for (int l = 0; l < cnt; l++) {
+                    double g = sqrt((double)wx[j0 + l]);
+                    og[l]  = (float)g;
+                    or_[l] = (float)(g * (double)rx[j0 + l]);
+                    oi_[l] = (float)(g * (double)ix[j0 + l]);
+                }
+                if (cnt < 1024) {
+                    size_t z = (size_t)(1024 - cnt) * sizeof(float);
+                    memset(og  + cnt, 0, z);
+                    memset(or_ + cnt, 0, z);
+                    memset(oi_ + cnt, 0, z);
+                }
+            }
+        }
+        if (N_pad > N) {
+            memset(out + (size_t)N * pstride, 0, (size_t)(N_pad - N) * pstride * sizeof(float));
+        }
+    } else {
+        memset(out, 0, (size_t)N_pad * pstride * sizeof(float));
+        for (int i = 0; i < N; i++) {
+            const float *rx = xr + (size_t)i * P;
+            const float *ix = xi + (size_t)i * P;
+            const float *wx = w  + (size_t)i * P;
+            float *o = out + (size_t)i * pstride;
+            for (int j = 0; j < n_pix; j++) {
+                int p = pix[j];
+                double g = sqrt((double)wx[p]);
+                int d = dst_rm[j];
+                o[d]        = (float)g;
+                o[d + 1024] = (float)(g * (double)rx[p]);
+                o[d + 2048] = (float)(g * (double)ix[p]);
+            }
+        }
+    }
+}
+
+int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *ni,
+                    const int64_t *nt, int n_img, int sp, int S, int s0,
+                    double *v_out, float *d2_out, const int64_t *d2_off,
+                    double *rows_out, const int64_t *row_off) {
+    const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
+    const size_t sp2 = (size_t)sp * 2;
+    size_t o_global = 0;
+    double *rp_seq = rows_out;
+    float *dp_seq = d2_out;
+    for (int i = 0; i < n_part; i++) {
+        const int64_t oi = on[i];
+        const int64_t nii = ni[i];
+        const int64_t nti = nt ? nt[i] : 0;
+        int64_t k_row = nii - s0;
+        if (k_row > n_img) k_row = n_img;
+        if (k_row < 0) k_row = 0;
+        int64_t k_d2 = nti - s0;
+        if (k_d2 > n_img) k_d2 = n_img;
+        if (k_d2 < 0) k_d2 = 0;
+        float *dp = d2_out ? (d2_off ? d2_out + d2_off[i] : dp_seq) : NULL;
+        double *rp_part = rows_out ? (row_off ? rows_out + row_off[i] : NULL) : NULL;
+        for (int64_t o = 0; o < oi; o++, o_global++) {
+            double *rp = rp_part ? rp_part + (o * nii + s0) * S : rp_seq;
+            int64_t k_lim = k_row > k_d2 ? k_row : k_d2;
+            if (v_out != NULL) k_lim = n_img;
+            for (int t = 0; t < k_lim; t++) {
+                const uint32_t *p32 = u32 + (o_global * (size_t)n_img + (size_t)t) * sp2;
+                if (p32[sp2 - 1] != 0) return -1;
+                const int need_val = (v_out != NULL) || (dp != NULL && t < k_d2);
+                const int need_row = (rp != NULL && t < k_row);
+                if (!need_val && !need_row) continue;
+                const uint64_t *p64 = (const uint64_t *)p32;
+                if (need_val) {
+                    uint64_t tot = 0;
+                    for (int s = 0; s < sp; s++) tot += p64[s];
+                    double val = (double)tot * scale;
+                    if (v_out != NULL) v_out[o_global * (size_t)n_img + (size_t)t] = val;
+                    if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
+                }
+                if (need_row) {
+                    for (int s = 0; s < S; s++) rp[s] = (double)p64[s] * scale;
+                    rp += S;
+                }
+            }
+            if (!rp_part && rp_seq) rp_seq = rp;
+        }
+        if (dp_seq != NULL && d2_off == NULL) dp_seq += (size_t)nti * (size_t)oi;
+    }
+    return 0;
+}
+
+int unpack_shells_f32_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *ni,
+                        const int64_t *nt, int n_img, int sp, int S, int s0,
+                        double *v_out, float *d2_out, const int64_t *d2_off,
+                        double *rows_out, const int64_t *row_off) {
+    const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
+    const size_t sp1 = (size_t)sp;
+    size_t o_global = 0;
+    float *dp_seq = d2_out;
+    double *rp_seq = rows_out;
+    for (int i = 0; i < n_part; i++) {
+        const int64_t oi = on[i];
+        const int64_t nii = ni[i];
+        const int64_t nti = nt ? nt[i] : 0;
+        int64_t k_row = nii - s0;
+        if (k_row > n_img) k_row = n_img;
+        if (k_row < 0) k_row = 0;
+        int64_t k_d2 = nti - s0;
+        if (k_d2 > n_img) k_d2 = n_img;
+        if (k_d2 < 0) k_d2 = 0;
+        float *dp = d2_out ? (d2_off ? d2_out + d2_off[i] : dp_seq) : NULL;
+        double *rp_part = rows_out ? (row_off ? rows_out + row_off[i] : NULL) : NULL;
+        for (int64_t o = 0; o < oi; o++, o_global++) {
+            double *rp = rp_part ? rp_part + (o * nii + s0) * S : rp_seq;
+            int64_t k_lim = k_row > k_d2 ? k_row : k_d2;
+            if (v_out != NULL) k_lim = n_img;
+            for (int t = 0; t < k_lim; t++) {
+                const uint32_t *p32 = u32 + (o_global * (size_t)n_img + (size_t)t) * sp1;
+                if (p32[sp1 - 1] != 0) return -1;
+                const int need_val = (v_out != NULL) || (dp != NULL && t < k_d2);
+                const int need_row = (rp != NULL && t < k_row);
+                if (!need_val && !need_row) continue;
+                if (need_val) {
+                    uint64_t tot = ((uint64_t)p32[sp1 - 2] << 32) | (uint64_t)p32[sp1 - 3];
+                    double val = (double)tot * scale;
+                    if (v_out != NULL) v_out[o_global * (size_t)n_img + (size_t)t] = val;
+                    if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
+                }
+                if (need_row) {
+                    const float *pf = (const float *)p32;
+                    for (int s = 0; s < S; s++) rp[s] = (double)pf[s];
+                    rp += S;
+                }
+            }
+            if (!rp_part && rp_seq) rp_seq = rp;
+        }
+        if (dp_seq != NULL && d2_off == NULL) dp_seq += (size_t)nti * (size_t)oi;
+    }
+    return 0;
+}
+
+int unpack_fold_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *nt,
+                  int NG, int T, int s0, float *d2_out, const int64_t *d2_off) {
+    const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
+    const int64_t n_img = (int64_t)NG * (int64_t)T;
+    size_t o_global = 0;
+    float *dp_seq = d2_out;
+    for (int i = 0; i < n_part; i++) {
+        const int64_t oi = on[i];
+        const int64_t nti = nt[i];
+        int64_t k_d2 = nti - s0;
+        if (k_d2 > n_img) k_d2 = n_img;
+        if (k_d2 < 0) k_d2 = 0;
+        float *dp = d2_off ? d2_out + d2_off[i] : dp_seq;
+        for (int64_t o = 0; o < oi; o++, o_global++) {
+            const uint32_t *base = u32 + o_global * (size_t)NG * 64;
+            for (int g = 0; g < NG; g++) {
+                if (base[(size_t)g * 64 + 63] != 0) return -1;
+            }
+            for (int64_t t = 0; t < k_d2; t++) {
+                int g = (int)(t / T);
+                int lt = (int)(t - (int64_t)g * T);
+                const uint32_t *p = base + (size_t)g * 64;
+                uint64_t val = ((uint64_t)p[2 * lt + 1] << 32) | (uint64_t)p[2 * lt];
+                dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)((double)val * scale);
+            }
+        }
+        if (d2_off == NULL) dp_seq += (size_t)nti * (size_t)oi;
+    }
+    return 0;
+}
+
+int64_t cand_unpack_raw_c(const uint32_t *o, int stride, const int64_t *cnt,
+                          int nslots, int64_t *idx_out, float *val_out) {
+    int64_t pos = 0;
+    for (int j = 0; j < nslots; j++) {
+        int64_t c = cnt[j];
+        if (c <= 0) continue;
+        const uint32_t *row = o + (size_t)j * (size_t)stride;
+        for (int64_t k = 0; k < c; k++) {
+            idx_out[pos] = (int64_t)row[2 * k];
+            uint32_t vb = row[2 * k + 1];
+            float vf;
+            memcpy(&vf, &vb, sizeof(float));
+            val_out[pos] = vf;
+            pos++;
+        }
+    }
+    return pos;
+}
+
+static void merge_sort_od(int32_t *oo, float *dl, int64_t n, int32_t *tmp_o, float *tmp_d) {
+    const int64_t RUN = 16;
+    for (int64_t start = 0; start < n; start += RUN) {
+        int64_t end = start + RUN < n ? start + RUN : n;
+        for (int64_t i = start + 1; i < end; i++) {
+            int32_t ko = oo[i];
+            float kd = dl[i];
+            int64_t j = i - 1;
+            while (j >= start && oo[j] > ko) {
+                oo[j + 1] = oo[j];
+                dl[j + 1] = dl[j];
+                j--;
+            }
+            oo[j + 1] = ko;
+            dl[j + 1] = kd;
+        }
+    }
+    for (int64_t width = RUN; width < n; width <<= 1) {
+        for (int64_t left = 0; left < n; left += 2 * width) {
+            int64_t mid = left + width;
+            if (mid >= n) continue;
+            int64_t right = left + 2 * width;
+            if (right > n) right = n;
+            if (oo[mid - 1] <= oo[mid]) continue;
+            int64_t i = left, j = mid, k = 0;
+            while (i < mid && j < right) {
+                if (oo[i] <= oo[j]) {
+                    tmp_o[k] = oo[i];
+                    tmp_d[k] = dl[i];
+                    i++;
+                } else {
+                    tmp_o[k] = oo[j];
+                    tmp_d[k] = dl[j];
+                    j++;
+                }
+                k++;
+            }
+            while (i < mid) {
+                tmp_o[k] = oo[i];
+                tmp_d[k] = dl[i];
+                i++; k++;
+            }
+            while (j < right) {
+                tmp_o[k] = oo[j];
+                tmp_d[k] = dl[j];
+                j++; k++;
+            }
+            memcpy(oo + left, tmp_o, (size_t)k * sizeof(int32_t));
+            memcpy(dl + left, tmp_d, (size_t)k * sizeof(float));
+        }
+    }
+}
+
+int64_t window_cut_count_c(int n_chunks,
+                           const int64_t *const *rr_ptrs,
+                           const float *const *vv_ptrs,
+                           const int64_t *lens,
+                           const double *plt, const int64_t *pn,
+                           int64_t R, int64_t N, double window,
+                           double *best, int64_t *row_cnt) {
+    for (int64_t p = 0; p < N; p++) best[p] = INFINITY;
+    memset(row_cnt, 0, (size_t)R * sizeof(int64_t));
+    for (int c = 0; c < n_chunks; c++) {
+        const int64_t *rr = rr_ptrs[c];
+        const float *vv = vv_ptrs[c];
+        int64_t len = lens[c];
+        for (int64_t i = 0; i < len; i++) {
+            int64_t r = rr[i];
+            if (r < 0 || r >= R) return -1;
+            double v = 2.0 * (double)vv[i] + plt[r];
+            int64_t p = pn[r];
+            if (v < best[p]) best[p] = v;
+        }
+    }
+    for (int64_t p = 0; p < N; p++) {
+        if (!isfinite(best[p])) return -2;
+    }
+    int64_t total = 0;
+    for (int c = 0; c < n_chunks; c++) {
+        const int64_t *rr = rr_ptrs[c];
+        const float *vv = vv_ptrs[c];
+        int64_t len = lens[c];
+        for (int64_t i = 0; i < len; i++) {
+            int64_t r = rr[i];
+            double dl = 2.0 * (double)vv[i] + plt[r] - best[pn[r]];
+            if (dl < window) {
+                row_cnt[r]++;
+                total++;
+            }
+        }
+    }
+    return total;
+}
+
+
+int64_t dense_window_cut_count_c(int n_chunks,
+                                 const float *const *d_ptrs,
+                                 const int64_t *o_pads,
+                                 const int64_t *o_lens,
+                                 const int64_t *dr,
+                                 const double *plt,
+                                 const int64_t *pn,
+                                 int64_t R, int64_t N, double window,
+                                 double *best, int64_t *row_cnt) {
+    int64_t total_O = 0;
+    for (int c = 0; c < n_chunks; c++) total_O += o_lens[c];
+    int use_omp = (R >= 16 && R * total_O >= 65536);
+    double *rmin = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
+    if (!rmin) return -1;
+    #pragma omp parallel for schedule(static) num_threads(8) if(use_omp)
+    for (int64_t r = 0; r < R; r++) {
+        int64_t dr_r = dr[r];
+        float mn = INFINITY;
+        for (int c = 0; c < n_chunks; c++) {
+            const float *row = d_ptrs[c] + dr_r * o_pads[c];
+            int64_t O = o_lens[c];
+            for (int64_t j = 0; j < O; j++) {
+                float v = row[j];
+                if (v < mn) mn = v;
+            }
+        }
+        rmin[r] = 2.0 * (double)mn + plt[r];
+    }
+    for (int64_t p = 0; p < N; p++) best[p] = INFINITY;
+    for (int64_t r = 0; r < R; r++) {
+        int64_t p = pn[r];
+        if (rmin[r] < best[p]) best[p] = rmin[r];
+    }
+    free(rmin);
+    for (int64_t p = 0; p < N; p++) {
+        if (!isfinite(best[p])) return -2;
+    }
+    int64_t total = 0;
+    #pragma omp parallel for schedule(static) reduction(+:total) num_threads(8) if(use_omp)
+    for (int64_t r = 0; r < R; r++) {
+        int64_t dr_r = dr[r];
+        double plt_r = plt[r];
+        double best_p = best[pn[r]];
+        double thr = (best_p + window - plt_r) * 0.5;
+        float thr_f = (float)thr;
+        if (isfinite(thr_f)) {
+            while (isfinite(thr_f) && ((2.0 * (double)thr_f + plt_r) - best_p) >= window) {
+                thr_f = nextafterf(thr_f, -INFINITY);
+            }
+            for (;;) {
+                float nxt = nextafterf(thr_f, INFINITY);
+                if (!isfinite(nxt) || ((2.0 * (double)nxt + plt_r) - best_p) >= window) break;
+                thr_f = nxt;
+            }
+        }
+        int64_t cnt = 0;
+        for (int c = 0; c < n_chunks; c++) {
+            const float *row = d_ptrs[c] + dr_r * o_pads[c];
+            int64_t O = o_lens[c];
+            int64_t c_cnt = 0;
+            for (int64_t j = 0; j < O; j++) {
+                c_cnt += (row[j] <= thr_f);
+            }
+            cnt += c_cnt;
+        }
+        row_cnt[r] = cnt;
+        total += cnt;
+    }
+    return total;
+}
+
+int dense_window_cut_scatter_c(int n_chunks,
+                               const float *const *d_ptrs,
+                               const int64_t *o_pads,
+                               const int64_t *o_offs,
+                               const int64_t *o_lens,
+                               const int64_t *dr,
+                               const double *plt,
+                               const int64_t *pn,
+                               int64_t R, double window,
+                               const double *best, const int64_t *row_cnt,
+                               int32_t *out_rr, int32_t *out_oo, float *out_dl) {
+    int64_t *off = (int64_t *)malloc((size_t)(R + 1) * sizeof(int64_t));
+    if (!off) return -1;
+    off[0] = 0;
+    for (int64_t r = 0; r < R; r++) off[r + 1] = off[r] + row_cnt[r];
+    int64_t total_out = off[R];
+    int use_omp = (R >= 16 && total_out >= 32768);
+    #pragma omp parallel for schedule(static) num_threads(8) if(use_omp)
+    for (int64_t r = 0; r < R; r++) {
+        if (row_cnt[r] == 0) continue;
+        int64_t dr_r = dr[r];
+        double plt_r = plt[r];
+        double best_p = best[pn[r]];
+        double thr = (best_p + window - plt_r) * 0.5;
+        float thr_f = (float)thr;
+        if (isfinite(thr_f)) {
+            while (isfinite(thr_f) && ((2.0 * (double)thr_f + plt_r) - best_p) >= window) {
+                thr_f = nextafterf(thr_f, -INFINITY);
+            }
+            for (;;) {
+                float nxt = nextafterf(thr_f, INFINITY);
+                if (!isfinite(nxt) || ((2.0 * (double)nxt + plt_r) - best_p) >= window) break;
+                thr_f = nxt;
+            }
+        }
+        int64_t pos = off[r];
+        int32_t r32 = (int32_t)r;
+        for (int c = 0; c < n_chunks; c++) {
+            const float *row = d_ptrs[c] + dr_r * o_pads[c];
+            int64_t O = o_lens[c];
+            int32_t o0 = (int32_t)o_offs[c];
+            for (int64_t j = 0; j < O; j++) {
+                float v = row[j];
+                if (v <= thr_f) {
+                    out_rr[pos] = r32;
+                    out_oo[pos] = o0 + (int32_t)j;
+                    out_dl[pos] = (float)((2.0 * (double)v + plt_r) - best_p);
+                    pos++;
+                }
+            }
+        }
+    }
+    free(off);
+    return 0;
+}
+
+int window_cut_scatter_sort_c(int n_chunks,
+                              const int64_t *const *rr_ptrs,
+                              const int64_t *const *oo_ptrs,
+                              const float *const *vv_ptrs,
+                              const int64_t *lens,
+                              const double *plt, const int64_t *pn,
+                              int64_t R, double window,
+                              const double *best, const int64_t *row_cnt,
+                              int32_t *out_rr, int32_t *out_oo, float *out_dl) {
+    int64_t *off = (int64_t *)malloc((size_t)(R + 1) * sizeof(int64_t));
+    int64_t *cur = (int64_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int64_t));
+    uint8_t *sorted = (uint8_t *)malloc((size_t)(R > 0 ? R : 1));
+    int32_t *last_o = (int32_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int32_t));
+    if (!off || !cur || !sorted || !last_o) {
+        free(off); free(cur); free(sorted); free(last_o);
+        return -1;
+    }
+    off[0] = 0;
+    int64_t max_cnt = 0;
+    for (int64_t r = 0; r < R; r++) {
+        int64_t cnt = row_cnt[r];
+        off[r + 1] = off[r] + cnt;
+        cur[r] = off[r];
+        sorted[r] = 1;
+        last_o[r] = INT32_MIN;
+        if (cnt > max_cnt) max_cnt = cnt;
+    }
+    for (int c = 0; c < n_chunks; c++) {
+        const int64_t *rr = rr_ptrs[c];
+        const int64_t *oo = oo_ptrs[c];
+        const float *vv = vv_ptrs[c];
+        int64_t len = lens[c];
+        for (int64_t i = 0; i < len; i++) {
+            int64_t r = rr[i];
+            double dl = 2.0 * (double)vv[i] + plt[r] - best[pn[r]];
+            if (dl < window) {
+                int64_t pos = cur[r]++;
+                int32_t o32 = (int32_t)oo[i];
+                out_rr[pos] = (int32_t)r;
+                out_oo[pos] = o32;
+                out_dl[pos] = (float)dl;
+                if (o32 < last_o[r]) sorted[r] = 0;
+                last_o[r] = o32;
+            }
+        }
+    }
+    if (max_cnt > 1) {
+        int32_t *tmp_o = (int32_t *)malloc((size_t)max_cnt * sizeof(int32_t));
+        float *tmp_d = (float *)malloc((size_t)max_cnt * sizeof(float));
+        if (!tmp_o || !tmp_d) {
+            free(tmp_o); free(tmp_d);
+            free(off); free(cur); free(sorted); free(last_o);
+            return -1;
+        }
+        for (int64_t r = 0; r < R; r++) {
+            int64_t cnt = row_cnt[r];
+            if (cnt > 1 && !sorted[r]) {
+                merge_sort_od(out_oo + off[r], out_dl + off[r], cnt, tmp_o, tmp_d);
+            }
+        }
+        free(tmp_o);
+        free(tmp_d);
+    }
+    free(off);
+    free(cur);
+    free(sorted);
+    free(last_o);
+    return 0;
+}
+
+/*
+ * Exact float32 2D bilinear projection for K classes (mdlZ == 0).
+ * mdls: K * nvox * 2 float32 (contiguous [K, X*Y, 2])
+ * eul:  O_tot * 9 float32
+ * cls_counts: K int32
+ * x, y: P float32
+ * out_r, out_i: O_tot * P float32
+ */
+void project_2d_multi_c(
+    const float * __restrict__ mdls,
+    const float * __restrict__ eul,
+    const int32_t * __restrict__ cls_counts,
+    int K,
+    const float * __restrict__ x,
+    const float * __restrict__ y,
+    int P,
+    int X,
+    int Y,
+    int initY,
+    int maxR2,
+    float pf,
+    float * __restrict__ out_r,
+    float * __restrict__ out_i
+) {
+    const int64_t nvox = (int64_t)X * (int64_t)Y;
+    const int64_t max_base = nvox > (int64_t)X + 2 ? (nvox - (int64_t)X - 2) : 0;
+
+    int *cls_off = (int *)malloc((size_t)(K + 1) * sizeof(int));
+    if (!cls_off) return;
+    cls_off[0] = 0;
+    for (int k = 0; k < K; k++) cls_off[k + 1] = cls_off[k] + cls_counts[k];
+
+    /* Check if all non-empty classes share identical orientation matrices (common Class2D case). */
+    int first_k = -1;
+    int shared_eul = 1;
+    for (int k = 0; k < K; k++) {
+        if (cls_counts[k] <= 0) continue;
+        if (first_k < 0) { first_k = k; continue; }
+        if (cls_counts[k] != cls_counts[first_k] ||
+            memcmp(eul + (size_t)cls_off[k] * 9, eul + (size_t)cls_off[first_k] * 9,
+                   (size_t)cls_counts[k] * 9 * sizeof(float)) != 0) {
+            shared_eul = 0;
+            break;
+        }
+    }
+    if (first_k < 0) {
+        free(cls_off);
+        return;
+    }
+
+    if (shared_eul) {
+        const int cnt = cls_counts[first_k];
+        const size_t np = (size_t)cnt * (size_t)P;
+        int32_t *base_arr = (int32_t *)malloc(np * sizeof(int32_t));
+        float *fx_arr = (float *)malloc(np * sizeof(float));
+        float *fy_arr = (float *)malloc(np * sizeof(float));
+        uint8_t *flags = (uint8_t *)malloc(np * sizeof(uint8_t)); /* bit0=inside, bit1=invers */
+        if (base_arr && fx_arr && fy_arr && flags) {
+            const float *ek = eul + (size_t)cls_off[first_k] * 9;
+            #pragma omp parallel for schedule(static) if(cnt >= 8)
+            for (int oi = 0; oi < cnt; oi++) {
+                const float e0 = ek[oi * 9 + 0], e1 = ek[oi * 9 + 1];
+                const float e3 = ek[oi * 9 + 3], e4 = ek[oi * 9 + 4];
+                const size_t row = (size_t)oi * (size_t)P;
+                for (int pi = 0; pi < P; pi++) {
+                    const float xx = x[pi], yy = y[pi];
+                    float xp = (e0 * xx + e1 * yy) * pf;
+                    float yp = (e3 * xx + e4 * yy) * pf;
+                    const int inside = ((int64_t)truncf(xp * xp + yp * yp) <= (int64_t)maxR2) ? 1 : 0;
+                    const int invers = (xp < 0.0f) ? 1 : 0;
+                    if (invers) { xp = -xp; yp = -yp; }
+                    const float x0f = floorf(xp);
+                    const float y0f = floorf(yp);
+                    int64_t b = ((int64_t)y0f - (int64_t)initY) * (int64_t)X + (int64_t)x0f;
+                    if (b < 0) b = 0;
+                    else if (b > max_base) b = max_base;
+                    base_arr[row + pi] = (int32_t)b;
+                    fx_arr[row + pi] = xp - x0f;
+                    fy_arr[row + pi] = yp - y0f;
+                    flags[row + pi] = (uint8_t)(inside | (invers << 1));
+                }
+            }
+            #pragma omp parallel for schedule(static) if(K >= 2)
+            for (int k = 0; k < K; k++) {
+                if (cls_counts[k] <= 0) continue;
+                const float *mk = mdls + (size_t)k * (size_t)nvox * 2;
+                float *orr = out_r + (size_t)cls_off[k] * (size_t)P;
+                float *ori = out_i + (size_t)cls_off[k] * (size_t)P;
+                for (size_t idx = 0; idx < np; idx++) {
+                    const uint8_t fl = flags[idx];
+                    if (!(fl & 1)) {
+                        orr[idx] = 0.0f;
+                        ori[idx] = 0.0f;
+                        continue;
+                    }
+                    const int32_t b = base_arr[idx];
+                    const float fx = fx_arr[idx];
+                    const float fy = fy_arr[idx];
+                    const int64_t i00 = (int64_t)b * 2;
+                    const int64_t i01 = i00 + 2;
+                    const int64_t i10 = i00 + (int64_t)X * 2;
+                    const int64_t i11 = i10 + 2;
+                    const float r00 = mk[i00],     im00 = mk[i00 + 1];
+                    const float r01 = mk[i01],     im01 = mk[i01 + 1];
+                    const float r10 = mk[i10],     im10 = mk[i10 + 1];
+                    const float r11 = mk[i11],     im11 = mk[i11 + 1];
+                    const float rx0 = r00 + (r01 - r00) * fx;
+                    const float rx1 = r10 + (r11 - r10) * fx;
+                    const float ix0 = im00 + (im01 - im00) * fx;
+                    const float ix1 = im10 + (im11 - im10) * fx;
+                    const float vr = rx0 + (rx1 - rx0) * fy;
+                    const float vi = ix0 + (ix1 - ix0) * fy;
+                    orr[idx] = vr;
+                    ori[idx] = (fl & 2) ? -vi : vi;
+                }
+            }
+            free(base_arr); free(fx_arr); free(fy_arr); free(flags);
+            free(cls_off);
+            return;
+        }
+        free(base_arr); free(fx_arr); free(fy_arr); free(flags);
+    }
+
+    /* General per-class orientation sets. */
+    #pragma omp parallel for schedule(dynamic) if(K >= 2)
+    for (int k = 0; k < K; k++) {
+        const int cnt = cls_counts[k];
+        if (cnt <= 0) continue;
+        const float *ek = eul + (size_t)cls_off[k] * 9;
+        const float *mk = mdls + (size_t)k * (size_t)nvox * 2;
+        float *orr = out_r + (size_t)cls_off[k] * (size_t)P;
+        float *ori = out_i + (size_t)cls_off[k] * (size_t)P;
+        for (int oi = 0; oi < cnt; oi++) {
+            const float e0 = ek[oi * 9 + 0], e1 = ek[oi * 9 + 1];
+            const float e3 = ek[oi * 9 + 3], e4 = ek[oi * 9 + 4];
+            const size_t row = (size_t)oi * (size_t)P;
+            for (int pi = 0; pi < P; pi++) {
+                const float xx = x[pi], yy = y[pi];
+                float xp = (e0 * xx + e1 * yy) * pf;
+                float yp = (e3 * xx + e4 * yy) * pf;
+                if ((int64_t)truncf(xp * xp + yp * yp) > (int64_t)maxR2) {
+                    orr[row + pi] = 0.0f;
+                    ori[row + pi] = 0.0f;
+                    continue;
+                }
+                const int invers = (xp < 0.0f) ? 1 : 0;
+                if (invers) { xp = -xp; yp = -yp; }
+                const float x0f = floorf(xp);
+                const float y0f = floorf(yp);
+                const float fx = xp - x0f;
+                const float fy = yp - y0f;
+                int64_t b = ((int64_t)y0f - (int64_t)initY) * (int64_t)X + (int64_t)x0f;
+                if (b < 0) b = 0;
+                else if (b > max_base) b = max_base;
+                const int64_t i00 = b * 2;
+                const int64_t i01 = i00 + 2;
+                const int64_t i10 = i00 + (int64_t)X * 2;
+                const int64_t i11 = i10 + 2;
+                const float r00 = mk[i00],     im00 = mk[i00 + 1];
+                const float r01 = mk[i01],     im01 = mk[i01 + 1];
+                const float r10 = mk[i10],     im10 = mk[i10 + 1];
+                const float r11 = mk[i11],     im11 = mk[i11 + 1];
+                const float rx0 = r00 + (r01 - r00) * fx;
+                const float rx1 = r10 + (r11 - r10) * fx;
+                const float ix0 = im00 + (im01 - im00) * fx;
+                const float ix1 = im10 + (im11 - im10) * fx;
+                orr[row + pi] = rx0 + (rx1 - rx0) * fy;
+                const float vi = ix0 + (ix1 - ix0) * fy;
+                ori[row + pi] = invers ? -vi : vi;
+            }
+        }
+    }
+    free(cls_off);
+}
+"""
+
+_LIB = None
+_TRIED = False
+
+
+def _load_lib():
+    global _LIB, _TRIED
+    if _TRIED:
+        return _LIB
+    _TRIED = True
+    if os.environ.get("TT_RELION_FAST_OPS", "1") in ("0", ""):
+        return None
+    h = hashlib.sha256((_C_SRC + "|ffp-contract=off").encode()).hexdigest()[:12]
+    cache = os.path.join(os.path.expanduser("~"), ".cache", "tt-cryo")
+    so = os.path.join(cache, f"fast_ops_{h}.so")
+    try:
+        if not os.path.exists(so):
+            os.makedirs(cache, exist_ok=True)
+            fd, tmp_c = tempfile.mkstemp(suffix=".c", dir=cache)
+            tmp_so = tmp_c[:-2] + ".so"
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(_C_SRC)
+                for _flags in (
+                    ["-O3", "-march=native", "-ffp-contract=off", "-fopenmp"],
+                    ["-O3", "-ffp-contract=off", "-fopenmp"],
+                    ["-O3", "-ffp-contract=off"],
+                    ["-O3"],
+                ):
+                    try:
+                        subprocess.check_call(
+                            ["cc"] + _flags + ["-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        break
+                    except subprocess.CalledProcessError:
+                        if _flags == ["-O3"]:
+                            raise
+                os.replace(tmp_so, so)
+            finally:
+                for p in (tmp_c, tmp_so):
+                    if os.path.exists(p):
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+        lib = ctypes.CDLL(so)
+        lib.direct_operands_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4
+        lib.direct_operands_c.restype = None
+        lib.direct_operands_rm_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 5
+        lib.direct_operands_rm_c.restype = None
+        lib.unpack_shells_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.unpack_shells_c.restype = ctypes.c_int
+        lib.unpack_shells_f32_c.argtypes = lib.unpack_shells_c.argtypes
+        lib.unpack_shells_f32_c.restype = ctypes.c_int
+        lib.unpack_fold_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.unpack_fold_c.restype = ctypes.c_int
+        lib.cand_unpack_raw_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.cand_unpack_raw_c.restype = ctypes.c_int64
+        lib.window_cut_count_c.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.window_cut_count_c.restype = ctypes.c_int64
+        lib.window_cut_scatter_sort_c.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+            ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.window_cut_scatter_sort_c.restype = ctypes.c_int
+        lib.dense_window_cut_count_c.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_double,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.dense_window_cut_count_c.restype = ctypes.c_int64
+        lib.dense_window_cut_scatter_c.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.dense_window_cut_scatter_c.restype = ctypes.c_int
+        lib.project_2d_multi_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.project_2d_multi_c.restype = None
+        _LIB = lib
+    except Exception:
+        _LIB = None
+    return _LIB
+
+
+_r, _c = np.divmod(np.arange(1024).reshape(32, 32), 32)
+_FACE = ((_r // 16) * 2 + _c // 16) * 256 + (_r % 16) * 16 + _c % 16
+_INV_FACE = np.empty(1024, dtype=np.int32)
+_INV_FACE[_FACE.ravel()] = np.arange(1024, dtype=np.int32)
+
+
+def slot_to_dst_flat(slot: np.ndarray) -> np.ndarray:
+    """Flat index in [NC, 32, 96] (channel 0) for each slot = ch*1024 + lane."""
+    s = np.asarray(slot, dtype=np.int32)
+    pos = _INV_FACE[s & 1023]
+    return (((s >> 10) * 32 + (pos >> 5)) * 96 + (pos & 31)).astype(np.int32)
+
+
+def direct_operands_fast(xr, xi, w, NC, dst_flat, pix=None):
+    """Bit-exact [N, NC, 32, 96] fp32 (g, g*xr, g*xi) in tile face layout, or None if C helper unavailable."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    xr_c = np.ascontiguousarray(xr, dtype=np.float32)
+    xi_c = np.ascontiguousarray(xi, dtype=np.float32)
+    w_c = np.ascontiguousarray(w, dtype=np.float32)
+    N, P = xr_c.shape
+    out = np.empty((N, NC, 32, 96), dtype=np.float32)
+    pix_ptr = None if pix is None else pix.ctypes.data
+    lib.direct_operands_c(
+        xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
+        pix_ptr, dst_flat.ctypes.data, out.ctypes.data,
+        N, P, len(dst_flat), NC * 32 * 96,
+    )
+    return out
+
+
+def slot_to_dst_rm(slot: np.ndarray) -> np.ndarray:
+    """Flat index in [NC, 3, 1024] (channel 0) for each slot = ch*1024 + lane (linear tile-face order)."""
+    s = np.asarray(slot, dtype=np.int32)
+    return ((s >> 10) * 3072 + (s & 1023)).astype(np.int32)
+
+
+def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0):
+    """Bit-exact [N_pad, NC, 3, 1024] fp32 (g, g*xr, g*xi) in linear tile-face order for ROW_MAJOR upload."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    xr_c = np.ascontiguousarray(xr, dtype=np.float32)
+    xi_c = np.ascontiguousarray(xi, dtype=np.float32)
+    w_c = np.ascontiguousarray(w, dtype=np.float32)
+    N, P = xr_c.shape
+    N_pad = max(N, int(n_pad))
+    out = np.empty((N_pad, NC, 3, 1024), dtype=np.float32)
+    pix_ptr = None if pix is None else pix.ctypes.data
+    dst_ptr = None if dst_rm is None else dst_rm.ctypes.data
+    n_pix = 0 if dst_rm is None else len(dst_rm)
+    lib.direct_operands_rm_c(
+        xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
+        pix_ptr, dst_ptr, out.ctypes.data,
+        N, N_pad, P, n_pix, NC,
+    )
+    return out
+
+
+def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None, nt=None, d2_out=None,
+                       s0=0, d2_off=None, row_off=None, f32=False):
+    """Unpack writer FOLD=2 (or FOLD=3 when f32=True) uint32 -> v [sum(on), n_img] (or True if d2_out filled).
+
+    Supports multi-shot (s0 >= 0, per-particle d2_off / row_off) so direct shm writes work even when
+    ni.max() > NG * T or len(sel) < N. Returns None if C helper unavailable.
+    """
+    lib = _load_lib()
+    if lib is None:
+        return None
+    u_c = np.ascontiguousarray(u32, dtype=np.uint32)
+    on_c = np.ascontiguousarray(on, dtype=np.int64)
+    ni_c = np.ascontiguousarray(ni, dtype=np.int64)
+    nt_c = None if nt is None else np.ascontiguousarray(nt, dtype=np.int64)
+    do_c = None if d2_off is None else np.ascontiguousarray(d2_off, dtype=np.int64)
+    ro_c = None if row_off is None else np.ascontiguousarray(row_off, dtype=np.int64)
+    tot_o = int(on_c.sum())
+    v = None if (d2_out is not None and nt_c is not None) else np.empty((tot_o, n_img), dtype=np.float64)
+    v_ptr = 0 if v is None else v.ctypes.data
+    d_ptr = 0 if (d2_out is None or nt_c is None) else d2_out.ctypes.data
+    do_ptr = 0 if (do_c is None or d_ptr == 0) else do_c.ctypes.data
+    nt_ptr = 0 if nt_c is None else nt_c.ctypes.data
+    r_ptr = 0 if rows_out is None else rows_out.ctypes.data
+    ro_ptr = 0 if (ro_c is None or r_ptr == 0) else ro_c.ctypes.data
+    fn = lib.unpack_shells_f32_c if f32 else lib.unpack_shells_c
+    rc = fn(
+        u_c.ctypes.data, len(on_c), on_c.ctypes.data, ni_c.ctypes.data,
+        nt_ptr, int(n_img), int(sp), int(S), int(s0),
+        v_ptr, d_ptr, do_ptr, r_ptr, ro_ptr,
+    )
+    assert rc == 0, "a lane sum outside the range of the chip's fold"
+    return True if v is None else v
+
+
+def unpack_fold_fast(u32, on, nt, NG, T, d2_out, s0=0, d2_off=None):
+    """Unpack writer FOLD=1 uint32 [sum(on), NG, 64] directly into transposed [nt_i, on_i] float32 d2_out."""
+    lib = _load_lib()
+    if lib is None:
+        return False
+    u_c = np.ascontiguousarray(u32, dtype=np.uint32)
+    on_c = np.ascontiguousarray(on, dtype=np.int64)
+    nt_c = np.ascontiguousarray(nt, dtype=np.int64)
+    do_c = None if d2_off is None else np.ascontiguousarray(d2_off, dtype=np.int64)
+    do_ptr = 0 if do_c is None else do_c.ctypes.data
+    rc = lib.unpack_fold_c(
+        u_c.ctypes.data, len(on_c), on_c.ctypes.data, nt_c.ctypes.data,
+        int(NG), int(T), int(s0), d2_out.ctypes.data, do_ptr,
+    )
+    assert rc == 0, "a lane sum outside the range of the chip's fold"
+    return True
+
+
+def cand_unpack_raw_fast(o, cnt):
+    """Unpack cand_compact OUT [nslots, stride] uint32 using cnt [nslots] int64 -> (idx int64, val float32)."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    o_c = np.ascontiguousarray(o.view(np.uint32))
+    cnt_c = np.ascontiguousarray(cnt, dtype=np.int64)
+    total = int(cnt_c.sum())
+    idx = np.empty(total, dtype=np.int64)
+    val = np.empty(total, dtype=np.float32)
+    if total > 0:
+        lib.cand_unpack_raw_c(
+            o_c.ctypes.data, int(o_c.shape[1]), cnt_c.ctypes.data, int(len(cnt_c)),
+            idx.ctypes.data, val.ctypes.data,
+        )
+    return idx, val
+
+
+def window_cut_fast(rr_list, oo_list, vv_list, plt, pn, N, window):
+    """Bit-exact C candidate window filter + (row, orientation) stable sort, or None if unavailable.
+
+    Replaces single-threaded numpy concatenate + two global argsort passes in Resident._window_cut
+    with streaming per-row bucket scatter and in-cache stable merge sort.
+    """
+    lib = _load_lib()
+    if lib is None or not rr_list:
+        return None
+    n_chunks = len(rr_list)
+    rr_c = [np.ascontiguousarray(a, dtype=np.int64) for a in rr_list]
+    oo_c = [np.ascontiguousarray(a, dtype=np.int64) for a in oo_list]
+    vv_c = [np.ascontiguousarray(a, dtype=np.float32) for a in vv_list]
+    plt_c = np.ascontiguousarray(plt, dtype=np.float64)
+    pn_c = np.ascontiguousarray(pn, dtype=np.int64)
+    R = int(len(pn_c))
+    rr_ptrs = np.array([a.ctypes.data for a in rr_c], dtype=np.uint64)
+    oo_ptrs = np.array([a.ctypes.data for a in oo_c], dtype=np.uint64)
+    vv_ptrs = np.array([a.ctypes.data for a in vv_c], dtype=np.uint64)
+    lens = np.array([len(a) for a in rr_c], dtype=np.int64)
+    best = np.empty(int(N), dtype=np.float64)
+    row_cnt = np.empty(R, dtype=np.int64)
+    total = int(lib.window_cut_count_c(
+        n_chunks, rr_ptrs.ctypes.data, vv_ptrs.ctypes.data, lens.ctypes.data,
+        plt_c.ctypes.data, pn_c.ctypes.data, R, int(N), float(window),
+        best.ctypes.data, row_cnt.ctypes.data,
+    ))
+    if total == -1:
+        raise AssertionError("negative or out-of-range row index in candidate window")
+    if total == -2:
+        raise AssertionError("a particle's window missed its own best sample")
+    out_rr = np.empty(total, dtype=np.int32)
+    out_oo = np.empty(total, dtype=np.int32)
+    out_dl = np.empty(total, dtype=np.float32)
+    if total > 0:
+        rc = lib.window_cut_scatter_sort_c(
+            n_chunks, rr_ptrs.ctypes.data, oo_ptrs.ctypes.data, vv_ptrs.ctypes.data,
+            lens.ctypes.data, plt_c.ctypes.data, pn_c.ctypes.data, R, float(window),
+            best.ctypes.data, row_cnt.ctypes.data,
+            out_rr.ctypes.data, out_oo.ctypes.data, out_dl.ctypes.data,
+        )
+        if rc != 0:
+            return None
+    return out_rr, out_oo, out_dl, best
+
+
+def dense_window_cut_fast(chunks, dr, plt, pn, N, window):
+    """OpenMP-parallel bit-exact candidate extraction directly from dense [rows, O_pad] float32 chunks.
+
+    Eliminates numpy [dr, :O] slice copy, np.flatnonzero, np.divmod, and sorting because chunks
+    are traversed in ascending orientation order. Returns (rr, oo, dl, best) or None.
+    """
+    lib = _load_lib()
+    if lib is None or not chunks:
+        return None
+    dr_c = np.ascontiguousarray(dr, dtype=np.int64)
+    plt_c = np.ascontiguousarray(plt, dtype=np.float64)
+    pn_c = np.ascontiguousarray(pn, dtype=np.int64)
+    R = len(dr_c)
+    chunks_sorted = sorted(chunks, key=lambda item: item[1])
+    nc = len(chunks_sorted)
+    d_arrs = [np.ascontiguousarray(d, dtype=np.float32) for d, _, _ in chunks_sorted]
+    d_ptrs = (ctypes.c_void_p * nc)(*[a.ctypes.data for a in d_arrs])
+    o_pads = np.array([a.shape[1] for a in d_arrs], dtype=np.int64)
+    o_offs = np.array([int(o0) for _, o0, _ in chunks_sorted], dtype=np.int64)
+    o_lens = np.array([int(O) for _, _, O in chunks_sorted], dtype=np.int64)
+    best = np.empty(N, dtype=np.float64)
+    row_cnt = np.empty(R, dtype=np.int64)
+    total = int(lib.dense_window_cut_count_c(
+        nc, d_ptrs, o_pads.ctypes.data, o_lens.ctypes.data,
+        dr_c.ctypes.data, plt_c.ctypes.data, pn_c.ctypes.data,
+        R, int(N), float(window), best.ctypes.data, row_cnt.ctypes.data,
+    ))
+    if total < 0:
+        return None
+    out_rr = np.empty(total, dtype=np.int32)
+    out_oo = np.empty(total, dtype=np.int32)
+    out_dl = np.empty(total, dtype=np.float32)
+    if total > 0:
+        rc = lib.dense_window_cut_scatter_c(
+            nc, d_ptrs, o_pads.ctypes.data, o_offs.ctypes.data, o_lens.ctypes.data,
+            dr_c.ctypes.data, plt_c.ctypes.data, pn_c.ctypes.data,
+            R, float(window), best.ctypes.data, row_cnt.ctypes.data,
+            out_rr.ctypes.data, out_oo.ctypes.data, out_dl.ctypes.data,
+        )
+        if rc != 0:
+            return None
+    return out_rr, out_oo, out_dl, best
+
+
+def project_2d_multi_host(mdls, eul, cls_counts, x, y, X, Y, initY, maxR2, pf):
+    """Exact float32 2D bilinear projection for K classes (mdlZ == 0).
+
+    mdls: [K, X*Y, 2] float32 array or sequence of K [X*Y, 2] float32 arrays.
+    eul: [O_total, 9] float32, cls_counts: length-K int sequence summing to O_total.
+    x, y: [P] float32 pixel coordinates.
+    Returns (ref_r, ref_i) float32 [O_total, P], matching RELION AccProjectorKernel::project2Dmodel.
+    """
+    x = np.asarray(x, np.float32)
+    y = np.asarray(y, np.float32)
+    eul = np.asarray(eul, np.float32).reshape(-1, 9)
+    counts = [int(c) for c in cls_counts]
+    O_tot, P = sum(counts), x.size
+    out_r = np.zeros((O_tot, P), np.float32)
+    out_i = np.zeros((O_tot, P), np.float32)
+    if O_tot == 0 or P == 0:
+        return out_r, out_i
+    lib = _load_lib()
+    if lib is not None:
+        m_arr = np.ascontiguousarray(mdls, dtype=np.float32)
+        e_arr = np.ascontiguousarray(eul, dtype=np.float32)
+        c_arr = np.ascontiguousarray(counts, dtype=np.int32)
+        x_arr = np.ascontiguousarray(x, dtype=np.float32)
+        y_arr = np.ascontiguousarray(y, dtype=np.float32)
+        lib.project_2d_multi_c(
+            m_arr.ctypes.data, e_arr.ctypes.data, c_arr.ctypes.data, len(counts),
+            x_arr.ctypes.data, y_arr.ctypes.data, int(P),
+            int(X), int(Y), int(initY), int(maxR2), float(pf),
+            out_r.ctypes.data, out_i.ctypes.data,
+        )
+        return out_r, out_i
+    pf32 = np.float32(pf)
+    nvox = int(X) * int(Y)
+    max_base = max(0, nvox - int(X) - 2)
+    last_e = None
+    last_c = None
+    o = 0
+    for k, cnt in enumerate(counts):
+        if cnt <= 0:
+            continue
+        ek = eul[o:o + cnt]
+        if last_e is None or ek.shape != last_e.shape or not np.array_equal(ek, last_e):
+            xp = (ek[:, 0:1] * x[None, :] + ek[:, 1:2] * y[None, :]) * pf32
+            yp = (ek[:, 3:4] * x[None, :] + ek[:, 4:5] * y[None, :]) * pf32
+            inside = np.trunc(xp * xp + yp * yp).astype(np.int64) <= int(maxR2)
+            invers = xp < np.float32(0.0)
+            xp = np.where(invers, -xp, xp)
+            yp = np.where(invers, -yp, yp)
+            x0 = np.floor(xp)
+            y0 = np.floor(yp)
+            fx = (xp - x0).astype(np.float32)[..., None]
+            fy = (yp - y0).astype(np.float32)[..., None]
+            base = (y0.astype(np.int64) - int(initY)) * int(X) + x0.astype(np.int64)
+            base = np.clip(base, 0, max_base)
+            last_e = ek
+            last_c = (base, fx, fy, invers, inside)
+        else:
+            base, fx, fy, invers, inside = last_c
+        m = np.asarray(mdls[k], np.float32).reshape(-1, 2)
+        d00 = m[base]
+        d01 = m[base + 1]
+        d10 = m[base + int(X)]
+        d11 = m[base + int(X) + 1]
+        dx0 = d00 + (d01 - d00) * fx
+        dx1 = d10 + (d11 - d10) * fx
+        val = dx0 + (dx1 - dx0) * fy
+        out_r[o:o + cnt] = np.where(inside, val[..., 0], np.float32(0.0))
+        out_i[o:o + cnt] = np.where(inside, np.where(invers, -val[..., 1], val[..., 1]), np.float32(0.0))
+        o += cnt
+    return out_r, out_i
+

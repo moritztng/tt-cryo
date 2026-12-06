@@ -1,6 +1,6 @@
 # Benchmarks and Measurement Protocol
 
-Every performance number in `tt-microscopy` follows two rules:
+Every performance number in `tt-cryo` follows two rules:
 
 1. **Clock discipline**: Blackhole throughput scales linearly with AICLK. Every timed run samples `/sys/class/tenstorrent/tenstorrent!<idx>/tt_aiclk` during active compute and reports min/median/max MHz. Measurements below 1200 MHz are rejected as clock-throttling artifacts.
 2. **Fair baselines**: GPU and CPU baselines run the same datasets, protocols, and RELION CPU speed patches, tuned to their best configuration. Every NVIDIA A100 comparison reports both stock upstream defaults and the fastest verified GPU configuration (TF32, fp16/bf16 autocast, optimal batching, full-frame vs tiled, and tuned RELION thread/pool flags). Where Tenstorrent currently trails A100, the number is published as-is alongside the measured bottleneck.
@@ -114,7 +114,7 @@ Measured on 1x Blackhole p300c at verified active AICLK 1343 to 1350 MHz (median
 | `4096x4096` (Falcon4 / EER) | 176.34 | 1.00e-5 | 38.82 | 0.3268 (`B=1`) / 0.2763 (`B=8`) | 1343 to 1350 MHz |
 | `4092x5760` (K3) | 279.95 | 1.00e-5 | 43.76 | 0.8821 (`B=1`) / 0.8841 (`B=4`) | 1343 to 1350 MHz |
 
-End-to-end Blackhole MotionCor3 (`tt-microscopy motioncorr --backend blackhole`, `40x4096x4096` movie, active AICLK 1343 to 1350 MHz):
+End-to-end Blackhole MotionCor3 (`tt-cryo motioncorr --backend blackhole`, `40x4096x4096` movie, active AICLK 1343 to 1350 MHz):
 
 | Mode | 1x Blackhole | 4-Chip QuietBox 2 Throughput | Shift RMS vs CPU | Dose-Weighted PCC | Active AICLK |
 |---|---:|---:|---:|---:|---|
