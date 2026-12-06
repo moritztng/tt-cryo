@@ -26,7 +26,7 @@ from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast,
                        dense_window_cut_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
 _OZ_CAND_COMPACT = cand_compact
-from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
+from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, fold_lanes_fp32, proj_rot
 
 KRUN = 480      # oz_fused's longest K run (15 tiles)
 # TT_RELION_K_FIT=1: the product's runs are sized to K. Padded to whole 480-wide runs, a 576-column product (285
@@ -75,6 +75,8 @@ SHELL_F32 = os.environ.get("TT_RELION_SHELL_F32", "1") not in ("0", "")
 # 1: the chip adds the direct form's 1,024 lane sums itself (exactly, in the writer) and 256 B per orientation come
 # back. 0: the lane sums come back, 4 KB per (orientation, translation), and are added here.
 OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
+# 1: replace proj_rot scalar RISC-V fold with FPU 2-slice bf16->fp32 reduction (fold_lanes_fp32)
+FAST_FOLD = int(os.environ.get("TT_RELION_FAST_FOLD", "1"))
 # d2 uploads each particle's weighted image once and the chip makes the translated rows (Resident._shift). The host
 # form (TT_RELION_CHIP_SHIFT=0) builds every row in float64 and uploads all of them: 84 MB for a fine batch of
 # 21 particles, 250 ms of a busy host per batch against 18 ms on the chip.
@@ -238,6 +240,7 @@ class Resident:
         self._lane_xy = {}      # key -> (lx_far, ly_far, lx, ly, pix_i32, dst_flat)
         self.model_key = self.ref_key = None
         self._rmin_ovf = 0
+        self._dense_ovf = {}
         self.refs = []          # per orientation chunk: dict(O, B, B2) before the first batch, digits after
         self.bal = None         # the K-diagonal balance of the held reference set, image side, per product
         # where a batch's wall goes: operand build on the host, then the chip (dev_s, split into its phases with
@@ -374,6 +377,7 @@ class Resident:
             self.model_key = key
             self.refs, self.bal, self.ref_key = e["refs"], e["bal"], e["ref_key"]
             self._rmin_ovf = 0
+        self._dense_ovf = {}
         if maxR2 is not None:
             self.set_radius(maxR2)
         return True
@@ -459,6 +463,7 @@ class Resident:
         self.tab, self.geom, self.pf, self.model_key = tab, geom, pf, key
         self.refs, self.bal, self.ref_key = [], None, None
         self._rmin_ovf = 0
+        self._dense_ovf = {}
         self.c["model_s"] += time.time() - t0
 
     def set_radius(self, maxR2):
@@ -501,6 +506,7 @@ class Resident:
             e = self.models[self.model_key]
             e["refs"], e["bal"], e["ref_key"] = [], None, None
         self._rmin_ovf = 0
+        self._dense_ovf = {}
 
     # ---- reference side ------------------------------------------------------------------------------------
     def _kchip(self, re, im):
@@ -661,8 +667,10 @@ class Resident:
                 r_, c_ = np.divmod(i, O)
                 rr.append(r_); oo.append(c_ + o0); vv.append(d.reshape(-1)[i])
 
-        overflowed = []
-        if compact_chunks:
+        dkey = (self.model_key, total_O)
+        skip_compact = bool(compact_chunks) and self._dense_ovf.get(dkey, 0) >= 2
+        overflowed = list(compact_chunks) if skip_compact else []
+        if compact_chunks and not skip_compact:
             t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
                                     dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
             ts = self._sub("rd_thr_s", ts)
@@ -687,7 +695,7 @@ class Resident:
                         r_, c_ = np.divmod(res[0], O)
                         rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
 
-        if overflowed and rmin_lazy and not rmin_exact and self.dev is not None:
+        if overflowed and not skip_compact and rmin_lazy and not rmin_exact and self.dev is not None:
             self._rmin_ovf += 1
             ts = time.time()
             items = [row_min_enqueue(D, O) for D, _o0, O in kept]
@@ -720,6 +728,8 @@ class Resident:
             ttnn.deallocate(t_thr_ex)
             overflowed = still
 
+        if overflowed and not skip_compact:
+            self._dense_ovf[dkey] = self._dense_ovf.get(dkey, 0) + 1
         if not rr and (overflowed or small_chunks):
             dense_raw = []
             for D, o0, O in overflowed:
@@ -1652,9 +1662,18 @@ class Resident:
                 else:
                     t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
                 p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
-                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T, fold=bool(OWN_FOLD), groups=NG,
+                use_fast_fold = (
+                    shells is None and OWN_FOLD and FAST_FOLD
+                    and len(oi) * NG * T * 4096 <= min(max(self.free // 3, 1 << 28), 1 << 31)
+                )
+                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
+                             fold=bool(OWN_FOLD) and not use_fast_fold, groups=NG,
                              half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
                              shell_f32=SHELL_F32)
+                if use_fast_fold:
+                    F = fold_lanes_fp32(D)
+                    ttnn.deallocate(D)
+                    D = F
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, getattr(proj_rot, "last_variant", None)), len(oi))
                 sh = None
                 v = None
@@ -1689,6 +1708,18 @@ class Resident:
                         assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
                         u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
                         v, sh = u64.sum(-1) * 2.0 ** -40, u64[:, :, :shells[2]] * 2.0 ** -40
+                elif use_fast_fold:
+                    v = np.ascontiguousarray(ttnn.to_torch(D).numpy()).reshape(-1)[:len(oi) * NG * T].reshape(len(oi), NG * T)
+                    if direct_d2:
+                        off_p = 0
+                        for i, doff in zip(ids, d2_off[ids]):
+                            on_i, nt_i = int(on[i]), int(nt[i])
+                            k = min(nt_i - s0, NG * T)
+                            if k > 0:
+                                out_d2[doff:doff + nt_i * on_i].reshape(nt_i, on_i)[s0:s0 + k] = v[off_p:off_p + on_i, :k].T
+                            off_p += on_i
+                        d2_filled = True
+                        v = None
                 elif OWN_FOLD:
                     u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
                     u32 = (u.view(np.uint32) if u.itemsize == 4 else u.astype(np.uint32)).reshape(len(oi), NG, 64)

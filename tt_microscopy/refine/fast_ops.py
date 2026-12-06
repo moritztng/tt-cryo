@@ -393,13 +393,22 @@ int64_t dense_window_cut_count_c(int n_chunks,
         int64_t dr_r = dr[r];
         double plt_r = plt[r];
         double best_p = best[pn[r]];
+        double thr = (best_p + window - plt_r) * 0.5;
+        float thr_f = (float)thr;
+        float thr_lo = nextafterf(thr_f, -INFINITY);
+        float thr_hi = nextafterf(thr_f, INFINITY);
         int64_t cnt = 0;
         for (int c = 0; c < n_chunks; c++) {
             const float *row = d_ptrs[c] + dr_r * o_pads[c];
             int64_t O = o_lens[c];
             for (int64_t j = 0; j < O; j++) {
-                double dl = (2.0 * (double)row[j] + plt_r) - best_p;
-                if (dl < window) cnt++;
+                float v = row[j];
+                if (v <= thr_lo) {
+                    cnt++;
+                } else if (v <= thr_hi) {
+                    double dl = (2.0 * (double)v + plt_r) - best_p;
+                    if (dl < window) cnt++;
+                }
             }
         }
         row_cnt[r] = cnt;
@@ -428,6 +437,8 @@ int dense_window_cut_scatter_c(int n_chunks,
         int64_t dr_r = dr[r];
         double plt_r = plt[r];
         double best_p = best[pn[r]];
+        double thr = (best_p + window - plt_r) * 0.5;
+        float thr_hi = nextafterf((float)thr, INFINITY);
         int64_t pos = off[r];
         int32_t r32 = (int32_t)r;
         for (int c = 0; c < n_chunks; c++) {
@@ -435,12 +446,15 @@ int dense_window_cut_scatter_c(int n_chunks,
             int64_t O = o_lens[c];
             int32_t o0 = (int32_t)o_offs[c];
             for (int64_t j = 0; j < O; j++) {
-                double dl = (2.0 * (double)row[j] + plt_r) - best_p;
-                if (dl < window) {
-                    out_rr[pos] = r32;
-                    out_oo[pos] = o0 + (int32_t)j;
-                    out_dl[pos] = (float)dl;
-                    pos++;
+                float v = row[j];
+                if (v <= thr_hi) {
+                    double dl = (2.0 * (double)v + plt_r) - best_p;
+                    if (dl < window) {
+                        out_rr[pos] = r32;
+                        out_oo[pos] = o0 + (int32_t)j;
+                        out_dl[pos] = (float)dl;
+                        pos++;
+                    }
                 }
             }
         }
