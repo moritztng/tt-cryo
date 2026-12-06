@@ -49,7 +49,7 @@ def factor_length(n: int) -> tuple[int, int]:
         if n2 == 1 and n > 64:
             continue
         tile_align = int(n1 % 32 == 0) + int(n2 % 32 == 0)
-        pow2_bonus = int((n1 & (n1 - 1)) == 0) + int((n2 & (n2 - 1)) == 0)
+        pow2_bonus = int(n1 >= 32 and (n1 & (n1 - 1)) == 0) + int(n2 >= 32 and (n2 & (n2 - 1)) == 0)
         score = (tile_align, pow2_bonus, -max(n1, n2))
         if best_score is None or score > best_score:
             best_score = score
@@ -331,7 +331,17 @@ class FFT2DFP32:
         f1r_np, f1i_np = _dft_matrix(n1, inverse=inverse)
         f1r = self._to_tt(f1r_np, tile=True)
         f1i = self._to_tt(f1i_np, tile=True)
-        f1_ri = self._to_tt(np.concatenate([f1r_np, f1i_np], axis=1), tile=True)
+        def _make_ri_padded(fr_a: np.ndarray, fi_a: np.ndarray) -> np.ndarray:
+            nd = fr_a.shape[0]
+            npad = ((nd + 31) // 32) * 32
+            if npad == nd:
+                return np.concatenate([fr_a, fi_a], axis=1)
+            out_a = np.zeros((nd, 2 * npad), dtype=np.float32)
+            out_a[:, :nd] = fr_a
+            out_a[:, npad : npad + nd] = fi_a
+            return out_a
+
+        f1_ri = self._to_tt(_make_ri_padded(f1r_np, f1i_np), tile=True)
         f1_ri_oz = self._make_ozaki_ri(f1r_np, f1i_np) if self.precision == "fp32" else None
 
         if n2 == 1:
@@ -365,7 +375,7 @@ class FFT2DFP32:
                 f1_ri=f1_ri,
                 f2r=self._to_tt(f2r_np, tile=True),
                 f2i=self._to_tt(f2i_np, tile=True),
-                f2_ri=self._to_tt(np.concatenate([f2r_np, f2i_np], axis=1), tile=True),
+                f2_ri=self._to_tt(_make_ri_padded(f2r_np, f2i_np), tile=True),
                 twr=self._to_tt(twr_np[None, :, :], tile=True),
                 twi=self._to_tt(twi_np[None, :, :], tile=True),
                 f1_ri_oz=f1_ri_oz,
@@ -494,17 +504,20 @@ class FFT2DFP32:
             ttnn.deallocate(ai_fi)
             return ar_fr, ar_fi
 
-        # Fast path: fused [fr | fi] matmul when n_dim is tile-aligned
-        if n_dim % 32 == 0:
+        # Fast path: fused [fr | fi] matmul (supports both 2D and 3D inputs, padded to 32 cols)
+        if f_ri is not None:
+            n_pad = ((n_dim + 31) // 32) * 32
+            leading = [int(d) for d in tuple(ar.shape)[:-1]]
+            s0 = [0] * len(leading)
             pr = self._mm_fast(ar, f_ri)
-            ar_fr = ttnn.slice(pr, [0, 0], [rows, n_dim])
-            ar_fi = ttnn.slice(pr, [0, n_dim], [rows, 2 * n_dim])
+            ar_fr = ttnn.slice(pr, [*s0, 0], [*leading, n_dim])
+            ar_fi = ttnn.slice(pr, [*s0, n_pad], [*leading, n_pad + n_dim])
             ttnn.deallocate(pr)
             if ai is None:
                 return ar_fr, ar_fi
             pi = self._mm_fast(ai, f_ri)
-            ai_fr = ttnn.slice(pi, [0, 0], [rows, n_dim])
-            ai_fi = ttnn.slice(pi, [0, n_dim], [rows, 2 * n_dim])
+            ai_fr = ttnn.slice(pi, [*s0, 0], [*leading, n_dim])
+            ai_fi = ttnn.slice(pi, [*s0, n_pad], [*leading, n_pad + n_dim])
             ttnn.deallocate(pi)
             ttnn.sub_(ar_fr, ai_fi)
             ttnn.add_(ar_fi, ai_fr)
