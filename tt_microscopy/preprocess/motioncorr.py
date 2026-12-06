@@ -1259,30 +1259,28 @@ class MotionCor3Engine:
             p_bin = 2 if (patch_h >= 512 and patch_w >= 512) else 1
             pxh, pxw = patch_h // p_bin, patch_w // p_bin
 
+            g_pbin_x = global_shifts[:, 0] / float(p_bin)
+            g_pbin_y = global_shifts[:, 1] / float(p_bin)
             if p_bin > 1 and h % p_bin == 0 and w % p_bin == 0:
                 ds_frames = pre_ds2 if (p_bin == 2 and pre_ds2 is not None) else _box_downsample(frames, p_bin)
                 ds_h, ds_w = ds_frames.shape[1], ds_frames.shape[2]
-                int_gx = np.rint(global_shifts[:, 0] / float(p_bin)).astype(int)
-                int_gy = np.rint(global_shifts[:, 1] / float(p_bin)).astype(int)
-                res_gx = (global_shifts[:, 0] / float(p_bin) - int_gx).astype(np.float32)
-                res_gy = (global_shifts[:, 1] / float(p_bin) - int_gy).astype(np.float32)
+                int_gx = np.rint(g_pbin_x).astype(int)
+                int_gy = np.rint(g_pbin_y).astype(int)
             else:
                 ds_frames = None
                 ds_h, ds_w = h, w
                 int_gx = np.rint(global_shifts[:, 0]).astype(int)
                 int_gy = np.rint(global_shifts[:, 1]).astype(int)
-                res_gx = ((global_shifts[:, 0] - int_gx) / float(p_bin)).astype(np.float32)
-                res_gy = ((global_shifts[:, 1] - int_gy) / float(p_bin)).astype(np.float32)
 
             pfy = np.fft.fftfreq(pxh).astype(np.float32)[None, :, None]
             pfx = np.fft.rfftfreq(pxw).astype(np.float32)[None, None, :]
-            res_phase = (-2.0 * np.pi) * (res_gx[:, None, None] * pfx + res_gy[:, None, None] * pfy)
-            res_ramp = (np.cos(res_phase) + 1j * np.sin(res_phase)).astype(np.complex64)
 
             patch_shifts = np.zeros((py, px, n_frames, 2), dtype=np.float64)
             centers = np.zeros((py * px, 2), dtype=np.float64)
             idx = 0
             patch_buf = np.empty((n_frames, pxh, pxw), dtype=np.float32)
+            patch_res_gx = np.empty(n_frames, dtype=np.float32)
+            patch_res_gy = np.empty(n_frames, dtype=np.float32)
             for iy, y0 in enumerate(ys):
                 for ix, x0 in enumerate(xs):
                     centers[idx, 0] = x0 + 0.5 * patch_w
@@ -1295,6 +1293,8 @@ class MotionCor3Engine:
                             sy0 = int(np.clip(dy0 - int_gy[t], 0, ds_h - pxh))
                             sx0 = int(np.clip(dx0 - int_gx[t], 0, ds_w - pxw))
                             patch_buf[t] = ds_frames[t, sy0 : sy0 + pxh, sx0 : sx0 + pxw]
+                            patch_res_gx[t] = float(g_pbin_x[t] - (dx0 - sx0))
+                            patch_res_gy[t] = float(g_pbin_y[t] - (dy0 - sy0))
                     else:
                         for t in range(n_frames):
                             sy0 = int(np.clip(y0 - int_gy[t], 0, h - patch_h))
@@ -1304,23 +1304,32 @@ class MotionCor3Engine:
                                 patch_buf[t] = crop.reshape(pxh, p_bin, pxw, p_bin).mean(axis=(1, 3))
                             else:
                                 patch_buf[t] = crop
+                            patch_res_gx[t] = float((global_shifts[t, 0] - (x0 - sx0)) / float(p_bin))
+                            patch_res_gy[t] = float((global_shifts[t, 1] - (y0 - sy0)) / float(p_bin))
                     patch_search = max(4, min(cfg.search_window, 16, pxh // 4, pxw // 4))
+                    # Match physical resolution cutoff between global (xcf_bin) and patch (p_bin) grids:
+                    # r^2 in pixel^-2 scales as (p_bin / xcf_bin)^2, so bfactor in pixel^2 scales as (xcf_bin / p_bin)^2.
+                    patch_bfactor = float(cfg.bfactor) * (float(xcf_bin) / float(p_bin)) ** 2
                     if self.device is not None and pxh % 32 == 0 and pxw % 32 == 0:
                         local_sh = self._align_frames_on_device(
                             patch_buf,
-                            bfactor=cfg.bfactor,
+                            bfactor=patch_bfactor,
                             max_iter=max(3, cfg.max_iter - 2),
                             tol_px=cfg.tol_px / float(p_bin),
                             search_window=patch_search,
-                            pre_shifts=(res_gx, res_gy),
+                            pre_shifts=(patch_res_gx, patch_res_gy),
                         )
                     else:
+                        res_phase = (-2.0 * np.pi) * (
+                            patch_res_gx[:, None, None] * pfx + patch_res_gy[:, None, None] * pfy
+                        )
+                        res_ramp = (np.cos(res_phase) + 1j * np.sin(res_phase)).astype(np.complex64)
                         patch_specs = self.fft.rfft2(patch_buf) * res_ramp
                         local_sh = self._align_spectra_iterative(
                             patch_specs,
                             pxh,
                             pxw,
-                            bfactor=cfg.bfactor,
+                            bfactor=patch_bfactor,
                             max_iter=max(3, cfg.max_iter - 2),
                             tol_px=cfg.tol_px / float(p_bin),
                             search_window=patch_search,

@@ -280,11 +280,15 @@ def _run_4chip_mode(
             res_json = tmp_path / f"result_{c}.json"
             out_dir = tmp_path / f"out_{c}"
 
+            per_worker_threads = max(1, (os.cpu_count() or 8) // max(1, len(chips)))
             env = os.environ.copy()
             env["TT_VISIBLE_DEVICES"] = str(c)
             env["TT_BIO_LEASE_CARDS"] = str(c)
             env["TT_BIO_LEASE_HOLDER"] = lease_holder
-            env["OMP_NUM_THREADS"] = str(eer_threads)
+            env["OMP_NUM_THREADS"] = str(per_worker_threads)
+            env["OPENBLAS_NUM_THREADS"] = str(per_worker_threads)
+            env["MKL_NUM_THREADS"] = str(per_worker_threads)
+            env["NUMEXPR_NUM_THREADS"] = str(per_worker_threads)
 
             cmd = [
                 sys.executable,
