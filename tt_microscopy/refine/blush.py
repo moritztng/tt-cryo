@@ -1839,7 +1839,7 @@ class BlushDenoiser:
         elif active_coords:
             # Batch blocks in pairs (B=2) when >=2 blocks so one trace amortizes s<=32 latency
             # and overlaps host prep + overlap-add with async Blackhole trace execution.
-            batch_sz = 2 if len(active_coords) >= 2 else 1
+            batch_sz = 2
             batches: list[list[tuple[int, int, int]]] = []
             for idx_c in range(0, len(active_coords), batch_sz):
                 batches.append(active_coords[idx_c : idx_c + batch_sz])
