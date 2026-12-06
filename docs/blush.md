@@ -55,12 +55,12 @@ Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`stride
 
 | Box | Blocks | Blackhole total (ms/blk) | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | AICLK (MHz) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 128 | 27 | **0.54 s** (18.7 ms) | 1.05 s | 0.43 s | 4.62 s | 0.999901 | 0.999833 | 1337 to 1350 |
-| 192 | 117 | **1.84 s** (14.6 ms) | 3.29 s | 0.82 s | 19.07 s | 0.999846 | 0.999858 | 1343 to 1350 |
-| 256 | 287 | **4.88 s** (15.6 ms) | 8.74 s | 2.50 s | 38.70 s | 0.999514 | 0.999311 | 1337 to 1350 |
-| 360 (non-32) | 913 | **14.22 s** (14.2 ms) | 25.74 s | 6.53 s | 1.08 s/1-blk ref | 0.999946 (center64) | 0.999950 (center64) | 1337 to 1350 |
+| 128 | 27 | **0.42 s** (11.8 ms) | 1.05 s | 0.43 s | 4.62 s | 0.999681 | 0.999713 | 1350 |
+| 192 | 117 | **1.67 s** (11.4 ms) | 3.29 s | 0.82 s | 19.07 s | 0.999763 | 0.999860 | 1337 to 1350 |
+| 256 | 287 | **4.41 s** (11.3 ms) | 8.74 s | 2.50 s | 38.70 s | 0.999922 | 0.999951 | 1331 to 1350 |
+| 360 (non-32) | 913 | **13.99 s** (11.4 ms) | 25.74 s | 6.53 s | 1.08 s/1-blk ref | 0.999953 (center64) | 0.999961 (center64) | 1337 to 1350 |
 
-Dual-block (`B=2`) traced execution with L1-resident activations and a bf16-safe `InstanceNorm3d` variance reduction brings end-to-end throughput to **14.2 to 18.7 ms/block** across 128^3 to 360^3, beating stock upstream `relion-blush` on 1x A100 raw across every volume size (**1.79x to 1.94x**) and delivering **2.60x to 4.63x per dollar** (DGX / QuietBox 2) and **1.19x to 2.12x per dollar** (PCIe / QuietBox 2) vs custom batched `fp16 B=16` A100. See [`docs/benchmarks.md`](benchmarks.md).
+Dual-block (`B=2`) traced execution with `HEIGHT_SHARDED` `bfloat8_b` `conv2d` depth shift-add at `s=64`, tile-aligned `32->64` trilinear upsampling, and a bf16-safe `InstanceNorm3d` variance reduction brings model throughput to **11.3 to 11.8 ms/block** across 128^3 to 360^3, beating stock upstream `relion-blush` on 1x A100 raw across every volume size (**1.84x to 2.48x**) and beating custom batched `fp16 B=16` A100 raw at 128^3 (`0.42 s` vs `0.43 s`). See [`docs/benchmarks.md`](benchmarks.md).
 
 ## Implementation notes
 
