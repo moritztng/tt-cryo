@@ -55,12 +55,12 @@ Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`stride
 
 | Box | Blocks | Blackhole total (ms/blk) | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | AICLK (MHz) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 128 | 27 | **0.42 s** (11.8 ms) | 1.05 s | 0.43 s | 4.62 s | 0.999681 | 0.999713 | 1350 |
-| 192 | 117 | **1.67 s** (11.4 ms) | 3.29 s | 0.82 s | 19.07 s | 0.999763 | 0.999860 | 1337 to 1350 |
-| 256 | 287 | **4.41 s** (11.3 ms) | 8.74 s | 2.50 s | 38.70 s | 0.999922 | 0.999951 | 1331 to 1350 |
-| 360 (non-32) | 913 | **13.99 s** (11.4 ms) | 25.74 s | 6.53 s | 1.08 s/1-blk ref | 0.999953 (center64) | 0.999961 (center64) | 1337 to 1350 |
+| 128 | 27 | **0.28 s** (9.88 ms) | 1.05 s | 0.43 s | 3.59 s | 0.999875 | 0.999791 | 1350 |
+| 192 | 117 | **1.18 s** (9.59 ms) | 3.29 s | 0.82 s | 15.08 s | 0.999689 | 0.999768 | 1337 to 1350 |
+| 256 | 287 | **2.95 s** (9.56 ms) | 8.74 s | 2.50 s | 40.51 s | 0.999026 | 0.998505 | 1331 to 1350 |
+| 360 (non-32) | 913 | **9.43 s** (9.68 ms) | 25.74 s | 6.53 s | 1.09 s/1-blk ref | 0.999971 (center64) | 0.999976 (center64) | 1331 to 1350 |
 
-Dual-block (`B=2`) traced execution with `HEIGHT_SHARDED` `bfloat8_b` `conv2d` depth shift-add at `s=64`, tile-aligned `32->64` trilinear upsampling, and a bf16-safe `InstanceNorm3d` variance reduction brings model throughput to **11.3 to 11.8 ms/block** across 128^3 to 360^3, beating stock upstream `relion-blush` on 1x A100 raw across every volume size (**1.84x to 2.48x**) and beating custom batched `fp16 B=16` A100 raw at 128^3 (`0.42 s` vs `0.43 s`). See [`docs/benchmarks.md`](benchmarks.md).
+Dual-block (`B=2`) traced execution with `HEIGHT_SHARDED` `bfloat16` `conv2d` depth shift-add at `s=64/32/16`, fused `layer_norm` at `s=4/8`, tile-aligned `32->64` trilinear upsampling, and OpenMP C host preprocessing/overlap-add brings model throughput to **9.56 to 9.88 ms/block** (and cuts `360^3` host overhead from `3.57 s` to `0.60 s`), beating stock upstream `relion-blush` on 1x A100 raw across every volume size (**2.73x to 3.75x**) and beating custom batched `fp16 B=16` A100 raw at 128^3 (`0.28 s` vs `0.43 s`, **1.54x faster**). See [`docs/benchmarks.md`](benchmarks.md).
 
 ## Implementation notes
 
