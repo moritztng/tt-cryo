@@ -1050,6 +1050,8 @@ class MotionCor3Engine:
                 xcf_frames = _box_downsample(pre_ds2, 2)
             else:
                 xcf_frames = _box_downsample(frames, xcf_bin)
+                if xcf_bin == 2 and (cfg.patch_x > 1 or cfg.patch_y > 1):
+                    pre_ds2 = xcf_frames
             if self.device is not None and xcf_h % 32 == 0 and xcf_w % 32 == 0:
                 xcf_shifts = self._align_frames_on_device(
                     xcf_frames,

@@ -512,7 +512,7 @@ class BlushUNetTTNN:
             w_2d = torch.cat([w_src[:, :, 0], w_src[:, :, 1], w_src[:, :, 2]], dim=0).to(torch.bfloat16).contiguous()
             b_2d = torch.cat([torch.zeros(out_pad), b, torch.zeros(out_pad)], dim=0).reshape(1, 1, 1, 3 * out_pad).to(torch.bfloat16).contiguous()
             c2_cfg = ttnn.Conv2dConfig(
-                weights_dtype=ttnn.bfloat16 if spatial in (32, 16) else ttnn.bfloat8_b,
+                weights_dtype=ttnn.bfloat16,
                 shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
                 act_block_h_override=128 if (spatial == 64 and c2_in_ch <= 32) else 64,
                 deallocate_activation=True,
@@ -1825,22 +1825,6 @@ class BlushDenoiser:
 
         Returns ``(denoised_volume, mask_volume, stats)``.
         """
-        if self.backend == "ttnn":
-            prev_threads = torch.get_num_threads()
-            if prev_threads > 1:
-                torch.set_num_threads(1)
-            try:
-                return self._denoise_volume_impl(
-                    volume,
-                    input_mask=input_mask,
-                    strides=strides,
-                    voxel_size=voxel_size,
-                    resample_to_model_voxel=resample_to_model_voxel,
-                    sample_aiclk=sample_aiclk,
-                )
-            finally:
-                if prev_threads > 1:
-                    torch.set_num_threads(prev_threads)
         return self._denoise_volume_impl(
             volume,
             input_mask=input_mask,

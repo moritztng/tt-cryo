@@ -17,6 +17,15 @@ _C_SRC = r"""
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#ifdef _OPENMP
+#include <omp.h>
+static inline int mc_nthreads(int cap) {
+    int n = omp_get_max_threads();
+    return n > cap ? cap : (n < 1 ? 1 : n);
+}
+#else
+static inline int mc_nthreads(int cap) { (void)cap; return 1; }
+#endif
 
 void warp_frame_poly_c(
     const float * __restrict__ src,
@@ -49,7 +58,7 @@ void warp_frame_poly_c(
     const float c14 = (float)c1[4];
     const float c15 = (float)c1[5];
 
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
     for (int y = 0; y < h; y++) {
         const float ny = ((float)y - half_h) * inv_half_h;
         const float ny2 = ny * ny;
@@ -102,7 +111,7 @@ void box_downsample_c(
     const size_t dst_frame = (size_t)oh * (size_t)ow;
 
     if (factor == 2) {
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
         for (int ty = 0; ty < n_frames * oh; ty++) {
             const int t = ty / oh;
             const int oy = ty % oh;
@@ -118,7 +127,7 @@ void box_downsample_c(
     }
 
     if (factor == 4) {
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
         for (int ty = 0; ty < n_frames * oh; ty++) {
             const int t = ty / oh;
             const int oy = ty % oh;
@@ -139,7 +148,7 @@ void box_downsample_c(
         return;
     }
 
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
     for (int ty = 0; ty < n_frames * oh; ty++) {
         const int t = ty / oh;
         const int oy = ty % oh;
@@ -191,7 +200,7 @@ void dose_weight_2d_or_4d_c(
         const size_t s_w1 = (size_t)h2 * (size_t)h1;
         const size_t s_h2 = (size_t)h1;
 
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
         for (int y = 0; y < out_h; y++) {
             const int fy_i = (y < half_h) ? y : (y - out_h);
             const double fy = (double)fy_i * inv_h_ps;
@@ -231,7 +240,7 @@ void dose_weight_2d_or_4d_c(
         return;
     }
 
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
     for (int y = 0; y < out_h; y++) {
         const int fy_i = (y < half_h) ? y : (y - out_h);
         const double fy = (double)fy_i * inv_h_ps;
