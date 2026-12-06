@@ -520,7 +520,7 @@ class MotionCor3Engine:
         fx = np.fft.rfftfreq(w).astype(np.float32)
         fy = np.fft.fftfreq(h).astype(np.float32)
         r2 = fy[:, None] ** 2 + fx[None, :] ** 2
-        lowpass = np.exp(-float(bfactor) * r2).astype(np.float32)
+        lowpass = np.exp(-0.25 * float(bfactor) * r2).astype(np.float32)
         lowpass[0, 0] = 0.0
 
         max_chunk = max(1, (16 * 1024 * 1024) // (h * w))
