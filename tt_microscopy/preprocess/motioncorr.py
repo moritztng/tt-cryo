@@ -549,10 +549,25 @@ class MotionCor3Engine:
 
         max_chunk = max(1, (16 * 1024 * 1024) // (h * w))
         sr_parts, si_parts = [], []
+        use_bf16_align = self.fft.precision == "fast" and (h % 32 == 0) and (w % 32 == 0)
+        from tt_microscopy.preprocess._motioncorr_fast import f32_to_bf16_fast
+        torch_mod = self.fft._torch
         for i0 in range(0, n_frames, max_chunk):
             i1 = min(i0 + max_chunk, n_frames)
             cb = i1 - i0
-            xr_tt = self.fft._to_tt(np.ascontiguousarray(frames[i0:i1], dtype=np.float32), tile=True)
+            if use_bf16_align:
+                sub_f = np.ascontiguousarray(frames[i0:i1], dtype=np.float32)
+                u16 = f32_to_bf16_fast(sub_f)
+                t_bf = (
+                    torch_mod.from_numpy(u16).view(torch_mod.bfloat16)
+                    if u16 is not None
+                    else torch_mod.from_numpy(sub_f).to(torch_mod.bfloat16)
+                )
+                rm_bf = ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+                xr_tt = ttnn.tilize(rm_bf)
+                ttnn.deallocate(rm_bf)
+            else:
+                xr_tt = self.fft._to_tt(np.ascontiguousarray(frames[i0:i1], dtype=np.float32), tile=True)
             yr_tt, yi_tt = self.fft.rfft2_device_batched(xr_tt, cb, h, w, keep_padded=True)
             ttnn.deallocate(xr_tt)
             sr_parts.append(yr_tt)
@@ -706,25 +721,20 @@ class MotionCor3Engine:
                         sub_r = ttnn.slice(xc_r, [i0, 0, 0], [i1, h, w_pad])
                         sub_i = ttnn.slice(xc_i, [i0, 0, 0], [i1, h, w_pad])
                         owns_sub = True
-                    yr = self.fft.irfft2_device_batched(sub_r, sub_i, cb, h, w)
+                    yr = self.fft.irfft2_device_batched(
+                        sub_r, sub_i, cb, h, w, corner_rows=sw_pad if crop_corners else None
+                    )
                     if owns_sub:
                         ttnn.deallocate(sub_r)
                         ttnn.deallocate(sub_i)
                     if crop_corners:
-                        tl = ttnn.slice(yr, [0, 0, 0], [cb, sw_pad, sw_pad])
-                        tr_c = ttnn.slice(yr, [0, 0, w - sw_pad], [cb, sw_pad, w])
-                        bl = ttnn.slice(yr, [0, h - sw_pad, 0], [cb, h, sw_pad])
-                        br = ttnn.slice(yr, [0, h - sw_pad, w - sw_pad], [cb, h, w])
+                        h_c = 2 * sw_pad
+                        left = ttnn.slice(yr, [0, 0, 0], [cb, h_c, sw_pad])
+                        right = ttnn.slice(yr, [0, 0, w - sw_pad], [cb, h_c, w])
                         ttnn.deallocate(yr)
-                        top = ttnn.concat([tl, tr_c], dim=2)
-                        bot = ttnn.concat([bl, br], dim=2)
-                        ttnn.deallocate(tl)
-                        ttnn.deallocate(tr_c)
-                        ttnn.deallocate(bl)
-                        ttnn.deallocate(br)
-                        small = ttnn.concat([top, bot], dim=1)
-                        ttnn.deallocate(top)
-                        ttnn.deallocate(bot)
+                        small = ttnn.concat([left, right], dim=2)
+                        ttnn.deallocate(left)
+                        ttnn.deallocate(right)
                         surfs_list.append(self.fft._from_tt(small))
                         ttnn.deallocate(small)
                     else:
@@ -887,16 +897,16 @@ class MotionCor3Engine:
         def _iter_bf16_frames() -> Iterable[Any]:
             for f in frames:
                 if isinstance(f, np.ndarray) and f.dtype == np.uint16 and f.flags.c_contiguous:
-                    yield torch_mod.from_numpy(f).view(torch_mod.bfloat16).reshape(h, w1, w2)
+                    t_bf = torch_mod.from_numpy(f).view(torch_mod.bfloat16).reshape(h, w1, w2)
                 else:
                     u16 = f32_to_bf16_fast(f)
                     if u16 is not None:
-                        yield torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w1, w2)
+                        t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w1, w2)
                     else:
                         t_f32 = torch_mod.from_numpy(np.ascontiguousarray(f, dtype=np.float32))
-                        yield t_f32.reshape(h, w1, w2).to(torch_mod.bfloat16)
+                        t_bf = t_f32.reshape(h, w1, w2).to(torch_mod.bfloat16)
+                yield ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
-        # If caller already passes a prefetched generator (5x5 warp), avoid double-threading
         if use_bf16_h2d:
             frame_iter: Iterable[Any] = (
                 _prefetch_iter(_iter_bf16_frames(), maxsize=2)
@@ -906,21 +916,17 @@ class MotionCor3Engine:
         else:
             frame_iter = frames
 
+        rm_bf_dev: Any = None
         try:
             for t, frame in enumerate(frame_iter):
                 if use_bf16_h2d:
-                    rm_bf = ttnn.from_torch(
-                        frame,
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.ROW_MAJOR_LAYOUT,
-                        device=self.device,
-                    )
-                    tl_bf = ttnn.tilize(rm_bf)
-                    ttnn.deallocate(rm_bf)
-                    xr3 = ttnn.typecast(tl_bf, ttnn.float32)
+                    if rm_bf_dev is None:
+                        rm_bf_dev = frame.to(self.device)
+                    else:
+                        ttnn.copy_host_to_device_tensor(frame, rm_bf_dev)
+                    tl_bf = ttnn.tilize(rm_bf_dev)
+                    yr, yi = self.fft.rfft2_device_4d(tl_bf, h, w)
                     ttnn.deallocate(tl_bf)
-                    yr, yi = self.fft.rfft2_device_4d(xr3, h, w)
-                    ttnn.deallocate(xr3)
                 elif use_4d_native:
                     xr3 = self.fft._to_tt(frame.reshape(h, w1, w2), tile=True)
                     yr, yi = self.fft.rfft2_device_4d(xr3, h, w)
@@ -1058,6 +1064,8 @@ class MotionCor3Engine:
                 sum_dw = (self.fft.irfft2(dw_spec, s=(out_h, out_w)) * crop_scale).astype(np.float32)
             return sum_unweighted, sum_dw
         finally:
+            if rm_bf_dev is not None:
+                ttnn.deallocate(rm_bf_dev)
             for _ft in (fx_tt, fy_tt):
                 if _ft is not None:
                     ttnn.deallocate(_ft)
