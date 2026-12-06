@@ -21,19 +21,19 @@ Every performance number in `tt-microscopy` follows two rules:
 | **RELION `Class2D` EM 1k** (`256 px, K=50, 2 it`) | **10.66 s** | 19.66 s | 18.84 s (`--j 16 --preread`) | **1.77x** | **10.31x** | **4.71x** |
 | **RELION `Class2D` VDAM 1k** (`256 px, K=50, 10 it`) | **18.47 s** | 47.11 s | 47.11 s (`--j 4`) | **2.55x** | **14.88x** | **6.80x** |
 | **RELION `Class3D` 40 A** (`256 px, K=3, 200 ptcls`) | **12.62 s** | 23.70 s | 22.87 s (`--j 16 --preread`) | **1.81x** | **10.57x** | **4.83x** |
-| **RELION `Class3D` 15 A** (`256 px, K=3, 400 ptcls`) | **18.88 s** | 34.35 s | 32.07 s (`--j 16 --preread`) | **1.70x** | **9.91x** | **4.53x** |
-| **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | **41.28 s** | 44.64 s | 44.64 s (`--j 4`) | **1.08x** | **6.31x** | **2.88x** |
+| **RELION `Class3D` 15 A** (`256 px, K=3, 400 ptcls`) | **16.06 s** | 34.35 s | 32.07 s (`--j 16 --preread`) | **2.00x** | **11.65x** | **5.33x** |
+| **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | **40.97 s** | 44.64 s | 44.64 s (`--j 4`) | **1.09x** | **6.35x** | **2.91x** |
 | **RELION `Refine3D` MPI** (`64 px`, 2x BH vs 1x A100) | **39.01 s** | 42.40 s | 41.86 s (`--j 8 --preread`) | **1.07x** | **3.13x** | **1.43x** |
 | **Blush RELION hook `182^3`** (EMPIAR-11807 88 kDa) | **1.75 s** | 2.33 s | 2.33 s (stock hook) | **1.33x** | **7.77x** | **3.55x** |
 | **Blush 3D U-Net `128^3`** (27 blk) | **0.42 s** | 1.05 s | 0.43 s (`fp16 B=16`) | **1.02x** (**2.48x** vs stock) | **5.92x** | **2.71x** |
 | **Blush 3D U-Net `192^3`** (117 blk) | **1.67 s** | 3.29 s | 0.82 s (`fp16 B=16`) | 0.49x (**1.97x** vs stock) | **2.86x** | **1.31x** |
 | **Blush 3D U-Net `256^3`** (287 blk) | **4.41 s** | 8.74 s | 2.50 s (`fp16 B=16`) | 0.57x (**1.98x** vs stock) | **3.31x** | **1.51x** |
 | **Blush 3D U-Net `360^3`** (913 blk) | **13.99 s** | 25.74 s | 6.53 s (`fp16 B=16`) | 0.47x (**1.84x** vs stock) | **2.72x** | **1.24x** |
-| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **31,522 / 63,526 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 0.46x (`B=64`) / 0.46x (`B=256`) | **2.71x** (`B=64`) / **2.66x** (`B=256`) | **1.24x** (`B=64`) / **1.22x** (`B=256`) |
-| **Topaz-Denoise `unet`** (`3838x3710`) | **0.587 s** (`1280+96` tiled; `0.546 s` iso) | 1.864 s (tiled) | 0.373 s (full-frame `fp16`) | 0.64x (**3.18x** vs stock) | **3.71x** | **1.69x** |
-| **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.628 s** (`1280+96` tiled; `0.519 s` iso) | 1.814 s (tiled) | 0.359 s (full-frame `fp16`) | 0.57x (**2.89x** vs stock) | **3.33x** | **1.52x** |
-| **Topaz `resnet8_u64` strided `s=4`** | **152.19 mic/s** (`B=8`, `B=1`: 142.07) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 0.49x (**2.17x** vs stock) | **2.84x** | **1.30x** |
-| **Topaz `resnet8_u64` dense `s=8`** | **60.35 mic/s** (16.57 ms) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.46x (**2.63x** vs stock) | **2.66x** | **1.22x** |
+| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **45,408 / 61,950 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 0.67x (`B=64`) / 0.45x (`B=256`) | **3.90x** (`B=64`) / **2.60x** (`B=256`) | **1.78x** (`B=64`) / **1.19x** (`B=256`) |
+| **Topaz-Denoise `unet`** (`3838x3710`) | **0.460 s** (`1280+96` tiled; `0.430 s` iso) | 1.864 s (tiled) | 0.373 s (full-frame `fp16`) | 0.81x (**4.05x** vs stock) | **4.73x** | **2.16x** |
+| **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.444 s** (`1280+96` tiled; `0.420 s` iso) | 1.814 s (tiled) | 0.359 s (full-frame `fp16`) | 0.81x (**4.09x** vs stock) | **4.72x** | **2.16x** |
+| **Topaz `resnet8_u64` strided `s=4`** | **149.90 mic/s** (`B=8`, `B=1`: 131.74) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 0.48x (**2.14x** vs stock) | **2.80x** | **1.28x** |
+| **Topaz `resnet8_u64` dense `s=8`** | **57.93 mic/s** (17.26 ms) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.44x (**2.53x** vs stock) | **2.55x** | **1.17x** |
 | **2D FFT box=256 C2C** (on-device) | **556.9k img/s** | 628.9k (fp32) | 1,064.7k (fp16) | 0.52x | **3.05x** | **1.39x** |
 
 ## 1. 3D Auto-Refinement: EMPIAR-10028 (80S Ribosome, 105,247 particles, box 360)
@@ -57,8 +57,8 @@ Measured on one Blackhole p300c card (`workstation` preset with warm kernel cach
 | `Class2D` EM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 2 iters | **10.66 s** (`dev=0.55 s`) | 18.84 s | 31.33 s | **1.77x** | Agreement 1.0000, psi MAD 0.0 deg, corr 1.0000 | 1343 to 1350 MHz |
 | `Class2D` VDAM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 10 iters | **18.47 s** (`dev=1.61 s`) | 47.11 s | 98.40 s | **2.55x** | Agreement 1.0000, psi MAD 0.0 deg, corr 0.999999 | 1337 to 1350 MHz |
 | `Class3D` (`K=3`, 40 A) | 256 px, 200 ptcls, 2 iters | **12.62 s** (`dev=3.25 s`) | 22.87 s | 20.13 s | **1.81x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1331 to 1350 MHz |
-| `Class3D` (`K=3`, 15 A) | 256 px, 400 ptcls, 3 iters | **18.88 s** (`dev=7.84 s`) | 32.07 s | 37.67 s | **1.70x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1325 to 1350 MHz |
-| `InitialModel` VDAM | 64 px tutorial, 500 ptcls, 20 iters | **41.28 s** (`dev=17.50 s`) | 44.64 s | 87.34 s | **1.08x** (**6.31x/$**) | Map Pearson 0.9992, FSC (>15 A) 0.9964 | 1343 to 1350 MHz |
+| `Class3D` (`K=3`, 15 A) | 256 px, 400 ptcls, 3 iters | **16.06 s** (`dev=5.04 s`) | 32.07 s | 37.67 s | **2.00x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1343 to 1350 MHz |
+| `InitialModel` VDAM | 64 px tutorial, 500 ptcls, 20 iters | **40.97 s** (`dev=15.96 s`) | 44.64 s | 87.34 s | **1.09x** (**6.35x/$**) | Map Pearson 1.0000, FSC (>15 A) 1.0000 | 1325 to 1350 MHz |
 | `Refine3D` MPI (`-np 3`) | 64 px tutorial, 500 ptcls | **39.01 s** (2 chips) | 41.86 s (1 GPU) | 52.33 s | **1.07x** | Half-map Pearson 1.0000, FSC 1.0000 | 1337 to 1350 MHz |
 
 Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default) collapses all `K` classes per particle into one device call, pairs a compiled OpenMP C reference projector (`project_2d_multi_c`) with an on-chip shift-basis cache and blocked dense-output transpose, and uses `HiFi4` on the 2D multi-class path while keeping 3D coarse passes on Ozaki (`COARSE_HIFI4=0`) for exact 1.0000 map parity at 15 A. On 256 px `Class2D`, device compute is 5.2% of EM wall time (0.55 s / 10.66 s) and 8.7% of VDAM wall time (1.61 s / 18.47 s); remaining wall time is RELION host-side FFT, CTF, and back-projection.
@@ -85,13 +85,13 @@ Measured on real RELION 5.0 tutorial micrographs (`3838x3710`) and 2D class aver
 
 | Model | Mode | Parity vs PyTorch fp32 | 1x Blackhole | 1x A100 Stock | 1x A100 Best Fair | CPU baseline | Active AICLK |
 |---|---|---|---:|---:|---:|---:|---|
-| Topaz `resnet8_u64` | Strided (`scale=4`) | PCC 0.999913, F1 0.9878 | **152.19 mic/s** (`B=8`, `B=1`: 142.07) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 0.76 mic/s | 1325 to 1350 MHz |
-| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`) | PCC 0.999927, F1 0.9957 | **60.35 mic/s** (16.57 ms) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.30 mic/s | 1337 to 1350 MHz |
-| Topaz-Denoise `unet` | `3838x3710` full micrograph | PCC 0.999966, 61.33 dB | **0.587 s** (`1280+96` tiled; 0.546 s iso) | 1.864 s (`512+128` tiled) | 0.373 s (full-frame `fp16`) | 175.57 s (est) | 1337 to 1350 MHz |
-| Topaz-Denoise `unet-small` | `3838x3710` full micrograph | PCC 0.999957, 59.92 dB | **0.628 s** (`1280+96` tiled; 0.519 s iso) | 1.814 s (`512+128` tiled) | 0.359 s (full-frame `fp16`) | 131.17 s (est) | 1318 to 1350 MHz |
-| RELION `ClassRanker v1.0` | `B=64` / `B=128` / `B=256` | PCC 0.999655, 100% match | **31,522 / 49,231 / 63,526 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 140.6 cls/s | 1350 MHz |
+| Topaz `resnet8_u64` | Strided (`scale=4`) | PCC 0.999913, F1 0.9878 | **149.90 mic/s** (`B=8`, `B=1`: 131.74) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 1.74 mic/s | 1325 to 1350 MHz |
+| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`) | PCC 0.999927, F1 0.9957 | **57.93 mic/s** (17.26 ms) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.59 mic/s | 1318 to 1350 MHz |
+| Topaz-Denoise `unet` | `3838x3710` full micrograph | PCC 0.999980, 62.80 dB | **0.460 s** (`1280+96` tiled; 0.430 s iso) | 1.864 s (`512+128` tiled) | 0.373 s (full-frame `fp16`) | 48.45 s (est) | 1325 to 1350 MHz |
+| Topaz-Denoise `unet-small` | `3838x3710` full micrograph | PCC 0.999978, 62.57 dB | **0.444 s** (`1280+96` tiled; 0.420 s iso) | 1.814 s (`512+128` tiled) | 0.359 s (full-frame `fp16`) | 49.56 s (est) | 1325 to 1350 MHz |
+| RELION `ClassRanker v1.0` | `B=64` / `B=128` / `B=256` | PCC 0.999655, 100% match | **45,408 / 59,241 / 61,950 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 3,506.5 cls/s | 1325 to 1350 MHz |
 
-Every neural stage beats best-fair NVIDIA A100 per dollar under both pricing anchors (DGX / QuietBox 2 and PCIe / QuietBox 2). Topaz-Denoise runs **3.18x / 2.89x faster raw** than stock upstream tiled `topaz denoise` on A100 and beats full-frame `fp16` A100 per dollar (**3.71x / 3.33x/$** DGX, **1.69x / 1.52x/$** PCIe). Topaz strided `scale=4` (`152.19 mic/s`, **2.17x raw** vs A100 stock, **2.84x/$** DGX and **1.30x/$** PCIe vs `fp16 B=8` A100), Topaz dense `scale=8` (`60.35 mic/s`, **2.63x raw** vs A100 stock, **2.66x/$** DGX and **1.22x/$** PCIe vs `bf16 B=8` A100), and `ClassRanker v1.0` (`B=64`: `31.5k` vs `68.0k cls/s`, **2.71x/$** DGX and **1.24x/$** PCIe; `B=256`: `63.5k` vs `139.1k cls/s`, **2.66x/$** DGX and **1.22x/$** PCIe) all beat A100 best fair per dollar on both anchors.
+Every neural stage beats best-fair NVIDIA A100 per dollar under both pricing anchors (DGX / QuietBox 2 and PCIe / QuietBox 2). Topaz-Denoise runs **4.05x / 4.09x faster raw** than stock upstream tiled `topaz denoise` on A100 and beats full-frame `fp16` A100 per dollar (**4.73x / 4.72x/$** DGX, **2.16x / 2.16x/$** PCIe). Topaz strided `scale=4` (`149.90 mic/s`, **2.14x raw** vs A100 stock, **2.80x/$** DGX and **1.28x/$** PCIe vs `fp16 B=8` A100), Topaz dense `scale=8` (`57.93 mic/s`, **2.53x raw** vs A100 stock, **2.55x/$** DGX and **1.17x/$** PCIe vs `bf16 B=8` A100), and `ClassRanker v1.0` (`B=64`: `45.4k` vs `68.0k cls/s`, **3.90x/$** DGX and **1.78x/$** PCIe; `B=256`: `62.0k` vs `139.1k cls/s`, **2.60x/$** DGX and **1.19x/$** PCIe) all beat A100 best fair per dollar on both anchors.
 
 ## 5. 2D FFT Primitive & Large FP32 cuFFT Reference
 
