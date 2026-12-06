@@ -33,6 +33,7 @@ from tt_microscopy.ax import (
     detect_subcommand,
     emit_output,
     introspect_parser,
+    redirect_c_stdout_to_stderr_for_json,
     wants_json,
 )
 from tt_microscopy.pipeline.runner import STAGES, plan_pipeline, run_pipeline
@@ -1608,6 +1609,8 @@ def build_parser() -> AXArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     as_json = wants_json(raw_argv)
+    if as_json:
+        redirect_c_stdout_to_stderr_for_json()
     parser = build_parser()
 
     # Global or per-subcommand --help-json bypasses required argument validation
@@ -1628,9 +1631,10 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(raw_argv)
         return int(args.func(args))
     except AXParseError as exc:
+        cmd_name = exc.command if exc.command != "cli" else detect_subcommand(raw_argv)
         if as_json:
             _emit(
-                exc.command,
+                cmd_name,
                 {"status": "error", "error": exc.message},
                 True,
                 [],

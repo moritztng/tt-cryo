@@ -244,6 +244,34 @@ def plan_pipeline(
                     str(stage_dir),
                 ]
                 next_output = str(stage_dir / "particles.star")
+            elif stage == "motioncorr":
+                if preset != "cpu":
+                    dev = "blackhole"
+                    cmd = [
+                        "tt-microscopy",
+                        "motioncorr",
+                        "--backend",
+                        "blackhole",
+                        "--chip",
+                        str(chip),
+                        "--i",
+                        current_input,
+                        "--o",
+                        str(stage_dir),
+                    ]
+                else:
+                    cmd = [
+                        "tt-microscopy",
+                        "motioncorr",
+                        "--backend",
+                        "cpu",
+                        "--i",
+                        current_input,
+                        "--o",
+                        str(stage_dir),
+                    ]
+                next_output = str(stage_dir / "corrected_micrographs.star")
+                micrographs_input = next_output
             else:
                 cmd = [
                     "tt-microscopy",
@@ -255,10 +283,7 @@ def plan_pipeline(
                     "--o",
                     str(stage_dir),
                 ]
-                next_output = str(
-                    stage_dir
-                    / ("corrected_micrographs.star" if stage == "motioncorr" else "micrographs_ctf.star")
-                )
+                next_output = str(stage_dir / "micrographs_ctf.star")
                 micrographs_input = next_output
         elif stage == "blush":
             dev = "blackhole"

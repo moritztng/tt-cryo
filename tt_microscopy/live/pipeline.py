@@ -78,6 +78,8 @@ class LiveSession:
         if self._threads:
             return
         self._stop_event.clear()
+        if hasattr(self.executor, "preopen_devices") and self.config.devices:
+            self.executor.preopen_devices(list(self.config.devices))
         recovered = self.store.recover_in_flight()
         for m in recovered:
             self._mc_queue.put((m["movie_id"], Path(m["path"])))

@@ -6,6 +6,7 @@ import importlib.util
 import logging
 import math
 import shutil
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -241,26 +242,67 @@ class LiveStageExecutor:
         self.config = config
         self._has_torch = _has_pkg("torch")
         self._has_ttnn = _has_pkg("ttnn")
+        self._meta_lock = threading.Lock()
+        self._device_locks: dict[int, threading.RLock] = {}
         self._neural_devices: dict[int, Any] = {}
+        self._mc_engines: dict[tuple[int, int, int], Any] = {}
         self._topaz_engines: dict[tuple[int, str], Any] = {}
         self._denoise_engines: dict[tuple[int, str], Any] = {}
         self._ranker_engines: dict[int, Any] = {}
 
+    def _lock_for_chip(self, chip: int) -> threading.RLock:
+        with self._meta_lock:
+            lock = self._device_locks.get(chip)
+            if lock is None:
+                lock = threading.RLock()
+                self._device_locks[chip] = lock
+            return lock
+
+    def preopen_devices(self, chips: list[int]) -> list[int]:
+        """Open Tenstorrent devices on the calling (main) thread before worker threads start.
+
+        UMD protects each chip with a POSIX robust mutex (CHIP_IN_USE_<chip>_PCIe).
+        Opening on the main thread guarantees the same thread unlocks it at close()
+        and atexit MetalContext destruction, preventing EPERM/SIGABRT on shutdown.
+        """
+        if not chips or not self._has_ttnn:
+            return []
+        want_tt = (
+            self.config.backend in ("auto", "ttnn")
+            or self.config.motioncorr_backend in ("auto", "blackhole")
+        )
+        if not want_tt:
+            return []
+        opened: list[int] = []
+        for chip in chips:
+            if not Path(f"/dev/tenstorrent/{chip}").exists():
+                continue
+            try:
+                with self._lock_for_chip(chip):
+                    self._get_ttnn_device(chip)
+                opened.append(chip)
+            except Exception as exc:
+                logger.warning("Could not preopen Blackhole chip %s (%s)", chip, exc)
+        return opened
+
     def close(self) -> None:
         """Close any resident Tenstorrent device handles opened by this executor."""
         if not self._neural_devices:
+            self._mc_engines.clear()
             return
         try:
             import ttnn
 
-            for dev in self._neural_devices.values():
-                try:
-                    ttnn.close_device(dev)
-                except Exception:
-                    pass
+            for chip, dev in list(self._neural_devices.items()):
+                with self._lock_for_chip(chip):
+                    try:
+                        ttnn.close_device(dev)
+                    except Exception:
+                        pass
         except Exception:
             pass
         self._neural_devices.clear()
+        self._mc_engines.clear()
         self._topaz_engines.clear()
         self._denoise_engines.clear()
         self._ranker_engines.clear()
@@ -333,29 +375,72 @@ class LiveStageExecutor:
         mc_dir.mkdir(parents=True, exist_ok=True)
         out_mrc = mc_dir / f"{stem}_aligned.mrc"
 
-        # 1. Forward-compatible hook for Blackhole MotionCor3 backend
-        if self.config.motioncorr_backend in ("auto", "blackhole") and chip is not None:
-            bh_fn = getattr(
-                __import__("tt_microscopy.preprocess.motioncorr", fromlist=["*"]),
-                "run_motioncorr_blackhole_movie",
-                None,
-            )
-            if callable(bh_fn):
-                res = bh_fn(
-                    movie_path,
-                    out_mrc,
-                    pixel_size=self.config.pixel_size,
-                    dose_e_per_a2=self.config.dose_e_per_a2,
-                    chip=chip,
-                )
-                return MotionCorrOutput(
-                    micrograph_path=str(out_mrc),
-                    total_motion_a=float(res.get("total_motion_a", 0.0)),
-                    early_motion_a=float(res.get("early_motion_a", 0.0)),
-                    late_motion_a=float(res.get("late_motion_a", 0.0)),
-                    drift_trajectory=res.get("drift_trajectory", [[0.0, 0.0]]),
-                    elapsed_s=round(time.perf_counter() - t0, 4),
-                    backend="blackhole-motioncor3",
+        # 1. Native Blackhole MotionCor3 backend (reusing shared resident device handle)
+        if (
+            self.config.motioncorr_backend in ("auto", "blackhole")
+            and chip is not None
+            and self._has_ttnn
+            and movie_path.suffix.lower() in (".mrc", ".mrcs")
+            and Path(f"/dev/tenstorrent/{chip}").exists()
+        ):
+            try:
+                from tt_microscopy.preprocess.motioncorr import MotionCor3Engine, MotionCorrConfig
+
+                arr = _load_movie_array(movie_path)
+                px = float(self.config.pixel_size)
+                if arr.ndim == 3 and arr.shape[0] > 1:
+                    n_frames, h, w = arr.shape
+                    patch_x, patch_y = (5, 5) if min(h, w) >= 1024 else (1, 1)
+                    dose_per_frame = (
+                        float(self.config.dose_e_per_a2) / float(n_frames)
+                        if self.config.dose_e_per_a2 and self.config.dose_e_per_a2 > 0
+                        else None
+                    )
+                    key = (chip, patch_x, patch_y)
+                    with self._lock_for_chip(chip):
+                        dev = self._get_ttnn_device(chip)
+                        eng = self._mc_engines.get(key)
+                        if eng is None:
+                            mc_cfg = MotionCorrConfig(
+                                patch_x=patch_x,
+                                patch_y=patch_y,
+                                pixel_size_angstrom=px,
+                                voltage_kv=float(self.config.voltage_kv),
+                                dose_per_frame=dose_per_frame,
+                                backend="blackhole",
+                                device_id=chip,
+                            )
+                            eng = MotionCor3Engine(mc_cfg, device=dev)
+                            self._mc_engines[key] = eng
+                        else:
+                            eng.config.pixel_size_angstrom = px
+                            eng.config.voltage_kv = float(self.config.voltage_kv)
+                            eng.config.dose_per_frame = dose_per_frame
+                        mc_res = eng.correct(arr)
+                    aligned = (
+                        mc_res.sum_dose_weighted
+                        if mc_res.sum_dose_weighted is not None
+                        else mc_res.sum_unweighted
+                    )
+                    write_mrc(out_mrc, aligned.astype(np.float32), voxel_size=px)
+                    traj = [
+                        [round(float(sx) * px, 3), round(float(sy) * px, 3)]
+                        for sx, sy in mc_res.global_shifts
+                    ]
+                    return MotionCorrOutput(
+                        micrograph_path=str(out_mrc),
+                        total_motion_a=round(float(mc_res.total_motion_px) * px, 3),
+                        early_motion_a=round(float(mc_res.early_motion_px) * px, 3),
+                        late_motion_a=round(float(mc_res.late_motion_px) * px, 3),
+                        drift_trajectory=traj,
+                        elapsed_s=round(time.perf_counter() - t0, 4),
+                        backend="blackhole-motioncor3",
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Blackhole MotionCor3 failed on chip %s (%s); falling back to CPU alignment",
+                    chip,
+                    exc,
                 )
 
         # 2. RELION CPU MotionCorr for multi-frame EER/TIFF when available
@@ -551,12 +636,13 @@ class LiveStageExecutor:
                     import ttnn
                     from tt_microscopy.pick.denoise import denoise_micrograph
 
-                    engine = self._get_denoise_engine(chip, self.config.denoise_model)
                     img, hdr = read_mrc(mic_path)
                     if img.ndim == 3:
                         img = img[0]
-                    den = denoise_micrograph(img, engine)
-                    ttnn.synchronize_device(self._neural_devices[chip])
+                    with self._lock_for_chip(chip):
+                        engine = self._get_denoise_engine(chip, self.config.denoise_model)
+                        den = denoise_micrograph(img, engine)
+                        ttnn.synchronize_device(self._neural_devices[chip])
                     write_mrc(den_out, den.astype(np.float32), voxel_size=hdr.voxel_size, origin=hdr.origin)
                     denoised_path = str(den_out)
                     pick_input = den_out
@@ -607,13 +693,14 @@ class LiveStageExecutor:
                     normalize_micrograph,
                 )
 
-                engine = self._get_topaz_engine(chip, self.config.pick_model)
                 img, _ = read_mrc(pick_input)
                 if img.ndim == 3:
                     img = img[0]
                 down = normalize_micrograph(downsample_micrograph(img, scale=self.config.pick_scale))
-                sm = engine.score_micrograph(down, mode="strided")
-                ttnn.synchronize_device(self._neural_devices[chip])
+                with self._lock_for_chip(chip):
+                    engine = self._get_topaz_engine(chip, self.config.pick_model)
+                    sm = engine.score_micrograph(down, mode="strided")
+                    ttnn.synchronize_device(self._neural_devices[chip])
                 coord_stride = 4
                 coord_scale = float(self.config.pick_scale * coord_stride)
                 nms_radius = max(1, int(round(self.config.pick_radius / coord_stride)))
@@ -895,7 +982,6 @@ class LiveStageExecutor:
                     _prepare_class_image_64,
                 )
 
-                engine = self._get_ranker_engine(rank_chip)
                 active_indices: list[int] = []
                 active_rows: list[dict[str, Any]] = []
                 img_list: list[np.ndarray] = []
@@ -908,8 +994,10 @@ class LiveStageExecutor:
                 if img_list:
                     images_64 = np.stack(img_list, axis=0)
                     features = _extract_basic_features(active_rows, images_64)
-                    pred = engine.score_batch(images_64, features)
-                    ttnn.synchronize_device(self._neural_devices[rank_chip])
+                    with self._lock_for_chip(rank_chip):
+                        engine = self._get_ranker_engine(rank_chip)
+                        pred = engine.score_batch(images_64, features)
+                        ttnn.synchronize_device(self._neural_devices[rank_chip])
                     for s_idx, c_idx in enumerate(active_indices):
                         full_scores[c_idx] = max(0.0, float(pred[s_idx]))
                 scores = full_scores
