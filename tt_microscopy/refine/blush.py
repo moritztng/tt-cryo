@@ -363,12 +363,9 @@ class BlushUNetTTNN:
 
         # Precompute 1D trilinear align_corners=True matrices for upsampling
         self._up_mats_t: dict[int, Any] = {}
-        self._up_mat32_1: Any = None
-        self._up_mat32_64: Any = None
-        self._up_mat32_4096: Any = None
-        self._up_mat32_b2_2: Any = None
-        self._up_mat32_b2_128: Any = None
-        self._up_mat32_b2_8192: Any = None
+        self._up_mat32_w: dict[int, Any] = {}
+        self._up_a1_32: Any = None
+        self._up_a2_32: Any = None
         spatial = self.block_size
         for _ in range(self.depth):
             spatial //= 2
@@ -378,49 +375,22 @@ class BlushUNetTTNN:
             self._up_mats_t[spatial] = t_mat
             self._allocations.append(t_mat)
             if spatial == 32:
-                m1 = ttnn.from_torch(
-                    mat.reshape(1, 1, 64, 32).contiguous(),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=device,
-                )
-                m64 = ttnn.from_torch(
-                    mat.reshape(1, 1, 64, 32).repeat(1, 64, 1, 1).contiguous(),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=device,
-                )
-                m4096 = ttnn.from_torch(
-                    mat.reshape(1, 1, 64, 32).repeat(1, 4096, 1, 1).contiguous(),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=device,
-                )
-                m_b2_2 = ttnn.from_torch(
-                    mat.reshape(1, 1, 64, 32).repeat(1, 2, 1, 1).contiguous(),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=device,
-                )
-                m_b2_128 = ttnn.from_torch(
-                    mat.reshape(1, 1, 64, 32).repeat(1, 128, 1, 1).contiguous(),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=device,
-                )
-                self._up_mat32_1 = m1
-                self._up_mat32_64 = m64
-                self._up_mat32_4096 = m4096
-                m_b2_8192 = ttnn.from_torch(
-                    mat.reshape(1, 1, 64, 32).repeat(1, 8192, 1, 1).contiguous(),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=device,
-                )
-                self._up_mat32_b2_2 = m_b2_2
-                self._up_mat32_b2_128 = m_b2_128
-                self._up_mat32_b2_8192 = m_b2_8192
-                self._allocations.extend([m1, m64, m4096, m_b2_2, m_b2_128, m_b2_8192])
+                # 100% tile-aligned trilinear 32->64: W-axis matmul + exact align_corners=True H/D interp
+                for bs in (1, 2):
+                    mw = ttnn.from_torch(
+                        mat.reshape(1, 1, 64, 32).repeat(1, bs * 1024, 1, 1).contiguous(),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=device,
+                    )
+                    self._up_mat32_w[bs] = mw
+                    self._allocations.append(mw)
+                k_idx = torch.arange(31, dtype=torch.float32)
+                a1 = ((31.0 - k_idx) / 63.0).reshape(1, 31, 1, 1).to(torch.bfloat16).contiguous()
+                a2 = ((62.0 - k_idx) / 63.0).reshape(1, 31, 1, 1).to(torch.bfloat16).contiguous()
+                self._up_a1_32 = ttnn.from_torch(a1, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+                self._up_a2_32 = ttnn.from_torch(a2, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+                self._allocations.extend([self._up_a1_32, self._up_a2_32])
 
         # Precompute valid-row masks for any spatial volume N_vox = s^3 not divisible by 32 (e.g. 2^3 = 8)
         self._vox_masks: dict[int, Any] = {}
@@ -535,7 +505,7 @@ class BlushUNetTTNN:
         c2_w = c2_b = c2_cfg = None
         c2_in_ch = 0
         c2_chunk_d = 0
-        if spatial in (64, 32) and out_pad <= 64 and self.block_size == 64:
+        if spatial == 64 and out_pad <= 64 and self.block_size == 64:
             c2_in_ch = in_ch if (spatial == 64 and in_ch == 2) else in_pad
             c2_chunk_d = 32
             w_src = w[:, :c2_in_ch, :, :, :]
@@ -661,29 +631,34 @@ class BlushUNetTTNN:
         cout = layer.out_pad
         cd = layer.conv2d_chunk_d
         zs = self._zero_slices[(s, cout)]
-        x_4d = ttnn.reshape(x, (b, s, hw, cin))
         dram = ttnn.DRAM_MEMORY_CONFIG
         spill_dram = (s == 64 and b > 1)
-        if x_4d.layout != ttnn.TILE_LAYOUT and cin != 2:
-            x_tile = ttnn.to_layout(x_4d, ttnn.TILE_LAYOUT, memory_config=dram if spill_dram else l1)
-            if dealloc_in:
-                ttnn.deallocate(x)
-            x_src = x_tile
-            dealloc_src = True
-        elif spill_dram and cin >= 32:
-            x_src = ttnn.to_memory_config(x_4d, dram)
-            if dealloc_in:
-                ttnn.deallocate(x)
-            dealloc_src = True
-        else:
-            x_src = x_4d
+        if cin == 2:
+            # x is wide-row (b, 1, 1024, 512) ROW_MAJOR; slice 512-wide chunks BEFORE reshaping to (..., 2)
+            x_src = x
             dealloc_src = dealloc_in
+        else:
+            x_4d = ttnn.reshape(x, (b, s, hw, cin))
+            if x_4d.layout != ttnn.TILE_LAYOUT:
+                x_tile = ttnn.to_layout(x_4d, ttnn.TILE_LAYOUT, memory_config=dram if spill_dram else l1)
+                if dealloc_in:
+                    ttnn.deallocate(x)
+                x_src = x_tile
+                dealloc_src = True
+            elif spill_dram and cin >= 32:
+                x_src = ttnn.to_memory_config(x_4d, dram)
+                if dealloc_in:
+                    ttnn.deallocate(x)
+                dealloc_src = True
+            else:
+                x_src = x_4d
+                dealloc_src = dealloc_in
 
         batch_outs: list[Any] = []
         for bi in range(b):
             if s == 64:
                 # Two 32-slice L1 chunks per block to stay within L1 CB budget
-                x0 = ttnn.slice(x_src, [bi, 0, 0, 0], [bi + 1, 32, hw, cin], memory_config=l1)
+                x0 = ttnn.slice(x_src, [bi, 0, 0, 0], [bi + 1, 1, 512, 512], memory_config=l1) if cin == 2 else ttnn.slice(x_src, [bi, 0, 0, 0], [bi + 1, 32, hw, cin], memory_config=l1)
                 o0_sh = ttnn.conv2d(
                     input_tensor=ttnn.reshape(x0, (1, 1, 32 * hw, cin)),
                     weight_tensor=layer.conv2d_w,
@@ -716,7 +691,7 @@ class BlushUNetTTNN:
                 carry_m1 = ttnn.slice(o0, [0, 31, 0, 0], [1, 32, hw, cout], memory_config=l1)
                 ttnn.deallocate(o0)
 
-                x1 = ttnn.slice(x_src, [bi, 32, 0, 0], [bi + 1, 64, hw, cin], memory_config=l1)
+                x1 = ttnn.slice(x_src, [bi, 0, 512, 0], [bi + 1, 1, 1024, 512], memory_config=l1) if cin == 2 else ttnn.slice(x_src, [bi, 32, 0, 0], [bi + 1, 64, hw, cin], memory_config=l1)
                 if bi == b - 1 and dealloc_src:
                     ttnn.deallocate(x_src)
                     dealloc_src = False
@@ -1004,57 +979,71 @@ class BlushUNetTTNN:
         s2 = s * 2
         mat_t = self._up_mats_t[s]
 
-        # Fast zero-transpose TILE-resident path for s=32 -> 64 when c_pad=32 and b in (1, 2)
-        if return_tile and b == 1 and s == 32 and c_pad == 32 and self._up_mat32_1 is not None:
+        # 100% tile-aligned TILE-resident trilinear path for s=32 -> 64 when c_pad=32 and b in (1, 2)
+        if return_tile and s == 32 and c_pad == 32 and b in self._up_mat32_w:
             if x.layout == ttnn.TILE_LAYOUT:
-                t0 = ttnn.reshape(x, (1, 1, 32, 32768))
-                dealloc_t0 = False
+                x_w = ttnn.reshape(x, (1, b * 1024, 32, 32))
+                dealloc_xw = False
             else:
-                t0 = ttnn.to_layout(ttnn.reshape(x, (1, 1, 32, 32768)), ttnn.TILE_LAYOUT, memory_config=l1)
-                dealloc_t0 = True
-            yd = ttnn.matmul(self._up_mat32_1, t0, memory_config=l1, compute_kernel_config=self.ckc_hifi2, core_grid=self._cg)
-            if dealloc_t0:
-                ttnn.deallocate(t0)
-            yh = ttnn.matmul(
-                self._up_mat32_64, ttnn.reshape(yd, (1, 64, 32, 1024)), memory_config=l1, compute_kernel_config=self.ckc_hifi2, core_grid=self._cg
-            )
-            ttnn.deallocate(yd)
+                x_w = ttnn.to_layout(ttnn.reshape(x, (1, b * 1024, 32, 32)), ttnn.TILE_LAYOUT, memory_config=l1)
+                dealloc_xw = True
             yw = ttnn.matmul(
-                self._up_mat32_4096,
-                ttnn.reshape(yh, (1, 4096, 32, 32)),
+                self._up_mat32_w[b],
+                x_w,
                 memory_config=l1,
                 compute_kernel_config=self.ckc_hifi2,
                 core_grid=self._cg,
             )
-            ttnn.deallocate(yh)
-            return ttnn.reshape(yw, (1, 1, 64 * 64 * 64, 32))
-        if return_tile and b == 2 and s == 32 and c_pad == 32 and self._up_mat32_b2_8192 is not None:
-            if x.layout == ttnn.TILE_LAYOUT:
-                t0 = ttnn.reshape(x, (1, 2, 32, 32768))
-                dealloc_t0 = False
-            else:
-                t0 = ttnn.to_layout(ttnn.reshape(x, (1, 2, 32, 32768)), ttnn.TILE_LAYOUT, memory_config=l1)
-                dealloc_t0 = True
-            yd = ttnn.matmul(self._up_mat32_b2_2, t0, memory_config=l1, compute_kernel_config=self.ckc_hifi2, core_grid=self._cg)
-            if dealloc_t0:
-                ttnn.deallocate(t0)
-            yh = ttnn.matmul(
-                self._up_mat32_b2_128,
-                ttnn.reshape(yd, (1, 128, 32, 1024)),
-                memory_config=l1,
-                compute_kernel_config=self.ckc_hifi2,
-                core_grid=self._cg,
-            )
-            ttnn.deallocate(yd)
-            yw = ttnn.matmul(
-                self._up_mat32_b2_8192,
-                ttnn.reshape(yh, (1, 8192, 32, 32)),
-                memory_config=l1,
-                compute_kernel_config=self.ckc_hifi2,
-                core_grid=self._cg,
-            )
-            ttnn.deallocate(yh)
-            return ttnn.reshape(yw, (2, 1, 64 * 64 * 64, 32))
+            if dealloc_xw:
+                ttnn.deallocate(x_w)
+            bd = b * 32
+            yw4 = ttnn.reshape(yw, (bd, 32, 64, 32))
+            # H-axis: 32 -> 64 (100% tile-aligned, exact align_corners=True)
+            h_lo = ttnn.slice(yw4, [0, 0, 0, 0], [bd, 31, 64, 32], memory_config=l1)
+            h_hi = ttnn.slice(yw4, [0, 1, 0, 0], [bd, 32, 64, 32], memory_config=l1)
+            h_first = ttnn.slice(yw4, [0, 0, 0, 0], [bd, 1, 64, 32], memory_config=l1)
+            h_last = ttnn.slice(yw4, [0, 31, 0, 0], [bd, 32, 64, 32], memory_config=l1)
+            ttnn.deallocate(yw)
+            diff_h = ttnn.subtract(h_hi, h_lo, memory_config=l1)
+            ttnn.deallocate(h_hi)
+            h1_d = ttnn.multiply(diff_h, self._up_a1_32, memory_config=l1)
+            h1 = ttnn.add(h_lo, h1_d, memory_config=l1)
+            ttnn.deallocate(h1_d)
+            ttnn.multiply_(diff_h, self._up_a2_32)
+            ttnn.add_(h_lo, diff_h)
+            ttnn.deallocate(diff_h)
+            h_mid_cat = ttnn.concat([h1, h_lo], dim=2, memory_config=l1)
+            ttnn.deallocate(h1)
+            ttnn.deallocate(h_lo)
+            h_mid = ttnn.reshape(h_mid_cat, (bd, 62, 64, 32))
+            yhw_cat = ttnn.concat([h_first, h_mid, h_last], dim=1, memory_config=l1)
+            ttnn.deallocate(h_first)
+            ttnn.deallocate(h_mid_cat)
+            ttnn.deallocate(h_last)
+            yhw = ttnn.reshape(yhw_cat, (b, 32, 4096, 32))
+            # D-axis: 32 -> 64 (100% tile-aligned, exact align_corners=True)
+            d_lo = ttnn.slice(yhw, [0, 0, 0, 0], [b, 31, 4096, 32], memory_config=l1)
+            d_hi = ttnn.slice(yhw, [0, 1, 0, 0], [b, 32, 4096, 32], memory_config=l1)
+            d_first = ttnn.slice(yhw, [0, 0, 0, 0], [b, 1, 4096, 32], memory_config=l1)
+            d_last = ttnn.slice(yhw, [0, 31, 0, 0], [b, 32, 4096, 32], memory_config=l1)
+            ttnn.deallocate(yhw_cat)
+            diff_d = ttnn.subtract(d_hi, d_lo, memory_config=l1)
+            ttnn.deallocate(d_hi)
+            d1_d = ttnn.multiply(diff_d, self._up_a1_32, memory_config=l1)
+            d1 = ttnn.add(d_lo, d1_d, memory_config=l1)
+            ttnn.deallocate(d1_d)
+            ttnn.multiply_(diff_d, self._up_a2_32)
+            ttnn.add_(d_lo, diff_d)
+            ttnn.deallocate(diff_d)
+            d_mid_cat = ttnn.concat([d1, d_lo], dim=2, memory_config=l1)
+            ttnn.deallocate(d1)
+            ttnn.deallocate(d_lo)
+            d_mid = ttnn.reshape(d_mid_cat, (b, 62, 4096, 32))
+            out_cat = ttnn.concat([d_first, d_mid, d_last], dim=1, memory_config=l1)
+            ttnn.deallocate(d_first)
+            ttnn.deallocate(d_mid_cat)
+            ttnn.deallocate(d_last)
+            return ttnn.reshape(out_cat, (b, 1, 64 * 64 * 64, 32))
 
         # Axis W: (B, D, H, W, C) -> (B, D, H, C, W)
         p1 = ttnn.permute(x, (0, 1, 2, 4, 3), memory_config=l1)
@@ -1100,7 +1089,7 @@ class BlushUNetTTNN:
         dram = ttnn.DRAM_MEMORY_CONFIG
         s = self.block_size
         if self.inc[0].conv2d_w is not None and s == 64:
-            x_tt = ttnn.reshape(x_chunk, (sub_b, s, s * s, 2))
+            x_tt = x_chunk
             in_dealloc = dealloc_in
         else:
             x_pad = ttnn.pad(x_chunk, [(0, 0), (0, 0), (0, CHANNEL_ALIGN - 2), (0, 0)], 0.0, memory_config=l1)
