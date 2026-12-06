@@ -235,25 +235,36 @@ class TTNNClassRanker:
 
         # Permute FC1 weight columns from NCHW (128, 8, 8) to NHWC (8, 8, 128) once so
         # conv2d NHWC output flattens directly into ttnn.linear with zero runtime permute.
-        fc1_w = sd["feature_extractor.0.weight"].detach().float()  # (48, 8192)
+        # Because feature_extractor (FC1) has no nonlinearity before concat + FC2, fold
+        # FC1 @ FC2_img into a single (8192, 48) linear layer in float64 and finish the
+        # tiny (B, 48) ReLU + FC3 head in float32 on host (eliminates concat, FC2, FC3,
+        # and feature H2D transfer with higher numerical accuracy).
+        fc1_w = sd["feature_extractor.0.weight"].detach().double()  # (48, 8192)
         fc1_w_nhwc = fc1_w.reshape(FEAT_EXT_W, 128, 8, 8).permute(0, 2, 3, 1).reshape(FEAT_EXT_W, -1).contiguous()
-        fc1_b = sd["feature_extractor.0.bias"].detach().float().contiguous()
+        fc1_b = sd["feature_extractor.0.bias"].detach().double().contiguous()  # (48,)
 
-        fc2_w = sd["classifier_images_and_features.1.weight"].detach().float().contiguous()  # (48, 72)
-        fc2_b = sd["classifier_images_and_features.1.bias"].detach().float().contiguous()
+        fc2_w = sd["classifier_images_and_features.1.weight"].detach().double().contiguous()  # (48, 72)
+        fc2_b = sd["classifier_images_and_features.1.bias"].detach().double().contiguous()  # (48,)
+        fc2_w_img = fc2_w[:, :FEAT_EXT_W]  # (48, 48)
+        fc2_w_feat = fc2_w[:, FEAT_EXT_W:]  # (48, 24)
 
-        fc3_w = sd["classifier_images_and_features.4.weight"].detach().float().contiguous()  # (1, 48)
-        fc3_b = sd["classifier_images_and_features.4.bias"].detach().float().contiguous()
+        self._fc12_split_k = 16
+        w_fused = (fc2_w_img @ fc1_w_nhwc).T.float().contiguous()  # (8192, 48)
+        w_fused_sk = w_fused.reshape(self._fc12_split_k, 8192 // self._fc12_split_k, FEAT_EXT_W2).contiguous()
+        b_fused = (fc2_w_img @ fc1_b + fc2_b).float().numpy()  # (48,)
 
-        def _to_dev(t: torch.Tensor) -> Any:
-            return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-
-        self.fc1_w = _to_dev(fc1_w_nhwc.T.contiguous())
-        self.fc1_b = _to_dev(fc1_b.reshape(1, -1))
-        self.fc2_w = _to_dev(fc2_w.T.contiguous())
-        self.fc2_b = _to_dev(fc2_b.reshape(1, -1))
-        self.fc3_w = _to_dev(fc3_w.T.contiguous())
-        self.fc3_b = _to_dev(fc3_b.reshape(1, -1))
+        self.fc12_w = ttnn.from_torch(
+            w_fused_sk,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        self._fc2_w_feat_T = fc2_w_feat.T.float().numpy().copy()  # (24, 48)
+        self._fc12_b = b_fused  # (48,)
+        self._fc3_w_T = sd["classifier_images_and_features.4.weight"].detach().float().numpy().T.copy()  # (48, 1)
+        self._fc3_b = float(sd["classifier_images_and_features.4.bias"].detach().float().item())
+        self._host_out_cache: dict[int, Any] = {}
 
     def _build_convs(self, tier: str) -> list[TTNNConv2dOp]:
         sd = self._sd
@@ -268,8 +279,8 @@ class TTNNClassRanker:
                 weights_dtype="bfloat8_b",
                 l1_full=True,
                 shard_layout="height",
-                reshard_if_not_optimal=True,
-                reallocate_halo_output=True,
+                reshard_if_not_optimal=False,
+                reallocate_halo_output=False,
                 deallocate_activation=False,
                 act_block_h_override=abh_poly,
             ),
@@ -282,8 +293,8 @@ class TTNNClassRanker:
                 weights_dtype="bfloat8_b",
                 l1_full=True,
                 shard_layout="height",
-                reshard_if_not_optimal=True,
-                reallocate_halo_output=True,
+                reshard_if_not_optimal=False,
+                reallocate_halo_output=False,
                 deallocate_activation=True,
                 act_block_h_override=abh_poly,
             ),
@@ -296,8 +307,8 @@ class TTNNClassRanker:
                 weights_dtype="bfloat8_b",
                 l1_full=True,
                 shard_layout="height",
-                reshard_if_not_optimal=True,
-                reallocate_halo_output=True,
+                reshard_if_not_optimal=False,
+                reallocate_halo_output=False,
                 deallocate_activation=True,
                 act_block_h_override=abh_poly,
             ),
@@ -315,7 +326,7 @@ class TTNNClassRanker:
                     weights_dtype="bfloat8_b",
                     l1_full=True,
                     shard_layout="height",
-                    reshard_if_not_optimal=True,
+                    reshard_if_not_optimal=False,
                     reallocate_halo_output=True,
                     deallocate_activation=True,
                 )
@@ -340,7 +351,7 @@ class TTNNClassRanker:
                 pass
         self._traces.clear()
 
-    def _run_graph(self, x: Any, f_tt: Any, b_pad: int) -> Any:
+    def _run_graph(self, x: Any, b_pad: int) -> Any:
         import ttnn
 
         h, w = IMG_SIZE // 2, IMG_SIZE // 2
@@ -348,90 +359,71 @@ class TTNNClassRanker:
             x, h, w = conv(x, self.device, self.compute_config, b_pad, h, w)
 
         if x.is_sharded():
-            x_dram = ttnn.sharded_to_interleaved(x, ttnn.DRAM_MEMORY_CONFIG)
+            x_l1 = ttnn.sharded_to_interleaved(x, ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(x)
-            x = x_dram
+            x = x_l1
         if x.layout != ttnn.ROW_MAJOR_LAYOUT:
-            x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+            x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(x)
             x = x_rm
-        # Flatten (1, 1, B*8*8, 128) -> (B, 8192) in TILE_LAYOUT
-        x = ttnn.reshape(x, (b_pad, h * w * 128))
-        x_t = ttnn.to_layout(x, ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+        # 16-way split-K fused FC1 @ FC2_img: (B, 16, 512) -> (16, B, 512) @ (16, 512, 48) -> sum -> (B, 48)
+        sk = self._fc12_split_k
+        x = ttnn.reshape(x, (b_pad, sk, (h * w * 128) // sk))
+        xp = ttnn.permute(x, (1, 0, 2), memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(x)
-
-        # FC1: (B, 8192) -> (B, 48)
-        x = ttnn.linear(
+        x_t = ttnn.to_layout(xp, ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ttnn.deallocate(xp)
+        partial = ttnn.matmul(
             x_t,
-            self.fc1_w,
-            bias=self.fc1_b,
+            self.fc12_w,
             memory_config=ttnn.L1_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
         )
         ttnn.deallocate(x_t)
-        z = ttnn.concat([x, f_tt], dim=1, memory_config=ttnn.L1_MEMORY_CONFIG)
-        ttnn.deallocate(x)
-
-        # FC2 + ReLU -> (B, 48), FC3 -> (B, 1)
-        z2 = ttnn.linear(
-            z,
-            self.fc2_w,
-            bias=self.fc2_b,
-            activation="relu",
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-            compute_kernel_config=self.compute_config,
-        )
-        ttnn.deallocate(z)
-        out = ttnn.linear(
-            z2,
-            self.fc3_w,
-            bias=self.fc3_b,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=self.compute_config,
-        )
-        ttnn.deallocate(z2)
+        out = ttnn.sum(partial, dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(partial)
         return out
+
+    def _finish_head(self, h_img: np.ndarray, feats: np.ndarray) -> np.ndarray:
+        z = h_img + (feats @ self._fc2_w_feat_T + self._fc12_b)
+        np.maximum(z, 0.0, out=z)
+        return (z @ self._fc3_w_T)[:, 0] + self._fc3_b
 
     def _score_chunk(self, imgs: np.ndarray, feats: np.ndarray) -> np.ndarray:
         import ttnn
 
         imgs_pad, orig_n = pad_batch_array(imgs, BATCH_PAD_MULTIPLE)
-        feats_pad, _ = pad_batch_array(feats, BATCH_PAD_MULTIPLE)
         b_pad = int(imgs_pad.shape[0])
 
         t_img_in = _prep_images_s2d_bf16_wide(imgs_pad, reuse_buf=True)
-        t_feat = float32_to_bf16_torch(feats_pad)
 
         if self._trace_enabled:
             entry = self._traces.get(b_pad)
             if entry is not None:
-                tid, x_dev, f_dev, out_dev = entry
+                tid, x_dev, out_dev = entry
                 xh = ttnn.from_torch(t_img_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-                fh = ttnn.from_torch(t_feat, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
                 ttnn.copy_host_to_device_tensor(xh, x_dev)
-                ttnn.copy_host_to_device_tensor(fh, f_dev)
                 ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
-                return bf16_torch_to_float32(ttnn.to_torch(out_dev))[:orig_n, 0]
+                h_img = bf16_torch_to_float32(ttnn.to_torch(out_dev))[:orig_n, :FEAT_EXT_W2]
+                return self._finish_head(h_img, feats)
 
             if self._traces:
                 self.release_traces()
             xh = ttnn.from_torch(t_img_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-            fh = ttnn.from_torch(t_feat, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
             x_dev = ttnn.allocate_tensor_on_device(xh.spec, self.device)
-            f_dev = ttnn.allocate_tensor_on_device(fh.spec, self.device)
             ttnn.copy_host_to_device_tensor(xh, x_dev)
-            ttnn.copy_host_to_device_tensor(fh, f_dev)
             x_4d = ttnn.reshape(x_dev, (b_pad, IMG_SIZE // 2, IMG_SIZE // 2, 4))
-            out_dev = self._run_graph(x_4d, f_dev, b_pad)
+            out_dev = self._run_graph(x_4d, b_pad)
             ttnn.synchronize_device(self.device)
-            scores = bf16_torch_to_float32(ttnn.to_torch(out_dev))[:orig_n, 0]
+            h_img = bf16_torch_to_float32(ttnn.to_torch(out_dev))[:orig_n, :FEAT_EXT_W2]
+            scores = self._finish_head(h_img, feats)
             try:
                 tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                 x_4d_t = ttnn.reshape(x_dev, (b_pad, IMG_SIZE // 2, IMG_SIZE // 2, 4))
-                out_dev_t = self._run_graph(x_4d_t, f_dev, b_pad)
+                out_dev_t = self._run_graph(x_4d_t, b_pad)
                 ttnn.end_trace_capture(self.device, tid, cq_id=0)
                 ttnn.synchronize_device(self.device)
-                self._traces[b_pad] = (tid, x_dev, f_dev, out_dev_t)
+                self._traces[b_pad] = (tid, x_dev, out_dev_t)
             except RuntimeError:
                 self._trace_enabled = False
             return scores
@@ -443,14 +435,9 @@ class TTNNClassRanker:
             device=self.device,
         )
         x = ttnn.reshape(x, (b_pad, IMG_SIZE // 2, IMG_SIZE // 2, 4))
-        f_tt = ttnn.from_torch(
-            t_feat,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-        )
-        out = self._run_graph(x, f_tt, b_pad)
-        return bf16_torch_to_float32(ttnn.to_torch(out))[:orig_n, 0]
+        out = self._run_graph(x, b_pad)
+        h_img = bf16_torch_to_float32(ttnn.to_torch(out))[:orig_n, :FEAT_EXT_W2]
+        return self._finish_head(h_img, feats)
 
     def score_batch(self, images: np.ndarray, features: np.ndarray) -> np.ndarray:
         """Score `(N, 64, 64)` class images and `(N, 24)` feature vectors on Blackhole."""
