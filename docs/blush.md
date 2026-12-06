@@ -55,12 +55,12 @@ Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`stride
 
 | Box | Blocks | Blackhole total (ms/blk) | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | AICLK (MHz) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 128 | 27 | **0.28 s** (9.88 ms) | 1.05 s | 0.43 s | 3.59 s | 0.999875 | 0.999791 | 1350 |
-| 192 | 117 | **1.18 s** (9.59 ms) | 3.29 s | 0.82 s | 15.08 s | 0.999689 | 0.999768 | 1337 to 1350 |
-| 256 | 287 | **2.95 s** (9.56 ms) | 8.74 s | 2.50 s | 40.51 s | 0.999026 | 0.998505 | 1331 to 1350 |
-| 360 (non-32) | 913 | **9.43 s** (9.68 ms) | 25.74 s | 6.53 s | 1.09 s/1-blk ref | 0.999971 (center64) | 0.999976 (center64) | 1331 to 1350 |
+| 128 | 27 | **0.22 s** (7.61 ms) | 1.05 s | 0.43 s | 4.90 s | 0.999824 | 0.999703 | 1350 |
+| 192 | 117 | **0.95 s** (7.53 ms) | 3.29 s | 0.82 s | 14.23 s | 0.999699 | 0.999732 | 1325 to 1350 |
+| 256 | 287 | **2.43 s** (7.74 ms) | 8.74 s | 2.50 s | 48.41 s | 0.999064 | 0.998588 | 1312 to 1350 |
+| 360 (non-32) | 913 | **7.63 s** (7.72 ms) | 25.74 s | 6.53 s | 0.92 s/1-blk ref | 0.999961 (center64) | 0.999967 (center64) | 1237 to 1350 |
 
-Dual-block (`B=2`) traced execution with `HEIGHT_SHARDED` `bfloat16` `conv2d` depth shift-add at `s=64/32/16`, fused `layer_norm` at `s=4/8`, tile-aligned `32->64` trilinear upsampling, and OpenMP C host preprocessing/overlap-add brings model throughput to **9.56 to 9.88 ms/block** (and cuts `360^3` host overhead from `3.57 s` to `0.60 s`), beating stock upstream `relion-blush` on 1x A100 raw across every volume size (**2.73x to 3.75x**) and beating custom batched `fp16 B=16` A100 raw at 128^3 (`0.28 s` vs `0.43 s`, **1.54x faster**). See [`docs/benchmarks.md`](benchmarks.md).
+Four-block (`B=4`, with exact `B=2`/`B=1` tail traces) traced execution with `HEIGHT_SHARDED` `bfloat16` `conv2d` depth shift-add (direct sharded depth slicing without interleaved conversion) at `s=64/32/16`, fused `layer_norm` at `s=4/8`, tile-aligned `32->64` trilinear upsampling, overlapped host `ttnn.from_torch` staging, and OpenMP C host preprocessing/overlap-add brings model throughput to **7.53 to 7.74 ms/block**, beating stock upstream `relion-blush` on 1x A100 raw across every volume size (**3.37x to 4.76x**) and beating custom batched `fp16 B=16` A100 raw at 128^3 and 256^3. See [`docs/benchmarks.md`](benchmarks.md).
 
 ## Implementation notes
 

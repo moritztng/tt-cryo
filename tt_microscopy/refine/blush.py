@@ -332,7 +332,7 @@ class BlushUNetTTNN:
         self.grid = device.compute_with_storage_grid_size()
         self.ckc = ttnn.init_device_compute_kernel_config(
             device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_fidelity=ttnn.MathFidelity.HiFi3,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
@@ -544,7 +544,7 @@ class BlushUNetTTNN:
                 else self.ckc_hifi2
             )
             c2_cfg = ttnn.Conv2dConfig(
-                weights_dtype=ttnn.bfloat8_b,
+                weights_dtype=ttnn.bfloat16 if spatial == 64 else ttnn.bfloat8_b,
                 shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
                 act_block_h_override=64,
                 deallocate_activation=True,
@@ -712,21 +712,20 @@ class BlushUNetTTNN:
                 conv_config=layer.conv2d_cfg,
                 compute_config=c2_ckc,
             )
-            ob = ttnn.reshape(ttnn.sharded_to_interleaved(ob_sh, l1), (1, 64, hw, 3 * cout))
-            ttnn.deallocate(ob_sh)
-            yb = ttnn.slice(ob, [0, 0, 0, cout], [1, 64, hw, 2 * cout], memory_config=l1)
-            m1_b = ttnn.slice(ob, [0, 0, 0, 0], [1, 63, hw, cout], memory_config=l1)
-            m1 = ttnn.concat([zs, m1_b], dim=1, memory_config=l1)
+            zs_2d = ttnn.reshape(zs, (1, 1, hw, cout))
+            yb = ttnn.slice(ob_sh, [0, 0, 0, cout], [1, 1, 64 * hw, 2 * cout], memory_config=l1)
+            m1_b = ttnn.slice(ob_sh, [0, 0, 0, 0], [1, 1, 63 * hw, cout], memory_config=l1)
+            m1 = ttnn.concat([zs_2d, m1_b], dim=2, memory_config=l1)
             ttnn.deallocate(m1_b)
             ttnn.add_(yb, m1)
             ttnn.deallocate(m1)
-            p1_b = ttnn.slice(ob, [0, 1, 0, 2 * cout], [1, 64, hw, 3 * cout], memory_config=l1)
-            ttnn.deallocate(ob)
-            p1 = ttnn.concat([p1_b, zs], dim=1, memory_config=l1)
+            p1_b = ttnn.slice(ob_sh, [0, 0, hw, 2 * cout], [1, 1, 64 * hw, 3 * cout], memory_config=l1)
+            ttnn.deallocate(ob_sh)
+            p1 = ttnn.concat([p1_b, zs_2d], dim=2, memory_config=l1)
             ttnn.deallocate(p1_b)
             ttnn.add_(yb, p1)
             ttnn.deallocate(p1)
-            return ttnn.reshape(yb, (1, 1, 64 * hw, cout))
+            return yb
 
         if s in (32, 16) and b in (1, 2, 4):
             zs_b = self._zero_slices[(s, cout, b)]
@@ -749,16 +748,27 @@ class BlushUNetTTNN:
             )
             if dealloc_src:
                 ttnn.deallocate(x_src)
-            ob = ttnn.reshape(ttnn.sharded_to_interleaved(ob_sh, l1), (b, s, hw, 3 * cout))
+            yb = ttnn.reshape(
+                ttnn.slice(ob_sh, [0, 0, 0, cout], [1, 1, b * s * hw, 2 * cout], memory_config=l1),
+                (b, s, hw, cout),
+            )
+            m1_all = ttnn.reshape(
+                ttnn.slice(ob_sh, [0, 0, 0, 0], [1, 1, b * s * hw, cout], memory_config=l1),
+                (b, s, hw, cout),
+            )
+            p1_all = ttnn.reshape(
+                ttnn.slice(ob_sh, [0, 0, 0, 2 * cout], [1, 1, b * s * hw, 3 * cout], memory_config=l1),
+                (b, s, hw, cout),
+            )
             ttnn.deallocate(ob_sh)
-            yb = ttnn.slice(ob, [0, 0, 0, cout], [b, s, hw, 2 * cout], memory_config=l1)
-            m1_b = ttnn.slice(ob, [0, 0, 0, 0], [b, s - 1, hw, cout], memory_config=l1)
+            m1_b = ttnn.slice(m1_all, [0, 0, 0, 0], [b, s - 1, hw, cout], memory_config=l1)
+            ttnn.deallocate(m1_all)
             m1 = ttnn.concat([zs_b, m1_b], dim=1, memory_config=l1)
             ttnn.deallocate(m1_b)
             ttnn.add_(yb, m1)
             ttnn.deallocate(m1)
-            p1_b = ttnn.slice(ob, [0, 1, 0, 2 * cout], [b, s, hw, 3 * cout], memory_config=l1)
-            ttnn.deallocate(ob)
+            p1_b = ttnn.slice(p1_all, [0, 1, 0, 0], [b, s, hw, cout], memory_config=l1)
+            ttnn.deallocate(p1_all)
             p1 = ttnn.concat([p1_b, zs_b], dim=1, memory_config=l1)
             ttnn.deallocate(p1_b)
             ttnn.add_(yb, p1)
@@ -975,17 +985,18 @@ class BlushUNetTTNN:
             ttnn.deallocate(inv_std)
             diag_w = ttnn.multiply(self._eye32, scale, memory_config=l1)
             ttnn.deallocate(scale)
-            act = ttnn.linear(
+            pre = ttnn.linear(
                 xc,
                 ttnn.reshape(diag_w, (CHANNEL_ALIGN, CHANNEL_ALIGN)),
                 bias=ttnn.reshape(layer.beta, (1, CHANNEL_ALIGN)),
                 memory_config=l1,
                 compute_kernel_config=self.ckc,
                 core_grid=self._cg,
-                activation="silu",
             )
             ttnn.deallocate(xc)
             ttnn.deallocate(diag_w)
+            act = ttnn.silu(pre, memory_config=l1)
+            ttnn.deallocate(pre)
         elif nvox % 32 == 0 and nvox <= 512:
             y_t = ttnn.transpose(y_tile, -2, -1, memory_config=l1)
             ttnn.deallocate(y_tile)
@@ -1462,17 +1473,33 @@ class BlushUNetTTNN:
             return False
         ttnn = self.ttnn
         try:
-            inp_host = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-            in_dev = ttnn.allocate_tensor_on_device(inp_host.spec, self.device)
-            ttnn.copy_host_to_device_tensor(inp_host, in_dev)
-            y_warm = self._forward_device(in_dev, b=b, dealloc_input=False)
-            ttnn.deallocate(y_warm)
+            # Pre-allocate input buffers and warm up b=4, 2, 1 before capturing traces
+            # so no device allocations happen while a trace is active.
+            batch_list = [4, 2, 1] if (b == 4 and self.block_size == 64 and not self._traces) else [b]
+            in_devs: dict[int, Any] = {}
+            for bb in batch_list:
+                if bb == b:
+                    inp_h = (
+                        inp_torch
+                        if isinstance(inp_torch, ttnn.Tensor)
+                        else ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                    )
+                else:
+                    dummy_t = torch.zeros((bb, 1, (64 * 64 * 64) // 256, 512), dtype=torch.bfloat16)
+                    inp_h = ttnn.from_torch(dummy_t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                in_d = ttnn.allocate_tensor_on_device(inp_h.spec, self.device)
+                ttnn.copy_host_to_device_tensor(inp_h, in_d)
+                y_warm = self._forward_device(in_d, b=bb, dealloc_input=False)
+                ttnn.deallocate(y_warm)
+                in_devs[bb] = in_d
             ttnn.synchronize_device(self.device)
-            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-            y_out = self._forward_device(in_dev, b=b, dealloc_input=False)
-            ttnn.end_trace_capture(self.device, tid, cq_id=0)
-            ttnn.synchronize_device(self.device)
-            self._traces[b] = (tid, in_dev, y_out)
+            for bb in batch_list:
+                in_d = in_devs[bb]
+                tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                y_out = self._forward_device(in_d, b=bb, dealloc_input=False)
+                ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                ttnn.synchronize_device(self.device)
+                self._traces[bb] = (tid, in_d, y_out)
             return True
         except Exception:
             self._trace_failed.add(b)
@@ -1483,7 +1510,11 @@ class BlushUNetTTNN:
         ttnn = self.ttnn
         if self._ensure_trace(inp_torch, b=b):
             tid, in_dev, _ = self._traces[b]
-            inp_host = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            inp_host = (
+                inp_torch
+                if isinstance(inp_torch, ttnn.Tensor)
+                else ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            )
             ttnn.copy_host_to_device_tensor(inp_host, in_dev)
             ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
             return None
@@ -2076,8 +2107,19 @@ class BlushDenoiser:
             try:
                 batch_sz = 4 if bs == 64 else 2
                 batches: list[list[tuple[int, int, int]]] = []
-                for idx_c in range(0, len(active_coords), batch_sz):
-                    batches.append(active_coords[idx_c : idx_c + batch_sz])
+                i_c = 0
+                n_ac = len(active_coords)
+                while i_c < n_ac:
+                    rem = n_ac - i_c
+                    if bs == 64 and batch_sz == 4 and rem < 4:
+                        if rem == 3:
+                            batches.append(active_coords[i_c : i_c + 2])
+                            batches.append(active_coords[i_c + 2 : i_c + 3])
+                        else:
+                            batches.append(active_coords[i_c : i_c + rem])
+                        break
+                    batches.append(active_coords[i_c : i_c + batch_sz])
+                    i_c += batch_sz
 
                 use_fast_c = (bs == 64)
                 vol_norm_np_c = vol_norm.numpy()
@@ -2094,19 +2136,25 @@ class BlushDenoiser:
                 mean_bufs = [np.empty((batch_sz,), dtype=np.float32) for _ in range(2)]
                 std_bufs = [np.empty((batch_sz,), dtype=np.float32) for _ in range(2)]
 
-                def _prep_batch(chunk: list[tuple[int, int, int]], slot: int) -> tuple[Any, Any, Any, Any, bool]:
+                def _prep_batch(chunk: list[tuple[int, int, int]], slot: int) -> tuple[Any, Any, Any, Any, bool, int]:
+                    eff_b = len(chunk) if (use_fast_c and batch_sz == 4 and len(chunk) in (1, 2)) else batch_sz
                     if use_fast_c and prepare_batch_bf16_fast(
                         vol_norm_np_c,
                         in_std_np_c,
                         chunk,
                         bs,
-                        batch_sz,
-                        inp_u16s[slot],
-                        gs_bufs[slot],
-                        mean_bufs[slot],
-                        std_bufs[slot],
+                        eff_b,
+                        inp_u16s[slot][:eff_b],
+                        gs_bufs[slot][:eff_b],
+                        mean_bufs[slot][:eff_b],
+                        std_bufs[slot][:eff_b],
                     ):
-                        return inp_bufs[slot], gs_bufs[slot], mean_bufs[slot], std_bufs[slot], True
+                        inp_h = self._model.ttnn.from_torch(
+                            inp_bufs[slot][:eff_b],
+                            dtype=self._model.ttnn.bfloat16,
+                            layout=self._model.ttnn.ROW_MAJOR_LAYOUT,
+                        )
+                        return inp_h, gs_bufs[slot][:eff_b], mean_bufs[slot][:eff_b], std_bufs[slot][:eff_b], True, eff_b
                     if len(chunk) == batch_sz:
                         g_b = torch.stack(
                             [vol_norm[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
@@ -2123,7 +2171,10 @@ class BlushDenoiser:
                             [in_std[z : z + bs, y : y + bs, x : x + bs] for z, y, x in padded_chunk], dim=0
                         )
                     inp_t, gs_t, mn_t, st_t = self._model._prepare_block_host(g_b, s_b)
-                    return inp_t, gs_t, mn_t, st_t, False
+                    inp_h = self._model.ttnn.from_torch(
+                        inp_t, dtype=self._model.ttnn.bfloat16, layout=self._model.ttnn.ROW_MAJOR_LAYOUT
+                    )
+                    return inp_h, gs_t, mn_t, st_t, False, batch_sz
 
                 next_prep = _prep_batch(batches[0], 0)
                 prev_post: tuple[list[tuple[int, int, int]], torch.Tensor, Any, Any, Any, bool] | None = None
@@ -2171,8 +2222,8 @@ class BlushDenoiser:
 
                 t_m0 = time.perf_counter()
                 for idx_b, chunk in enumerate(batches):
-                    inp_b, gs_b, mean_b, std_b, is_c = next_prep
-                    pending = self._model.submit_block_async(inp_b, b=batch_sz)
+                    inp_b, gs_b, mean_b, std_b, is_c, eff_b = next_prep
+                    pending = self._model.submit_block_async(inp_b, b=eff_b)
                     if sample_aiclk and (idx_b % 4 == 0 or idx_b == len(batches) - 1):
                         try:
                             aiclk_samples.append(aiclk(self.chip))
@@ -2184,7 +2235,7 @@ class BlushDenoiser:
                         prev_post = None
                     if idx_b + 1 < len(batches):
                         next_prep = _prep_batch(batches[idx_b + 1], (idx_b + 1) & 1)
-                    y_raw = self._model.read_block_raw(pending, b=batch_sz)
+                    y_raw = self._model.read_block_raw(pending, b=eff_b)
                     prev_post = (chunk, y_raw, gs_b, mean_b, std_b, is_c)
                 t_model = time.perf_counter() - t_m0
 
