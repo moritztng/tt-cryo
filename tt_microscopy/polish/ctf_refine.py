@@ -31,10 +31,12 @@ from ._common import (
     even_zernike_basis,
     odd_zernike_basis,
     odd_zernike_to_beam_tilt,
+    padded_fft_box,
     project_volume_central_slice,
     rfft2_freq_grid,
     sample_aiclk,
 )
+from ._fast_host import ctf_post_modes_accum_fast
 
 
 @dataclass(frozen=True)
@@ -1065,6 +1067,573 @@ def estimate_aniso_mag(
     return AnisoMagResult(mag_matrix=mag_mat, aniso_mag_pct=aniso_pct, iso_scale=iso_scale)
 
 
+def _solve_odd_from_acc(
+    acc_re: np.ndarray,
+    acc_im: np.ndarray,
+    kx_m: np.ndarray,
+    ky_m: np.ndarray,
+    *,
+    k_scale: float,
+    voltage_kv: float,
+    cs_mm: float,
+) -> tuple[np.ndarray, tuple[float, float]]:
+    a_odd = acc_re + 1j * acc_im
+    mag = np.abs(a_odd)
+    phase_obs = np.angle(a_odd)
+    basis = odd_zernike_basis(kx_m, ky_m, k_scale)
+
+    w_lin = mag * (np.abs(phase_obs) < 1.2)
+    if np.sum(w_lin) > 0:
+        bw = basis * np.sqrt(w_lin)[None, :]
+        c0, _, _, _ = np.linalg.lstsq(bw.T, phase_obs * np.sqrt(w_lin), rcond=None)
+    else:
+        c0 = np.zeros(6, dtype=np.float64)
+
+    mag_norm = mag / max(float(np.sum(mag)), 1e-24)
+
+    def _obj_and_grad(c: np.ndarray) -> tuple[float, np.ndarray]:
+        diff = phase_obs - c @ basis
+        loss = -float(np.sum(mag_norm * np.cos(diff)))
+        grad = -(basis @ (mag_norm * np.sin(diff)))
+        return loss, grad
+
+    res = minimize(_obj_and_grad, c0, method="BFGS", jac=True, options={"gtol": 1e-10, "maxiter": 80})
+    odd_coeffs = res.x.astype(np.float64)
+    bt = odd_zernike_to_beam_tilt(odd_coeffs, voltage_kv=voltage_kv, cs_mm=cs_mm, k_scale=k_scale)
+    return odd_coeffs, bt
+
+
+def _solve_even_from_acc(
+    h00: np.ndarray,
+    h01: np.ndarray,
+    h11: np.ndarray,
+    g0: np.ndarray,
+    g1: np.ndarray,
+    kx_m: np.ndarray,
+    ky_m: np.ndarray,
+    *,
+    k_scale: float,
+) -> np.ndarray:
+    scale_norm = max(float(np.sum(h00 + h11)), 1e-24)
+    h00_m = h00 / scale_norm
+    h01_m = h01 / scale_norm
+    h11_m = h11 / scale_norm
+    g0_m = g0 / scale_norm
+    g1_m = g1 / scale_norm
+
+    basis = even_zernike_basis(kx_m, ky_m, k_scale)
+    det = h00_m * h11_m - h01_m * h01_m
+    good = det > 1e-18 * np.max(det)
+    c0 = np.zeros(9, dtype=np.float64)
+    if np.count_nonzero(good) >= 16:
+        cos_est = (h11_m[good] * g0_m[good] - h01_m[good] * g1_m[good]) / det[good]
+        sin_est = (-h01_m[good] * g0_m[good] + h00_m[good] * g1_m[good]) / det[good]
+        phi_est = np.arctan2(sin_est, cos_est)
+        w = np.sqrt(np.maximum(h00_m[good] + h11_m[good], 0.0))
+        bw = basis[:, good] * w[None, :]
+        c0, _, _, _ = np.linalg.lstsq(bw.T, phi_est * w, rcond=None)
+
+    def _obj_and_grad(c: np.ndarray) -> tuple[float, np.ndarray]:
+        phi = c @ basis
+        cp = np.cos(phi)
+        sp = np.sin(phi)
+        loss = float(np.sum(h00_m * cp * cp + 2.0 * h01_m * cp * sp + h11_m * sp * sp - 2.0 * g0_m * cp - 2.0 * g1_m * sp))
+        d_dphi = 2.0 * (
+            -h00_m * cp * sp
+            + h01_m * (cp * cp - sp * sp)
+            + h11_m * sp * cp
+            + g0_m * sp
+            - g1_m * cp
+        )
+        grad = basis @ d_dphi
+        return loss, grad
+
+    res = minimize(_obj_and_grad, c0, method="BFGS", jac=True, options={"gtol": 1e-10, "maxiter": 100})
+    return res.x.astype(np.float64)
+
+
+def _solve_aniso_from_acc(
+    axx: np.ndarray,
+    axy: np.ndarray,
+    ayy: np.ndarray,
+    bx: np.ndarray,
+    by: np.ndarray,
+    kx_m: np.ndarray,
+    ky_m: np.ndarray,
+) -> AnisoMagResult:
+    u_x = np.stack([kx_m, np.zeros_like(kx_m), ky_m, np.zeros_like(kx_m)], axis=0)
+    u_y = np.stack([np.zeros_like(kx_m), kx_m, np.zeros_like(kx_m), ky_m], axis=0)
+    h4 = (
+        (u_x * axx[None, :]) @ u_x.T
+        + (u_x * axy[None, :]) @ u_y.T
+        + (u_y * axy[None, :]) @ u_x.T
+        + (u_y * ayy[None, :]) @ u_y.T
+    )
+    rhs4 = u_x @ bx + u_y @ by
+    d_vec = np.linalg.solve(h4 + 1e-18 * np.eye(4), rhs4)
+    d_mat = np.array([[d_vec[0], d_vec[1]], [d_vec[2], d_vec[3]]], dtype=np.float64)
+    mag_mat = np.eye(2, dtype=np.float64) + d_mat
+    svals = np.linalg.svd(mag_mat, compute_uv=False)
+    iso_scale = float(np.mean(svals))
+    aniso_pct = float(100.0 * (svals[0] - svals[1]) / max(iso_scale, 1e-12))
+    return AnisoMagResult(mag_matrix=mag_mat, aniso_mag_pct=aniso_pct, iso_scale=iso_scale)
+
+
+def _refine_ctf_resident_tt(
+    obs_particles: np.ndarray,
+    ref_projections: np.ndarray,
+    du: np.ndarray,
+    dv: np.ndarray,
+    ang: np.ndarray,
+    cfg: CtfRefineConfig,
+    engine: BlackholeFourierEngine,
+    aiclk_samples: list[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[float, float], np.ndarray, AnisoMagResult]:
+    """Single-pass device-resident Blackhole CTF refinement (zero FFT D2H/H2D roundtrip)."""
+    import torch
+    import ttnn
+
+    device = engine.device
+    compute_cfg = engine._compute_cfg
+    obs_arr = np.asarray(obs_particles, dtype=np.float32)
+    ref_arr = np.asarray(ref_projections, dtype=np.float32)
+    n_part, box, _ = obs_arr.shape
+    w_half = box // 2 + 1
+    w_pad = engine.half_width_pad(box)
+    k_full = box * w_pad
+
+    kx, ky, k2 = rfft2_freq_grid(box, cfg.pixel_size_a)
+    mask = _freq_mask(k2, cfg.pixel_size_a, min_res_a=cfg.min_res_a, max_res_a=cfg.max_res_a)
+    aniso_mask = mask.copy()
+    aniso_mask[0, :] = False
+    aniso_mask[-1, :] = False
+    aniso_mask[:, 0] = False
+    aniso_mask[:, -1] = False
+
+    lam = electron_wavelength_angstrom(cfg.voltage_kv)
+    cs_a = float(cfg.cs_mm) * 1.0e7
+    phi0 = math.asin(float(np.clip(cfg.amp_contrast, 0.0, 1.0)))
+    k_scale = 0.5 / float(cfg.pixel_size_a)
+
+    mask_pad = np.zeros((box, w_pad), dtype=np.float32)
+    mask_pad[:, :w_half] = mask.astype(np.float32)
+    mask_flat = mask_pad.ravel()
+
+    kx_pad = np.zeros((box, w_pad), dtype=np.float64)
+    ky_pad = np.zeros((box, w_pad), dtype=np.float64)
+    k2_pad = np.zeros((box, w_pad), dtype=np.float64)
+    kx_pad[:, :w_half] = kx
+    ky_pad[:, :w_half] = ky
+    k2_pad[:, :w_half] = k2
+    kx_f = kx_pad.ravel()
+    ky_f = ky_pad.ravel()
+    k2_f = k2_pad.ravel()
+
+    def _up_row(vec: np.ndarray) -> Any:
+        buf = np.ascontiguousarray(vec.astype(np.float32).reshape(1, k_full))
+        return ttnn.from_torch(torch.from_numpy(buf), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    mask_tt = _up_row(mask_flat)
+    grid_tt = (
+        _up_row((kx_f * kx_f) * mask_flat),
+        _up_row((kx_f * ky_f) * mask_flat),
+        _up_row((ky_f * ky_f) * mask_flat),
+        _up_row((-0.5 * math.pi * cs_a * (lam ** 3) * (k2_f * k2_f) + phi0) * mask_flat),
+        k_full,
+    )
+
+    static_tensors: list[Any] = [mask_tt, *grid_tt[:4]]
+
+    do_defocus = bool(cfg.fit_defocus)
+    do_odd = bool(cfg.fit_beamtilt or cfg.fit_aberrations)
+    do_even = bool(cfg.fit_aberrations)
+    do_aniso = bool(cfg.fit_aniso_mag)
+    do_post = do_odd or do_even or do_aniso
+
+    c1_tt = s1_tt = c2_tt = s2_tt = alpha_tt = alpha2_tt = None
+    dz_grid = np.empty(0, dtype=np.float64)
+    step_max = 0.0
+    if do_defocus:
+        g_steps = max(32, ((int(cfg.defocus_grid_steps) + 31) // 32) * 32)
+        dz_grid = np.linspace(-float(cfg.defocus_range_a), float(cfg.defocus_range_a), g_steps, dtype=np.float64)
+        step_max = float(dz_grid[1] - dz_grid[0]) * 1.5
+        alpha_f = (math.pi * lam * k2_f) * mask_flat
+        c1_np = (2.0 * np.cos(alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]
+        s1_np = (2.0 * np.sin(alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]
+        c2_np = (-0.5 * np.cos(2.0 * alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]
+        s2_np = (0.5 * np.sin(2.0 * alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]
+
+        c1_tt = engine._upload_tile_fp32(c1_np)
+        s1_tt = engine._upload_tile_fp32(s1_np)
+        c2_tt = engine._upload_tile_fp32(c2_np)
+        s2_tt = engine._upload_tile_fp32(s2_np)
+        alpha_tt = _up_row(alpha_f)
+        alpha2_tt = _up_row(alpha_f * alpha_f)
+        static_tensors.extend([c1_tt, s1_tt, c2_tt, s2_tt, alpha_tt, alpha2_tt])
+
+    aniso_mask_tt = dx_mat_tt = dy_mat_t_tt = None
+    if do_aniso:
+        am_pad = np.zeros((box, w_pad), dtype=np.float32)
+        am_pad[:, :w_half] = aniso_mask.astype(np.float32)
+        aniso_mask_tt = _up_row(am_pad.ravel())
+        dk = 1.0 / (float(box) * float(cfg.pixel_size_a))
+        inv_2dk = np.float32(0.5 / dk)
+        # Central difference matrices: (R @ Dx)[y, x] = (R[y, x+1] - R[y, x-1]) * inv_2dk
+        dx_mat = np.zeros((w_pad, w_pad), dtype=np.float32)
+        for x in range(1, w_half - 1):
+            dx_mat[x + 1, x] = inv_2dk
+            dx_mat[x - 1, x] = -inv_2dk
+        # (R^T @ Dy^T)[x, y] = (R[y+1, x] - R[y-1, x]) * inv_2dk
+        dy_mat_t = np.zeros((box, box), dtype=np.float32)
+        for y in range(1, box - 1):
+            dy_mat_t[y + 1, y] = inv_2dk
+            dy_mat_t[y - 1, y] = -inv_2dk
+        dx_mat_tt = ttnn.from_torch(torch.from_numpy(dx_mat), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        dy_mat_t_tt = ttnn.from_torch(torch.from_numpy(dy_mat_t), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        static_tensors.extend([aniso_mask_tt, dx_mat_tt, dy_mat_t_tt])
+
+    du_cur = du.copy()
+    dv_cur = dv.copy()
+    dz_all = np.zeros(n_part, dtype=np.float64)
+
+    # Running 1D accumulators of shape (1, k_full) on device
+    acc_keys: list[str] = []
+    if do_odd or do_even:
+        acc_keys.extend(["odd_re", "odd_im"])
+    if do_even:
+        acc_keys.extend(["h00", "h01", "h11", "g1r", "g1i"])
+    if do_aniso:
+        acc_keys.extend(["axx", "axy", "ayy", "bx_r", "bx_i", "bx_ref", "by_r", "by_i", "by_ref"])
+    accs: dict[str, Any] = {k: None for k in acc_keys}
+
+    def _accum(name: str, val_tt: Any) -> None:
+        prev = accs[name]
+        if prev is None:
+            accs[name] = val_tt
+        else:
+            nxt = ttnn.add(prev, val_tt)
+            ttnn.deallocate(prev)
+            ttnn.deallocate(val_tt)
+            accs[name] = nxt
+
+    chunk = 128 if box >= 256 else 256
+    chunk = min(chunk, max(32, ((n_part + 31) // 32) * 32))
+
+    try:
+        for i0 in range(0, n_part, chunk):
+            i1 = min(n_part, i0 + chunk)
+            cb = i1 - i0
+            if cb == chunk:
+                obs_in = np.ascontiguousarray(obs_arr[i0:i1])
+                ref_in = np.ascontiguousarray(ref_arr[i0:i1])
+            else:
+                obs_in = np.zeros((chunk, box, box), dtype=np.float32)
+                ref_in = np.zeros((chunk, box, box), dtype=np.float32)
+                obs_in[:cb] = obs_arr[i0:i1]
+                ref_in[:cb] = ref_arr[i0:i1]
+
+            obs_x = engine._upload_tile_real_input(obs_in)
+            or_3d, oi_3d = engine._rfft2_batched_device(obs_x, chunk, box)
+            ttnn.deallocate(obs_x)
+
+            ref_x = engine._upload_tile_real_input(ref_in)
+            rr_3d, ri_3d = engine._rfft2_batched_device(ref_x, chunk, box)
+            ttnn.deallocate(ref_x)
+
+            or_2d = ttnn.reshape(or_3d, (chunk, k_full))
+            oi_2d = ttnn.reshape(oi_3d, (chunk, k_full))
+            rr_2d = ttnn.reshape(rr_3d, (chunk, k_full))
+            ri_2d = ttnn.reshape(ri_3d, (chunk, k_full))
+
+            # a_tt = Re(obs * conj(ref)) * mask, b_tt = |ref|^2 * mask (reused across defocus/odd/even)
+            a_raw = ttnn.add(ttnn.multiply(or_2d, rr_2d), ttnn.multiply(oi_2d, ri_2d))
+            a_tt = ttnn.multiply(a_raw, mask_tt)
+            ttnn.deallocate(a_raw)
+
+            b_raw = ttnn.add(ttnn.multiply(rr_2d, rr_2d), ttnn.multiply(ri_2d, ri_2d))
+            b_tt = ttnn.multiply(b_raw, mask_tt)
+            ttnn.deallocate(b_raw)
+
+            du_c = np.zeros(chunk, dtype=np.float64)
+            dv_c = np.zeros(chunk, dtype=np.float64)
+            ang_c = np.zeros(chunk, dtype=np.float64)
+            du_c[:cb] = du_cur[i0:i1]
+            dv_c[:cb] = dv_cur[i0:i1]
+            ang_c[:cb] = ang[i0:i1]
+
+            chi0_tt = _compute_ctf_phase_tt(grid_tt, du_c, dv_c, ang_c, lam, device, ttnn, torch)
+            s0_tt = ttnn.sin(chi0_tt)
+            c0_tt = ttnn.cos(chi0_tt)
+            ttnn.deallocate(chi0_tt)
+
+            sg_tt = s0_tt
+            cg_tt = c0_tt
+
+            if do_defocus:
+                m1 = ttnn.multiply(a_tt, s0_tt)
+                m2 = ttnn.multiply(a_tt, c0_tt)
+                c0_sq = ttnn.multiply(c0_tt, c0_tt)
+                s0_sq = ttnn.multiply(s0_tt, s0_tt)
+                cos2 = ttnn.subtract(c0_sq, s0_sq)
+                ttnn.deallocate(c0_sq)
+                ttnn.deallocate(s0_sq)
+                sin2 = ttnn.multiply(ttnn.multiply(s0_tt, c0_tt), 2.0)
+                m3 = ttnn.multiply(b_tt, cos2)
+                m4 = ttnn.multiply(b_tt, sin2)
+                ttnn.deallocate(cos2)
+                ttnn.deallocate(sin2)
+
+                e1 = ttnn.matmul(m1, c1_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg)
+                e2 = ttnn.matmul(m2, s1_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg)
+                e3 = ttnn.matmul(m3, c2_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg)
+                e4 = ttnn.matmul(m4, s2_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg)
+                ttnn.deallocate(m1)
+                ttnn.deallocate(m2)
+                ttnn.deallocate(m3)
+                ttnn.deallocate(m4)
+
+                e12 = ttnn.add(e1, e2)
+                e34 = ttnn.add(e3, e4)
+                ttnn.deallocate(e1)
+                ttnn.deallocate(e2)
+                ttnn.deallocate(e3)
+                ttnn.deallocate(e4)
+                e_sum = ttnn.add(e12, e34)
+                ttnn.deallocate(e12)
+                ttnn.deallocate(e34)
+
+                clk = sample_aiclk(cfg.chip)
+                if clk is not None:
+                    aiclk_samples.append(clk)
+
+                cost = ttnn.to_torch(e_sum).to(torch.float32).numpy()[:cb].astype(np.float64)
+                ttnn.deallocate(e_sum)
+
+                best_idx = np.argmin(cost, axis=1)
+                dz = dz_grid[best_idx].copy()
+
+                dz_buf = np.zeros((chunk, 1), dtype=np.float32)
+                for _ in range(3):
+                    dz_buf[:cb, 0] = dz.astype(np.float32)
+                    dz_tt = ttnn.from_torch(torch.from_numpy(dz_buf), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+                    dphi = ttnn.multiply(dz_tt, alpha_tt)
+                    ttnn.deallocate(dz_tt)
+                    sd = ttnn.sin(dphi)
+                    cd = ttnn.cos(dphi)
+                    ttnn.deallocate(dphi)
+
+                    sa = ttnn.add(ttnn.multiply(s0_tt, cd), ttnn.multiply(c0_tt, sd))
+                    ca = ttnn.subtract(ttnn.multiply(c0_tt, cd), ttnn.multiply(s0_tt, sd))
+                    ttnn.deallocate(sd)
+                    ttnn.deallocate(cd)
+
+                    a_ca = ttnn.multiply(a_tt, ca)
+                    b_saca = ttnn.multiply(b_tt, ttnn.multiply(sa, ca))
+                    g1_k = ttnn.multiply(alpha_tt, ttnn.add(a_ca, b_saca))
+                    ttnn.deallocate(a_ca)
+                    ttnn.deallocate(b_saca)
+                    g1_tt = ttnn.sum(g1_k, dim=1)
+                    ttnn.deallocate(g1_k)
+
+                    ca2 = ttnn.multiply(ca, ca)
+                    sa2 = ttnn.multiply(sa, sa)
+                    b_c2 = ttnn.multiply(b_tt, ttnn.subtract(ca2, sa2))
+                    ttnn.deallocate(ca2)
+                    ttnn.deallocate(sa2)
+                    a_sa = ttnn.multiply(a_tt, sa)
+                    ttnn.deallocate(sa)
+                    ttnn.deallocate(ca)
+                    g2_k = ttnn.multiply(alpha2_tt, ttnn.subtract(b_c2, a_sa))
+                    ttnn.deallocate(b_c2)
+                    ttnn.deallocate(a_sa)
+                    g2_tt = ttnn.sum(g2_k, dim=1)
+                    ttnn.deallocate(g2_k)
+
+                    g1 = 2.0 * ttnn.to_torch(g1_tt).to(torch.float32).numpy().ravel()[:cb].astype(np.float64)
+                    g2 = 2.0 * ttnn.to_torch(g2_tt).to(torch.float32).numpy().ravel()[:cb].astype(np.float64)
+                    ttnn.deallocate(g1_tt)
+                    ttnn.deallocate(g2_tt)
+
+                    step = np.where(g2 > 1e-12, -g1 / np.maximum(g2, 1e-12), 0.0)
+                    dz += np.clip(step, -step_max, step_max)
+
+                dz = np.clip(dz, -float(cfg.defocus_range_a), float(cfg.defocus_range_a))
+                dz_all[i0:i1] = dz
+                du_cur[i0:i1] += dz
+                dv_cur[i0:i1] += dz
+
+                if do_post:
+                    # Update sin/cos to exact final defocus via angle addition (zero extra trig pass)
+                    dz_buf[:cb, 0] = dz.astype(np.float32)
+                    dz_tt = ttnn.from_torch(torch.from_numpy(dz_buf), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+                    dphi = ttnn.multiply(dz_tt, alpha_tt)
+                    ttnn.deallocate(dz_tt)
+                    sd = ttnn.sin(dphi)
+                    cd = ttnn.cos(dphi)
+                    ttnn.deallocate(dphi)
+                    sg_tt = ttnn.add(ttnn.multiply(s0_tt, cd), ttnn.multiply(c0_tt, sd))
+                    cg_tt = ttnn.subtract(ttnn.multiply(c0_tt, cd), ttnn.multiply(s0_tt, sd))
+                    ttnn.deallocate(sd)
+                    ttnn.deallocate(cd)
+                    ttnn.deallocate(s0_tt)
+                    ttnn.deallocate(c0_tt)
+
+            if do_post:
+                ctf_tt = ttnn.neg(sg_tt)
+                if do_odd or do_even:
+                    im_raw = ttnn.subtract(ttnn.multiply(oi_2d, rr_2d), ttnn.multiply(or_2d, ri_2d))
+                    im_tt = ttnn.multiply(im_raw, mask_tt)
+                    ttnn.deallocate(im_raw)
+                    _accum("odd_re", ttnn.sum(ttnn.multiply(ctf_tt, a_tt), dim=0))
+                    _accum("odd_im", ttnn.sum(ttnn.multiply(ctf_tt, im_tt), dim=0))
+                    if do_even:
+                        ncg_tt = ttnn.neg(cg_tt)
+                        _accum("h00", ttnn.sum(ttnn.multiply(b_tt, ttnn.multiply(sg_tt, sg_tt)), dim=0))
+                        _accum("h01", ttnn.sum(ttnn.multiply(b_tt, ttnn.multiply(sg_tt, cg_tt)), dim=0))
+                        _accum("h11", ttnn.sum(ttnn.multiply(b_tt, ttnn.multiply(cg_tt, cg_tt)), dim=0))
+                        _accum("g1r", ttnn.sum(ttnn.multiply(ncg_tt, a_tt), dim=0))
+                        _accum("g1i", ttnn.sum(ttnn.multiply(ncg_tt, im_tt), dim=0))
+                        ttnn.deallocate(ncg_tt)
+                    ttnn.deallocate(im_tt)
+
+                if do_aniso:
+                    # Finite-difference reference derivatives via tile-aligned FPU matmul
+                    dx_r_2d = ttnn.reshape(
+                        ttnn.matmul(ttnn.reshape(rr_3d, (chunk * box, w_pad)), dx_mat_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg),
+                        (chunk, k_full),
+                    )
+                    dx_i_2d = ttnn.reshape(
+                        ttnn.matmul(ttnn.reshape(ri_3d, (chunk * box, w_pad)), dx_mat_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg),
+                        (chunk, k_full),
+                    )
+                    rr_t = ttnn.reshape(ttnn.permute(rr_3d, (0, 2, 1)), (chunk * w_pad, box))
+                    ri_t = ttnn.reshape(ttnn.permute(ri_3d, (0, 2, 1)), (chunk * w_pad, box))
+                    dy_rt = ttnn.matmul(rr_t, dy_mat_t_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg)
+                    dy_it = ttnn.matmul(ri_t, dy_mat_t_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg)
+                    ttnn.deallocate(rr_t)
+                    ttnn.deallocate(ri_t)
+                    dy_r_2d = ttnn.reshape(ttnn.permute(ttnn.reshape(dy_rt, (chunk, w_pad, box)), (0, 2, 1)), (chunk, k_full))
+                    dy_i_2d = ttnn.reshape(ttnn.permute(ttnn.reshape(dy_it, (chunk, w_pad, box)), (0, 2, 1)), (chunk, k_full))
+                    ttnn.deallocate(dy_rt)
+                    ttnn.deallocate(dy_it)
+
+                    ctf_a = ttnn.multiply(ctf_tt, aniso_mask_tt)
+                    ctf2_a = ttnn.multiply(ctf_a, ctf_a)
+
+                    gxx = ttnn.add(ttnn.multiply(dx_r_2d, dx_r_2d), ttnn.multiply(dx_i_2d, dx_i_2d))
+                    gxy = ttnn.add(ttnn.multiply(dx_r_2d, dy_r_2d), ttnn.multiply(dx_i_2d, dy_i_2d))
+                    gyy = ttnn.add(ttnn.multiply(dy_r_2d, dy_r_2d), ttnn.multiply(dy_i_2d, dy_i_2d))
+                    _accum("axx", ttnn.sum(ttnn.multiply(ctf2_a, gxx), dim=0))
+                    _accum("axy", ttnn.sum(ttnn.multiply(ctf2_a, gxy), dim=0))
+                    _accum("ayy", ttnn.sum(ttnn.multiply(ctf2_a, gyy), dim=0))
+                    ttnn.deallocate(gxx)
+                    ttnn.deallocate(gxy)
+                    ttnn.deallocate(gyy)
+
+                    ox_r = ttnn.add(ttnn.multiply(or_2d, dx_r_2d), ttnn.multiply(oi_2d, dx_i_2d))
+                    ox_i = ttnn.subtract(ttnn.multiply(oi_2d, dx_r_2d), ttnn.multiply(or_2d, dx_i_2d))
+                    rx = ttnn.add(ttnn.multiply(rr_2d, dx_r_2d), ttnn.multiply(ri_2d, dx_i_2d))
+                    _accum("bx_r", ttnn.sum(ttnn.multiply(ctf_a, ox_r), dim=0))
+                    _accum("bx_i", ttnn.sum(ttnn.multiply(ctf_a, ox_i), dim=0))
+                    _accum("bx_ref", ttnn.sum(ttnn.multiply(ctf2_a, rx), dim=0))
+                    ttnn.deallocate(ox_r)
+                    ttnn.deallocate(ox_i)
+                    ttnn.deallocate(rx)
+                    ttnn.deallocate(dx_r_2d)
+                    ttnn.deallocate(dx_i_2d)
+
+                    oy_r = ttnn.add(ttnn.multiply(or_2d, dy_r_2d), ttnn.multiply(oi_2d, dy_i_2d))
+                    oy_i = ttnn.subtract(ttnn.multiply(oi_2d, dy_r_2d), ttnn.multiply(or_2d, dy_i_2d))
+                    ry = ttnn.add(ttnn.multiply(rr_2d, dy_r_2d), ttnn.multiply(ri_2d, dy_i_2d))
+                    _accum("by_r", ttnn.sum(ttnn.multiply(ctf_a, oy_r), dim=0))
+                    _accum("by_i", ttnn.sum(ttnn.multiply(ctf_a, oy_i), dim=0))
+                    _accum("by_ref", ttnn.sum(ttnn.multiply(ctf2_a, ry), dim=0))
+                    ttnn.deallocate(oy_r)
+                    ttnn.deallocate(oy_i)
+                    ttnn.deallocate(ry)
+                    ttnn.deallocate(dy_r_2d)
+                    ttnn.deallocate(dy_i_2d)
+                    ttnn.deallocate(ctf_a)
+                    ttnn.deallocate(ctf2_a)
+
+                ttnn.deallocate(ctf_tt)
+                if not do_defocus:
+                    clk = sample_aiclk(cfg.chip)
+                    if clk is not None:
+                        aiclk_samples.append(clk)
+
+            ttnn.deallocate(sg_tt)
+            ttnn.deallocate(cg_tt)
+            ttnn.deallocate(a_tt)
+            ttnn.deallocate(b_tt)
+            ttnn.deallocate(or_3d)
+            ttnn.deallocate(oi_3d)
+            ttnn.deallocate(rr_3d)
+            ttnn.deallocate(ri_3d)
+
+        # Read back tiny 1D accumulators (160 KB each) and solve on host
+        def _read_masked(name: str, m2d: np.ndarray) -> np.ndarray:
+            t = accs[name]
+            arr_2d = ttnn.to_torch(t).to(torch.float32).numpy().reshape(box, w_pad)[:, :w_half]
+            return arr_2d[m2d].astype(np.float64)
+
+        odd_z = np.zeros(6, dtype=np.float64)
+        beam_tilt = (0.0, 0.0)
+        even_z = np.zeros(9, dtype=np.float64)
+        mag_res = AnisoMagResult(mag_matrix=np.eye(2, dtype=np.float64), aniso_mag_pct=0.0, iso_scale=1.0)
+
+        kx_m, ky_m = kx[mask], ky[mask]
+        c_odd = np.ones(kx_m.size, dtype=np.float64)
+        s_odd = np.zeros(kx_m.size, dtype=np.float64)
+
+        if do_odd:
+            odd_re = _read_masked("odd_re", mask)
+            odd_im = _read_masked("odd_im", mask)
+            odd_z, beam_tilt = _solve_odd_from_acc(
+                odd_re, odd_im, kx_m, ky_m, k_scale=k_scale, voltage_kv=cfg.voltage_kv, cs_mm=cfg.cs_mm
+            )
+            if do_even or do_aniso:
+                odd_phase = np.tensordot(odd_z, odd_zernike_basis(kx_m, ky_m, k_scale), axes=([0], [0]))
+                c_odd = np.cos(odd_phase)
+                s_odd = np.sin(odd_phase)
+
+        if do_even:
+            h00 = _read_masked("h00", mask)
+            h01 = _read_masked("h01", mask)
+            h11 = _read_masked("h11", mask)
+            g0r = _read_masked("odd_re", mask)
+            g0i = _read_masked("odd_im", mask)
+            g1r = _read_masked("g1r", mask)
+            g1i = _read_masked("g1i", mask)
+            g0 = c_odd * g0r + s_odd * g0i
+            g1 = c_odd * g1r + s_odd * g1i
+            even_z = _solve_even_from_acc(h00, h01, h11, g0, g1, kx_m, ky_m, k_scale=k_scale)
+
+        if do_aniso:
+            kx_a, ky_a = kx[aniso_mask], ky[aniso_mask]
+            if do_odd:
+                odd_phase_a = np.tensordot(odd_z, odd_zernike_basis(kx_a, ky_a, k_scale), axes=([0], [0]))
+                ca = np.cos(odd_phase_a)
+                sa = np.sin(odd_phase_a)
+            else:
+                ca = np.ones(kx_a.size, dtype=np.float64)
+                sa = np.zeros(kx_a.size, dtype=np.float64)
+            axx = _read_masked("axx", aniso_mask)
+            axy = _read_masked("axy", aniso_mask)
+            ayy = _read_masked("ayy", aniso_mask)
+            bx = ca * _read_masked("bx_r", aniso_mask) + sa * _read_masked("bx_i", aniso_mask) - _read_masked("bx_ref", aniso_mask)
+            by = ca * _read_masked("by_r", aniso_mask) + sa * _read_masked("by_i", aniso_mask) - _read_masked("by_ref", aniso_mask)
+            mag_res = _solve_aniso_from_acc(axx, axy, ayy, bx, by, kx_a, ky_a)
+
+        return du_cur, dv_cur, dz_all, odd_z, beam_tilt, even_z, mag_res
+    finally:
+        for t in static_tensors:
+            ttnn.deallocate(t)
+        for t in accs.values():
+            if t is not None:
+                ttnn.deallocate(t)
+
+
 def refine_ctf_from_arrays(
     obs_particles: np.ndarray,
     ref_projections: np.ndarray,
@@ -1093,6 +1662,52 @@ def refine_ctf_from_arrays(
             precision=cfg.precision,
             chip=cfg.chip,
         )
+        du_cur = np.asarray(defocus_u, dtype=np.float64).copy()
+        dv_cur = np.asarray(defocus_v, dtype=np.float64).copy()
+        ang = np.asarray(defocus_angle_deg, dtype=np.float64)
+        active_dev = dev if cfg.backend == "tt" else None
+
+        if (
+            active_dev is not None
+            and not inputs_are_fft
+            and obs_particles.ndim == 3
+            and obs_particles.shape[1] == obs_particles.shape[2]
+            and padded_fft_box(obs_particles.shape[1]) == obs_particles.shape[1]
+        ):
+            n_part, box, _ = obs_particles.shape
+            du_cur, dv_cur, dz, odd_z, beam_tilt, even_z, mag_res = _refine_ctf_resident_tt(
+                obs_particles,
+                ref_projections,
+                du_cur,
+                dv_cur,
+                ang,
+                cfg,
+                engine,
+                aiclk_samples,
+            )
+            elapsed_s = time.perf_counter() - t0
+            shift_rms = float(np.sqrt(np.mean(dz * dz))) if dz.size else 0.0
+            clk_med = int(np.median(aiclk_samples)) if aiclk_samples else None
+            clk_min = int(min(aiclk_samples)) if aiclk_samples else None
+            return CtfRefineResult(
+                defocus_u=du_cur,
+                defocus_v=dv_cur,
+                defocus_shifts_a=dz,
+                defocus_shift_rms_a=shift_rms,
+                beam_tilt_mrad=beam_tilt,
+                odd_zernike=odd_z,
+                even_zernike=even_z,
+                mag_matrix=mag_res.mag_matrix,
+                aniso_mag_pct=mag_res.aniso_mag_pct,
+                n_particles=n_part,
+                box_size=box,
+                backend=cfg.backend,
+                elapsed_s=elapsed_s,
+                particles_per_s=n_part / max(elapsed_s, 1e-9),
+                aiclk_mhz=clk_med,
+                aiclk_min_mhz=clk_min,
+            )
+
         if inputs_are_fft:
             obs_fft = np.asarray(obs_particles)
             ref_fft = np.asarray(ref_projections)
@@ -1103,11 +1718,7 @@ def refine_ctf_from_arrays(
             ref_fft = engine.batched_rfft2(ref_projections)
             aiclk_samples.extend(engine.aiclk_samples_mhz)
 
-        du_cur = np.asarray(defocus_u, dtype=np.float64).copy()
-        dv_cur = np.asarray(defocus_v, dtype=np.float64).copy()
-        ang = np.asarray(defocus_angle_deg, dtype=np.float64)
         dz = np.zeros(n_part, dtype=np.float64)
-        active_dev = dev if cfg.backend == "tt" else None
 
         if cfg.fit_defocus:
             du_cur, dv_cur, dz = refine_defocus_per_particle(
@@ -1160,73 +1771,137 @@ def refine_ctf_from_arrays(
                 need_cos=bool(cfg.fit_aberrations),
             )
 
-        if cfg.fit_beamtilt or cfg.fit_aberrations:
-            odd_z, beam_tilt = estimate_odd_aberrations(
-                obs_fft,
-                ref_fft,
-                du_cur,
-                dv_cur,
-                ang,
-                pixel_size_a=cfg.pixel_size_a,
-                voltage_kv=cfg.voltage_kv,
-                cs_mm=cfg.cs_mm,
-                amp_contrast=cfg.amp_contrast,
-                min_res_a=cfg.min_res_a,
-                max_res_a=cfg.max_res_a,
-                device=active_dev,
-                chip=cfg.chip,
-                aiclk_samples=aiclk_samples,
-                precomputed_sin=shared_sg,
+        even_z = np.zeros(9, dtype=np.float64)
+        mag_res = AnisoMagResult(mag_matrix=np.eye(2, dtype=np.float64), aniso_mag_pct=0.0, iso_scale=1.0)
+        used_fast_post = False
+        if shared_sg is not None and shared_mask is not None:
+            my, mx = np.nonzero(shared_mask)
+            aniso_mask = shared_mask.copy()
+            aniso_mask[0, :] = False
+            aniso_mask[-1, :] = False
+            aniso_mask[:, 0] = False
+            aniso_mask[:, -1] = False
+            aniso_ok = aniso_mask[shared_mask]
+            dk = 1.0 / (float(box) * float(cfg.pixel_size_a))
+            obs_c64 = np.ascontiguousarray(obs_fft, dtype=np.complex64)
+            ref_c64 = np.ascontiguousarray(ref_fft, dtype=np.complex64)
+            sg_np = np.ascontiguousarray(shared_sg.numpy(), dtype=np.float32)
+            cg_np = np.ascontiguousarray(shared_cg.numpy(), dtype=np.float32) if shared_cg is not None else None
+            acc = ctf_post_modes_accum_fast(
+                obs_c64,
+                ref_c64,
+                sg_np,
+                cg_np,
+                my,
+                mx,
+                aniso_ok,
+                0.5 / dk,
+                do_odd=bool(cfg.fit_beamtilt or cfg.fit_aberrations),
+                do_even=bool(cfg.fit_aberrations),
+                do_aniso=bool(cfg.fit_aniso_mag),
             )
-            if cfg.fit_aberrations or cfg.fit_aniso_mag:
+            if acc is not None:
+                used_fast_post = True
                 kx, ky, _ = rfft2_freq_grid(box, cfg.pixel_size_a)
                 k_scale = 0.5 / float(cfg.pixel_size_a)
-                odd_phase = np.tensordot(odd_z, odd_zernike_basis(kx, ky, k_scale), axes=([0], [0]))
-                dephase = np.exp(-1j * odd_phase)
-                if obs_fft.dtype == np.complex64:
-                    obs_for_even = obs_fft * dephase.astype(np.complex64)[None, :, :]
-                else:
-                    obs_for_even = obs_fft * dephase[None, :, :]
+                kx_m, ky_m = kx[shared_mask], ky[shared_mask]
+                c_odd = np.ones(kx_m.size, dtype=np.float64)
+                s_odd = np.zeros(kx_m.size, dtype=np.float64)
+                if cfg.fit_beamtilt or cfg.fit_aberrations:
+                    odd_z, beam_tilt = _solve_odd_from_acc(
+                        acc["odd_re"],
+                        acc["odd_im"],
+                        kx_m,
+                        ky_m,
+                        k_scale=k_scale,
+                        voltage_kv=cfg.voltage_kv,
+                        cs_mm=cfg.cs_mm,
+                    )
+                    if cfg.fit_aberrations or cfg.fit_aniso_mag:
+                        odd_phase = np.tensordot(odd_z, odd_zernike_basis(kx_m, ky_m, k_scale), axes=([0], [0]))
+                        c_odd = np.cos(odd_phase)
+                        s_odd = np.sin(odd_phase)
+                if cfg.fit_aberrations:
+                    g0 = c_odd * acc["g0r"] + s_odd * acc["g0i"]
+                    g1 = c_odd * acc["g1r"] + s_odd * acc["g1i"]
+                    even_z = _solve_even_from_acc(
+                        acc["h00"], acc["h01"], acc["h11"], g0, g1, kx_m, ky_m, k_scale=k_scale
+                    )
+                if cfg.fit_aniso_mag:
+                    sel = aniso_ok
+                    ca, sa = c_odd[sel], s_odd[sel]
+                    bx = ca * acc["bx_r"][sel] + sa * acc["bx_i"][sel] - acc["bx_ref"][sel]
+                    by = ca * acc["by_r"][sel] + sa * acc["by_i"][sel] - acc["by_ref"][sel]
+                    mag_res = _solve_aniso_from_acc(
+                        acc["axx"][sel], acc["axy"][sel], acc["ayy"][sel], bx, by, kx_m[sel], ky_m[sel]
+                    )
 
-        even_z = np.zeros(9, dtype=np.float64)
-        if cfg.fit_aberrations:
-            even_z = estimate_even_aberrations(
-                obs_for_even,
-                ref_fft,
-                du_cur,
-                dv_cur,
-                ang,
-                pixel_size_a=cfg.pixel_size_a,
-                voltage_kv=cfg.voltage_kv,
-                cs_mm=cfg.cs_mm,
-                amp_contrast=cfg.amp_contrast,
-                min_res_a=cfg.min_res_a,
-                max_res_a=cfg.max_res_a,
-                device=active_dev,
-                chip=cfg.chip,
-                aiclk_samples=aiclk_samples,
-                precomputed_sin_cos=(shared_sg, shared_cg) if (shared_sg is not None and shared_cg is not None) else None,
-            )
+        if not used_fast_post:
+            if cfg.fit_beamtilt or cfg.fit_aberrations:
+                odd_z, beam_tilt = estimate_odd_aberrations(
+                    obs_fft,
+                    ref_fft,
+                    du_cur,
+                    dv_cur,
+                    ang,
+                    pixel_size_a=cfg.pixel_size_a,
+                    voltage_kv=cfg.voltage_kv,
+                    cs_mm=cfg.cs_mm,
+                    amp_contrast=cfg.amp_contrast,
+                    min_res_a=cfg.min_res_a,
+                    max_res_a=cfg.max_res_a,
+                    device=active_dev,
+                    chip=cfg.chip,
+                    aiclk_samples=aiclk_samples,
+                    precomputed_sin=shared_sg,
+                )
+                if cfg.fit_aberrations or cfg.fit_aniso_mag:
+                    kx, ky, _ = rfft2_freq_grid(box, cfg.pixel_size_a)
+                    k_scale = 0.5 / float(cfg.pixel_size_a)
+                    odd_phase = np.tensordot(odd_z, odd_zernike_basis(kx, ky, k_scale), axes=([0], [0]))
+                    dephase = np.exp(-1j * odd_phase)
+                    if obs_fft.dtype == np.complex64:
+                        obs_for_even = obs_fft * dephase.astype(np.complex64)[None, :, :]
+                    else:
+                        obs_for_even = obs_fft * dephase[None, :, :]
 
-        mag_res = AnisoMagResult(mag_matrix=np.eye(2, dtype=np.float64), aniso_mag_pct=0.0, iso_scale=1.0)
-        if cfg.fit_aniso_mag:
-            mag_res = estimate_aniso_mag(
-                obs_for_even,
-                ref_fft,
-                du_cur,
-                dv_cur,
-                ang,
-                pixel_size_a=cfg.pixel_size_a,
-                voltage_kv=cfg.voltage_kv,
-                cs_mm=cfg.cs_mm,
-                amp_contrast=cfg.amp_contrast,
-                min_res_a=cfg.min_res_a,
-                max_res_a=cfg.max_res_a,
-                device=active_dev,
-                chip=cfg.chip,
-                aiclk_samples=aiclk_samples,
-                precomputed_sin_full_mask=(shared_sg, shared_mask) if (shared_sg is not None and shared_mask is not None) else None,
-            )
+            if cfg.fit_aberrations:
+                even_z = estimate_even_aberrations(
+                    obs_for_even,
+                    ref_fft,
+                    du_cur,
+                    dv_cur,
+                    ang,
+                    pixel_size_a=cfg.pixel_size_a,
+                    voltage_kv=cfg.voltage_kv,
+                    cs_mm=cfg.cs_mm,
+                    amp_contrast=cfg.amp_contrast,
+                    min_res_a=cfg.min_res_a,
+                    max_res_a=cfg.max_res_a,
+                    device=active_dev,
+                    chip=cfg.chip,
+                    aiclk_samples=aiclk_samples,
+                    precomputed_sin_cos=(shared_sg, shared_cg) if (shared_sg is not None and shared_cg is not None) else None,
+                )
+
+            if cfg.fit_aniso_mag:
+                mag_res = estimate_aniso_mag(
+                    obs_for_even,
+                    ref_fft,
+                    du_cur,
+                    dv_cur,
+                    ang,
+                    pixel_size_a=cfg.pixel_size_a,
+                    voltage_kv=cfg.voltage_kv,
+                    cs_mm=cfg.cs_mm,
+                    amp_contrast=cfg.amp_contrast,
+                    min_res_a=cfg.min_res_a,
+                    max_res_a=cfg.max_res_a,
+                    device=active_dev,
+                    chip=cfg.chip,
+                    aiclk_samples=aiclk_samples,
+                    precomputed_sin_full_mask=(shared_sg, shared_mask) if (shared_sg is not None and shared_mask is not None) else None,
+                )
 
         elapsed_s = time.perf_counter() - t0
         shift_rms = float(np.sqrt(np.mean(dz * dz))) if dz.size else 0.0

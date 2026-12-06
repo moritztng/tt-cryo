@@ -24,6 +24,8 @@ from scipy.optimize import Bounds, minimize
 from ..io.mrc import read_mrc, write_mrc
 from ..io.star import StarBlock, read_star, write_star
 from ..primitives.device import open_device
+from contextlib import nullcontext
+
 from ._common import (
     BlackholeFourierEngine,
     eval_ctf_2d,
@@ -33,6 +35,17 @@ from ._common import (
     quadratic_subpixel_peak_batch,
     rfft2_freq_grid,
 )
+from ._fast_host import gp_bilinear_and_temporal_fast, normalize_and_peak_patches_fast
+
+
+def _single_thread_blas():
+    """Avoid OpenBLAS multi-thread futex contention on small (<=512) matrices."""
+    try:
+        from threadpoolctl import threadpool_limits
+
+        return threadpool_limits(limits=1)
+    except Exception:
+        return nullcontext()
 
 
 @dataclass(frozen=True)
@@ -143,17 +156,28 @@ def _build_temporal_operators(n_frames: int) -> tuple[np.ndarray, np.ndarray]:
     return d1.T @ d1, d2.T @ d2
 
 
-def _spatial_precision_matrix(coords_angst: np.ndarray, s_div: float) -> np.ndarray:
-    """Compute spatial inverse covariance ``K^{-1}`` for ``K_pq = exp(-d_pq / s_div)``."""
+def _spatial_precision_eig(coords_angst: np.ndarray, s_div: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute ``(k_inv, eigvals_k_inv, eigvecs)`` in one symmetric eigendecomposition."""
     coords = np.asarray(coords_angst, dtype=np.float64)
     p = coords.shape[0]
     if p == 1:
-        return np.ones((1, 1), dtype=np.float64)
+        one = np.ones((1, 1), dtype=np.float64)
+        return one, np.ones(1, dtype=np.float64), one
     diff = coords[:, None, :] - coords[None, :, :]
     dist = np.sqrt(np.sum(diff * diff, axis=-1))
     s_div_safe = max(float(s_div), 1.0)
     k_mat = np.exp(-dist / s_div_safe) + 1e-4 * np.eye(p, dtype=np.float64)
-    return np.linalg.inv(k_mat)
+    with _single_thread_blas():
+        ev_k, eigvecs = np.linalg.eigh(k_mat)
+        eigvals_inv = 1.0 / np.maximum(ev_k, 1e-12)
+        k_inv = np.ascontiguousarray((eigvecs * eigvals_inv[None, :]) @ eigvecs.T)
+    return k_inv, eigvals_inv, eigvecs
+
+
+def _spatial_precision_matrix(coords_angst: np.ndarray, s_div: float) -> np.ndarray:
+    """Compute spatial inverse covariance ``K^{-1}`` for ``K_pq = exp(-d_pq / s_div)``."""
+    k_inv, _, _ = _spatial_precision_eig(coords_angst, s_div)
+    return k_inv
 
 
 def _normalize_cc_patches(patches: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -188,19 +212,22 @@ def _gp_smooth_initial(
     lam_vel: float,
     lam_acc: float,
     data_weight: np.ndarray,
+    *,
+    k_inv_eig: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     """Closed-form GP-regularized linear smoother for initial trajectories ``(P, F, 2)``."""
     n_part, n_frames, _ = raw_xy.shape
-    eigvals, eigvecs = np.linalg.eigh(k_inv)
     w_mean = float(np.clip(np.median(data_weight), 1e-2, 1e4))
     eye_f = np.eye(n_frames, dtype=np.float64)
-    # Build all P (F, F) system matrices at once and solve both x and y axes in one batched call
-    e_pos = np.maximum(eigvals, 0.0)
-    base = w_mean * eye_f + lam_acc * g_acc
-    mats = base[None, :, :] + (lam_vel * e_pos)[:, None, None] * g_vel[None, :, :]  # (P, F, F)
-    rhs = np.einsum("ij,jfk->ifk", eigvecs.T, raw_xy) * w_mean  # (P, F, 2)
-    sol = np.linalg.solve(mats, rhs)  # (P, F, 2)
-    return np.einsum("ij,jfk->ifk", eigvecs, sol)
+    with _single_thread_blas():
+        eigvals, eigvecs = k_inv_eig if k_inv_eig is not None else np.linalg.eigh(k_inv)
+        e_pos = np.maximum(eigvals, 0.0)
+        base = w_mean * eye_f + lam_acc * g_acc
+        mats = base[None, :, :] + (lam_vel * e_pos)[:, None, None] * g_vel[None, :, :]  # (P, F, F)
+        raw_2d = raw_xy.reshape(n_part, n_frames * 2)
+        rhs = (eigvecs.T @ raw_2d).reshape(n_part, n_frames, 2) * w_mean
+        sol = np.linalg.solve(mats, rhs)
+        return (eigvecs @ sol.reshape(n_part, n_frames * 2)).reshape(n_part, n_frames, 2)
 
 
 def estimate_trajectories_gp(
@@ -221,12 +248,16 @@ def estimate_trajectories_gp(
     divergence length scale ``s_div``, acceleration sigma ``s_acc``) with direct L-BFGS-B
     optimization over the interpolated 2D cross-correlation surfaces.
     """
-    patches = np.asarray(cc_patches, dtype=np.float32)
+    patches = np.ascontiguousarray(cc_patches, dtype=np.float32)
     n_part, n_frames, h, w = patches.shape
     cy, cx = h // 2, w // 2
 
-    normed, _ = _normalize_cc_patches(patches)
-    dx_raw, dy_raw, peak_snr = quadratic_subpixel_peak_batch(normed.reshape(n_part * n_frames, h, w))
+    fast_res = normalize_and_peak_patches_fast(patches)
+    if fast_res is not None:
+        normed, dx_raw, dy_raw, peak_snr = fast_res
+    else:
+        normed, _ = _normalize_cc_patches(patches)
+        dx_raw, dy_raw, peak_snr = quadratic_subpixel_peak_batch(normed.reshape(n_part * n_frames, h, w))
     raw_xy = np.stack([dx_raw, dy_raw], axis=-1).reshape(n_part, n_frames, 2)
     peak_snr = peak_snr.reshape(n_part, n_frames)
 
@@ -238,31 +269,58 @@ def estimate_trajectories_gp(
     lam_vel = 1.0 / (sig_vel_px * sig_vel_px)
     lam_acc = 1.0 / (sig_acc_px * sig_acc_px)
 
-    k_inv = _spatial_precision_matrix(coords_angst, s_div)
+    k_inv, eigvals_inv, eigvecs = _spatial_precision_eig(coords_angst, s_div)
     g_vel, g_acc = _build_temporal_operators(n_frames)
 
     snr_scale = float(np.clip(np.median(peak_snr), 1.0, 100.0))
+    clipped_raw = np.clip(raw_xy, -max_shift_px, max_shift_px)
     init_xy = _gp_smooth_initial(
-        np.clip(raw_xy, -max_shift_px, max_shift_px),
+        clipped_raw,
         k_inv,
         g_vel,
         g_acc,
         lam_vel,
         lam_acc,
         np.full((n_part, n_frames), snr_scale, dtype=np.float64),
+        k_inv_eig=(eigvals_inv, eigvecs),
     )
 
-    med_frame_xy = np.median(np.clip(raw_xy, -max_shift_px, max_shift_px), axis=0, keepdims=True)
+    med_frame_xy = np.median(clipped_raw, axis=0, keepdims=True)
     med_init = np.broadcast_to(med_frame_xy, (n_part, n_frames, 2)).copy()
 
     lim = min(float(max_shift_px), float(min(cx, cy) - 2))
-    flat_1d = np.ascontiguousarray(normed.ravel(), dtype=np.float32)
-    hw = h * w
-    pf_offset = np.arange(n_part * n_frames, dtype=np.intp) * hw
+    normed_c = np.ascontiguousarray(normed, dtype=np.float32)
     grad_buf = np.empty((n_part, n_frames, 2), dtype=np.float64)
+    mg_vel_x = np.empty((n_part, n_frames), dtype=np.float64)
+    mg_vel_y = np.empty((n_part, n_frames), dtype=np.float64)
+
+    use_fast_obj = (
+        gp_bilinear_and_temporal_fast(
+            normed_c, np.ascontiguousarray(init_xy, dtype=np.float64), lam_acc, grad_buf, mg_vel_x, mg_vel_y
+        )
+        is not None
+    )
+
+    if not use_fast_obj:
+        flat_1d = normed_c.ravel()
+        hw = h * w
+        pf_offset = np.arange(n_part * n_frames, dtype=np.intp) * hw
 
     def _objective_and_grad(vec: np.ndarray) -> tuple[float, np.ndarray]:
-        xy = vec.reshape(n_part, n_frames, 2)
+        xy = np.ascontiguousarray(vec, dtype=np.float64).reshape(n_part, n_frames, 2)
+        if use_fast_obj:
+            out = gp_bilinear_and_temporal_fast(normed_c, xy, lam_acc, grad_buf, mg_vel_x, mg_vel_y)
+            assert out is not None
+            data_loss, acc_loss = out
+            k_mv_x = k_inv @ mg_vel_x
+            k_mv_y = k_inv @ mg_vel_y
+            vel_loss = 0.5 * lam_vel * (
+                float(np.sum(xy[:, :, 0] * k_mv_x)) + float(np.sum(xy[:, :, 1] * k_mv_y))
+            )
+            grad_buf[:, :, 0] += lam_vel * k_mv_x
+            grad_buf[:, :, 1] += lam_vel * k_mv_y
+            return data_loss + vel_loss + acc_loss, grad_buf.ravel().copy()
+
         xf = np.clip(xy[:, :, 0].ravel() + cx, 1.0, float(w - 2) - 1e-6)
         yf = np.clip(xy[:, :, 1].ravel() + cy, 1.0, float(h - 2) - 1e-6)
         x0 = np.clip(np.floor(xf).astype(np.intp), 1, w - 3)
@@ -279,7 +337,6 @@ def estimate_trajectories_gp(
         omy = 1.0 - wy
         vals = omy * (omx * v00 + wx * v01) + wy * (omx * v10 + wx * v11)
 
-        # On-the-fly central-difference gradient at the 4 bilinear corners (exact match to np.gradient)
         gx00 = 0.5 * (v01 - flat_1d[base - 1].astype(np.float64))
         gx01 = 0.5 * (flat_1d[base + 2].astype(np.float64) - v00)
         gx10 = 0.5 * (v11 - flat_1d[base + w - 1].astype(np.float64))
@@ -293,7 +350,6 @@ def estimate_trajectories_gp(
         dv_dy = omy * (omx * gy00 + wx * gy01) + wy * (omx * gy10 + wx * gy11)
 
         data_loss = -float(np.sum(vals))
-
         grad_buf[:, :, 0] = -dv_dx.reshape(n_part, n_frames)
         grad_buf[:, :, 1] = -dv_dy.reshape(n_part, n_frames)
 
@@ -309,18 +365,19 @@ def estimate_trajectories_gp(
 
         return data_loss + prior_loss, grad_buf.ravel().copy()
 
-    loss_a, _ = _objective_and_grad(init_xy.ravel())
-    loss_b, _ = _objective_and_grad(med_init.ravel())
-    x0 = init_xy.ravel() if loss_a <= loss_b else med_init.ravel()
+    with _single_thread_blas():
+        loss_a, _ = _objective_and_grad(init_xy.ravel())
+        loss_b, _ = _objective_and_grad(med_init.ravel())
+        x0 = init_xy.ravel() if loss_a <= loss_b else med_init.ravel()
 
-    res = minimize(
-        _objective_and_grad,
-        x0,
-        method="L-BFGS-B",
-        jac=True,
-        bounds=Bounds(-lim, lim),
-        options={"maxiter": int(max_lbfgs_iter), "ftol": 1e-9, "gtol": 1e-6},
-    )
+        res = minimize(
+            _objective_and_grad,
+            x0,
+            method="L-BFGS-B",
+            jac=True,
+            bounds=Bounds(-lim, lim),
+            options={"maxiter": int(max_lbfgs_iter), "ftol": 1e-9, "gtol": 1e-6},
+        )
     return res.x.reshape(n_part, n_frames, 2)
 
 
