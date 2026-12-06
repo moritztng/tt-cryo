@@ -253,6 +253,7 @@ class TTNNConv2dOp:
     leaky_relu_slope: float = 0.1
     output_layout: str | None = None  # None (TILE) or "row_major"
     weights_dtype: str = "bfloat16"  # "bfloat16" or "bfloat8_b"
+    output_dtype: str = "bfloat16"  # "bfloat16" or "bfloat8_b"
     l1_full: bool = False
     shard_layout: str | None = None  # None, "height", or "block"
     deallocate_activation: bool = False
@@ -278,6 +279,7 @@ class TTNNConv2dOp:
         leaky_relu_slope: float = 0.1,
         output_layout: str | None = None,
         weights_dtype: str = "bfloat16",
+        output_dtype: str = "bfloat16",
         l1_full: bool = False,
         shard_layout: str | None = None,
         deallocate_activation: bool = False,
@@ -315,6 +317,7 @@ class TTNNConv2dOp:
             leaky_relu_slope=leaky_relu_slope,
             output_layout=output_layout,
             weights_dtype=weights_dtype,
+            output_dtype=output_dtype,
             l1_full=l1_full,
             shard_layout=shard_layout,
             deallocate_activation=deallocate_activation,
@@ -342,6 +345,7 @@ class TTNNConv2dOp:
         elif self.activation == "leaky_relu":
             act_cfg = ttnn.UnaryWithParam(ttnn.UnaryOpType.LEAKY_RELU, float(self.leaky_relu_slope))
         w_dt = ttnn.bfloat8_b if self.weights_dtype == "bfloat8_b" else ttnn.bfloat16
+        out_dt = ttnn.bfloat8_b if self.output_dtype == "bfloat8_b" else ttnn.bfloat16
         cfg_kw: dict[str, Any] = {
             "weights_dtype": w_dt,
             "activation": act_cfg,
@@ -397,7 +401,7 @@ class TTNNConv2dOp:
                 conv_config=conv_cfg,
                 compute_config=compute_config,
                 return_output_dim=True,
-                dtype=ttnn.bfloat16,
+                dtype=out_dt,
                 **extra_kw,
             )
             return out, int(oh), int(ow)
@@ -420,7 +424,7 @@ class TTNNConv2dOp:
             compute_config=compute_config,
             return_output_dim=True,
             return_weights_and_bias=True,
-            dtype=ttnn.bfloat16,
+            dtype=out_dt,
             **extra_kw,
         )
         self._prepared[shape_key] = (wd, bd)
