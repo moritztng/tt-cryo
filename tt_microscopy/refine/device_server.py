@@ -205,7 +205,21 @@ def _ahead(res, ahead, segs, np, pix_cache):
                             has_prior=bool(r.get("prior"))))
 
 
+def _tune_glibc_malloc():
+    """Keep large host D2H / numpy buffers on the heap instead of mmap/munmap per call."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.mallopt.restype = ctypes.c_int
+        libc.mallopt(-3, 64 * 1024 * 1024)  # M_MMAP_THRESHOLD = 64 MB
+        libc.mallopt(-1, 64 * 1024 * 1024)  # M_TRIM_THRESHOLD = 64 MB
+    except Exception:
+        pass
+
+
 def main():
+    _tune_glibc_malloc()
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)    # a stopped run closes stdin: the loop ends and the totals print
     reply = os.fdopen(os.dup(1), "w", buffering=1)
