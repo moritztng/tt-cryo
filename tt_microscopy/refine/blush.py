@@ -1756,6 +1756,40 @@ class BlushDenoiser:
 
         Returns ``(denoised_volume, mask_volume, stats)``.
         """
+        if self.backend == "ttnn":
+            prev_threads = torch.get_num_threads()
+            if prev_threads > 1:
+                torch.set_num_threads(1)
+            try:
+                return self._denoise_volume_impl(
+                    volume,
+                    input_mask=input_mask,
+                    strides=strides,
+                    voxel_size=voxel_size,
+                    resample_to_model_voxel=resample_to_model_voxel,
+                    sample_aiclk=sample_aiclk,
+                )
+            finally:
+                if prev_threads > 1:
+                    torch.set_num_threads(prev_threads)
+        return self._denoise_volume_impl(
+            volume,
+            input_mask=input_mask,
+            strides=strides,
+            voxel_size=voxel_size,
+            resample_to_model_voxel=resample_to_model_voxel,
+            sample_aiclk=sample_aiclk,
+        )
+
+    def _denoise_volume_impl(
+        self,
+        volume: np.ndarray,
+        input_mask: np.ndarray | None = None,
+        strides: int | None = None,
+        voxel_size: float | None = None,
+        resample_to_model_voxel: bool = False,
+        sample_aiclk: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         t0 = time.perf_counter()
         vol_np = np.asarray(volume, dtype=np.float32)
         if vol_np.ndim != 3:
