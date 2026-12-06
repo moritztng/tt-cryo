@@ -25,10 +25,10 @@ Every performance number in `tt-microscopy` follows two rules:
 | **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | **41.28 s** | 44.64 s | 44.64 s (`--j 4`) | **1.08x** | **6.31x** | **2.88x** |
 | **RELION `Refine3D` MPI** (`64 px`, 2x BH vs 1x A100) | **39.01 s** | 42.40 s | 41.86 s (`--j 8 --preread`) | **1.07x** | **3.13x** | **1.43x** |
 | **Blush RELION hook `182^3`** (EMPIAR-11807 88 kDa) | **1.75 s** | 2.33 s | 2.33 s (stock hook) | **1.33x** | **7.77x** | **3.55x** |
-| **Blush 3D U-Net `128^3`** (27 blk) | **0.54 s** | 1.05 s | 0.43 s (`fp16 B=16`) | 0.79x (**1.94x** vs stock) | **4.63x** | **2.12x** |
-| **Blush 3D U-Net `192^3`** (117 blk) | **1.84 s** | 3.29 s | 0.82 s (`fp16 B=16`) | 0.45x (**1.79x** vs stock) | **2.60x** | **1.19x** |
-| **Blush 3D U-Net `256^3`** (287 blk) | **4.88 s** | 8.74 s | 2.50 s (`fp16 B=16`) | 0.51x (**1.79x** vs stock) | **2.99x** | **1.37x** |
-| **Blush 3D U-Net `360^3`** (913 blk) | **14.22 s** | 25.74 s | 6.53 s (`fp16 B=16`) | 0.46x (**1.81x** vs stock) | **2.68x** | **1.23x** |
+| **Blush 3D U-Net `128^3`** (27 blk) | **0.42 s** | 1.05 s | 0.43 s (`fp16 B=16`) | **1.02x** (**2.48x** vs stock) | **5.92x** | **2.71x** |
+| **Blush 3D U-Net `192^3`** (117 blk) | **1.67 s** | 3.29 s | 0.82 s (`fp16 B=16`) | 0.49x (**1.97x** vs stock) | **2.86x** | **1.31x** |
+| **Blush 3D U-Net `256^3`** (287 blk) | **4.41 s** | 8.74 s | 2.50 s (`fp16 B=16`) | 0.57x (**1.98x** vs stock) | **3.31x** | **1.51x** |
+| **Blush 3D U-Net `360^3`** (913 blk) | **13.99 s** | 25.74 s | 6.53 s (`fp16 B=16`) | 0.47x (**1.84x** vs stock) | **2.72x** | **1.24x** |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **31,522 / 63,526 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 0.46x (`B=64`) / 0.46x (`B=256`) | **2.71x** (`B=64`) / **2.66x** (`B=256`) | **1.24x** (`B=64`) / **1.22x** (`B=256`) |
 | **Topaz-Denoise `unet`** (`3838x3710`) | **0.587 s** (`1280+96` tiled; `0.546 s` iso) | 1.864 s (tiled) | 0.373 s (full-frame `fp16`) | 0.64x (**3.18x** vs stock) | **3.71x** | **1.69x** |
 | **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.628 s** (`1280+96` tiled; `0.519 s` iso) | 1.814 s (tiled) | 0.359 s (full-frame `fp16`) | 0.57x (**2.89x** vs stock) | **3.33x** | **1.52x** |
@@ -69,15 +69,15 @@ Measured on EMPIAR-11807 / EMD-17754 (88 kDa Human CAK-CT7030 kinase, `strides=3
 
 | Box / Test | Blocks | 1x Blackhole | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | Active AICLK |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| 128^3 | 27 | **0.54 s** (18.7 ms/blk) | 1.05 s (20.3 ms/blk) | 0.43 s (2.19 ms/blk) | 4.62 s | 0.999901 | 0.999833 | 1337 to 1350 MHz |
-| 192^3 | 117 | **1.84 s** (14.6 ms/blk) | 3.29 s (20.2 ms/blk) | 0.82 s (2.11 ms/blk) | 19.07 s | 0.999846 | 0.999858 | 1343 to 1350 MHz |
-| 256^3 | 287 | **4.88 s** (15.6 ms/blk) | 8.74 s (20.7 ms/blk) | 2.50 s (2.20 ms/blk) | 38.70 s | 0.999514 | 0.999311 | 1337 to 1350 MHz |
-| 360^3 (non-32) | 913 | **14.22 s** (14.2 ms/blk) | 25.74 s (20.5 ms/blk) | 6.53 s (2.15 ms/blk) | 1.08 s/1-blk ref | 0.999946 | 0.999950 | 1337 to 1350 MHz |
+| 128^3 | 27 | **0.42 s** (11.8 ms/blk) | 1.05 s (20.3 ms/blk) | 0.43 s (2.19 ms/blk) | 4.62 s | 0.999681 | 0.999713 | 1350 MHz |
+| 192^3 | 117 | **1.67 s** (11.4 ms/blk) | 3.29 s (20.2 ms/blk) | 0.82 s (2.11 ms/blk) | 19.07 s | 0.999763 | 0.999860 | 1337 to 1350 MHz |
+| 256^3 | 287 | **4.41 s** (11.3 ms/blk) | 8.74 s (20.7 ms/blk) | 2.50 s (2.20 ms/blk) | 38.70 s | 0.999922 | 0.999951 | 1331 to 1350 MHz |
+| 360^3 (non-32) | 913 | **13.99 s** (11.4 ms/blk) | 25.74 s (20.5 ms/blk) | 6.53 s (2.15 ms/blk) | 1.08 s/1-blk ref | 0.999953 | 0.999961 | 1337 to 1350 MHz |
 | EMPIAR-11807 88 kDa (`182^3`) | 81 | **1.78 s** (1.08 s model) | 1.94 s (63 blk) | 0.88 s (63 blk) | 8.78 s | 0.999933 / 0.999942 | 0.9997 | 1337 to 1343 MHz |
 | EMPIAR-11807 low-SNR (1.5x noise) | 81 | Recovers 8.33 A -> **3.007 A** | **3.007 A** | **3.007 A** | **3.007 A** | 0.999859 / 0.999850 | 0.9999 | 1343+ MHz |
 | RELION-5 `external_reconstruct.star` hook | 81 | **1.75 s** (`mode=refine`) | 2.33 s (63 blk stock) | 2.33 s (stock hook) | n/a | Verified E2E (0 NaNs) | n/a | 1350 MHz med |
 
-On 1x Blackhole, Blush beats stock upstream `relion-blush` on A100 raw across every volume size (1.79x to 1.94x, and 1.33x on the RELION external reconstruct hook) and beats custom batched `fp16 B=16` A100 per dollar under both pricing anchors across every volume size (**2.60x to 4.63x/$** DGX, **1.19x to 2.12x/$** PCIe). See [`docs/blush.md`](blush.md).
+On 1x Blackhole, Blush beats stock upstream `relion-blush` on A100 raw across every volume size (1.84x to 2.48x, and 1.33x on the RELION external reconstruct hook), beats custom batched `fp16 B=16` A100 raw at 128^3 (`0.42 s` vs `0.43 s`), and beats A100 fair per dollar under both pricing anchors across every volume size (**2.72x to 5.92x/$** DGX, **1.24x to 2.71x/$** PCIe). See [`docs/blush.md`](blush.md).
 
 ## 4. Picking, Denoising, and 2D Class Ranking (1x Blackhole vs 1x A100 SXM4 & CPU)
 
@@ -108,20 +108,20 @@ Measured on 1x Blackhole p300c at verified active AICLK 1325 to 1350 MHz (median
 
 | Shape / Detector | BH FP32 `rfft2` (ms) | BH FP32 rel L2 | BH Fast `rfft2` (ms) | A100 FP32 cuFFT `rfft2` (ms) | Active AICLK |
 |---|---:|---:|---:|---:|---|
-| `512x512` (5x5 patch) | 9.82 | 6.8e-6 | 1.92 | 0.0046 (`B=25`) | 1350 MHz |
-| `1024x1024` | 15.24 | 8.3e-6 | 2.84 | 0.0160 (`B=16`) | 1343 to 1350 MHz |
-| `2048x2048` (alignment XCF) | 56.08 | 9.3e-6 | 10.40 | 0.0658 (`B=8`) | 1343 to 1350 MHz |
-| `4096x4096` (Falcon4 / EER) | 203.12 | 1.17e-5 | 43.88 | 0.3268 (`B=1`) / 0.2763 (`B=8`) | 1343 to 1350 MHz |
-| `4092x5760` (K3) | 1,387.89 | 6.6e-4 | 170.59 | 0.8821 (`B=1`) / 0.8841 (`B=4`) | 1343 to 1350 MHz |
+| `512x512` (5x5 patch) | 10.45 | 6.8e-6 | 1.92 | 0.0046 (`B=25`) | 1350 MHz |
+| `1024x1024` | 15.47 | 8.3e-6 | 2.75 | 0.0160 (`B=16`) | 1350 MHz |
+| `2048x2048` (alignment XCF) | 55.65 | 9.3e-6 | 10.00 | 0.0658 (`B=8`) | 1343 to 1350 MHz |
+| `4096x4096` (Falcon4 / EER) | 201.99 | 1.17e-5 | 44.01 | 0.3268 (`B=1`) / 0.2763 (`B=8`) | 1343 to 1350 MHz |
+| `4092x5760` (K3) | 1,398.83 | 6.6e-4 | 171.17 | 0.8821 (`B=1`) / 0.8841 (`B=4`) | 1343 to 1350 MHz |
 
-End-to-end Blackhole MotionCor3 (`tt-microscopy motioncorr --backend blackhole`, `40x4096x4096` movie, active AICLK 1343 to 1350 MHz):
+End-to-end Blackhole MotionCor3 (`tt-microscopy motioncorr --backend blackhole`, `40x4096x4096` movie, active AICLK 1337 to 1350 MHz):
 
 | Mode | 1x Blackhole | 4-Chip QuietBox 2 Throughput | Shift RMS vs CPU | Dose-Weighted PCC | Active AICLK |
 |---|---:|---:|---:|---:|---|
-| Global (`1x1`) | **4.52 s/movie** | **3,187.9 movies/hr** | 0.0041 px | 0.999996 | 1343 to 1350 MHz |
-| Patch (`5x5`) | **6.17 s/movie** | **2,333.2 movies/hr** | 0.0024 px | 0.999999 | 1343 to 1350 MHz |
+| Global (`1x1`) | **4.10 s/movie** | **3,509.6 movies/hr** | 0.0041 px | 0.999996 | 1343 to 1350 MHz |
+| Patch (`5x5`) | **7.85 s/movie** | **1,833.9 movies/hr** | 0.0024 px | 0.999999 | 1337 to 1350 MHz |
 
-This easily outpaces microscope-side 500 to 1,000 movies/hr acquisition on a 4-chip QuietBox 2 (2.14x / 2.07x faster than 16-core CPU) with sub-0.005 px shift parity against CPU reference.
+This easily outpaces microscope-side 500 to 1,000 movies/hr acquisition on a 4-chip QuietBox 2 (3.14x / 1.99x faster than 16-core CPU) with sub-0.005 px shift parity against CPU reference.
 
 ## 6. Bayesian Polishing & CTF Refinement (1x Blackhole vs 16-Core Host CPU)
 
