@@ -231,6 +231,12 @@ def _box_downsample(frames: np.ndarray, factor: int) -> np.ndarray:
     n_frames, h, w = frames.shape
     out_h = h // factor
     out_w = w // factor
+    if h % factor == 0 and w % factor == 0:
+        from tt_microscopy.preprocess._motioncorr_fast import box_downsample_fast
+
+        fast = box_downsample_fast(frames, factor)
+        if fast is not None:
+            return fast
     try:
         import torch
         import torch.nn.functional as F
@@ -308,6 +314,22 @@ def _iter_warped_frames_poly(
 ) -> Iterable[np.ndarray]:
     """Stream warped frames in order, overlapping CPU warping with device consumers."""
     n_frames, h, w = frames.shape
+    from tt_microscopy.preprocess._motioncorr_fast import warp_frame_poly_fast
+
+    if n_frames > 0:
+        first = warp_frame_poly_fast(
+            frames[0], patch_coeffs[0], float(global_shifts[0, 0]), float(global_shifts[0, 1])
+        )
+        if first is not None:
+            yield first
+            for t in range(1, n_frames):
+                warped = warp_frame_poly_fast(
+                    frames[t], patch_coeffs[t], float(global_shifts[t, 0]), float(global_shifts[t, 1])
+                )
+                assert warped is not None
+                yield warped
+            return
+
     warp_one = _make_torch_poly_warper(frames, global_shifts, patch_coeffs)
     if warp_one is not None:
         if n_frames >= 4 and h * w >= 1024 * 1024 and max_workers > 1:
@@ -787,35 +809,57 @@ class MotionCor3Engine:
         inv_norm_tt: Any = None
         if use_dw:
             assert dose_per_frame is not None
-            dfy = np.fft.fftfreq(out_h, d=pixel_size_angstrom * bin_factor).astype(np.float32)[:, None]
-            dfx = np.fft.rfftfreq(out_w, d=pixel_size_angstrom * bin_factor).astype(np.float32)[None, :]
-            freq = np.sqrt(dfx * dfx + dfy * dfy)
-            ne = critical_dose_curve(freq, voltage_kv=voltage_kv)
-            neg_inv_2ne = (-1.0 / (2.0 * ne)).astype(np.float32)
-            neg_inv_2ne[0, 0] = 0.0  # exp(0) = 1.0 preserves DC
-            # Multiplicative recurrence: w_t = exp(-t*d / (2*Ne)) = step_w^t
-            step_w = np.exp(float(dose_per_frame) * neg_inv_2ne).astype(np.float32)
-            doses = (np.arange(1, n_frames + 1, dtype=np.float32) * float(dose_per_frame))[:, None, None]
-            w_all = np.exp(doses * neg_inv_2ne[None, :, :]).astype(np.float32)
-            inv_norm = (1.0 / np.sqrt(np.maximum(np.sum(w_all * w_all, axis=0), 1e-12))).astype(np.float32)
+            from tt_microscopy.preprocess._motioncorr_fast import dose_weight_step_invnorm_fast
 
-            if out_w_work > out_w_half:
-                step_w_pad = np.zeros((out_h, out_w_work), dtype=np.float32)
-                step_w_pad[:, :out_w_half] = step_w
-                inv_norm_pad = np.zeros((out_h, out_w_work), dtype=np.float32)
-                inv_norm_pad[:, :out_w_half] = inv_norm
+            fast_dw = dose_weight_step_invnorm_fast(
+                out_h,
+                out_w,
+                n_frames,
+                float(dose_per_frame),
+                float(pixel_size_angstrom) * float(bin_factor),
+                float(voltage_kv),
+                out_w_work,
+                use_4d=use_4d_native,
+                h1=h1,
+                h2=h2,
+                w1=w1,
+                w2_keep=w2_keep,
+            )
+            if fast_dw is not None:
+                step_w_arr, inv_norm_arr = fast_dw
+                step_w_tt = self.fft._to_tt(step_w_arr, tile=True)
+                inv_norm_tt = self.fft._to_tt(inv_norm_arr, tile=True)
             else:
-                step_w_pad = step_w
-                inv_norm_pad = inv_norm
+                dfy = np.fft.fftfreq(out_h, d=pixel_size_angstrom * bin_factor).astype(np.float32)[:, None]
+                dfx = np.fft.rfftfreq(out_w, d=pixel_size_angstrom * bin_factor).astype(np.float32)[None, :]
+                freq = np.sqrt(dfx * dfx + dfy * dfy)
+                ne = critical_dose_curve(freq, voltage_kv=voltage_kv)
+                neg_inv_2ne = (-1.0 / (2.0 * ne)).astype(np.float64)
+                neg_inv_2ne[0, 0] = 0.0  # exp(0) = 1.0 preserves DC
+                step_w_64 = np.exp(float(dose_per_frame) * neg_inv_2ne)
+                r = step_w_64 * step_w_64
+                omr = 1.0 - r
+                sum_w2 = np.where(omr > 1e-7, r * (1.0 - np.power(r, n_frames)) / np.where(omr > 1e-7, omr, 1.0), float(n_frames))
+                step_w = step_w_64.astype(np.float32)
+                inv_norm = (1.0 / np.sqrt(np.maximum(sum_w2, 1e-12))).astype(np.float32)
 
-            if use_4d_native:
-                step_w_4d = np.ascontiguousarray(step_w_pad.reshape(h2, h1, w2_keep, w1).transpose(2, 3, 0, 1))
-                inv_norm_4d = np.ascontiguousarray(inv_norm_pad.reshape(h2, h1, w2_keep, w1).transpose(2, 3, 0, 1))
-                step_w_tt = self.fft._to_tt(step_w_4d, tile=True)
-                inv_norm_tt = self.fft._to_tt(inv_norm_4d, tile=True)
-            else:
-                step_w_tt = self.fft._to_tt(step_w_pad, tile=True)
-                inv_norm_tt = self.fft._to_tt(inv_norm_pad, tile=True)
+                if out_w_work > out_w_half:
+                    step_w_pad = np.zeros((out_h, out_w_work), dtype=np.float32)
+                    step_w_pad[:, :out_w_half] = step_w
+                    inv_norm_pad = np.zeros((out_h, out_w_work), dtype=np.float32)
+                    inv_norm_pad[:, :out_w_half] = inv_norm
+                else:
+                    step_w_pad = step_w
+                    inv_norm_pad = inv_norm
+
+                if use_4d_native:
+                    step_w_4d = np.ascontiguousarray(step_w_pad.reshape(h2, h1, w2_keep, w1).transpose(2, 3, 0, 1))
+                    inv_norm_4d = np.ascontiguousarray(inv_norm_pad.reshape(h2, h1, w2_keep, w1).transpose(2, 3, 0, 1))
+                    step_w_tt = self.fft._to_tt(step_w_4d, tile=True)
+                    inv_norm_tt = self.fft._to_tt(inv_norm_4d, tile=True)
+                else:
+                    step_w_tt = self.fft._to_tt(step_w_pad, tile=True)
+                    inv_norm_tt = self.fft._to_tt(inv_norm_pad, tile=True)
 
         sum_r: Any = None
         sum_i: Any = None
@@ -997,9 +1041,15 @@ class MotionCor3Engine:
         xcf_w = (w // xcf_bin) & ~1
 
         frame_specs: np.ndarray | None = None
+        pre_ds2: np.ndarray | None = None
         if xcf_bin > 1 and h % xcf_bin == 0 and w % xcf_bin == 0 and (self.device is not None or cfg.patch_x > 1 or cfg.patch_y > 1):
-            # Fast box-downsampled XCF avoids T full-res 4k FFTs before alignment
-            xcf_frames = _box_downsample(frames, xcf_bin)
+            # Fast box-downsampled XCF avoids T full-res 4k FFTs before alignment;
+            # in patch mode with xcf_bin==4, build 2x first and reuse it for patch XCF.
+            if xcf_bin == 4 and (cfg.patch_x > 1 or cfg.patch_y > 1) and h >= 1024 and w >= 1024:
+                pre_ds2 = _box_downsample(frames, 2)
+                xcf_frames = _box_downsample(pre_ds2, 2)
+            else:
+                xcf_frames = _box_downsample(frames, xcf_bin)
             if self.device is not None and xcf_h % 32 == 0 and xcf_w % 32 == 0:
                 xcf_shifts = self._align_frames_on_device(
                     xcf_frames,
@@ -1106,7 +1156,7 @@ class MotionCor3Engine:
             pxh, pxw = patch_h // p_bin, patch_w // p_bin
 
             if p_bin > 1 and h % p_bin == 0 and w % p_bin == 0:
-                ds_frames = _box_downsample(frames, p_bin)
+                ds_frames = pre_ds2 if (p_bin == 2 and pre_ds2 is not None) else _box_downsample(frames, p_bin)
                 ds_h, ds_w = ds_frames.shape[1], ds_frames.shape[2]
                 int_gx = np.rint(global_shifts[:, 0] / float(p_bin)).astype(int)
                 int_gy = np.rint(global_shifts[:, 1] / float(p_bin)).astype(int)
