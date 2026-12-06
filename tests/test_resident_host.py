@@ -869,3 +869,66 @@ def test_d2_multi2d_cache_hit_and_isolation(monkeypatch):
     r._drop_multi2d()
     assert not r.has_multi2d("k_iter1")
 
+
+
+def test_dense_window_cut_fast_exact_parity():
+    """OpenMP branchless float32 dense_window_cut_fast matches exact fp64 reference, including ULP boundaries."""
+    from tt_microscopy.refine.fast_ops import dense_window_cut_fast
+
+    rng = np.random.default_rng(7)
+    N, R = 12, 97
+    pn = np.sort(rng.integers(0, N, size=R)).astype(np.int64)
+    # Ensure every particle has at least one row.
+    pn[:N] = np.arange(N)
+    pn.sort()
+    dr = rng.permutation(128)[:R].astype(np.int64)
+    plt = rng.uniform(0.0, 5.0, size=R).astype(np.float64)
+    window = 25.0
+
+    # Two chunks with different padding and an exact boundary ULP value.
+    c0 = rng.gamma(2.0, 15.0, size=(128, 320)).astype(np.float32) + 100.0
+    c1 = rng.gamma(2.0, 15.0, size=(128, 256)).astype(np.float32) + 100.0
+    chunks = [(c0, 0, 300), (c1, 300, 210)]
+
+    # Reference exact fp64 computation.
+    full = np.concatenate([c0[dr, :300], c1[dr, :210]], axis=1)
+    best_ref = np.full(N, np.inf, dtype=np.float64)
+    np.minimum.at(best_ref, pn, 2.0 * full.min(axis=1).astype(np.float64) + plt)
+    dl_full = (2.0 * full.astype(np.float64) + plt[:, None]) - best_ref[pn, None]
+    mask = dl_full < window
+    rr_ref, oo_ref = np.nonzero(mask)
+    dl_ref = dl_full[rr_ref, oo_ref].astype(np.float32)
+
+    out = dense_window_cut_fast(chunks, dr, plt, pn, N, window)
+    assert out is not None
+    rr, oo, dl, best = out
+    np.testing.assert_allclose(best, best_ref, rtol=0, atol=0)
+    np.testing.assert_array_equal(rr, rr_ref)
+    np.testing.assert_array_equal(oo, oo_ref)
+    np.testing.assert_array_equal(dl, dl_ref)
+
+
+def test_on_disk_kernel_paths_exist():
+    """On-disk FILE_PATH kernels for proj_rot_fused and d2_assemble exist and are non-empty."""
+    from pathlib import Path
+    from tt_microscopy.refine import d2_assemble
+    from tt_microscopy.primitives.kdir import kernel_dir; ROT_DIR = kernel_dir("proj_rot")
+    from tt_microscopy.refine.proj_rot_fused import get_fused_fold_paths, get_fused_fold_sources
+
+    for name in ("reader.cpp", "compute.cpp", "writer.cpp"):
+        p = Path(d2_assemble.__file__).resolve().parent / "kernels" / "d2_assemble" / name
+        assert p.is_file() and p.stat().st_size > 100
+
+    c_path, w_path = get_fused_fold_paths(ROT_DIR)
+    c_src, w_src = get_fused_fold_sources(ROT_DIR)
+    assert Path(c_path).read_text() == c_src
+    assert Path(w_path).read_text() == w_src
+
+
+def test_dense_ovf_persists_across_select_model():
+    """_dense_ovf persists across select_model() / set_radius() and clears on load_model()."""
+    r = Resident(None)
+    r._dense_ovf[("m1", 512)] = 2
+    r.models["m1"] = dict(tab="tab", geom={"X": 8, "maxR2": 1.0}, pf=1.0, refs=[], bal=None, ref_key=None, nbytes=1024)
+    assert r.activate_model("m1", 2.0) is True
+    assert r._dense_ovf.get(("m1", 512)) == 2

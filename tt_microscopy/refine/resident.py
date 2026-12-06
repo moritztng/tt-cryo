@@ -1291,7 +1291,7 @@ class Resident:
                 ea2 = _exp(_amax(A2, 1))
                 Ad, A2d = self._digits(tA, ea, rows, n), self._digits(tA2, ea2, nb, n2)
                 tAp = tA2p = None
-            pipe = COARSE_PIPE and (prior is not None) and (not SUB) and (rmin_exact or rmin_onchip)
+            pipe = COARSE_PIPE and (prior is not None) and (not SUB) and (rmin_exact or rmin_onchip or skip_rmin)
             t0 = self._mark_host("imgdig_s", t0) if (PIPE_FINE and pipe) else self._mark("imgdig_s", t0, (rows, nb, self.Kp))
             oo = o0
             for r in refs:
