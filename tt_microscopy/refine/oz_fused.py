@@ -446,6 +446,9 @@ def _cand_finish(D, thr, rows, cols, OUT, CNT, nslots, cap_half, max_cap=1 << 17
         ttnn.deallocate(OUT)
         sub("rd_out_s", ts)
         return np.empty(0, np.int64), np.empty(0, np.float32)
+    if 2 * nslots * m * 2 >= rows * cols or int(cnt.sum()) * 6 >= rows * cols:
+        ttnn.deallocate(OUT)
+        return None
     OUT = _cand_slice_out(OUT, nslots, cap_half, m)
     o = ttnn.to_torch(OUT).numpy()
     ttnn.deallocate(OUT)
@@ -505,6 +508,9 @@ def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None, wa
             else:
                 r_out, r_cnt, r_nslots, r_ch = _cand_enqueue(D, thr, rows, O, 2 * need)
                 staged.append((D, o0, O, "retry", (r_out, r_cnt, r_nslots, r_ch), None))
+        elif 2 * nslots * m * 2 >= rows * O or int(cnt.sum()) * 6 >= rows * O:
+            ttnn.deallocate(OUT)
+            staged.append((D, o0, O, "dense", None, None))
         else:
             OUT_s = _cand_slice_out(OUT, nslots, cap_half, m)
             staged.append((D, o0, O, "ready", OUT_s, cnt))

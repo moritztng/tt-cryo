@@ -364,8 +364,12 @@ int64_t dense_window_cut_count_c(int n_chunks,
                                  const int64_t *pn,
                                  int64_t R, int64_t N, double window,
                                  double *best, int64_t *row_cnt) {
+    int64_t total_O = 0;
+    for (int c = 0; c < n_chunks; c++) total_O += o_lens[c];
+    int use_omp = (R >= 16 && R * total_O >= 65536);
     double *rmin = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
     if (!rmin) return -1;
+    #pragma omp parallel for schedule(static) num_threads(8) if(use_omp)
     for (int64_t r = 0; r < R; r++) {
         int64_t dr_r = dr[r];
         float mn = INFINITY;
@@ -389,6 +393,7 @@ int64_t dense_window_cut_count_c(int n_chunks,
         if (!isfinite(best[p])) return -2;
     }
     int64_t total = 0;
+    #pragma omp parallel for schedule(static) reduction(+:total) num_threads(8) if(use_omp)
     for (int64_t r = 0; r < R; r++) {
         int64_t dr_r = dr[r];
         double plt_r = plt[r];
@@ -432,6 +437,9 @@ int dense_window_cut_scatter_c(int n_chunks,
     if (!off) return -1;
     off[0] = 0;
     for (int64_t r = 0; r < R; r++) off[r + 1] = off[r] + row_cnt[r];
+    int64_t total_out = off[R];
+    int use_omp = (R >= 16 && total_out >= 32768);
+    #pragma omp parallel for schedule(static) num_threads(8) if(use_omp)
     for (int64_t r = 0; r < R; r++) {
         if (row_cnt[r] == 0) continue;
         int64_t dr_r = dr[r];
@@ -731,18 +739,17 @@ def _load_lib():
             try:
                 with os.fdopen(fd, "w") as f:
                     f.write(_C_SRC)
-                try:
-                    subprocess.check_call(
-                        ["cc", "-O3", "-fopenmp", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                except subprocess.CalledProcessError:
-                    subprocess.check_call(
-                        ["cc", "-O3", "-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
+                for _flags in (["-O3", "-march=native", "-fopenmp"], ["-O3", "-fopenmp"], ["-O3"]):
+                    try:
+                        subprocess.check_call(
+                            ["cc"] + _flags + ["-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        break
+                    except subprocess.CalledProcessError:
+                        if _flags == ["-O3"]:
+                            raise
                 os.replace(tmp_so, so)
             finally:
                 for p in (tmp_c, tmp_so):

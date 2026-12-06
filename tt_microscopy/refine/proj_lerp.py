@@ -192,7 +192,7 @@ def _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=8, c_proj=128)
 
 
 def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=False, shells=None,
-             part_counts=None, part_ni=None, shell_f32=False):
+             part_counts=None, part_ni=None, shell_f32=False, fused_fold=False):
     """Full on-chip projection: rot fp32 RM [O, 8] = PF * (e0, e1, e3, e4, e6, e7, 0, 0) per orientation; pix fp32 RM
     [2 NC, 1024] = pixel x, y per 1024-pixel chunk (pad pixels far outside the radius); table as proj_lerp, laid out on the
     padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows.
@@ -235,13 +235,14 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not (fold or shells)
     lane_map, SP = shells or (None, 0)
-    fold = (3 if shell_f32 else 2) if shells else int(bool(fold))
-    out_shape = ([O * NG * T, SP] if fold == 3 else
+    fold = (3 if shell_f32 else 2) if shells else (4 if (fused_fold and T) else int(bool(fold)))
+    out_shape = ([O, 16 * NG] if fold == 4 else
+                 [O * NG * T, SP] if fold == 3 else
                  [O * NG * T, 2 * SP] if fold == 2 else
                  [O, 64 * NG] if fold == 1 else
                  [O * NG * T if T else 2 * O * NC, 1024])
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape),
-                                         ttnn.uint32 if fold else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
+                                         ttnn.uint32 if fold in (1, 2, 3) else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
     lane_map = out if lane_map is None else lane_map    # the writer takes two tensors; without shells the second is never read
     imgs = imgs or [rot]                        # the kernels take four tensors; without T the fourth is never read
@@ -264,8 +265,9 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
             ob_cap = PROJ_OB_G3
         OB = min(PROJ_OB, ob_cap)
         # Keep total CB L1 under 1,420 KB (BH usable ~1,464 KB) for any T/NG/SP.
-        fold_b = (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
-        fixed_b = (80 + 2 * T + NG * NA + T) * _PAGE + fold_b + 1088
+        fold_b = (9 * _PAGE + 64 * NG) if fold == 4 else (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
+        out_tiles = 8 if fold == 4 else 2 * T
+        fixed_b = (80 + out_tiles + NG * NA + T) * _PAGE + fold_b + 1088
         while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
             OB -= 1
         # Trade 1 OB slot when it unlocks double-buffered cb_a prefetch (e.g. NG=1, T=13: OB=9+pre vs OB=10).
@@ -319,7 +321,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     f32 = ttnn.float32
     if OB > 1:
         cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1),
-               cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
+               cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
                cb(CB_XY, f32, _PAGE, 4), cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1),
                cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_FLAG, ttnn.uint32, 1024, 1),
                cb(CB_A, f32, _PAGE, cb_a_depth), cb(CB_GB, f32, _PAGE, 2),
@@ -327,18 +329,20 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
         cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
         cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
         cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 2), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 3 else []
+        cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
     else:
         cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1), cb(CB_X, f32, _PAGE, 8),
                cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4), cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4),
                cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 3),
                cb(CB_FLAG, ttnn.uint32, 1024, 1)]
         if T:
-            cbs += [cb(CB_A, f32, _PAGE, 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T),
+            cbs += [cb(CB_A, f32, _PAGE, max(2, NG) * NA if fold == 4 else 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T),
                     cb(CB_B, f32, _PAGE, 4)]    # CB_ACC: every group's sums of the last chunk and the one being added to
-            cbs[5] = cb(CB_OUT, f32, _PAGE, 2 * T)
+            cbs[5] = cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T)
             cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
             cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
             cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 2), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 3 else []
+            cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
     rt = ttnn.RuntimeArgs()
     if core_runs:
         for cx, cy, first, per, runs, nis in core_runs:
@@ -368,7 +372,14 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                                                         NC, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"]]
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
                                    config=ttnn.ReaderConfigDescriptor())
-    writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
+    if fold == 4:
+        from .proj_rot_fused import get_fused_fold_sources
+        c_src, w_src = get_fused_fold_sources(ROT_DIR)
+        w_stype = c_stype = ttnn.KernelDescriptor.SourceType.SOURCE_CODE
+    else:
+        c_src, w_src = src("compute.cpp"), src("writer.cpp")
+        w_stype = c_stype = path
+    writer = ttnn.KernelDescriptor(kernel_source=w_src, source_type=w_stype, core_ranges=grid,
                                    compile_time_args=acc(out) + acc(lane_map) + acc(table) + acc(img)
                                    + [int(T > 0), fold, OB, ca_pre],
                                    runtime_args=rt,
@@ -378,10 +389,10 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                                    config=ttnn.WriterConfigDescriptor())
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for i in (CB_V, CB_F, CB_X, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_A, CB_GB, CB_ACC, CB_B):
+    for i in (CB_V, CB_F, CB_X, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_A, CB_GB, CB_ACC, CB_B, 20):
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
-    compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
+    compute = ttnn.KernelDescriptor(kernel_source=c_src, source_type=c_stype, core_ranges=grid,
                                     compile_time_args=[(1 if PROJ_OB_PIPE else 0) if OB > 1 else AHEAD, int(T > 0), OB],
                                     runtime_args=rt, common_runtime_args=[NC], config=cfg)
     sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
