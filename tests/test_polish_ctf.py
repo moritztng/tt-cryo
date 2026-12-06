@@ -262,6 +262,56 @@ def test_cli_and_pipeline_integration(capsys, tmp_path: Path):
     assert plan.steps[2].expected_output.endswith("shiny.star")
 
 
+
+
+def test_polish_fast_host_matches_numpy_fallback(monkeypatch):
+    from tt_microscopy.polish._fast_host import f32_to_bf16_u16_fast
+    from tt_microscopy.polish.bayesian import estimate_trajectories_gp
+
+    rng = np.random.default_rng(77)
+
+    # 1. estimate_trajectories_gp (exercises normalize_and_peak_patches_fast + gp_bilinear_and_temporal_fast)
+    n_part, n_frames, patch_hw = 12, 20, 25
+    patches = (0.2 * rng.standard_normal((n_part, n_frames, patch_hw, patch_hw))).astype(np.float32)
+    yy, xx = np.meshgrid(np.arange(patch_hw) - patch_hw // 2, np.arange(patch_hw) - patch_hw // 2, indexing="ij")
+    for p_idx in range(n_part):
+        for f_idx in range(n_frames):
+            sx = 0.08 * f_idx - 0.5
+            sy = -0.05 * f_idx + 0.3
+            patches[p_idx, f_idx] += np.exp(-0.5 * ((xx - sx) ** 2 + (yy - sy) ** 2)).astype(np.float32)
+    coords = rng.uniform(0.0, 4000.0, size=(n_part, 2))
+
+    traj_fast = estimate_trajectories_gp(patches, coords)
+    monkeypatch.setenv("TT_MICROSCOPY_FAST_HOST", "0")
+    traj_slow = estimate_trajectories_gp(patches, coords)
+    monkeypatch.delenv("TT_MICROSCOPY_FAST_HOST", raising=False)
+    assert np.allclose(traj_fast, traj_slow, atol=1e-5, rtol=1e-5)
+
+    # 2. f32_to_bf16_u16_fast vs exact RNE numpy reference
+    arr_f32 = rng.standard_normal(4096).astype(np.float32)
+    u16_fast = f32_to_bf16_u16_fast(arr_f32)
+    if u16_fast is not None:
+        u32 = arr_f32.view(np.uint32)
+        u16_ref = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+        assert np.array_equal(u16_fast, u16_ref)
+
+    # 3. ctf_post_modes_accum_fast vs pure-NumPy path (inputs_are_fft=True)
+    n_p, box, pix = 8, 64, 1.0
+    du0 = rng.uniform(10000.0, 18000.0, size=n_p)
+    dv0 = du0 + 200.0
+    ang0 = rng.uniform(0.0, 180.0, size=n_p)
+    ref_fft = np.fft.rfft2(rng.standard_normal((n_p, box, box)))
+    obs_fft = np.fft.rfft2(rng.standard_normal((n_p, box, box)))
+    cfg = CtfRefineConfig(fit_defocus=False, fit_beamtilt=True, fit_aberrations=True, fit_aniso_mag=True, backend="cpu")
+    r_fast = refine_ctf_from_arrays(obs_fft, ref_fft, du0, dv0, ang0, config=cfg, inputs_are_fft=True)
+    monkeypatch.setenv("TT_MICROSCOPY_FAST_HOST", "0")
+    r_slow = refine_ctf_from_arrays(obs_fft, ref_fft, du0, dv0, ang0, config=cfg, inputs_are_fft=True)
+    monkeypatch.delenv("TT_MICROSCOPY_FAST_HOST", raising=False)
+    assert np.allclose(r_fast.odd_zernike, r_slow.odd_zernike, atol=1e-10, rtol=1e-10)
+    assert np.allclose(r_fast.even_zernike, r_slow.even_zernike, atol=1e-10, rtol=1e-10)
+    assert np.allclose(r_fast.mag_matrix, r_slow.mag_matrix, atol=1e-10, rtol=1e-10)
+
+
 @pytest.mark.skipif(
     os.environ.get("TT_MICROSCOPY_DEVICE_TESTS") != "1",
     reason="Set TT_MICROSCOPY_DEVICE_TESTS=1 to run Blackhole device parity tests",
@@ -319,5 +369,22 @@ def test_blackhole_device_polish_and_ctf_parity():
         assert float(np.sqrt(np.mean((c_tt.defocus_shifts_a - c_cpu.defocus_shifts_a) ** 2))) < 5.0
         assert int(np.isnan(c_tt.defocus_shifts_a).sum()) == 0
         assert c_tt.aiclk_mhz is not None and c_tt.aiclk_mhz >= 1300
+
+        # All-4-modes CTF refine parity (odd/even Zernike + beamtilt + aniso mag)
+        k_scale = 0.5 / pix
+        true_odd = beam_tilt_to_odd_zernike(0.35, -0.20, voltage_kv=300.0, cs_mm=2.7, k_scale=k_scale)
+        true_odd[2] = 0.15
+        true_even = np.array([0.04, 0.08, -0.10, 0.06, 0.05, -0.04, 0.14, -0.06, 0.09], dtype=np.float64)
+        odd_phase = np.tensordot(true_odd, odd_zernike_basis(kx, ky, k_scale), axes=([0], [0]))
+        ctf_ab = eval_ctf_2d(kx, ky, defocus_u=du0, defocus_v=dv0, defocus_angle_deg=ang0, voltage_kv=300.0, cs_mm=2.7, amp_contrast=0.1, even_zernike=true_even, k_scale=k_scale)
+        obs_ab = np.fft.irfft2(ref_fft * ctf_ab * np.exp(1j * odd_phase)[None, :, :], s=(box, box)) + 0.05 * rng.standard_normal((n_p, box, box))
+        all4_cfg_cpu = CtfRefineConfig(fit_defocus=False, fit_beamtilt=True, fit_aberrations=True, fit_aniso_mag=True, backend="cpu")
+        all4_cfg_tt = CtfRefineConfig(fit_defocus=False, fit_beamtilt=True, fit_aberrations=True, fit_aniso_mag=True, backend="tt", chip=chip)
+        a_cpu = refine_ctf_from_arrays(obs_ab, ref_imgs, du0, dv0, ang0, config=all4_cfg_cpu)
+        a_tt = refine_ctf_from_arrays(obs_ab.astype(np.float32), ref_imgs.astype(np.float32), du0, dv0, ang0, config=all4_cfg_tt, device=dev)
+        assert math.hypot(a_tt.beam_tilt_mrad[0] - a_cpu.beam_tilt_mrad[0], a_tt.beam_tilt_mrad[1] - a_cpu.beam_tilt_mrad[1]) < 0.01
+        assert float(np.linalg.norm(a_tt.odd_zernike - a_cpu.odd_zernike) / np.linalg.norm(a_cpu.odd_zernike)) < 0.01
+        assert float(np.linalg.norm(a_tt.even_zernike - a_cpu.even_zernike) / np.linalg.norm(a_cpu.even_zernike)) < 0.01
+        assert float(np.max(np.abs(a_tt.mag_matrix - a_cpu.mag_matrix))) * 100.0 < 0.05
     finally:
         ttnn.close_device(dev)
