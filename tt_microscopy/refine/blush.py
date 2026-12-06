@@ -350,7 +350,7 @@ class BlushUNetTTNN:
         )
         self.ckc_lofi = ttnn.init_device_compute_kernel_config(
             device.arch(),
-            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_fidelity=ttnn.MathFidelity.HiFi2,
             fp32_dest_acc_en=False,
             packer_l1_acc=True,
         )
@@ -532,11 +532,21 @@ class BlushUNetTTNN:
             w_src = w[:, :c2_in_ch, :, :, :]
             w_2d = torch.cat([w_src[:, :, 0], w_src[:, :, 1], w_src[:, :, 2]], dim=0).to(torch.bfloat16).contiguous()
             b_2d = torch.cat([torch.zeros(out_pad), b, torch.zeros(out_pad)], dim=0).reshape(1, 1, 1, 3 * out_pad).to(torch.bfloat16).contiguous()
-            c2_ckc = self.ckc_lofi
+            c2_ckc = (
+                ttnn.init_device_compute_kernel_config(
+                    self.device.arch(),
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=False,
+                    packer_l1_acc=True,
+                )
+                if spatial == 64
+                else self.ckc_hifi2
+            )
             c2_cfg = ttnn.Conv2dConfig(
                 weights_dtype=ttnn.bfloat8_b,
                 shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                act_block_h_override=128 if (spatial == 64 and c2_in_ch <= 32) else 64,
+                act_block_h_override=64,
                 deallocate_activation=True,
                 reallocate_halo_output=False,
                 enable_act_double_buffer=True,
@@ -949,7 +959,7 @@ class BlushUNetTTNN:
                 ttnn.reshape(self._eye32, (CHANNEL_ALIGN, CHANNEL_ALIGN)),
                 bias=ttnn.reshape(neg_mean, (1, CHANNEL_ALIGN)),
                 memory_config=l1,
-                compute_kernel_config=self.ckc_hifi2,
+                compute_kernel_config=self.ckc,
                 core_grid=self._cg,
             )
             ttnn.deallocate(y_tile)
@@ -970,7 +980,7 @@ class BlushUNetTTNN:
                 ttnn.reshape(diag_w, (CHANNEL_ALIGN, CHANNEL_ALIGN)),
                 bias=ttnn.reshape(layer.beta, (1, CHANNEL_ALIGN)),
                 memory_config=l1,
-                compute_kernel_config=self.ckc_hifi2,
+                compute_kernel_config=self.ckc,
                 core_grid=self._cg,
                 activation="silu",
             )
