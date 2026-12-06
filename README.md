@@ -13,7 +13,7 @@ regularization, gold-standard 3D auto-refinement, CTF refinement, Bayesian polis
 microscope-side live QC through one RELION STAR-native CLI.
 
 - **2.08x faster, 3.31x per dollar vs 8x NVIDIA A100** on full EMPIAR-10028 80S ribosome `Refine3D` (22m 18s on 1x Blackhole Galaxy vs 46m 23s on 8x A100, 3.24 Å masked).
-- **1.70x to 2.55x faster raw vs 1x NVIDIA A100** on RELION 5 `Class2D` (EM/VDAM) and `Class3D` on a single Blackhole chip.
+- **1.77x to 2.55x faster raw vs 1x NVIDIA A100** on RELION 5 `Class2D` (EM/VDAM) and `Class3D` on a single Blackhole chip.
 - **Commercial-safe defaults** with standard RELION STAR and MRC2014 files (no academic-only tools such as crYOLO or MotionCor2).
 
 ## Quick start
@@ -85,10 +85,10 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 | **EMPIAR-10028 `Refine3D`** (105k ptcls, box 360) | **1,338 s** (32x Galaxy) | 2,782.7 s (8x A100) | **2.08x** raw, **3.31x/$** | 3.24 Å masked (within GPU seed band) |
 | **RELION `Class2D` EM** (`K=50`, 256 px, 1k ptcls) | **10.66 s** (1x chip) | 18.84 s (1x A100) | **1.77x** raw, **10.3x/$** | Agreement 1.0000, corr 1.0000 |
 | **RELION `Class2D` VDAM** (`K=50`, 256 px, 1k ptcls) | **18.47 s** (1x chip) | 47.11 s (1x A100) | **2.55x** raw, **14.9x/$** | Agreement 1.0000, corr 1.0000 |
-| **RELION `Class3D`** (`K=3`, 256 px, 40 Å / 15 Å) | **12.62 s / 18.88 s** (1x chip) | 22.87 s / 32.07 s (1x A100) | **1.81x / 1.70x** raw, **10.6x / 9.9x/$** | Agreement 1.0000, Pearson 1.0000 |
+| **RELION `Class3D`** (`K=3`, 256 px, 40 Å / 15 Å) | **12.62 s / 16.06 s** (1x chip) | 22.87 s / 32.07 s (1x A100) | **1.81x / 2.00x** raw, **10.6x / 11.6x/$** | Agreement 1.0000, Pearson 1.0000 |
 | **Blush RELION hook** (EMPIAR-11807 88 kDa, `182^3`) | **1.75 s** (1x chip) | 2.33 s (1x A100 hook) | **1.33x** raw, **7.77x/$** | Recovers **3.007 Å** under 1.5x noise, 0 NaNs |
-| **Topaz-Denoise `unet`** (`3838x3710` micrograph) | **0.587 s** (1x chip) | 0.373 s (`fp16` full; 1.864 s stock) | **3.18x** vs stock, **3.71x/$** vs fair | PCC 0.999966, PSNR 61.33 dB |
-| **Topaz `resnet8_u64` picking** (`s=4` / `s=8`) | **152.2 / 60.4 mic/s** (1x chip) | 312.4 / 132.4 mic/s (`B=8`) | **2.17x / 2.63x** vs stock, **2.84x / 2.66x/$** vs fair | PCC 0.99991 / 0.99993, F1 0.988 / 0.996 |
+| **Topaz-Denoise `unet`** (`3838x3710` micrograph) | **0.460 s** (1x chip; 0.430 s iso) | 0.373 s (`fp16` full; 1.864 s stock) | **4.05x** vs stock, **4.73x/$** vs fair | PCC 0.999980, PSNR 62.80 dB |
+| **Topaz `resnet8_u64` picking** (`s=4` / `s=8`) | **149.9 / 57.9 mic/s** (1x chip) | 312.4 / 132.4 mic/s (`B=8`) | **2.14x / 2.53x** vs stock, **2.80x / 2.55x/$** vs fair | PCC 0.99991 / 0.99993, F1 0.988 / 0.996 |
 | **MotionCor3** (`40x4096^2`, `1x1` / `5x5`) | **4.10 s / 7.85 s** (1x chip) | 3,510 / 1,834 mov/hr on 4-chip QB2 | **3.14x / 1.99x** vs CPU | Shift RMS **0.0041 / 0.0024 px**, PCC 0.999999 |
 
 <details>
@@ -96,9 +96,9 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 
 | Workload | 1x Blackhole | Reference (1x A100 Fair or 16-Core CPU) | Speedup | Parity |
 |---|---|---|---|---|
-| **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **41.28 s** | 44.64 s (1x A100) | **1.08x** raw, **6.31x/$** | Map Pearson 0.9992, FSC (>15 A) 0.9964 |
+| **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **40.97 s** | 44.64 s (1x A100) | **1.09x** raw, **6.35x/$** | Map Pearson 1.0000, FSC (>15 A) 1.0000 |
 | **Blush 3D U-Net** (`128^3` / `256^3` / `360^3`) | **0.42 s / 4.41 s / 13.99 s** | 0.43 / 2.50 / 6.53 s (`fp16 B=16`, stock 1.05 / 8.74 / 25.74 s) | **1.84x to 2.48x** vs stock, **2.72x to 5.92x/$** vs fair | PCC >= 0.9996, FSC >= 0.9997, 0 NaNs |
-| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **31,522 / 63,526 cls/s** | 67,955 (`B=64`) / 139,125 (`B=256`) (1x A100) | **2.71x/$** (`B=64`), **2.66x/$** (`B=256`) | PCC 0.999655, 100% selection match |
+| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **45,408 / 61,950 cls/s** | 67,955 (`B=64`) / 139,125 (`B=256`) (1x A100) | **3.90x/$** (`B=64`), **2.60x/$** (`B=256`) | PCC 0.999655, 100% selection match |
 | **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **7,525 / 3,318 fr/s** | 870 / 274 fr/s (16-core CPU) | **8.65x / 12.09x** vs 16-core CPU | Shift RMS 0.00048 / 0.00079 px, PCC 0.999999 |
 | **CTF Refinement** (`box 256`, defocus / all 4 modes) | **1,059 / 370 ptcl/s** | 174 / 101 ptcl/s (16-core CPU) | **6.07x / 3.67x** vs 16-core CPU | Defocus RMS 0.00076 A, 0 NaNs |
 | **Box-256 2D FFT** (on-device C2C) | **556.9k img/s** (p300c) | 628.9k (fp32) / 1,064.7k (fp16) (1x A100) | 0.52x raw, **3.05x/$** | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
