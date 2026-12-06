@@ -8,7 +8,29 @@ version = "0.2.3"
 description = "Zero-NVIDIA cryo-EM platform on Tenstorrent Blackhole hardware"
 readme = "README.md"
 license = { file = "LICENSE" }
+authors = [
+    { name = "Moritz Thüning" },
+]
 requires-python = ">=3.10"
+keywords = [
+    "cryo-em",
+    "relion",
+    "tenstorrent",
+    "blackhole",
+    "structural-biology",
+    "microscopy",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
 dependencies = [
     "numpy",
 ]
@@ -22,7 +44,10 @@ tt-microscopy = "tt_microscopy.cli:main"
 tt-relion = "tt_microscopy.cli:main"
 
 [project.urls]
+Homepage = "https://github.com/moritztng/tt-microscopy"
 Repository = "https://github.com/moritztng/tt-microscopy"
+Documentation = "https://github.com/moritztng/tt-microscopy/tree/main/docs"
+Issues = "https://github.com/moritztng/tt-microscopy/issues"
 
 [tool.setuptools.packages.find]
 include = ["tt_microscopy*", "tt_relion*"]
