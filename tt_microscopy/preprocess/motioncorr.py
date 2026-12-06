@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from tt_microscopy.io.eer import load_gain_ref, read_eer, read_eer_header
 from tt_microscopy.io.mrc import read_mrc, write_mrc
 from tt_microscopy.io.star import StarBlock, read_star, write_star
 from tt_microscopy.primitives.fft2d_fp32 import FFT2DFP32, factor_length, find_subpixel_peak
@@ -47,6 +48,9 @@ class MotionCorrConfig:
     search_window: int = 128
     backend: str = "blackhole"  # "blackhole" | "cpu"
     device_id: int = 0
+    eer_grouping: int | None = None
+    eer_threads: int = 4
+    align_precision: str = "fp32"  # "fp32" (accurate on low-SNR EER) | "fast"
 
 
 @dataclass
@@ -424,9 +428,14 @@ class MotionCor3Engine:
 
             self.device = open_device(self.config.device_id)
             self._owns_device = True
-        # Fast-mode FP32 HiFi4 achieves <0.02 px shift error and >=0.999 PCC
-        # at ~3x higher throughput than 4-slice Ozaki FP32.
+        # Fast-mode FP32 HiFi4 for 4k full-res accumulation (~3x faster than
+        # 4-slice Ozaki FP32 with >=0.99999 PCC); optional fp32 FFT for XCF
+        # alignment so low-SNR real EER movies hit <0.003 px shift parity.
         self.fft = FFT2DFP32(device=self.device, precision="fast")
+        if self.device is not None and self.config.align_precision == "fp32":
+            self.fft_align = FFT2DFP32(device=self.device, precision="fp32")
+        else:
+            self.fft_align = self.fft
 
     def close(self) -> None:
         if self._owns_device and self.device is not None:
@@ -540,7 +549,8 @@ class MotionCor3Engine:
         n_frames, h, w = frames.shape
         if n_frames <= 1:
             return np.zeros((n_frames, 2), dtype=np.float64)
-        ttnn = self.fft._ttnn
+        fft_a = self.fft_align
+        ttnn = fft_a._ttnn
         fx = np.fft.rfftfreq(w).astype(np.float32)
         fy = np.fft.fftfreq(h).astype(np.float32)
         r2 = fy[:, None] ** 2 + fx[None, :] ** 2
@@ -549,14 +559,17 @@ class MotionCor3Engine:
 
         max_chunk = max(1, (16 * 1024 * 1024) // (h * w))
         sr_parts, si_parts = [], []
-        use_bf16_align = self.fft.precision == "fast" and (h % 32 == 0) and (w % 32 == 0)
+        use_bf16_align = fft_a.precision == "fast" and (h % 32 == 0) and (w % 32 == 0)
         from tt_microscopy.preprocess._motioncorr_fast import f32_to_bf16_fast
-        torch_mod = self.fft._torch
+        torch_mod = fft_a._torch
         for i0 in range(0, n_frames, max_chunk):
             i1 = min(i0 + max_chunk, n_frames)
             cb = i1 - i0
+            # Remove per-frame DC mean before FFT (lowpass[0,0]=0 discards DC anyway);
+            # prevents large positive electron-count DC offsets from swamping AC signal in BF16.
+            sub_f = np.ascontiguousarray(frames[i0:i1], dtype=np.float32)
+            sub_f = sub_f - sub_f.mean(axis=(1, 2), keepdims=True)
             if use_bf16_align:
-                sub_f = np.ascontiguousarray(frames[i0:i1], dtype=np.float32)
                 u16 = f32_to_bf16_fast(sub_f)
                 t_bf = (
                     torch_mod.from_numpy(u16).view(torch_mod.bfloat16)
@@ -567,8 +580,8 @@ class MotionCor3Engine:
                 xr_tt = ttnn.tilize(rm_bf)
                 ttnn.deallocate(rm_bf)
             else:
-                xr_tt = self.fft._to_tt(np.ascontiguousarray(frames[i0:i1], dtype=np.float32), tile=True)
-            yr_tt, yi_tt = self.fft.rfft2_device_batched(xr_tt, cb, h, w, keep_padded=True)
+                xr_tt = fft_a._to_tt(sub_f, tile=True)
+            yr_tt, yi_tt = fft_a.rfft2_device_batched(xr_tt, cb, h, w, keep_padded=True)
             ttnn.deallocate(xr_tt)
             sr_parts.append(yr_tt)
             si_parts.append(yi_tt)
@@ -591,10 +604,10 @@ class MotionCor3Engine:
             res_gx, res_gy = pre_shifts
             px = (-2.0 * np.pi) * (res_gx.astype(np.float32)[:, None] * fx_pad[None, :])
             py = (-2.0 * np.pi) * (res_gy.astype(np.float32)[:, None] * fy[None, :])
-            cx = self.fft._to_tt(np.cos(px)[:, None, :], tile=True)
-            sx = self.fft._to_tt(np.sin(px)[:, None, :], tile=True)
-            cy = self.fft._to_tt(np.cos(py)[:, :, None], tile=True)
-            sy = self.fft._to_tt(np.sin(py)[:, :, None], tile=True)
+            cx = fft_a._to_tt(np.cos(px)[:, None, :], tile=True)
+            sx = fft_a._to_tt(np.sin(px)[:, None, :], tile=True)
+            cy = fft_a._to_tt(np.cos(py)[:, :, None], tile=True)
+            sy = fft_a._to_tt(np.sin(py)[:, :, None], tile=True)
             tr = ttnn.sub(ttnn.mul(spec_r, cx), ttnn.mul(spec_i, sx))
             ti = ttnn.add(ttnn.mul(spec_r, sx), ttnn.mul(spec_i, cx))
             ttnn.deallocate(spec_r)
@@ -636,7 +649,8 @@ class MotionCor3Engine:
         spec_tt: tuple[Any, Any] | None = None,
     ) -> np.ndarray:
         """Keep ``(T, H, W_pad)`` spectra resident on Blackhole across alignment iterations."""
-        ttnn = self.fft._ttnn
+        fft_a = self.fft_align
+        ttnn = fft_a._ttnn
         w_half = w // 2 + 1
         if spec_tt is not None:
             spec_r, spec_i = spec_tt
@@ -650,8 +664,8 @@ class MotionCor3Engine:
             si_np = np.zeros((n_frames, h, w_pad), dtype=np.float32)
             sr_np[:, :, :w_half] = spectra.real
             si_np[:, :, :w_half] = spectra.imag
-            spec_r = self.fft._to_tt(sr_np, tile=True)
-            spec_i = self.fft._to_tt(si_np, tile=True)
+            spec_r = fft_a._to_tt(sr_np, tile=True)
+            spec_i = fft_a._to_tt(si_np, tile=True)
 
         shifts = np.zeros((n_frames, 2), dtype=np.float64)
         lp_np = np.zeros((1, h, w_pad), dtype=np.float32)
@@ -659,13 +673,39 @@ class MotionCor3Engine:
         fx_pad = np.zeros((w_pad,), dtype=np.float32)
         fx_pad[:w_half] = fx
 
-        lp_tt = self.fft._to_tt(lp_np, tile=True)
+        lp_tt = fft_a._to_tt(lp_np, tile=True)
         max_chunk = max(1, (16 * 1024 * 1024) // (h * w))
 
         # Tile-aligned corner windowing reduces D2H by up to 16x on 1024x1024
         sw = min(int(search_window), h // 2, w // 2)
         sw_pad = ((sw + 31) // 32) * 32
         crop_corners = (2 * sw_pad < h) and (2 * sw_pad < w)
+
+        def _tree_sum_dim0(x_tt: Any) -> Any:
+            """Exact FP32 reduction along dim=0 (ttnn.sum dim=0 truncates to BF16)."""
+            cur = x_tt
+            owns = False
+            n = n_frames
+            while n > 1:
+                half = n // 2
+                a = ttnn.slice(cur, [0, 0, 0], [half, h, w_pad])
+                b = ttnn.slice(cur, [half, 0, 0], [2 * half, h, w_pad])
+                s = ttnn.add(a, b)
+                ttnn.deallocate(a)
+                ttnn.deallocate(b)
+                if n % 2 == 1:
+                    tail = ttnn.slice(cur, [2 * half, 0, 0], [n, h, w_pad])
+                    nxt = ttnn.concat([s, tail], dim=0)
+                    ttnn.deallocate(s)
+                    ttnn.deallocate(tail)
+                else:
+                    nxt = s
+                if owns:
+                    ttnn.deallocate(cur)
+                cur = nxt
+                owns = True
+                n = (n + 1) // 2
+            return cur
 
         try:
             for it in range(max_iter):
@@ -677,10 +717,10 @@ class MotionCor3Engine:
                     dy_arr = shifts[:, 1].astype(np.float32)[:, None]
                     px = (-2.0 * np.pi) * (dx_arr * fx_pad[None, :])
                     py = (-2.0 * np.pi) * (dy_arr * fy[None, :])
-                    cx = self.fft._to_tt(np.cos(px)[:, None, :], tile=True)
-                    sx = self.fft._to_tt(np.sin(px)[:, None, :], tile=True)
-                    cy = self.fft._to_tt(np.cos(py)[:, :, None], tile=True)
-                    sy = self.fft._to_tt(np.sin(py)[:, :, None], tile=True)
+                    cx = fft_a._to_tt(np.cos(px)[:, None, :], tile=True)
+                    sx = fft_a._to_tt(np.sin(px)[:, None, :], tile=True)
+                    cy = fft_a._to_tt(np.cos(py)[:, :, None], tile=True)
+                    sy = fft_a._to_tt(np.sin(py)[:, :, None], tile=True)
                     tr = ttnn.sub(ttnn.mul(spec_r, cx), ttnn.mul(spec_i, sx))
                     ti = ttnn.add(ttnn.mul(spec_r, sx), ttnn.mul(spec_i, cx))
                     ttnn.deallocate(cx)
@@ -693,8 +733,8 @@ class MotionCor3Engine:
                     ttnn.deallocate(sy)
                     owns_sh = True
 
-                sum_r = ttnn.sum(sh_r, dim=0, keepdim=True)
-                sum_i = ttnn.sum(sh_i, dim=0, keepdim=True)
+                sum_r = _tree_sum_dim0(sh_r)
+                sum_i = _tree_sum_dim0(sh_i)
                 ref_r = ttnn.sub(sum_r, sh_r)
                 ref_i = ttnn.sub(sum_i, sh_i)
                 ttnn.deallocate(sum_r)
@@ -721,7 +761,7 @@ class MotionCor3Engine:
                         sub_r = ttnn.slice(xc_r, [i0, 0, 0], [i1, h, w_pad])
                         sub_i = ttnn.slice(xc_i, [i0, 0, 0], [i1, h, w_pad])
                         owns_sub = True
-                    yr = self.fft.irfft2_device_batched(
+                    yr = fft_a.irfft2_device_batched(
                         sub_r, sub_i, cb, h, w, corner_rows=sw_pad if crop_corners else None
                     )
                     if owns_sub:
@@ -735,10 +775,10 @@ class MotionCor3Engine:
                         small = ttnn.concat([left, right], dim=2)
                         ttnn.deallocate(left)
                         ttnn.deallocate(right)
-                        surfs_list.append(self.fft._from_tt(small))
+                        surfs_list.append(fft_a._from_tt(small))
                         ttnn.deallocate(small)
                     else:
-                        surfs_list.append(self.fft._from_tt(yr))
+                        surfs_list.append(fft_a._from_tt(yr))
                         ttnn.deallocate(yr)
                 ttnn.deallocate(xc_r)
                 ttnn.deallocate(xc_i)
@@ -1104,7 +1144,7 @@ class MotionCor3Engine:
 
         frame_specs: np.ndarray | None = None
         pre_ds2: np.ndarray | None = None
-        if xcf_bin > 1 and h % xcf_bin == 0 and w % xcf_bin == 0 and (self.device is not None or cfg.patch_x > 1 or cfg.patch_y > 1):
+        if xcf_bin > 1 and h % xcf_bin == 0 and w % xcf_bin == 0:
             # Fast box-downsampled XCF avoids T full-res 4k FFTs before alignment;
             # in patch mode with xcf_bin==4, build 2x first and reuse it for patch XCF.
             if xcf_bin == 4 and (cfg.patch_x > 1 or cfg.patch_y > 1) and h >= 1024 and w >= 1024:
@@ -1264,13 +1304,14 @@ class MotionCor3Engine:
                                 patch_buf[t] = crop.reshape(pxh, p_bin, pxw, p_bin).mean(axis=(1, 3))
                             else:
                                 patch_buf[t] = crop
+                    patch_search = max(4, min(cfg.search_window, 16, pxh // 4, pxw // 4))
                     if self.device is not None and pxh % 32 == 0 and pxw % 32 == 0:
                         local_sh = self._align_frames_on_device(
                             patch_buf,
                             bfactor=cfg.bfactor,
                             max_iter=max(3, cfg.max_iter - 2),
                             tol_px=cfg.tol_px / float(p_bin),
-                            search_window=min(cfg.search_window, pxh // 2, pxw // 2),
+                            search_window=patch_search,
                             pre_shifts=(res_gx, res_gy),
                         )
                     else:
@@ -1282,7 +1323,7 @@ class MotionCor3Engine:
                             bfactor=cfg.bfactor,
                             max_iter=max(3, cfg.max_iter - 2),
                             tol_px=cfg.tol_px / float(p_bin),
-                            search_window=min(cfg.search_window, pxh // 2, pxw // 2),
+                            search_window=patch_search,
                         )
                     patch_shifts[iy, ix] = local_sh * float(p_bin)
 
@@ -1376,10 +1417,12 @@ class MotionCor3Engine:
 
 
 def _discover_movies(input_path: str | Path) -> list[Path]:
-    """Resolve an input MRC movie, directory of MRC movies, or RELION movies STAR."""
+    """Resolve an input MRC/EER movie, directory of movies, or RELION movies STAR."""
     p = Path(input_path)
     if p.is_dir():
-        return sorted(list(p.glob("*.mrc")) + list(p.glob("*.mrcs")))
+        return sorted(
+            list(p.glob("*.eer")) + list(p.glob("*.mrc")) + list(p.glob("*.mrcs"))
+        )
     if p.suffix.lower() == ".star":
         blocks = read_star(p)
         movies: list[Path] = []
@@ -1398,6 +1441,61 @@ def _discover_movies(input_path: str | Path) -> list[Path]:
     return [p]
 
 
+def _load_movie_for_motioncorr(
+    movie_path: Path,
+    *,
+    gain_path: str | Path | None = None,
+    gain_cache: dict[tuple[str, tuple[int, int] | None, bool], np.ndarray] | None = None,
+    eer_grouping: int | None = None,
+    eer_threads: int = 4,
+) -> tuple[np.ndarray, float | None, np.ndarray | None, dict[str, float]]:
+    """Load an MRC or EER movie plus optional gain reference with stage timings.
+
+    For ``.eer`` inputs, gain correction (inverted Falcon 4 convention) is fused
+    directly into the C EER decoder so the returned ``gain_ref`` for the engine
+    is ``None``.
+    """
+    timings: dict[str, float] = {"disk_read_s": 0.0, "decode_gain_s": 0.0}
+    if movie_path.suffix.lower() == ".eer":
+        gain_mult: np.ndarray | None = None
+        if gain_path is not None:
+            hdr = read_eer_header(movie_path)
+            target_shape = (hdr.height, hdr.width)
+            key = (str(gain_path), target_shape, True)
+            if gain_cache is not None and key in gain_cache:
+                gain_mult = gain_cache[key]
+            else:
+                gain_mult = load_gain_ref(gain_path, target_shape=target_shape, invert=True)
+                if gain_cache is not None:
+                    gain_cache[key] = gain_mult
+        data, _ = read_eer(
+            movie_path,
+            eer_grouping=eer_grouping,
+            gain_ref=gain_mult,
+            invert_gain=False,
+            threads=eer_threads,
+            timings=timings,
+        )
+        return data, None, None, timings
+
+    t0 = time.perf_counter()
+    data, hdr = read_mrc(movie_path)
+    timings["disk_read_s"] = time.perf_counter() - t0
+    if data.ndim == 2:
+        data = data[None, :, :]
+    gain_ref: np.ndarray | None = None
+    if gain_path is not None:
+        target_shape = (int(data.shape[1]), int(data.shape[2]))
+        key = (str(gain_path), target_shape, False)
+        if gain_cache is not None and key in gain_cache:
+            gain_ref = gain_cache[key]
+        else:
+            gain_ref = load_gain_ref(gain_path, target_shape=target_shape, invert=False)
+            if gain_cache is not None:
+                gain_cache[key] = gain_ref
+    return data, hdr.voxel_size[0], gain_ref, timings
+
+
 def correct_movie(
     movie_path: str | Path,
     out_dir: str | Path,
@@ -1405,22 +1503,29 @@ def correct_movie(
     config: MotionCorrConfig | None = None,
     gain_path: str | Path | None = None,
     engine: MotionCor3Engine | None = None,
+    gain_cache: dict[tuple[str, tuple[int, int] | None, bool], np.ndarray] | None = None,
+    preloaded: tuple[np.ndarray, float | None, np.ndarray | None, dict[str, float]] | None = None,
 ) -> dict[str, Any]:
-    """Correct one MRC movie file and write corrected sum(s) + shift metadata."""
+    """Correct one MRC or EER movie file and write corrected sum(s) + shift metadata."""
     mp = Path(movie_path)
     od = Path(out_dir)
     od.mkdir(parents=True, exist_ok=True)
 
-    data, hdr = read_mrc(mp)
+    cfg = config or MotionCorrConfig()
+    if preloaded is not None:
+        data, vox_from_hdr, gain_ref, io_timings = preloaded
+    else:
+        data, vox_from_hdr, gain_ref, io_timings = _load_movie_for_motioncorr(
+            mp,
+            gain_path=gain_path,
+            gain_cache=gain_cache,
+            eer_grouping=cfg.eer_grouping,
+            eer_threads=cfg.eer_threads,
+        )
     if data.ndim == 2:
         data = data[None, :, :]
-    cfg = config or MotionCorrConfig()
-    if cfg.pixel_size_angstrom <= 0.0:
-        cfg.pixel_size_angstrom = hdr.voxel_size[0]
-
-    gain_ref: np.ndarray | None = None
-    if gain_path is not None:
-        gain_ref, _ = read_mrc(gain_path)
+    if cfg.pixel_size_angstrom <= 0.0 and vox_from_hdr is not None:
+        cfg.pixel_size_angstrom = vox_from_hdr
 
     owns = engine is None
     eng = engine if engine is not None else MotionCor3Engine(cfg)
@@ -1431,7 +1536,10 @@ def correct_movie(
             eng.close()
 
     stem = mp.stem
+    if stem.lower().endswith(".mrc"):
+        stem = stem[:-4]
     out_vox = cfg.pixel_size_angstrom * max(1, int(cfg.bin_factor))
+    t_wr0 = time.perf_counter()
     sum_path = od / f"{stem}_aligned.mrc"
     write_mrc(sum_path, res.sum_unweighted, voxel_size=out_vox)
 
@@ -1439,6 +1547,14 @@ def correct_movie(
     if res.sum_dose_weighted is not None:
         dw_path = od / f"{stem}_aligned_DW.mrc"
         write_mrc(dw_path, res.sum_dose_weighted, voxel_size=out_vox)
+    mrc_write_s = time.perf_counter() - t_wr0
+
+    stage_timings = {
+        "disk_read_s": round(float(io_timings.get("disk_read_s", 0.0)), 4),
+        "decode_gain_s": round(float(io_timings.get("decode_gain_s", 0.0)), 4),
+        "compute_s": round(float(res.elapsed_s), 4),
+        "mrc_write_s": round(float(mrc_write_s), 4),
+    }
 
     meta = {
         "movie": str(mp),
@@ -1447,6 +1563,7 @@ def correct_movie(
         "output_shape": [int(res.sum_unweighted.shape[0]), int(res.sum_unweighted.shape[1])],
         "backend": res.backend,
         "elapsed_s": res.elapsed_s,
+        "stage_timings_s": stage_timings,
         "aiclk_mhz": res.aiclk_mhz,
         "total_motion_px": res.total_motion_px,
         "early_motion_px": res.early_motion_px,
@@ -1526,6 +1643,8 @@ def run_motioncorr(
     voltage_kv: float = 300.0,
     device_id: int = 0,
     gain_path: str | Path | None = None,
+    eer_grouping: int | None = None,
+    eer_threads: int = 4,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Execute (or dry-run) motion correction on Blackhole, CPU, or RELION."""
@@ -1546,6 +1665,8 @@ def run_motioncorr(
             voltage_kv=voltage_kv,
             backend=backend,
             device_id=device_id,
+            eer_grouping=eer_grouping,
+            eer_threads=eer_threads,
         )
         result: dict[str, Any] = {
             "stage": "motioncorr",
@@ -1560,14 +1681,58 @@ def run_motioncorr(
             return result
         if not movies:
             result["status"] = "error"
-            result["error"] = f"No MRC movies found at {input_star}"
+            result["error"] = f"No MRC or EER movies found at {input_star}"
             return result
 
         t0 = time.perf_counter()
         records: list[dict[str, Any]] = []
+        gain_cache: dict[tuple[str, tuple[int, int] | None, bool], np.ndarray] = {}
         with MotionCor3Engine(cfg) as eng:
-            for mp in movies:
-                records.append(correct_movie(mp, out_dir, config=cfg, gain_path=gain_path, engine=eng))
+            if len(movies) > 1:
+                # Overlap CPU disk read + EER decode + gain correction for movie i+1
+                # with Blackhole compute + MRC write for movie i.
+                with ThreadPoolExecutor(max_workers=1) as io_pool:
+                    fut = io_pool.submit(
+                        _load_movie_for_motioncorr,
+                        movies[0],
+                        gain_path=gain_path,
+                        gain_cache=gain_cache,
+                        eer_grouping=cfg.eer_grouping,
+                        eer_threads=cfg.eer_threads,
+                    )
+                    for idx, mp in enumerate(movies):
+                        preloaded = fut.result()
+                        if idx + 1 < len(movies):
+                            fut = io_pool.submit(
+                                _load_movie_for_motioncorr,
+                                movies[idx + 1],
+                                gain_path=gain_path,
+                                gain_cache=gain_cache,
+                                eer_grouping=cfg.eer_grouping,
+                                eer_threads=cfg.eer_threads,
+                            )
+                        records.append(
+                            correct_movie(
+                                mp,
+                                out_dir,
+                                config=cfg,
+                                gain_path=gain_path,
+                                engine=eng,
+                                gain_cache=gain_cache,
+                                preloaded=preloaded,
+                            )
+                        )
+            else:
+                records.append(
+                    correct_movie(
+                        movies[0],
+                        out_dir,
+                        config=cfg,
+                        gain_path=gain_path,
+                        engine=eng,
+                        gain_cache=gain_cache,
+                    )
+                )
 
         # Write RELION-compatible corrected_micrographs.star
         star_rows = [

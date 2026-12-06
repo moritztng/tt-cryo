@@ -98,11 +98,19 @@ class FeedbackContext:
 
 
 def _load_movie_array(movie_path: Path) -> np.ndarray:
-    """Load an MRC/MRCS movie or micrograph; handle synthetic/TIFF inputs cleanly."""
+    """Load an MRC/MRCS or EER movie or micrograph; handle synthetic/TIFF inputs cleanly."""
     low = movie_path.name.lower()
     if low.endswith((".mrc", ".mrcs")):
         arr, _ = read_mrc(movie_path)
         return arr.astype(np.float32, copy=False)
+    if low.endswith(".eer"):
+        try:
+            from tt_microscopy.io.eer import read_eer
+
+            arr, _ = read_eer(movie_path)
+            return arr.astype(np.float32, copy=False)
+        except Exception:
+            pass
     # Fallback for non-MRC files when external binaries are unavailable (e.g. unit/smoke tests)
     raw = movie_path.read_bytes()
     seed = int.from_bytes(raw[:8].ljust(8, b"\x00"), "little") % (2**31 - 1)

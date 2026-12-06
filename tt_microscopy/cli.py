@@ -678,6 +678,8 @@ def _cmd_motioncorr(args: argparse.Namespace) -> int:
         voltage_kv=args.voltage,
         device_id=args.chip,
         gain_path=args.gain,
+        eer_grouping=args.eer_grouping,
+        eer_threads=args.eer_threads,
         threads=args.threads,
         ranks=args.ranks,
         dry_run=args.dry_run,
@@ -1391,7 +1393,7 @@ def build_parser() -> AXArgumentParser:
     p_build.set_defaults(func=_cmd_build_relion)
 
     p_mc = sub.add_parser("motioncorr", help="Run Blackhole/CPU MotionCor3 patch-based movie motion correction.")
-    p_mc.add_argument("--i", "--movies", dest="input", required=True, help="Input movie MRC, directory of MRCs, or movies STAR file.")
+    p_mc.add_argument("--i", "--movies", dest="input", required=True, help="Input movie MRC/EER, directory of movies, or movies STAR file.")
     p_mc.add_argument("--o", "--out", dest="out", required=True, help="Output directory for aligned sums and STAR metadata.")
     p_mc.add_argument("--backend", choices=["blackhole", "cpu", "relion"], default="blackhole", help="Execution backend (default: blackhole).")
     p_mc.add_argument("--patch-x", type=int, default=5, help="Local patch grid columns (default: 5; 1 for global-only).")
@@ -1401,7 +1403,9 @@ def build_parser() -> AXArgumentParser:
     p_mc.add_argument("--pixel-size", type=float, default=1.0, help="Pixel size in Angstroms (default: 1.0).")
     p_mc.add_argument("--voltage", type=float, default=300.0, help="Microscope accelerating voltage in kV (default: 300.0).")
     p_mc.add_argument("--bin-factor", type=int, default=1, help="Output Fourier binning factor (default: 1).")
-    p_mc.add_argument("--gain", default=None, help="Optional gain reference MRC file.")
+    p_mc.add_argument("--gain", default=None, help="Optional gain reference MRC or TIFF/.gain file.")
+    p_mc.add_argument("--eer-grouping", type=int, default=None, help="Raw EER frames per dose fraction (default: auto ~40 fractions).")
+    p_mc.add_argument("--eer-threads", type=int, default=4, help="CPU threads for native EER decoding (default: 4).")
     p_mc.add_argument("--chip", type=int, default=0, help="Tenstorrent device index (default: 0).")
     p_mc.add_argument("--threads", type=int, default=4, help="CPU worker threads for relion backend (default: 4).")
     p_mc.add_argument("--ranks", type=int, default=1, help="MPI rank count for relion backend (default: 1).")
