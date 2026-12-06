@@ -354,6 +354,101 @@ int64_t window_cut_count_c(int n_chunks,
     return total;
 }
 
+
+int64_t dense_window_cut_count_c(int n_chunks,
+                                 const float *const *d_ptrs,
+                                 const int64_t *o_pads,
+                                 const int64_t *o_lens,
+                                 const int64_t *dr,
+                                 const double *plt,
+                                 const int64_t *pn,
+                                 int64_t R, int64_t N, double window,
+                                 double *best, int64_t *row_cnt) {
+    double *rmin = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
+    if (!rmin) return -1;
+    for (int64_t r = 0; r < R; r++) {
+        int64_t dr_r = dr[r];
+        float mn = INFINITY;
+        for (int c = 0; c < n_chunks; c++) {
+            const float *row = d_ptrs[c] + dr_r * o_pads[c];
+            int64_t O = o_lens[c];
+            for (int64_t j = 0; j < O; j++) {
+                float v = row[j];
+                if (v < mn) mn = v;
+            }
+        }
+        rmin[r] = 2.0 * (double)mn + plt[r];
+    }
+    for (int64_t p = 0; p < N; p++) best[p] = INFINITY;
+    for (int64_t r = 0; r < R; r++) {
+        int64_t p = pn[r];
+        if (rmin[r] < best[p]) best[p] = rmin[r];
+    }
+    free(rmin);
+    for (int64_t p = 0; p < N; p++) {
+        if (!isfinite(best[p])) return -2;
+    }
+    int64_t total = 0;
+    for (int64_t r = 0; r < R; r++) {
+        int64_t dr_r = dr[r];
+        double plt_r = plt[r];
+        double best_p = best[pn[r]];
+        int64_t cnt = 0;
+        for (int c = 0; c < n_chunks; c++) {
+            const float *row = d_ptrs[c] + dr_r * o_pads[c];
+            int64_t O = o_lens[c];
+            for (int64_t j = 0; j < O; j++) {
+                double dl = (2.0 * (double)row[j] + plt_r) - best_p;
+                if (dl < window) cnt++;
+            }
+        }
+        row_cnt[r] = cnt;
+        total += cnt;
+    }
+    return total;
+}
+
+int dense_window_cut_scatter_c(int n_chunks,
+                               const float *const *d_ptrs,
+                               const int64_t *o_pads,
+                               const int64_t *o_offs,
+                               const int64_t *o_lens,
+                               const int64_t *dr,
+                               const double *plt,
+                               const int64_t *pn,
+                               int64_t R, double window,
+                               const double *best, const int64_t *row_cnt,
+                               int32_t *out_rr, int32_t *out_oo, float *out_dl) {
+    int64_t *off = (int64_t *)malloc((size_t)(R + 1) * sizeof(int64_t));
+    if (!off) return -1;
+    off[0] = 0;
+    for (int64_t r = 0; r < R; r++) off[r + 1] = off[r] + row_cnt[r];
+    for (int64_t r = 0; r < R; r++) {
+        if (row_cnt[r] == 0) continue;
+        int64_t dr_r = dr[r];
+        double plt_r = plt[r];
+        double best_p = best[pn[r]];
+        int64_t pos = off[r];
+        int32_t r32 = (int32_t)r;
+        for (int c = 0; c < n_chunks; c++) {
+            const float *row = d_ptrs[c] + dr_r * o_pads[c];
+            int64_t O = o_lens[c];
+            int32_t o0 = (int32_t)o_offs[c];
+            for (int64_t j = 0; j < O; j++) {
+                double dl = (2.0 * (double)row[j] + plt_r) - best_p;
+                if (dl < window) {
+                    out_rr[pos] = r32;
+                    out_oo[pos] = o0 + (int32_t)j;
+                    out_dl[pos] = (float)dl;
+                    pos++;
+                }
+            }
+        }
+    }
+    free(off);
+    return 0;
+}
+
 int window_cut_scatter_sort_c(int n_chunks,
                               const int64_t *const *rr_ptrs,
                               const int64_t *const *oo_ptrs,
@@ -679,6 +774,20 @@ def _load_lib():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.window_cut_scatter_sort_c.restype = ctypes.c_int
+        lib.dense_window_cut_count_c.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_double,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.dense_window_cut_count_c.restype = ctypes.c_int64
+        lib.dense_window_cut_scatter_c.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.dense_window_cut_scatter_c.restype = ctypes.c_int
         lib.project_2d_multi_c.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
@@ -861,6 +970,50 @@ def window_cut_fast(rr_list, oo_list, vv_list, plt, pn, N, window):
             n_chunks, rr_ptrs.ctypes.data, oo_ptrs.ctypes.data, vv_ptrs.ctypes.data,
             lens.ctypes.data, plt_c.ctypes.data, pn_c.ctypes.data, R, float(window),
             best.ctypes.data, row_cnt.ctypes.data,
+            out_rr.ctypes.data, out_oo.ctypes.data, out_dl.ctypes.data,
+        )
+        if rc != 0:
+            return None
+    return out_rr, out_oo, out_dl, best
+
+
+def dense_window_cut_fast(chunks, dr, plt, pn, N, window):
+    """OpenMP-parallel bit-exact candidate extraction directly from dense [rows, O_pad] float32 chunks.
+
+    Eliminates numpy [dr, :O] slice copy, np.flatnonzero, np.divmod, and sorting because chunks
+    are traversed in ascending orientation order. Returns (rr, oo, dl, best) or None.
+    """
+    lib = _load_lib()
+    if lib is None or not chunks:
+        return None
+    dr_c = np.ascontiguousarray(dr, dtype=np.int64)
+    plt_c = np.ascontiguousarray(plt, dtype=np.float64)
+    pn_c = np.ascontiguousarray(pn, dtype=np.int64)
+    R = len(dr_c)
+    chunks_sorted = sorted(chunks, key=lambda item: item[1])
+    nc = len(chunks_sorted)
+    d_arrs = [np.ascontiguousarray(d, dtype=np.float32) for d, _, _ in chunks_sorted]
+    d_ptrs = (ctypes.c_void_p * nc)(*[a.ctypes.data for a in d_arrs])
+    o_pads = np.array([a.shape[1] for a in d_arrs], dtype=np.int64)
+    o_offs = np.array([int(o0) for _, o0, _ in chunks_sorted], dtype=np.int64)
+    o_lens = np.array([int(O) for _, _, O in chunks_sorted], dtype=np.int64)
+    best = np.empty(N, dtype=np.float64)
+    row_cnt = np.empty(R, dtype=np.int64)
+    total = int(lib.dense_window_cut_count_c(
+        nc, d_ptrs, o_pads.ctypes.data, o_lens.ctypes.data,
+        dr_c.ctypes.data, plt_c.ctypes.data, pn_c.ctypes.data,
+        R, int(N), float(window), best.ctypes.data, row_cnt.ctypes.data,
+    ))
+    if total < 0:
+        return None
+    out_rr = np.empty(total, dtype=np.int32)
+    out_oo = np.empty(total, dtype=np.int32)
+    out_dl = np.empty(total, dtype=np.float32)
+    if total > 0:
+        rc = lib.dense_window_cut_scatter_c(
+            nc, d_ptrs, o_pads.ctypes.data, o_offs.ctypes.data, o_lens.ctypes.data,
+            dr_c.ctypes.data, plt_c.ctypes.data, pn_c.ctypes.data,
+            R, float(window), best.ctypes.data, row_cnt.ctypes.data,
             out_rr.ctypes.data, out_oo.ctypes.data, out_dl.ctypes.data,
         )
         if rc != 0:
