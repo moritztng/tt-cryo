@@ -7,7 +7,7 @@ description: Install, discover, verify, build, and run zero-NVIDIA cryo-EM workf
 
 Run zero-NVIDIA single-particle cryo-EM workflows on Tenstorrent Blackhole hardware (32-chip Galaxy or 1 to 4 card QuietBox 2) and apply standalone RELION 5 CPU speed patches through the `tt-microscopy` CLI.
 
-Every `tt-microscopy` subcommand supports `--json` for a uniform structured envelope (`ok`, `schema_version`, `command`, `subcommand`, `exit_code`, `data`, `qc_verdict`, `next_actions`, `warnings`, `error`) and `--dry-run` for previewing commands before touching disk or launching jobs. Even argument validation failures and uncaught exceptions emit valid JSON on stdout when `--json` is passed.
+Every `tt-microscopy` subcommand supports `--json` for a uniform structured envelope (`ok`, `schema_version`, `command`, `subcommand`, `exit_code`, `data`, `qc_verdict`, `next_actions`, `warnings`, `error`, `remediation`) and `--dry-run` for previewing commands before touching disk or launching jobs. Even argument validation failures, uncaught exceptions, and Blackhole UMD/tt-metal C++ logs are isolated so stdout always stays valid JSON when `--json` is passed.
 
 ## 1. Discover schema and exit codes
 

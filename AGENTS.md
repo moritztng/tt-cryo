@@ -35,6 +35,7 @@ Every `--json` response (success or failure, including argparse validation error
 - `next_actions`: list of `{"description": "...", "command": "tt-microscopy ..."}` copy-pasteable follow-ups.
 - `warnings`: list of non-fatal warning strings.
 - `error`: actionable error string when `ok` is `false`, else `null`.
+- `remediation`: concrete recovery step when `ok` is `false`, else `null`.
 
 ### 3. Deterministic exit codes
 
