@@ -1837,70 +1837,77 @@ class BlushDenoiser:
                 mask_grid[z : z + bs, y : y + bs, x : x + bs] += mask_blk * weight_block
                 count_grid[z : z + bs, y : y + bs, x : x + bs] += weight_block
         elif active_coords:
-            # Batch blocks in pairs (B=2) when >=2 blocks so one trace amortizes s<=32 latency
-            # and overlaps host prep + overlap-add with async Blackhole trace execution.
-            batch_sz = 2
-            batches: list[list[tuple[int, int, int]]] = []
-            for idx_c in range(0, len(active_coords), batch_sz):
-                batches.append(active_coords[idx_c : idx_c + batch_sz])
+            # Single-threaded host prep/overlap-add avoids OpenMP wake-up overhead on small 64^3 tiles
+            # and keeps device trace dispatch jitter-free even on busy multi-tenant hosts.
+            prev_threads = torch.get_num_threads()
+            if prev_threads > 1:
+                torch.set_num_threads(1)
+            try:
+                batch_sz = 2
+                batches: list[list[tuple[int, int, int]]] = []
+                for idx_c in range(0, len(active_coords), batch_sz):
+                    batches.append(active_coords[idx_c : idx_c + batch_sz])
 
-            def _prep_batch(chunk: list[tuple[int, int, int]]) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
-                if len(chunk) == batch_sz:
-                    g_b = torch.stack(
-                        [vol_norm[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
-                    )
-                    s_b = torch.stack(
-                        [in_std[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
-                    )
-                else:
-                    z, y, x = chunk[0]
-                    g0 = vol_norm[z : z + bs, y : y + bs, x : x + bs]
-                    s0 = in_std[z : z + bs, y : y + bs, x : x + bs]
-                    g_b = torch.stack([g0, g0], dim=0)
-                    s_b = torch.stack([s0, s0], dim=0)
-                return self._model._prepare_block_host(g_b, s_b)
+                def _prep_batch(chunk: list[tuple[int, int, int]]) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
+                    if len(chunk) == batch_sz:
+                        g_b = torch.stack(
+                            [vol_norm[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
+                        )
+                        s_b = torch.stack(
+                            [in_std[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
+                        )
+                    else:
+                        z, y, x = chunk[0]
+                        g0 = vol_norm[z : z + bs, y : y + bs, x : x + bs]
+                        s0 = in_std[z : z + bs, y : y + bs, x : x + bs]
+                        g_b = torch.stack([g0, g0], dim=0)
+                        s_b = torch.stack([s0, s0], dim=0)
+                    return self._model._prepare_block_host(g_b, s_b)
 
-            next_prep = _prep_batch(batches[0])
-            prev_post: tuple[list[tuple[int, int, int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+                next_prep = _prep_batch(batches[0])
+                prev_post: tuple[list[tuple[int, int, int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
-            def _accumulate_raw(
-                p_chunk: list[tuple[int, int, int]],
-                p_raw: torch.Tensor,
-                p_gs: torch.Tensor,
-                p_mean: torch.Tensor,
-                p_std: torch.Tensor,
-            ) -> None:
-                y_host = p_raw.float().reshape(batch_sz, bs, bs, bs, 2)
-                delta = y_host[..., 0]
-                logit = y_host[..., 1]
-                out_blk = (p_gs - delta) * (p_std + 1e-12) + p_mean
-                for k, (pz, py, px) in enumerate(p_chunk):
-                    mask_blk = torch.sigmoid(logit[k])
-                    infer_grid[pz : pz + bs, py : py + bs, px : px + bs].addcmul_(out_blk[k], weight_block)
-                    mask_grid[pz : pz + bs, py : py + bs, px : px + bs].addcmul_(mask_blk, weight_block)
-                    count_grid[pz : pz + bs, py : py + bs, px : px + bs].add_(weight_block)
+                def _accumulate_raw(
+                    p_chunk: list[tuple[int, int, int]],
+                    p_raw: torch.Tensor,
+                    p_gs: torch.Tensor,
+                    p_mean: torch.Tensor,
+                    p_std: torch.Tensor,
+                ) -> None:
+                    y_host = p_raw.float().reshape(batch_sz, bs, bs, bs, 2)
+                    delta = y_host[..., 0]
+                    logit = y_host[..., 1]
+                    out_blk = (p_gs - delta) * (p_std + 1e-12) + p_mean
+                    for k, (pz, py, px) in enumerate(p_chunk):
+                        mask_blk = torch.sigmoid(logit[k])
+                        infer_grid[pz : pz + bs, py : py + bs, px : px + bs].addcmul_(out_blk[k], weight_block)
+                        mask_grid[pz : pz + bs, py : py + bs, px : px + bs].addcmul_(mask_blk, weight_block)
+                        count_grid[pz : pz + bs, py : py + bs, px : px + bs].add_(weight_block)
 
-            t_m0 = time.perf_counter()
-            for idx_b, chunk in enumerate(batches):
-                inp_b, gs_b, mean_b, std_b = next_prep
-                pending = self._model.submit_block_async(inp_b, b=batch_sz)
-                if sample_aiclk and (idx_b % 4 == 0 or idx_b == len(batches) - 1):
-                    try:
-                        aiclk_samples.append(aiclk(self.chip))
-                    except OSError:
-                        pass
-                # While device computes batch idx_b, post-process/overlap-add batch idx_b-1 and prep idx_b+1
+                t_m0 = time.perf_counter()
+                for idx_b, chunk in enumerate(batches):
+                    inp_b, gs_b, mean_b, std_b = next_prep
+                    pending = self._model.submit_block_async(inp_b, b=batch_sz)
+                    if sample_aiclk and (idx_b % 4 == 0 or idx_b == len(batches) - 1):
+                        try:
+                            aiclk_samples.append(aiclk(self.chip))
+                        except OSError:
+                            pass
+                    # While device computes batch idx_b, post-process/overlap-add batch idx_b-1 and prep idx_b+1
+                    if prev_post is not None:
+                        _accumulate_raw(*prev_post)
+                        prev_post = None
+                    if idx_b + 1 < len(batches):
+                        next_prep = _prep_batch(batches[idx_b + 1])
+                    y_raw = self._model.read_block_raw(pending, b=batch_sz)
+                    prev_post = (chunk, y_raw, gs_b, mean_b, std_b)
+                t_model = time.perf_counter() - t_m0
+
                 if prev_post is not None:
                     _accumulate_raw(*prev_post)
-                    prev_post = None
-                if idx_b + 1 < len(batches):
-                    next_prep = _prep_batch(batches[idx_b + 1])
-                y_raw = self._model.read_block_raw(pending, b=batch_sz)
-                prev_post = (chunk, y_raw, gs_b, mean_b, std_b)
-            t_model = time.perf_counter() - t_m0
-
-            if prev_post is not None:
-                _accumulate_raw(*prev_post)
+            finally:
+                if prev_threads > 1:
+                    torch.set_num_threads(prev_threads)
 
         inv_count = torch.where(count_grid >= 1e-1, 1.0 / count_grid.clamp_min(1e-1), 0.0)
         infer_grid.mul_(inv_count).mul_(mask_t).mul_(std + 1e-8).add_(mean)
