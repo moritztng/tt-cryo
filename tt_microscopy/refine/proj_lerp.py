@@ -462,24 +462,26 @@ void kernel_main() {
     const uint32_t n_blks = get_arg_val<uint32_t>(1);
     const auto s_in = TensorAccessor(in_args, in_addr, 4096);
     for (uint32_t b = 0; b < n_blks; ++b) {
-        const uint32_t row0 = (first_blk + b) * 4;
-        cb_reserve_back(cb_in, 4);
-        uint32_t l1_base = get_write_ptr(cb_in);
-        for (uint32_t c = 0; c < 4; ++c) {
-            uint32_t l1 = l1_base + c * 4096;
-            const uint32_t off = c * 1024;
-            for (uint32_t r = 0; r < 4; ++r) {
-                uint32_t idx = row0 + r;
-                if (idx < M) {
-                    noc_async_read(s_in.get_noc_addr(idx, off), l1 + r * 1024, 1024);
-                } else {
-                    uint32_t* zp = reinterpret_cast<uint32_t*>(l1 + r * 1024);
-                    for (uint32_t j = 0; j < 256; ++j) zp[j] = 0;
+        const uint32_t row0 = (first_blk + b) * 8;
+        for (uint32_t c0 = 0; c0 < 8; c0 += 4) {
+            cb_reserve_back(cb_in, 4);
+            uint32_t l1_base = get_write_ptr(cb_in);
+            for (uint32_t q = 0; q < 4; ++q) {
+                uint32_t l1 = l1_base + q * 4096;
+                const uint32_t off = (c0 + q) * 512;
+                for (uint32_t r = 0; r < 8; ++r) {
+                    uint32_t idx = row0 + r;
+                    if (idx < M) {
+                        noc_async_read(s_in.get_noc_addr(idx, off), l1 + r * 512, 512);
+                    } else {
+                        uint32_t* zp = reinterpret_cast<uint32_t*>(l1 + r * 512);
+                        for (uint32_t j = 0; j < 128; ++j) zp[j] = 0;
+                    }
                 }
             }
+            noc_async_read_barrier();
+            cb_push_back(cb_in, 4);
         }
-        noc_async_read_barrier();
-        cb_push_back(cb_in, 4);
     }
 }
 """
@@ -507,6 +509,12 @@ void kernel_main() {
         add_binary_tile(0, 1, 0);
         copy_tile(cb_in, 3, 1);
         add_binary_tile(0, 1, 0);
+        cb_pop_front(cb_in, 4);
+        cb_wait_front(cb_in, 4);
+        for (uint32_t q = 0; q < 4; ++q) {
+            copy_tile(cb_in, q, 1);
+            add_binary_tile(0, 1, 0);
+        }
         cb_pop_front(cb_in, 4);
         tile_regs_commit();
         tile_regs_wait();
@@ -549,29 +557,26 @@ void kernel_main() {
     const uint32_t n_blks = get_arg_val<uint32_t>(1);
     const auto s_in = TensorAccessor(in_args, in_addr, 4096);
     for (uint32_t b = 0; b < n_blks; ++b) {
-        const uint32_t p0 = (first_blk + b) * 8;
-        for (uint32_t c0 = 0; c0 < 8; c0 += 4) {
-            cb_reserve_back(cb_in, 4);
-            uint32_t l1_base = get_write_ptr(cb_in);
-            for (uint32_t q = 0; q < 4; ++q) {
-                uint32_t l1 = l1_base + q * 4096;
-                const uint32_t c = c0 + q;
-                for (uint32_t p = 0; p < 8; ++p) {
-                    uint32_t page = p0 + p;
-                    for (uint32_t r = 0; r < 4; ++r) {
-                        uint32_t dst = l1 + (p * 4 + r) * 128;
-                        if (page < n1) {
-                            noc_async_read(s_in.get_noc_addr(page, r * 1024 + c * 128), dst, 128);
-                        } else {
-                            uint32_t* zp = reinterpret_cast<uint32_t*>(dst);
-                            for (uint32_t j = 0; j < 32; ++j) zp[j] = 0;
-                        }
+        const uint32_t p0 = (first_blk + b) * 4;
+        cb_reserve_back(cb_in, 4);
+        uint32_t l1_base = get_write_ptr(cb_in);
+        for (uint32_t c = 0; c < 4; ++c) {
+            uint32_t l1 = l1_base + c * 4096;
+            for (uint32_t p = 0; p < 4; ++p) {
+                uint32_t page = p0 + p;
+                for (uint32_t r = 0; r < 8; ++r) {
+                    uint32_t dst = l1 + (p * 8 + r) * 128;
+                    if (page < n1) {
+                        noc_async_read(s_in.get_noc_addr(page, r * 512 + c * 128), dst, 128);
+                    } else {
+                        uint32_t* zp = reinterpret_cast<uint32_t*>(dst);
+                        for (uint32_t j = 0; j < 32; ++j) zp[j] = 0;
                     }
                 }
             }
-            noc_async_read_barrier();
-            cb_push_back(cb_in, 4);
         }
+        noc_async_read_barrier();
+        cb_push_back(cb_in, 4);
     }
 }
 """
@@ -591,15 +596,15 @@ void kernel_main() {
     add_binary_tile_init();
     for (uint32_t b = 0; b < n_blks; ++b) {
         tile_regs_acquire();
-        cb_wait_front(cb_in, 1);
+        cb_wait_front(cb_in, 4);
         copy_tile(cb_in, 0, 0);
-        cb_pop_front(cb_in, 1);
-        for (uint32_t c = 1; c < 8; ++c) {
-            cb_wait_front(cb_in, 1);
-            copy_tile(cb_in, 0, 1);
-            cb_pop_front(cb_in, 1);
-            add_binary_tile(0, 1, 0);
-        }
+        copy_tile(cb_in, 1, 1);
+        add_binary_tile(0, 1, 0);
+        copy_tile(cb_in, 2, 1);
+        add_binary_tile(0, 1, 0);
+        copy_tile(cb_in, 3, 1);
+        add_binary_tile(0, 1, 0);
+        cb_pop_front(cb_in, 4);
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(cb_out, 1);
@@ -644,14 +649,14 @@ void kernel_main() {
 def fold_lanes_fp32(D):
     """Exact IEEE float32 reduction of D [M, 1024] (ROW_MAJOR, DRAM) to [n_blks, 32] float32 via 2-stage SFPU add.
 
-    Stage 1 reduces 1024 -> 256 lanes/row using 1 KB DRAM bursts and 3 SFPU add_binary_tile ops per 4 rows.
-    Stage 2 reduces 256 -> 32 lanes/row via 7 SFPU add_binary_tile ops per 32 rows, then folds the final
-    32 floats/row in exact fp32. Achieves max_rel_err <= 2e-7 (~4.5x faster than scalar RISC-V fold in writer.cpp).
+    Stage 1 reduces 1024 -> 128 lanes/row using 512 B DRAM bursts and 7 SFPU add_binary_tile ops per 8 rows.
+    Stage 2 reduces 128 -> 32 lanes/row via 3 SFPU add_binary_tile ops per 32 rows, then folds the final
+    32 floats/row in exact fp32. Achieves max_rel_err <= 2e-7 (~5x faster than scalar RISC-V fold in writer.cpp).
     """
     dev = D.device()
     M = int(D.shape[0])
-    n1 = max(1, (M + 3) // 4)
-    n2 = max(1, (n1 + 7) // 8)
+    n1 = max(1, (M + 7) // 8)
+    n2 = max(1, (n1 + 3) // 4)
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([n2, 32]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )

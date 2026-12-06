@@ -26,7 +26,10 @@ from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast,
                        dense_window_cut_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
 _OZ_CAND_COMPACT = cand_compact
-from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, fold_lanes_fp32, proj_rot
+from . import proj_lerp as _proj_lerp
+from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
+
+fold_lanes_fp32 = getattr(_proj_lerp, "fold_lanes_fp32", None)
 
 KRUN = 480      # oz_fused's longest K run (15 tiles)
 # TT_RELION_K_FIT=1: the product's runs are sized to K. Padded to whole 480-wide runs, a 576-column product (285
@@ -1664,6 +1667,7 @@ class Resident:
                 p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
                 use_fast_fold = (
                     shells is None and OWN_FOLD and FAST_FOLD
+                    and fold_lanes_fp32 is not None and proj_rot is _proj_lerp.proj_rot
                     and len(oi) * NG * T * 4096 <= min(max(self.free // 3, 1 << 28), 1 << 31)
                 )
                 D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
