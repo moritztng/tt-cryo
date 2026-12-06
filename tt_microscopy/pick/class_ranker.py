@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 from tt_microscopy.io.mrc import read_mrc
 from tt_microscopy.io.star import StarBlock, read_star, write_star
+from tt_microscopy.pick._fast_host import batch_s2d_2x2_bf16_fast
 from tt_microscopy.pick._common import (
     BATCH_PAD_MULTIPLE,
     DEFAULT_L1_SMALL_SIZE,
@@ -161,11 +162,22 @@ def fold_conv3x3_s2_p1_poly2x2(weight: torch.Tensor, bias: torch.Tensor) -> tupl
     return wp, bias.clone()
 
 
-def _prep_images_s2d_bf16_wide(imgs: np.ndarray) -> torch.Tensor:
+_CR_PREP_BUFS: dict[int, np.ndarray] = {}
+
+
+def _prep_images_s2d_bf16_wide(imgs: np.ndarray, *, reuse_buf: bool = False) -> torch.Tensor:
     """Convert `(B, 64, 64)` float32 class images to bf16 2x2 space-to-depth `(1, 1, B, 4096)`
-    using 32-bit pixel-pair interleaving with zero PyTorch OpenMP thread-pool overhead."""
+    using compiled C/OpenMP RNE packing with pure-NumPy fallback."""
     b = int(imgs.shape[0])
-    u16 = float32_to_bf16_torch(imgs).view(torch.uint16).numpy()
+    imgs_c = np.ascontiguousarray(imgs, dtype=np.float32)
+    out_u16 = _CR_PREP_BUFS.get(b) if reuse_buf else None
+    if out_u16 is None:
+        out_u16 = np.empty((b, IMG_SIZE // 2, IMG_SIZE // 2, 4), dtype=np.uint16)
+        if reuse_buf:
+            _CR_PREP_BUFS[b] = out_u16
+    if batch_s2d_2x2_bf16_fast(imgs_c, out_u16):
+        return torch.from_numpy(out_u16.reshape(1, 1, b, IMG_SIZE * IMG_SIZE)).view(torch.bfloat16)
+    u16 = float32_to_bf16_torch(imgs_c).view(torch.uint16).numpy()
     u32_p = u16.view(np.uint32).reshape(b, IMG_SIZE // 2, 2, IMG_SIZE // 2)
     out = np.empty((b, IMG_SIZE // 2, IMG_SIZE // 2, 2), dtype=np.uint32)
     out[..., 0] = u32_p[:, :, 0, :]
@@ -290,7 +302,8 @@ class TTNNClassRanker:
                 act_block_h_override=abh_poly,
             ),
         ]
-        for idx, stride, act in self._CONV_SPEC[3:]:
+        for spec_i, (idx, stride, act) in enumerate(self._CONV_SPEC[3:]):
+            is_last = spec_i == len(self._CONV_SPEC[3:]) - 1
             convs.append(
                 TTNNConv2dOp.from_torch(
                     sd[f"cnn_layers.{idx}.weight"],
@@ -298,6 +311,7 @@ class TTNNClassRanker:
                     stride=stride,
                     padding=1,
                     activation=act,
+                    output_layout="row_major" if is_last else None,
                     weights_dtype="bfloat8_b",
                     l1_full=True,
                     shard_layout="height",
@@ -385,7 +399,7 @@ class TTNNClassRanker:
         feats_pad, _ = pad_batch_array(feats, BATCH_PAD_MULTIPLE)
         b_pad = int(imgs_pad.shape[0])
 
-        t_img_in = _prep_images_s2d_bf16_wide(imgs_pad)
+        t_img_in = _prep_images_s2d_bf16_wide(imgs_pad, reuse_buf=True)
         t_feat = float32_to_bf16_torch(feats_pad)
 
         if self._trace_enabled:
