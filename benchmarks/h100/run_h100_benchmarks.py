@@ -37,20 +37,20 @@ from typing import Any
 import numpy as np
 import torch
 
-from tt_microscopy.io.mrc import read_mrc, write_mrc
-from tt_microscopy.pick._common import compute_pcc
-from tt_microscopy.pick.class_ranker import load_torch_class_ranker
-from tt_microscopy.pick.denoise import (
+from tt_cryo.io.mrc import read_mrc, write_mrc
+from tt_cryo.pick._common import compute_pcc
+from tt_cryo.pick.class_ranker import load_torch_class_ranker
+from tt_cryo.pick.denoise import (
     compute_psnr_ssim,
     denoise_micrograph,
     load_torch_denoiser,
 )
-from tt_microscopy.pick.topaz import (
+from tt_cryo.pick.topaz import (
     downsample_micrograph,
     load_torch_topaz,
     normalize_micrograph,
 )
-from tt_microscopy.refine.blush import (
+from tt_cryo.refine.blush import (
     BLUSH_VOXEL_SIZE,
     BlushDenoiser,
     compute_fsc,
@@ -1295,13 +1295,28 @@ def bench_motioncor3(
     # Real public Falcon 4 EER movies (EMPIAR-10424) + native CUDA parity reference capture
     if eer_dir is not None and eer_dir.is_dir():
         movies = sorted((eer_dir / "Movies").glob("*.eer"))
-        gain_path = eer_dir / "gainImage_8k_defMasked.mrc"
+        gain_8k_path = eer_dir / "gainImage_8k_defMasked.mrc"
         if movies:
             ref_root = mc3_ref_dir if mc3_ref_dir is not None else (work_dir / "motioncor3_cuda_ref")
             ref_logs = ref_root / "logs"
             ref_mrcs = ref_root / "mrc"
             ref_logs.mkdir(parents=True, exist_ok=True)
             ref_mrcs.mkdir(parents=True, exist_ok=True)
+
+            # MotionCor3 mCheckGain() requires Gain dimensions to match EerSampling=1 (4096x4096).
+            # Downsample 8192x8192 super-res gain via 2x2 block mean with zero-mask propagation.
+            gain_path = gain_8k_path
+            if gain_8k_path.is_file():
+                g8, _ = read_mrc(gain_8k_path)
+                if g8.ndim == 3:
+                    g8 = g8[0]
+                if g8.shape == (8192, 8192):
+                    blocks = g8.astype(np.float32).reshape(4096, 2, 4096, 2)
+                    zero_mask = (blocks <= 0.0).any(axis=(1, 3))
+                    g4 = blocks.mean(axis=(1, 3), dtype=np.float32)
+                    g4[zero_mask] = 0.0
+                    gain_path = ref_root / "gainImage_4k_defMasked.mrc"
+                    write_mrc(gain_path, g4, voxel_size=0.457)
 
             # EMPIAR-10424: 434 raw EER frames, 40.0 e-/A^2 total dose, group by 11 -> 39 integrated frames (429 raw)
             fmint_path = ref_root / "fmint.txt"
@@ -1380,10 +1395,15 @@ def bench_motioncor3(
                             break
                         times_all.append(dt)
 
-                        # Parse full global trajectory log
+                        # Parse full global trajectory log (-Full.log for 1x1, -Patch-Full.log for 5x5)
                         full_logs = sorted(mode_log_dir.glob(f"*{stem}*Full.log"))
                         global_log = next((f for f in full_logs if "Patch" not in f.name), None)
+                        if global_log is None:
+                            global_log = next((f for f in full_logs if "Patch-Full" in f.name), None)
                         global_shifts = _parse_mc3_full_log(global_log) if global_log else []
+                        if not out_mrc.is_file() or len(global_shifts) < 30:
+                            err = f"movie={mpath.name} missing outputs (mrc={out_mrc.is_file()}, shifts={len(global_shifts)})"
+                            break
                         per_movie.append({
                             "movie": mpath.name,
                             "stem": stem,
@@ -1444,8 +1464,8 @@ def bench_polish_ctf_cpu() -> dict[str, Any]:
         "cpu_cores": os.cpu_count(),
     }
     try:
-        from tt_microscopy.polish.bayesian import PolishConfig, polish_particles_from_arrays
-        from tt_microscopy.polish.ctf_refine import CtfRefineConfig, refine_ctf_from_arrays
+        from tt_cryo.polish.bayesian import PolishConfig, polish_particles_from_arrays
+        from tt_cryo.polish.ctf_refine import CtfRefineConfig, refine_ctf_from_arrays
 
         rng = np.random.default_rng(7)
         # Polish box=128, 40 frames, 64 particles on CPU (fast <10s reference)

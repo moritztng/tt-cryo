@@ -34,7 +34,7 @@ st "installing tt-cryo"
 pip install -q --no-build-isolation --no-deps -e "$W/repo" >> "$LOG" 2>&1 || \
   pip install -q --no-deps -e "$W/repo" >> "$LOG" 2>&1 || { st "FAIL pip install"; touch FAILED; exit 1; }
 python3 -c "import scipy" 2>/dev/null || pip install -q scipy >> "$LOG" 2>&1 || true
-python3 -c "import torch, tt_microscopy; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0))" >> "$LOG" 2>&1 || { st "FAIL python import"; touch FAILED; exit 1; }
+python3 -c "import torch, tt_cryo; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0))" >> "$LOG" 2>&1 || { st "FAIL python import"; touch FAILED; exit 1; }
 
 # 4. Build pinned RELION 5.0.x CUDA (sm_90 for H100 Hopper, fair CPU patches, refine + refine_mpi only)
 st "cloning and building RELION 5.0 CUDA (sm_90, refine + refine_mpi)"
