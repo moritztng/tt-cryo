@@ -227,6 +227,41 @@ void batch_s2d_2x2_bf16_c(
         }
     }
 }
+
+void topaz_prep_zero_padded_s2d_bf16_c(
+    const float *src,
+    int src_h,
+    int src_w,
+    int y_off,
+    int x_off,
+    int hs,
+    int ws,
+    uint16_t *out_u16
+) {
+    int nt = pick_num_threads(8);
+    #pragma omp parallel for num_threads(nt) schedule(static) if(hs >= 64)
+    for (int ry = 0; ry < hs; ++ry) {
+        int sy0 = y_off + 2 * ry;
+        int sy1 = sy0 + 1;
+        int v0 = (sy0 >= 0 && sy0 < src_h);
+        int v1 = (sy1 >= 0 && sy1 < src_h);
+        const float *row0 = v0 ? (src + (int64_t)sy0 * src_w) : NULL;
+        const float *row1 = v1 ? (src + (int64_t)sy1 * src_w) : NULL;
+        uint16_t *dst = out_u16 + (int64_t)ry * ws * 4;
+        for (int rx = 0; rx < ws; ++rx) {
+            int sx0 = x_off + 2 * rx;
+            int sx1 = sx0 + 1;
+            float p00 = (v0 && sx0 >= 0 && sx0 < src_w) ? row0[sx0] : 0.0f;
+            float p01 = (v0 && sx1 >= 0 && sx1 < src_w) ? row0[sx1] : 0.0f;
+            float p10 = (v1 && sx0 >= 0 && sx0 < src_w) ? row1[sx0] : 0.0f;
+            float p11 = (v1 && sx1 >= 0 && sx1 < src_w) ? row1[sx1] : 0.0f;
+            dst[4 * rx + 0] = f32_to_bf16_rne(p00);
+            dst[4 * rx + 1] = f32_to_bf16_rne(p01);
+            dst[4 * rx + 2] = f32_to_bf16_rne(p10);
+            dst[4 * rx + 3] = f32_to_bf16_rne(p11);
+        }
+    }
+}
 """
 
 _LIB: Any = None
@@ -295,6 +330,12 @@ def _load_lib() -> Any:
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.batch_s2d_2x2_bf16_c.restype = None
+        lib.topaz_prep_zero_padded_s2d_bf16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.topaz_prep_zero_padded_s2d_bf16_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -326,6 +367,10 @@ def denoise_prep_tile_s2d_bf16_fast(
 ) -> bool:
     lib = _load_lib()
     if lib is None or src_img.dtype != np.float32 or not src_img.flags["C_CONTIGUOUS"]:
+        return False
+    if iy_map is not None and (iy_map.dtype != np.int64 or not iy_map.flags["C_CONTIGUOUS"]):
+        return False
+    if ix_map is not None and (ix_map.dtype != np.int64 or not ix_map.flags["C_CONTIGUOUS"]):
         return False
     iy_ptr = iy_map.ctypes.data if iy_map is not None else 0
     ix_ptr = ix_map.ctypes.data if ix_map is not None else 0
@@ -390,4 +435,28 @@ def batch_s2d_2x2_bf16_fast(src: np.ndarray, out_u16: np.ndarray) -> bool:
     if (h & 1) or (w & 1):
         return False
     lib.batch_s2d_2x2_bf16_c(src.ctypes.data, int(b), int(h), int(w), out_u16.ctypes.data)
+    return True
+
+
+def topaz_prep_zero_padded_s2d_bf16_fast(
+    src: np.ndarray,
+    y_off: int,
+    x_off: int,
+    hs: int,
+    ws: int,
+    out_u16: np.ndarray,
+) -> bool:
+    lib = _load_lib()
+    if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"]:
+        return False
+    lib.topaz_prep_zero_padded_s2d_bf16_c(
+        src.ctypes.data,
+        int(src.shape[0]),
+        int(src.shape[1]),
+        int(y_off),
+        int(x_off),
+        int(hs),
+        int(ws),
+        out_u16.ctypes.data,
+    )
     return True

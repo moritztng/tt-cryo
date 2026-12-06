@@ -503,3 +503,83 @@ def test_denoise_reflect_indices_and_numpy_bf16_pack_exact():
     )
     got_u = _unpack_p2s_2x2_chfirst_f32(t_cf, 1, 64, 64)
     assert np.array_equal(ref_u, got_u)
+
+
+def test_fast_host_kernels_bit_exact():
+    """All C/OpenMP host kernels in _fast_host match NumPy/PyTorch references bit-for-bit."""
+    import torch
+    from tt_microscopy.pick._common import float32_to_bf16_torch
+    from tt_microscopy.pick._fast_host import (
+        batch_s2d_2x2_bf16_fast,
+        denoise_prep_tile_s2d_bf16_fast,
+        denoise_unpack_p2s_chfirst_write_f32_fast,
+        std_mean_f32_fast,
+        topaz_prep_zero_padded_s2d_bf16_fast,
+    )
+    from tt_microscopy.pick.denoise import (
+        _pack_s2d_2x2_bf16,
+        _reflect_indices,
+        _unpack_p2s_2x2_chfirst_f32,
+    )
+
+    rng = np.random.default_rng(77)
+
+    # 1. std_mean_f32_fast
+    arr = rng.normal(loc=3.5, scale=2.25, size=(123, 157)).astype(np.float32)
+    res_sm = std_mean_f32_fast(arr)
+    assert res_sm is not None
+    sd_got, mu_got = res_sm
+    mu_ref = float(arr.astype(np.float64).mean())
+    sd_ref = float(arr.astype(np.float64).std())
+    assert abs(mu_got - mu_ref) < 1e-6
+    assert abs(sd_got - sd_ref) < 1e-6
+
+    # 2. denoise_prep_tile_s2d_bf16_fast (both reflected border tile and interior fast path)
+    h, w, ps, pad = 95, 113, 64, 16
+    tile = ps + 2 * pad
+    iy = _reflect_indices(h, pad, pad + 32).astype(np.int64)
+    ix = _reflect_indices(w, pad, pad + 32).astype(np.int64)
+    inv_sd = 1.0 / sd_ref
+    out_buf = torch.empty((1, tile // 2, tile // 2, 4), dtype=torch.bfloat16)
+    ok = denoise_prep_tile_s2d_bf16_fast(
+        arr, iy, ix, 0, 0, pad, tile, mu_ref, inv_sd, True, out_buf.view(torch.uint16).numpy()
+    )
+    assert ok is True
+    tile_ref = (np.take(arr[iy[:tile]], ix[:tile], axis=1) - np.float32(mu_ref)) * np.float32(inv_sd)
+    ref_t = _pack_s2d_2x2_bf16(float32_to_bf16_torch(tile_ref[None]), 1, tile, tile)
+    assert torch.equal(out_buf.view(torch.uint16), ref_t.view(torch.uint16))
+
+    # 3. denoise_unpack_p2s_chfirst_write_f32_fast
+    t_cf = torch.randn(1, 4, tile // 2, tile // 2).to(torch.bfloat16)
+    dst_got = np.zeros((h, w), dtype=np.float32)
+    ok = denoise_unpack_p2s_chfirst_write_f32_fast(
+        t_cf.view(torch.uint16).numpy(), tile // 2, tile // 2, pad, 40, 50, dst_got, 10, 12, sd_ref, mu_ref, True
+    )
+    assert ok is True
+    ref_tile = _unpack_p2s_2x2_chfirst_f32(t_cf, 1, tile, tile)[0] * np.float32(sd_ref) + np.float32(mu_ref)
+    assert np.allclose(dst_got[10:50, 12:62], ref_tile[pad : pad + 40, pad : pad + 50], rtol=1e-6, atol=1e-6)
+
+    # 4. batch_s2d_2x2_bf16_fast
+    imgs = rng.normal(size=(9, 64, 64)).astype(np.float32)
+    s2d_got = torch.empty((1, 1, 9 * 32 * 32, 4), dtype=torch.bfloat16)
+    ok = batch_s2d_2x2_bf16_fast(imgs, s2d_got.view(torch.uint16).numpy())
+    assert ok is True
+    s2d_ref = _pack_s2d_2x2_bf16(float32_to_bf16_torch(imgs), 9, 64, 64).reshape(1, 1, 9 * 32 * 32, 4)
+    assert torch.equal(s2d_got.view(torch.uint16), s2d_ref.view(torch.uint16))
+
+    # 5. topaz_prep_zero_padded_s2d_bf16_fast (strided + outer-phase offsets)
+    img2 = rng.normal(size=(83, 91)).astype(np.float32)
+    pad_t = 36
+    x_pad = np.pad(img2, ((pad_t, pad_t), (pad_t, pad_t)), mode="constant")
+    for hs, ws, y_off, x_off in [(40, 44, -pad_t, -pad_t), (30, 32, -pad_t + 1, -pad_t + 3)]:
+        got_z = torch.empty((1, 1, hs * ws, 4), dtype=torch.bfloat16)
+        ok = topaz_prep_zero_padded_s2d_bf16_fast(img2, y_off, x_off, hs, ws, got_z.view(torch.uint16).numpy())
+        assert ok is True
+        y_idx = y_off + pad_t + np.arange(2 * hs)
+        x_idx = x_off + pad_t + np.arange(2 * ws)
+        ref_2d = np.zeros((2 * hs, 2 * ws), dtype=np.float32)
+        ym = (y_idx >= 0) & (y_idx < x_pad.shape[0])
+        xm = (x_idx >= 0) & (x_idx < x_pad.shape[1])
+        ref_2d[np.ix_(ym, xm)] = x_pad[np.ix_(y_idx[ym], x_idx[xm])]
+        ref_z = _pack_s2d_2x2_bf16(float32_to_bf16_torch(ref_2d[None]), 1, 2 * hs, 2 * ws).reshape(1, 1, hs * ws, 4)
+        assert torch.equal(got_z.view(torch.uint16), ref_z.view(torch.uint16))

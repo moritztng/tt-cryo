@@ -436,7 +436,7 @@ class TTNNTopazDenoiser:
                 stride=1,
                 padding=1,
                 weights_dtype="bfloat8_b",
-                dram_slice_pixels=140_000 if (is_dec2 or is_dec3) else 0,
+                dram_slice_pixels=185_000 if is_dec2 else (140_000 if is_dec3 else 0),
                 dram_min_slices=0 if (is_dec2 or is_dec3) else -1,
                 act_block_h_override=32 if is_dec2 else 0,
             )
@@ -464,8 +464,8 @@ class TTNNTopazDenoiser:
                 output_layout=None if dec2_poly_fused else "row_major",
                 weights_dtype="bfloat8_b",
                 output_dtype="bfloat16",
-                dram_slice_pixels=140_000 if dec2_poly_fused else (70_000 if is_dec2 else 0),
-                act_block_h_override=32 if dec2_poly_fused else 0,
+                dram_slice_pixels=185_000 if dec2_poly_fused else (70_000 if is_dec2 else 0),
+                act_block_h_override=64 if dec2_poly_fused else 0,
             )
             self.dec_blocks.append((c0_up, c0_sk, c1))
 
@@ -518,7 +518,7 @@ class TTNNTopazDenoiser:
                     activation="leaky_relu",
                     weights_dtype="bfloat8_b",
                     output_dtype="bfloat16",
-                    dram_slice_pixels=96_000,
+                    dram_slice_pixels=140_000,
                     act_block_h_override=64,
                 )
                 self.dec1_0_b = TTNNConv2dOp.from_torch(
@@ -529,7 +529,7 @@ class TTNNTopazDenoiser:
                     activation="leaky_relu",
                     weights_dtype="bfloat8_b",
                     output_dtype="bfloat16",
-                    dram_slice_pixels=96_000,
+                    dram_slice_pixels=140_000,
                     act_block_h_override=64,
                 )
             else:
@@ -558,7 +558,7 @@ class TTNNTopazDenoiser:
                 weights_dtype="bfloat8_b",
                 output_dtype="bfloat16",
                 dram_slice_pixels=140_000 if self._dec1_fused_cat else 48_000,
-                act_block_h_override=32 if self._dec1_fused_cat else 0,
+                act_block_h_override=64 if self._dec1_fused_cat else 0,
             )
             self.dec1_1_b = TTNNConv2dOp.from_torch(
                 w_d11_f[:, half_c:].contiguous(),
@@ -568,7 +568,7 @@ class TTNNTopazDenoiser:
                 weights_dtype="bfloat8_b",
                 output_dtype="bfloat16",
                 dram_slice_pixels=140_000 if self._dec1_fused_cat else 48_000,
-                act_block_h_override=32 if self._dec1_fused_cat else 0,
+                act_block_h_override=64 if self._dec1_fused_cat else 0,
             )
             self.dec1_2 = TTNNConv2dOp.from_torch(
                 w_d12_f,

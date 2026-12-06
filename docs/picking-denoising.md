@@ -54,11 +54,11 @@ Measured on a single Blackhole p300c card with live AICLK sampled during inferen
 
 | Model | Mode / Input | Parity vs PyTorch fp32 | 1x Blackhole | 1x A100 (Stock / Best Fair) | CPU baseline | Active AICLK (MHz) |
 |---|---|---|---|---|---|---|
-| Topaz `resnet8_u64` | Strided (`scale=4`, `960x928`) | PCC 0.999913, F1 0.9878, IoU 0.9758 | **149.90 mic/s** (`B=8`, `B=1`: 131.74) | 70.0 / 312.4 mic/s (`fp16 B=8`) | 1.74 mic/s | 1325 to 1350 (med 1350) |
-| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`, `480x464`) | PCC 0.999927, F1 0.9957, IoU 0.9915 | **57.93 mic/s** (17.26 ms) | 22.9 / 132.4 mic/s (`bf16 B=8`) | 0.59 mic/s | 1318 to 1350 (med 1350) |
-| Topaz-Denoise `unet` | `3838x3710` full (`1280+96` tiled) | PCC 0.999980, PSNR 62.80 dB, SSIM 0.999962 | **0.460 s** (2.173 mic/s; 0.430 s isolated) | 1.864 s (tiled) / 0.373 s (full `fp16`) | 48.45 s (est) | 1325 to 1350 (med 1350) |
-| Topaz-Denoise `unet-small` | `3838x3710` full (`1280+96` tiled) | PCC 0.999978, PSNR 62.57 dB, SSIM 0.999971 | **0.444 s** (2.251 mic/s; 0.420 s isolated) | 1.814 s (tiled) / 0.359 s (full `fp16`) | 49.56 s (est) | 1325 to 1350 (med 1350) |
-| RELION `ClassRanker v1.0` | `B=64` / `B=128` / `B=256` (36 active classes parity) | PCC 0.999655, 100% selection match at 0.5 & 0.15 | **45,408 / 59,241 / 61,950 cls/s** | 52,133 / 67,955 (`B=64`), 139,125 (`B=256`) | 3,506.5 cls/s | 1325 to 1350 (med 1350) |
+| Topaz `resnet8_u64` | Strided (`scale=4`, `960x928`) | PCC 0.999902, F1 0.9897, IoU 0.9797 | **218.83 mic/s** (`B=8`, `B=1`: 216.94) | 70.0 / 312.4 mic/s (`fp16 B=8`) | 2.21 mic/s | 1293 to 1350 (med 1350) |
+| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`, `480x464`) | PCC 0.999921, F1 0.9957, IoU 0.9915 | **72.59 mic/s** (13.78 ms) | 22.9 / 132.4 mic/s (`bf16 B=8`) | 0.77 mic/s | 1350 to 1350 (med 1350) |
+| Topaz-Denoise `unet` | `3838x3710` full (`1280+96` tiled) | PCC 0.999978, PSNR 62.45 dB, SSIM 0.999957 | **0.403 s** (2.482 mic/s; 0.390 s isolated) | 1.864 s (tiled) / 0.373 s (full `fp16`) | 40.31 s (est) | 1350 to 1350 (med 1350) |
+| Topaz-Denoise `unet-small` | `3838x3710` full (`1280+96` tiled) | PCC 0.999978, PSNR 62.27 dB, SSIM 0.999970 | **0.379 s** (2.641 mic/s; 0.375 s isolated) | 1.814 s (tiled) / 0.359 s (full `fp16`) | 40.59 s (est) | 1331 to 1350 (med 1350) |
+| RELION `ClassRanker v1.0` | `B=64` / `B=128` / `B=256` (36 active classes parity) | PCC 0.999655, 100% selection match at 0.5 & 0.15 | **51,955 / 69,864 / 80,946 cls/s** (53,260 / 73,999 / 87,786 isolated) | 52,133 / 67,955 (`B=64`), 139,125 (`B=256`) | 3,231.4 cls/s | 1350 to 1350 (med 1350) |
 
 ## Commercial license notes
 
