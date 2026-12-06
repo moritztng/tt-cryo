@@ -12,9 +12,38 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
+
+_JSON_STREAM: Any = None
+
+
+def redirect_c_stdout_to_stderr_for_json() -> None:
+    """Route OS fd 1 (C/C++ stdout, including UMD/tt-metal logs) to stderr for --json mode.
+
+    Leaves sys.stdout untouched when stdout is already captured in-memory
+    (such as pytest capsys or io.StringIO). Keeps fd 1 redirected through
+    process exit so C++ static destructors at atexit cannot corrupt JSON stdout.
+    """
+    global _JSON_STREAM
+    if _JSON_STREAM is not None:
+        return
+    if sys.stdout is not sys.__stdout__:
+        return
+    try:
+        stdout_fd = sys.stdout.fileno()
+        stderr_fd = sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        return
+    if stdout_fd != 1:
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved_fd = os.dup(stdout_fd)
+    os.dup2(stderr_fd, stdout_fd)
+    _JSON_STREAM = os.fdopen(saved_fd, "w", encoding="utf-8", buffering=1)
 
 from tt_microscopy import __version__
 
@@ -66,6 +95,7 @@ ENVELOPE_SCHEMA: dict[str, str] = {
     "next_actions": "list[object]: copy-pasteable [{description: str, command: str}] follow-up steps.",
     "warnings": "list[string]: non-fatal warnings collected during execution.",
     "error": "string or null: actionable error message when ok is false, else null.",
+    "remediation": "string or null: concrete recovery step when ok is false, else null.",
 }
 
 # Stage I/O and hardware contracts (includes forward-compatible hooks for polish and ctf-refine)
@@ -750,11 +780,13 @@ def build_next_actions(
                 }
             )
     elif command == "denoise":
-        out_dir = payload.get("out") or getattr(args, "out", "Denoise/job003")
+        out_dir = payload.get("out") or payload.get("out_dir") or getattr(args, "out", "Denoise/job003")
+        chip = payload.get("chip", getattr(args, "chip", 0))
+        chip_arg = 0 if chip is None else chip
         actions.append(
             {
                 "description": "Pick particles from denoised micrographs with Topaz",
-                "command": f"tt-microscopy pick --micrographs {out_dir} --out Pick/job004 --chip 0 --dry-run --json",
+                "command": f"tt-microscopy pick --micrographs {out_dir} --out Pick/job004 --chip {chip_arg} --dry-run --json",
             }
         )
     elif command == "pick":
@@ -901,6 +933,21 @@ def build_envelope(
     )
     warn_list = warnings if warnings is not None else collect_warnings(data_copy, verdict)
 
+    remediation: str | None = None
+    if exit_code != EXIT_OK:
+        if data_copy.get("remediation"):
+            remediation = str(data_copy["remediation"])
+        elif data_copy.get("fix"):
+            remediation = str(data_copy["fix"])
+        elif actions:
+            first_act = actions[0]
+            desc = first_act.get("description", "")
+            cmd_s = first_act.get("command", "")
+            remediation = f"{desc}: {cmd_s}" if (desc and cmd_s) else (cmd_s or desc)
+        else:
+            schema_cmd = f"tt-microscopy schema {command} --json" if command != "cli" else "tt-microscopy schema --json"
+            remediation = f"Inspect valid flags and contracts with `{schema_cmd}`."
+
     # Preserve subprocess argv list in top-level "command" when payload already defines it as list
     top_command: Any = data_copy["command"] if isinstance(data_copy.get("command"), list) else command
 
@@ -915,6 +962,7 @@ def build_envelope(
         "next_actions": actions,
         "warnings": warn_list,
         "error": err_str,
+        "remediation": remediation,
     }
 
     # Merge backward-compatible top-level payload keys without clobbering AX metadata
@@ -929,6 +977,7 @@ def build_envelope(
         "next_actions",
         "warnings",
         "error",
+        "remediation",
     }
     for key, value in data_copy.items():
         if key not in reserved:
@@ -950,7 +999,9 @@ def emit_output(
     """Emit either the AX JSON envelope to stdout or human-readable lines."""
     envelope = build_envelope(command, payload, exit_code=exit_code, error=error, args=args)
     if as_json:
-        print(json.dumps(envelope, indent=2, sort_keys=False))
+        stream = _JSON_STREAM if (_JSON_STREAM is not None and sys.stdout is sys.__stdout__) else sys.stdout
+        stream.write(json.dumps(envelope, indent=2, sort_keys=False) + "\n")
+        stream.flush()
     else:
         for line in text_lines:
             print(line)
