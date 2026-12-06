@@ -50,14 +50,24 @@ void local_std_3d_c(
     const size_t hw = (size_t)h * (size_t)w;
     const size_t n = (size_t)d * hw;
 
-    /* Scratch buffers: t1 holds W+H blurred vol, t2 holds W+H blurred vol^2 */
-    float *t1 = (float *)malloc(n * sizeof(float));
-    float *t2 = (float *)malloc(n * sizeof(float));
-    if (!t1 || !t2) {
-        free(t1);
-        free(t2);
-        return;
+    /* Reuse static scratch buffers across calls to avoid Linux mmap/munmap page-fault overhead */
+    static float *s_t1 = NULL;
+    static float *s_t2 = NULL;
+    static size_t s_cap = 0;
+    if (n > s_cap) {
+        float *nt1 = (float *)realloc(s_t1, n * sizeof(float));
+        float *nt2 = (float *)realloc(s_t2, n * sizeof(float));
+        if (!nt1 || !nt2) {
+            if (nt1) s_t1 = nt1;
+            if (nt2) s_t2 = nt2;
+            return;
+        }
+        s_t1 = nt1;
+        s_t2 = nt2;
+        s_cap = n;
     }
+    float *t1 = s_t1;
+    float *t2 = s_t2;
 
     /* Pass 1 & 2 fused per Z-slice: blur W into thread-local slice, then blur H into t1/t2 */
     #pragma omp parallel
@@ -92,17 +102,21 @@ void local_std_3d_c(
                     r1[x] = a1;
                     r2[x] = a2;
                 }
-                /* Interior (vectorizable) */
-                for (; x < x_mid_end; x++) {
-                    float a1 = 0.0f, a2 = 0.0f;
+                /* Interior (SIMD-vectorized across x: outer j, inner x) */
+                if (x < x_mid_end) {
+                    int x_start = x;
+                    memset(r1 + x_start, 0, (size_t)(x_mid_end - x_start) * sizeof(float));
+                    memset(r2 + x_start, 0, (size_t)(x_mid_end - x_start) * sizeof(float));
                     for (int j = -rad; j <= rad; j++) {
                         float kv = k[j + rad];
-                        float vv = vrow[x + j];
-                        a1 += kv * vv;
-                        a2 += kv * vv * vv;
+                        const float *vshift = vrow + j;
+                        for (int xi = x_start; xi < x_mid_end; xi++) {
+                            float vv = vshift[xi];
+                            r1[xi] += kv * vv;
+                            r2[xi] += kv * (vv * vv);
+                        }
                     }
-                    r1[x] = a1;
-                    r2[x] = a2;
+                    x = x_mid_end;
                 }
                 /* Right boundary */
                 for (; x < w; x++) {
@@ -185,9 +199,6 @@ void local_std_3d_c(
         free(row1);
         free(row2);
     }
-
-    free(t1);
-    free(t2);
 
     double mean_std = total_sum / (double)n;
     if (mean_std > 0.0) {

@@ -1117,8 +1117,23 @@ class FFT2DFP32:
         ttnn.deallocate(yi)
         return yr
 
-    def irfft2_device_batched(self, sr: Any, si: Any, b: int, h: int, w: int) -> Any:
-        """Batched Hermitian-to-real 2D IFFT on device-resident ``(B, H, W_pad)``."""
+    def irfft2_device_batched(
+        self,
+        sr: Any,
+        si: Any,
+        b: int,
+        h: int,
+        w: int,
+        *,
+        corner_rows: int | None = None,
+    ) -> Any:
+        """Batched Hermitian-to-real 2D IFFT on device-resident ``(B, H, W_pad)``.
+
+        When ``corner_rows`` is set (with ``2 * corner_rows < h``), slices the
+        top and bottom ``corner_rows`` rows *before* the independent W-axis
+        1D IFFT, reducing Pass-2 compute/memory by ``h / (2 * corner_rows)``
+        with bit-exact results for cross-correlation peak search.
+        """
         ttnn = self._ttnn
         w_pad = int(sr.shape[-1])
         hw_tt = self._get_hermitian_weights(w, w_pad)
@@ -1138,6 +1153,22 @@ class FFT2DFP32:
         ttnn.deallocate(r0t)
         ttnn.deallocate(i0t)
 
+        h_out = h
+        if corner_rows is not None and 0 < 2 * corner_rows < h:
+            rt = ttnn.slice(r0, [0, 0, 0], [b, corner_rows, w_pad])
+            rb = ttnn.slice(r0, [0, h - corner_rows, 0], [b, h, w_pad])
+            ttnn.deallocate(r0)
+            r0 = ttnn.concat([rt, rb], dim=1)
+            ttnn.deallocate(rt)
+            ttnn.deallocate(rb)
+            it = ttnn.slice(i0, [0, 0, 0], [b, corner_rows, w_pad])
+            ib = ttnn.slice(i0, [0, h - corner_rows, 0], [b, h, w_pad])
+            ttnn.deallocate(i0)
+            i0 = ttnn.concat([it, ib], dim=1)
+            ttnn.deallocate(it)
+            ttnn.deallocate(ib)
+            h_out = 2 * corner_rows
+
         # Zero-pad W_pad -> W and run 1D IFFT along W
         if w_pad < w:
             r0p = ttnn.pad(r0, [(0, 0), (0, 0), (0, w - w_pad)], 0.0)
@@ -1147,16 +1178,16 @@ class FFT2DFP32:
         else:
             r0p, i0p = r0, i0
         yr_2d, yi_2d = self._fft1d_tt(
-            ttnn.reshape(r0p, (b * h, w)),
-            ttnn.reshape(i0p, (b * h, w)),
-            b * h,
+            ttnn.reshape(r0p, (b * h_out, w)),
+            ttnn.reshape(i0p, (b * h_out, w)),
+            b * h_out,
             w,
             inverse=True,
         )
         ttnn.deallocate(r0p)
         ttnn.deallocate(i0p)
         ttnn.deallocate(yi_2d)
-        return ttnn.reshape(yr_2d, (b, h, w))
+        return ttnn.reshape(yr_2d, (b, h_out, w))
 
     def fft2(self, x: np.ndarray) -> np.ndarray:
         """Forward 2D complex FFT of shape ``(H, W)`` or ``(B, H, W)`` -> ``complex64``."""
