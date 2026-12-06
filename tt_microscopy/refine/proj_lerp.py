@@ -373,9 +373,9 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
                                    config=ttnn.ReaderConfigDescriptor())
     if fold == 4:
-        from .proj_rot_fused import get_fused_fold_sources
-        c_src, w_src = get_fused_fold_sources(ROT_DIR)
-        w_stype = c_stype = ttnn.KernelDescriptor.SourceType.SOURCE_CODE
+        from .proj_rot_fused import get_fused_fold_paths
+        c_src, w_src = get_fused_fold_paths(ROT_DIR)
+        w_stype = c_stype = path
     else:
         c_src, w_src = src("compute.cpp"), src("writer.cpp")
         w_stype = c_stype = path
