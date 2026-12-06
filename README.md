@@ -74,7 +74,7 @@ Every stage exchanges standard RELION STAR and MRC2014 files.
 
 ## Verified benchmarks vs NVIDIA A100
 
-All Blackhole runs sample active AICLK during compute (1312 to 1350 MHz, median 1350 MHz). NVIDIA
+All Blackhole runs sample active AICLK during compute (1293 to 1350 MHz, median 1350 MHz). NVIDIA
 baselines run the same datasets, RELION CPU patches, and best fair GPU settings (TF32, fp16/bf16,
 optimal batching). Per-dollar ratios compare DGX A100 ($175k, $21,875/GPU) to QuietBox 2 ($15k,
 $3,750/chip) and Galaxy ($110k). See [`docs/benchmarks.md`](docs/benchmarks.md) for PCIe pricing,
@@ -87,8 +87,8 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 | **RELION `Class2D` VDAM** (`K=50`, 256 px, 1k ptcls) | **18.47 s** (1x chip) | 47.11 s (1x A100) | **2.55x** raw, **14.9x/$** | Agreement 1.0000, corr 1.0000 |
 | **RELION `Class3D`** (`K=3`, 256 px, 40 Å / 15 Å) | **12.62 s / 16.06 s** (1x chip) | 22.87 s / 32.07 s (1x A100) | **1.81x / 2.00x** raw, **10.6x / 11.6x/$** | Agreement 1.0000, Pearson 1.0000 |
 | **Blush RELION hook** (EMPIAR-11807 88 kDa, `182^3`) | **1.75 s** (1x chip) | 2.33 s (1x A100 hook) | **1.33x** raw, **7.77x/$** | Recovers **3.007 Å** under 1.5x noise, 0 NaNs |
-| **Topaz-Denoise `unet`** (`3838x3710` micrograph) | **0.460 s** (1x chip; 0.430 s iso) | 0.373 s (`fp16` full; 1.864 s stock) | **4.05x** vs stock, **4.73x/$** vs fair | PCC 0.999980, PSNR 62.80 dB |
-| **Topaz `resnet8_u64` picking** (`s=4` / `s=8`) | **149.9 / 57.9 mic/s** (1x chip) | 312.4 / 132.4 mic/s (`B=8`) | **2.14x / 2.53x** vs stock, **2.80x / 2.55x/$** vs fair | PCC 0.99991 / 0.99993, F1 0.988 / 0.996 |
+| **Topaz-Denoise `unet`** (`3838x3710` micrograph) | **0.403 s** (1x chip; 0.390 s iso) | 0.373 s (`fp16` full; 1.864 s stock) | **4.63x** vs stock, **5.40x/$** vs fair | PCC 0.999978, PSNR 62.45 dB |
+| **Topaz `resnet8_u64` picking** (`s=4` / `s=8`) | **218.8 / 72.6 mic/s** (1x chip) | 312.4 / 132.4 mic/s (`B=8`) | **3.12x / 3.17x** vs stock, **4.09x / 3.20x/$** vs fair | PCC 0.99990 / 0.99992, F1 0.990 / 0.996 |
 | **MotionCor3** (`40x4096^2`, `1x1` / `5x5`) | **2.86 s / 3.63 s** (1x chip) | 5,028 / 3,964 mov/hr on 4-chip QB2 | **3.82x / 4.13x** vs CPU | Shift RMS **0.0043 / 0.0024 px**, PCC 0.999996 |
 
 <details>
@@ -98,7 +98,7 @@ stock vs fair baselines, raw JSON, and reproduction scripts.
 |---|---|---|---|---|
 | **RELION `InitialModel` VDAM** (64 px, 500 ptcls, 20 iters) | **40.97 s** | 44.64 s (1x A100) | **1.09x** raw, **6.35x/$** | Map Pearson 1.0000, FSC (>15 A) 1.0000 |
 | **Blush 3D U-Net** (`128^3` / `256^3` / `360^3`) | **0.28 s / 2.95 s / 9.43 s** | 0.43 / 2.50 / 6.53 s (`fp16 B=16`, stock 1.05 / 8.74 / 25.74 s) | **2.73x to 3.75x** vs stock, **4.04x to 8.95x/$** vs fair | PCC >= 0.9990, FSC >= 0.9985, 0 NaNs |
-| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **45,408 / 61,950 cls/s** | 67,955 (`B=64`) / 139,125 (`B=256`) (1x A100) | **3.90x/$** (`B=64`), **2.60x/$** (`B=256`) | PCC 0.999655, 100% selection match |
+| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **51,955 / 80,946 cls/s** | 67,955 (`B=64`) / 139,125 (`B=256`) (1x A100) | **4.46x/$** (`B=64`), **3.39x/$** (`B=256`) | PCC 0.999655, 100% selection match |
 | **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **7,525 / 3,318 fr/s** | 870 / 274 fr/s (16-core CPU) | **8.65x / 12.09x** vs 16-core CPU | Shift RMS 0.00048 / 0.00079 px, PCC 0.999999 |
 | **CTF Refinement** (`box 256`, defocus / all 4 modes) | **1,059 / 370 ptcl/s** | 174 / 101 ptcl/s (16-core CPU) | **6.07x / 3.67x** vs 16-core CPU | Defocus RMS 0.00076 A, 0 NaNs |
 | **Box-256 2D FFT** (on-device C2C) | **556.9k img/s** (p300c) | 628.9k (fp32) / 1,064.7k (fp16) (1x A100) | 0.52x raw, **3.05x/$** | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
