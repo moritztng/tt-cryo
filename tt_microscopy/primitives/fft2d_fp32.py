@@ -86,10 +86,10 @@ def _twiddle_matrix(n1: int, n2: int, inverse: bool = False) -> tuple[np.ndarray
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
 
 
-def _ozaki_split_np(x: np.ndarray, step: float = 128.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _ozaki_split_np(x: np.ndarray, step: float = 64.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Split a bounded ``[-1, 1]`` float32 matrix into 3 exact 7-bit fixed-point slices."""
-    s0 = step * 0.5  # 64.0 -> integers in [-64, 64]
-    s1 = s0 * step   # 8192.0
+    s0 = step * 0.5  # 32.0 -> integers in [-32, 32]
+    s1 = s0 * step   # 2048.0
     x0 = np.round(x * s0) / s0
     r1 = x - x0
     x1 = np.round(r1 * s1) / s1
@@ -235,7 +235,7 @@ class FFT2DFP32:
             )
             self._ozaki_cfg = ttnn.init_device_compute_kernel_config(
                 device.arch(),
-                math_fidelity=ttnn.MathFidelity.HiFi3,
+                math_fidelity=ttnn.MathFidelity.HiFi2,
                 math_approx_mode=False,
                 fp32_dest_acc_en=True,
                 packer_l1_acc=False,
@@ -455,10 +455,12 @@ class FFT2DFP32:
         br_slices: tuple[Any, Any, Any],
         bi_slices: tuple[Any, Any, Any],
     ) -> tuple[Any, Any]:
-        """3-slice 7-bit fixed-point Ozaki matmul: returns ``(a @ br, a @ bi)`` in FP32.
+        """3-slice 6-bit fixed-point Ozaki matmul: returns ``(a @ br, a @ bi)`` in FP32.
 
         Splits ``a_f32`` once and applies both ``br`` and ``bi`` with 6 HiFi2
-        BF16 matmuls each (zero concat/slice overhead, ``rel_l2 ~ 7e-6``).
+        BF16 matmuls each. For ``K > 64``, chunks the BF16 slices into ``<=64``
+        K-blocks so ``ttnn.matmul`` keeps partial sums in ``fp32_dest_acc``
+        without cross-block K-reduction TF32 truncation.
         """
         ttnn = self._ttnn
         rows, cols = int(a_f32.shape[0]), int(a_f32.shape[1])
@@ -492,8 +494,8 @@ class FFT2DFP32:
             return outr, outi
 
         exp = math.ceil(math.log2(max_val))
-        s0 = float(2.0 ** (6 - exp))
-        s1 = s0 * 128.0
+        s0 = float(2.0 ** (5 - exp))
+        s1 = s0 * 64.0
 
         a0_f32 = ttnn.mul(ttnn.round(ttnn.mul(a_f32, s0)), 1.0 / s0)
         r1 = ttnn.sub(a_f32, a0_f32)
@@ -512,20 +514,56 @@ class FFT2DFP32:
 
         acc_r: Any = None
         acc_i: Any = None
-        for i in range(3):
-            for j in range(3 - i):
+        if cols <= 64:
+            for i in range(3):
+                for j in range(min(3, 4 - i)):
+                    pr = ttnn.matmul(a_sl[i], br_slices[j], dtype=ttnn.float32, compute_kernel_config=cfg)
+                    if acc_r is None:
+                        acc_r = pr
+                    else:
+                        ttnn.add_(acc_r, pr)
+                        ttnn.deallocate(pr)
+                    pi = ttnn.matmul(a_sl[i], bi_slices[j], dtype=ttnn.float32, compute_kernel_config=cfg)
+                    if acc_i is None:
+                        acc_i = pi
+                    else:
+                        ttnn.add_(acc_i, pi)
+                        ttnn.deallocate(pi)
+        else:
+            # Leading terms (i+j <= 1) are large enough for cross-block K TF32
+            # truncation to matter; tail terms (i+j >= 2, <= 2^-12 scale) run un-chunked.
+            out_cols = int(br_slices[0].shape[1])
+            for c0 in range(0, cols, 64):
+                c1 = min(c0 + 64, cols)
+                a_sub = [ttnn.slice(a_sl[0], [0, c0], [rows, c1]), ttnn.slice(a_sl[1], [0, c0], [rows, c1])]
+                br_sub = [ttnn.slice(br_slices[0], [c0, 0], [c1, out_cols]), ttnn.slice(br_slices[1], [c0, 0], [c1, out_cols])]
+                bi_sub = [ttnn.slice(bi_slices[0], [c0, 0], [c1, out_cols]), ttnn.slice(bi_slices[1], [c0, 0], [c1, out_cols])]
+                for i, j in ((0, 0), (0, 1), (1, 0)):
+                    pr = ttnn.matmul(a_sub[i], br_sub[j], dtype=ttnn.float32, compute_kernel_config=cfg)
+                    if acc_r is None:
+                        acc_r = pr
+                    else:
+                        ttnn.add_(acc_r, pr)
+                        ttnn.deallocate(pr)
+                    pi = ttnn.matmul(a_sub[i], bi_sub[j], dtype=ttnn.float32, compute_kernel_config=cfg)
+                    if acc_i is None:
+                        acc_i = pi
+                    else:
+                        ttnn.add_(acc_i, pi)
+                        ttnn.deallocate(pi)
+                for t in a_sub:
+                    ttnn.deallocate(t)
+                for b in br_sub:
+                    ttnn.deallocate(b)
+                for b in bi_sub:
+                    ttnn.deallocate(b)
+            for i, j in ((0, 2), (1, 1), (2, 0), (1, 2), (2, 1)):
                 pr = ttnn.matmul(a_sl[i], br_slices[j], dtype=ttnn.float32, compute_kernel_config=cfg)
-                if acc_r is None:
-                    acc_r = pr
-                else:
-                    ttnn.add_(acc_r, pr)
-                    ttnn.deallocate(pr)
+                ttnn.add_(acc_r, pr)
+                ttnn.deallocate(pr)
                 pi = ttnn.matmul(a_sl[i], bi_slices[j], dtype=ttnn.float32, compute_kernel_config=cfg)
-                if acc_i is None:
-                    acc_i = pi
-                else:
-                    ttnn.add_(acc_i, pi)
-                    ttnn.deallocate(pi)
+                ttnn.add_(acc_i, pi)
+                ttnn.deallocate(pi)
 
         for t in a_sl:
             ttnn.deallocate(t)
@@ -624,6 +662,7 @@ class FFT2DFP32:
         *,
         inverse: bool,
         n2_keep: int | None = None,
+        skip_unpad: bool = False,
     ) -> tuple[Any, Any]:
         """Four-step 1D FFT on pre-shaped 3D ``(batch, n1, n2)`` TILE FLOAT32 tensors.
 
@@ -705,7 +744,7 @@ class FFT2DFP32:
         ttnn.deallocate(s2r)
         ttnn.deallocate(s2i)
 
-        if n2_out_pad != n2_out or n1_pad != n1:
+        if not skip_unpad and (n2_out_pad != n2_out or n1_pad != n1):
             yr3_sl = ttnn.slice(yr3, [0, 0, 0], [batch, n2_out, n1])
             yi3_sl = ttnn.slice(yi3, [0, 0, 0], [batch, n2_out, n1])
             ttnn.deallocate(yr3)
@@ -771,7 +810,9 @@ class FFT2DFP32:
 
         n2_out = n2 if n2_keep is None else min(n2, n2_keep)
         n_out = n2_out * n1
-        yr3, yi3 = self._fft1d_3d_tt(xr3, xi3, batch, n, inverse=inverse, n2_keep=n2_keep)
+        yr3, yi3 = self._fft1d_3d_tt(
+            xr3, xi3, batch, n, inverse=inverse, n2_keep=n2_keep, skip_unpad=not tile_aligned
+        )
         if not tile_aligned:
             ttnn.deallocate(xr3)
             if xi3 is not None:
@@ -782,6 +823,12 @@ class FFT2DFP32:
         else:
             rm_yr = ttnn.to_layout(yr3, ttnn.ROW_MAJOR_LAYOUT)
             rm_yi = ttnn.to_layout(yi3, ttnn.ROW_MAJOR_LAYOUT)
+            if int(rm_yr.shape[1]) != n2_out or int(rm_yr.shape[2]) != n1:
+                rm_yr_sl = ttnn.slice(rm_yr, [0, 0, 0], [batch, n2_out, n1])
+                rm_yi_sl = ttnn.slice(rm_yi, [0, 0, 0], [batch, n2_out, n1])
+                ttnn.deallocate(rm_yr)
+                ttnn.deallocate(rm_yi)
+                rm_yr, rm_yi = rm_yr_sl, rm_yi_sl
             yr = ttnn.to_layout(ttnn.reshape(rm_yr, (batch, n_out)), ttnn.TILE_LAYOUT)
             yi = ttnn.to_layout(ttnn.reshape(rm_yi, (batch, n_out)), ttnn.TILE_LAYOUT)
             ttnn.deallocate(rm_yr)
