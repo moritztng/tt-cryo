@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from tt_microscopy.ax import dumps_strict_json
 from tt_microscopy.live.config import QCCriteria, evaluate_movie_qc
 
 
@@ -121,7 +122,7 @@ class LiveStateStore:
             self._conn.execute(
                 "INSERT INTO session_meta(key, value) VALUES(?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, json.dumps(value)),
+                (key, dumps_strict_json(value)),
             )
             self._conn.commit()
 
@@ -196,9 +197,9 @@ class LiveStateStore:
             return
         fields["updated_at"] = time.time()
         if "drift_trajectory" in fields:
-            fields["drift_trajectory_json"] = json.dumps(fields.pop("drift_trajectory"))
+            fields["drift_trajectory_json"] = dumps_strict_json(fields.pop("drift_trajectory"))
         if "qc_reasons" in fields:
-            fields["qc_reasons_json"] = json.dumps(fields.pop("qc_reasons"))
+            fields["qc_reasons_json"] = dumps_strict_json(fields.pop("qc_reasons"))
         if "qc_pass" in fields and fields["qc_pass"] is not None:
             fields["qc_pass"] = 1 if fields["qc_pass"] else 0
 
@@ -405,7 +406,7 @@ class LiveStateStore:
                     classes_json = ?
                 WHERE round_num = ?
                 """,
-                (num_sel, num_part, mean_score, json.dumps(classes), int(round_num)),
+                (num_sel, num_part, mean_score, dumps_strict_json(classes), int(round_num)),
             )
             self._conn.commit()
             row = self._conn.execute(
@@ -438,7 +439,7 @@ class LiveStateStore:
         finished: bool = False,
     ) -> None:
         now = time.time()
-        classes_json = json.dumps(classes) if classes is not None else None
+        classes_json = dumps_strict_json(classes) if classes is not None else None
         finished_at = now if finished else None
         with self._lock:
             self._conn.execute(
@@ -540,7 +541,7 @@ class LiveStateStore:
 
     def write_json_snapshot(self, snapshot: dict[str, Any]) -> Path:
         tmp = self.json_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(snapshot, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+        tmp.write_text(dumps_strict_json(snapshot, indent=2, sort_keys=False) + "\n", encoding="utf-8")
         tmp.replace(self.json_path)
         return self.json_path
 

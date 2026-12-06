@@ -13,7 +13,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from tt_microscopy.ax import AX_SCHEMA_VERSION, EXIT_OK, EXIT_USAGE, evaluate_qc
+from tt_microscopy.ax import (
+    AX_SCHEMA_VERSION,
+    EXIT_OK,
+    EXIT_USAGE,
+    dumps_strict_json,
+    evaluate_qc,
+)
 
 RECEIPT_FILENAME = ".tt_microscopy_receipt.json"
 
@@ -181,7 +187,7 @@ def write_stage_receipt(
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     tmp = rpath.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(dumps_strict_json(receipt, indent=2) + "\n", encoding="utf-8")
     tmp.replace(rpath)
     return rpath
 

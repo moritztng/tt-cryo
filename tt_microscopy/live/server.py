@@ -10,7 +10,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from tt_microscopy.ax import AX_SCHEMA_VERSION, EXIT_OK, build_next_actions, evaluate_qc
+from tt_microscopy.ax import (
+    AX_SCHEMA_VERSION,
+    EXIT_OK,
+    build_next_actions,
+    dumps_strict_json,
+    evaluate_qc,
+)
 from tt_microscopy.live.dashboard import DASHBOARD_HTML
 from tt_microscopy.live.pipeline import LiveSession
 from tt_microscopy.live.render import (
@@ -64,7 +70,7 @@ class LiveDashboardServer:
                 self.wfile.write(body)
 
             def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
-                raw = json.dumps(payload).encode("utf-8")
+                raw = dumps_strict_json(payload).encode("utf-8")
                 self._send_bytes(int(status), "application/json; charset=utf-8", raw)
 
             def _read_json_body(self) -> dict[str, Any]:
@@ -220,7 +226,7 @@ class LiveDashboardServer:
                     self.end_headers()
                     try:
                         while not session._stop_event.is_set():
-                            snap = json.dumps(session.status_snapshot())
+                            snap = dumps_strict_json(session.status_snapshot())
                             chunk = f"data: {snap}\n\n".encode("utf-8")
                             self.wfile.write(chunk)
                             self.wfile.flush()
