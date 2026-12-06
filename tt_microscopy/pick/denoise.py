@@ -282,6 +282,21 @@ def fold_enc1_11x11_polyphase2x2(
     return phases
 
 
+def _f32_to_bf16_u16_rne(arr: np.ndarray) -> np.ndarray:
+    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    return ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+
+def _pack_s2d_2x2_bf16_np(arr: np.ndarray, b: int, h0: int, w0: int) -> torch.Tensor:
+    bf16_u16 = _f32_to_bf16_u16_rne(arr).reshape(b, h0, w0)
+    u32 = bf16_u16.view(np.uint32)
+    hs, ws = h0 // 2, w0 // 2
+    s2d_u32 = np.empty((b, hs, ws, 2), dtype=np.uint32)
+    s2d_u32[:, :, :, 0] = u32[:, 0::2, :]
+    s2d_u32[:, :, :, 1] = u32[:, 1::2, :]
+    return torch.from_numpy(s2d_u32.view(np.uint16).reshape(b, hs, ws, 4)).view(torch.bfloat16)
+
+
 def _pack_s2d_2x2_bf16(t_bf16: torch.Tensor, b: int, h0: int, w0: int) -> torch.Tensor:
     return (
         t_bf16.reshape(b, h0 // 2, 2, w0 // 2, 2)
@@ -302,13 +317,24 @@ def _unpack_p2s_2x2_f32(t_bf16: torch.Tensor, b: int, h0: int, w0: int) -> np.nd
 
 
 def _unpack_p2s_2x2_chfirst_f32(t_bf16: torch.Tensor, b: int, h0: int, w0: int) -> np.ndarray:
-    t_out = (
-        t_bf16.reshape(b, 2, 2, h0 // 2, w0 // 2)
-        .permute(0, 3, 1, 4, 2)
-        .reshape(b, h0, w0)
-        .contiguous()
-    )
-    return bf16_torch_to_float32(t_out)
+    u16 = t_bf16.view(torch.uint16).numpy().reshape(b, 2, 2, h0 // 2, w0 // 2)
+    out_u16 = np.empty((b, h0, w0), dtype=np.uint16)
+    out_u16[:, 0::2, 0::2] = u16[:, 0, 0]
+    out_u16[:, 0::2, 1::2] = u16[:, 0, 1]
+    out_u16[:, 1::2, 0::2] = u16[:, 1, 0]
+    out_u16[:, 1::2, 1::2] = u16[:, 1, 1]
+    out_u32 = out_u16.astype(np.uint32) << np.uint32(16)
+    return out_u32.view(np.float32)
+
+
+def _reflect_indices(n: int, pad_before: int, pad_after: int) -> np.ndarray:
+    """1D index map matching np.pad(..., (pad_before, pad_after), mode="reflect") exactly."""
+    idx = np.arange(-pad_before, n + pad_after, dtype=np.int64)
+    if n <= 1:
+        return np.zeros_like(idx)
+    period = 2 * (n - 1)
+    idx = np.abs(idx) % period
+    return np.where(idx >= n, period - idx, idx)
 
 
 class TTNNTopazDenoiser:
@@ -650,10 +676,11 @@ class TTNNTopazDenoiser:
         return (b, h0 // 2, w0 // 2, 4) if self._full_poly else (b, h0, w0, 1)
 
     def _prep_input_tensor(self, arr: np.ndarray, b: int, h0: int, w0: int, wide: tuple[int, int] | None) -> torch.Tensor:
-        t_host = float32_to_bf16_torch(arr)
         if self._full_poly:
-            t_host = _pack_s2d_2x2_bf16(t_host, b, h0, w0)
-        return t_host.reshape(wide).contiguous() if wide is not None else t_host.reshape(self._input_shape(b, h0, w0)).contiguous()
+            t_host = _pack_s2d_2x2_bf16_np(arr, b, h0, w0)
+        else:
+            t_host = float32_to_bf16_torch(arr)
+        return t_host.reshape(wide) if wide is not None else t_host.reshape(self._input_shape(b, h0, w0))
 
     def _unpack_output_tensor(self, out_bf16: torch.Tensor, b: int, oh: int, ow: int) -> np.ndarray:
         if self._full_poly:
@@ -740,7 +767,7 @@ class TTNNTopazDenoiser:
 
     def denoise_tiles_pipelined(
         self,
-        padded: np.ndarray,
+        src_img: np.ndarray,
         coords: list[tuple[int, int]],
         tile: int,
         step: int,
@@ -749,27 +776,47 @@ class TTNNTopazDenoiser:
         *,
         mean: float = 0.0,
         std: float = 1.0,
+        iy_map: np.ndarray | None = None,
+        ix_map: np.ndarray | None = None,
     ) -> None:
-        """Execute all tiles with host norm/prep + unpack/denorm overlapped against trace replay."""
+        """Execute all tiles with host reflect/norm/prep + unpack/denorm overlapped against trace replay."""
         import ttnn
 
         if not coords:
             return
-        inv_std = 1.0 / std
+        inv_std = np.float32(1.0 / std)
+        mean_f = np.float32(mean)
+        std_f = np.float32(std)
         do_affine = (mean != 0.0) or (std != 1.0)
+        src_h, src_w = src_img.shape
+        out_h, out_w = out_arr.shape
 
         def _norm_patch(y0: int, x0: int) -> np.ndarray:
-            patch = padded[y0 : y0 + tile, x0 : x0 + tile]
+            if iy_map is None or ix_map is None:
+                patch = src_img[y0 : y0 + tile, x0 : x0 + tile]
+            else:
+                sy0, sy1 = y0 - padding, y0 - padding + tile
+                sx0, sx1 = x0 - padding, x0 - padding + tile
+                if sy0 >= 0 and sy1 <= src_h and sx0 >= 0 and sx1 <= src_w:
+                    patch = src_img[sy0:sy1, sx0:sx1]
+                elif sx0 >= 0 and sx1 <= src_w:
+                    patch = src_img[iy_map[y0 : y0 + tile], sx0:sx1]
+                elif sy0 >= 0 and sy1 <= src_h:
+                    patch = np.take(src_img[sy0:sy1], ix_map[x0 : x0 + tile], axis=1)
+                else:
+                    patch = np.take(src_img[iy_map[y0 : y0 + tile]], ix_map[x0 : x0 + tile], axis=1)
             if do_affine:
-                return (patch - mean) * inv_std
+                return (patch - mean_f) * inv_std
             return patch
 
         def _write_tile(y0: int, x0: int, pred: np.ndarray) -> None:
-            crop = pred[padding : padding + step, padding : padding + step]
+            bh = min(step, out_h - y0)
+            bw = min(step, out_w - x0)
+            crop = pred[padding : padding + bh, padding : padding + bw]
             if do_affine:
-                out_arr[y0 : y0 + step, x0 : x0 + step] = crop * std + mean
+                out_arr[y0 : y0 + bh, x0 : x0 + bw] = crop * std_f + mean_f
             else:
-                out_arr[y0 : y0 + step, x0 : x0 + step] = crop
+                out_arr[y0 : y0 + bh, x0 : x0 + bw] = crop
 
         if not self._trace_enabled:
             for y0, x0 in coords:
@@ -866,14 +913,14 @@ def denoise_micrograph(
     coords = [(iy * step, ix * step) for iy in range(ny) for ix in range(nx)]
 
     if isinstance(engine, TTNNTopazDenoiser):
-        padded = np.pad(
-            arr,
-            ((padding, padding + pad_bottom), (padding, padding + pad_right)),
-            mode="reflect",
+        iy_map = _reflect_indices(h, padding, padding + pad_bottom)
+        ix_map = _reflect_indices(w, padding, padding + pad_right)
+        out_arr = np.empty((h, w), dtype=np.float32)
+        engine.denoise_tiles_pipelined(
+            arr, coords, tile, step, padding, out_arr,
+            mean=mean, std=std, iy_map=iy_map, ix_map=ix_map,
         )
-        out_full = np.empty((ny * patch_size, nx * patch_size), dtype=np.float32)
-        engine.denoise_tiles_pipelined(padded, coords, tile, step, padding, out_full, mean=mean, std=std)
-        return np.ascontiguousarray(out_full[:h, :w])
+        return out_arr
 
     norm = ((t_arr - mean) * (1.0 / std)).numpy()
     padded = np.pad(

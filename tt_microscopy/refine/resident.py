@@ -23,7 +23,7 @@ import torch
 import ttnn
 
 from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
-                       slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
+                       dense_window_cut_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
 _OZ_CAND_COMPACT = cand_compact
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
@@ -720,17 +720,43 @@ class Resident:
             ttnn.deallocate(t_thr_ex)
             overflowed = still
 
-        for D, o0, O in overflowed:
-            _dense_filter(D, o0, O)
-            self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
-            ts = self._sub("rd_dense_s", ts)
-        for D, o0, O in small_chunks:
-            _dense_filter(D, o0, O)
-            ts = self._sub("rd_dense_s", ts)
-        for D, _o0, _O in kept:
-            ttnn.deallocate(D)
-        if t_thr is not None:
-            ttnn.deallocate(t_thr)
+        if not rr and (overflowed or small_chunks):
+            dense_raw = []
+            for D, o0, O in overflowed:
+                dense_raw.append((ttnn.to_torch(D).numpy(), o0, O))
+                self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+                ts = self._sub("rd_dense_s", ts)
+            for D, o0, O in small_chunks:
+                dense_raw.append((ttnn.to_torch(D).numpy(), o0, O))
+                ts = self._sub("rd_dense_s", ts)
+            for D, _o0, _O in kept:
+                ttnn.deallocate(D)
+            if t_thr is not None:
+                ttnn.deallocate(t_thr)
+            fast_dense = dense_window_cut_fast(dense_raw, dr, plt, pn, N, window)
+            if fast_dense is not None:
+                r_out, o_out, dl_out, best_out = fast_dense
+                self.c["cand"] = self.c.get("cand", 0) + len(r_out)
+                self._sub("rd_post_s", ts)
+                return r_out, o_out, dl_out, best_out
+            for d_raw, o0, O in dense_raw:
+                d = d_raw[dr, :O]
+                i = np.flatnonzero(d < thr_f[:, None])
+                if len(i):
+                    r_, c_ = np.divmod(i, O)
+                    rr.append(r_); oo.append(c_ + o0); vv.append(d.reshape(-1)[i])
+        else:
+            for D, o0, O in overflowed:
+                _dense_filter(D, o0, O)
+                self.c["cand_dense"] = self.c.get("cand_dense", 0) + 1
+                ts = self._sub("rd_dense_s", ts)
+            for D, o0, O in small_chunks:
+                _dense_filter(D, o0, O)
+                ts = self._sub("rd_dense_s", ts)
+            for D, _o0, _O in kept:
+                ttnn.deallocate(D)
+            if t_thr is not None:
+                ttnn.deallocate(t_thr)
         out = self._window_cut(None, rr, oo, vv, plt, window, pn, N, total_O)
         self._sub("rd_post_s", ts)
         return out
