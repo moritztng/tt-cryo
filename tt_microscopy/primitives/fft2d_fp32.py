@@ -375,10 +375,24 @@ class FFT2DFP32:
         return plan
 
     def _mm_fast(self, a: Any, b: Any) -> Any:
-        return self._ttnn.matmul(
+        ttnn = self._ttnn
+        shape = tuple(int(d) for d in a.shape)
+        if len(shape) > 2 and shape[-2] % 32 == 0 and shape[-1] % 32 == 0 and int(b.shape[-1]) % 32 == 0:
+            rows = 1
+            for d in shape[:-1]:
+                rows *= d
+            a2 = ttnn.reshape(a, (rows, shape[-1]))
+            y2 = ttnn.matmul(
+                a2,
+                b,
+                dtype=ttnn.float32,
+                compute_kernel_config=self._compute_cfg,
+            )
+            return ttnn.reshape(y2, (*shape[:-1], int(b.shape[-1])))
+        return ttnn.matmul(
             a,
             b,
-            dtype=self._ttnn.float32,
+            dtype=ttnn.float32,
             compute_kernel_config=self._compute_cfg,
         )
 
@@ -442,10 +456,8 @@ class FFT2DFP32:
                 if acc is None:
                     acc = p
                 else:
-                    nxt = ttnn.add(acc, p)
-                    ttnn.deallocate(acc)
+                    ttnn.add_(acc, p)
                     ttnn.deallocate(p)
-                    acc = nxt
 
         for t in a_sl:
             ttnn.deallocate(t)
@@ -476,13 +488,11 @@ class FFT2DFP32:
             ai_fr = ttnn.slice(pi, [0, 0], [rows, n_dim])
             ai_fi = ttnn.slice(pi, [0, n_pad], [rows, n_pad + n_dim])
             ttnn.deallocate(pi)
-            yr = ttnn.sub(ar_fr, ai_fi)
-            yi = ttnn.add(ar_fi, ai_fr)
-            ttnn.deallocate(ar_fr)
-            ttnn.deallocate(ar_fi)
+            ttnn.sub_(ar_fr, ai_fi)
+            ttnn.add_(ar_fi, ai_fr)
             ttnn.deallocate(ai_fr)
             ttnn.deallocate(ai_fi)
-            return yr, yi
+            return ar_fr, ar_fi
 
         # Fast path: fused [fr | fi] matmul when n_dim is tile-aligned
         if n_dim % 32 == 0:
@@ -496,13 +506,11 @@ class FFT2DFP32:
             ai_fr = ttnn.slice(pi, [0, 0], [rows, n_dim])
             ai_fi = ttnn.slice(pi, [0, n_dim], [rows, 2 * n_dim])
             ttnn.deallocate(pi)
-            yr = ttnn.sub(ar_fr, ai_fi)
-            yi = ttnn.add(ar_fi, ai_fr)
-            ttnn.deallocate(ar_fr)
-            ttnn.deallocate(ar_fi)
+            ttnn.sub_(ar_fr, ai_fi)
+            ttnn.add_(ar_fi, ai_fr)
             ttnn.deallocate(ai_fr)
             ttnn.deallocate(ai_fi)
-            return yr, yi
+            return ar_fr, ar_fi
 
         if ai is None:
             return self._mm_fast(ar, fr), self._mm_fast(ar, fi)
@@ -612,11 +620,17 @@ class FFT2DFP32:
             ttnn.deallocate(s1r_2d)
             ttnn.deallocate(s1i_2d)
 
-        # Step 2: twiddle multiply (B, N2, N1) * (1, N2, N1)
-        tr = ttnn.sub(ttnn.mul(s1r, plan.twr), ttnn.mul(s1i, plan.twi))
-        ti = ttnn.add(ttnn.mul(s1r, plan.twi), ttnn.mul(s1i, plan.twr))
+        # Step 2: twiddle multiply (B, N2, N1) * (1, N2, N1) with in-place combine
+        tr = ttnn.mul(s1r, plan.twr)
+        m2 = ttnn.mul(s1i, plan.twi)
+        ttnn.sub_(tr, m2)
+        ttnn.deallocate(m2)
+        ti = ttnn.mul(s1r, plan.twi)
         ttnn.deallocate(s1r)
+        m4 = ttnn.mul(s1i, plan.twr)
         ttnn.deallocate(s1i)
+        ttnn.add_(ti, m4)
+        ttnn.deallocate(m4)
 
         # Step 3: (B, N2, N1) -> (B, N1, N2) -> (B*N1, N2) @ F2 -> (B, N1, N2)
         br_t = self._transpose_last2(tr, tile_aligned=tile_aligned)
@@ -776,18 +790,18 @@ class FFT2DFP32:
             r0_3, i0_3 = self._fft1d_3d_tt(xr3, None, h, w, inverse=False)
             ttnn.deallocate(xr3)
 
-            r0_p = self._permute_4d(ttnn.reshape(r0_3, (h1, h2, w2, w1)), (2, 3, 0, 1))
-            i0_p = self._permute_4d(ttnn.reshape(i0_3, (h1, h2, w2, w1)), (2, 3, 0, 1))
-            ttnn.deallocate(r0_3)
-            ttnn.deallocate(i0_3)
-
             if w2_keep < w2:
-                r0_s = ttnn.slice(r0_p, [0, 0, 0, 0], [w2_keep, w1, h1, h2])
-                i0_s = ttnn.slice(i0_p, [0, 0, 0, 0], [w2_keep, w1, h1, h2])
-                ttnn.deallocate(r0_p)
-                ttnn.deallocate(i0_p)
+                r0_sl = ttnn.slice(r0_3, [0, 0, 0], [h, w2_keep, w1])
+                i0_sl = ttnn.slice(i0_3, [0, 0, 0], [h, w2_keep, w1])
+                ttnn.deallocate(r0_3)
+                ttnn.deallocate(i0_3)
             else:
-                r0_s, i0_s = r0_p, i0_p
+                r0_sl, i0_sl = r0_3, i0_3
+
+            r0_s = self._permute_4d(ttnn.reshape(r0_sl, (h1, h2, w2_keep, w1)), (2, 3, 0, 1))
+            i0_s = self._permute_4d(ttnn.reshape(i0_sl, (h1, h2, w2_keep, w1)), (2, 3, 0, 1))
+            ttnn.deallocate(r0_sl)
+            ttnn.deallocate(i0_sl)
 
             r1_3, i1_3 = self._fft1d_3d_tt(
                 ttnn.reshape(r0_s, (w_keep, h1, h2)),
@@ -840,6 +854,69 @@ class FFT2DFP32:
             ttnn.deallocate(yi)
             return yr_s, yi_s
         return yr, yi
+
+    def rfft2_device_4d(self, xr3: Any, h: int, w: int) -> tuple[Any, Any]:
+        """4D-native ``rfft2`` on pre-shaped ``(H, W1, W2)`` TILE tensor.
+
+        Requires ``self._is_4d_tile_aligned(h, w)``. Returns ``(sr, si)`` in
+        transposed 4D spectrum layout ``(w2_keep, w1, h2, h1)``, avoiding both
+        non-tile-aligned input/output reshapes and the final 4D permute so
+        elementwise spectral operations (phase shift, dose weighting, frame
+        accumulation) can run directly before a single final permute/IRFFT.
+        """
+        ttnn = self._ttnn
+        h1, h2 = factor_length(h)
+        w1, w2 = factor_length(w)
+        w_half = w // 2 + 1
+        w2_keep = min(w2, (w_half + w1 - 1) // w1)
+        w_keep = w2_keep * w1
+
+        r0_3, i0_3 = self._fft1d_3d_tt(xr3, None, h, w, inverse=False)
+        if w2_keep < w2:
+            r0_sl = ttnn.slice(r0_3, [0, 0, 0], [h, w2_keep, w1])
+            i0_sl = ttnn.slice(i0_3, [0, 0, 0], [h, w2_keep, w1])
+            ttnn.deallocate(r0_3)
+            ttnn.deallocate(i0_3)
+        else:
+            r0_sl, i0_sl = r0_3, i0_3
+
+        r0_s = self._permute_4d(ttnn.reshape(r0_sl, (h1, h2, w2_keep, w1)), (2, 3, 0, 1))
+        i0_s = self._permute_4d(ttnn.reshape(i0_sl, (h1, h2, w2_keep, w1)), (2, 3, 0, 1))
+        ttnn.deallocate(r0_sl)
+        ttnn.deallocate(i0_sl)
+
+        r1_3, i1_3 = self._fft1d_3d_tt(
+            ttnn.reshape(r0_s, (w_keep, h1, h2)),
+            ttnn.reshape(i0_s, (w_keep, h1, h2)),
+            w_keep,
+            h,
+            inverse=False,
+        )
+        ttnn.deallocate(r0_s)
+        ttnn.deallocate(i0_s)
+        return (
+            ttnn.reshape(r1_3, (w2_keep, w1, h2, h1)),
+            ttnn.reshape(i1_3, (w2_keep, w1, h2, h1)),
+        )
+
+    def irfft2_device_4d(self, sr4_t: Any, si4_t: Any, h: int, w: int) -> Any:
+        """Inverse 2D RFFT from transposed 4D spectrum ``(w2_keep, w1, h2, h1)``."""
+        ttnn = self._ttnn
+        h1, h2 = factor_length(h)
+        w1, w2 = factor_length(w)
+        w_half = w // 2 + 1
+        w2_keep = min(w2, (w_half + w1 - 1) // w1)
+        w_keep = w2_keep * w1
+        sr4 = self._permute_4d(sr4_t, (2, 3, 0, 1))
+        si4 = self._permute_4d(si4_t, (2, 3, 0, 1))
+        sr = ttnn.reshape(sr4, (h, w_keep))
+        si = ttnn.reshape(si4, (h, w_keep))
+        ttnn.deallocate(sr4)
+        ttnn.deallocate(si4)
+        out = self.irfft2_device(sr, si, h, w)
+        ttnn.deallocate(sr)
+        ttnn.deallocate(si)
+        return out
 
     def rfft2_device_batched(self, xr: Any, b: int, h: int, w: int, *, keep_padded: bool = False) -> tuple[Any, Any]:
         """Batched real-to-complex 2D FFT on device-resident ``(B, H, W)`` tensor."""

@@ -27,7 +27,7 @@ import numpy as np
 
 from tt_microscopy.io.mrc import read_mrc, write_mrc
 from tt_microscopy.io.star import StarBlock, read_star, write_star
-from tt_microscopy.primitives.fft2d_fp32 import FFT2DFP32, find_subpixel_peak
+from tt_microscopy.primitives.fft2d_fp32 import FFT2DFP32, factor_length, find_subpixel_peak
 
 
 @dataclass
@@ -345,6 +345,36 @@ def _iter_warped_frames_poly(
         yield warp_frame_bilinear(frames[t], ldx, ldy)
 
 
+def _prefetch_iter(iterable: Iterable[np.ndarray], maxsize: int = 2) -> Iterable[np.ndarray]:
+    """Overlap CPU frame generation (e.g., polynomial warping) with device execution."""
+    import queue
+    import threading
+
+    q: queue.Queue[Any] = queue.Queue(maxsize=maxsize)
+    sentinel = object()
+    err: list[BaseException] = []
+
+    def _producer() -> None:
+        try:
+            for item in iterable:
+                q.put(item)
+        except BaseException as exc:
+            err.append(exc)
+        finally:
+            q.put(sentinel)
+
+    th = threading.Thread(target=_producer, daemon=True)
+    th.start()
+    while True:
+        item = q.get()
+        if item is sentinel:
+            break
+        yield item
+    th.join()
+    if err:
+        raise err[0]
+
+
 def _warp_frames_poly(
     frames: np.ndarray,
     global_shifts: np.ndarray,
@@ -472,9 +502,89 @@ class MotionCor3Engine:
 
         return shifts
 
+    def _align_frames_on_device(
+        self,
+        frames: np.ndarray,
+        *,
+        bfactor: float,
+        max_iter: int,
+        tol_px: float,
+        search_window: int,
+        pre_shifts: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        """Run batched rfft2 + iterative alignment fully on Blackhole (zero spectra D2H/H2D)."""
+        n_frames, h, w = frames.shape
+        if n_frames <= 1:
+            return np.zeros((n_frames, 2), dtype=np.float64)
+        ttnn = self.fft._ttnn
+        fx = np.fft.rfftfreq(w).astype(np.float32)
+        fy = np.fft.fftfreq(h).astype(np.float32)
+        r2 = fy[:, None] ** 2 + fx[None, :] ** 2
+        lowpass = np.exp(-float(bfactor) * r2).astype(np.float32)
+        lowpass[0, 0] = 0.0
+
+        max_chunk = max(1, (16 * 1024 * 1024) // (h * w))
+        sr_parts, si_parts = [], []
+        for i0 in range(0, n_frames, max_chunk):
+            i1 = min(i0 + max_chunk, n_frames)
+            cb = i1 - i0
+            xr_tt = self.fft._to_tt(np.ascontiguousarray(frames[i0:i1], dtype=np.float32), tile=True)
+            yr_tt, yi_tt = self.fft.rfft2_device_batched(xr_tt, cb, h, w, keep_padded=True)
+            ttnn.deallocate(xr_tt)
+            sr_parts.append(yr_tt)
+            si_parts.append(yi_tt)
+        if len(sr_parts) == 1:
+            spec_r, spec_i = sr_parts[0], si_parts[0]
+        else:
+            spec_r = ttnn.concat(sr_parts, dim=0)
+            spec_i = ttnn.concat(si_parts, dim=0)
+            for t in sr_parts:
+                ttnn.deallocate(t)
+            for t in si_parts:
+                ttnn.deallocate(t)
+
+        w_half = w // 2 + 1
+        w_pad = int(spec_r.shape[2])
+        fx_pad = np.zeros((w_pad,), dtype=np.float32)
+        fx_pad[:w_half] = fx
+
+        if pre_shifts is not None:
+            res_gx, res_gy = pre_shifts
+            px = (-2.0 * np.pi) * (res_gx.astype(np.float32)[:, None] * fx_pad[None, :])
+            py = (-2.0 * np.pi) * (res_gy.astype(np.float32)[:, None] * fy[None, :])
+            cx = self.fft._to_tt(np.cos(px)[:, None, :], tile=True)
+            sx = self.fft._to_tt(np.sin(px)[:, None, :], tile=True)
+            cy = self.fft._to_tt(np.cos(py)[:, :, None], tile=True)
+            sy = self.fft._to_tt(np.sin(py)[:, :, None], tile=True)
+            tr = ttnn.sub(ttnn.mul(spec_r, cx), ttnn.mul(spec_i, sx))
+            ti = ttnn.add(ttnn.mul(spec_r, sx), ttnn.mul(spec_i, cx))
+            ttnn.deallocate(spec_r)
+            ttnn.deallocate(spec_i)
+            ttnn.deallocate(cx)
+            ttnn.deallocate(sx)
+            spec_r = ttnn.sub(ttnn.mul(tr, cy), ttnn.mul(ti, sy))
+            spec_i = ttnn.add(ttnn.mul(tr, sy), ttnn.mul(ti, cy))
+            ttnn.deallocate(tr)
+            ttnn.deallocate(ti)
+            ttnn.deallocate(cy)
+            ttnn.deallocate(sy)
+
+        return self._align_spectra_on_device(
+            None,
+            h,
+            w,
+            fx,
+            fy,
+            lowpass,
+            max_iter=max_iter,
+            tol_px=tol_px,
+            search_window=search_window,
+            spec_tt=(spec_r, spec_i),
+        )
+
     def _align_spectra_on_device(
         self,
-        spectra: np.ndarray,
+        spectra: np.ndarray | None,
         h: int,
         w: int,
         fx: np.ndarray,
@@ -484,25 +594,32 @@ class MotionCor3Engine:
         max_iter: int,
         tol_px: float,
         search_window: int,
+        spec_tt: tuple[Any, Any] | None = None,
     ) -> np.ndarray:
         """Keep ``(T, H, W_pad)`` spectra resident on Blackhole across alignment iterations."""
         ttnn = self.fft._ttnn
-        n_frames = spectra.shape[0]
-        w_half = spectra.shape[2]
-        w_pad = min(w, ((w_half + 31) // 32) * 32)
-        shifts = np.zeros((n_frames, 2), dtype=np.float64)
+        w_half = w // 2 + 1
+        if spec_tt is not None:
+            spec_r, spec_i = spec_tt
+            n_frames = int(spec_r.shape[0])
+            w_pad = int(spec_r.shape[2])
+        else:
+            assert spectra is not None
+            n_frames = spectra.shape[0]
+            w_pad = min(w, ((w_half + 31) // 32) * 32)
+            sr_np = np.zeros((n_frames, h, w_pad), dtype=np.float32)
+            si_np = np.zeros((n_frames, h, w_pad), dtype=np.float32)
+            sr_np[:, :, :w_half] = spectra.real
+            si_np[:, :, :w_half] = spectra.imag
+            spec_r = self.fft._to_tt(sr_np, tile=True)
+            spec_i = self.fft._to_tt(si_np, tile=True)
 
-        sr_np = np.zeros((n_frames, h, w_pad), dtype=np.float32)
-        si_np = np.zeros((n_frames, h, w_pad), dtype=np.float32)
-        sr_np[:, :, :w_half] = spectra.real
-        si_np[:, :, :w_half] = spectra.imag
+        shifts = np.zeros((n_frames, 2), dtype=np.float64)
         lp_np = np.zeros((1, h, w_pad), dtype=np.float32)
         lp_np[0, :, :w_half] = lowpass
         fx_pad = np.zeros((w_pad,), dtype=np.float32)
         fx_pad[:w_half] = fx
 
-        spec_r = self.fft._to_tt(sr_np, tile=True)
-        spec_i = self.fft._to_tt(si_np, tile=True)
         lp_tt = self.fft._to_tt(lp_np, tile=True)
         max_chunk = max(1, (16 * 1024 * 1024) // (h * w))
 
@@ -646,12 +763,23 @@ class MotionCor3Engine:
 
         # Keep tile-aligned padded width across the entire loop to avoid 40 unaligned slices
         use_padded = (not do_crop) and (h % 32 == 0) and (w % 32 == 0)
+        use_4d_native = use_padded and self.fft._is_4d_tile_aligned(h, w)
         w_work = self.fft.rfft2_padded_width(h, w) if use_padded else w_half
         out_w_work = w_work if use_padded else out_w_half
 
-        fy = np.fft.fftfreq(h).astype(np.float32)[:, None]
-        fx_full = np.zeros((1, w_work), dtype=np.float32)
-        fx_full[0, :w_half] = np.fft.rfftfreq(w).astype(np.float32)
+        if use_4d_native:
+            h1, h2 = factor_length(h)
+            w1, w2 = factor_length(w)
+            w2_keep = min(w2, (w_half + w1 - 1) // w1)
+            fy_4d = np.fft.fftfreq(h).astype(np.float32).reshape(1, 1, h2, h1)
+            fx_4d = np.zeros((w_work,), dtype=np.float32)
+            fx_4d[:w_half] = np.fft.rfftfreq(w).astype(np.float32)
+            fx_4d = fx_4d.reshape(w2_keep, w1, 1, 1)
+        else:
+            h1 = h2 = w1 = w2 = w2_keep = 0
+            fy = np.fft.fftfreq(h).astype(np.float32)[:, None]
+            fx_full = np.zeros((1, w_work), dtype=np.float32)
+            fx_full[0, :w_half] = np.fft.rfftfreq(w).astype(np.float32)
 
         use_dw = dose_per_frame is not None and dose_per_frame > 0.0
         step_w_tt: Any = None
@@ -676,11 +804,18 @@ class MotionCor3Engine:
                 step_w_pad[:, :out_w_half] = step_w
                 inv_norm_pad = np.zeros((out_h, out_w_work), dtype=np.float32)
                 inv_norm_pad[:, :out_w_half] = inv_norm
+            else:
+                step_w_pad = step_w
+                inv_norm_pad = inv_norm
+
+            if use_4d_native:
+                step_w_4d = np.ascontiguousarray(step_w_pad.reshape(h2, h1, w2_keep, w1).transpose(2, 3, 0, 1))
+                inv_norm_4d = np.ascontiguousarray(inv_norm_pad.reshape(h2, h1, w2_keep, w1).transpose(2, 3, 0, 1))
+                step_w_tt = self.fft._to_tt(step_w_4d, tile=True)
+                inv_norm_tt = self.fft._to_tt(inv_norm_4d, tile=True)
+            else:
                 step_w_tt = self.fft._to_tt(step_w_pad, tile=True)
                 inv_norm_tt = self.fft._to_tt(inv_norm_pad, tile=True)
-            else:
-                step_w_tt = self.fft._to_tt(step_w, tile=True)
-                inv_norm_tt = self.fft._to_tt(inv_norm, tile=True)
 
         sum_r: Any = None
         sum_i: Any = None
@@ -689,30 +824,51 @@ class MotionCor3Engine:
 
         try:
             for t, frame in enumerate(frames):
-                xr = self.fft._to_tt(frame, tile=True)
-                yr, yi = self.fft.rfft2_device(xr, h, w, keep_padded=use_padded)
-                ttnn.deallocate(xr)
+                if use_4d_native:
+                    xr3 = self.fft._to_tt(frame.reshape(h, w1, w2), tile=True)
+                    yr, yi = self.fft.rfft2_device_4d(xr3, h, w)
+                    ttnn.deallocate(xr3)
+                else:
+                    xr = self.fft._to_tt(frame, tile=True)
+                    yr, yi = self.fft.rfft2_device(xr, h, w, keep_padded=use_padded)
+                    ttnn.deallocate(xr)
 
                 if shifts is not None:
                     dx = float(shifts[t, 0])
                     dy = float(shifts[t, 1])
                     if abs(dx) >= 1e-7 or abs(dy) >= 1e-7:
-                        px_ang = (-2.0 * np.pi * dx) * fx_full
-                        py_ang = (-2.0 * np.pi * dy) * fy
+                        if use_4d_native:
+                            px_ang = (-2.0 * np.pi * dx) * fx_4d
+                            py_ang = (-2.0 * np.pi * dy) * fy_4d
+                        else:
+                            px_ang = (-2.0 * np.pi * dx) * fx_full
+                            py_ang = (-2.0 * np.pi * dy) * fy
                         cx = self.fft._to_tt(np.cos(px_ang), tile=True)
                         sx = self.fft._to_tt(np.sin(px_ang), tile=True)
                         cy = self.fft._to_tt(np.cos(py_ang), tile=True)
                         sy = self.fft._to_tt(np.sin(py_ang), tile=True)
-                        tr = ttnn.sub(ttnn.mul(yr, cx), ttnn.mul(yi, sx))
-                        ti = ttnn.add(ttnn.mul(yr, sx), ttnn.mul(yi, cx))
+                        tr = ttnn.mul(yr, cx)
+                        m1 = ttnn.mul(yi, sx)
+                        ttnn.sub_(tr, m1)
+                        ttnn.deallocate(m1)
+                        ti = ttnn.mul(yr, sx)
                         ttnn.deallocate(yr)
+                        m2 = ttnn.mul(yi, cx)
                         ttnn.deallocate(yi)
+                        ttnn.add_(ti, m2)
+                        ttnn.deallocate(m2)
                         ttnn.deallocate(cx)
                         ttnn.deallocate(sx)
-                        yr = ttnn.sub(ttnn.mul(tr, cy), ttnn.mul(ti, sy))
-                        yi = ttnn.add(ttnn.mul(tr, sy), ttnn.mul(ti, cy))
+                        yr = ttnn.mul(tr, cy)
+                        m3 = ttnn.mul(ti, sy)
+                        ttnn.sub_(yr, m3)
+                        ttnn.deallocate(m3)
+                        yi = ttnn.mul(tr, sy)
                         ttnn.deallocate(tr)
+                        m4 = ttnn.mul(ti, cy)
                         ttnn.deallocate(ti)
+                        ttnn.add_(yi, m4)
+                        ttnn.deallocate(m4)
                         ttnn.deallocate(cy)
                         ttnn.deallocate(sy)
 
@@ -738,35 +894,24 @@ class MotionCor3Engine:
                 if sum_r is None:
                     sum_r, sum_i = sr, si
                     if use_dw:
-                        wt_tt = step_w_tt
+                        wt_tt = ttnn.clone(step_w_tt)
                         dw_r = ttnn.mul(sr, wt_tt)
                         dw_i = ttnn.mul(si, wt_tt)
                 else:
-                    nxt_r = ttnn.add(sum_r, sr)
-                    nxt_i = ttnn.add(sum_i, si)
-                    ttnn.deallocate(sum_r)
-                    ttnn.deallocate(sum_i)
-                    sum_r, sum_i = nxt_r, nxt_i
+                    ttnn.add_(sum_r, sr)
+                    ttnn.add_(sum_i, si)
                     if use_dw:
-                        nxt_wt = ttnn.mul(wt_tt, step_w_tt)
-                        if wt_tt is not step_w_tt:
-                            ttnn.deallocate(wt_tt)
-                        wt_tt = nxt_wt
-                        wr = ttnn.mul(sr, wt_tt)
-                        wi = ttnn.mul(si, wt_tt)
-                        nxt_dr = ttnn.add(dw_r, wr)
-                        nxt_di = ttnn.add(dw_i, wi)
-                        ttnn.deallocate(dw_r)
-                        ttnn.deallocate(dw_i)
-                        ttnn.deallocate(wr)
-                        ttnn.deallocate(wi)
-                        dw_r, dw_i = nxt_dr, nxt_di
+                        ttnn.multiply_(wt_tt, step_w_tt)
+                        ttnn.multiply_(sr, wt_tt)
+                        ttnn.multiply_(si, wt_tt)
+                        ttnn.add_(dw_r, sr)
+                        ttnn.add_(dw_i, si)
                     ttnn.deallocate(sr)
                     ttnn.deallocate(si)
 
             # Final inverse FFT directly on device when tile-aligned
-            if use_padded and out_h % 32 == 0 and out_w % 32 == 0:
-                unw_tt = self.fft.irfft2_device(sum_r, sum_i, out_h, out_w)
+            if use_4d_native:
+                unw_tt = self.fft.irfft2_device_4d(sum_r, sum_i, out_h, out_w)
                 ttnn.deallocate(sum_r)
                 ttnn.deallocate(sum_i)
                 sum_unweighted = (self.fft._from_tt(unw_tt) * crop_scale).astype(np.float32, copy=False)
@@ -774,13 +919,29 @@ class MotionCor3Engine:
 
                 sum_dw: np.ndarray | None = None
                 if use_dw and dw_r is not None and dw_i is not None:
-                    dw_rn = ttnn.mul(dw_r, inv_norm_tt)
-                    dw_in = ttnn.mul(dw_i, inv_norm_tt)
+                    ttnn.multiply_(dw_r, inv_norm_tt)
+                    ttnn.multiply_(dw_i, inv_norm_tt)
+                    dw_tt = self.fft.irfft2_device_4d(dw_r, dw_i, out_h, out_w)
                     ttnn.deallocate(dw_r)
                     ttnn.deallocate(dw_i)
-                    dw_tt = self.fft.irfft2_device(dw_rn, dw_in, out_h, out_w)
-                    ttnn.deallocate(dw_rn)
-                    ttnn.deallocate(dw_in)
+                    sum_dw = (self.fft._from_tt(dw_tt) * crop_scale).astype(np.float32, copy=False)
+                    ttnn.deallocate(dw_tt)
+                return sum_unweighted, sum_dw
+
+            if use_padded and out_h % 32 == 0 and out_w % 32 == 0:
+                unw_tt = self.fft.irfft2_device(sum_r, sum_i, out_h, out_w)
+                ttnn.deallocate(sum_r)
+                ttnn.deallocate(sum_i)
+                sum_unweighted = (self.fft._from_tt(unw_tt) * crop_scale).astype(np.float32, copy=False)
+                ttnn.deallocate(unw_tt)
+
+                sum_dw = None
+                if use_dw and dw_r is not None and dw_i is not None:
+                    ttnn.multiply_(dw_r, inv_norm_tt)
+                    ttnn.multiply_(dw_i, inv_norm_tt)
+                    dw_tt = self.fft.irfft2_device(dw_r, dw_i, out_h, out_w)
+                    ttnn.deallocate(dw_r)
+                    ttnn.deallocate(dw_i)
                     sum_dw = (self.fft._from_tt(dw_tt) * crop_scale).astype(np.float32, copy=False)
                     ttnn.deallocate(dw_tt)
                 return sum_unweighted, sum_dw
@@ -839,20 +1000,46 @@ class MotionCor3Engine:
         if xcf_bin > 1 and h % xcf_bin == 0 and w % xcf_bin == 0 and (self.device is not None or cfg.patch_x > 1 or cfg.patch_y > 1):
             # Fast box-downsampled XCF avoids T full-res 4k FFTs before alignment
             xcf_frames = _box_downsample(frames, xcf_bin)
-            xcf_specs = self.fft.rfft2(xcf_frames)
+            if self.device is not None and xcf_h % 32 == 0 and xcf_w % 32 == 0:
+                xcf_shifts = self._align_frames_on_device(
+                    xcf_frames,
+                    bfactor=cfg.bfactor,
+                    max_iter=cfg.max_iter,
+                    tol_px=cfg.tol_px / float(xcf_bin),
+                    search_window=cfg.search_window,
+                )
+            else:
+                xcf_specs = self.fft.rfft2(xcf_frames)
+                xcf_shifts = self._align_spectra_iterative(
+                    xcf_specs,
+                    xcf_h,
+                    xcf_w,
+                    bfactor=cfg.bfactor,
+                    max_iter=cfg.max_iter,
+                    tol_px=cfg.tol_px / float(xcf_bin),
+                    search_window=cfg.search_window,
+                )
         else:
-            frame_specs = self.fft.rfft2(frames)
-            xcf_specs = fourier_crop_rfft2(frame_specs, xcf_h, xcf_w)
-
-        xcf_shifts = self._align_spectra_iterative(
-            xcf_specs,
-            xcf_h,
-            xcf_w,
-            bfactor=cfg.bfactor,
-            max_iter=cfg.max_iter,
-            tol_px=cfg.tol_px / float(xcf_bin),
-            search_window=cfg.search_window,
-        )
+            if self.device is not None and xcf_bin == 1 and h % 32 == 0 and w % 32 == 0 and h <= 2048 and w <= 2048:
+                xcf_shifts = self._align_frames_on_device(
+                    frames,
+                    bfactor=cfg.bfactor,
+                    max_iter=cfg.max_iter,
+                    tol_px=cfg.tol_px / float(xcf_bin),
+                    search_window=cfg.search_window,
+                )
+            else:
+                frame_specs = self.fft.rfft2(frames)
+                xcf_specs = fourier_crop_rfft2(frame_specs, xcf_h, xcf_w)
+                xcf_shifts = self._align_spectra_iterative(
+                    xcf_specs,
+                    xcf_h,
+                    xcf_w,
+                    bfactor=cfg.bfactor,
+                    max_iter=cfg.max_iter,
+                    tol_px=cfg.tol_px / float(xcf_bin),
+                    search_window=cfg.search_window,
+                )
         global_shifts = np.empty_like(xcf_shifts)
         global_shifts[:, 0] = xcf_shifts[:, 0] * (float(w) / float(xcf_w))
         global_shifts[:, 1] = xcf_shifts[:, 1] * (float(h) / float(xcf_h))
@@ -963,16 +1150,26 @@ class MotionCor3Engine:
                                 patch_buf[t] = crop.reshape(pxh, p_bin, pxw, p_bin).mean(axis=(1, 3))
                             else:
                                 patch_buf[t] = crop
-                    patch_specs = self.fft.rfft2(patch_buf) * res_ramp
-                    local_sh = self._align_spectra_iterative(
-                        patch_specs,
-                        pxh,
-                        pxw,
-                        bfactor=cfg.bfactor,
-                        max_iter=max(3, cfg.max_iter - 2),
-                        tol_px=cfg.tol_px / float(p_bin),
-                        search_window=min(cfg.search_window, pxh // 2, pxw // 2),
-                    )
+                    if self.device is not None and pxh % 32 == 0 and pxw % 32 == 0:
+                        local_sh = self._align_frames_on_device(
+                            patch_buf,
+                            bfactor=cfg.bfactor,
+                            max_iter=max(3, cfg.max_iter - 2),
+                            tol_px=cfg.tol_px / float(p_bin),
+                            search_window=min(cfg.search_window, pxh // 2, pxw // 2),
+                            pre_shifts=(res_gx, res_gy),
+                        )
+                    else:
+                        patch_specs = self.fft.rfft2(patch_buf) * res_ramp
+                        local_sh = self._align_spectra_iterative(
+                            patch_specs,
+                            pxh,
+                            pxw,
+                            bfactor=cfg.bfactor,
+                            max_iter=max(3, cfg.max_iter - 2),
+                            tol_px=cfg.tol_px / float(p_bin),
+                            search_window=min(cfg.search_window, pxh // 2, pxw // 2),
+                        )
                     patch_shifts[iy, ix] = local_sh * float(p_bin)
 
             # Fit 2D quadratic polynomial per frame (local residual on top of global)
@@ -990,7 +1187,7 @@ class MotionCor3Engine:
                 sum_dw = None
             elif self.device is not None:
                 sum_unweighted, sum_dw = self._accumulate_fourier_on_device(
-                    _iter_warped_frames_poly(frames, global_shifts, patch_coeffs),
+                    _prefetch_iter(_iter_warped_frames_poly(frames, global_shifts, patch_coeffs), maxsize=2),
                     None,
                     out_h,
                     out_w,
