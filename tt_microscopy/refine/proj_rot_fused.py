@@ -194,3 +194,18 @@ def get_fused_fold_sources(rot_dir: Path) -> tuple[str, str]:
 
     _COMPUTE_CACHE, _WRITER_CACHE = csrc, wsrc
     return _COMPUTE_CACHE, _WRITER_CACHE
+
+
+def get_fused_fold_paths(rot_dir):
+    """Materialize fused FOLD=4 compute.cpp and writer.cpp on disk under refine/kernels/proj_rot_fused
+    so tt-metal uses FILE_PATH and persistent JIT caching."""
+    kdir = Path(__file__).resolve().parent / "kernels" / "proj_rot_fused"
+    kdir.mkdir(parents=True, exist_ok=True)
+    c_src, w_src = get_fused_fold_sources(rot_dir)
+    c_path = kdir / "compute.cpp"
+    w_path = kdir / "writer.cpp"
+    if not c_path.exists() or c_path.read_text() != c_src:
+        c_path.write_text(c_src)
+    if not w_path.exists() or w_path.read_text() != w_src:
+        w_path.write_text(w_src)
+    return str(c_path), str(w_path)

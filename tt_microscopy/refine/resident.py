@@ -242,6 +242,7 @@ class Resident:
         self.lanes = {}         # key -> wavg_shells' pixel layout (host side)
         self._dst_plain = {}    # (P, NC) -> int32 flat index in [NC, 32, 96]
         self._lane_xy = {}      # key -> (lx_far, ly_far, lx, ly, pix_i32, dst_flat)
+        self._bal_xy = {}       # key -> (bx_far, by_far, bx, by, pix_i32, dst_flat, NC)
         self.model_key = self.ref_key = None
         self._rmin_ovf = 0
         self._dense_ovf = {}
@@ -399,7 +400,6 @@ class Resident:
             self.model_key = key
             self.refs, self.bal, self.ref_key = e["refs"], e["bal"], e["ref_key"]
             self._rmin_ovf = 0
-        self._dense_ovf = {}
         if maxR2 is not None:
             self.set_radius(maxR2)
         return True
@@ -528,7 +528,6 @@ class Resident:
             e = self.models[self.model_key]
             e["refs"], e["bal"], e["ref_key"] = [], None, None
         self._rmin_ovf = 0
-        self._dense_ovf = {}
 
     # ---- reference side ------------------------------------------------------------------------------------
     def _kchip(self, re, im):
@@ -793,7 +792,7 @@ class Resident:
             if t_thr is not None:
                 ttnn.deallocate(t_thr)
         out = self._window_cut(None, rr, oo, vv, plt, window, pn, N, total_O)
-        if not skip_compact and compact_chunks and len(out[0]) * 6 >= len(dr) * total_O:
+        if self.dev is not None and not skip_compact and compact_chunks and len(out[0]) * 12 >= len(dr) * total_O:
             self._dense_ovf[dkey] = self._dense_ovf.get(dkey, 0) + 1
         self._sub("rd_post_s", ts)
         return out
@@ -1620,11 +1619,42 @@ class Resident:
             return fast
         return None
 
+    def _get_bal_layout(self, key, x, y):
+        """Split P pixels evenly across the 2*NC half-chunks (0..511 reader, 512..1023 writer)
+        so proj_rot dual-RISC-V trilinear gather is 50/50 balanced in every chunk."""
+        bxy = self._bal_xy.get(key)
+        if bxy is not None:
+            return bxy
+        P = len(x)
+        NC = -(-P // 1024)
+        nh = 2 * NC
+        q, rem = divmod(P, nh)
+        slots = []
+        for h in range(nh):
+            cnt = q + (1 if h < rem else 0)
+            if cnt:
+                slots.append(np.arange(h * 512, h * 512 + cnt, dtype=np.int32))
+        slot = np.concatenate(slots)
+        pix_i32 = np.arange(P, dtype=np.int32)
+        dst_flat = slot_to_dst_rm(slot) if PAGE_KERN else slot_to_dst_flat(slot)
+        ord_d = np.argsort(dst_flat, kind="stable")
+        pix_i32 = np.ascontiguousarray(pix_i32[ord_d], dtype=np.int32)
+        dst_flat = np.ascontiguousarray(dst_flat[ord_d], dtype=np.int32)
+        bx_far = np.full(NC * 1024, FAR, np.float32); bx_far[slot] = x
+        by_far = np.full(NC * 1024, FAR, np.float32); by_far[slot] = y
+        bx = np.zeros(NC * 1024, np.float32); bx[slot] = x
+        by = np.zeros(NC * 1024, np.float32); by[slot] = y
+        bxy = (bx_far, by_far, bx, by, pix_i32, dst_flat, NC)
+        self._bal_xy[key] = bxy
+        return bxy
+
     def prep_own(self, pkey, xr, xi, w, x, y):
-        """_d2_own_direct's host operands for a later call on pixel set pkey, made now (OVERLAP), or None where that
-        call makes them itself (pixel set not on the chip yet, or no chip pages)."""
-        if (not (OWN_DIRECT and SHIFT) or pkey not in self.pixsets or self.phase.get(pkey) is None
-                or self.pixsets[pkey][1] != len(x)):
+        if not (OWN_DIRECT and SHIFT) or pkey not in self.pixsets or self.pixsets[pkey][1] != len(x):
+            return None
+        if pkey in self._bal_xy and ("bal", pkey) in self.pixsets and self.phase.get(("bal", pkey)) is not None:
+            _, _, _, _, pix_i32, dst_flat, NC = self._bal_xy[pkey]
+            return self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
+        if self.phase.get(pkey) is None:
             return None
         with self._on(pkey):
             return self._direct_operands(xr, xi, w)
@@ -1982,6 +2012,16 @@ class Resident:
             finally:
                 self.set_pixels(key, None, None)
         if OWN_DIRECT:
+            if self.dev is not None and self.P < self.NC * 1024 - 64 and int(os.environ.get("TT_RELION_BAL", "1")):
+                key = self.pkey
+                bx_far, by_far, bx, by, pix_i32, dst_flat, NC = self._get_bal_layout(key, x, y)
+                self.set_pixels(("bal", key), bx_far, by_far)
+                try:
+                    if pre is None and SHIFT and self._turns_ok(bx, by):
+                        pre = self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
+                    return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, bx, by, t0, pre=pre, out_d2=out_d2)
+                finally:
+                    self.set_pixels(key, x, y)
             return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=pre, out_d2=out_d2)
         R1 = -(-int(nt.max()) // 32) * 32
         assert R1 <= RBLK, "more translations per particle than a row block holds"
