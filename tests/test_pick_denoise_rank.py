@@ -465,3 +465,41 @@ def test_denoise_chfirst_unpack_exact() -> None:
     out_ref = _unpack_p2s_2x2_f32(hw_last, 1, 32, 48)
     out_got = _unpack_p2s_2x2_chfirst_f32(ch_first, 1, 32, 48)
     assert np.array_equal(out_ref, out_got)
+
+
+def test_denoise_reflect_indices_and_numpy_bf16_pack_exact():
+    """Per-tile reflect index map and uint32 RNE bf16 s2d/p2s match reference bit-for-bit."""
+    from tt_microscopy.pick._common import bf16_torch_to_float32, float32_to_bf16_torch
+    from tt_microscopy.pick.denoise import (
+        _pack_s2d_2x2_bf16,
+        _pack_s2d_2x2_bf16_np,
+        _reflect_indices,
+        _unpack_p2s_2x2_chfirst_f32,
+    )
+
+    rng = np.random.default_rng(11)
+    for h, w, ps, pad in [(173, 197, 64, 32), (17, 19, 32, 32)]:
+        arr = rng.normal(size=(h, w)).astype(np.float32)
+        ny = max(1, (h + ps - 1) // ps)
+        nx = max(1, (w + ps - 1) // ps)
+        pb, pr = ny * ps - h, nx * ps - w
+        padded = np.pad(arr, ((pad, pad + pb), (pad, pad + pr)), mode="reflect")
+        iy = _reflect_indices(h, pad, pad + pb)
+        ix = _reflect_indices(w, pad, pad + pr)
+        tile = ps + 2 * pad
+        for y0 in (0, (ny - 1) * ps):
+            for x0 in (0, (nx - 1) * ps):
+                got = np.take(arr[iy[y0 : y0 + tile]], ix[x0 : x0 + tile], axis=1)
+                assert np.array_equal(got, padded[y0 : y0 + tile, x0 : x0 + tile])
+
+    x = rng.normal(size=(1, 64, 64)).astype(np.float32)
+    ref_p = _pack_s2d_2x2_bf16(float32_to_bf16_torch(x), 1, 64, 64)
+    got_p = _pack_s2d_2x2_bf16_np(x, 1, 64, 64)
+    assert torch.equal(ref_p.view(torch.uint16), got_p.view(torch.uint16))
+
+    t_cf = torch.randn(1, 4, 32, 32).to(torch.bfloat16)
+    ref_u = bf16_torch_to_float32(
+        t_cf.reshape(1, 2, 2, 32, 32).permute(0, 3, 1, 4, 2).reshape(1, 64, 64).contiguous()
+    )
+    got_u = _unpack_p2s_2x2_chfirst_f32(t_cf, 1, 64, 64)
+    assert np.array_equal(ref_u, got_u)
