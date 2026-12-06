@@ -739,7 +739,7 @@ def _load_lib():
     _TRIED = True
     if os.environ.get("TT_RELION_FAST_OPS", "1") in ("0", ""):
         return None
-    h = hashlib.sha256(_C_SRC.encode()).hexdigest()[:12]
+    h = hashlib.sha256((_C_SRC + "|ffp-contract=off").encode()).hexdigest()[:12]
     cache = os.path.join(os.path.expanduser("~"), ".cache", "tt-microscopy")
     so = os.path.join(cache, f"fast_ops_{h}.so")
     try:
@@ -750,7 +750,12 @@ def _load_lib():
             try:
                 with os.fdopen(fd, "w") as f:
                     f.write(_C_SRC)
-                for _flags in (["-O3", "-march=native", "-fopenmp"], ["-O3", "-fopenmp"], ["-O3"]):
+                for _flags in (
+                    ["-O3", "-march=native", "-ffp-contract=off", "-fopenmp"],
+                    ["-O3", "-ffp-contract=off", "-fopenmp"],
+                    ["-O3", "-ffp-contract=off"],
+                    ["-O3"],
+                ):
                     try:
                         subprocess.check_call(
                             ["cc"] + _flags + ["-shared", "-fPIC", tmp_c, "-lm", "-o", tmp_so],
