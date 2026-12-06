@@ -311,19 +311,21 @@ def _iter_warped_frames_poly(
     patch_coeffs: np.ndarray,
     *,
     max_workers: int = 4,
+    as_bf16: bool = False,
 ) -> Iterable[np.ndarray]:
     """Stream warped frames in order, overlapping CPU warping with device consumers."""
     n_frames, h, w = frames.shape
-    from tt_microscopy.preprocess._motioncorr_fast import warp_frame_poly_fast
+    from tt_microscopy.preprocess._motioncorr_fast import warp_frame_poly_bf16_fast, warp_frame_poly_fast
 
+    warp_fn = warp_frame_poly_bf16_fast if as_bf16 else warp_frame_poly_fast
     if n_frames > 0:
-        first = warp_frame_poly_fast(
+        first = warp_fn(
             frames[0], patch_coeffs[0], float(global_shifts[0, 0]), float(global_shifts[0, 1])
         )
         if first is not None:
             yield first
             for t in range(1, n_frames):
-                warped = warp_frame_poly_fast(
+                warped = warp_fn(
                     frames[t], patch_coeffs[t], float(global_shifts[t, 0]), float(global_shifts[t, 1])
                 )
                 assert warped is not None
@@ -789,6 +791,8 @@ class MotionCor3Engine:
         w_work = self.fft.rfft2_padded_width(h, w) if use_padded else w_half
         out_w_work = w_work if use_padded else out_w_half
 
+        fx_tt: Any = None
+        fy_tt: Any = None
         if use_4d_native:
             h1, h2 = factor_length(h)
             w1, w2 = factor_length(w)
@@ -797,11 +801,17 @@ class MotionCor3Engine:
             fx_4d = np.zeros((w_work,), dtype=np.float32)
             fx_4d[:w_half] = np.fft.rfftfreq(w).astype(np.float32)
             fx_4d = fx_4d.reshape(w2_keep, w1, 1, 1)
+            if shifts is not None:
+                fx_tt = self.fft._to_tt(fx_4d, tile=True)
+                fy_tt = self.fft._to_tt(fy_4d, tile=True)
         else:
             h1 = h2 = w1 = w2 = w2_keep = 0
             fy = np.fft.fftfreq(h).astype(np.float32)[:, None]
             fx_full = np.zeros((1, w_work), dtype=np.float32)
             fx_full[0, :w_half] = np.fft.rfftfreq(w).astype(np.float32)
+            if shifts is not None:
+                fx_tt = self.fft._to_tt(fx_full, tile=True)
+                fy_tt = self.fft._to_tt(fy, tile=True)
 
         use_dw = dose_per_frame is not None and dose_per_frame > 0.0
         step_w_tt: Any = None
@@ -866,9 +876,52 @@ class MotionCor3Engine:
         dw_r: Any = None
         dw_i: Any = None
 
+        use_bf16_h2d = (
+            self.fft.precision == "fast"
+            and use_4d_native
+            and (h * w) >= 1024 * 1024
+        )
+        torch_mod = self.fft._torch
+        from tt_microscopy.preprocess._motioncorr_fast import f32_to_bf16_fast
+
+        def _iter_bf16_frames() -> Iterable[Any]:
+            for f in frames:
+                if isinstance(f, np.ndarray) and f.dtype == np.uint16 and f.flags.c_contiguous:
+                    yield torch_mod.from_numpy(f).view(torch_mod.bfloat16).reshape(h, w1, w2)
+                else:
+                    u16 = f32_to_bf16_fast(f)
+                    if u16 is not None:
+                        yield torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w1, w2)
+                    else:
+                        t_f32 = torch_mod.from_numpy(np.ascontiguousarray(f, dtype=np.float32))
+                        yield t_f32.reshape(h, w1, w2).to(torch_mod.bfloat16)
+
+        # If caller already passes a prefetched generator (5x5 warp), avoid double-threading
+        if use_bf16_h2d:
+            frame_iter: Iterable[Any] = (
+                _prefetch_iter(_iter_bf16_frames(), maxsize=2)
+                if isinstance(frames, np.ndarray)
+                else _iter_bf16_frames()
+            )
+        else:
+            frame_iter = frames
+
         try:
-            for t, frame in enumerate(frames):
-                if use_4d_native:
+            for t, frame in enumerate(frame_iter):
+                if use_bf16_h2d:
+                    rm_bf = ttnn.from_torch(
+                        frame,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=self.device,
+                    )
+                    tl_bf = ttnn.tilize(rm_bf)
+                    ttnn.deallocate(rm_bf)
+                    xr3 = ttnn.typecast(tl_bf, ttnn.float32)
+                    ttnn.deallocate(tl_bf)
+                    yr, yi = self.fft.rfft2_device_4d(xr3, h, w)
+                    ttnn.deallocate(xr3)
+                elif use_4d_native:
                     xr3 = self.fft._to_tt(frame.reshape(h, w1, w2), tile=True)
                     yr, yi = self.fft.rfft2_device_4d(xr3, h, w)
                     ttnn.deallocate(xr3)
@@ -881,16 +934,14 @@ class MotionCor3Engine:
                     dx = float(shifts[t, 0])
                     dy = float(shifts[t, 1])
                     if abs(dx) >= 1e-7 or abs(dy) >= 1e-7:
-                        if use_4d_native:
-                            px_ang = (-2.0 * np.pi * dx) * fx_4d
-                            py_ang = (-2.0 * np.pi * dy) * fy_4d
-                        else:
-                            px_ang = (-2.0 * np.pi * dx) * fx_full
-                            py_ang = (-2.0 * np.pi * dy) * fy
-                        cx = self.fft._to_tt(np.cos(px_ang), tile=True)
-                        sx = self.fft._to_tt(np.sin(px_ang), tile=True)
-                        cy = self.fft._to_tt(np.cos(py_ang), tile=True)
-                        sy = self.fft._to_tt(np.sin(py_ang), tile=True)
+                        px_ang = ttnn.mul(fx_tt, float(-2.0 * np.pi * dx))
+                        py_ang = ttnn.mul(fy_tt, float(-2.0 * np.pi * dy))
+                        cx = ttnn.cos(px_ang)
+                        sx = ttnn.sin(px_ang)
+                        ttnn.deallocate(px_ang)
+                        cy = ttnn.cos(py_ang)
+                        sy = ttnn.sin(py_ang)
+                        ttnn.deallocate(py_ang)
                         tr = ttnn.mul(yr, cx)
                         m1 = ttnn.mul(yi, sx)
                         ttnn.sub_(tr, m1)
@@ -1007,6 +1058,9 @@ class MotionCor3Engine:
                 sum_dw = (self.fft.irfft2(dw_spec, s=(out_h, out_w)) * crop_scale).astype(np.float32)
             return sum_unweighted, sum_dw
         finally:
+            for _ft in (fx_tt, fy_tt):
+                if _ft is not None:
+                    ttnn.deallocate(_ft)
             if wt_tt is not None and wt_tt is not step_w_tt:
                 ttnn.deallocate(wt_tt)
             if step_w_tt is not None:
@@ -1238,8 +1292,20 @@ class MotionCor3Engine:
                     sum_unweighted += warped_fr
                 sum_dw = None
             elif self.device is not None:
+                warp_bf16 = (
+                    self.fft.precision == "fast"
+                    and (out_h == h)
+                    and (out_w == w)
+                    and (h % 32 == 0)
+                    and (w % 32 == 0)
+                    and (h * w) >= 1024 * 1024
+                    and self.fft._is_4d_tile_aligned(h, w)
+                )
                 sum_unweighted, sum_dw = self._accumulate_fourier_on_device(
-                    _prefetch_iter(_iter_warped_frames_poly(frames, global_shifts, patch_coeffs), maxsize=2),
+                    _prefetch_iter(
+                        _iter_warped_frames_poly(frames, global_shifts, patch_coeffs, as_bf16=warp_bf16),
+                        maxsize=2,
+                    ),
                     None,
                     out_h,
                     out_w,
