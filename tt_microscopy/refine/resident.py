@@ -25,6 +25,7 @@ import ttnn
 from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
                        dense_window_cut_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
+from .d2_assemble import d2_assemble
 _OZ_CAND_COMPACT = cand_compact
 from . import proj_lerp as _proj_lerp
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
@@ -244,6 +245,7 @@ class Resident:
         self.model_key = self.ref_key = None
         self._rmin_ovf = 0
         self._dense_ovf = {}
+        self._rmap_cache = {}
         self.refs = []          # per orientation chunk: dict(O, B, B2) before the first batch, digits after
         self.bal = None         # the K-diagonal balance of the held reference set, image side, per product
         # where a batch's wall goes: operand build on the host, then the chip (dev_s, split into its phases with
@@ -339,6 +341,23 @@ class Resident:
         return self._mark(name, t0) if SUB else t0
 
     # ---- uploads -------------------------------------------------------------------------------------------
+    def _get_row_map(self, rows, dr):
+        key = (int(rows), dr.tobytes())
+        t = self._rmap_cache.get(key)
+        if t is None:
+            if len(self._rmap_cache) >= 16:
+                for old_t in self._rmap_cache.values():
+                    ttnn.deallocate(old_t)
+                self._rmap_cache.clear()
+            rmap = np.full(int(rows), -1, np.int32)
+            rmap[dr] = np.arange(len(dr), dtype=np.int32)
+            t = ttnn.from_torch(
+                torch.from_numpy(rmap.reshape(int(rows) // 32, 32)),
+                dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev,
+            )
+            self._rmap_cache[key] = t
+        return t
+
     def _put(self, x, layout=ttnn.TILE_LAYOUT):
         return ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)), dtype=ttnn.float32,
                                layout=layout, device=self.dev)
@@ -629,7 +648,7 @@ class Resident:
         self._sub("px_comb_s" if name == "B" else "pn_comb_s", ts)
         return hi, lo
 
-    def _candidates(self, kept, rmin, plt, window, dr, pn, N, rows, rmin_exact=False, rmin_lazy=False):
+    def _candidates(self, kept, rmin, plt, window, dr, pn, N, rows, rmin_exact=False, rmin_lazy=False, dense_compacted=False):
         """The samples within window of each particle's best, from the matrices kept on the chip (value = d2 / 2 +
         orientation prior / 2). rmin [R]: each row's minimum as the chip reduced it; when rmin_exact=False
         (ttnn.min, bf16-class), the chip window is wider by 2^-6; when rmin_exact=True (exact IEEE fp32 row_min),
@@ -647,11 +666,6 @@ class Resident:
             th[dr] = (best[pn] + window - plt) / 2 + marg
             return th
 
-        thr = _make_thr(rmin, rmin_exact)
-        thr_f = thr[dr].astype(np.float32)
-        t_thr = None
-        row_of = np.full(rows, -1, np.int64)
-        row_of[dr] = np.arange(len(dr))
         rr, oo, vv = [], [], []
         total_O = sum(O for _, _, O in kept)
         g = None if self.dev is None else self.dev.compute_with_storage_grid_size()
@@ -663,15 +677,22 @@ class Resident:
                 small_chunks.append((D, o0, O))
             else:
                 compact_chunks.append((D, o0, O))
+        dkey = (self.model_key, total_O)
+        skip_compact = (rmin is None) or (bool(compact_chunks) and self._dense_ovf.get(dkey, 0) >= 1)
+        if rmin is not None:
+            thr = _make_thr(rmin, rmin_exact)
+            thr_f = thr[dr].astype(np.float32)
+        else:
+            thr = thr_f = None
+        t_thr = None
+        row_of = np.full(rows, -1, np.int64)
+        row_of[dr] = np.arange(len(dr))
         def _dense_filter(D, o0, O):
             d = ttnn.to_torch(D).numpy()[dr, :O]
             i = np.flatnonzero(d < thr_f[:, None])
             if len(i):
                 r_, c_ = np.divmod(i, O)
                 rr.append(r_); oo.append(c_ + o0); vv.append(d.reshape(-1)[i])
-
-        dkey = (self.model_key, total_O)
-        skip_compact = bool(compact_chunks) and self._dense_ovf.get(dkey, 0) >= 2
         overflowed = list(compact_chunks) if skip_compact else []
         if compact_chunks and not skip_compact:
             t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
@@ -746,7 +767,8 @@ class Resident:
                 ttnn.deallocate(D)
             if t_thr is not None:
                 ttnn.deallocate(t_thr)
-            fast_dense = dense_window_cut_fast(dense_raw, dr, plt, pn, N, window)
+            dr_eff = np.arange(len(dr), dtype=np.int64) if dense_compacted else dr
+            fast_dense = dense_window_cut_fast(dense_raw, dr_eff, plt, pn, N, window)
             if fast_dense is not None:
                 r_out, o_out, dl_out, best_out = fast_dense
                 self.c["cand"] = self.c.get("cand", 0) + len(r_out)
@@ -771,6 +793,8 @@ class Resident:
             if t_thr is not None:
                 ttnn.deallocate(t_thr)
         out = self._window_cut(None, rr, oo, vv, plt, window, pn, N, total_O)
+        if not skip_compact and compact_chunks and len(out[0]) * 6 >= len(dr) * total_O:
+            self._dense_ovf[dkey] = self._dense_ovf.get(dkey, 0) + 1
         self._sub("rd_post_s", ts)
         return out
 
@@ -1215,6 +1239,16 @@ class Resident:
         rmin_exact = ((rmin_env in ("1", "always", "true")) or (rmin_auto and self._rmin_ovf >= 2)) and (self.dev is not None)
         rmin_lazy = ((rmin_env in ("lazy", "2")) or (rmin_auto and not rmin_exact)) and (self.dev is not None)
         rmin_onchip = int(os.environ.get("TT_RELION_RMIN_ONCHIP", "1") not in ("", "0"))
+        g_dev = None if self.dev is None else self.dev.compute_with_storage_grid_size()
+        max_cores_d2 = 0 if g_dev is None else int(g_dev.x) * int(g_dev.y)
+        skip_rmin = False
+        if prior is not None:
+            if self._dense_ovf.get((self.model_key, len(eul)), 0) >= 1:
+                skip_rmin = True
+            elif max_cores_d2 > 0 and len(eul) <= OCH:
+                nc_s = min(max_cores_d2, (rows // 32) * (-(-len(eul) // 32)))
+                if nc_s > 0 and rows * len(eul) <= 2 * nc_s * 4096:
+                    skip_rmin = True
         for o0 in range(0, len(eul), omax):
             if held:
                 refs, (s, s2) = self.refs, self.bal
@@ -1328,14 +1362,9 @@ class Resident:
                     Ch, Cl = self._product(Ad, ea, rows, r, "B", n)
                     Nh, Nl = self._product(A2d, ea2, nb, r, "B2", n2)
                     ts = time.time()
-                    # d2 / 2 = (sum w|X|^2 + sum w|P|^2) / 2 - cross, rounded once at the end. The first term is the
-                    # particle's alone: summed on the norm rows, then copied over the particle's translation slots.
-                    sh, se = tsum(ttnn.multiply(Nh, 0.5), ttnn.add(ttnn.multiply(Nh, 0.0), t_nxh))
-                    lo = ttnn.add(ttnn.add(se, ttnn.multiply(Nl, 0.5)), t_nxl)
-                    for t in (Nh, Nl):
-                        ttnn.deallocate(t)
-                    if prior is not None:           # the orientation prior belongs to the column: one more TwoSum here
-                        Op = int(sh.shape[1])
+                    t_ph = t_pl = None
+                    if prior is not None:
+                        Op = int(Nh.shape[1])
                         p_chunk = plo[oo:oo + r["O"]]
                         if r["O"] < Op or p_chunk.any():
                             if rkey is not None and "_p" in r and np.array_equal(p_chunk, r["_p"]):
@@ -1351,36 +1380,57 @@ class Resident:
                                         if old_k in r:
                                             ttnn.deallocate(r[old_k])
                                     r["_p"], r["_tph"], r["_tpl"] = p_chunk.copy(), t_ph, t_pl
+                    use_rm = (self.dev is not None) and (prior is None or skip_rmin)
+                    rmap_t = self._get_row_map(rows, dr) if use_rm else None
+                    if self.dev is not None:
+                        D = d2_assemble(Ch, Cl, Nh, Nl, t_nxh, t_nxl, t_ph, t_pl,
+                                        row_map_t=rmap_t, R_out=len(dr) if use_rm else 0)
+                        sh = lo = None
+                        for t in (Nh, Nl):
+                            ttnn.deallocate(t)
+                        if rkey is None and t_ph is not None:
+                            for t in (t_ph, t_pl):
+                                ttnn.deallocate(t)
+                    else:
+                        sh, se = tsum(ttnn.multiply(Nh, 0.5), ttnn.add(ttnn.multiply(Nh, 0.0), t_nxh))
+                        lo = ttnn.add(ttnn.add(se, ttnn.multiply(Nl, 0.5)), t_nxl)
+                        for t in (Nh, Nl):
+                            ttnn.deallocate(t)
+                        if t_ph is not None:
                             sh, sp = tsum(sh, ttnn.add(ttnn.multiply(sh, 0.0), t_ph))
                             lo = ttnn.add(ttnn.add(lo, sp), t_pl)
                             if rkey is None:
                                 for t in (t_ph, t_pl):
                                     ttnn.deallocate(t)
-                    sh, lo = _rep(sh, rows // nb), _rep(lo, rows // nb)
-                    dh, de = tsum(sh, ttnn.neg(Ch))
-                    D = ttnn.add(dh, ttnn.subtract(ttnn.add(de, lo), Cl))
+                        sh, lo = _rep(sh, rows // nb), _rep(lo, rows // nb)
+                        dh, de = tsum(sh, ttnn.neg(Ch))
+                        D = ttnn.add(dh, ttnn.subtract(ttnn.add(de, lo), Cl))
                 self._sub("p_asm_s", ts)
                 if not pipe:
                     t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, -(-r["O"] // OBLK), prior is not None))
                 if prior is None:
-                    np.multiply(ttnn.to_torch(D).numpy()[dr, :r["O"]], 2.0, out=out[:, oo:oo + r["O"]])     # the chip holds d2 / 2
+                    d_arr = ttnn.to_torch(D).numpy()
+                    d_view = d_arr[:, :r["O"]] if (not hifi4 and self.dev is not None) else d_arr[dr, :r["O"]]
+                    np.multiply(d_view, 2.0, out=out[:, oo:oo + r["O"]])     # the chip holds d2 / 2
                 else:                           # the row minima come back; the matrix waits for its window
-                    if rmin_exact:
-                        rmin_items.append(row_min_enqueue(D, r["O"]))
-                    else:
-                        m = ttnn.min(D, dim=-1, keepdim=True)
-                        if rmin_onchip:
-                            if t_rmin is None:
-                                t_rmin = m
-                            else:
-                                m2 = ttnn.minimum(t_rmin, m)
-                                ttnn.deallocate(t_rmin); ttnn.deallocate(m)
-                                t_rmin = m2
+                    if not skip_rmin:
+                        if rmin_exact:
+                            rmin_items.append(row_min_enqueue(D, r["O"]))
                         else:
-                            rmin.append(ttnn.to_torch(m).double().numpy().reshape(-1)[dr])
-                            ttnn.deallocate(m)
+                            m = ttnn.min(D, dim=-1, keepdim=True)
+                            if rmin_onchip:
+                                if t_rmin is None:
+                                    t_rmin = m
+                                else:
+                                    m2 = ttnn.minimum(t_rmin, m)
+                                    ttnn.deallocate(t_rmin); ttnn.deallocate(m)
+                                    t_rmin = m2
+                            else:
+                                rmin.append(ttnn.to_torch(m).double().numpy().reshape(-1)[dr])
+                                ttnn.deallocate(m)
                     kept.append((D, oo, r["O"]))
-                    self._sub("rd_min_s", t0)
+                    if not skip_rmin:
+                        self._sub("rd_min_s", t0)
                 if not pipe:
                     t0 = self._mark("read_s", t0)
                 oo += r["O"]
@@ -1398,7 +1448,9 @@ class Resident:
                         if isinstance(v, ttnn.Tensor):
                             ttnn.deallocate(v)
         if prior is not None:
-            if rmin_exact:
+            if skip_rmin:
+                rmin_arr = None
+            elif rmin_exact:
                 rmin_arr = row_min_finish(rmin_items, dr)
                 self._sub("rd_min_s", t0)
             elif t_rmin is not None:
@@ -1408,7 +1460,8 @@ class Resident:
             else:
                 rmin_arr = np.min(rmin, 0)
             out = self._candidates(kept, rmin_arr, plt, window, dr, pn, len(xr), rows,
-                                   rmin_exact=rmin_exact, rmin_lazy=rmin_lazy)
+                                   rmin_exact=rmin_exact, rmin_lazy=rmin_lazy,
+                                   dense_compacted=(skip_rmin and not hifi4 and self.dev is not None))
             if PIPE_FINE and not SUB:
                 self._mark_host("read_s", t0)
             else:
@@ -1665,19 +1718,21 @@ class Resident:
                 else:
                     t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
                 p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
-                use_fast_fold = (
+                use_fused_fold = (
                     shells is None and OWN_FOLD and FAST_FOLD
-                    and fold_lanes_fp32 is not None and proj_rot is _proj_lerp.proj_rot
-                    and len(oi) * NG * T * 4096 <= min(max(self.free // 3, 1 << 28), 1 << 31)
+                    and proj_rot is _proj_lerp.proj_rot
                 )
-                D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
-                             fold=bool(OWN_FOLD) and not use_fast_fold, groups=NG,
-                             half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
-                             shell_f32=SHELL_F32)
-                if use_fast_fold:
-                    F = fold_lanes_fp32(D)
-                    ttnn.deallocate(D)
-                    D = F
+                use_fast_fold = False
+                if use_fused_fold:
+                    D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
+                                 fold=False, groups=NG, half=chip and HALF, shells=None,
+                                 part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
+                                 fused_fold=True)
+                else:
+                    D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
+                                 fold=bool(OWN_FOLD), groups=NG,
+                                 half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
+                                 shell_f32=SHELL_F32)
                 t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, getattr(proj_rot, "last_variant", None)), len(oi))
                 sh = None
                 v = None
@@ -1712,8 +1767,11 @@ class Resident:
                         assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
                         u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
                         v, sh = u64.sum(-1) * 2.0 ** -40, u64[:, :, :shells[2]] * 2.0 ** -40
-                elif use_fast_fold:
-                    v = np.ascontiguousarray(ttnn.to_torch(D).numpy()).reshape(-1)[:len(oi) * NG * T].reshape(len(oi), NG * T)
+                elif use_fused_fold or use_fast_fold:
+                    if use_fused_fold:
+                        v = np.ascontiguousarray(ttnn.to_torch(D).numpy())[:, :NG * T]
+                    else:
+                        v = np.ascontiguousarray(ttnn.to_torch(D).numpy()).reshape(-1)[:len(oi) * NG * T].reshape(len(oi), NG * T)
                     if direct_d2:
                         off_p = 0
                         for i, doff in zip(ids, d2_off[ids]):
