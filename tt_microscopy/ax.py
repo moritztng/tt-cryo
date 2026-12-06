@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -986,6 +987,44 @@ def build_envelope(
     return envelope
 
 
+def sanitize_json_value(value: Any) -> Any:
+    """Recursively convert non-finite floats (NaN/Inf/-Inf) to None for RFC-8259 JSON."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_json_value(v) for v in value]
+    if type(value).__module__.startswith("numpy") and hasattr(value, "item"):
+        try:
+            scalar = value.item()
+        except (TypeError, ValueError):
+            pass
+        else:
+            if isinstance(scalar, float):
+                return scalar if math.isfinite(scalar) else None
+            if isinstance(scalar, (bool, int, str, type(None))):
+                return scalar
+    return value
+
+
+def dumps_strict_json(
+    payload: Any,
+    *,
+    indent: int | None = None,
+    sort_keys: bool = False,
+) -> str:
+    """Serialize payload to strict RFC-8259 JSON (NaN/Inf -> null, allow_nan=False)."""
+    return json.dumps(
+        sanitize_json_value(payload),
+        indent=indent,
+        sort_keys=sort_keys,
+        allow_nan=False,
+    )
+
+
 def emit_output(
     command: str,
     payload: dict[str, Any],
@@ -1000,7 +1039,7 @@ def emit_output(
     envelope = build_envelope(command, payload, exit_code=exit_code, error=error, args=args)
     if as_json:
         stream = _JSON_STREAM if (_JSON_STREAM is not None and sys.stdout is sys.__stdout__) else sys.stdout
-        stream.write(json.dumps(envelope, indent=2, sort_keys=False) + "\n")
+        stream.write(dumps_strict_json(envelope, indent=2, sort_keys=False) + "\n")
         stream.flush()
     else:
         for line in text_lines:

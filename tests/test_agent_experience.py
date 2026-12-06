@@ -20,10 +20,19 @@ from tt_microscopy.ax import (
     EXIT_RUNTIME,
     EXIT_USAGE,
     classify_exception,
+    dumps_strict_json,
+    emit_output,
+    sanitize_json_value,
 )
 from tt_microscopy.cli import main
 from tt_microscopy.live import LiveConfig, LiveDashboardServer, LiveSession
-from tt_microscopy.pipeline.runner import RECEIPT_FILENAME, plan_pipeline, run_pipeline
+from tt_microscopy.live.state import LiveStateStore
+from tt_microscopy.pipeline.runner import (
+    RECEIPT_FILENAME,
+    plan_pipeline,
+    run_pipeline,
+    write_stage_receipt,
+)
 
 REQUIRED_ENVELOPE_KEYS = {
     "ok",
@@ -396,6 +405,101 @@ def test_subprocess_agent_dogfood_strict_json_stdout():
     assert err_data["ok"] is False
     assert err_data["exit_code"] == EXIT_USAGE
     assert err_data["error"]
+
+
+def _parse_strict_rfc8259(raw: str) -> Any:
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"Non-RFC-8259 JSON token: {token}")
+
+    return json.loads(raw, parse_constant=_reject_constant)
+
+
+def test_strict_json_sanitization_ax_receipt_and_live(tmp_path: Path, capsys, monkeypatch):
+    import numpy as np
+
+    sample = {
+        "nan": float("nan"),
+        "pos_inf": float("inf"),
+        "neg_inf": float("-inf"),
+        "np_nan32": np.float32(np.nan),
+        "np_inf64": np.float64(np.inf),
+        "np_ok32": np.float32(1.25),
+        "np_int": np.int64(7),
+        "nested": (1.5, float("nan"), {"x": float("-inf"), "ok": True}),
+    }
+    sanitized = sanitize_json_value(sample)
+    assert sanitized["nan"] is None
+    assert sanitized["pos_inf"] is None
+    assert sanitized["neg_inf"] is None
+    assert sanitized["np_nan32"] is None
+    assert sanitized["np_inf64"] is None
+    assert sanitized["np_ok32"] == pytest.approx(1.25)
+    assert sanitized["np_int"] == 7
+    assert sanitized["nested"] == [1.5, None, {"x": None, "ok": True}]
+
+    strict_text = dumps_strict_json(sample)
+    parsed = _parse_strict_rfc8259(strict_text)
+    assert parsed["nan"] is None
+    assert parsed["pos_inf"] is None
+    assert parsed["neg_inf"] is None
+    assert parsed["nested"][1] is None
+
+    # 1. emit_output(..., as_json=True) produces strict RFC-8259 JSON
+    emit_output(
+        "pick",
+        {"ctf_fit_a": float("nan"), "drift_a": float("inf"), "count": 42},
+        as_json=True,
+        text_lines=[],
+        exit_code=EXIT_OK,
+    )
+    emitted = _parse_strict_rfc8259(capsys.readouterr().out)
+    assert emitted["ctf_fit_a"] is None
+    assert emitted["drift_a"] is None
+    assert emitted["data"]["ctf_fit_a"] is None
+    assert emitted["count"] == 42
+
+    # 2. Pipeline receipt serialization sanitizes non-finite floats
+    inp = tmp_path / "movies.star"
+    inp.write_text("data_movies\n", encoding="utf-8")
+    plan = plan_pipeline(inp, tmp_path / "run_out", stages=["denoise"])
+    rpath = write_stage_receipt(
+        plan.steps[0],
+        status="ok",
+        returncode=0,
+        elapsed_s=float("nan"),
+        input_fingerprint="abc123",
+    )
+    receipt = _parse_strict_rfc8259(rpath.read_text(encoding="utf-8"))
+    assert receipt["elapsed_s"] is None
+
+    # 3. LiveStateStore JSON snapshot + HTTP /api/status sanitize non-finite floats
+    store = LiveStateStore(tmp_path / "live_state")
+    snap_path = store.write_json_snapshot({"stats": {"ctf_median_a": float("nan"), "drift_a": float("-inf")}})
+    snap_data = _parse_strict_rfc8259(snap_path.read_text(encoding="utf-8"))
+    assert snap_data["stats"]["ctf_median_a"] is None
+    assert snap_data["stats"]["drift_a"] is None
+    store.close()
+
+    watch = tmp_path / "watch"
+    watch.mkdir()
+    cfg = LiveConfig(watch_dir=watch, out_dir=tmp_path / "live_srv", devices=[], host="127.0.0.1", port=0, backend="cpu")
+    session = LiveSession(cfg)
+    orig_snapshot = session.status_snapshot
+    monkeypatch.setattr(
+        session,
+        "status_snapshot",
+        lambda: {**orig_snapshot(), "debug_nonfinite": {"nan": float("nan"), "inf": float("inf")}},
+    )
+    server = LiveDashboardServer(session, host="127.0.0.1", port=0)
+    url = server.start()
+    try:
+        with urllib.request.urlopen(f"{url}/api/status", timeout=5.0) as resp:
+            assert resp.status == 200
+            body = _parse_strict_rfc8259(resp.read().decode("utf-8"))
+        assert body["debug_nonfinite"] == {"nan": None, "inf": None}
+    finally:
+        server.stop()
+        session.stop()
 
 
 def test_zero_em_dashes_in_ax_files():
