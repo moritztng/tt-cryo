@@ -1,6 +1,6 @@
 # Blush 3D U-Net Regularization on Tenstorrent Blackhole
 
-`tt-microscopy blush` ports the RELION-5 Blush 3D U-Net (`3dem/relion-blush`, MIT license) to Tenstorrent Blackhole using `ttnn.experimental.conv3d`. It runs standalone on any 3D MRC volume or as a drop-in RELION-5 external regularizer via `--external_reconstruct_executable`.
+`tt-cryo blush` ports the RELION-5 Blush 3D U-Net (`3dem/relion-blush`, MIT license) to Tenstorrent Blackhole using `ttnn.experimental.conv3d`. It runs standalone on any 3D MRC volume or as a drop-in RELION-5 external regularizer via `--external_reconstruct_executable`.
 
 ## Why Blush matters for small particles (<100 kDa)
 
@@ -11,7 +11,7 @@ Small drug-discovery targets (kinases, GPCRs, ion channels) suffer from low sign
 ### Standalone map denoising
 
 ```bash
-tt-microscopy blush \
+tt-cryo blush \
   --in-map half1_unfil.mrc \
   --out-map half1_denoised.mrc \
   --backend ttnn \
@@ -29,10 +29,10 @@ Options:
 
 ### Drop-in RELION-5 external regularizer
 
-Pass `--blush` to `tt-microscopy refine`, or invoke `tt-microscopy blush <external_reconstruct.star>` directly via RELION 5's `RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE`:
+Pass `--blush` to `tt-cryo refine`, or invoke `tt-cryo blush <external_reconstruct.star>` directly via RELION 5's `RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE`:
 
 ```bash
-tt-microscopy refine --preset workstation --blush -- \
+tt-cryo refine --preset workstation --blush -- \
   --i particles.star --ref initial.mrc --o Refine3D/job001/run \
   --auto_refine --split_random_halves --external_reconstruct
 ```

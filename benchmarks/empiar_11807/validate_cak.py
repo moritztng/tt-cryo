@@ -27,8 +27,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from tt_microscopy.io.mrc import read_mrc, write_mrc
-from tt_microscopy.refine.blush import (
+from tt_cryo.io.mrc import read_mrc, write_mrc
+from tt_cryo.refine.blush import (
     BLUSH_VOXEL_SIZE,
     BlushDenoiser,
     compute_fsc,

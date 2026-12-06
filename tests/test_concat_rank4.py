@@ -1,4 +1,4 @@
-"""``ttnn.concat`` below rank 4 is lifted in tt-microscopy, at its real axis (``device.guard_concat``)."""
+"""``ttnn.concat`` below rank 4 is lifted in tt-cryo, at its real axis (``device.guard_concat``)."""
 from __future__ import annotations
 
 import types
@@ -6,7 +6,7 @@ import types
 import numpy as np
 import pytest
 
-from tt_microscopy.primitives import device as D
+from tt_cryo.primitives import device as D
 
 
 def _stub():

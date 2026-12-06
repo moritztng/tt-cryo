@@ -1,6 +1,6 @@
-# Microscope-Side Live Streaming (`tt-microscopy live`)
+# Microscope-Side Live Streaming (`tt-cryo live`)
 
-`tt-microscopy live` runs on-the-fly cryo-EM preprocessing, picking, 2D classification, and class ranking directly on a Tenstorrent QuietBox 2 (4x Blackhole) beside a Titan Krios or Talos Arctica.
+`tt-cryo live` runs on-the-fly cryo-EM preprocessing, picking, 2D classification, and class ranking directly on a Tenstorrent QuietBox 2 (4x Blackhole) beside a Titan Krios or Talos Arctica.
 
 ## Workflow
 
@@ -19,7 +19,7 @@ All state persists to `live_state.sqlite3` and `live_state.json` inside `--out`.
 
 ```bash
 # Standard 300 kV Titan Krios session on 4 Blackhole chips
-tt-microscopy live \
+tt-cryo live \
   --watch /data/krios/session_01/Images-Disc1 \
   --out /data/live/session_01 \
   --pixel-size 0.83 \
@@ -33,7 +33,7 @@ tt-microscopy live \
 For small (`<100 kDa`) noisy drug-discovery targets, add `--small-particle` to turn on Topaz-Denoise automatically and tighten particle diameter and CTF QC cutoffs:
 
 ```bash
-tt-microscopy live \
+tt-cryo live \
   --watch /data/arctica/kinase_01 \
   --out /data/live/kinase_01 \
   --pixel-size 0.85 \
@@ -75,14 +75,14 @@ Control a running session or inspect an offline output directory from any termin
 
 ```bash
 # Inspect live throughput, QC pass rate, and hardware state
-tt-microscopy live status --port 8765 --json
+tt-cryo live status --port 8765 --json
 
 # Pause or resume ingestion without losing state
-tt-microscopy live pause --port 8765
-tt-microscopy live resume --port 8765
+tt-cryo live pause --port 8765
+tt-cryo live resume --port 8765
 
 # Export RELION-5 STAR files on demand (micrographs_ctf.star, particles.star, selected_classes.star)
-tt-microscopy live export-star --port 8765
+tt-cryo live export-star --port 8765
 ```
 
 Exported files are written to `<out>/exports/`:

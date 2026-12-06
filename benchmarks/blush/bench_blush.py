@@ -22,8 +22,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from tt_microscopy.io.mrc import read_mrc
-from tt_microscopy.refine.blush import (
+from tt_cryo.io.mrc import read_mrc
+from tt_cryo.refine.blush import (
     BlushDenoiser,
     compute_fsc,
     fft3,

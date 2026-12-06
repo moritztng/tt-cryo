@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 import numpy as np
 
-from tt_microscopy.cli import main as cli_main
-from tt_microscopy.refine import relion as r
+from tt_cryo.cli import main as cli_main
+from tt_cryo.refine import relion as r
 
 
 def _make_3d_model(seed, box=16, pf=2, lowpass_only=False):

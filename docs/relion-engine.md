@@ -1,25 +1,25 @@
 # RELION-5 Engine on Tenstorrent Blackhole
 
-`tt-microscopy` extends RELION 5's expectation step (`src/acc/tt`) across single-particle classification, ab-initio model generation, and 3D auto-refinement on Tenstorrent Blackhole.
+`tt-cryo` extends RELION 5's expectation step (`src/acc/tt`) across single-particle classification, ab-initio model generation, and 3D auto-refinement on Tenstorrent Blackhole.
 
 ## Supported RELION-5 stages
 
 | CLI command | RELION-5 job | Algorithm | Multi-class |
 |---|---|---|---|
-| `tt-microscopy classify2d` | `Class2D` | EM or VDAM (`--vdam`) | Yes (up to 256 resident classes) |
-| `tt-microscopy init-model` | `InitialModel` | VDAM (`--vdam`, `--denovo_3dref`) | Yes |
-| `tt-microscopy classify3d` | `Class3D` | Multi-class / decoy EM | Yes (up to 256 resident classes) |
-| `tt-microscopy refine` | `Refine3D` | Gold-standard 3D auto-refine (`--blush` optional) | Half-maps |
+| `tt-cryo classify2d` | `Class2D` | EM or VDAM (`--vdam`) | Yes (up to 256 resident classes) |
+| `tt-cryo init-model` | `InitialModel` | VDAM (`--vdam`, `--denovo_3dref`) | Yes |
+| `tt-cryo classify3d` | `Class3D` | Multi-class / decoy EM | Yes (up to 256 resident classes) |
+| `tt-cryo refine` | `Refine3D` | Gold-standard 3D auto-refine (`--blush` optional) | Half-maps |
 
 ## Architecture summary
 
-RELION 5 runs on the host CPU and forwards expectation-step projection and squared-difference scoring (`diff2Coarse`, `diff2Fine`) plus weighted backprojection through `integrations/relion/src_acc_tt/tt_bridge.cpp` into `tt_microscopy.refine`.
+RELION 5 runs on the host CPU and forwards expectation-step projection and squared-difference scoring (`diff2Coarse`, `diff2Fine`) plus weighted backprojection through `integrations/relion/src_acc_tt/tt_bridge.cpp` into `tt_cryo.refine`.
 
 Key components:
 
-- **Resident E-step engine** (`tt_microscopy/refine/resident.py`): keeps reference Fourier volumes and per-class models resident in Blackhole DRAM using an LRU cache (up to 256 models with 4 GiB headroom) and re-uploads transparently on eviction.
+- **Resident E-step engine** (`tt_cryo/refine/resident.py`): keeps reference Fourier volumes and per-class models resident in Blackhole DRAM using an LRU cache (up to 256 models with 4 GiB headroom) and re-uploads transparently on eviction.
 - **2D and 3D projection**: supports both 3D volumes (`Z > 0`) and 2D class references (`Z == 0`, exact bilinear slice interpolation).
-- **Multi-chip device server** (`tt_microscopy/refine/device_server.py`): fans particle batches across 1 to 4 Blackhole cards on a QuietBox 2 or 32 cards on a Blackhole Galaxy.
+- **Multi-chip device server** (`tt_cryo/refine/device_server.py`): fans particle batches across 1 to 4 Blackhole cards on a QuietBox 2 or 32 cards on a Blackhole Galaxy.
 - **Collision-resistant model keys**: hashes both strided and DC-origin Fourier samples so low-pass-filtered (`--ini_high`) and multi-class references never collide in cache.
 
 See [resident-estep.md](resident-estep.md) and [particle-prep.md](particle-prep.md) for implementation details of the E-step and host preparation path.
@@ -36,19 +36,19 @@ Select a preset with `--preset`:
 
 ```bash
 # 2D classification with VDAM
-tt-microscopy classify2d --preset workstation --vdam --threads 16 -- \
+tt-cryo classify2d --preset workstation --vdam --threads 16 -- \
   --i particles.star --o Class2D/job001/run --K 50 --particle_diameter 200 --iter 200
 
 # Ab-initio 3D initial model
-tt-microscopy init-model --preset workstation --vdam --threads 16 -- \
+tt-cryo init-model --preset workstation --vdam --threads 16 -- \
   --i particles.star --o InitialModel/job002/run --denovo_3dref --K 1 --sym C1
 
 # Multi-class 3D classification
-tt-microscopy classify3d --preset workstation --threads 16 -- \
+tt-cryo classify3d --preset workstation --threads 16 -- \
   --i particles.star --ref initial.mrc --o Class3D/job003/run --K 3 --ini_high 40 --iter 25
 
 # 3D auto-refinement with Blush regularization
-tt-microscopy refine --preset galaxy --ranks 3 --threads 16 --blush -- \
+tt-cryo refine --preset galaxy --ranks 3 --threads 16 --blush -- \
   --i particles.star --ref initial.mrc --o Refine3D/job004/run --auto_refine --split_random_halves
 ```
 

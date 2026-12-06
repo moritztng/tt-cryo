@@ -8,9 +8,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tt_microscopy.cli import main as cli_main
-from tt_microscopy.io.mrc import read_mrc, write_mrc
-from tt_microscopy.preprocess.motioncorr import (
+from tt_cryo.cli import main as cli_main
+from tt_cryo.io.mrc import read_mrc, write_mrc
+from tt_cryo.preprocess.motioncorr import (
     MotionCor3Engine,
     MotionCorrConfig,
     correct_movie,
@@ -171,7 +171,7 @@ def test_cli_motioncorr_cpu_end_to_end(tmp_path: Path, capsys: pytest.CaptureFix
 
 def test_device_motioncor3_parity(chip) -> None:
     ttnn = pytest.importorskip("ttnn")
-    from tt_microscopy.primitives.device import open_device
+    from tt_cryo.primitives.device import open_device
 
     try:
         dev = open_device(chip)

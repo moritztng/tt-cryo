@@ -1,6 +1,6 @@
-"""Backward-compatibility shim for ``tt_microscopy.primitives.device``."""
+"""Backward-compatibility shim for ``tt_cryo.primitives.device``."""
 
 import sys
-from tt_microscopy.primitives import device as _target
+from tt_cryo.primitives import device as _target
 
 sys.modules[__name__] = _target

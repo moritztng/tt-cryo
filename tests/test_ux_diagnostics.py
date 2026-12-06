@@ -12,12 +12,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tt_microscopy import cli as cli_mod
-from tt_microscopy.ax import EXIT_PREFLIGHT, EXIT_USAGE
-from tt_microscopy.cli import main as cli_main
-from tt_microscopy.io.mrc import write_mrc
-from tt_microscopy.io.star import StarBlock, write_star
-from tt_microscopy.live import (
+from tt_cryo import cli as cli_mod
+from tt_cryo.ax import EXIT_PREFLIGHT, EXIT_USAGE
+from tt_cryo.cli import main as cli_main
+from tt_cryo.io.mrc import write_mrc
+from tt_cryo.io.star import StarBlock, write_star
+from tt_cryo.live import (
     LiveConfig,
     LiveDashboardServer,
     LiveSession,

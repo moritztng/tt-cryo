@@ -1,0 +1,2531 @@
+"""RELION-5 Blush 3D U-Net map regularization on Tenstorrent Blackhole.
+
+Ports the MIT-licensed ``3dem/relion-blush`` 3D U-Net denoiser (Kimanius et al.,
+Nature Methods 2024) to ``ttnn`` using ``ttnn.experimental.conv3d`` with
+tile-safe 32-channel alignment, on-device InstanceNorm3d + SiLU, on-device
+MaxPool3d, and exact separable trilinear upsampling.
+
+Supports:
+  - Standalone 3D MRC volume denoising (``tt-cryo blush --in-map ... --out-map ...``)
+  - Drop-in RELION-5 external regularization hook
+    (``RELION_EXTERNAL_RECONSTRUCT_EXECUTABLE="tt-cryo blush"``)
+  - Arbitrary 3D box sizes including non-32-aligned dimensions via symmetric
+    padding, cosine-weighted overlap-add tiling, and exact slicing back.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass
+import gzip
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from tt_cryo.io.mrc import read_mrc, write_mrc
+from tt_cryo.io.star import read_star
+from tt_cryo.primitives.device import aiclk, open_device
+
+BLUSH_BLOCK_SIZE = 64
+BLUSH_DEPTH = 5
+BLUSH_WIDTH = 16
+BLUSH_VOXEL_SIZE = 1.5
+CHANNEL_ALIGN = 32
+
+BLUSH_MODELS: dict[str, dict[str, str]] = {
+    "v1.0": {
+        "url": "https://zenodo.org/records/10072731/files/blush_v1.0.ckpt.gz",
+        "sha256": "6e42a7d80231418bb77170619eeedf67b59be84078972a25a39fc3b82cd9c34e",
+    },
+    "amy-v1.0": {
+        "url": "https://zenodo.org/records/17938327/files/blush_amy-v1.0.ckpt.gz",
+        "sha256": "bcae2807f1f3dd778c64bcb88ca9efa49eb72f024488e505e36edadc76791cb5",
+    },
+    "amy-v1.0-lsd": {
+        "url": "https://zenodo.org/records/17938327/files/blush_amy-v1.0-lsd.ckpt.gz",
+        "sha256": "af0c9282af1debba00556edcd6b84fd2d7653030750239c8d0a36175993b49ed",
+    },
+}
+
+
+def default_cache_dir() -> Path:
+    """Return the default cache directory for Blush weights."""
+    env = os.environ.get("TT_CRYO_CACHE_DIR")
+    if env:
+        return Path(env) / "weights" / "blush"
+    return Path.home() / ".cache" / "tt-cryo" / "weights" / "blush"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_blush_weights(
+    model_name: str = "v1.0",
+    cache_dir: str | Path | None = None,
+    verbose: bool = False,
+) -> Path:
+    """Resolve a Blush checkpoint path, downloading and verifying SHA256 if needed."""
+    candidate = Path(model_name)
+    if candidate.is_file():
+        return candidate
+
+    if model_name not in BLUSH_MODELS:
+        known = ", ".join(sorted(BLUSH_MODELS))
+        raise ValueError(f"Unknown Blush model '{model_name}'. Known models: {known} (or pass a .ckpt path).")
+
+    dest_dir = Path(cache_dir) if cache_dir is not None else default_cache_dir()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = dest_dir / f"{model_name}.ckpt"
+    if ckpt_path.is_file() and ckpt_path.stat().st_size > 0:
+        return ckpt_path
+
+    meta = BLUSH_MODELS[model_name]
+    gz_path = dest_dir / f"{model_name}.ckpt.gz.part"
+    if verbose:
+        print(f"Downloading Blush weights '{model_name}' from {meta['url']} ...", file=sys.stderr)
+    try:
+        urllib.request.urlretrieve(meta["url"], gz_path)
+    except (urllib.error.URLError, OSError) as exc:
+        gz_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Failed to download Blush '{model_name}' weights from {meta['url']}: {exc}. "
+            f"For offline hosts, place the checkpoint at {ckpt_path}, pass --model-name /path/to/model.ckpt, "
+            "or set TT_CRYO_CACHE_DIR."
+        ) from exc
+    digest = _sha256_file(gz_path)
+    if digest != meta["sha256"]:
+        gz_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"SHA256 mismatch for Blush '{model_name}': expected {meta['sha256']}, got {digest}"
+        )
+
+    tmp_ckpt = dest_dir / f"{model_name}.ckpt.part"
+    with gzip.open(gz_path, "rb") as fin, tmp_ckpt.open("wb") as fout:
+        shutil.copyfileobj(fin, fout)
+    gz_path.unlink(missing_ok=True)
+    tmp_ckpt.replace(ckpt_path)
+    return ckpt_path
+
+
+# ---------------------------------------------------------------------------
+# Pure-PyTorch reference Blush 3D U-Net (matches 3dem/relion-blush v1.0)
+# ---------------------------------------------------------------------------
+
+
+class _DoubleConv(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, mid_channels: int | None = None) -> None:
+        super().__init__()
+        if mid_channels is None:
+            mid_channels = out_channels
+        self.double_conv = nn.Sequential(
+            OrderedDict(
+                [
+                    ("conv1", nn.Conv3d(in_channels, mid_channels, kernel_size=3, padding=1)),
+                    ("norm1", nn.InstanceNorm3d(mid_channels, affine=True)),
+                    ("act1", nn.SiLU(inplace=True)),
+                    ("conv2", nn.Conv3d(mid_channels, out_channels, kernel_size=3, padding=1)),
+                    ("norm2", nn.InstanceNorm3d(out_channels, affine=True)),
+                    ("act2", nn.SiLU(inplace=True)),
+                ]
+            )
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.double_conv(x)
+
+
+class _Up(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.up = nn.Upsample(scale_factor=2, mode="trilinear", align_corners=True)
+        self.conv = _DoubleConv(in_channels, out_channels, mid_channels=in_channels // 2)
+
+    def forward(self, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
+        x1 = self.up(x1)
+        x = torch.cat([x2, x1], dim=1)
+        return self.conv(x)
+
+
+class BlushUNetTorch(nn.Module):
+    """Exact static PyTorch implementation of RELION-5 Blush 3D U-Net (MIT)."""
+
+    def __init__(
+        self,
+        in_channels: int = 2,
+        out_channels: int = 2,
+        depth: int = BLUSH_DEPTH,
+        width: int = BLUSH_WIDTH,
+    ) -> None:
+        super().__init__()
+        self.depth = depth
+        self.width = width
+        self.block_size = BLUSH_BLOCK_SIZE
+        self.voxel_size = BLUSH_VOXEL_SIZE
+        self.no_mask = False
+
+        factor = 2
+        self.inc = _DoubleConv(in_channels, width)
+        self.down_pool = nn.MaxPool3d(2)
+
+        down: list[nn.Module] = []
+        for i in range(depth - 1):
+            n = 2**i
+            down.append(_DoubleConv(width * n, width * n * 2))
+        down.append(_DoubleConv(width * 2 ** (depth - 1), width * (2**depth) // factor))
+        self.down = nn.ModuleList(down)
+
+        up: list[nn.Module] = []
+        for i in range(depth - 1):
+            n = 2 ** (depth - 1 - i)
+            up.append(_Up(width * n * 2, width * n // factor))
+        up.append(_Up(width * 2, width))
+        self.up = nn.ModuleList(up)
+
+        self.outc = nn.Conv3d(width, out_channels, kernel_size=1)
+
+    def forward(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        std = torch.std(grid, (-1, -2, -3), keepdim=True)
+        mean = torch.mean(grid, (-1, -2, -3), keepdim=True)
+        grid_standard = (grid - mean) / (std + 1e-12)
+        x = torch.cat([grid_standard.unsqueeze(1), local_std.unsqueeze(1)], dim=1)
+
+        h = self.inc(x)
+        skips: list[torch.Tensor] = []
+        for i in range(self.depth):
+            skips.append(h)
+            h = self.down_pool(h)
+            h = self.down[i](h)
+
+        for i, skip in enumerate(reversed(skips)):
+            h = self.up[i](h, skip)
+
+        h = self.outc(h)
+        output = (grid_standard - h[:, 0]) * (std + 1e-12) + mean
+        mask_logit = h[:, 1]
+        return output, mask_logit
+
+
+def load_blush_torch_model(
+    model_name: str = "v1.0",
+    cache_dir: str | Path | None = None,
+    device: str = "cpu",
+    verbose: bool = False,
+) -> tuple[BlushUNetTorch, Path]:
+    """Load official Blush weights into ``BlushUNetTorch`` without executing checkpoint code."""
+    ckpt_path = ensure_blush_weights(model_name, cache_dir=cache_dir, verbose=verbose)
+    checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model = BlushUNetTorch().eval()
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.voxel_size = float(checkpoint.get("voxel_size", BLUSH_VOXEL_SIZE))
+    model.block_size = int(checkpoint.get("block_size", BLUSH_BLOCK_SIZE))
+    model.no_mask = bool(checkpoint.get("no_mask", False))
+    model.to(device)
+    return model, ckpt_path
+
+
+# ---------------------------------------------------------------------------
+# Tenstorrent Blackhole ttnn backend for Blush 3D U-Net
+# ---------------------------------------------------------------------------
+
+
+def align_channels(c: int, multiple: int = CHANNEL_ALIGN) -> int:
+    """Round channel count up to a tile-safe multiple of 32."""
+    return ((int(c) + multiple - 1) // multiple) * multiple
+
+
+def _trilinear_1d_matrix(length: int) -> torch.Tensor:
+    """Build exact 1D linear upsampling matrix (2*L, L) for scale_factor=2, align_corners=True."""
+    out_len = 2 * length
+    mat = torch.zeros((out_len, length), dtype=torch.float32)
+    denom = float(out_len - 1)
+    for j in range(out_len):
+        pos = j * (length - 1) / denom
+        i0 = int(math.floor(pos))
+        i1 = min(i0 + 1, length - 1)
+        w1 = pos - i0
+        w0 = 1.0 - w1
+        mat[j, i0] += w0
+        mat[j, i1] += w1
+    return mat
+
+
+def _conv3d_block_dims(c_in_pad: int, c_out_pad: int, d: int, h: int, w: int) -> tuple[int, int, int, int, int]:
+    """Choose L1-safe, throughput-tuned Conv3dConfig blocking for Blackhole."""
+    c_in_blk = min(c_in_pad, 32)
+    c_out_blk = min(c_out_pad, 64)
+    if d >= 64:
+        return 4, 4, 16, c_in_blk, c_out_blk
+    if d >= 32:
+        return 4, 4, 16, c_in_blk, c_out_blk
+    if d >= 16:
+        return 1, min(h, 8), min(w, 16), c_in_blk, c_out_blk
+    if d >= 8:
+        return 4, min(h, 4), min(w, 8), c_in_blk, c_out_blk
+    return min(d, 4), min(h, 4), min(w, 4), c_in_blk, c_out_blk
+
+
+@dataclass
+class _TTConvNormAct:
+    in_ch: int
+    out_ch: int
+    in_pad: int
+    out_pad: int
+    spatial: int
+    t_blk: int
+    c_in_blk: int
+    c_out_blk: int
+    h_blk: int
+    w_blk: int
+    weight: Any
+    bias: Any
+    gamma: Any
+    beta: Any
+    beta_b2: Any = None
+    beta_b4: Any = None
+    conv2d_w: Any = None
+    conv2d_b: Any = None
+    conv2d_cfg: Any = None
+    conv2d_ckc: Any = None
+    conv2d_in_ch: int = 0
+    conv2d_chunk_d: int = 0
+
+
+class BlushUNetTTNN:
+    """Tenstorrent Blackhole (ttnn) implementation of RELION-5 Blush 3D U-Net."""
+
+    def __init__(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        device: Any,
+        block_size: int = BLUSH_BLOCK_SIZE,
+        voxel_size: float = BLUSH_VOXEL_SIZE,
+        depth: int = BLUSH_DEPTH,
+        width: int = BLUSH_WIDTH,
+    ) -> None:
+        import ttnn
+
+        self.ttnn = ttnn
+        self.device = device
+        self.block_size = int(block_size)
+        self.voxel_size = float(voxel_size)
+        self.depth = int(depth)
+        self.width = int(width)
+        self.grid = device.compute_with_storage_grid_size()
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi3,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        self.ckc_hifi2 = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        self.ckc_hifi2_bf16 = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+        self.ckc_lofi = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+        self._cg = ttnn.CoreGrid(y=int(self.grid.y), x=int(self.grid.x))
+        self._eye32 = ttnn.from_torch(
+            torch.eye(CHANNEL_ALIGN, dtype=torch.bfloat16).reshape(1, 1, CHANNEL_ALIGN, CHANNEL_ALIGN).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+
+        self._allocations: list[Any] = [self._eye32]
+        self._zero_slices: dict[tuple[int, int], Any] = {}
+        self._use_max_pool2d = True
+        self._use_add_skip_merge = (
+            self.width < CHANNEL_ALIGN and 2 * self.width == CHANNEL_ALIGN and self.block_size >= 64
+        )
+        self._traces: dict[int, tuple[Any, Any, Any]] = {}
+        self._trace_failed: set[int] = set()
+        try:
+            device.enable_program_cache()
+        except Exception:
+            pass
+
+        # Precompute 1D trilinear align_corners=True matrices for upsampling
+        self._up_mats_t: dict[int, Any] = {}
+        self._up_mat32_w: dict[int, Any] = {}
+        self._up_a1_32: Any = None
+        self._up_a2_32: Any = None
+        spatial = self.block_size
+        for _ in range(self.depth):
+            spatial //= 2
+            mat = _trilinear_1d_matrix(spatial)
+            mat_t = mat.T.reshape(1, 1, spatial, 2 * spatial).contiguous()
+            t_mat = ttnn.from_torch(mat_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+            self._up_mats_t[spatial] = t_mat
+            self._allocations.append(t_mat)
+            if spatial == 32:
+                # 100% tile-aligned trilinear 32->64: W-axis matmul + exact align_corners=True H/D interp
+                for bs in (1, 2):
+                    mw = ttnn.from_torch(
+                        mat.reshape(1, 1, 64, 32).repeat(1, bs * 1024, 1, 1).contiguous(),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=device,
+                    )
+                    self._up_mat32_w[bs] = mw
+                    self._allocations.append(mw)
+                k_idx = torch.arange(31, dtype=torch.float32)
+                a1 = ((31.0 - k_idx) / 63.0).reshape(1, 31, 1, 1).to(torch.bfloat16).contiguous()
+                a2 = ((62.0 - k_idx) / 63.0).reshape(1, 31, 1, 1).to(torch.bfloat16).contiguous()
+                self._up_a1_32 = ttnn.from_torch(a1, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+                self._up_a2_32 = ttnn.from_torch(a2, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+                self._allocations.extend([self._up_a1_32, self._up_a2_32])
+
+        # Precompute valid-row masks for any spatial volume N_vox = s^3 not divisible by 32 (e.g. 2^3 = 8)
+        self._vox_masks: dict[int, Any] = {}
+        s = self.block_size
+        for _ in range(self.depth + 1):
+            nvox = s * s * s
+            if nvox % 32 != 0:
+                m = torch.ones((1, 1, nvox, 1), dtype=torch.float32)
+                t_m = ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+                self._vox_masks[nvox] = t_m
+                self._allocations.append(t_m)
+            s //= 2
+
+        # Upload all DoubleConv blocks
+        self.inc = self._load_double_conv(state_dict, "inc.double_conv", self.block_size)
+        self.down: list[tuple[_TTConvNormAct, _TTConvNormAct]] = []
+        s = self.block_size
+        for i in range(self.depth):
+            s //= 2
+            self.down.append(self._load_double_conv(state_dict, f"down.{i}.double_conv", s))
+
+        self.up: list[tuple[_TTConvNormAct, _TTConvNormAct]] = []
+        for i in range(self.depth):
+            s *= 2
+            # Place up[depth-2].conv2 valid channels into [16:32] so the final s=64 skip merge
+            # is a single TILE ttnn.add(skip, up_h) instead of 5D ROW_MAJOR slice+slice+concat.
+            out2_offset = self.width if (self._use_add_skip_merge and i == self.depth - 2) else 0
+            self.up.append(
+                self._load_double_conv(state_dict, f"up.{i}.conv.double_conv", s, out2_ch_offset=out2_offset)
+            )
+
+        # Upload outc (1x1x1 conv: 16 -> 2) as padded (32, 32) linear weights in TILE_LAYOUT
+        w_out = state_dict["outc.weight"].detach().float().reshape(2, self.width)  # (2, 16)
+        b_out = state_dict["outc.bias"].detach().float()  # (2,)
+        w_pad = torch.zeros((CHANNEL_ALIGN, CHANNEL_ALIGN), dtype=torch.float32)
+        w_pad[:2, : self.width] = w_out
+        b_pad = torch.zeros((1, CHANNEL_ALIGN), dtype=torch.float32)
+        b_pad[0, :2] = b_out
+        self._outc_w = ttnn.from_torch(w_pad.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        self._outc_b = ttnn.from_torch(b_pad.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        self._allocations.extend([self._outc_w, self._outc_b])
+
+    def _load_conv_norm_act(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        idx: int,
+        spatial: int,
+        out_ch_offset: int = 0,
+    ) -> _TTConvNormAct:
+        ttnn = self.ttnn
+        w = state_dict[f"{prefix}.conv{idx}.weight"].detach().float()  # (Cout, Cin, 3, 3, 3)
+        b = state_dict[f"{prefix}.conv{idx}.bias"].detach().float()  # (Cout,)
+        g = state_dict[f"{prefix}.norm{idx}.weight"].detach().float()  # (Cout,)
+        beta = state_dict[f"{prefix}.norm{idx}.bias"].detach().float()  # (Cout,)
+
+        out_ch, in_ch = int(w.shape[0]), int(w.shape[1])
+        in_pad = align_channels(in_ch)
+        out_pad = align_channels(out_ch + out_ch_offset)
+
+        if out_pad > out_ch or in_pad > in_ch or out_ch_offset > 0:
+            w_p = torch.zeros((out_pad, in_pad, 3, 3, 3), dtype=torch.float32)
+            w_p[out_ch_offset : out_ch_offset + out_ch, :in_ch] = w
+            w = w_p
+        if out_pad > out_ch or out_ch_offset > 0:
+            b_p = torch.zeros((out_pad,), dtype=torch.float32)
+            b_p[out_ch_offset : out_ch_offset + out_ch] = b
+            b = b_p
+            # Zero gamma/beta on padded channels ensures silu(0) == 0 cleanly
+            g_p = torch.zeros((out_pad,), dtype=torch.float32)
+            g_p[out_ch_offset : out_ch_offset + out_ch] = g
+            g = g_p
+            beta_p = torch.zeros((out_pad,), dtype=torch.float32)
+            beta_p[out_ch_offset : out_ch_offset + out_ch] = beta
+            beta = beta_p
+
+        t_blk, h_blk, w_blk, c_in_blk, c_out_blk = _conv3d_block_dims(in_pad, out_pad, spatial, spatial, spatial)
+        w_host = ttnn.from_torch(w.contiguous(), dtype=ttnn.bfloat16)
+        w_tt = ttnn.experimental.prepare_conv3d_weights(
+            weight_tensor=w_host,
+            C_in_block=c_in_blk,
+            alignment=CHANNEL_ALIGN,
+            device=self.device,
+        )
+        b_tt = ttnn.from_torch(
+            b.reshape(1, out_pad).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        g_tt = ttnn.from_torch(
+            g.reshape(1, 1, 1, out_pad).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        beta_tt = ttnn.from_torch(
+            beta.reshape(1, 1, 1, out_pad).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        beta_b2_tt = ttnn.from_torch(
+            beta.reshape(1, 1, 1, out_pad).repeat(2, 1, 1, 1).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        beta_b4_tt = ttnn.from_torch(
+            beta.reshape(1, 1, 1, out_pad).repeat(4, 1, 1, 1).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        self._allocations.extend([w_tt, b_tt, g_tt, beta_tt, beta_b2_tt, beta_b4_tt])
+
+        # Prepare HEIGHT_SHARDED bfloat8_b conv2d(Cin -> 3*Cout) for s in (64, 32, 16)
+        c2_w = c2_b = c2_cfg = c2_ckc = None
+        c2_in_ch = 0
+        c2_chunk_d = 0
+        if spatial in (64, 32, 16) and out_pad <= 64 and self.block_size == 64:
+            c2_in_ch = in_ch if (spatial == 64 and in_ch == 2) else in_pad
+            c2_chunk_d = 64 if spatial == 64 else (128 if spatial == 32 else 64)
+            w_src = w[:, :c2_in_ch, :, :, :]
+            w_2d = torch.cat([w_src[:, :, 0], w_src[:, :, 1], w_src[:, :, 2]], dim=0).to(torch.bfloat16).contiguous()
+            b_2d = torch.cat([torch.zeros(out_pad), b, torch.zeros(out_pad)], dim=0).reshape(1, 1, 1, 3 * out_pad).to(torch.bfloat16).contiguous()
+            c2_ckc = (
+                ttnn.init_device_compute_kernel_config(
+                    self.device.arch(),
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=False,
+                    packer_l1_acc=True,
+                )
+                if spatial == 64
+                else self.ckc_hifi2
+            )
+            c2_cfg = ttnn.Conv2dConfig(
+                weights_dtype=ttnn.bfloat16 if spatial == 64 else ttnn.bfloat8_b,
+                shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                act_block_h_override=64,
+                deallocate_activation=True,
+                reallocate_halo_output=False,
+                enable_act_double_buffer=True,
+                enable_weights_double_buffer=True,
+                reshard_if_not_optimal=True,
+            )
+            in_lay = ttnn.ROW_MAJOR_LAYOUT if (spatial == 64 and c2_in_ch == 2) else ttnn.TILE_LAYOUT
+            dummy_x = ttnn.from_torch(
+                torch.zeros((1, 1, c2_chunk_d * spatial * spatial, c2_in_ch), dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=in_lay,
+                device=self.device,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            w_h = ttnn.from_torch(w_2d, dtype=ttnn.bfloat16)
+            b_h = ttnn.from_torch(b_2d, dtype=ttnn.bfloat16)
+            dummy_o, _, (c2_w, c2_b) = ttnn.conv2d(
+                input_tensor=dummy_x,
+                weight_tensor=w_h,
+                bias_tensor=b_h,
+                device=self.device,
+                in_channels=c2_in_ch,
+                out_channels=3 * out_pad,
+                batch_size=c2_chunk_d,
+                input_height=spatial,
+                input_width=spatial,
+                kernel_size=(3, 3),
+                stride=(1, 1),
+                padding=(1, 1),
+                conv_config=c2_cfg,
+                compute_config=c2_ckc,
+                return_output_dim=True,
+                return_weights_and_bias=True,
+            )
+            ttnn.deallocate(dummy_o)
+            self._allocations.extend([c2_w, c2_b])
+            for zs_b in ((1,) if spatial == 64 else (1, 2, 4)):
+                zs_key = (spatial, out_pad, zs_b)
+                if zs_key not in self._zero_slices:
+                    zs = ttnn.from_torch(
+                        torch.zeros((zs_b, 1, spatial * spatial, out_pad), dtype=torch.bfloat16),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.device,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                    self._zero_slices[zs_key] = zs
+                    self._allocations.append(zs)
+
+        return _TTConvNormAct(
+            in_ch=in_ch,
+            out_ch=out_ch,
+            in_pad=in_pad,
+            out_pad=out_pad,
+            spatial=spatial,
+            t_blk=t_blk,
+            c_in_blk=c_in_blk,
+            c_out_blk=c_out_blk,
+            h_blk=h_blk,
+            w_blk=w_blk,
+            weight=w_tt,
+            bias=b_tt,
+            gamma=g_tt,
+            beta=beta_tt,
+            beta_b2=beta_b2_tt,
+            beta_b4=beta_b4_tt,
+            conv2d_w=c2_w,
+            conv2d_b=c2_b,
+            conv2d_cfg=c2_cfg,
+            conv2d_ckc=c2_ckc,
+            conv2d_in_ch=c2_in_ch,
+            conv2d_chunk_d=c2_chunk_d,
+        )
+
+    def _load_double_conv(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        spatial: int,
+        out2_ch_offset: int = 0,
+    ) -> tuple[_TTConvNormAct, _TTConvNormAct]:
+        return (
+            self._load_conv_norm_act(state_dict, prefix, 1, spatial),
+            self._load_conv_norm_act(state_dict, prefix, 2, spatial, out_ch_offset=out2_ch_offset),
+        )
+
+    def _parallel_mean(self, x_tile: Any, b: int, nvox: int, out_pad: int, mem_cfg: Any = None) -> Any:
+        """Two-stage spatial mean that fans large H reductions across Tensix cores."""
+        ttnn = self.ttnn
+        if mem_cfg is None:
+            mem_cfg = ttnn.L1_MEMORY_CONFIG
+        ntiles = nvox // CHANNEL_ALIGN
+        chunks = (
+            256 if ntiles >= 512 and ntiles % 256 == 0 else
+            64 if ntiles >= 128 and ntiles % 64 == 0 else
+            32 if ntiles >= 64 and ntiles % 32 == 0 else
+            1
+        )
+        if chunks == 1:
+            return ttnn.mean(x_tile, dim=2, keepdim=True, memory_config=mem_cfg, compute_kernel_config=self.ckc_hifi2)
+        x_split = ttnn.reshape(x_tile, (b, chunks, nvox // chunks, out_pad))
+        m1 = ttnn.mean(x_split, dim=2, keepdim=True, memory_config=mem_cfg, compute_kernel_config=self.ckc_hifi2)
+        m2 = ttnn.mean(m1, dim=1, keepdim=True, memory_config=mem_cfg, compute_kernel_config=self.ckc_hifi2)
+        ttnn.deallocate(m1)
+        return m2
+
+    def _conv3d_via_2d(self, x: Any, layer: _TTConvNormAct, b: int, dealloc_in: bool = False) -> Any:
+        """Exact 3x3x3 conv3d via HEIGHT_SHARDED 2D conv (Cin -> 3*Cout) + L1 depth shift-add.
+
+        Returns TILE_LAYOUT `(b, 1, s^3, out_pad)` in L1.
+        """
+        ttnn = self.ttnn
+        l1 = ttnn.L1_MEMORY_CONFIG
+        s = layer.spatial
+        hw = s * s
+        cin = layer.conv2d_in_ch
+        cout = layer.out_pad
+        cd = layer.conv2d_chunk_d
+        zs = self._zero_slices[(s, cout, 1)]
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        spill_dram = (s == 64 and b > 1)
+        if cin == 2:
+            # x is wide-row (b, 1, 1024, 512) ROW_MAJOR; slice 512-wide chunks BEFORE reshaping to (..., 2)
+            x_src = x
+            dealloc_src = dealloc_in
+        else:
+            x_4d = ttnn.reshape(x, (b, s, hw, cin))
+            if x_4d.layout != ttnn.TILE_LAYOUT:
+                x_tile = ttnn.to_layout(x_4d, ttnn.TILE_LAYOUT, memory_config=dram if spill_dram else l1)
+                if dealloc_in:
+                    ttnn.deallocate(x)
+                x_src = x_tile
+                dealloc_src = True
+            elif spill_dram and cin >= 32:
+                x_src = ttnn.to_memory_config(x_4d, dram)
+                if dealloc_in:
+                    ttnn.deallocate(x)
+                dealloc_src = True
+            else:
+                x_src = x_4d
+                dealloc_src = dealloc_in
+
+        c2_ckc = layer.conv2d_ckc if layer.conv2d_ckc is not None else self.ckc_hifi2
+        if s == 64 and b == 1 and cd == 64:
+            if not dealloc_src:
+                x_in_c = ttnn.clone(x_src, memory_config=l1)
+            else:
+                x_in_c = x_src
+            x_flat = ttnn.reshape(x_in_c, (1, 1, 64 * hw, cin))
+            ob_sh = ttnn.conv2d(
+                input_tensor=x_flat,
+                weight_tensor=layer.conv2d_w,
+                bias_tensor=layer.conv2d_b,
+                device=self.device,
+                in_channels=cin,
+                out_channels=3 * cout,
+                batch_size=64,
+                input_height=s,
+                input_width=s,
+                kernel_size=(3, 3),
+                stride=(1, 1),
+                padding=(1, 1),
+                conv_config=layer.conv2d_cfg,
+                compute_config=c2_ckc,
+            )
+            zs_2d = ttnn.reshape(zs, (1, 1, hw, cout))
+            yb = ttnn.slice(ob_sh, [0, 0, 0, cout], [1, 1, 64 * hw, 2 * cout], memory_config=l1)
+            m1_b = ttnn.slice(ob_sh, [0, 0, 0, 0], [1, 1, 63 * hw, cout], memory_config=l1)
+            m1 = ttnn.concat([zs_2d, m1_b], dim=2, memory_config=l1)
+            ttnn.deallocate(m1_b)
+            ttnn.add_(yb, m1)
+            ttnn.deallocate(m1)
+            p1_b = ttnn.slice(ob_sh, [0, 0, hw, 2 * cout], [1, 1, 64 * hw, 3 * cout], memory_config=l1)
+            ttnn.deallocate(ob_sh)
+            p1 = ttnn.concat([p1_b, zs_2d], dim=2, memory_config=l1)
+            ttnn.deallocate(p1_b)
+            ttnn.add_(yb, p1)
+            ttnn.deallocate(p1)
+            return yb
+
+        if s in (32, 16) and b in (1, 2, 4):
+            zs_b = self._zero_slices[(s, cout, b)]
+            x_flat = ttnn.reshape(x_src, (1, 1, b * s * hw, cin))
+            ob_sh = ttnn.conv2d(
+                input_tensor=x_flat,
+                weight_tensor=layer.conv2d_w,
+                bias_tensor=layer.conv2d_b,
+                device=self.device,
+                in_channels=cin,
+                out_channels=3 * cout,
+                batch_size=b * s,
+                input_height=s,
+                input_width=s,
+                kernel_size=(3, 3),
+                stride=(1, 1),
+                padding=(1, 1),
+                conv_config=layer.conv2d_cfg,
+                compute_config=c2_ckc,
+            )
+            if dealloc_src:
+                ttnn.deallocate(x_src)
+            yb = ttnn.reshape(
+                ttnn.slice(ob_sh, [0, 0, 0, cout], [1, 1, b * s * hw, 2 * cout], memory_config=l1),
+                (b, s, hw, cout),
+            )
+            m1_all = ttnn.reshape(
+                ttnn.slice(ob_sh, [0, 0, 0, 0], [1, 1, b * s * hw, cout], memory_config=l1),
+                (b, s, hw, cout),
+            )
+            p1_all = ttnn.reshape(
+                ttnn.slice(ob_sh, [0, 0, 0, 2 * cout], [1, 1, b * s * hw, 3 * cout], memory_config=l1),
+                (b, s, hw, cout),
+            )
+            ttnn.deallocate(ob_sh)
+            m1_b = ttnn.slice(m1_all, [0, 0, 0, 0], [b, s - 1, hw, cout], memory_config=l1)
+            ttnn.deallocate(m1_all)
+            m1 = ttnn.concat([zs_b, m1_b], dim=1, memory_config=l1)
+            ttnn.deallocate(m1_b)
+            ttnn.add_(yb, m1)
+            ttnn.deallocate(m1)
+            p1_b = ttnn.slice(p1_all, [0, 1, 0, 0], [b, s, hw, cout], memory_config=l1)
+            ttnn.deallocate(p1_all)
+            p1 = ttnn.concat([p1_b, zs_b], dim=1, memory_config=l1)
+            ttnn.deallocate(p1_b)
+            ttnn.add_(yb, p1)
+            ttnn.deallocate(p1)
+            return ttnn.reshape(yb, (b, 1, s * hw, cout))
+
+        batch_outs: list[Any] = []
+        for bi in range(b):
+            if s == 64:
+                # Two 32-slice L1 chunks per block to stay within L1 CB budget
+                x0 = ttnn.slice(x_src, [bi, 0, 0, 0], [bi + 1, 1, 512, 512], memory_config=l1) if cin == 2 else ttnn.slice(x_src, [bi, 0, 0, 0], [bi + 1, 32, hw, cin], memory_config=l1)
+                o0_sh = ttnn.conv2d(
+                    input_tensor=ttnn.reshape(x0, (1, 1, 32 * hw, cin)),
+                    weight_tensor=layer.conv2d_w,
+                    bias_tensor=layer.conv2d_b,
+                    device=self.device,
+                    in_channels=cin,
+                    out_channels=3 * cout,
+                    batch_size=32,
+                    input_height=s,
+                    input_width=s,
+                    kernel_size=(3, 3),
+                    stride=(1, 1),
+                    padding=(1, 1),
+                    conv_config=layer.conv2d_cfg,
+                    compute_config=self.ckc_hifi2,
+                )
+                o0 = ttnn.reshape(ttnn.sharded_to_interleaved(o0_sh, l1), (1, 32, hw, 3 * cout))
+                ttnn.deallocate(o0_sh)
+                y0 = ttnn.slice(o0, [0, 0, 0, cout], [1, 32, hw, 2 * cout], memory_config=l1)
+                m1_b0 = ttnn.slice(o0, [0, 0, 0, 0], [1, 31, hw, cout], memory_config=l1)
+                m1_0 = ttnn.concat([zs, m1_b0], dim=1, memory_config=l1)
+                ttnn.deallocate(m1_b0)
+                ttnn.add_(y0, m1_0)
+                ttnn.deallocate(m1_0)
+                p1_b0 = ttnn.slice(o0, [0, 1, 0, 2 * cout], [1, 32, hw, 3 * cout], memory_config=l1)
+                p1_0 = ttnn.concat([p1_b0, zs], dim=1, memory_config=l1)
+                ttnn.deallocate(p1_b0)
+                ttnn.add_(y0, p1_0)
+                ttnn.deallocate(p1_0)
+                carry_m1 = ttnn.slice(o0, [0, 31, 0, 0], [1, 32, hw, cout], memory_config=l1)
+                ttnn.deallocate(o0)
+
+                x1 = ttnn.slice(x_src, [bi, 0, 512, 0], [bi + 1, 1, 1024, 512], memory_config=l1) if cin == 2 else ttnn.slice(x_src, [bi, 32, 0, 0], [bi + 1, 64, hw, cin], memory_config=l1)
+                if bi == b - 1 and dealloc_src:
+                    ttnn.deallocate(x_src)
+                    dealloc_src = False
+                o1_sh = ttnn.conv2d(
+                    input_tensor=ttnn.reshape(x1, (1, 1, 32 * hw, cin)),
+                    weight_tensor=layer.conv2d_w,
+                    bias_tensor=layer.conv2d_b,
+                    device=self.device,
+                    in_channels=cin,
+                    out_channels=3 * cout,
+                    batch_size=32,
+                    input_height=s,
+                    input_width=s,
+                    kernel_size=(3, 3),
+                    stride=(1, 1),
+                    padding=(1, 1),
+                    conv_config=layer.conv2d_cfg,
+                    compute_config=self.ckc_hifi2,
+                )
+                o1 = ttnn.reshape(ttnn.sharded_to_interleaved(o1_sh, l1), (1, 32, hw, 3 * cout))
+                ttnn.deallocate(o1_sh)
+                y1 = ttnn.slice(o1, [0, 0, 0, cout], [1, 32, hw, 2 * cout], memory_config=l1)
+                m1_b1 = ttnn.slice(o1, [0, 0, 0, 0], [1, 31, hw, cout], memory_config=l1)
+                m1_1 = ttnn.concat([carry_m1, m1_b1], dim=1, memory_config=l1)
+                ttnn.deallocate(carry_m1)
+                ttnn.deallocate(m1_b1)
+                ttnn.add_(y1, m1_1)
+                ttnn.deallocate(m1_1)
+                p1_b1 = ttnn.slice(o1, [0, 1, 0, 2 * cout], [1, 32, hw, 3 * cout], memory_config=l1)
+                p1_1 = ttnn.concat([p1_b1, zs], dim=1, memory_config=l1)
+                ttnn.deallocate(p1_b1)
+                ttnn.add_(y1, p1_1)
+                ttnn.deallocate(p1_1)
+                carry_p1 = ttnn.slice(o1, [0, 0, 0, 2 * cout], [1, 1, hw, 3 * cout], memory_config=l1)
+                ttnn.deallocate(o1)
+
+                y0_head = ttnn.slice(y0, [0, 0, 0, 0], [1, 31, hw, cout], memory_config=l1)
+                y0_last = ttnn.slice(y0, [0, 31, 0, 0], [1, 32, hw, cout], memory_config=l1)
+                ttnn.deallocate(y0)
+                ttnn.add_(y0_last, carry_p1)
+                ttnn.deallocate(carry_p1)
+                yb = ttnn.concat([y0_head, y0_last, y1], dim=1, memory_config=dram if spill_dram else l1)
+                ttnn.deallocate(y0_head)
+                ttnn.deallocate(y0_last)
+                ttnn.deallocate(y1)
+                batch_outs.append(ttnn.reshape(yb, (1, 1, s * hw, cout)))
+            else:
+                # s == 32: single 32-slice L1 chunk per block
+                xb = ttnn.slice(x_src, [bi, 0, 0, 0], [bi + 1, 32, hw, cin], memory_config=l1)
+                if bi == b - 1 and dealloc_src:
+                    ttnn.deallocate(x_src)
+                    dealloc_src = False
+                ob_sh = ttnn.conv2d(
+                    input_tensor=ttnn.reshape(xb, (1, 1, 32 * hw, cin)),
+                    weight_tensor=layer.conv2d_w,
+                    bias_tensor=layer.conv2d_b,
+                    device=self.device,
+                    in_channels=cin,
+                    out_channels=3 * cout,
+                    batch_size=32,
+                    input_height=s,
+                    input_width=s,
+                    kernel_size=(3, 3),
+                    stride=(1, 1),
+                    padding=(1, 1),
+                    conv_config=layer.conv2d_cfg,
+                    compute_config=self.ckc_hifi2,
+                )
+                ob = ttnn.reshape(ttnn.sharded_to_interleaved(ob_sh, l1), (1, 32, hw, 3 * cout))
+                ttnn.deallocate(ob_sh)
+                yb = ttnn.slice(ob, [0, 0, 0, cout], [1, 32, hw, 2 * cout], memory_config=l1)
+                m1_b = ttnn.slice(ob, [0, 0, 0, 0], [1, 31, hw, cout], memory_config=l1)
+                m1 = ttnn.concat([zs, m1_b], dim=1, memory_config=l1)
+                ttnn.deallocate(m1_b)
+                ttnn.add_(yb, m1)
+                ttnn.deallocate(m1)
+                p1_b = ttnn.slice(ob, [0, 1, 0, 2 * cout], [1, 32, hw, 3 * cout], memory_config=l1)
+                ttnn.deallocate(ob)
+                p1 = ttnn.concat([p1_b, zs], dim=1, memory_config=l1)
+                ttnn.deallocate(p1_b)
+                ttnn.add_(yb, p1)
+                ttnn.deallocate(p1)
+                batch_outs.append(ttnn.reshape(yb, (1, 1, s * hw, cout)))
+
+        if dealloc_src:
+            ttnn.deallocate(x_src)
+        if b == 1:
+            return batch_outs[0]
+        out = ttnn.concat(batch_outs, dim=0, memory_config=l1)
+        for bo in batch_outs:
+            ttnn.deallocate(bo)
+        return out
+
+    def _run_conv_norm_act(
+        self,
+        x: Any,
+        layer: _TTConvNormAct,
+        b: int,
+        return_tile: bool = False,
+        return_both: bool = False,
+        dealloc_in: bool = False,
+    ) -> Any:
+        ttnn = self.ttnn
+        l1 = ttnn.L1_MEMORY_CONFIG
+        s = layer.spatial
+        nvox = s * s * s
+        if layer.conv2d_w is not None:
+            y_tile = self._conv3d_via_2d(x, layer, b, dealloc_in=dealloc_in)
+        else:
+            cfg = ttnn.Conv3dConfig(
+                weights_dtype=ttnn.bfloat16,
+                output_layout=ttnn.ROW_MAJOR_LAYOUT,
+                T_out_block=layer.t_blk,
+                H_out_block=layer.h_blk,
+                W_out_block=layer.w_blk,
+                C_out_block=layer.c_out_blk,
+                C_in_block=layer.c_in_blk,
+                compute_with_storage_grid_size=self.grid,
+            )
+            y = ttnn.experimental.conv3d(
+                input_tensor=x,
+                weight_tensor=layer.weight,
+                bias_tensor=layer.bias,
+                config=cfg,
+                dtype=ttnn.bfloat16,
+                output_channels=layer.out_pad,
+                kernel_size=(3, 3, 3),
+                stride=(1, 1, 1),
+                padding=(1, 1, 1),
+                padding_mode="zeros",
+                groups=1,
+                memory_config=l1,
+                compute_kernel_config=self.ckc,
+            )
+            if dealloc_in:
+                ttnn.deallocate(x)
+            y_2d = ttnn.reshape(y, (b, 1, nvox, layer.out_pad))
+            y_tile = ttnn.to_layout(y_2d, ttnn.TILE_LAYOUT, memory_config=l1)
+            ttnn.deallocate(y)
+
+        # Fused L1-resident InstanceNorm3d(affine=True, eps=1e-5) + SiLU in TILE_LAYOUT
+        silu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)]
+        beta_use = (
+            layer.beta_b4 if (b == 4 and layer.beta_b4 is not None) else
+            layer.beta_b2 if (b == 2 and layer.beta_b2 is not None) else
+            layer.beta
+        )
+        if nvox % 32 == 0 and b == 1 and layer.out_pad == CHANNEL_ALIGN and nvox >= 64 * 64 * 64:
+            mean = self._parallel_mean(y_tile, 1, nvox, layer.out_pad, mem_cfg=l1)
+            neg_mean = ttnn.neg(mean, memory_config=l1)
+            ttnn.deallocate(mean)
+            xc = ttnn.linear(
+                y_tile,
+                ttnn.reshape(self._eye32, (CHANNEL_ALIGN, CHANNEL_ALIGN)),
+                bias=ttnn.reshape(neg_mean, (1, CHANNEL_ALIGN)),
+                memory_config=l1,
+                compute_kernel_config=self.ckc,
+                core_grid=self._cg,
+            )
+            ttnn.deallocate(y_tile)
+            ttnn.deallocate(neg_mean)
+            xc2 = ttnn.square(xc, memory_config=l1)
+            var = self._parallel_mean(xc2, 1, nvox, layer.out_pad, mem_cfg=l1)
+            ttnn.deallocate(xc2)
+            var_eps = ttnn.add(var, 1e-5, memory_config=l1)
+            ttnn.deallocate(var)
+            inv_std = ttnn.rsqrt(var_eps, memory_config=l1)
+            ttnn.deallocate(var_eps)
+            scale = ttnn.multiply(inv_std, layer.gamma, memory_config=l1)
+            ttnn.deallocate(inv_std)
+            diag_w = ttnn.multiply(self._eye32, scale, memory_config=l1)
+            ttnn.deallocate(scale)
+            pre = ttnn.linear(
+                xc,
+                ttnn.reshape(diag_w, (CHANNEL_ALIGN, CHANNEL_ALIGN)),
+                bias=ttnn.reshape(layer.beta, (1, CHANNEL_ALIGN)),
+                memory_config=l1,
+                compute_kernel_config=self.ckc,
+                core_grid=self._cg,
+            )
+            ttnn.deallocate(xc)
+            ttnn.deallocate(diag_w)
+            act = ttnn.silu(pre, memory_config=l1)
+            ttnn.deallocate(pre)
+        elif nvox % 32 == 0 and nvox <= 512:
+            y_t = ttnn.transpose(y_tile, -2, -1, memory_config=l1)
+            ttnn.deallocate(y_tile)
+            y_n = ttnn.layer_norm(y_t, epsilon=1e-5, memory_config=l1, compute_kernel_config=self.ckc_hifi2)
+            ttnn.deallocate(y_t)
+            y_tile = ttnn.transpose(y_n, -2, -1, memory_config=l1)
+            ttnn.deallocate(y_n)
+            ttnn.multiply_(y_tile, layer.gamma)
+            ttnn.add_(y_tile, beta_use, activations=silu_act)
+            act = y_tile
+        elif nvox % 32 == 0:
+            mean = self._parallel_mean(y_tile, b, nvox, layer.out_pad, mem_cfg=l1)
+            ttnn.subtract_(y_tile, mean)
+            ttnn.deallocate(mean)
+            xc2 = ttnn.square(y_tile, memory_config=l1)
+            var = self._parallel_mean(xc2, b, nvox, layer.out_pad, mem_cfg=l1)
+            ttnn.deallocate(xc2)
+            var_eps = ttnn.add(var, 1e-5, memory_config=l1)
+            ttnn.deallocate(var)
+            inv_std = ttnn.rsqrt(var_eps, memory_config=l1)
+            ttnn.deallocate(var_eps)
+            scale = ttnn.multiply(inv_std, layer.gamma, memory_config=l1)
+            ttnn.deallocate(inv_std)
+            ttnn.multiply_(y_tile, scale)
+            ttnn.deallocate(scale)
+            ttnn.add_(y_tile, beta_use, activations=silu_act)
+            act = y_tile
+        else:
+            # Explicit masked reduction avoids reading physical TILE_LAYOUT padding rows
+            inv_n = 1.0 / float(nvox)
+            mask = self._vox_masks[nvox]
+            s_val = ttnn.sum(y_tile, dim=2, keepdim=True, memory_config=l1, compute_kernel_config=self.ckc_hifi2)
+            mean = ttnn.multiply(s_val, inv_n, memory_config=l1)
+            ttnn.deallocate(s_val)
+            xc_raw = ttnn.subtract(y_tile, mean, memory_config=l1)
+            ttnn.deallocate(y_tile)
+            ttnn.deallocate(mean)
+            xc = ttnn.multiply(xc_raw, mask, memory_config=l1)
+            ttnn.deallocate(xc_raw)
+            xc2 = ttnn.square(xc, memory_config=l1)
+            v_sum = ttnn.sum(xc2, dim=2, keepdim=True, memory_config=l1, compute_kernel_config=self.ckc_hifi2)
+            ttnn.deallocate(xc2)
+            var = ttnn.multiply(v_sum, inv_n, memory_config=l1)
+            ttnn.deallocate(v_sum)
+            var_eps = ttnn.add(var, 1e-5, memory_config=l1)
+            ttnn.deallocate(var)
+            inv_std = ttnn.rsqrt(var_eps, memory_config=l1)
+            ttnn.deallocate(var_eps)
+            scale = ttnn.multiply(inv_std, layer.gamma, memory_config=l1)
+            ttnn.deallocate(inv_std)
+            ttnn.multiply_(xc, scale)
+            ttnn.deallocate(scale)
+            ttnn.add_(xc, layer.beta, activations=silu_act)
+            act = xc
+
+        if return_tile:
+            return act
+        if return_both:
+            skip_dram = ttnn.to_memory_config(act, ttnn.DRAM_MEMORY_CONFIG)
+            act_rm = ttnn.to_layout(act, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+            ttnn.deallocate(act)
+            return ttnn.reshape(act_rm, (b, s, s, s, layer.out_pad)), skip_dram
+        act_rm = ttnn.to_layout(act, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+        ttnn.deallocate(act)
+        return ttnn.reshape(act_rm, (b, s, s, s, layer.out_pad))
+
+    def _run_double_conv(
+        self,
+        x: Any,
+        block: tuple[_TTConvNormAct, _TTConvNormAct],
+        b: int,
+        dealloc_in: bool = False,
+        return_tile: bool = False,
+        return_both: bool = False,
+    ) -> Any:
+        h = self._run_conv_norm_act(x, block[0], b, return_tile=(block[1].conv2d_w is not None), dealloc_in=dealloc_in)
+        return self._run_conv_norm_act(h, block[1], b, return_tile=return_tile, return_both=return_both, dealloc_in=True)
+
+    def _max_pool3d_2_slice(self, x: Any, b: int, s: int, c_pad: int) -> Any:
+        """Fallback MaxPool3d(2) via slice+maximum when device has l1_small_size=0."""
+        ttnn = self.ttnn
+        hs = s // 2
+
+        xw = ttnn.reshape(x, (1, b * s * s * hs, 2, c_pad))
+        w0 = ttnn.slice(xw, [0, 0, 0, 0], [1, b * s * s * hs, 1, c_pad])
+        w1 = ttnn.slice(xw, [0, 0, 1, 0], [1, b * s * s * hs, 2, c_pad])
+        mw = ttnn.maximum(w0, w1)
+        ttnn.deallocate(w0)
+        ttnn.deallocate(w1)
+
+        xh = ttnn.reshape(mw, (1, b * s * hs, 2, hs * c_pad))
+        h0 = ttnn.slice(xh, [0, 0, 0, 0], [1, b * s * hs, 1, hs * c_pad])
+        h1 = ttnn.slice(xh, [0, 0, 1, 0], [1, b * s * hs, 2, hs * c_pad])
+        ttnn.deallocate(mw)
+        mh = ttnn.maximum(h0, h1)
+        ttnn.deallocate(h0)
+        ttnn.deallocate(h1)
+
+        xd = ttnn.reshape(mh, (1, b * hs, 2, hs * hs * c_pad))
+        d0 = ttnn.slice(xd, [0, 0, 0, 0], [1, b * hs, 1, hs * hs * c_pad])
+        d1 = ttnn.slice(xd, [0, 0, 1, 0], [1, b * hs, 2, hs * hs * c_pad])
+        ttnn.deallocate(mh)
+        md = ttnn.maximum(d0, d1)
+        ttnn.deallocate(d0)
+        ttnn.deallocate(d1)
+
+        return ttnn.reshape(md, (b, hs, hs, hs, c_pad))
+
+    def _max_pool3d_2(self, x: Any, b: int, s: int, c_pad: int) -> Any:
+        """Exact MaxPool3d(2) via two native ttnn.max_pool2d passes (H,W then D)."""
+        ttnn = self.ttnn
+        hs = s // 2
+        if self._use_max_pool2d:
+            try:
+                flat = ttnn.reshape(x, (1, 1, b * s * s * s, c_pad))
+                hw = ttnn.max_pool2d(
+                    input_tensor=flat,
+                    batch_size=b * s,
+                    input_h=s,
+                    input_w=s,
+                    channels=c_pad,
+                    kernel_size=[2, 2],
+                    stride=[2, 2],
+                    padding=[0, 0],
+                    dilation=[1, 1],
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
+                d = ttnn.max_pool2d(
+                    input_tensor=hw,
+                    batch_size=b,
+                    input_h=s,
+                    input_w=hs * hs,
+                    channels=c_pad,
+                    kernel_size=[2, 1],
+                    stride=[2, 1],
+                    padding=[0, 0],
+                    dilation=[1, 1],
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(hw)
+                return ttnn.reshape(d, (b, hs, hs, hs, c_pad))
+            except RuntimeError as exc:
+                if "L1_SMALL" not in str(exc):
+                    raise
+                self._use_max_pool2d = False
+        return self._max_pool3d_2_slice(x, b, s, c_pad)
+
+    def _trilinear_upsample_2(self, x: Any, b: int, s: int, c_pad: int, return_tile: bool = False) -> Any:
+        """Exact separable trilinear upsampling (align_corners=True) in L1."""
+        ttnn = self.ttnn
+        l1 = ttnn.L1_MEMORY_CONFIG
+        s2 = s * 2
+        mat_t = self._up_mats_t[s]
+
+        # 100% tile-aligned TILE-resident trilinear path for s=32 -> 64 when c_pad=32 and b in (1, 2)
+        if return_tile and s == 32 and c_pad == 32 and b in self._up_mat32_w:
+            if x.layout == ttnn.TILE_LAYOUT:
+                x_w = ttnn.reshape(x, (1, b * 1024, 32, 32))
+                dealloc_xw = False
+            else:
+                x_w = ttnn.to_layout(ttnn.reshape(x, (1, b * 1024, 32, 32)), ttnn.TILE_LAYOUT, memory_config=l1)
+                dealloc_xw = True
+            yw = ttnn.matmul(
+                self._up_mat32_w[b],
+                x_w,
+                memory_config=l1,
+                compute_kernel_config=self.ckc_hifi2,
+                core_grid=self._cg,
+            )
+            if dealloc_xw:
+                ttnn.deallocate(x_w)
+            bd = b * 32
+            yw4 = ttnn.reshape(yw, (bd, 32, 64, 32))
+            # H-axis: 32 -> 64 (100% tile-aligned, exact align_corners=True)
+            h_lo = ttnn.slice(yw4, [0, 0, 0, 0], [bd, 31, 64, 32], memory_config=l1)
+            h_hi = ttnn.slice(yw4, [0, 1, 0, 0], [bd, 32, 64, 32], memory_config=l1)
+            h_first = ttnn.slice(yw4, [0, 0, 0, 0], [bd, 1, 64, 32], memory_config=l1)
+            h_last = ttnn.slice(yw4, [0, 31, 0, 0], [bd, 32, 64, 32], memory_config=l1)
+            ttnn.deallocate(yw)
+            diff_h = ttnn.subtract(h_hi, h_lo, memory_config=l1)
+            ttnn.deallocate(h_hi)
+            h1_d = ttnn.multiply(diff_h, self._up_a1_32, memory_config=l1)
+            h1 = ttnn.add(h_lo, h1_d, memory_config=l1)
+            ttnn.deallocate(h1_d)
+            ttnn.multiply_(diff_h, self._up_a2_32)
+            ttnn.add_(h_lo, diff_h)
+            ttnn.deallocate(diff_h)
+            h_mid_cat = ttnn.concat([h1, h_lo], dim=2, memory_config=l1)
+            ttnn.deallocate(h1)
+            ttnn.deallocate(h_lo)
+            h_mid = ttnn.reshape(h_mid_cat, (bd, 62, 64, 32))
+            yhw_cat = ttnn.concat([h_first, h_mid, h_last], dim=1, memory_config=l1)
+            ttnn.deallocate(h_first)
+            ttnn.deallocate(h_mid_cat)
+            ttnn.deallocate(h_last)
+            yhw = ttnn.reshape(yhw_cat, (b, 32, 4096, 32))
+            # D-axis: 32 -> 64 (100% tile-aligned, exact align_corners=True)
+            d_lo = ttnn.slice(yhw, [0, 0, 0, 0], [b, 31, 4096, 32], memory_config=l1)
+            d_hi = ttnn.slice(yhw, [0, 1, 0, 0], [b, 32, 4096, 32], memory_config=l1)
+            d_first = ttnn.slice(yhw, [0, 0, 0, 0], [b, 1, 4096, 32], memory_config=l1)
+            d_last = ttnn.slice(yhw, [0, 31, 0, 0], [b, 32, 4096, 32], memory_config=l1)
+            ttnn.deallocate(yhw_cat)
+            diff_d = ttnn.subtract(d_hi, d_lo, memory_config=l1)
+            ttnn.deallocate(d_hi)
+            d1_d = ttnn.multiply(diff_d, self._up_a1_32, memory_config=l1)
+            d1 = ttnn.add(d_lo, d1_d, memory_config=l1)
+            ttnn.deallocate(d1_d)
+            ttnn.multiply_(diff_d, self._up_a2_32)
+            ttnn.add_(d_lo, diff_d)
+            ttnn.deallocate(diff_d)
+            d_mid_cat = ttnn.concat([d1, d_lo], dim=2, memory_config=l1)
+            ttnn.deallocate(d1)
+            ttnn.deallocate(d_lo)
+            d_mid = ttnn.reshape(d_mid_cat, (b, 62, 4096, 32))
+            out_cat = ttnn.concat([d_first, d_mid, d_last], dim=1, memory_config=l1)
+            ttnn.deallocate(d_first)
+            ttnn.deallocate(d_mid_cat)
+            ttnn.deallocate(d_last)
+            return ttnn.reshape(out_cat, (b, 1, 64 * 64 * 64, 32))
+
+        # Axis W: (B, D, H, W, C) -> (B, D, H, C, W)
+        p1 = ttnn.permute(x, (0, 1, 2, 4, 3), memory_config=l1)
+        t1 = ttnn.to_layout(ttnn.reshape(p1, (1, 1, b * s * s * c_pad, s)), ttnn.TILE_LAYOUT, memory_config=l1)
+        ttnn.deallocate(p1)
+        y1 = ttnn.matmul(t1, mat_t, memory_config=l1, compute_kernel_config=self.ckc_hifi2)
+        ttnn.deallocate(t1)
+        r1 = ttnn.reshape(ttnn.to_layout(y1, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1), (b, s, s, c_pad, s2))
+        ttnn.deallocate(y1)
+
+        # Axis H: (B, D, H, C, 2W) -> (B, D, 2W, C, H)
+        p2 = ttnn.permute(r1, (0, 1, 4, 3, 2), memory_config=l1)
+        ttnn.deallocate(r1)
+        t2 = ttnn.to_layout(ttnn.reshape(p2, (1, 1, b * s * s2 * c_pad, s)), ttnn.TILE_LAYOUT, memory_config=l1)
+        ttnn.deallocate(p2)
+        y2 = ttnn.matmul(t2, mat_t, memory_config=l1, compute_kernel_config=self.ckc_hifi2)
+        ttnn.deallocate(t2)
+        r2 = ttnn.reshape(ttnn.to_layout(y2, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1), (b, s, s2, c_pad, s2))
+        ttnn.deallocate(y2)
+
+        # Axis D: (B, D, 2W, C, 2H) -> (B, 2H, 2W, C, D)
+        p3 = ttnn.permute(r2, (0, 4, 2, 3, 1), memory_config=l1)
+        ttnn.deallocate(r2)
+        t3 = ttnn.to_layout(ttnn.reshape(p3, (1, 1, b * s2 * s2 * c_pad, s)), ttnn.TILE_LAYOUT, memory_config=l1)
+        ttnn.deallocate(p3)
+        y3 = ttnn.matmul(t3, mat_t, memory_config=l1, compute_kernel_config=self.ckc_hifi2)
+        ttnn.deallocate(t3)
+        r3 = ttnn.reshape(ttnn.to_layout(y3, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1), (b, s2, s2, c_pad, s2))
+        ttnn.deallocate(y3)
+
+        # Restore channels-last: (B, 2H, 2W, C, 2D) -> (B, 2D, 2H, 2W, C)
+        out = ttnn.permute(r3, (0, 4, 1, 2, 3), memory_config=l1)
+        ttnn.deallocate(r3)
+        if return_tile:
+            out_t = ttnn.to_layout(ttnn.reshape(out, (b, 1, s2 * s2 * s2, c_pad)), ttnn.TILE_LAYOUT, memory_config=l1)
+            ttnn.deallocate(out)
+            return out_t
+        return out
+
+    def _run_s64_in_chunk(self, x_chunk: Any, sub_b: int, dealloc_in: bool = True) -> tuple[Any, Any]:
+        ttnn = self.ttnn
+        l1 = ttnn.L1_MEMORY_CONFIG
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        s = self.block_size
+        if self.inc[0].conv2d_w is not None and s == 64:
+            x_tt = x_chunk
+            in_dealloc = dealloc_in
+        else:
+            x_pad = ttnn.pad(x_chunk, [(0, 0), (0, 0), (0, CHANNEL_ALIGN - 2), (0, 0)], 0.0, memory_config=l1)
+            if dealloc_in:
+                ttnn.deallocate(x_chunk)
+            x_tile = ttnn.to_layout(x_pad, ttnn.TILE_LAYOUT, memory_config=l1)
+            ttnn.deallocate(x_pad)
+            x_t = ttnn.transpose(x_tile, 2, 3, memory_config=l1)
+            ttnn.deallocate(x_tile)
+            x_rm = ttnn.to_layout(x_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+            ttnn.deallocate(x_t)
+            x_tt = ttnn.reshape(x_rm, (sub_b, s, s, s, CHANNEL_ALIGN))
+            in_dealloc = True
+        if self._use_add_skip_merge:
+            h, skip0 = self._run_double_conv(x_tt, self.inc, sub_b, dealloc_in=in_dealloc, return_both=True)
+        else:
+            h = self._run_double_conv(x_tt, self.inc, sub_b, dealloc_in=in_dealloc)
+            skip0 = ttnn.to_memory_config(h, dram)
+        pooled = self._max_pool3d_2(h, sub_b, s, align_channels(self.width))
+        ttnn.deallocate(h)
+        return pooled, skip0
+
+    def _run_s64_out_chunk(self, h_chunk: Any, skip0: Any, sub_b: int, dealloc_h: bool = True) -> Any:
+        ttnn = self.ttnn
+        l1 = ttnn.L1_MEMORY_CONFIG
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        s = self.block_size
+        cur_s = s // 2
+        cur_ch = self.up[self.depth - 2][1].out_ch if self.depth >= 2 else self.down[0][1].out_ch
+        if self._use_add_skip_merge:
+            up_tile = self._trilinear_upsample_2(h_chunk, sub_b, cur_s, align_channels(cur_ch), return_tile=True)
+            if dealloc_h:
+                ttnn.deallocate(h_chunk)
+            ttnn.add_(up_tile, skip0)
+            ttnn.deallocate(skip0)
+            if self.up[self.depth - 1][0].conv2d_w is not None:
+                cat = up_tile
+            else:
+                cat_rm = ttnn.to_layout(up_tile, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+                ttnn.deallocate(up_tile)
+                cat = ttnn.reshape(cat_rm, (sub_b, s, s, s, CHANNEL_ALIGN))
+        else:
+            up_h = self._trilinear_upsample_2(h_chunk, sub_b, cur_s, align_channels(cur_ch))
+            if dealloc_h:
+                ttnn.deallocate(h_chunk)
+            skip_ch = self.width
+            skip_pad = align_channels(skip_ch)
+            cur_pad = align_channels(cur_ch)
+            if skip_ch < skip_pad or cur_ch < cur_pad:
+                if skip_ch < skip_pad:
+                    skip_s = ttnn.slice(skip0, [0, 0, 0, 0, 0], [sub_b, s, s, s, skip_ch])
+                    ttnn.deallocate(skip0)
+                else:
+                    skip_s = skip0
+                if cur_ch < cur_pad:
+                    up_s = ttnn.slice(up_h, [0, 0, 0, 0, 0], [sub_b, s, s, s, cur_ch])
+                    ttnn.deallocate(up_h)
+                else:
+                    up_s = up_h
+                cat = ttnn.concat([skip_s, up_s], dim=-1, memory_config=l1)
+                ttnn.deallocate(skip_s)
+                ttnn.deallocate(up_s)
+            else:
+                cat = ttnn.concat([skip0, up_h], dim=-1, memory_config=l1)
+                ttnn.deallocate(skip0)
+                ttnn.deallocate(up_h)
+
+        h_2d = self._run_double_conv(cat, self.up[self.depth - 1], sub_b, dealloc_in=True, return_tile=True)
+        # outc: 1x1x1 linear projection (16->2, padded 32->32) on full core grid, direct slice (no transpose)
+        y_2d = ttnn.linear(
+            h_2d,
+            self._outc_w,
+            bias=self._outc_b,
+            transpose_b=True,
+            memory_config=l1,
+            compute_kernel_config=self.ckc_hifi2,
+            core_grid=self._cg,
+        )
+        ttnn.deallocate(h_2d)
+        if s == 64:
+            y_4d = ttnn.reshape(y_2d, (sub_b, 1024, 256, 32))
+            y_t = ttnn.transpose(y_4d, 2, 3, memory_config=l1)
+            ttnn.deallocate(y_2d)
+            y_rm = ttnn.to_layout(y_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+            ttnn.deallocate(y_t)
+            y_2ch = ttnn.slice(y_rm, [0, 0, 0, 0], [sub_b, 1024, 2, 256], memory_config=dram)
+            ttnn.deallocate(y_rm)
+            return y_2ch
+        y_rm = ttnn.to_layout(y_2d, ttnn.ROW_MAJOR_LAYOUT, memory_config=l1)
+        ttnn.deallocate(y_2d)
+        y_2ch = ttnn.slice(y_rm, [0, 0, 0, 0], [sub_b, 1, s * s * s, 2], memory_config=dram)
+        ttnn.deallocate(y_rm)
+        return ttnn.reshape(y_2ch, (sub_b, 1, (s * s * s) // 256, 512))
+
+    def _forward_device(self, x_raw: Any, b: int = 1, dealloc_input: bool = False) -> Any:
+        """Execute the full 3D U-Net on device from `(b, s, 2, s*s)` ROW_MAJOR input to `(b, 1, s^3, 2)` output."""
+        ttnn = self.ttnn
+        l1 = ttnn.L1_MEMORY_CONFIG
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        s = self.block_size
+
+        # Split-batching: s=64 stages run in L1-resident sub_b=1 micro-chunks while s<=32 trunk runs at full b.
+        if s == 64 and b > 1:
+            pooled_chunks: list[Any] = []
+            skip0_chunks: list[Any] = []
+            for k in range(b):
+                x_k = ttnn.slice(x_raw, [k, 0, 0, 0], [k + 1, 1, (s * s * s) // 256, 512], memory_config=l1)
+                p_k, s0_k = self._run_s64_in_chunk(x_k, sub_b=1, dealloc_in=True)
+                pooled_chunks.append(ttnn.to_memory_config(p_k, dram))
+                ttnn.deallocate(p_k)
+                skip0_chunks.append(s0_k)
+            if dealloc_input:
+                ttnn.deallocate(x_raw)
+            pooled = ttnn.concat(pooled_chunks, dim=0, memory_config=l1)
+            for p_k in pooled_chunks:
+                ttnn.deallocate(p_k)
+        else:
+            pooled, skip0_single = self._run_s64_in_chunk(x_raw, sub_b=b, dealloc_in=dealloc_input)
+            skip0_chunks = [skip0_single]
+
+        # Run s<=32 encoder/bottleneck at full batch b
+        skips_low: list[tuple[Any, int, int]] = []
+        cur_s = s // 2
+        h = self._run_double_conv(pooled, self.down[0], b, dealloc_in=True)
+        cur_ch = self.down[0][1].out_ch
+        for i in range(1, self.depth):
+            skip_d = ttnn.to_memory_config(h, dram)
+            skips_low.append((skip_d, cur_ch, align_channels(cur_ch)))
+            pooled_i = self._max_pool3d_2(h, b, cur_s, align_channels(cur_ch))
+            ttnn.deallocate(h)
+            cur_s //= 2
+            h = self._run_double_conv(pooled_i, self.down[i], b, dealloc_in=True)
+            cur_ch = self.down[i][1].out_ch
+
+        # Run s<=32 decoder at full batch b
+        for i, (skip, skip_ch, skip_pad) in enumerate(reversed(skips_low)):
+            is_pre_last = (i == len(skips_low) - 1) and self._use_add_skip_merge
+            up_h = self._trilinear_upsample_2(h, b, cur_s, align_channels(cur_ch))
+            ttnn.deallocate(h)
+            cur_s *= 2
+            cur_pad = align_channels(cur_ch)
+            if skip_ch < skip_pad or cur_ch < cur_pad:
+                if skip_ch < skip_pad:
+                    skip_s = ttnn.slice(skip, [0, 0, 0, 0, 0], [b, cur_s, cur_s, cur_s, skip_ch])
+                    ttnn.deallocate(skip)
+                else:
+                    skip_s = skip
+                if cur_ch < cur_pad:
+                    up_s = ttnn.slice(up_h, [0, 0, 0, 0, 0], [b, cur_s, cur_s, cur_s, cur_ch])
+                    ttnn.deallocate(up_h)
+                else:
+                    up_s = up_h
+                cat = ttnn.concat([skip_s, up_s], dim=-1, memory_config=l1)
+                ttnn.deallocate(skip_s)
+                ttnn.deallocate(up_s)
+            else:
+                cat = ttnn.concat([skip, up_h], dim=-1, memory_config=l1)
+                ttnn.deallocate(skip)
+                ttnn.deallocate(up_h)
+            h = self._run_double_conv(cat, self.up[i], b, dealloc_in=True, return_tile=is_pre_last)
+            cur_ch = self.up[i][1].out_ch
+
+        # Run s=64 decoder + outc in L1-resident sub_b=1 micro-chunks (or single chunk for b==1)
+        if s == 64 and b > 1:
+            h_dram = ttnn.to_memory_config(h, dram)
+            ttnn.deallocate(h)
+            y_chunks: list[Any] = []
+            for k in range(b):
+                if h_dram.layout == ttnn.TILE_LAYOUT:
+                    h_k = ttnn.slice(h_dram, [k, 0, 0, 0], [k + 1, 1, cur_s * cur_s * cur_s, align_channels(cur_ch)], memory_config=l1)
+                else:
+                    h_k = ttnn.slice(h_dram, [k, 0, 0, 0, 0], [k + 1, cur_s, cur_s, cur_s, align_channels(cur_ch)], memory_config=l1)
+                y_k = self._run_s64_out_chunk(h_k, skip0_chunks[k], sub_b=1, dealloc_h=True)
+                y_chunks.append(y_k)
+            ttnn.deallocate(h_dram)
+            y_all = ttnn.concat(y_chunks, dim=0, memory_config=dram)
+            for y_k in y_chunks:
+                ttnn.deallocate(y_k)
+            return y_all
+        return self._run_s64_out_chunk(h, skip0_chunks[0], sub_b=b, dealloc_h=True)
+
+    def _prepare_block_host(
+        self, grid: torch.Tensor, local_std: torch.Tensor
+    ) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
+        b = int(grid.shape[0])
+        s = self.block_size
+        std = torch.std(grid, (-1, -2, -3), keepdim=True)
+        mean = torch.mean(grid, (-1, -2, -3), keepdim=True)
+        grid_standard = (grid - mean) / (std + 1e-12)
+        if s == 64:
+            inp = (
+                torch.stack([grid_standard.reshape(b, s, s * s), local_std.reshape(b, s, s * s)], dim=-1)
+                .to(torch.bfloat16)
+                .contiguous()
+                .reshape(b, 1, (s * s * s) // 256, 512)
+            )
+        else:
+            inp = (
+                torch.stack([grid_standard.reshape(b, s, s * s), local_std.reshape(b, s, s * s)], dim=2)
+                .to(torch.bfloat16)
+                .contiguous()
+            )
+        return inp, grid_standard, mean, std
+
+    def _ensure_trace(self, inp_torch: torch.Tensor, b: int = 1) -> bool:
+        if b in self._traces:
+            return True
+        if b in self._trace_failed:
+            return False
+        ttnn = self.ttnn
+        try:
+            # Pre-allocate input buffers and warm up b=4, 2, 1 before capturing traces
+            # so no device allocations happen while a trace is active.
+            batch_list = [4, 2, 1] if (b == 4 and self.block_size == 64 and not self._traces) else [b]
+            in_devs: dict[int, Any] = {}
+            for bb in batch_list:
+                if bb == b:
+                    inp_h = (
+                        inp_torch
+                        if isinstance(inp_torch, ttnn.Tensor)
+                        else ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                    )
+                else:
+                    dummy_t = torch.zeros((bb, 1, (64 * 64 * 64) // 256, 512), dtype=torch.bfloat16)
+                    inp_h = ttnn.from_torch(dummy_t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                in_d = ttnn.allocate_tensor_on_device(inp_h.spec, self.device)
+                ttnn.copy_host_to_device_tensor(inp_h, in_d)
+                y_warm = self._forward_device(in_d, b=bb, dealloc_input=False)
+                ttnn.deallocate(y_warm)
+                in_devs[bb] = in_d
+            ttnn.synchronize_device(self.device)
+            for bb in batch_list:
+                in_d = in_devs[bb]
+                tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                y_out = self._forward_device(in_d, b=bb, dealloc_input=False)
+                ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                ttnn.synchronize_device(self.device)
+                self._traces[bb] = (tid, in_d, y_out)
+            return True
+        except Exception:
+            self._trace_failed.add(b)
+            return False
+
+    def submit_block_async(self, inp_torch: torch.Tensor, b: int = 1) -> Any:
+        """Upload prepared `(b, s, 2, s*s)` bf16 batch and launch trace asynchronously if available."""
+        ttnn = self.ttnn
+        if self._ensure_trace(inp_torch, b=b):
+            tid, in_dev, _ = self._traces[b]
+            inp_host = (
+                inp_torch
+                if isinstance(inp_torch, ttnn.Tensor)
+                else ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            )
+            ttnn.copy_host_to_device_tensor(inp_host, in_dev)
+            ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
+            return None
+        x_raw = ttnn.from_torch(inp_torch, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+        return self._forward_device(x_raw, b=b, dealloc_input=True)
+
+    def read_block_raw(self, pending_out: Any, b: int = 1) -> torch.Tensor:
+        ttnn = self.ttnn
+        if pending_out is None:
+            _, _, out_dev = self._traces[b]
+            return ttnn.to_torch(out_dev)
+        y_raw = ttnn.to_torch(pending_out)
+        ttnn.deallocate(pending_out)
+        return y_raw
+
+    def read_block_output(
+        self,
+        pending_out: Any,
+        grid_standard: torch.Tensor,
+        mean: torch.Tensor,
+        std: torch.Tensor,
+        b: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        s = self.block_size
+        if s == 64:
+            y_host = self.read_block_raw(pending_out, b=b).float().reshape(b, 1024, 2, 256)
+            delta = y_host[:, :, 0, :].reshape(b, s, s, s)
+            mask_logit = y_host[:, :, 1, :].reshape(b, s, s, s)
+        else:
+            y_host = self.read_block_raw(pending_out, b=b).float().reshape(b, s, s, s, 2)
+            delta = y_host[..., 0]
+            mask_logit = y_host[..., 1]
+        output = (grid_standard - delta) * (std + 1e-12) + mean
+        return output, mask_logit
+
+    def forward_block(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one or more `(B, D, H, W)` blocks through the Blush 3D U-Net on Blackhole."""
+        if grid.ndim == 3:
+            grid = grid.unsqueeze(0)
+            local_std = local_std.unsqueeze(0)
+        if tuple(grid.shape[1:]) != (self.block_size, self.block_size, self.block_size):
+            raise ValueError(
+                f"BlushUNetTTNN expects block shape ({self.block_size}, {self.block_size}, {self.block_size}), "
+                f"got {tuple(grid.shape[1:])}"
+            )
+
+        b_total = int(grid.shape[0])
+        if b_total in (1, 2, 4):
+            inp, grid_standard, mean, std = self._prepare_block_host(grid, local_std)
+            pending = self.submit_block_async(inp, b=b_total)
+            return self.read_block_output(pending, grid_standard, mean, std, b=b_total)
+
+        outs, masks = [], []
+        i = 0
+        while i < b_total:
+            step = 2 if (i + 2 <= b_total) else 1
+            o, m = self.forward_block(grid[i : i + step], local_std[i : i + step])
+            outs.append(o)
+            masks.append(m)
+            i += step
+        return torch.cat(outs, dim=0), torch.cat(masks, dim=0)
+
+    def __call__(self, grid: torch.Tensor, local_std: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_block(grid, local_std)
+
+    def close(self) -> None:
+        for tid, in_dev, out_dev in list(self._traces.values()):
+            try:
+                self.ttnn.release_trace(self.device, tid)
+            except Exception:
+                pass
+            for t in (in_dev, out_dev):
+                try:
+                    self.ttnn.deallocate(t)
+                except Exception:
+                    pass
+        self._traces.clear()
+        for t in self._allocations:
+            try:
+                self.ttnn.deallocate(t)
+            except Exception:
+                pass
+        self._allocations.clear()
+
+
+# ---------------------------------------------------------------------------
+# Volume tiling, Fourier preprocessing, FSC, and RELION-5 external regularizer
+# ---------------------------------------------------------------------------
+
+
+def make_weight_box(size: int, margin: int = 10) -> np.ndarray:
+    """Cosine-tapered overlap-add weight box matching upstream ``relion-blush``."""
+    m = margin - 1 if margin > 0 else 1
+    s = size - m * 2
+    lin = np.linspace(-s // 2, s // 2, s)
+    z, y, x = np.meshgrid(lin, lin, lin, indexing="ij")
+    r = np.maximum(np.maximum(np.abs(x), np.abs(y)), np.abs(z))
+    r = np.cos(r / np.max(r) * np.pi / 2.0)
+    w = np.zeros((size, size, size), dtype=np.float32)
+    w[m : size - m, m : size - m, m : size - m] = r
+    return np.clip(w, 1e-6, None).astype(np.float32)
+
+
+def get_radial_mask(box_size: int, radius: float, edge_width: float = 0.0) -> torch.Tensor:
+    """Spherical soft cosine mask matching upstream ``relion-blush``."""
+    bz2 = box_size / 2.0
+    ls = torch.linspace(-bz2, bz2, box_size, dtype=torch.float32)
+    ls2 = ls * ls
+    r2 = ls2[:, None, None] + ls2[None, :, None] + ls2[None, None, :]
+    if edge_width > 0:
+        r = torch.sqrt(r2)
+        scale = torch.ones_like(r)
+        edge_low = radius - edge_width // 2
+        edge_high = radius + edge_width // 2
+        scale[r > edge_high] = 0.0
+        band = (r >= edge_low) & (r <= edge_high)
+        scale[band] = 0.5 + 0.5 * torch.cos(math.pi * (r[band] - edge_low) / edge_width)
+        return scale
+    return (r2 <= (radius * radius)).to(torch.float32)
+
+
+def _gaussian_blur_matrix(n: int, size: int = 10) -> torch.Tensor:
+    ls = torch.linspace(-1.5, 1.5, 2 * size + 1, dtype=torch.float32)
+    kernel = torch.exp(-torch.square(ls))
+    kernel = kernel / kernel.sum()
+    idx = torch.arange(n)
+    diff = idx[:, None] - idx[None, :] + size
+    valid = (diff >= 0) & (diff < len(kernel))
+    mat = torch.zeros((n, n), dtype=torch.float32)
+    mat[valid] = kernel[diff[valid]]
+    return mat
+
+
+def get_local_std(grid: torch.Tensor, size: int = 10) -> torch.Tensor:
+    """Separable 3D Gaussian local standard deviation feature map."""
+    gf = grid.float().contiguous()
+    if gf.device.type == "cpu":
+        from tt_cryo.refine._blush_fast import local_std_3d_fast
+
+        fast_std = local_std_3d_fast(gf.numpy(), size=size)
+        if fast_std is not None:
+            return torch.from_numpy(fast_std)
+    d, h, w = int(gf.shape[0]), int(gf.shape[1]), int(gf.shape[2])
+    mw = _gaussian_blur_matrix(w, size)
+    mh = _gaussian_blur_matrix(h, size) if h != w else mw
+    md = _gaussian_blur_matrix(d, size) if d != w else mw
+
+    def _blur3d(vol: torch.Tensor) -> torch.Tensor:
+        v = torch.matmul(vol, mw)
+        v = torch.matmul(mh, v)
+        return torch.matmul(md, v.reshape(d, h * w)).reshape(d, h, w)
+
+    g = _blur3d(gf)
+    g2 = _blur3d(gf * gf)
+    std = torch.sqrt(torch.clamp(g2 - g * g, min=0.0))
+    mean_std = torch.mean(std)
+    if mean_std > 0:
+        std.div_(mean_std)
+    return std
+
+
+def scanning_block_coords(shape: tuple[int, int, int], block_size: int, strides: int) -> list[tuple[int, int, int]]:
+    """Generate sliding-window block start coordinates covering a 3D volume."""
+    ranges: list[list[int]] = []
+    for span in shape:
+        if span <= block_size:
+            ranges.append([0])
+        else:
+            r = list(range(0, span - block_size, strides))
+            if not r or r[-1] < span - block_size:
+                r.append(span - block_size)
+            ranges.append(r)
+    coords: list[tuple[int, int, int]] = []
+    for z in ranges[0]:
+        for y in ranges[1]:
+            for x in ranges[2]:
+                coords.append((z, y, x))
+    return coords
+
+
+def pad_volume_for_blocks(
+    volume: torch.Tensor,
+    block_size: int,
+    strides: int,
+    input_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, tuple[int, int, int] | None, tuple[int, int, int]]:
+    """Symmetrically zero-pad any axis <= block_size so sliding windows fit cleanly.
+
+    Works for arbitrary cubic or non-cubic shapes, including odd and non-32-aligned sizes.
+    """
+    orig_shape = (int(volume.shape[0]), int(volume.shape[1]), int(volume.shape[2]))
+    if all(s > block_size for s in orig_shape):
+        return volume, input_mask, None, orig_shape
+
+    target = tuple(max(s, block_size + strides) for s in orig_shape)
+    pad_off = tuple((t - s) // 2 for s, t in zip(orig_shape, target))
+    padded = torch.zeros(target, dtype=volume.dtype, device=volume.device)
+    padded[
+        pad_off[0] : pad_off[0] + orig_shape[0],
+        pad_off[1] : pad_off[1] + orig_shape[1],
+        pad_off[2] : pad_off[2] + orig_shape[2],
+    ] = volume
+
+    padded_mask: torch.Tensor | None = None
+    if input_mask is not None:
+        padded_mask = torch.zeros(target, dtype=input_mask.dtype, device=input_mask.device)
+        padded_mask[
+            pad_off[0] : pad_off[0] + orig_shape[0],
+            pad_off[1] : pad_off[1] + orig_shape[1],
+            pad_off[2] : pad_off[2] + orig_shape[2],
+        ] = input_mask
+
+    return padded, padded_mask, pad_off, orig_shape
+
+
+def slice_volume_from_pad(
+    tensor: torch.Tensor,
+    pad_offset: tuple[int, int, int] | None,
+    orig_shape: tuple[int, int, int],
+) -> torch.Tensor:
+    """Slice a padded 3D volume back to its exact original shape."""
+    if pad_offset is None:
+        return tensor
+    z0, y0, x0 = pad_offset
+    dz, dy, dx = orig_shape
+    return tensor[z0 : z0 + dz, y0 : y0 + dy, x0 : x0 + dx]
+
+
+def fft3(grid: np.ndarray) -> np.ndarray:
+    return np.fft.rfftn(np.fft.fftshift(grid)).astype(np.complex64)
+
+
+def ifft3(grid_ft: np.ndarray) -> np.ndarray:
+    return np.fft.ifftshift(np.fft.irfftn(grid_ft)).astype(np.float32)
+
+
+def get_fourier_shells(shape: tuple[int, int, int]) -> np.ndarray:
+    z, y, x = shape
+    Z, Y, X = np.meshgrid(
+        np.linspace(-z // 2, z // 2 - 1, z),
+        np.linspace(-y // 2, y // 2 - 1, y),
+        np.linspace(0, x - 1, x),
+        indexing="ij",
+    )
+    r = np.sqrt(X**2 + Y**2 + Z**2)
+    return np.fft.ifftshift(r, axes=(0, 1))
+
+
+def rescaled_boxsize_from_voxelsize(
+    box_size: int, input_voxel_size: float, target_voxel_size: float
+) -> tuple[int, float]:
+    out_sz = max(2, int(round(box_size * input_voxel_size / target_voxel_size)))
+    if out_sz % 2 != 0:
+        vs1 = input_voxel_size * box_size / (out_sz + 1)
+        vs2 = input_voxel_size * box_size / max(2, out_sz - 1)
+        out_sz = out_sz + 1 if abs(vs1 - target_voxel_size) < abs(vs2 - target_voxel_size) else max(2, out_sz - 1)
+    return out_sz, input_voxel_size * box_size / out_sz
+
+
+def rescale_fourier(box: np.ndarray, out_sz: int) -> np.ndarray:
+    if out_sz % 2 != 0:
+        raise ValueError(f"Fourier rescale target size must be even, got {out_sz}")
+    if box.shape[0] != box.shape[1] or box.shape[1] != (box.shape[2] - 1) * 2:
+        raise ValueError(f"Fourier rescale expects cubic rfftn volume, got {box.shape}")
+
+    ibox = np.fft.ifftshift(box, axes=(0, 1))
+    obox = np.zeros((out_sz, out_sz, out_sz // 2 + 1), dtype=box.dtype)
+    si = np.array(ibox.shape) // 2
+    so = np.array(obox.shape) // 2
+
+    if so[0] < si[0]:
+        obox = ibox[
+            si[0] - so[0] : si[0] + so[0],
+            si[1] - so[1] : si[1] + so[1],
+            : obox.shape[2],
+        ]
+    elif so[0] > si[0]:
+        obox[
+            so[0] - si[0] : so[0] + si[0],
+            so[1] - si[1] : so[1] + si[1],
+            : ibox.shape[2],
+        ] = ibox
+    else:
+        obox = ibox
+
+    return np.fft.ifftshift(obox, axes=(0, 1))
+
+
+def normalize_voxel_size_fourier(
+    grid_ft: np.ndarray, in_voxel_sz: float, target_voxel_size: float = BLUSH_VOXEL_SIZE
+) -> tuple[np.ndarray, float]:
+    iz = grid_ft.shape[0]
+    out_sz, out_vs = rescaled_boxsize_from_voxelsize(iz, in_voxel_sz, target_voxel_size)
+    return rescale_fourier(grid_ft, out_sz), out_vs
+
+
+def compute_fsc(vol1: np.ndarray, vol2: np.ndarray, voxel_size: float = 1.0) -> dict[str, Any]:
+    """Compute 3D Fourier Shell Correlation (FSC) curve and resolution thresholds."""
+    a = np.asarray(vol1, dtype=np.float32)
+    b = np.asarray(vol2, dtype=np.float32)
+    if a.shape != b.shape:
+        raise ValueError(f"FSC shape mismatch: {a.shape} vs {b.shape}")
+    f1 = np.fft.rfftn(a)
+    f2 = np.fft.rfftn(b)
+    r = get_fourier_shells(f1.shape)
+    shell = np.rint(r).astype(np.int32)
+    max_shell = min(a.shape) // 2
+
+    fsc_vals = np.zeros(max_shell + 1, dtype=np.float64)
+    freqs = np.arange(max_shell + 1, dtype=np.float64) / (float(min(a.shape)) * float(voxel_size))
+    for k in range(max_shell + 1):
+        m = shell == k
+        if not np.any(m):
+            fsc_vals[k] = 1.0
+            continue
+        v1 = f1[m]
+        v2 = f2[m]
+        num = np.real(np.sum(v1 * np.conj(v2)))
+        den = math.sqrt(float(np.sum(np.abs(v1) ** 2) * np.sum(np.abs(v2) ** 2)))
+        fsc_vals[k] = float(num / den) if den > 1e-30 else 1.0
+
+    def _res_at(thresh: float) -> float:
+        below = np.where(fsc_vals[1:] < thresh)[0]
+        if len(below) == 0:
+            return float(2.0 * voxel_size)
+        idx = int(below[0]) + 1
+        if idx <= 1:
+            return float(min(a.shape) * voxel_size)
+        # Linear interpolation between idx-1 and idx
+        y0, y1 = fsc_vals[idx - 1], fsc_vals[idx]
+        frac = (y0 - thresh) / (y0 - y1) if abs(y0 - y1) > 1e-12 else 0.0
+        shell_interp = (idx - 1) + frac
+        return float(min(a.shape) * voxel_size / max(shell_interp, 1e-6))
+
+    return {
+        "shells": list(range(max_shell + 1)),
+        "freqs_inv_angstrom": freqs.tolist(),
+        "fsc": fsc_vals.tolist(),
+        "min_fsc": float(np.min(fsc_vals[1:])) if max_shell >= 1 else float(fsc_vals[0]),
+        "mean_fsc": float(np.mean(fsc_vals[1:])) if max_shell >= 1 else float(fsc_vals[0]),
+        "res_0143_angstrom": _res_at(0.143),
+        "res_0500_angstrom": _res_at(0.5),
+    }
+
+
+def _gridding_correct(grid: np.ndarray, padding: float, original_size: int) -> np.ndarray:
+    size = grid.shape[-1]
+    ls = np.linspace(-(size // 2), size // 2 - 1, size, dtype=np.float32)
+    z, y, x = np.meshgrid(ls, ls, ls, indexing="ij")
+    r = np.sqrt(x**2 + y**2 + z**2) / float(original_size * padding)
+    corr = np.sinc(r) ** 2
+    return (grid / np.clip(corr, 1e-6, None)).astype(np.float32)
+
+
+def _get_crossover_grid(crossover_index: float, original_size: int, filter_edge_width: int = 3) -> np.ndarray:
+    r = get_fourier_shells((original_size, original_size, original_size // 2 + 1))
+    scale = np.zeros_like(r, dtype=np.float32)
+    half_w = filter_edge_width // 2
+    edge_low = float(np.clip(crossover_index - half_w, 0.0, original_size / 2.0 + 1.0))
+    edge_high = float(np.clip(crossover_index + half_w, 0.0, original_size / 2.0 + 1.0))
+    edge_w = edge_high - edge_low
+    scale[r < edge_low] = 1.0
+    if edge_w > 0:
+        band = (r >= edge_low) & (r <= edge_high)
+        scale[band] = 0.5 + 0.5 * np.cos(np.pi * (r[band] - edge_low) / edge_w)
+    return scale
+
+
+class BlushDenoiser:
+    """High-level Blush 3D U-Net denoiser supporting ``ttnn`` (Blackhole) and ``torch`` backends."""
+
+    def __init__(
+        self,
+        backend: str = "ttnn",
+        model_name: str = "v1.0",
+        chip: int = 0,
+        strides: int = 20,
+        cache_dir: str | Path | None = None,
+        device: Any = None,
+        torch_device: str = "cpu",
+        state_dict: dict[str, torch.Tensor] | None = None,
+        verbose: bool = False,
+    ) -> None:
+        if backend not in ("ttnn", "torch"):
+            raise ValueError(f"Unsupported Blush backend '{backend}'. Choose 'ttnn' or 'torch'.")
+        self.backend = backend
+        self.model_name = model_name
+        self.chip = int(chip)
+        self.strides = int(strides)
+        self._owns_device = False
+        self.device = device
+        self.ckpt_path: Path | None = None
+
+        if state_dict is not None:
+            torch_model = BlushUNetTorch().eval()
+            torch_model.load_state_dict(state_dict)
+            self.voxel_size = BLUSH_VOXEL_SIZE
+            self.block_size = BLUSH_BLOCK_SIZE
+        else:
+            torch_model, self.ckpt_path = load_blush_torch_model(
+                model_name=model_name,
+                cache_dir=cache_dir,
+                device=torch_device if backend == "torch" else "cpu",
+                verbose=verbose,
+            )
+            self.voxel_size = float(torch_model.voxel_size)
+            self.block_size = int(torch_model.block_size)
+
+        self.torch_device = torch.device(torch_device)
+        if backend == "torch":
+            self._model: Any = torch_model.to(self.torch_device)
+        else:
+            if self.device is None:
+                self.device = open_device(self.chip, l1_small_size=65536, trace_region_size=128_000_000)
+                self._owns_device = True
+            self._model = BlushUNetTTNN(
+                state_dict=torch_model.state_dict(),
+                device=self.device,
+                block_size=self.block_size,
+                voxel_size=self.voxel_size,
+            )
+
+    def close(self) -> None:
+        if self.backend == "ttnn":
+            self._model.close()
+            if self._owns_device and self.device is not None:
+                import ttnn
+
+                ttnn.close_device(self.device)
+                self.device = None
+                self._owns_device = False
+
+    def __enter__(self) -> BlushDenoiser:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    @torch.no_grad()
+    def denoise_volume(
+        self,
+        volume: np.ndarray,
+        input_mask: np.ndarray | None = None,
+        strides: int | None = None,
+        voxel_size: float | None = None,
+        resample_to_model_voxel: bool = False,
+        sample_aiclk: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        """Denoise a 3D volume using tiled cosine-weighted overlap-add.
+
+        Returns ``(denoised_volume, mask_volume, stats)``.
+        """
+        return self._denoise_volume_impl(
+            volume,
+            input_mask=input_mask,
+            strides=strides,
+            voxel_size=voxel_size,
+            resample_to_model_voxel=resample_to_model_voxel,
+            sample_aiclk=sample_aiclk,
+        )
+
+    def _denoise_volume_impl(
+        self,
+        volume: np.ndarray,
+        input_mask: np.ndarray | None = None,
+        strides: int | None = None,
+        voxel_size: float | None = None,
+        resample_to_model_voxel: bool = False,
+        sample_aiclk: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        t0 = time.perf_counter()
+        vol_np = np.asarray(volume, dtype=np.float32)
+        if vol_np.ndim != 3:
+            raise ValueError(f"Expected 3D volume, got shape {vol_np.shape}")
+        orig_box = vol_np.shape
+        eff_strides = int(strides if strides is not None else self.strides)
+
+        did_resample = False
+        if (
+            resample_to_model_voxel
+            and voxel_size is not None
+            and abs(voxel_size - self.voxel_size) > 1e-3
+            and orig_box[0] == orig_box[1] == orig_box[2]
+            and orig_box[0] % 2 == 0
+        ):
+            v_ft = fft3(vol_np)
+            v_ft_nv, _ = normalize_voxel_size_fourier(v_ft, voxel_size, self.voxel_size)
+            v_ft_nv *= (v_ft_nv.shape[0] / v_ft.shape[0]) ** 3
+            work_np = ifft3(v_ft_nv)
+            did_resample = True
+        else:
+            work_np = vol_np
+
+        vol_t = torch.from_numpy(work_np.astype(np.float32, copy=False))
+        mask_t = torch.from_numpy(np.asarray(input_mask, dtype=np.float32)) if input_mask is not None else None
+        if mask_t is not None and mask_t.shape != vol_t.shape:
+            mask_t = None
+
+        vol_t, mask_t, pad_offset, work_shape = pad_volume_for_blocks(
+            vol_t, self.block_size, eff_strides, input_mask=mask_t
+        )
+        in_std = get_local_std(vol_t, size=10)
+        from tt_cryo.refine._blush_fast import (
+            alloc_zero_three_fast,
+            filter_active_coords_fast,
+            finalize_volume_fast,
+            overlap_add_bf16_fast,
+            prep_volume_fast,
+            prepare_batch_bf16_fast,
+        )
+
+        is_cubic_default_mask = mask_t is None and (vol_t.shape[0] == vol_t.shape[1] == vol_t.shape[2])
+        if mask_t is None and not is_cubic_default_mask:
+            mask_t = torch.ones_like(vol_t)
+        fast_prep = prep_volume_fast(
+            vol_t.numpy(),
+            in_std.numpy(),
+            None if is_cubic_default_mask else mask_t.numpy(),
+            build_radial_mask=is_cubic_default_mask,
+        )
+        if fast_prep is not None:
+            vol_norm_np, mask_np, mean_f, std_f = fast_prep
+            vol_norm = torch.from_numpy(vol_norm_np)
+            mask_t = torch.from_numpy(mask_np)
+            mean = torch.tensor(mean_f, dtype=torch.float32)
+            std = torch.tensor(std_f, dtype=torch.float32)
+        else:
+            if is_cubic_default_mask:
+                mask_t = get_radial_mask(vol_t.shape[0], vol_t.shape[0] / 2.0 + 1.0)
+            mean = torch.mean(vol_t)
+            std = torch.std(vol_t)
+            vol_norm = ((vol_t - mean) / (std + 1e-8)) * mask_t
+            in_std.mul_(mask_t)
+
+        weight_block = torch.from_numpy(make_weight_box(self.block_size, margin=10))
+        shape_3d = (int(vol_norm.shape[0]), int(vol_norm.shape[1]), int(vol_norm.shape[2]))
+        zero_three = alloc_zero_three_fast(shape_3d)
+        if zero_three is not None:
+            infer_grid = torch.from_numpy(zero_three[0])
+            mask_grid = torch.from_numpy(zero_three[1])
+            count_grid = torch.from_numpy(zero_three[2])
+        else:
+            infer_grid = torch.zeros_like(vol_norm)
+            mask_grid = torch.zeros_like(vol_norm)
+            count_grid = torch.zeros_like(vol_norm)
+
+        coords = scanning_block_coords(
+            shape_3d,
+            self.block_size,
+            eff_strides,
+        )
+        bs = self.block_size
+        fast_active = filter_active_coords_fast(mask_t.numpy(), coords, bs, thresh=0.3)
+        if fast_active is not None:
+            active_coords = fast_active
+            blocks_skipped = len(coords) - len(active_coords)
+        else:
+            active_coords = []
+            blocks_skipped = 0
+            for z, y, x in coords:
+                m_blk = mask_t[z : z + bs, y : y + bs, x : x + bs]
+                if float(torch.mean(m_blk)) < 0.3:
+                    blocks_skipped += 1
+                    continue
+                active_coords.append((z, y, x))
+
+        blocks_run = len(active_coords)
+        aiclk_samples: list[int] = []
+        t_model = 0.0
+
+        if self.backend == "torch":
+            for z, y, x in active_coords:
+                g_blk = vol_norm[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
+                s_blk = in_std[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
+                t_b0 = time.perf_counter()
+                out_blk, logit_blk = self._model(g_blk.to(self.torch_device), s_blk.to(self.torch_device))
+                out_blk = out_blk.cpu()
+                logit_blk = logit_blk.cpu()
+                t_model += time.perf_counter() - t_b0
+                mask_blk = torch.sigmoid(logit_blk[0])
+                infer_grid[z : z + bs, y : y + bs, x : x + bs] += out_blk[0] * weight_block
+                mask_grid[z : z + bs, y : y + bs, x : x + bs] += mask_blk * weight_block
+                count_grid[z : z + bs, y : y + bs, x : x + bs] += weight_block
+        elif active_coords:
+            # Single-threaded host prep/overlap-add avoids OpenMP wake-up overhead on small 64^3 tiles
+            # and keeps device trace dispatch jitter-free even on busy multi-tenant hosts.
+            prev_threads = torch.get_num_threads()
+            if prev_threads > 1:
+                torch.set_num_threads(1)
+            try:
+                batch_sz = 4 if bs == 64 else 2
+                batches: list[list[tuple[int, int, int]]] = []
+                i_c = 0
+                n_ac = len(active_coords)
+                while i_c < n_ac:
+                    rem = n_ac - i_c
+                    if bs == 64 and batch_sz == 4 and rem < 4:
+                        if rem == 3:
+                            batches.append(active_coords[i_c : i_c + 2])
+                            batches.append(active_coords[i_c + 2 : i_c + 3])
+                        else:
+                            batches.append(active_coords[i_c : i_c + rem])
+                        break
+                    batches.append(active_coords[i_c : i_c + batch_sz])
+                    i_c += batch_sz
+
+                use_fast_c = (bs == 64)
+                vol_norm_np_c = vol_norm.numpy()
+                in_std_np_c = in_std.numpy()
+                infer_np_c = infer_grid.numpy()
+                mask_np_c = mask_grid.numpy()
+                count_np_c = count_grid.numpy()
+                weight_np_c = np.ascontiguousarray(weight_block.numpy(), dtype=np.float32)
+
+                # Double-buffered pre-allocated host buffers for zero-alloc C prep & overlap-add
+                inp_bufs = [torch.empty((batch_sz, 1, (bs * bs * bs) // 256, 512), dtype=torch.bfloat16) for _ in range(2)]
+                inp_u16s = [b_t.view(torch.uint16).numpy() for b_t in inp_bufs]
+                gs_bufs = [np.empty((batch_sz, bs, bs, bs), dtype=np.float32) for _ in range(2)]
+                mean_bufs = [np.empty((batch_sz,), dtype=np.float32) for _ in range(2)]
+                std_bufs = [np.empty((batch_sz,), dtype=np.float32) for _ in range(2)]
+
+                def _prep_batch(chunk: list[tuple[int, int, int]], slot: int) -> tuple[Any, Any, Any, Any, bool, int]:
+                    eff_b = len(chunk) if (use_fast_c and batch_sz == 4 and len(chunk) in (1, 2)) else batch_sz
+                    if use_fast_c and prepare_batch_bf16_fast(
+                        vol_norm_np_c,
+                        in_std_np_c,
+                        chunk,
+                        bs,
+                        eff_b,
+                        inp_u16s[slot][:eff_b],
+                        gs_bufs[slot][:eff_b],
+                        mean_bufs[slot][:eff_b],
+                        std_bufs[slot][:eff_b],
+                    ):
+                        inp_h = self._model.ttnn.from_torch(
+                            inp_bufs[slot][:eff_b],
+                            dtype=self._model.ttnn.bfloat16,
+                            layout=self._model.ttnn.ROW_MAJOR_LAYOUT,
+                        )
+                        return inp_h, gs_bufs[slot][:eff_b], mean_bufs[slot][:eff_b], std_bufs[slot][:eff_b], True, eff_b
+                    if len(chunk) == batch_sz:
+                        g_b = torch.stack(
+                            [vol_norm[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
+                        )
+                        s_b = torch.stack(
+                            [in_std[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
+                        )
+                    else:
+                        padded_chunk = list(chunk) + [chunk[0]] * (batch_sz - len(chunk))
+                        g_b = torch.stack(
+                            [vol_norm[z : z + bs, y : y + bs, x : x + bs] for z, y, x in padded_chunk], dim=0
+                        )
+                        s_b = torch.stack(
+                            [in_std[z : z + bs, y : y + bs, x : x + bs] for z, y, x in padded_chunk], dim=0
+                        )
+                    inp_t, gs_t, mn_t, st_t = self._model._prepare_block_host(g_b, s_b)
+                    inp_h = self._model.ttnn.from_torch(
+                        inp_t, dtype=self._model.ttnn.bfloat16, layout=self._model.ttnn.ROW_MAJOR_LAYOUT
+                    )
+                    return inp_h, gs_t, mn_t, st_t, False, batch_sz
+
+                next_prep = _prep_batch(batches[0], 0)
+                prev_post: tuple[list[tuple[int, int, int]], torch.Tensor, Any, Any, Any, bool] | None = None
+
+                def _accumulate_raw(
+                    p_chunk: list[tuple[int, int, int]],
+                    p_raw: torch.Tensor,
+                    p_gs: Any,
+                    p_mean: Any,
+                    p_std: Any,
+                    is_c: bool,
+                ) -> None:
+                    if is_c and p_raw.dtype == torch.bfloat16:
+                        yr_u16 = p_raw.contiguous().view(torch.uint16).numpy()
+                        if overlap_add_bf16_fast(
+                            yr_u16,
+                            p_gs,
+                            p_mean,
+                            p_std,
+                            weight_np_c,
+                            p_chunk,
+                            bs,
+                            infer_np_c,
+                            mask_np_c,
+                            count_np_c,
+                        ):
+                            return
+                    if bs == 64:
+                        y_host = p_raw.float().reshape(batch_sz, 1024, 2, 256)
+                        delta = y_host[:, :, 0, :].reshape(batch_sz, bs, bs, bs)
+                        logit = y_host[:, :, 1, :].reshape(batch_sz, bs, bs, bs)
+                    else:
+                        y_host = p_raw.float().reshape(batch_sz, bs, bs, bs, 2)
+                        delta = y_host[..., 0]
+                        logit = y_host[..., 1]
+                    gs_t = torch.from_numpy(p_gs) if isinstance(p_gs, np.ndarray) else p_gs
+                    mn_t = torch.from_numpy(p_mean).reshape(batch_sz, 1, 1, 1) if isinstance(p_mean, np.ndarray) else p_mean
+                    st_t = torch.from_numpy(p_std).reshape(batch_sz, 1, 1, 1) if isinstance(p_std, np.ndarray) else p_std
+                    out_blk = (gs_t - delta) * (st_t + 1e-12) + mn_t
+                    for k, (pz, py, px) in enumerate(p_chunk):
+                        mask_blk = torch.sigmoid(logit[k])
+                        infer_grid[pz : pz + bs, py : py + bs, px : px + bs].addcmul_(out_blk[k], weight_block)
+                        mask_grid[pz : pz + bs, py : py + bs, px : px + bs].addcmul_(mask_blk, weight_block)
+                        count_grid[pz : pz + bs, py : py + bs, px : px + bs].add_(weight_block)
+
+                t_m0 = time.perf_counter()
+                for idx_b, chunk in enumerate(batches):
+                    inp_b, gs_b, mean_b, std_b, is_c, eff_b = next_prep
+                    pending = self._model.submit_block_async(inp_b, b=eff_b)
+                    if sample_aiclk and (idx_b % 4 == 0 or idx_b == len(batches) - 1):
+                        try:
+                            aiclk_samples.append(aiclk(self.chip))
+                        except OSError:
+                            pass
+                    # While device computes batch idx_b, post-process/overlap-add batch idx_b-1 and prep idx_b+1
+                    if prev_post is not None:
+                        _accumulate_raw(*prev_post)
+                        prev_post = None
+                    if idx_b + 1 < len(batches):
+                        next_prep = _prep_batch(batches[idx_b + 1], (idx_b + 1) & 1)
+                    y_raw = self._model.read_block_raw(pending, b=eff_b)
+                    prev_post = (chunk, y_raw, gs_b, mean_b, std_b, is_c)
+                t_model = time.perf_counter() - t_m0
+
+                if prev_post is not None:
+                    _accumulate_raw(*prev_post)
+            finally:
+                if prev_threads > 1:
+                    torch.set_num_threads(prev_threads)
+
+        if not finalize_volume_fast(
+            infer_grid.numpy(),
+            mask_grid.numpy(),
+            count_grid.numpy(),
+            mask_t.numpy(),
+            float(mean),
+            float(std),
+        ):
+            inv_count = torch.where(count_grid >= 1e-1, 1.0 / count_grid.clamp_min(1e-1), 0.0)
+            infer_grid.mul_(inv_count).mul_(mask_t).mul_(std + 1e-8).add_(mean)
+            mask_grid.mul_(inv_count).mul_(mask_t)
+
+        infer_grid = slice_volume_from_pad(infer_grid, pad_offset, work_shape)
+        mask_grid = slice_volume_from_pad(mask_grid, pad_offset, work_shape)
+
+        out_np = infer_grid.numpy().astype(np.float32, copy=False)
+        out_mask_np = mask_grid.numpy().astype(np.float32, copy=False)
+
+        if did_resample:
+            out_ft_nv = fft3(out_np)
+            out_ft = rescale_fourier(out_ft_nv, orig_box[0])
+            out_ft *= (out_ft.shape[0] / out_ft_nv.shape[0]) ** 3
+            out_np = ifft3(out_ft)
+            m_ft_nv = fft3(out_mask_np)
+            m_ft = rescale_fourier(m_ft_nv, orig_box[0])
+            m_ft *= (m_ft.shape[0] / m_ft_nv.shape[0]) ** 3
+            out_mask_np = np.clip(ifft3(m_ft), 0.0, 1.0)
+
+        elapsed_s = time.perf_counter() - t0
+        stats: dict[str, Any] = {
+            "backend": self.backend,
+            "input_shape": list(orig_box),
+            "work_shape": list(work_shape),
+            "resampled": did_resample,
+            "block_size": self.block_size,
+            "strides": eff_strides,
+            "blocks_run": blocks_run,
+            "blocks_skipped": blocks_skipped,
+            "model_time_s": round(t_model, 4),
+            "total_time_s": round(elapsed_s, 4),
+        }
+        if aiclk_samples:
+            stats["aiclk_mhz_min"] = int(min(aiclk_samples))
+            stats["aiclk_mhz_median"] = int(np.median(aiclk_samples))
+            stats["aiclk_mhz_max"] = int(max(aiclk_samples))
+        return out_np, out_mask_np, stats
+
+    def denoise_mrc(
+        self,
+        in_path: str | Path,
+        out_path: str | Path,
+        voxel_size: float | None = None,
+        strides: int | None = None,
+        resample_to_model_voxel: bool = False,
+        sample_aiclk: bool = True,
+    ) -> dict[str, Any]:
+        """Read an MRC 3D volume, denoise it with Blush, and write the output MRC."""
+        vol, hdr = read_mrc(in_path)
+        vs = float(voxel_size) if voxel_size is not None else float(hdr.voxel_size[0])
+        out_vol, _, stats = self.denoise_volume(
+            vol,
+            strides=strides,
+            voxel_size=vs,
+            resample_to_model_voxel=resample_to_model_voxel,
+            sample_aiclk=sample_aiclk,
+        )
+        write_mrc(out_path, out_vol, voxel_size=vs, origin=hdr.origin)
+        stats["in_map"] = str(in_path)
+        stats["out_map"] = str(out_path)
+        stats["voxel_size"] = vs
+        return stats
+
+    def run_relion_external_reconstruct(
+        self,
+        star_path: str | Path,
+        strides: int | None = None,
+        skip_spectral_trailing: bool = False,
+    ) -> dict[str, Any]:
+        """Drop-in RELION-5 ``--external_reconstruct_executable`` handler."""
+        star_path = Path(star_path)
+        blocks = read_star(star_path)
+
+        def _get(d: dict[str, Any], key: str) -> Any:
+            if key in d:
+                return d[key]
+            if f"_{key}" in d:
+                return d[f"_{key}"]
+            if key.startswith("_") and key[1:] in d:
+                return d[key[1:]]
+            raise KeyError(key)
+
+        gen = blocks["external_reconstruct_general"].values
+        tau_blk = blocks["external_reconstruct_tau2"]
+
+        real, _ = read_mrc(_get(gen, "rlnExtReconsDataReal"))
+        imag, _ = read_mrc(_get(gen, "rlnExtReconsDataImag"))
+        kernel, _ = read_mrc(_get(gen, "rlnExtReconsWeight"))
+
+        orig_size = int(_get(gen, "rlnOriginalImageSize"))
+        padding = float(_get(gen, "rlnPaddingFactor"))
+        cur_size = int(_get(gen, "rlnCurrentImageSize"))
+        max_r = cur_size * padding / 2.0
+        particle_diameter = float(_get(gen, "rlnParticleDiameter"))
+        output_path = Path(str(_get(gen, "rlnExtReconsResult")))
+        pixel_size = float(_get(gen, "rlnPixelSize"))
+        fudge = float(_get(gen, "rlnTau2FudgeFactor"))
+
+        spec_idx_1d = np.array([float(_get(r, "rlnSpectralIndex")) for r in tau_blk.rows], dtype=np.float64)
+        tau2_spec = np.array([float(_get(r, "rlnReferenceTau2")) for r in tau_blk.rows], dtype=np.float64)
+        fsc_spec = np.array([float(_get(r, "rlnGoldStandardFsc")) for r in tau_blk.rows], dtype=np.float64)
+
+        spec_3d = get_fourier_shells(kernel.shape)
+        spec_mask = (spec_3d < max_r).astype(np.float32)
+        shell_int = np.rint(spec_3d).astype(np.int32)
+        max_k = int(shell_int.max())
+        sums = np.bincount(shell_int.ravel(), weights=kernel.ravel(), minlength=max_k + 1)
+        cnts = np.bincount(shell_int.ravel(), minlength=max_k + 1)
+        spec_avg = sums / np.maximum(cnts, 1)
+        weight_margin = (spec_avg[shell_int] * 0.001).astype(np.float32)
+
+        idx_pad = spec_idx_1d * padding
+        if np.any(tau2_spec != 0):
+            reg_1d = 1.0 / (tau2_spec * fudge * (padding**3) + 1e-20)
+            reg_grid = np.interp(spec_3d, idx_pad, reg_1d).astype(np.float32)
+        else:
+            reg_grid = np.zeros_like(kernel, dtype=np.float32)
+
+        scale = (kernel.shape[0] / padding) ** 2
+        recons_unweight = (real.astype(np.float32) + 1j * imag.astype(np.float32)) * spec_mask * scale
+        recons_df_unfil = (recons_unweight / (kernel + weight_margin + 1e-30)).astype(np.complex64)
+        recons_df = (recons_unweight / (kernel + reg_grid + 1e-30)).astype(np.complex64)
+
+        def _pad_ifft(grid_ft: np.ndarray) -> np.ndarray:
+            g = ifft3(grid_ft)
+            if padding > 1.0:
+                in_sz = g.shape[0]
+                out_sz = round(in_sz / padding)
+                out_sz += out_sz % 2
+                lo = in_sz // 2 - out_sz // 2
+                hi = in_sz // 2 + out_sz // 2
+                g = g[lo:hi, lo:hi, lo:hi]
+            return _gridding_correct(g, padding, orig_size)
+
+        recons_unfil = _pad_ifft(recons_df_unfil)
+        recons = _pad_ifft(recons_df)
+
+        doing_half = ("half1" in star_path.name) or ("half2" in star_path.name)
+        has_fsc = bool(np.any(fsc_spec != 0))
+        mode = "refine" if doing_half else ("refine_final" if has_fsc else "classification")
+
+        def _radial(vs: float, sz: int) -> np.ndarray:
+            ew = 20.0 * vs
+            rad = min(particle_diameter * vs + ew / 2.0, (sz - ew) / 2.0)
+            return get_radial_mask(sz, rad, edge_width=ew).numpy()
+
+        src_vol = recons_unfil if mode in ("refine", "refine_final") else recons
+        src_ft = fft3(src_vol)
+        src_ft_nv, _ = normalize_voxel_size_fourier(src_ft, pixel_size, self.voxel_size)
+        src_ft_nv *= (src_ft_nv.shape[0] / src_ft.shape[0]) ** 3
+        denoise_in = ifft3(src_ft_nv)
+
+        rad_nv = _radial(self.voxel_size, denoise_in.shape[0])
+        denoised_nv, _, stats = self.denoise_volume(
+            denoise_in,
+            input_mask=rad_nv,
+            strides=strides,
+            sample_aiclk=True,
+        )
+        denoised_nv = denoised_nv * rad_nv
+        denoised_ft_nv = fft3(denoised_nv)
+        denoised_ft = rescale_fourier(denoised_ft_nv, orig_size)
+        denoised_ft *= (denoised_ft.shape[0] / denoised_ft_nv.shape[0]) ** 3
+
+        rad_orig = _radial(pixel_size, orig_size)
+        if mode in ("refine", "refine_final") and has_fsc:
+            below = np.where(fsc_spec < (1.0 / 7.0))[0]
+            max_idx = (int(below[0]) - 2) if len(below) > 0 else (len(fsc_spec) - 2)
+            if max_idx > denoised_ft_nv.shape[-1] - 3:
+                cg = _get_crossover_grid(denoised_ft_nv.shape[-1] - 3, orig_size, filter_edge_width=3)
+                out_ft = denoised_ft * cg + fft3(recons * rad_orig) * (1.0 - cg)
+            elif skip_spectral_trailing:
+                out_ft = denoised_ft
+            else:
+                cg = _get_crossover_grid(max_idx, orig_size, filter_edge_width=3)
+                out_ft = denoised_ft * cg
+        else:
+            cg = _get_crossover_grid(denoised_ft_nv.shape[-1] - 2, orig_size, filter_edge_width=3)
+            out_ft = denoised_ft * cg + fft3(recons) * (1.0 - cg)
+
+        out = ifft3(out_ft)
+        if mode == "refine_final":
+            write_mrc(output_path, recons, voxel_size=pixel_size)
+            denoised_path = output_path.with_name(output_path.stem + "_denoised.mrc")
+            write_mrc(denoised_path, out, voxel_size=pixel_size)
+        else:
+            write_mrc(output_path, out, voxel_size=pixel_size)
+
+        stats["mode"] = mode
+        stats["star_file"] = str(star_path)
+        stats["out_map"] = str(output_path)
+        return stats
+
+
+def run_cli(args: Any) -> int:
+    """Entry point invoked by ``tt-cryo blush``."""
+    star_file = getattr(args, "star_file", None)
+    in_map = getattr(args, "input", None) or star_file
+    out_map = getattr(args, "out", None)
+    backend = getattr(args, "backend", "ttnn") or "ttnn"
+    model_name = getattr(args, "model_name", "v1.0") or "v1.0"
+    strides = int(getattr(args, "strides", 20))
+    chip = int(getattr(args, "chip", 0))
+    voxel_size = getattr(args, "voxel_size", None)
+    resample = bool(getattr(args, "resample", False))
+    as_json = bool(getattr(args, "json", False))
+
+    from tt_cryo.ax import EXIT_OK, EXIT_USAGE, emit_output
+
+    if not in_map:
+        msg = "Specify --in-map / --i <map.mrc> or a RELION external_reconstruct.star file."
+        if as_json:
+            emit_output("blush", {"status": "error", "stage": "blush", "error": msg}, as_json=True, text_lines=[], exit_code=EXIT_USAGE, error=msg, args=args)
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return EXIT_USAGE
+
+    is_star = str(in_map).endswith(".star")
+    if not is_star and not out_map:
+        msg = "--out-map / --o is required when denoising an MRC volume."
+        if as_json:
+            emit_output("blush", {"status": "error", "stage": "blush", "error": msg}, as_json=True, text_lines=[], exit_code=EXIT_USAGE, error=msg, args=args)
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return EXIT_USAGE
+
+    with BlushDenoiser(backend=backend, model_name=model_name, chip=chip, strides=strides) as denoiser:
+        if is_star:
+            stats = denoiser.run_relion_external_reconstruct(in_map, strides=strides)
+        else:
+            stats = denoiser.denoise_mrc(
+                in_map,
+                out_map,
+                voxel_size=voxel_size,
+                strides=strides,
+                resample_to_model_voxel=resample,
+                sample_aiclk=(backend == "ttnn"),
+            )
+
+    payload = {"status": "ok", "stage": "blush", **stats}
+    aiclk_str = f" aiclk={stats['aiclk_mhz_median']}MHz" if "aiclk_mhz_median" in stats else ""
+    emit_output(
+        "blush",
+        payload,
+        as_json=as_json,
+        text_lines=[
+            f"tt-cryo blush ({backend}): {stats['out_map']} "
+            f"[{stats['blocks_run']} blocks, {stats['total_time_s']:.2f}s{aiclk_str}]"
+        ],
+        exit_code=EXIT_OK,
+        args=args,
+    )
+    return EXIT_OK
+
+
+__all__ = [
+    "BLUSH_BLOCK_SIZE",
+    "BLUSH_MODELS",
+    "BLUSH_VOXEL_SIZE",
+    "BlushDenoiser",
+    "BlushUNetTTNN",
+    "BlushUNetTorch",
+    "align_channels",
+    "compute_fsc",
+    "default_cache_dir",
+    "ensure_blush_weights",
+    "get_local_std",
+    "get_radial_mask",
+    "load_blush_torch_model",
+    "make_weight_box",
+    "pad_volume_for_blocks",
+    "run_cli",
+    "scanning_block_coords",
+    "slice_volume_from_pad",
+]

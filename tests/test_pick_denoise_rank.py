@@ -11,28 +11,28 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tt_microscopy.cli import main as cli_main
-from tt_microscopy.io.mrc import write_mrc
-from tt_microscopy.io.star import StarBlock, read_star, write_star
-from tt_microscopy.pick._common import (
+from tt_cryo.cli import main as cli_main
+from tt_cryo.io.mrc import write_mrc
+from tt_cryo.io.star import StarBlock, read_star, write_star
+from tt_cryo.pick._common import (
     BATCH_PAD_MULTIPLE,
     compute_pcc,
     fold_stride2_conv_weights_2x2,
     pad_batch_array,
     space_to_depth_2x2,
 )
-from tt_microscopy.pick.class_ranker import (
+from tt_cryo.pick.class_ranker import (
     ClassRankerNet,
     rank_classes,
     score_classes_torch,
 )
-from tt_microscopy.pick.denoise import (
+from tt_cryo.pick.denoise import (
     UDenoiseNet,
     UDenoiseNetSmall,
     compute_psnr_ssim,
     denoise_micrograph,
 )
-from tt_microscopy.pick.topaz import (
+from tt_cryo.pick.topaz import (
     RESNET8_PAD,
     TopazResNet8,
     downsample_micrograph,
@@ -251,7 +251,7 @@ def test_denoise_pool2x_rejects_mixed_batch_sizes(monkeypatch):
     """TTNNTopazDenoiser._pool2x must reject mixing batch sizes (max_pool2d cache collision)."""
     import sys
     import types
-    from tt_microscopy.pick.denoise import TTNNTopazDenoiser
+    from tt_cryo.pick.denoise import TTNNTopazDenoiser
 
     fake_ttnn = types.SimpleNamespace(
         ROW_MAJOR_LAYOUT="RM",
@@ -273,17 +273,17 @@ def test_denoise_pool2x_rejects_mixed_batch_sizes(monkeypatch):
 
 
 @pytest.mark.skipif(
-    os.environ.get("TT_MICROSCOPY_DEVICE_TESTS") != "1",
-    reason="Set TT_MICROSCOPY_DEVICE_TESTS=1 with TT_VISIBLE_DEVICES=<card> to run Blackhole device parity tests",
+    os.environ.get("TT_CRYO_DEVICE_TESTS") != "1",
+    reason="Set TT_CRYO_DEVICE_TESTS=1 with TT_VISIBLE_DEVICES=<card> to run Blackhole device parity tests",
 )
 def test_blackhole_device_parity_all_three():
     """End-to-end Blackhole ttnn parity gate for Topaz, Topaz-Denoise, and ClassRanker."""
     import ttnn
-    from tt_microscopy.pick._common import DEFAULT_L1_SMALL_SIZE
-    from tt_microscopy.pick.class_ranker import TTNNClassRanker, load_torch_class_ranker
-    from tt_microscopy.pick.denoise import TTNNTopazDenoiser, load_torch_denoiser
-    from tt_microscopy.pick.topaz import TTNNTopazPicker, load_torch_topaz
-    from tt_microscopy.primitives.device import open_device
+    from tt_cryo.pick._common import DEFAULT_L1_SMALL_SIZE
+    from tt_cryo.pick.class_ranker import TTNNClassRanker, load_torch_class_ranker
+    from tt_cryo.pick.denoise import TTNNTopazDenoiser, load_torch_denoiser
+    from tt_cryo.pick.topaz import TTNNTopazPicker, load_torch_topaz
+    from tt_cryo.primitives.device import open_device
 
     chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     rng = np.random.default_rng(123)
@@ -331,7 +331,7 @@ def test_denoise_polyphase_folds_exact_vs_pytorch() -> None:
     """Verify 2x2 polyphase folds for Topaz-Denoise enc1+pool1 and dec1 match PyTorch fp32 everywhere."""
     import torch
     import torch.nn.functional as F
-    from tt_microscopy.pick.denoise import (
+    from tt_cryo.pick.denoise import (
         fold_conv5x5_polyphase2x2,
         fold_enc1_11x11_polyphase2x2,
         fold_upsample2x_conv5x5,
@@ -378,7 +378,7 @@ def test_class_ranker_polyphase_folds_exact_vs_pytorch() -> None:
     """Verify 2x2 polyphase folds for ClassRanker Conv3x3 s=1/s=2 match PyTorch fp32."""
     import torch
     import torch.nn.functional as F
-    from tt_microscopy.pick.class_ranker import (
+    from tt_cryo.pick.class_ranker import (
         fold_conv3x3_s1_p1_poly2x2,
         fold_conv3x3_s2_p1_poly2x2,
     )
@@ -406,7 +406,7 @@ def test_class_ranker_polyphase_folds_exact_vs_pytorch() -> None:
 def test_topaz_numpy_bf16_s2d_bit_exact() -> None:
     """Verify pure-NumPy RNE fp32->bf16 + 2x2 s2d prep matches PyTorch bit-for-bit."""
     import torch
-    from tt_microscopy.pick.topaz import RESNET8_PAD, TTNNTopazPicker
+    from tt_cryo.pick.topaz import RESNET8_PAD, TTNNTopazPicker
 
     rng = np.random.default_rng(13)
     vals = rng.normal(size=(64, 64)).astype(np.float32)
@@ -454,7 +454,7 @@ def test_topaz_numpy_bf16_s2d_bit_exact() -> None:
 def test_denoise_chfirst_unpack_exact() -> None:
     """Verify channel-first 2x2 pixel-shuffle unpack matches channel-last unpack bit-for-bit."""
     import torch
-    from tt_microscopy.pick.denoise import (
+    from tt_cryo.pick.denoise import (
         _unpack_p2s_2x2_chfirst_f32,
         _unpack_p2s_2x2_f32,
     )
@@ -469,8 +469,8 @@ def test_denoise_chfirst_unpack_exact() -> None:
 
 def test_denoise_reflect_indices_and_numpy_bf16_pack_exact():
     """Per-tile reflect index map and uint32 RNE bf16 s2d/p2s match reference bit-for-bit."""
-    from tt_microscopy.pick._common import bf16_torch_to_float32, float32_to_bf16_torch
-    from tt_microscopy.pick.denoise import (
+    from tt_cryo.pick._common import bf16_torch_to_float32, float32_to_bf16_torch
+    from tt_cryo.pick.denoise import (
         _pack_s2d_2x2_bf16,
         _pack_s2d_2x2_bf16_np,
         _reflect_indices,
@@ -508,15 +508,15 @@ def test_denoise_reflect_indices_and_numpy_bf16_pack_exact():
 def test_fast_host_kernels_bit_exact():
     """All C/OpenMP host kernels in _fast_host match NumPy/PyTorch references bit-for-bit."""
     import torch
-    from tt_microscopy.pick._common import float32_to_bf16_torch
-    from tt_microscopy.pick._fast_host import (
+    from tt_cryo.pick._common import float32_to_bf16_torch
+    from tt_cryo.pick._fast_host import (
         batch_s2d_2x2_bf16_fast,
         denoise_prep_tile_s2d_bf16_fast,
         denoise_unpack_p2s_chfirst_write_f32_fast,
         std_mean_f32_fast,
         topaz_prep_zero_padded_s2d_bf16_fast,
     )
-    from tt_microscopy.pick.denoise import (
+    from tt_cryo.pick.denoise import (
         _pack_s2d_2x2_bf16,
         _reflect_indices,
         _unpack_p2s_2x2_chfirst_f32,

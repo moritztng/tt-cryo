@@ -10,11 +10,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tt_microscopy.cli import main as cli_main
-from tt_microscopy.io.mrc import read_mrc, write_mrc
-from tt_microscopy.io.star import StarBlock, read_star, write_star
-from tt_microscopy.pipeline.runner import ALL_STAGES, STAGES, plan_pipeline
-from tt_microscopy.polish._common import (
+from tt_cryo.cli import main as cli_main
+from tt_cryo.io.mrc import read_mrc, write_mrc
+from tt_cryo.io.star import StarBlock, read_star, write_star
+from tt_cryo.pipeline.runner import ALL_STAGES, STAGES, plan_pipeline
+from tt_cryo.polish._common import (
     beam_tilt_to_odd_zernike,
     electron_wavelength_angstrom,
     eval_ctf_2d,
@@ -23,13 +23,13 @@ from tt_microscopy.polish._common import (
     padded_fft_box,
     rfft2_freq_grid,
 )
-from tt_microscopy.polish.bayesian import (
+from tt_cryo.polish.bayesian import (
     PolishConfig,
     polish_particles,
     polish_particles_from_arrays,
     train_polish_params,
 )
-from tt_microscopy.polish.ctf_refine import (
+from tt_cryo.polish.ctf_refine import (
     CtfRefineConfig,
     refine_ctf,
     refine_ctf_from_arrays,
@@ -265,8 +265,8 @@ def test_cli_and_pipeline_integration(capsys, tmp_path: Path):
 
 
 def test_polish_fast_host_matches_numpy_fallback(monkeypatch):
-    from tt_microscopy.polish._fast_host import f32_to_bf16_u16_fast
-    from tt_microscopy.polish.bayesian import estimate_trajectories_gp
+    from tt_cryo.polish._fast_host import f32_to_bf16_u16_fast
+    from tt_cryo.polish.bayesian import estimate_trajectories_gp
 
     rng = np.random.default_rng(77)
 
@@ -282,9 +282,9 @@ def test_polish_fast_host_matches_numpy_fallback(monkeypatch):
     coords = rng.uniform(0.0, 4000.0, size=(n_part, 2))
 
     traj_fast = estimate_trajectories_gp(patches, coords)
-    monkeypatch.setenv("TT_MICROSCOPY_FAST_HOST", "0")
+    monkeypatch.setenv("TT_CRYO_FAST_HOST", "0")
     traj_slow = estimate_trajectories_gp(patches, coords)
-    monkeypatch.delenv("TT_MICROSCOPY_FAST_HOST", raising=False)
+    monkeypatch.delenv("TT_CRYO_FAST_HOST", raising=False)
     assert np.allclose(traj_fast, traj_slow, atol=1e-5, rtol=1e-5)
 
     # 2. f32_to_bf16_u16_fast vs exact RNE numpy reference
@@ -304,21 +304,21 @@ def test_polish_fast_host_matches_numpy_fallback(monkeypatch):
     obs_fft = np.fft.rfft2(rng.standard_normal((n_p, box, box)))
     cfg = CtfRefineConfig(fit_defocus=False, fit_beamtilt=True, fit_aberrations=True, fit_aniso_mag=True, backend="cpu")
     r_fast = refine_ctf_from_arrays(obs_fft, ref_fft, du0, dv0, ang0, config=cfg, inputs_are_fft=True)
-    monkeypatch.setenv("TT_MICROSCOPY_FAST_HOST", "0")
+    monkeypatch.setenv("TT_CRYO_FAST_HOST", "0")
     r_slow = refine_ctf_from_arrays(obs_fft, ref_fft, du0, dv0, ang0, config=cfg, inputs_are_fft=True)
-    monkeypatch.delenv("TT_MICROSCOPY_FAST_HOST", raising=False)
+    monkeypatch.delenv("TT_CRYO_FAST_HOST", raising=False)
     assert np.allclose(r_fast.odd_zernike, r_slow.odd_zernike, atol=1e-10, rtol=1e-10)
     assert np.allclose(r_fast.even_zernike, r_slow.even_zernike, atol=1e-10, rtol=1e-10)
     assert np.allclose(r_fast.mag_matrix, r_slow.mag_matrix, atol=1e-10, rtol=1e-10)
 
 
 @pytest.mark.skipif(
-    os.environ.get("TT_MICROSCOPY_DEVICE_TESTS") != "1",
-    reason="Set TT_MICROSCOPY_DEVICE_TESTS=1 to run Blackhole device parity tests",
+    os.environ.get("TT_CRYO_DEVICE_TESTS") != "1",
+    reason="Set TT_CRYO_DEVICE_TESTS=1 to run Blackhole device parity tests",
 )
 def test_blackhole_device_polish_and_ctf_parity():
     import ttnn
-    from tt_microscopy.primitives.device import open_device
+    from tt_cryo.primitives.device import open_device
 
     chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     dev = open_device(chip)

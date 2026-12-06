@@ -1,6 +1,6 @@
-"""Backward-compatibility shim for ``tt_microscopy.primitives.fft2d``."""
+"""Backward-compatibility shim for ``tt_cryo.primitives.fft2d``."""
 
 import sys
-from tt_microscopy.primitives import fft2d as _target
+from tt_cryo.primitives import fft2d as _target
 
 sys.modules[__name__] = _target

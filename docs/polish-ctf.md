@@ -1,6 +1,6 @@
 # Bayesian Polishing and CTF Refinement on Blackhole
 
-`tt-microscopy polish` and `tt-microscopy ctf-refine` accelerate the final two refinement stages of a single-particle cryo-EM pipeline on Tenstorrent Blackhole. Both commands read and write standard RELION-5 STAR and MRC files and integrate directly into `tt-microscopy run`.
+`tt-cryo polish` and `tt-cryo ctf-refine` accelerate the final two refinement stages of a single-particle cryo-EM pipeline on Tenstorrent Blackhole. Both commands read and write standard RELION-5 STAR and MRC files and integrate directly into `tt-cryo run`.
 
 ## Quick Usage
 
@@ -9,7 +9,7 @@
 Optimize the spatial-temporal motion prior (`s_vel`, `s_div`, `s_acc`) on a particle subset:
 
 ```bash
-tt-microscopy polish \
+tt-cryo polish \
   --i Refine3D/job001/run_data.star \
   --movies-dir Movies/ \
   --half1 Refine3D/job001/run_half1_class001_unfil.mrc \
@@ -22,7 +22,7 @@ tt-microscopy polish \
 Run full per-particle trajectory refinement and dose-weighted re-extraction:
 
 ```bash
-tt-microscopy polish \
+tt-cryo polish \
   --i Refine3D/job001/run_data.star \
   --movies-dir Movies/ \
   --half1 Refine3D/job001/run_half1_class001_unfil.mrc \
@@ -42,7 +42,7 @@ Outputs written to `--o`:
 Refine per-particle defocus, higher-order optical aberrations (beam tilt, trefoil, 4th-order spherical/tetrafoil), and anisotropic magnification:
 
 ```bash
-tt-microscopy ctf-refine \
+tt-cryo ctf-refine \
   --i Refine3D/job001/run_data.star \
   --half1 Refine3D/job001/run_half1_class001_unfil.mrc \
   --half2 Refine3D/job001/run_half2_class001_unfil.mrc \
@@ -56,10 +56,10 @@ Outputs `particles_ctf_refine.star` with updated `_rlnDefocusU`, `_rlnDefocusV`,
 
 ### End-to-End Pipeline
 
-Both `ctf-refine` and `polish` are registered stages in `tt-microscopy run`:
+Both `ctf-refine` and `polish` are registered stages in `tt-cryo run`:
 
 ```bash
-tt-microscopy run --i movies.star --o run01 --stages refine,ctf-refine,polish --chip 0 --dry-run
+tt-cryo run --i movies.star --o run01 --stages refine,ctf-refine,polish --chip 0 --dry-run
 ```
 
 Use `--backend cpu` on either command to run the float64 NumPy/SciPy reference implementation on host CPU.

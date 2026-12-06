@@ -1,6 +1,6 @@
-"""Backward-compatibility shim for ``tt_microscopy.refine.proj_lerp``."""
+"""Backward-compatibility shim for ``tt_cryo.refine.proj_lerp``."""
 
 import sys
-from tt_microscopy.refine import proj_lerp as _target
+from tt_cryo.refine import proj_lerp as _target
 
 sys.modules[__name__] = _target

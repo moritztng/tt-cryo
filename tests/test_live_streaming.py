@@ -1,4 +1,4 @@
-"""Unit and integration tests for ``tt-microscopy live`` streaming pipeline and QC dashboard."""
+"""Unit and integration tests for ``tt-cryo live`` streaming pipeline and QC dashboard."""
 
 from __future__ import annotations
 
@@ -10,10 +10,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tt_microscopy.cli import main as cli_main
-from tt_microscopy.io.mrc import write_mrc
-from tt_microscopy.io.star import read_star
-from tt_microscopy.live import (
+from tt_cryo.cli import main as cli_main
+from tt_cryo.io.mrc import write_mrc
+from tt_cryo.io.star import read_star
+from tt_cryo.live import (
     DeviceScheduler,
     LiveConfig,
     LiveDashboardServer,
@@ -314,7 +314,7 @@ def test_live_http_dashboard_api_and_controls(tmp_path: Path) -> None:
         # HTML dashboard served cleanly
         with urllib.request.urlopen(f"{url}/", timeout=5.0) as resp:
             html = resp.read().decode("utf-8")
-        assert "tt-microscopy live" in html
+        assert "tt-cryo live" in html
         assert "ClassRanker" in html
 
         # Movies & Classes endpoints

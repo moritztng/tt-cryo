@@ -1,10 +1,10 @@
-# AGENTS.md: Driving `tt-microscopy` with AI agents
+# AGENTS.md: Driving `tt-cryo` with AI agents
 
-Machine-first reference for discovering, installing, building, running, and testing `tt-microscopy`.
+Machine-first reference for discovering, installing, building, running, and testing `tt-cryo`.
 
 ## Agent Experience (AX) CLI contract
 
-Install in editable mode (`pip install -e .`) to expose `tt-microscopy` (and the backward-compatible
+Install in editable mode (`pip install -e .`) to expose `tt-cryo` (and the backward-compatible
 `tt-relion` alias). Every subcommand supports `--json` for structured output (clean JSON on stdout;
 progress and child logs on stderr).
 
@@ -13,10 +13,10 @@ progress and child logs on stderr).
 Discover every command, flag, type, default, choice, I/O contract, hardware target, and exit code in one call:
 
 ```bash
-tt-microscopy schema --json
-tt-microscopy schema pick --json
-tt-microscopy --help-json
-tt-microscopy refine --help-json
+tt-cryo schema --json
+tt-cryo schema pick --json
+tt-cryo --help-json
+tt-cryo refine --help-json
 ```
 
 `schema` inspects the live `argparse` tree plus stage I/O contracts for every subcommand.
@@ -32,7 +32,7 @@ Every `--json` response (success or failure, including argparse validation error
 - `exit_code`: deterministic integer exit code (`0`, `2`, `3`, `4`, `5`, or `6`).
 - `data`: command-specific payload dictionary (backward-compatible top-level keys are also preserved).
 - `qc_verdict`: `{"status": "pass" | "warn" | "fail", "summary": "...", "checks": [...], "metrics": {...}}`.
-- `next_actions`: list of `{"description": "...", "command": "tt-microscopy ..."}` copy-pasteable follow-ups.
+- `next_actions`: list of `{"description": "...", "command": "tt-cryo ..."}` copy-pasteable follow-ups.
 - `warnings`: list of non-fatal warning strings.
 - `error`: actionable error string when `ok` is `false`, else `null`.
 - `remediation`: concrete recovery step when `ok` is `false`, else `null`.
@@ -51,24 +51,24 @@ Every `--json` response (success or failure, including argparse validation error
 ### 4. Subcommands
 
 ```bash
-tt-microscopy schema --json
-tt-microscopy info --json
-tt-microscopy doctor --json
-tt-microscopy build-relion --preset galaxy --out ./relion-build --dry-run --json
-tt-microscopy motioncorr --i movies.star --o MotionCorr/job001 --backend blackhole --chip 0 --dry-run --json
-tt-microscopy preprocess --stage ctf --i MotionCorr/job001/corrected_micrographs.star --o CtfFind/job002 --dry-run --json
-tt-microscopy denoise --micrographs CtfFind/job002/micrographs_ctf.star --out Denoise/job003 --chip 0 --dry-run --json
-tt-microscopy pick --micrographs Denoise/job003 --out Pick/job004 --chip 0 --dry-run --json
-tt-microscopy rank --optimiser Class2D/job006 --out Select/job007 --chip 0 --dry-run --json
-tt-microscopy blush --in-map half1.mrc --out-map half1_blush.mrc --chip 0 --dry-run --json
-tt-microscopy classify2d --preset workstation --vdam --dry-run --json -- --i particles.star --o Class2D/job006/run --K 50
-tt-microscopy init-model --preset workstation --vdam --dry-run --json -- --i particles.star --o InitialModel/job008/run --denovo_3dref
-tt-microscopy classify3d --preset workstation --dry-run --json -- --i particles.star --ref init.mrc --o Class3D/job009/run --K 3
-tt-microscopy refine --preset galaxy --ranks 9 --threads 288 --pool 12 --blush --dry-run --json -- --i particles.star --o Refine3D/job010/run
-tt-microscopy ctf-refine --i Refine3D/job010/run_data.star --half1 half1.mrc --half2 half2.mrc --o CtfRefine/job011 --fit-defocus --fit-beamtilt --fit-aberrations --fit-aniso-mag --chip 0 --dry-run --json
-tt-microscopy polish --i Refine3D/job010/run_data.star --movies-dir Movies/ --half1 half1.mrc --half2 half2.mrc --o Polish/job012 --polish --chip 0 --dry-run --json
-tt-microscopy run --i movies.star --o pipeline_out --preset workstation --blush --resume --dry-run --json
-tt-microscopy live start --watch ./movies --out ./live_out --devices 0,1,2,3 --dry-run --json
+tt-cryo schema --json
+tt-cryo info --json
+tt-cryo doctor --json
+tt-cryo build-relion --preset galaxy --out ./relion-build --dry-run --json
+tt-cryo motioncorr --i movies.star --o MotionCorr/job001 --backend blackhole --chip 0 --dry-run --json
+tt-cryo preprocess --stage ctf --i MotionCorr/job001/corrected_micrographs.star --o CtfFind/job002 --dry-run --json
+tt-cryo denoise --micrographs CtfFind/job002/micrographs_ctf.star --out Denoise/job003 --chip 0 --dry-run --json
+tt-cryo pick --micrographs Denoise/job003 --out Pick/job004 --chip 0 --dry-run --json
+tt-cryo rank --optimiser Class2D/job006 --out Select/job007 --chip 0 --dry-run --json
+tt-cryo blush --in-map half1.mrc --out-map half1_blush.mrc --chip 0 --dry-run --json
+tt-cryo classify2d --preset workstation --vdam --dry-run --json -- --i particles.star --o Class2D/job006/run --K 50
+tt-cryo init-model --preset workstation --vdam --dry-run --json -- --i particles.star --o InitialModel/job008/run --denovo_3dref
+tt-cryo classify3d --preset workstation --dry-run --json -- --i particles.star --ref init.mrc --o Class3D/job009/run --K 3
+tt-cryo refine --preset galaxy --ranks 9 --threads 288 --pool 12 --blush --dry-run --json -- --i particles.star --o Refine3D/job010/run
+tt-cryo ctf-refine --i Refine3D/job010/run_data.star --half1 half1.mrc --half2 half2.mrc --o CtfRefine/job011 --fit-defocus --fit-beamtilt --fit-aberrations --fit-aniso-mag --chip 0 --dry-run --json
+tt-cryo polish --i Refine3D/job010/run_data.star --movies-dir Movies/ --half1 half1.mrc --half2 half2.mrc --o Polish/job012 --polish --chip 0 --dry-run --json
+tt-cryo run --i movies.star --o pipeline_out --preset workstation --blush --resume --dry-run --json
+tt-cryo live start --watch ./movies --out ./live_out --devices 0,1,2,3 --dry-run --json
 ```
 
 - `schema`: live CLI schema, options, I/O contracts, exit codes, and JSON envelope definition.
@@ -89,7 +89,7 @@ tt-microscopy live start --watch ./movies --out ./live_out --devices 0,1,2,3 --d
 
 ### 5. Idempotent resumable runs (`run --resume`)
 
-Each executed stage writes `<stage_dir>/.tt_microscopy_receipt.json` containing the stage name, SHA-256 input fingerprint, CLI arguments, status, return code, `qc_verdict`, and UTC timestamp.
+Each executed stage writes `<stage_dir>/.tt_cryo_receipt.json` containing the stage name, SHA-256 input fingerprint, CLI arguments, status, return code, `qc_verdict`, and UTC timestamp.
 Re-running with `--resume`:
 - Skips completed stages whose receipt is `"ok"`, whose input fingerprint and CLI arguments match, and whose expected output exists.
 - Re-runs failed, partial, or input-changed stages cleanly.
@@ -97,7 +97,7 @@ Re-running with `--resume`:
 
 ### 6. Live session HTTP API
 
-When `tt-microscopy live start` is running, agents can poll or control it over HTTP:
+When `tt-cryo live start` is running, agents can poll or control it over HTTP:
 - `GET /api/qc-verdict`: single machine-readable health/QC verdict (`ok`, `qc_verdict`, `next_actions`, `stats`).
 - `GET /api/status`: full session snapshot, throughput, queues, QC distributions, Class2D rounds, hardware lanes.
 - `GET /api/movies`: recent movie statuses and per-micrograph QC metrics.
@@ -108,7 +108,7 @@ When `tt-microscopy live start` is running, agents can poll or control it over H
 
 ## Hardware and measurement rules
 
-- **Never open a Tenstorrent card implicitly** during host-only checks. `tt-microscopy doctor` reads sysfs only.
+- **Never open a Tenstorrent card implicitly** during host-only checks. `tt-cryo doctor` reads sysfs only.
 - **Record AICLK during timed runs**: Blackhole throughput scales with AICLK. Sample
   `/sys/class/tenstorrent/tenstorrent!<idx>/tt_aiclk` during the run; below 1200 MHz is a clock-throttling
   artifact, not a valid performance measurement.
@@ -118,17 +118,17 @@ When `tt-microscopy live start` is running, agents can poll or control it over H
 
 ## Repository map
 
-- `tt_microscopy/ax.py`: unified AX contract (exit codes, JSON envelope, `AXArgumentParser`, `schema` introspection, `evaluate_qc`, `next_actions`).
-- `tt_microscopy/cli.py`: unified `tt-microscopy` CLI.
-- `tt_microscopy/io/`: pure-Python/NumPy RELION STAR (`star.py`) and MRC2014 (`mrc.py`) helpers.
-- `tt_microscopy/primitives/`: device management (`device.py`), 2D FFT (`fft2d.py`), kernel cache (`kdir.py`), Apache-2.0 Metalium kernels (`kernels/`).
-- `tt_microscopy/preprocess/`: MotionCor3 (`motioncorr.py`), CTFFIND (`ctf.py`), and particle extraction (`extract.py`).
-- `tt_microscopy/pick/`: Topaz (`topaz.py`), Topaz-Denoise (`denoise.py`), and ClassRanker (`class_ranker.py`) on Blackhole.
-- `tt_microscopy/polish/`: Blackhole-accelerated Bayesian Polishing (`bayesian.py`) and CTF Refinement (`ctf_refine.py`).
-- `tt_microscopy/refine/`: RELION-5 Tenstorrent E-step engine (`relion.py`, `resident.py`, `device_server.py`, ...) and Blush 3D U-Net (`blush.py`).
-- `tt_microscopy/pipeline/`: STAR-native end-to-end orchestration and receipt-based resume (`runner.py`).
-- `tt_microscopy/live/`: microscope-side streaming pipeline and local QC dashboard (`server.py`, `pipeline.py`, `dashboard.py`).
-- `tt_relion/`: thin backward-compatibility shim re-exporting from `tt_microscopy`.
+- `tt_cryo/ax.py`: unified AX contract (exit codes, JSON envelope, `AXArgumentParser`, `schema` introspection, `evaluate_qc`, `next_actions`).
+- `tt_cryo/cli.py`: unified `tt-cryo` CLI.
+- `tt_cryo/io/`: pure-Python/NumPy RELION STAR (`star.py`) and MRC2014 (`mrc.py`) helpers.
+- `tt_cryo/primitives/`: device management (`device.py`), 2D FFT (`fft2d.py`), kernel cache (`kdir.py`), Apache-2.0 Metalium kernels (`kernels/`).
+- `tt_cryo/preprocess/`: MotionCor3 (`motioncorr.py`), CTFFIND (`ctf.py`), and particle extraction (`extract.py`).
+- `tt_cryo/pick/`: Topaz (`topaz.py`), Topaz-Denoise (`denoise.py`), and ClassRanker (`class_ranker.py`) on Blackhole.
+- `tt_cryo/polish/`: Blackhole-accelerated Bayesian Polishing (`bayesian.py`) and CTF Refinement (`ctf_refine.py`).
+- `tt_cryo/refine/`: RELION-5 Tenstorrent E-step engine (`relion.py`, `resident.py`, `device_server.py`, ...) and Blush 3D U-Net (`blush.py`).
+- `tt_cryo/pipeline/`: STAR-native end-to-end orchestration and receipt-based resume (`runner.py`).
+- `tt_cryo/live/`: microscope-side streaming pipeline and local QC dashboard (`server.py`, `pipeline.py`, `dashboard.py`).
+- `tt_relion/`: thin backward-compatibility shim re-exporting from `tt_cryo`.
 - `integrations/relion/`: GPL-2.0 RELION 5 (`ver5.0`) patches and C++ bridge (`src_acc_tt/`).
-- `skills/tt-microscopy/SKILL.md`: installable Agent Skill for driving `tt-microscopy`.
+- `skills/tt-cryo/SKILL.md`: installable Agent Skill for driving `tt-cryo`.
 - `tests/`: host-side, AX dogfood (`test_agent_experience.py`), and optional device pytest suite (`pytest tests/`).

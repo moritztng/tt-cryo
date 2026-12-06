@@ -1,17 +1,17 @@
 # Picking, Denoising, and 2D Class Ranking on Blackhole
 
-`tt-microscopy` runs three commercial-safe cryo-EM neural models natively on Tenstorrent Blackhole (`ttnn`) with zero NVIDIA GPU required:
+`tt-cryo` runs three commercial-safe cryo-EM neural models natively on Tenstorrent Blackhole (`ttnn`) with zero NVIDIA GPU required:
 
-- **Topaz** (`tt-microscopy pick`): ResNet8 particle picking (`resnet8_u64` / `resnet8_u32`) with Fourier-crop downsampling, exact 2x2 space-to-depth input folding, and 2D non-maximum suppression to RELION coordinate `.star` files.
-- **Topaz-Denoise** (`tt-microscopy denoise`): 2D U-Net micrograph denoising (`unet` / `unet-small`) with reflect-padded 32-aligned tiled overlap-add for arbitrary micrograph sizes (3838x3710, 4096x4096, 5760x4092).
-- **RELION ClassRanker** (`tt-microscopy rank`): ClassRanker v1.0 2D CNN and metadata scorer reading RELION `optimiser.star` / `model.star` + `classes.mrcs` + `data.star` and writing `rank_model.star`, `class_averages.star`, and filtered `particles.star`.
+- **Topaz** (`tt-cryo pick`): ResNet8 particle picking (`resnet8_u64` / `resnet8_u32`) with Fourier-crop downsampling, exact 2x2 space-to-depth input folding, and 2D non-maximum suppression to RELION coordinate `.star` files.
+- **Topaz-Denoise** (`tt-cryo denoise`): 2D U-Net micrograph denoising (`unet` / `unet-small`) with reflect-padded 32-aligned tiled overlap-add for arbitrary micrograph sizes (3838x3710, 4096x4096, 5760x4092).
+- **RELION ClassRanker** (`tt-cryo rank`): ClassRanker v1.0 2D CNN and metadata scorer reading RELION `optimiser.star` / `model.star` + `classes.mrcs` + `data.star` and writing `rank_model.star`, `class_averages.star`, and filtered `particles.star`.
 
 ## Usage
 
 ### Denoise micrographs
 
 ```bash
-tt-microscopy denoise \
+tt-cryo denoise \
   --micrographs MotionCorr/job002/corrected_micrographs.star \
   --out Denoise/job003 \
   --model unet \
@@ -23,7 +23,7 @@ Options: `--model unet|unet-small`, `--patch-size 512`, `--padding 128`, `--back
 ### Pick particles with Topaz
 
 ```bash
-tt-microscopy pick \
+tt-cryo pick \
   --micrographs Denoise/job003 \
   --out Pick/job004 \
   --model resnet8_u64 \
@@ -39,7 +39,7 @@ tt-microscopy pick \
 ### Rank and select 2D classes
 
 ```bash
-tt-microscopy rank \
+tt-cryo rank \
   --optimiser Class2D/job006 \
   --out Select/job007 \
   --min-score 0.5 \
@@ -62,8 +62,8 @@ Measured on a single Blackhole p300c card with live AICLK sampled during inferen
 
 ## Commercial license notes
 
-- `tt_microscopy/pick/` inference code is MIT licensed.
-- Upstream pretrained weights for Topaz, Topaz-Denoise, and RELION ClassRanker are GPL-3.0, downloaded on demand with SHA-256 verification into `~/.cache/tt-microscopy/weights/` and loaded into static PyTorch/ttnn modules (no `exec()` on checkpoints).
+- `tt_cryo/pick/` inference code is MIT licensed.
+- Upstream pretrained weights for Topaz, Topaz-Denoise, and RELION ClassRanker are GPL-3.0, downloaded on demand with SHA-256 verification into `~/.cache/tt-cryo/weights/` and loaded into static PyTorch/ttnn modules (no `exec()` on checkpoints).
 - All three tools are free for commercial drug discovery with no per-seat fees. Academic-only pickers such as crYOLO are not used.
 
 Reproduce with:
