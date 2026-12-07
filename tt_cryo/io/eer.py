@@ -731,9 +731,20 @@ typedef struct {
     int v_sub_bits;
     const float *gain_mult;
     float *out;
+    uint16_t *out_bf16;
+    float *out_ds2;
     int tid;
     int n_threads;
 } eer_worker_arg_t;
+
+static inline uint16_t eer_f32_to_bf16_rne(float v) {
+    union { float f; uint32_t u; } x;
+    x.f = v;
+    uint32_t u = x.u;
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return (uint16_t)(u >> 16);
+}
 
 static inline void decode_one_raw_frame_1x(
     const uint8_t * __restrict__ data,
@@ -741,6 +752,7 @@ static inline void decode_one_raw_frame_1x(
     size_t n_pix,
     int rle_bits,
     int sub_bits,
+    const float * __restrict__ gm,
     float * __restrict__ out_g
 ) {
     const uint32_t max_rle = (1u << rle_bits) - 1u;
@@ -781,7 +793,7 @@ static inline void decode_one_raw_frame_1x(
             bitcnt -= total_bits;
             pos += (size_t)rle;
             if (pos < n_pix) {
-                out_g[pos] += 1.0f;
+                out_g[pos] += (gm != NULL ? gm[pos] : 1.0f);
             }
             pos += 1;
         }
@@ -796,6 +808,7 @@ static inline void decode_one_raw_frame_2x(
     int rle_bits,
     int h_sub_bits,
     int v_sub_bits,
+    const float * __restrict__ gm,
     float * __restrict__ out_g
 ) {
     const size_t n_pix = (size_t)raw_w * (size_t)raw_h;
@@ -849,7 +862,163 @@ static inline void decode_one_raw_frame_2x(
                 size_t sy = (v_sub_bits > 0) ? ((sub >> sy_shift) & 1u) : 0u;
                 size_t oy = (y << 1) | sy;
                 size_t ox = (x << 1) | sx;
-                out_g[oy * out_w + ox] += 1.0f;
+                size_t idx = oy * out_w + ox;
+                out_g[idx] += (gm != NULL ? gm[idx] : 1.0f);
+            }
+            pos += 1;
+        }
+    }
+}
+
+static inline float eer_bf16_to_f32(uint16_t h) {
+    union { uint32_t u; float f; } x;
+    x.u = ((uint32_t)h) << 16;
+    return x.f;
+}
+
+static inline void decode_one_raw_frame_1x_bf16(
+    const uint8_t * __restrict__ data,
+    size_t len,
+    size_t n_pix,
+    int out_w,
+    int rle_bits,
+    int sub_bits,
+    const float * __restrict__ gm,
+    uint16_t * __restrict__ out_bf_g,
+    float * __restrict__ ds2_g
+) {
+    const uint32_t max_rle = (1u << rle_bits) - 1u;
+    const uint32_t rle_mask = max_rle;
+    const int total_bits = rle_bits + sub_bits;
+    const size_t ds2_w = (size_t)(out_w >> 1);
+    size_t pos = 0;
+    uint64_t bitbuf = 0;
+    int bitcnt = 0;
+    const uint8_t *p = data;
+    const uint8_t *end = data + len;
+
+    while (pos < n_pix) {
+        if (bitcnt < 32 && p + 4 <= end) {
+            uint32_t word;
+            memcpy(&word, p, 4);
+            bitbuf |= ((uint64_t)word) << bitcnt;
+            p += 4;
+            bitcnt += 32;
+        } else if (bitcnt < total_bits) {
+            while (p < end && bitcnt <= 56) {
+                bitbuf |= ((uint64_t)(*p++)) << bitcnt;
+                bitcnt += 8;
+            }
+            if (bitcnt < rle_bits) {
+                break;
+            }
+        }
+        uint32_t rle = (uint32_t)(bitbuf & rle_mask);
+        if (rle == max_rle) {
+            bitbuf >>= rle_bits;
+            bitcnt -= rle_bits;
+            pos += (size_t)max_rle;
+        } else {
+            if (bitcnt < total_bits) {
+                break;
+            }
+            bitbuf >>= total_bits;
+            bitcnt -= total_bits;
+            pos += (size_t)rle;
+            if (pos < n_pix) {
+                float gv = (gm != NULL) ? gm[pos] : 1.0f;
+                if (gv != 0.0f) {
+                    uint16_t cur = out_bf_g[pos];
+                    out_bf_g[pos] = (cur == 0u)
+                        ? eer_f32_to_bf16_rne(gv)
+                        : eer_f32_to_bf16_rne(eer_bf16_to_f32(cur) + gv);
+                    if (ds2_g != NULL) {
+                        size_t y = pos / (size_t)out_w;
+                        size_t x = pos - y * (size_t)out_w;
+                        ds2_g[(y >> 1) * ds2_w + (x >> 1)] += 0.25f * gv;
+                    }
+                }
+            }
+            pos += 1;
+        }
+    }
+}
+
+static inline void decode_one_raw_frame_2x_bf16(
+    const uint8_t * __restrict__ data,
+    size_t len,
+    int raw_w,
+    int raw_h,
+    int rle_bits,
+    int h_sub_bits,
+    int v_sub_bits,
+    const float * __restrict__ gm,
+    uint16_t * __restrict__ out_bf_g,
+    float * __restrict__ ds2_g
+) {
+    const size_t n_pix = (size_t)raw_w * (size_t)raw_h;
+    const size_t out_w = (size_t)raw_w * 2u;
+    const size_t ds2_w = (size_t)raw_w;
+    const uint32_t max_rle = (1u << rle_bits) - 1u;
+    const uint32_t rle_mask = max_rle;
+    const int sub_bits = h_sub_bits + v_sub_bits;
+    const int total_bits = rle_bits + sub_bits;
+    const uint32_t sub_mask = (1u << sub_bits) - 1u;
+    const int sx_shift = (h_sub_bits > 0) ? (h_sub_bits - 1) : 0;
+    const int sy_shift = h_sub_bits + ((v_sub_bits > 0) ? (v_sub_bits - 1) : 0);
+    size_t pos = 0;
+    uint64_t bitbuf = 0;
+    int bitcnt = 0;
+    const uint8_t *p = data;
+    const uint8_t *end = data + len;
+
+    while (pos < n_pix) {
+        if (bitcnt < 32 && p + 4 <= end) {
+            uint32_t word;
+            memcpy(&word, p, 4);
+            bitbuf |= ((uint64_t)word) << bitcnt;
+            p += 4;
+            bitcnt += 32;
+        } else if (bitcnt < total_bits) {
+            while (p < end && bitcnt <= 56) {
+                bitbuf |= ((uint64_t)(*p++)) << bitcnt;
+                bitcnt += 8;
+            }
+            if (bitcnt < rle_bits) {
+                break;
+            }
+        }
+        uint32_t rle = (uint32_t)(bitbuf & rle_mask);
+        if (rle == max_rle) {
+            bitbuf >>= rle_bits;
+            bitcnt -= rle_bits;
+            pos += (size_t)max_rle;
+        } else {
+            if (bitcnt < total_bits) {
+                break;
+            }
+            uint32_t sub = (uint32_t)((bitbuf >> rle_bits) & sub_mask);
+            bitbuf >>= total_bits;
+            bitcnt -= total_bits;
+            pos += (size_t)rle;
+            if (pos < n_pix) {
+                size_t y = pos / (size_t)raw_w;
+                size_t x = pos - y * (size_t)raw_w;
+                size_t sx = (h_sub_bits > 0) ? ((sub >> sx_shift) & 1u) : 0u;
+                size_t sy = (v_sub_bits > 0) ? ((sub >> sy_shift) & 1u) : 0u;
+                size_t oy = (y << 1) | sy;
+                size_t ox = (x << 1) | sx;
+                size_t idx = oy * out_w + ox;
+                float gv = (gm != NULL) ? gm[idx] : 1.0f;
+                if (gv != 0.0f) {
+                    uint16_t cur = out_bf_g[idx];
+                    out_bf_g[idx] = (cur == 0u)
+                        ? eer_f32_to_bf16_rne(gv)
+                        : eer_f32_to_bf16_rne(eer_bf16_to_f32(cur) + gv);
+                    if (ds2_g != NULL) {
+                        ds2_g[y * ds2_w + x] += 0.25f * gv;
+                    }
+                }
             }
             pos += 1;
         }
@@ -861,13 +1030,26 @@ static void *eer_worker_fn(void *vp) {
     uint8_t *scratch = NULL;
     size_t scratch_cap = 0;
     const int samp = a->eer_sampling;
-    const size_t out_pix = (size_t)a->raw_width * (size_t)a->raw_height * (size_t)samp * (size_t)samp;
+    const int out_w = a->raw_width * samp;
+    const int out_h = a->raw_height * samp;
+    const size_t out_pix = (size_t)out_w * (size_t)out_h;
     const size_t raw_pix = (size_t)a->raw_width * (size_t)a->raw_height;
+    const size_t ds2_pix = (size_t)(out_w >> 1) * (size_t)(out_h >> 1);
     const int sub_bits = a->h_sub_bits + a->v_sub_bits;
+    const int use_bf16 = (a->out_bf16 != NULL);
 
     for (int g = a->tid; g < a->n_groups; g += a->n_threads) {
-        float * __restrict__ out_g = a->out + (size_t)g * out_pix;
-        memset(out_g, 0, out_pix * sizeof(float));
+        float * __restrict__ out_g = use_bf16 ? NULL : (a->out + (size_t)g * out_pix);
+        uint16_t * __restrict__ out_bf_g = use_bf16 ? (a->out_bf16 + (size_t)g * out_pix) : NULL;
+        float * __restrict__ ds2_g = (a->out_ds2 != NULL) ? (a->out_ds2 + (size_t)g * ds2_pix) : NULL;
+        if (use_bf16) {
+            memset(out_bf_g, 0, out_pix * sizeof(uint16_t));
+        } else {
+            memset(out_g, 0, out_pix * sizeof(float));
+        }
+        if (ds2_g != NULL) {
+            memset(ds2_g, 0, ds2_pix * sizeof(float));
+        }
 
         int f_start = a->group_starts[g];
         int f_end = a->group_ends[g];
@@ -914,24 +1096,33 @@ static void *eer_worker_fn(void *vp) {
                 frame_len = cur;
             }
             if (frame_ptr != NULL && frame_len > 0) {
-                if (samp == 1) {
-                    decode_one_raw_frame_1x(
-                        frame_ptr, frame_len, raw_pix,
-                        a->rle_bits, sub_bits, out_g
-                    );
+                if (use_bf16) {
+                    if (samp == 1) {
+                        decode_one_raw_frame_1x_bf16(
+                            frame_ptr, frame_len, raw_pix, out_w,
+                            a->rle_bits, sub_bits, a->gain_mult,
+                            out_bf_g, ds2_g
+                        );
+                    } else {
+                        decode_one_raw_frame_2x_bf16(
+                            frame_ptr, frame_len, a->raw_width, a->raw_height,
+                            a->rle_bits, a->h_sub_bits, a->v_sub_bits, a->gain_mult,
+                            out_bf_g, ds2_g
+                        );
+                    }
                 } else {
-                    decode_one_raw_frame_2x(
-                        frame_ptr, frame_len, a->raw_width, a->raw_height,
-                        a->rle_bits, a->h_sub_bits, a->v_sub_bits, out_g
-                    );
+                    if (samp == 1) {
+                        decode_one_raw_frame_1x(
+                            frame_ptr, frame_len, raw_pix,
+                            a->rle_bits, sub_bits, a->gain_mult, out_g
+                        );
+                    } else {
+                        decode_one_raw_frame_2x(
+                            frame_ptr, frame_len, a->raw_width, a->raw_height,
+                            a->rle_bits, a->h_sub_bits, a->v_sub_bits, a->gain_mult, out_g
+                        );
+                    }
                 }
-            }
-        }
-
-        if (a->gain_mult != NULL) {
-            const float * __restrict__ gm = a->gain_mult;
-            for (size_t i = 0; i < out_pix; i++) {
-                out_g[i] *= gm[i];
             }
         }
     }
@@ -989,6 +1180,79 @@ int decode_eer_ranges_c(
         args[t].v_sub_bits = v_sub_bits;
         args[t].gain_mult = gain_mult;
         args[t].out = out;
+        args[t].out_bf16 = NULL;
+        args[t].out_ds2 = NULL;
+        args[t].tid = t;
+        args[t].n_threads = n_threads;
+    }
+
+    if (n_threads == 1) {
+        eer_worker_fn(&args[0]);
+        return 0;
+    }
+
+    for (int t = 1; t < n_threads; t++) {
+        pthread_create(&tids[t], NULL, eer_worker_fn, &args[t]);
+    }
+    eer_worker_fn(&args[0]);
+    for (int t = 1; t < n_threads; t++) {
+        pthread_join(tids[t], NULL);
+    }
+    return 0;
+}
+
+int decode_eer_bf16_ds2_c(
+    const uint8_t *buf,
+    size_t buf_len,
+    const uint64_t *strip_offsets,
+    const uint64_t *strip_lengths,
+    const int32_t *frame_strip_start,
+    const int32_t *group_starts,
+    const int32_t *group_ends,
+    int n_groups,
+    int raw_width,
+    int raw_height,
+    int eer_sampling,
+    int rle_bits,
+    int h_sub_bits,
+    int v_sub_bits,
+    const float *gain_mult,
+    uint16_t *out_bf16,
+    float *out_ds2,
+    int n_threads
+) {
+    if (n_groups <= 0 || raw_width <= 0 || raw_height <= 0) {
+        return -1;
+    }
+    if (eer_sampling != 1 && eer_sampling != 2) {
+        return -2;
+    }
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > n_groups) n_threads = n_groups;
+    if (n_threads > 32) n_threads = 32;
+
+    eer_worker_arg_t args[32];
+    pthread_t tids[32];
+
+    for (int t = 0; t < n_threads; t++) {
+        args[t].buf = buf;
+        args[t].buf_len = buf_len;
+        args[t].strip_offsets = strip_offsets;
+        args[t].strip_lengths = strip_lengths;
+        args[t].frame_strip_start = frame_strip_start;
+        args[t].group_starts = group_starts;
+        args[t].group_ends = group_ends;
+        args[t].n_groups = n_groups;
+        args[t].raw_width = raw_width;
+        args[t].raw_height = raw_height;
+        args[t].eer_sampling = eer_sampling;
+        args[t].rle_bits = rle_bits;
+        args[t].h_sub_bits = h_sub_bits;
+        args[t].v_sub_bits = v_sub_bits;
+        args[t].gain_mult = gain_mult;
+        args[t].out = NULL;
+        args[t].out_bf16 = out_bf16;
+        args[t].out_ds2 = out_ds2;
         args[t].tid = t;
         args[t].n_threads = n_threads;
     }
@@ -1078,6 +1342,27 @@ def _get_c_lib() -> ctypes.CDLL | None:
             ctypes.c_int,     # n_threads
         ]
         lib.decode_eer_ranges_c.restype = ctypes.c_int
+        lib.decode_eer_bf16_ds2_c.argtypes = [
+            ctypes.c_void_p,  # buf
+            ctypes.c_size_t,  # buf_len
+            ctypes.c_void_p,  # strip_offsets
+            ctypes.c_void_p,  # strip_lengths
+            ctypes.c_void_p,  # frame_strip_start
+            ctypes.c_void_p,  # group_starts
+            ctypes.c_void_p,  # group_ends
+            ctypes.c_int,     # n_groups
+            ctypes.c_int,     # raw_width
+            ctypes.c_int,     # raw_height
+            ctypes.c_int,     # eer_sampling
+            ctypes.c_int,     # rle_bits
+            ctypes.c_int,     # h_sub_bits
+            ctypes.c_int,     # v_sub_bits
+            ctypes.c_void_p,  # gain_mult
+            ctypes.c_void_p,  # out_bf16
+            ctypes.c_void_p,  # out_ds2
+            ctypes.c_int,     # n_threads
+        ]
+        lib.decode_eer_bf16_ds2_c.restype = ctypes.c_int
         _LIB = lib
     except Exception:
         _LIB = None
@@ -1346,6 +1631,203 @@ def read_eer(
         frame_doses=frame_doses,
     )
     return out, hdr
+
+
+def read_eer_bf16_ds2(
+    path: str | Path,
+    *,
+    eer_grouping: int | None = None,
+    eer_sampling: int = 1,
+    fmint_path: str | Path | None = None,
+    fold_remainder: bool = True,
+    gain_ref: np.ndarray | None = None,
+    invert_gain: bool = True,
+    normalize_gain: bool = False,
+    threads: int = 4,
+    want_ds2: bool = True,
+    out_bf16_buf: np.ndarray | None = None,
+    out_ds2_buf: np.ndarray | None = None,
+    timings: dict[str, float] | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, EerHeader]:
+    """Fast-path EER decoder emitting BF16 (as uint16) + 2x2 downsampled float32.
+
+    Decodes sparse electron events with on-the-fly gain multiplication, sparse
+    hit-only float32->bfloat16 conversion, and simultaneous 2x2 box downsampling.
+    Pass reusable ``out_bf16_buf`` / ``out_ds2_buf`` arrays to avoid per-movie
+    OS page faults across multi-chip streaming workers.
+    """
+    samp = int(eer_sampling)
+    if samp not in (1, 2):
+        raise ValueError(f"eer_sampling must be 1 or 2, got {eer_sampling}")
+
+    t_io0 = time.perf_counter()
+    raw = Path(path).read_bytes()
+    t_io1 = time.perf_counter()
+
+    frames = _extract_eer_frames(memoryview(raw))
+    f0 = frames[0]
+    raw_w, raw_h = f0.width, f0.height
+    out_w, out_h = raw_w * samp, raw_h * samp
+    n_raw = len(frames)
+
+    frame_doses: tuple[float, ...] | None = None
+    if fmint_path is not None:
+        plan = parse_fmint(fmint_path, n_raw, fold_remainder=fold_remainder)
+        group_starts = plan.group_starts
+        group_ends = plan.group_ends
+        frame_doses = plan.frame_doses
+        grouping = group_ends[0] - group_starts[0]
+        n_groups = len(group_starts)
+    else:
+        if eer_grouping is None:
+            grouping = max(1, n_raw // 40) if n_raw > 80 else 1
+        else:
+            grouping = max(1, int(eer_grouping))
+        if n_raw < grouping:
+            grouping = n_raw
+        n_groups = max(1, n_raw // grouping)
+        starts_l = [g * grouping for g in range(n_groups)]
+        ends_l = [(g + 1) * grouping for g in range(n_groups)]
+        if fold_remainder and ends_l[-1] < n_raw:
+            ends_l[-1] = n_raw
+        group_starts = tuple(starts_l)
+        group_ends = tuple(ends_l)
+
+    gain_mult: np.ndarray | None = None
+    if gain_ref is not None:
+        g = np.asarray(gain_ref, dtype=np.float32)
+        if g.ndim == 3:
+            g = g[0]
+        if g.shape != (out_h, out_w):
+            gh, gw = g.shape
+            if gh % out_h == 0 and gw % out_w == 0:
+                blocks = g.reshape(out_h, gh // out_h, out_w, gw // out_w)
+                zmask = (blocks <= 0.0).any(axis=(1, 3))
+                g = blocks.mean(axis=(1, 3), dtype=np.float32)
+                if invert_gain:
+                    g[zmask] = 0.0
+            elif out_h % gh == 0 and out_w % gw == 0:
+                g = np.repeat(np.repeat(g, out_h // gh, axis=0), out_w // gw, axis=1)
+            else:
+                raise ValueError(f"Gain shape {g.shape} incompatible with EER frame {(out_h, out_w)}")
+        if invert_gain:
+            gain_mult = np.zeros((out_h, out_w), dtype=np.float32)
+            pos = g > 0.0
+            if np.any(pos):
+                med = float(np.median(g[pos]))
+                valid = g >= (0.05 * med)
+                scale = med if normalize_gain else 1.0
+                gain_mult[valid] = np.float32(scale) / g[valid]
+        else:
+            gain_mult = np.ascontiguousarray(g, dtype=np.float32)
+
+    ds2_h, ds2_w = out_h // 2, out_w // 2
+    lib = _get_c_lib()
+    if lib is not None and (out_h % 2 == 0) and (out_w % 2 == 0):
+        n_used = max(group_ends)
+        frame_strip_start = np.empty(n_used + 1, dtype=np.int32)
+        offs_list: list[int] = []
+        lens_list: list[int] = []
+        cur = 0
+        for i in range(n_used):
+            frame_strip_start[i] = cur
+            fd = frames[i]
+            offs_list.extend(fd.strip_offsets)
+            lens_list.extend(fd.strip_lengths)
+            cur += len(fd.strip_offsets)
+        frame_strip_start[n_used] = cur
+
+        strip_offsets = np.asarray(offs_list, dtype=np.uint64)
+        strip_lengths = np.asarray(lens_list, dtype=np.uint64)
+        g_starts_arr = np.asarray(group_starts, dtype=np.int32)
+        g_ends_arr = np.asarray(group_ends, dtype=np.int32)
+        raw_arr = np.frombuffer(raw, dtype=np.uint8)
+
+        if (
+            out_bf16_buf is not None
+            and out_bf16_buf.dtype == np.uint16
+            and out_bf16_buf.shape == (n_groups, out_h, out_w)
+            and out_bf16_buf.flags.c_contiguous
+        ):
+            out_bf16 = out_bf16_buf
+        else:
+            out_bf16 = np.empty((n_groups, out_h, out_w), dtype=np.uint16)
+
+        out_ds2: np.ndarray | None
+        if not want_ds2:
+            out_ds2 = None
+        elif (
+            out_ds2_buf is not None
+            and out_ds2_buf.dtype == np.float32
+            and out_ds2_buf.shape == (n_groups, ds2_h, ds2_w)
+            and out_ds2_buf.flags.c_contiguous
+        ):
+            out_ds2 = out_ds2_buf
+        else:
+            out_ds2 = np.empty((n_groups, ds2_h, ds2_w), dtype=np.float32)
+
+        rc = lib.decode_eer_bf16_ds2_c(
+            raw_arr.ctypes.data,
+            len(raw),
+            strip_offsets.ctypes.data,
+            strip_lengths.ctypes.data,
+            frame_strip_start.ctypes.data,
+            g_starts_arr.ctypes.data,
+            g_ends_arr.ctypes.data,
+            n_groups,
+            raw_w,
+            raw_h,
+            samp,
+            f0.rle_bits,
+            f0.horz_sub_bits,
+            f0.vert_sub_bits,
+            gain_mult.ctypes.data if gain_mult is not None else 0,
+            out_bf16.ctypes.data,
+            out_ds2.ctypes.data if out_ds2 is not None else 0,
+            max(1, int(threads)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"Native C EER BF16 decoder returned error {rc}")
+    else:
+        f32_arr, hdr_fb = read_eer(
+            path,
+            eer_grouping=eer_grouping,
+            eer_sampling=eer_sampling,
+            fmint_path=fmint_path,
+            fold_remainder=fold_remainder,
+            gain_ref=gain_ref,
+            invert_gain=invert_gain,
+            normalize_gain=normalize_gain,
+            threads=threads,
+            timings=timings,
+        )
+        u32 = f32_arr.view(np.uint32)
+        lsb = (u32 >> 16) & np.uint32(1)
+        out_bf16 = np.ascontiguousarray(((u32 + np.uint32(0x7FFF) + lsb) >> 16).astype(np.uint16))
+        out_ds2 = np.ascontiguousarray(
+            f32_arr.reshape(n_groups, ds2_h, 2, ds2_w, 2).mean(axis=(2, 4), dtype=np.float32)
+        )
+        return out_bf16, out_ds2, hdr_fb
+
+    t_dec1 = time.perf_counter()
+    if timings is not None:
+        timings["disk_read_s"] = t_io1 - t_io0
+        timings["decode_gain_s"] = t_dec1 - t_io1
+
+    hdr = EerHeader(
+        width=out_w,
+        height=out_h,
+        n_raw_frames=n_raw,
+        compression=f0.compression,
+        rle_bits=f0.rle_bits,
+        horz_sub_bits=f0.horz_sub_bits,
+        vert_sub_bits=f0.vert_sub_bits,
+        eer_grouping=grouping,
+        eer_sampling=samp,
+        n_grouped_frames=n_groups,
+        frame_doses=frame_doses,
+    )
+    return out_bf16, out_ds2, hdr
 
 
 def write_synthetic_eer(

@@ -278,3 +278,76 @@ def test_mc3_smoothing_fmref_and_variable_frame_doses() -> None:
     assert w_var.shape == (4, 64, 33)
     w_uni = dose_weight_filter(64, 64, 4, 1.0, 1.0, 300.0)
     assert w_var[3, 16, 16] < w_uni[3, 16, 16]
+
+
+def test_read_eer_bf16_ds2_parity_and_buffer_reuse(tmp_path: Path) -> None:
+    """Direct-to-BF16 + 2x2 downsample EER C decoder matches float32 read_eer."""
+    from tt_cryo.io.eer import read_eer_bf16_ds2
+
+    rng = np.random.default_rng(77)
+    counts = (rng.random((6, 64, 64)) < 0.08).astype(np.uint8)
+    eer_p = write_synthetic_eer(tmp_path / "bf16_test.eer", counts)
+    gain = rng.uniform(0.8, 1.2, size=(64, 64)).astype(np.float32)
+
+    ref_f32, ref_hdr = read_eer(eer_p, eer_grouping=2, gain_ref=gain, invert_gain=False, threads=2)
+    bf16_buf = np.empty((3, 64, 64), dtype=np.uint16)
+    ds2_buf = np.empty((3, 32, 32), dtype=np.float32)
+    out_bf16, out_ds2, hdr = read_eer_bf16_ds2(
+        eer_p,
+        eer_grouping=2,
+        gain_ref=gain,
+        invert_gain=False,
+        threads=2,
+        want_ds2=True,
+        out_bf16_buf=bf16_buf,
+        out_ds2_buf=ds2_buf,
+    )
+    assert out_bf16 is bf16_buf
+    assert out_ds2 is ds2_buf
+    assert hdr.n_grouped_frames == ref_hdr.n_grouped_frames == 3
+    f32_from_bf16 = (out_bf16.astype(np.uint32) << 16).view(np.float32)
+    np.testing.assert_allclose(f32_from_bf16, ref_f32, rtol=1e-2, atol=1e-3)
+    ref_ds2 = ref_f32.reshape(3, 32, 2, 32, 2).mean(axis=(2, 4))
+    np.testing.assert_allclose(out_ds2, ref_ds2, rtol=1e-5, atol=1e-6)
+
+    # Also verify want_ds2=False returns None for ds2
+    out_bf16_only, none_ds2, _ = read_eer_bf16_ds2(
+        eer_p, eer_grouping=2, gain_ref=gain, invert_gain=False, threads=2, want_ds2=False
+    )
+    assert none_ds2 is None
+    assert out_bf16_only.dtype == np.uint16
+
+
+def test_fit_patch_polynomial_3d_rejects_outliers() -> None:
+    """Robust 3D polynomial fit recovers smooth doming even with corrupted patches."""
+    from tt_cryo.preprocess.motioncorr import fit_patch_polynomial_3d
+
+    ys = np.linspace(400.0, 3696.0, 5)
+    xs = np.linspace(400.0, 3696.0, 5)
+    gy, gx = np.meshgrid(ys, xs, indexing="ij")
+    centers = np.stack([gx.ravel(), gy.ravel()], axis=1)
+    n_frames = 20
+    t_ref = 10
+    tt = (np.arange(n_frames) - t_ref) / float(n_frames)
+    nx = (centers[:, 0] - 2048.0) / 2048.0
+    ny = (centers[:, 1] - 2048.0) / 2048.0
+
+    # Smooth ground-truth residual field (quadratic in x,y, linear+quadratic in t)
+    gt = np.zeros((25, n_frames, 2), dtype=np.float64)
+    for t in range(n_frames):
+        gt[:, t, 0] = tt[t] * (1.5 * nx - 0.8 * ny + 0.4 * nx * nx)
+        gt[:, t, 1] = tt[t] * (-1.0 * nx + 1.2 * ny) + (tt[t] ** 2) * (0.5 * ny * ny)
+
+    noisy = gt.copy()
+    # Inject extreme shot-noise outlier patches
+    noisy[0, 2, :] = [50.0, -40.0]
+    noisy[12, 15, :] = [-35.0, 25.0]
+    noisy[24, 0, :] = [80.0, 60.0]
+
+    coeffs = fit_patch_polynomial_3d(centers, noisy, 4096, 4096, ref_frame=t_ref)
+    assert coeffs.shape == (n_frames, 2, 6)
+    d_xy = np.stack([np.ones_like(nx), nx, ny, nx * nx, nx * ny, ny * ny], axis=1)
+    pred = np.stack([d_xy @ coeffs[t].T for t in range(n_frames)], axis=1)
+    err = np.hypot(*(pred - gt).T)
+    assert float(np.median(err)) < 0.05
+    assert float(np.max(err)) < 0.35
