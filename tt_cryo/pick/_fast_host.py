@@ -394,6 +394,71 @@ void batch_s2d_2x2_bf16_c(
     }
 }
 
+void batch_s2d_2x2_8ch_bf16_c(
+    const float *src,
+    int b,
+    int h,
+    int w,
+    uint16_t *out_u16
+) {
+    int hs = h / 2;
+    int ws = w / 2;
+    int64_t total_rows = (int64_t)b * hs;
+    int nt = pick_num_threads(8);
+    #pragma omp parallel for num_threads(nt) schedule(static) if(total_rows >= 128)
+    for (int64_t tr = 0; tr < total_rows; ++tr) {
+        int bi = (int)(tr / hs);
+        int ry = (int)(tr % hs);
+        const float *row0 = src + ((int64_t)bi * h + 2 * ry) * w;
+        const float *row1 = row0 + w;
+        uint16_t *dst = out_u16 + tr * ws * 8;
+        for (int rx = 0; rx < ws; ++rx) {
+            int c = 2 * rx;
+            dst[8 * rx + 0] = f32_to_bf16_rne(row0[c + 0]);
+            dst[8 * rx + 1] = f32_to_bf16_rne(row0[c + 1]);
+            dst[8 * rx + 2] = f32_to_bf16_rne(row1[c + 0]);
+            dst[8 * rx + 3] = f32_to_bf16_rne(row1[c + 1]);
+            dst[8 * rx + 4] = 0;
+            dst[8 * rx + 5] = 0;
+            dst[8 * rx + 6] = 0;
+            dst[8 * rx + 7] = 0;
+        }
+    }
+}
+
+void topaz_prep_zero_padded_s2d_8ch_bf16_c(
+    const float *src,
+    int h,
+    int w,
+    int y_off,
+    int x_off,
+    int hs,
+    int ws,
+    uint16_t *out_u16
+) {
+    int nt = pick_num_threads(8);
+    #pragma omp parallel for num_threads(nt) schedule(static) if(hs >= 64)
+    for (int ry = 0; ry < hs; ++ry) {
+        int y0 = y_off + 2 * ry;
+        int y1 = y0 + 1;
+        const float *row0 = (y0 >= 0 && y0 < h) ? (src + (int64_t)y0 * w) : NULL;
+        const float *row1 = (y1 >= 0 && y1 < h) ? (src + (int64_t)y1 * w) : NULL;
+        uint16_t *dst = out_u16 + (int64_t)ry * ws * 8;
+        for (int rx = 0; rx < ws; ++rx) {
+            int x0 = x_off + 2 * rx;
+            int x1 = x0 + 1;
+            dst[8 * rx + 0] = (row0 && x0 >= 0 && x0 < w) ? f32_to_bf16_rne(row0[x0]) : 0;
+            dst[8 * rx + 1] = (row0 && x1 >= 0 && x1 < w) ? f32_to_bf16_rne(row0[x1]) : 0;
+            dst[8 * rx + 2] = (row1 && x0 >= 0 && x0 < w) ? f32_to_bf16_rne(row1[x0]) : 0;
+            dst[8 * rx + 3] = (row1 && x1 >= 0 && x1 < w) ? f32_to_bf16_rne(row1[x1]) : 0;
+            dst[8 * rx + 4] = 0;
+            dst[8 * rx + 5] = 0;
+            dst[8 * rx + 6] = 0;
+            dst[8 * rx + 7] = 0;
+        }
+    }
+}
+
 void topaz_prep_zero_padded_s2d_bf16_c(
     const float *src,
     int src_h,
@@ -512,6 +577,16 @@ def _load_lib() -> Any:
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.batch_s2d_2x2_bf16_c.restype = None
+        lib.batch_s2d_2x2_8ch_bf16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.batch_s2d_2x2_8ch_bf16_c.restype = None
+        lib.topaz_prep_zero_padded_s2d_8ch_bf16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.topaz_prep_zero_padded_s2d_8ch_bf16_c.restype = None
         lib.topaz_prep_zero_padded_s2d_bf16_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -628,6 +703,41 @@ def batch_s2d_2x2_bf16_fast(src: np.ndarray, out_u16: np.ndarray) -> bool:
     if (h & 1) or (w & 1):
         return False
     lib.batch_s2d_2x2_bf16_c(src.ctypes.data, int(b), int(h), int(w), out_u16.ctypes.data)
+    return True
+
+
+def batch_s2d_2x2_8ch_bf16_fast(src: np.ndarray, out_u16: np.ndarray) -> bool:
+    lib = _load_lib()
+    if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"]:
+        return False
+    b, h, w = src.shape
+    if (h & 1) or (w & 1):
+        return False
+    lib.batch_s2d_2x2_8ch_bf16_c(src.ctypes.data, int(b), int(h), int(w), out_u16.ctypes.data)
+    return True
+
+
+def topaz_prep_zero_padded_s2d_8ch_bf16_fast(
+    src: np.ndarray,
+    y_off: int,
+    x_off: int,
+    hs: int,
+    ws: int,
+    out_u16: np.ndarray,
+) -> bool:
+    lib = _load_lib()
+    if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"]:
+        return False
+    lib.topaz_prep_zero_padded_s2d_8ch_bf16_c(
+        src.ctypes.data,
+        int(src.shape[0]),
+        int(src.shape[1]),
+        int(y_off),
+        int(x_off),
+        int(hs),
+        int(ws),
+        out_u16.ctypes.data,
+    )
     return True
 
 
