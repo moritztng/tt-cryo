@@ -1,0 +1,693 @@
+diff --git a/src/acc/acc_backprojector.h b/src/acc/acc_backprojector.h
+--- a/src/acc/acc_backprojector.h
++++ b/src/acc/acc_backprojector.h
+@@ -37,6 +37,8 @@
+ #include <condition_variable>
+ #include <mutex>
+ #include <vector>
++#include <atomic>
++#include <cstdint>
+ // Deferred splat. A slice pixel lands in 8 voxels of a volume far larger than the caches, so splatting a
+ // particle as it comes misses the cache on nearly every pixel. Instead the kernel appends the pixel (already
+ // folded to xp >= 0) to a log, and once enough pixels are waiting the log is sorted by the volume tile it lands
+@@ -45,6 +47,15 @@
+ // TT_RELION_SPLAT_DEFER=0 keeps RELION's direct splat; TT_RELION_SPLAT_BATCH is the batch in pixels,
+ // TT_RELION_SPLAT_FLUSHERS how many threads may apply a batch at once (8).
+ struct AccSplatPixel { XFLOAT xp, yp, zp, real, imag, weight; };
++// Thread-local small-volume accumulator (TT_RELION_BP_TLS=1, default on for volumes <= 16 MB).
++// Eliminates 2-4 tbb::spin_mutex locks per pixel during backprojection; reduced once per iteration in getMdlData.
++struct AccTlsVol
++{
++	std::mutex mu;
++	std::vector<XFLOAT *> vols;
++	uint64_t id;
++	AccTlsVol(uint64_t i): id(i) {}
++};
+ struct AccSplatLog
+ {
+ 	// Up to `flushers` threads apply a batch each at the same time. A pixel adds to z planes z and z + 1, so the
+@@ -77,6 +88,10 @@
+ #ifdef ALTCPU
+ 	tbb::spin_mutex *mutexes;
+ 	AccSplatLog *splat;                                 // NULL: direct splat
++	AccTlsVol *tls;                                     // NULL: use mutexes/splat
++	XFLOAT *tlsGet();                                   // thread-local 3*mdlXYZ buffer (0 locks on hit)
++	void tlsReset();                                    // zero all thread-local buffers
++	void tlsReduce();                                   // fold thread-local buffers into d_mdlReal and zero
+ 	void splatTake(std::vector<AccSplatPixel> &log);    // an empty log for one kernel call
+ 	void splatGive(std::vector<AccSplatPixel> &log);    // hand it back filled; applies a batch when one is full
+ 	void splatFlush(bool wait, bool tail = false);      // apply what is waiting; tail: called outside a kernel call
+@@ -102,7 +117,7 @@
+ 				d_mdlReal(NULL), d_mdlImag(NULL), d_mdlWeight(NULL),
+ 				stream(0)
+ #ifdef ALTCPU
+-				, mutexes(0), splat(0)
++				, mutexes(0), splat(0), tls(0)
+ #endif
+ 	{}
+ 
+diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -70,6 +70,10 @@
+ 			splat = (mdlZ > 1 && !force_off && (force_on || vol_bytes > (80u << 20))) ? new AccSplatLog(mdlZ) : NULL;
+ 			if (splat && b && atol(b) > 0) splat->batch_pixels = atol(b);
+ 			if (splat && nf && atoi(nf) > 0) splat->flushers = atoi(nf);
++			const char *et = getenv("TT_RELION_BP_TLS");
++			const bool tls_off = (et && et[0] == '0' && et[1] == '\0');
++			static std::atomic<uint64_t> g_tls_id{1};
++			tls = (!tls_off && !splat && vol_bytes <= (16u << 20)) ? new AccTlsVol(g_tls_id.fetch_add(1, std::memory_order_relaxed)) : NULL;
+ 		}
+ #endif
+ 
+@@ -81,6 +85,45 @@
+ 
+ #ifdef ALTCPU
+ #include "src/acc/tt/tt_profile.h"
++XFLOAT *AccBackprojector::tlsGet()
++{
++	struct Slot { uint64_t id; XFLOAT *buf; };
++	thread_local Slot cache[8] = {};
++	const uint64_t my_id = tls->id;
++	for (int i = 0; i < 8; i++)
++		if (cache[i].id == my_id) return cache[i].buf;
++	const size_t bytes = 3 * mdlXYZ * sizeof(XFLOAT);
++	XFLOAT *buf = (XFLOAT *)allocHugePages(bytes);
++	if (!buf) CRITICAL(RAMERR);
++	memset(buf, 0, bytes);
++	{
++		std::lock_guard<std::mutex> l(tls->mu);
++		tls->vols.push_back(buf);
++	}
++	cache[my_id & 7] = {my_id, buf};
++	return buf;
++}
++
++void AccBackprojector::tlsReset()
++{
++	if (!tls) return;
++	const size_t bytes = 3 * mdlXYZ * sizeof(XFLOAT);
++	std::lock_guard<std::mutex> l(tls->mu);
++	for (XFLOAT *buf : tls->vols) memset(buf, 0, bytes);
++}
++
++void AccBackprojector::tlsReduce()
++{
++	if (!tls) return;
++	const size_t n = 3 * mdlXYZ;
++	std::lock_guard<std::mutex> l(tls->mu);
++	for (XFLOAT *buf : tls->vols)
++	{
++		for (size_t j = 0; j < n; j++) d_mdlReal[j] += buf[j];
++		memset(buf, 0, n * sizeof(XFLOAT));
++	}
++}
++
+ void AccBackprojector::splatTake(std::vector<AccSplatPixel> &log)
+ {
+ 	std::lock_guard<std::mutex> l(splat->lists);
+@@ -291,6 +334,7 @@
+ 	stream->waitAll();
+ #else
+ 	memset(d_mdlReal, 0, 3 * mdlXYZ * sizeof(XFLOAT));
++	tlsReset();
+ #endif
+ 
+     voxelCount = mdlXYZ;
+@@ -301,6 +345,7 @@
+ {
+ #ifdef ALTCPU
+ 	splatFlush(true, true);
++	tlsReduce();
+ #endif
+ #ifdef _CUDA_ENABLED
+ 	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream)); //Make sure to wait for remaining kernel executions
+@@ -338,6 +383,7 @@
+ {
+ #ifdef ALTCPU
+ 	splatFlush(true, true);
++	tlsReduce();
+ 	r = d_mdlReal;
+ 	i = d_mdlImag;
+ 	w = d_mdlWeight;
+@@ -377,6 +423,7 @@
+ 		delete [] mutexes;
+ 		delete splat;
+ 		splat = NULL;
++		if (tls) { for (XFLOAT *buf : tls->vols) free(buf); delete tls; tls = NULL; }
+ #endif
+ 
+ 		d_mdlReal = d_mdlImag = d_mdlWeight = NULL;
+diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_impl.h
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -753,7 +753,7 @@
+                         BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+                         BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+                         (unsigned)imgX, (unsigned)imgY, (unsigned)imgX*imgY,
+-                        (unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes);
++                        (unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes, &BP);
+ 			else
+ 				CpuKernels::backproject2D_SGD<false>(
+ 						imageCount, BP_2D_BLOCK_SIZE,
+@@ -765,7 +765,7 @@
+ 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgX*imgY,
+-						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes);
++						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes, &BP);
+ 		else
+ 			if(ctf_premultiplied)
+ 				CpuKernels::backproject2D<true>(
+@@ -777,7 +777,7 @@
+ 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgX*imgY,
+-						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes);
++						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes, &BP);
+ 			else
+ 				CpuKernels::backproject2D<false>(
+ 						imageCount, BP_2D_BLOCK_SIZE,
+@@ -788,7 +788,7 @@
+ 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgX*imgY,
+-						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes);
++						(unsigned)BP.mdlX, BP.mdlInitY, BP.mutexes, &BP);
+ #endif
+ 	}
+ 	else
+@@ -956,7 +956,7 @@
+ 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
+-						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
++						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, &BP);
+ 				else
+ 					CpuKernels::backproject3D_SGD<false, false>(imageCount, BP_REF3D_BLOCK_SIZE,
+ 						projector, d_img_real, d_img_imag,
+@@ -966,7 +966,7 @@
+ 						BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 						BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 						(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
+-						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes);
++						(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, &BP);
+ #endif
+ 		}
+ 		else
+@@ -1139,7 +1139,7 @@
+ 					BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
+-					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL);
++					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, &BP);
+ 			else
+ 				CpuKernels::backprojectRef3D<false>(imageCount,
+ 					d_img_real, d_img_imag,
+@@ -1149,7 +1149,7 @@
+ 					BP.d_mdlReal, BP.d_mdlImag, BP.d_mdlWeight,
+ 					BP.maxR, BP.maxR2, (XFLOAT)BP.padding_factor,
+ 					(unsigned)imgX, (unsigned)imgY, (unsigned)imgZ, (size_t)imgX*(size_t)imgY*(size_t)imgZ,
+-					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, BP.splat ? &BP : NULL);
++					(unsigned)BP.mdlX, (unsigned)BP.mdlY, BP.mdlInitY, 	BP.mdlInitZ, BP.mutexes, defer, &BP);
+ 			if (defer) BP.splatGive(splat_log);
+ 			}
+ #endif
+diff --git a/src/acc/cpu/cpu_kernels/BP.h b/src/acc/cpu/cpu_kernels/BP.h
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -35,8 +35,113 @@
+ 		unsigned img_xy,
+ 		unsigned mdl_x,
+ 		int mdl_inity,
+-		tbb::spin_mutex *mutexes)
++		tbb::spin_mutex *mutexes,
++		AccBackprojector *bp_tls = NULL)
+ {
++	if (bp_tls && bp_tls->tls)
++	{
++		const int img_y_half = img_y / 2;
++		const XFLOAT max_r2_out = (XFLOAT)max_r2 * padding_factor * padding_factor;
++		const XFLOAT weight_norm_inverse = (XFLOAT)1.0 / weight_norm;
++		std::vector<char> live_image, live_trans;
++		CpuKernels::markSignificant(g_weights, imageCount, translation_num, significant_weight, live_image, live_trans);
++		XFLOAT sin_x[translation_num][img_x], cos_x[translation_num][img_x];
++		XFLOAT sin_y[translation_num][img_y], cos_y[translation_num][img_y];
++		for (unsigned long i = 0; i < translation_num; i++)
++			if (live_trans[i])
++				computeSincosLookupTable2D(1, g_trans_x + i, g_trans_y + i, img_x, img_y,
++					&sin_x[i][0], &cos_x[i][0], &sin_y[i][0], &cos_y[i][0]);
++		struct LiveT { unsigned long it; XFLOAT wt; };
++		std::vector<unsigned long> live_img;
++		std::vector<size_t> live_off;
++		std::vector<LiveT> live_ts;
++		std::vector<XFLOAT> live_sw;
++		live_off.push_back(0);
++		for (unsigned long img = 0; img < imageCount; img++)
++		{
++			if (!live_image[img]) continue;
++			XFLOAT sw = 0;
++			for (unsigned long it = 0; it < translation_num; it++)
++			{
++				const XFLOAT w = g_weights[img * translation_num + it];
++				if (w < significant_weight) continue;
++				const XFLOAT wt = w * weight_norm_inverse;
++				sw += wt;
++				live_ts.push_back({it, wt});
++			}
++			live_img.push_back(img);
++			live_sw.push_back(sw);
++			live_off.push_back(live_ts.size());
++		}
++		if (live_img.empty()) return;
++		XFLOAT *vol = bp_tls->tlsGet();
++		alignas(MEM_ALIGN) XFLOAT zr[img_x], zi[img_x], gr[img_x], gi[img_x], gctf[img_x];
++		for (int iy = 0; iy < (int)img_y; iy++)
++		{
++			const int y = iy > img_y_half ? iy - (int)img_y : iy;
++			const size_t pixel = (size_t)iy * (size_t)img_x;
++			for (int x = 0; x < (int)img_x; x++)
++			{
++				const XFLOAT ctf = g_ctfs[pixel + x];
++				const XFLOAT g = g_Minvsigma2s[pixel + x] * (CTF_PREMULTIPLIED ? (XFLOAT)1.0 : ctf);
++				gctf[x] = g * ctf;
++				gr[x] = g * g_img_real[pixel + x];
++				gi[x] = g * g_img_imag[pixel + x];
++			}
++			for (size_t k = 0; k < live_img.size(); k++)
++			{
++				memset(zr, 0, sizeof(XFLOAT) * img_x);
++				memset(zi, 0, sizeof(XFLOAT) * img_x);
++				const size_t t0 = live_off[k], t1 = live_off[k + 1];
++				for (size_t ti = t0; ti < t1; ti++)
++				{
++					const unsigned long it = live_ts[ti].it;
++					const XFLOAT wt = live_ts[ti].wt;
++					const XFLOAT cy = y < 0 ? cos_y[it][-y] : cos_y[it][y];
++					const XFLOAT sy = y < 0 ? -sin_y[it][-y] : sin_y[it][y];
++					const XFLOAT wcy = wt * cy, wsy = wt * sy;
++					const XFLOAT *cx = &cos_x[it][0], *sx = &sin_x[it][0];
++					#pragma omp simd
++					for (int x = 0; x < (int)img_x; x++)
++					{
++						zr[x] += wcy * cx[x] - wsy * sx[x];
++						zi[x] += wcy * sx[x] + wsy * cx[x];
++					}
++				}
++				const unsigned long img = live_img[k];
++				const XFLOAT sw = live_sw[k];
++				const XFLOAT e0 = g_eulers[img * 9 + 0] * padding_factor;
++				const XFLOAT e1 = g_eulers[img * 9 + 1] * padding_factor;
++				const XFLOAT e3 = g_eulers[img * 9 + 3] * padding_factor;
++				const XFLOAT e4 = g_eulers[img * 9 + 4] * padding_factor;
++				const XFLOAT px_y = e1 * y, py_y = e4 * y;
++				for (int x = 0; x < (int)img_x; x++)
++				{
++					XFLOAT px = e0 * x + px_y;
++					XFLOAT py = e3 * x + py_y;
++					if (px * px + py * py > max_r2_out) continue;
++					const XFLOAT fw = sw * gctf[x];
++					if (fw <= (XFLOAT)0.0) continue;
++					const XFLOAT re = zr[x] * gr[x] - zi[x] * gi[x];
++					XFLOAT im = zr[x] * gi[x] + zi[x] * gr[x];
++					if (px < (XFLOAT)0.0) { px = -px; py = -py; im = -im; }
++					const int x0 = (int)floorf(px), yy = (int)floorf(py);
++					const XFLOAT fx = px - x0, fy = py - yy;
++					const XFLOAT mfx = (XFLOAT)1.0 - fx, mfy = (XFLOAT)1.0 - fy;
++					const int y0 = yy - mdl_inity;
++					XFLOAT *q0 = vol + 3UL * ((size_t)y0 * (size_t)mdl_x + (size_t)x0);
++					XFLOAT *q1 = q0 + 3UL * (size_t)mdl_x;
++					const XFLOAT d00 = mfy * mfx, d01 = mfy - d00;
++					const XFLOAT d10 = fy * mfx,  d11 = fy - d10;
++					q0[0] += d00 * re; q0[1] += d00 * im; q0[2] += d00 * fw;
++					q0[3] += d01 * re; q0[4] += d01 * im; q0[5] += d01 * fw;
++					q1[0] += d10 * re; q1[1] += d10 * im; q1[2] += d10 * fw;
++					q1[3] += d11 * re; q1[4] += d11 * im; q1[5] += d11 * fw;
++				}
++			}
++		}
++		return;
++	}
+ 	int img_y_half = img_y / 2;
+ 
+ 	int max_r2_out = max_r2 * padding_factor * padding_factor;
+@@ -561,6 +666,113 @@
+ 	// image, its weight and the eight trilinear terms in double, and every term is rounded once and added to the
+ 	// volume under RELION's own line mutexes. Graded against float64 it is closer than the loop below on every
+ 	// particle (results/lsum). The deferred log is not used on this path.
++	if (bp_defer && bp_defer->tls)
++	{
++		struct LiveT { unsigned long it; XFLOAT wt; };
++		std::vector<unsigned long> live_img;
++		std::vector<size_t> live_off;
++		std::vector<LiveT> live_ts;
++		std::vector<XFLOAT> live_sw;
++		live_off.push_back(0);
++		for (unsigned long img = 0; img < imageCount; img++)
++		{
++			if (!live_image[img]) continue;
++			XFLOAT sw = 0;
++			for (unsigned long it = 0; it < trans_num; it++)
++			{
++				const XFLOAT w = g_weights[img * trans_num + it];
++				if (w < significant_weight) continue;
++				const XFLOAT wt = w * weight_norm_inverse;
++				sw += wt;
++				live_ts.push_back({it, wt});
++			}
++			live_img.push_back(img);
++			live_sw.push_back(sw);
++			live_off.push_back(live_ts.size());
++		}
++		if (live_img.empty()) return;
++		XFLOAT *vol = bp_defer->tlsGet();
++		alignas(MEM_ALIGN) XFLOAT zr[img_x], zi[img_x], gr[img_x], gi[img_x], gctf[img_x];
++		const size_t mdl_xy = (size_t)mdl_x * (size_t)mdl_y;
++		for (int iy = 0; iy < (int)img_y; iy++)
++		{
++			const int y = iy > img_y_half ? iy - (int)img_y : iy;
++			const int xmax = (int)sqrt((XFLOAT)(img_y_half_2 - y * y));
++			if (xmax <= 0) continue;
++			const size_t pixel = (size_t)iy * (size_t)img_x;
++			for (int x = 0; x < xmax; x++)
++			{
++				const XFLOAT ctf = g_ctfs[pixel + x];
++				const XFLOAT g = g_Minvsigma2s[pixel + x] * (CTF_PREMULTIPLIED ? (XFLOAT)1.0 : ctf);
++				gctf[x] = g * ctf;
++				gr[x] = g * g_img_real[pixel + x];
++				gi[x] = g * g_img_imag[pixel + x];
++			}
++			for (size_t k = 0; k < live_img.size(); k++)
++			{
++				memset(zr, 0, sizeof(XFLOAT) * xmax);
++				memset(zi, 0, sizeof(XFLOAT) * xmax);
++				const size_t t0 = live_off[k], t1 = live_off[k + 1];
++				for (size_t ti = t0; ti < t1; ti++)
++				{
++					const unsigned long it = live_ts[ti].it;
++					const XFLOAT wt = live_ts[ti].wt;
++					const XFLOAT cy = y < 0 ? cos_y[it][-y] : cos_y[it][y];
++					const XFLOAT sy = y < 0 ? -sin_y[it][-y] : sin_y[it][y];
++					const XFLOAT wcy = wt * cy, wsy = wt * sy;
++					const XFLOAT *cx = &cos_x[it][0], *sx = &sin_x[it][0];
++					#pragma omp simd
++					for (int x = 0; x < xmax; x++)
++					{
++						zr[x] += wcy * cx[x] - wsy * sx[x];
++						zi[x] += wcy * sx[x] + wsy * cx[x];
++					}
++				}
++				const unsigned long img = live_img[k];
++				const XFLOAT sw = live_sw[k];
++				const XFLOAT *e = g_eulers + img * 9;
++				const XFLOAT ex = e[0] * padding_factor, ey = e[3] * padding_factor, ez = e[6] * padding_factor;
++				const XFLOAT px0 = e[1] * y * padding_factor, py0 = e[4] * y * padding_factor, pz0 = e[7] * y * padding_factor;
++				for (int x = 0; x < xmax; x++)
++				{
++					XFLOAT px = px0 + ex * x;
++					XFLOAT py = py0 + ey * x;
++					XFLOAT pz = pz0 + ez * x;
++					if (px * px + py * py + pz * pz > max_r2_vol) continue;
++					const XFLOAT fw = sw * gctf[x];
++					if (fw <= (XFLOAT)0.0) continue;
++					const XFLOAT re = zr[x] * gr[x] - zi[x] * gi[x];
++					XFLOAT im = zr[x] * gi[x] + zi[x] * gr[x];
++					if (px < (XFLOAT)0.0) { px = -px; py = -py; pz = -pz; im = -im; }
++					const int x0 = (int)floorf(px), yy = (int)floorf(py), zz = (int)floorf(pz);
++					const XFLOAT fx = px - x0, fy = py - yy, fz = pz - zz;
++					const XFLOAT mfx = (XFLOAT)1.0 - fx, mfy = (XFLOAT)1.0 - fy, mfz = (XFLOAT)1.0 - fz;
++					const int y0 = yy - mdl_inity, z0 = zz - mdl_initz;
++					XFLOAT *q = vol + 3UL * ((size_t)z0 * mdl_xy + (size_t)y0 * (size_t)mdl_x + (size_t)x0);
++					const XFLOAT mfz_mfy = mfz * mfy;
++					const XFLOAT d000 = mfz_mfy * mfx, d001 = mfz_mfy - d000;
++					const XFLOAT mfz_fy = mfz - mfz_mfy;
++					const XFLOAT d010 = mfz_fy * mfx, d011 = mfz_fy - d010;
++					const XFLOAT fz_mfy = mfy - mfz_mfy;
++					const XFLOAT d100 = fz_mfy * mfx, d101 = fz_mfy - d100;
++					const XFLOAT fz_fy = fz - fz_mfy;
++					const XFLOAT d110 = fz_fy * mfx, d111 = fz_fy - d110;
++					q[0] += d000 * re; q[1] += d000 * im; q[2] += d000 * fw;
++					q[3] += d001 * re; q[4] += d001 * im; q[5] += d001 * fw;
++					XFLOAT *q01 = q + 3UL * (size_t)mdl_x;
++					q01[0] += d010 * re; q01[1] += d010 * im; q01[2] += d010 * fw;
++					q01[3] += d011 * re; q01[4] += d011 * im; q01[5] += d011 * fw;
++					XFLOAT *q10 = q + 3UL * mdl_xy;
++					q10[0] += d100 * re; q10[1] += d100 * im; q10[2] += d100 * fw;
++					q10[3] += d101 * re; q10[4] += d101 * im; q10[5] += d101 * fw;
++					XFLOAT *q11 = q10 + 3UL * (size_t)mdl_x;
++					q11[0] += d110 * re; q11[1] += d110 * im; q11[2] += d110 * fw;
++					q11[3] += d111 * re; q11[4] += d111 * im; q11[5] += d111 * fw;
++				}
++			}
++		}
++		return;
++	}
+ 	static const bool by_row = []{ const char *e = getenv("TT_RELION_SPLAT_ROW"); return e != NULL && e[0] != 0 && !(e[0] == 48 && e[1] == 0); }();
+ 	if (by_row)
+ 	{
+@@ -893,8 +1105,128 @@
+ 		unsigned mdl_y,
+ 		int mdl_inity,
+ 		int mdl_initz,
+-		tbb::spin_mutex *mutexes)
++		tbb::spin_mutex *mutexes,
++		AccBackprojector *bp_tls = NULL)
+ {
++	if (!DATA3D && bp_tls && bp_tls->tls)
++	{
++		const int img_y_half = img_y / 2;
++		const XFLOAT max_r2_vol = (XFLOAT)max_r2 * padding_factor * padding_factor;
++		const XFLOAT weight_norm_inverse = (XFLOAT)1.0 / weight_norm;
++		std::vector<char> live_image, live_trans;
++		CpuKernels::markSignificant(g_weights, imageCount, translation_num, significant_weight, live_image, live_trans);
++		XFLOAT sin_x[translation_num][img_x], cos_x[translation_num][img_x];
++		XFLOAT sin_y[translation_num][img_y], cos_y[translation_num][img_y];
++		for (unsigned long i = 0; i < translation_num; i++)
++			if (live_trans[i])
++				CpuKernels::computeSincosLookupTable2D(1, g_trans_x + i, g_trans_y + i, img_x, img_y,
++					&sin_x[i][0], &cos_x[i][0], &sin_y[i][0], &cos_y[i][0]);
++		struct LiveT { unsigned long it; XFLOAT wt; };
++		std::vector<unsigned long> live_img;
++		std::vector<size_t> live_off;
++		std::vector<LiveT> live_ts;
++		std::vector<XFLOAT> live_sw;
++		live_off.push_back(0);
++		for (unsigned long img = 0; img < imageCount; img++)
++		{
++			if (!live_image[img]) continue;
++			XFLOAT sw = 0;
++			for (unsigned long it = 0; it < translation_num; it++)
++			{
++				const XFLOAT w = g_weights[img * translation_num + it];
++				if (w < significant_weight) continue;
++				const XFLOAT wt = w * weight_norm_inverse;
++				sw += wt;
++				live_ts.push_back({it, wt});
++			}
++			live_img.push_back(img);
++			live_sw.push_back(sw);
++			live_off.push_back(live_ts.size());
++		}
++		if (live_img.empty()) return;
++		XFLOAT *vol = bp_tls->tlsGet();
++		alignas(MEM_ALIGN) XFLOAT zr[img_x], zi[img_x], gr[img_x], gi[img_x], gctf[img_x];
++		const size_t mdl_xy = (size_t)mdl_x * (size_t)mdl_y;
++		for (int iy = 0; iy < (int)img_y; iy++)
++		{
++			const int y = iy > img_y_half ? iy - (int)img_y : iy;
++			const size_t pixel = (size_t)iy * (size_t)img_x;
++			for (int x = 0; x < (int)img_x; x++)
++			{
++				const XFLOAT ctf = g_ctfs[pixel + x];
++				const XFLOAT g = g_Minvsigma2s[pixel + x] * (CTF_PREMULTIPLIED ? (XFLOAT)1.0 : ctf);
++				gctf[x] = g * ctf;
++				gr[x] = g * g_img_real[pixel + x];
++				gi[x] = g * g_img_imag[pixel + x];
++			}
++			for (size_t k = 0; k < live_img.size(); k++)
++			{
++				memset(zr, 0, sizeof(XFLOAT) * img_x);
++				memset(zi, 0, sizeof(XFLOAT) * img_x);
++				const size_t t0 = live_off[k], t1 = live_off[k + 1];
++				for (size_t ti = t0; ti < t1; ti++)
++				{
++					const unsigned long it = live_ts[ti].it;
++					const XFLOAT wt = live_ts[ti].wt;
++					const XFLOAT cy = y < 0 ? cos_y[it][-y] : cos_y[it][y];
++					const XFLOAT sy = y < 0 ? -sin_y[it][-y] : sin_y[it][y];
++					const XFLOAT wcy = wt * cy, wsy = wt * sy;
++					const XFLOAT *cx = &cos_x[it][0], *sx = &sin_x[it][0];
++					#pragma omp simd
++					for (int x = 0; x < (int)img_x; x++)
++					{
++						zr[x] += wcy * cx[x] - wsy * sx[x];
++						zi[x] += wcy * sx[x] + wsy * cx[x];
++					}
++				}
++				const unsigned long img = live_img[k];
++				const XFLOAT sw = live_sw[k];
++				const XFLOAT *e = g_eulers + img * 9;
++				const XFLOAT e0 = e[0], e1 = e[1], e3 = e[3], e4 = e[4], e6 = e[6], e7 = e[7];
++				const XFLOAT ex = e0 * padding_factor, ey = e3 * padding_factor, ez = e6 * padding_factor;
++				const XFLOAT px0 = e1 * y * padding_factor, py0 = e4 * y * padding_factor, pz0 = e7 * y * padding_factor;
++				for (int x = 0; x < (int)img_x; x++)
++				{
++					XFLOAT px = px0 + ex * x;
++					XFLOAT py = py0 + ey * x;
++					XFLOAT pz = pz0 + ez * x;
++					if (px * px + py * py + pz * pz > max_r2_vol) continue;
++					const XFLOAT fw = sw * gctf[x];
++					if (fw <= (XFLOAT)0.0) continue;
++					XFLOAT ref_r = (XFLOAT)0.0, ref_i = (XFLOAT)0.0;
++					projector.project3Dmodel(x, y, e0, e1, e3, e4, e6, e7, ref_r, ref_i);
++					const XFLOAT re = zr[x] * gr[x] - zi[x] * gi[x] - fw * ref_r;
++					XFLOAT im = zr[x] * gi[x] + zi[x] * gr[x] - fw * ref_i;
++					if (px < (XFLOAT)0.0) { px = -px; py = -py; pz = -pz; im = -im; }
++					const int x0 = (int)floorf(px), yy = (int)floorf(py), zz = (int)floorf(pz);
++					const XFLOAT fx = px - x0, fy = py - yy, fz = pz - zz;
++					const XFLOAT mfx = (XFLOAT)1.0 - fx, mfy = (XFLOAT)1.0 - fy, mfz = (XFLOAT)1.0 - fz;
++					const int y0 = yy - mdl_inity, z0 = zz - mdl_initz;
++					XFLOAT *q = vol + 3UL * ((size_t)z0 * mdl_xy + (size_t)y0 * (size_t)mdl_x + (size_t)x0);
++					const XFLOAT mfz_mfy = mfz * mfy;
++					const XFLOAT d000 = mfz_mfy * mfx, d001 = mfz_mfy - d000;
++					const XFLOAT mfz_fy = mfz - mfz_mfy;
++					const XFLOAT d010 = mfz_fy * mfx, d011 = mfz_fy - d010;
++					const XFLOAT fz_mfy = mfy - mfz_mfy;
++					const XFLOAT d100 = fz_mfy * mfx, d101 = fz_mfy - d100;
++					const XFLOAT fz_fy = fz - fz_mfy;
++					const XFLOAT d110 = fz_fy * mfx, d111 = fz_fy - d110;
++					q[0] += d000 * re; q[1] += d000 * im; q[2] += d000 * fw;
++					q[3] += d001 * re; q[4] += d001 * im; q[5] += d001 * fw;
++					XFLOAT *q01 = q + 3UL * (size_t)mdl_x;
++					q01[0] += d010 * re; q01[1] += d010 * im; q01[2] += d010 * fw;
++					q01[3] += d011 * re; q01[4] += d011 * im; q01[5] += d011 * fw;
++					XFLOAT *q10 = q + 3UL * mdl_xy;
++					q10[0] += d100 * re; q10[1] += d100 * im; q10[2] += d100 * fw;
++					q10[3] += d101 * re; q10[4] += d101 * im; q10[5] += d101 * fw;
++					XFLOAT *q11 = q10 + 3UL * (size_t)mdl_x;
++					q11[0] += d110 * re; q11[1] += d110 * im; q11[2] += d110 * fw;
++					q11[3] += d111 * re; q11[4] += d111 * im; q11[5] += d111 * fw;
++				}
++			}
++		}
++		return;
++	}
+ 	int img_y_half = img_y / 2;
+ 	int img_z_half = img_z / 2;
+ 
+@@ -1181,8 +1513,114 @@
+ 		unsigned img_xy,
+ 		unsigned mdl_x,
+ 		int mdl_inity,
+-		tbb::spin_mutex *mutexes)
++		tbb::spin_mutex *mutexes,
++		AccBackprojector *bp_tls = NULL)
+ {
++	if (bp_tls && bp_tls->tls)
++	{
++		const int img_y_half = img_y / 2;
++		const XFLOAT max_r2_out = (XFLOAT)max_r2 * padding_factor * padding_factor;
++		const XFLOAT weight_norm_inverse = (XFLOAT)1.0 / weight_norm;
++		std::vector<char> live_image, live_trans;
++		CpuKernels::markSignificant(g_weights, imageCount, translation_num, significant_weight, live_image, live_trans);
++		XFLOAT sin_x[translation_num][img_x], cos_x[translation_num][img_x];
++		XFLOAT sin_y[translation_num][img_y], cos_y[translation_num][img_y];
++		for (unsigned long i = 0; i < translation_num; i++)
++			if (live_trans[i])
++				computeSincosLookupTable2D(1, g_trans_x + i, g_trans_y + i, img_x, img_y,
++					&sin_x[i][0], &cos_x[i][0], &sin_y[i][0], &cos_y[i][0]);
++		struct LiveT { unsigned long it; XFLOAT wt; };
++		std::vector<unsigned long> live_img;
++		std::vector<size_t> live_off;
++		std::vector<LiveT> live_ts;
++		std::vector<XFLOAT> live_sw;
++		live_off.push_back(0);
++		for (unsigned long img = 0; img < imageCount; img++)
++		{
++			if (!live_image[img]) continue;
++			XFLOAT sw = 0;
++			for (unsigned long it = 0; it < translation_num; it++)
++			{
++				const XFLOAT w = g_weights[img * translation_num + it];
++				if (w < significant_weight) continue;
++				const XFLOAT wt = w * weight_norm_inverse;
++				sw += wt;
++				live_ts.push_back({it, wt});
++			}
++			live_img.push_back(img);
++			live_sw.push_back(sw);
++			live_off.push_back(live_ts.size());
++		}
++		if (live_img.empty()) return;
++		XFLOAT *vol = bp_tls->tlsGet();
++		alignas(MEM_ALIGN) XFLOAT zr[img_x], zi[img_x], gr[img_x], gi[img_x], gctf[img_x];
++		for (int iy = 0; iy < (int)img_y; iy++)
++		{
++			const int y = iy > img_y_half ? iy - (int)img_y : iy;
++			const size_t pixel = (size_t)iy * (size_t)img_x;
++			for (int x = 0; x < (int)img_x; x++)
++			{
++				const XFLOAT ctf = g_ctfs[pixel + x];
++				const XFLOAT g = g_Minvsigma2s[pixel + x] * (CTF_PREMULTIPLIED ? (XFLOAT)1.0 : ctf);
++				gctf[x] = g * ctf;
++				gr[x] = g * g_img_real[pixel + x];
++				gi[x] = g * g_img_imag[pixel + x];
++			}
++			for (size_t k = 0; k < live_img.size(); k++)
++			{
++				memset(zr, 0, sizeof(XFLOAT) * img_x);
++				memset(zi, 0, sizeof(XFLOAT) * img_x);
++				const size_t t0 = live_off[k], t1 = live_off[k + 1];
++				for (size_t ti = t0; ti < t1; ti++)
++				{
++					const unsigned long it = live_ts[ti].it;
++					const XFLOAT wt = live_ts[ti].wt;
++					const XFLOAT cy = y < 0 ? cos_y[it][-y] : cos_y[it][y];
++					const XFLOAT sy = y < 0 ? -sin_y[it][-y] : sin_y[it][y];
++					const XFLOAT wcy = wt * cy, wsy = wt * sy;
++					const XFLOAT *cx = &cos_x[it][0], *sx = &sin_x[it][0];
++					#pragma omp simd
++					for (int x = 0; x < (int)img_x; x++)
++					{
++						zr[x] += wcy * cx[x] - wsy * sx[x];
++						zi[x] += wcy * sx[x] + wsy * cx[x];
++					}
++				}
++				const unsigned long img = live_img[k];
++				const XFLOAT sw = live_sw[k];
++				const XFLOAT e0 = g_eulers[img * 9 + 0], e1 = g_eulers[img * 9 + 1];
++				const XFLOAT e3 = g_eulers[img * 9 + 3], e4 = g_eulers[img * 9 + 4];
++				const XFLOAT ex = e0 * padding_factor, ey = e3 * padding_factor;
++				const XFLOAT px_y = e1 * y * padding_factor, py_y = e4 * y * padding_factor;
++				for (int x = 0; x < (int)img_x; x++)
++				{
++					XFLOAT px = ex * x + px_y;
++					XFLOAT py = ey * x + py_y;
++					if (px * px + py * py > max_r2_out) continue;
++					const XFLOAT fw = sw * gctf[x];
++					if (fw <= (XFLOAT)0.0) continue;
++					XFLOAT ref_r = (XFLOAT)0.0, ref_i = (XFLOAT)0.0;
++					projector.project2Dmodel(x, y, e0, e1, e3, e4, ref_r, ref_i);
++					const XFLOAT re = zr[x] * gr[x] - zi[x] * gi[x] - fw * ref_r;
++					XFLOAT im = zr[x] * gi[x] + zi[x] * gr[x] - fw * ref_i;
++					if (px < (XFLOAT)0.0) { px = -px; py = -py; im = -im; }
++					const int x0 = (int)floorf(px), yy = (int)floorf(py);
++					const XFLOAT fx = px - x0, fy = py - yy;
++					const XFLOAT mfx = (XFLOAT)1.0 - fx, mfy = (XFLOAT)1.0 - fy;
++					const int y0 = yy - mdl_inity;
++					XFLOAT *q0 = vol + 3UL * ((size_t)y0 * (size_t)mdl_x + (size_t)x0);
++					XFLOAT *q1 = q0 + 3UL * (size_t)mdl_x;
++					const XFLOAT d00 = mfy * mfx, d01 = mfy - d00;
++					const XFLOAT d10 = fy * mfx,  d11 = fy - d10;
++					q0[0] += d00 * re; q0[1] += d00 * im; q0[2] += d00 * fw;
++					q0[3] += d01 * re; q0[4] += d01 * im; q0[5] += d01 * fw;
++					q1[0] += d10 * re; q1[1] += d10 * im; q1[2] += d10 * fw;
++					q1[3] += d11 * re; q1[4] += d11 * im; q1[5] += d11 * fw;
++				}
++			}
++		}
++		return;
++	}
+ 	int img_y_half = img_y / 2;
+ 
+ 	int max_r2_out = max_r2 * padding_factor * padding_factor;
