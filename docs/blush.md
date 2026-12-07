@@ -55,12 +55,12 @@ Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`stride
 
 | Box | Blocks | Blackhole total (ms/blk) | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | AICLK (MHz) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 128 | 27 | **0.187 s** (6.37 ms) | 1.05 s | 0.43 s | 4.13 s | 0.999861 | 0.999820 | 1350 |
-| 192 | 117 | **0.784 s** (6.27 ms) | 3.29 s | 0.82 s | 15.82 s | 0.999748 | 0.999793 | 1337 to 1350 |
-| 256 | 287 | **2.014 s** (6.28 ms) | 8.74 s | 2.50 s | 43.88 s | 0.999244 | 0.998904 | 1325 to 1350 |
-| 360 (non-32) | 913 | **6.324 s** (6.30 ms) | 25.74 s | 6.53 s | 1.14 s/1-blk ref | 0.999951 (center64) | 0.999956 (center64) | 1318 to 1350 |
+| 128 | 27 | **0.150 s** (5.01 ms) | 1.05 s | 0.43 s | 3.04 s | 0.999860 | 0.999880 | 1350 |
+| 192 | 117 | **0.617 s** (4.81 ms) | 3.29 s | 0.82 s | 15.68 s | 0.999862 | 0.999872 | 1343 to 1350 |
+| 256 | 287 | **1.535 s** (4.81 ms) | 8.74 s | 2.50 s | 32.57 s | 0.999579 | 0.999367 | 1325 to 1350 |
+| 360 (non-32) | 913 | **4.875 s** (4.79 ms) | 25.74 s | 6.53 s | 1.01 s/1-blk ref | 0.999908 (center64) | 0.999923 (center64) | 1318 to 1350 |
 
-Eight-block (`B=8`, with `B=4`/`B=2`/`B=1` tail traces) traced execution with a fused `depth_shift_add` op, `HEIGHT_SHARDED` `bfloat16` `conv2d` at `s=64/32/16`, DRAM+TILE pooling, fused `layer_norm` at `s=4/8`, symmetric blur, tile-aligned `32->64` trilinear upsampling, overlapped host staging, and OpenMP C host preprocessing/overlap-add brings model throughput to **6.27 to 6.37 ms/block**. This beats stock upstream `relion-blush` on 1x A100 raw across every volume size (**4.07x to 5.59x**), beats custom batched `fp16 B=16` A100 raw across all four volume sizes (**1.03x to 2.32x**), and beats H100 SXM5 fair `B=16` raw at `256^3` (`2.014 s` vs `2.375 s`, **1.18x faster**). See [`docs/benchmarks.md`](benchmarks.md).
+Eight-block (`B=8`, with `B=4`/`B=2`/`B=1` tail traces) traced execution with fused `s=64` shift-add, instance-norm stats, zero-softfloat `affine_silu`, tile MaxPool3d, trilinear upsample+skip-add, `HEIGHT_SHARDED` `bfloat16` `conv2d` at `s=64/32/16`, persistent pre-faulted host batch buffers, overlapped host staging, and OpenMP C host preprocessing/overlap-add brings model throughput to **4.79 to 5.01 ms/block**. This beats stock upstream `relion-blush` on 1x A100 raw across every volume size (**5.28x to 6.97x**), beats custom batched `fp16 B=16` A100 raw across all four volume sizes (**1.32x to 2.90x**), and beats H100 SXM5 fair `B=16` raw on three of four sizes (`128^3`: 1.07x, `192^3`: 1.10x, `256^3`: **1.55x faster** at `1.535 s` vs `2.375 s`). See [`docs/benchmarks.md`](benchmarks.md).
 
 ## Implementation notes
 
