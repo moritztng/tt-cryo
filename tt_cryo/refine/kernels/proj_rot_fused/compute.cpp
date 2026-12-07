@@ -11,6 +11,80 @@
 #include "api/compute/eltwise_unary/rounding.h"
 #include "api/compute/tile_move_copy.h"
 
+
+#ifdef TRISC_MATH
+#include "sfpi.h"
+#include "llk_math_eltwise_unary_sfpu_params.h"
+
+inline void sfpu_d2_exact_face() {
+    // Bit-exact IEEE fp32: dr = a0-a2, di = a1-a3, sr = dr*dr, si = di*di, out = sr + si (NO FMA)
+    constexpr uint32_t S = 32;
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; ++d) {
+        sfpi::vFloat dr = sfpi::dst_reg[0] - sfpi::dst_reg[2 * S];
+        sfpi::vFloat di = sfpi::dst_reg[1 * S] - sfpi::dst_reg[3 * S];
+        sfpi::vFloat sr = dr * dr;
+        sfpi::vFloat si = di * di;
+        sfpi::dst_reg[0] = sr; sfpi::dst_reg[1 * S] = si;
+        sfpi::dst_reg[0] = sfpi::dst_reg[0] + sfpi::dst_reg[1 * S];
+        sfpi::dst_reg++;
+    }
+}
+
+inline void sfpu_add01_face() {
+    constexpr uint32_t S = 32;
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; ++d) {
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[1 * S];
+        sfpi::dst_reg[0] = a + b;
+        sfpi::dst_reg++;
+    }
+}
+
+inline void sfpu_mul2_face() {
+    constexpr uint32_t S = 32;
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; ++d) {
+        sfpi::vFloat g = sfpi::dst_reg[2 * S];
+        sfpi::dst_reg[0] = sfpi::dst_reg[0] * g;
+        sfpi::dst_reg[1 * S] = sfpi::dst_reg[1 * S] * g;
+        sfpi::dst_reg++;
+    }
+}
+
+template <uint32_t A, uint32_t B, uint32_t F, uint32_t O>
+inline void sfpu_lerp_exact_face() {
+    // Bit-exact IEEE fp32: diff = b - a; prod = diff * f; out = a + prod (NO FMA)
+    constexpr uint32_t S = 32;
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; ++d) {
+        sfpi::vFloat a = sfpi::dst_reg[A * S];
+        sfpi::vFloat b = sfpi::dst_reg[B * S];
+        sfpi::vFloat f = sfpi::dst_reg[F * S];
+        sfpi::vFloat diff = b - a;
+        sfpi::vFloat prod = diff * f;
+        sfpi::dst_reg[O * S] = prod;
+        sfpi::dst_reg[O * S] = a + sfpi::dst_reg[O * S];
+        sfpi::dst_reg++;
+    }
+}
+#endif
+
+ALWI void d2_fused_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_d2_exact_face, 0, VectorMode::RC)));
+}
+ALWI void add01_fused_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_add01_face, 0, VectorMode::RC)));
+}
+ALWI void mul_gb_fused_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_mul2_face, 0, VectorMode::RC)));
+}
+template <uint32_t A, uint32_t B, uint32_t F, uint32_t O>
+ALWI void lerp_fused_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_lerp_exact_face<A, B, F, O>, 0, VectorMode::RC)));
+}
+
 namespace {
 constexpr uint32_t cb_v = 0, cb_f = 1, cb_y = 5, cb_c = 6, cb_xy = 7, cb_i = 8, cb_p = 10, cb_q = 11,
                    cb_a = 13, cb_gb = 14, cb_acc = 15, cb_out = 16, cb_b = 17;
@@ -153,38 +227,20 @@ inline void lerps(uint32_t cb_o) {
     cb_wait_front(cb_v, 16);
     cb_wait_front(cb_f, 3);
     cb_reserve_back(cb_y, 4);
+    copy_tile_to_dst_init_short(cb_v);
     for (uint32_t z = 0; z < 2; ++z) {
         for (uint32_t p = 0; p < 2; ++p) {
             const uint32_t base = 8 * z + p;
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_v);
             copy_tile(cb_v, base, 0);
             copy_tile(cb_v, base + 2, 1);
-            copy_tile_to_dst_init_short(cb_f);
             copy_tile(cb_f, 0, 2);
-            sub_binary_tile_init();
-            sub_binary_tile(1, 0, 1);
-            mul_binary_tile_init();
-            mul_binary_tile(1, 2, 1);
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 3);
-            copy_tile_to_dst_init_short(cb_v);
+            lerp_fused_tile<0, 1, 2, 3>();
             copy_tile(cb_v, base + 4, 0);
             copy_tile(cb_v, base + 6, 1);
-            sub_binary_tile_init();
-            sub_binary_tile(1, 0, 1);
-            mul_binary_tile_init();
-            mul_binary_tile(1, 2, 1);
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 1);
-            copy_tile_to_dst_init_short(cb_f);
+            lerp_fused_tile<0, 1, 2, 1>();
             copy_tile(cb_f, 1, 2);
-            sub_binary_tile_init();
-            sub_binary_tile(1, 3, 1);
-            mul_binary_tile_init();
-            mul_binary_tile(1, 2, 1);
-            add_binary_tile_init();
-            add_binary_tile(3, 1, 0);
+            lerp_fused_tile<3, 1, 2, 0>();
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_y);
@@ -196,26 +252,13 @@ inline void lerps(uint32_t cb_o) {
     cb_wait_front(cb_y, 4);
     cb_reserve_back(cb_o, 2);
     tile_regs_acquire();
-    copy_tile_to_dst_init_short(cb_y);
     copy_tile(cb_y, 0, 0);
     copy_tile(cb_y, 2, 1);
-    copy_tile_to_dst_init_short(cb_f);
     copy_tile(cb_f, 2, 2);
-    sub_binary_tile_init();
-    sub_binary_tile(1, 0, 1);
-    mul_binary_tile_init();
-    mul_binary_tile(1, 2, 1);
-    add_binary_tile_init();
-    add_binary_tile(0, 1, 3);
-    copy_tile_to_dst_init_short(cb_y);
+    lerp_fused_tile<0, 1, 2, 3>();
     copy_tile(cb_y, 1, 0);
     copy_tile(cb_y, 3, 1);
-    sub_binary_tile_init();
-    sub_binary_tile(1, 0, 1);
-    mul_binary_tile_init();
-    mul_binary_tile(1, 2, 1);
-    add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
+    lerp_fused_tile<0, 1, 2, 0>();
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(3, cb_o);
@@ -276,10 +319,8 @@ inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bo
     copy_tile_to_dst_init_short(cb_b);
     copy_tile(cb_b, 0, 0);
     copy_tile(cb_b, 1, 1);
-    cp(cb_a, 0, 2);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 2, 0);
-    mul_binary_tile(1, 2, 1);
+    copy_tile(cb_a, 0, 2);
+    mul_gb_fused_tile();
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, cb_gb);
@@ -290,6 +331,7 @@ inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bo
     cb_wait_front(cb_gb, 2);
     const uint32_t cb_o = last ? cb_out : cb_acc;
     uint32_t emitted = 0;
+    copy_tile_to_dst_init_short(cb_gb);
     for (uint32_t g = 0; g < ng_r; ++g) {
         const uint32_t rem = r_ni - g * T;
         const uint32_t tg = rem < T ? rem : T;
@@ -299,24 +341,14 @@ inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bo
             if (!first) cb_wait_front(cb_acc, 1);
             cb_reserve_back(cb_o, 1);
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_gb);
             copy_tile(cb_gb, 0, 0);
             copy_tile(cb_gb, 1, 1);
-            copy_tile_to_dst_init_short(cb_a);
             copy_tile(cb_a, a_off + 1 + 2 * t, 2);
             copy_tile(cb_a, a_off + 2 + 2 * t, 3);
-            sub_binary_tile_init();
-            sub_binary_tile(0, 2, 0);
-            sub_binary_tile(1, 3, 1);
-            mul_binary_tile_init();
-            mul_binary_tile(0, 0, 0);
-            mul_binary_tile(1, 1, 1);
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            d2_fused_tile();
             if (!first) {
-                cp(cb_acc, 0, 1);
-                add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+                copy_tile(cb_acc, 0, 1);
+                add01_fused_tile();
             }
             tile_regs_commit();
             tile_regs_wait();
