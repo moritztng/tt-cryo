@@ -260,6 +260,8 @@ class TTNNConv2dOp:
     reshard_if_not_optimal: bool = False
     reallocate_halo_output: bool = False
     act_block_h_override: int = 0
+    enable_weights_double_buffer: bool = False
+    enable_act_double_buffer: bool = False
     dram_min_slices: int = 0
     dram_slice_pixels: int = 0
 
@@ -286,6 +288,8 @@ class TTNNConv2dOp:
         reshard_if_not_optimal: bool = False,
         reallocate_halo_output: bool = False,
         act_block_h_override: int = 0,
+        enable_weights_double_buffer: bool = False,
+        enable_act_double_buffer: bool = False,
         dram_min_slices: int = 0,
         dram_slice_pixels: int = 0,
     ) -> "TTNNConv2dOp":
@@ -324,6 +328,8 @@ class TTNNConv2dOp:
             reshard_if_not_optimal=reshard_if_not_optimal,
             reallocate_halo_output=reallocate_halo_output,
             act_block_h_override=act_block_h_override,
+            enable_weights_double_buffer=enable_weights_double_buffer,
+            enable_act_double_buffer=enable_act_double_buffer,
             dram_min_slices=dram_min_slices,
             dram_slice_pixels=dram_slice_pixels,
         )
@@ -344,7 +350,12 @@ class TTNNConv2dOp:
             act_cfg = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
         elif self.activation == "leaky_relu":
             act_cfg = ttnn.UnaryWithParam(ttnn.UnaryOpType.LEAKY_RELU, float(self.leaky_relu_slope))
-        w_dt = ttnn.bfloat8_b if self.weights_dtype == "bfloat8_b" else ttnn.bfloat16
+        if self.weights_dtype == "bfloat8_b":
+            w_dt = ttnn.bfloat8_b
+        elif self.weights_dtype == "bfloat4_b":
+            w_dt = ttnn.bfloat4_b
+        else:
+            w_dt = ttnn.bfloat16
         out_dt = ttnn.bfloat8_b if self.output_dtype == "bfloat8_b" else ttnn.bfloat16
         cfg_kw: dict[str, Any] = {
             "weights_dtype": w_dt,
@@ -357,12 +368,18 @@ class TTNNConv2dOp:
             cfg_kw["shard_layout"] = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
         elif self.shard_layout == "block":
             cfg_kw["shard_layout"] = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+        elif self.shard_layout == "width":
+            cfg_kw["shard_layout"] = ttnn.TensorMemoryLayout.WIDTH_SHARDED
         if self.reshard_if_not_optimal:
             cfg_kw["reshard_if_not_optimal"] = True
         if self.reallocate_halo_output:
             cfg_kw["reallocate_halo_output"] = True
         if self.act_block_h_override > 0:
             cfg_kw["act_block_h_override"] = self.act_block_h_override
+        if self.enable_weights_double_buffer:
+            cfg_kw["enable_weights_double_buffer"] = True
+        if self.enable_act_double_buffer:
+            cfg_kw["enable_act_double_buffer"] = True
         conv_cfg = ttnn.Conv2dConfig(**cfg_kw)
         extra_kw: dict[str, Any] = {}
         if self.l1_full:
