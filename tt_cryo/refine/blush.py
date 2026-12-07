@@ -3124,9 +3124,9 @@ class BlushUNetTTNN:
             return False
         ttnn = self.ttnn
         try:
-            # Pre-allocate input buffers and warm up b=4, 2, 1 before capturing traces
-            # so no device allocations happen while a trace is active.
-            batch_list = [8, 4, 2, 1] if (b == 8 and self.block_size == 64 and not self._traces) else ([4, 2, 1] if (b == 4 and self.block_size == 64 and not self._traces) else [b])
+            # Pre-allocate input buffers and warm up b=8, 4, 2, 1 on first trace capture
+            # so any single-block warmup warms all multi-block traces and host output buffers.
+            batch_list = [8, 4, 2, 1] if (self.block_size == 64 and not self._traces) else [b]
             in_devs: dict[int, Any] = {}
             for bb in batch_list:
                 if bb == b:
@@ -3151,6 +3151,10 @@ class BlushUNetTTNN:
                 ttnn.end_trace_capture(self.device, tid, cq_id=0)
                 ttnn.synchronize_device(self.device)
                 self._traces[bb] = (tid, in_d, y_out)
+                if bb not in self._out_hosts:
+                    h_t = torch.empty(tuple(y_out.shape), dtype=torch.bfloat16)
+                    h_tt = ttnn.from_torch(h_t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                    self._out_hosts[bb] = (h_t, h_tt)
             return True
         except Exception:
             self._trace_failed.add(b)
