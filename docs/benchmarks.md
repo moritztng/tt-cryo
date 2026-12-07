@@ -18,7 +18,7 @@ Every performance number in `tt-cryo` follows two rules:
 
 ## Summary: Blackhole vs NVIDIA H100 SXM5
 
-Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing anchors (**3.29x to 20.61x/$** vs DGX H100, **1.76x to 10.99x/$** vs conservative H100 PCIe), and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC), every RELION `Class2D` (EM and VDAM), `Class3D` (40 A and 15 A), and `Refine3D` MPI (64 px) workload, Blush `256^3`, Blush RELION hook, and CPU-only Bayesian Polishing / CTF Refinement.
+Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing anchors (**3.60x to 20.61x/$** vs DGX H100, **1.92x to 10.99x/$** vs conservative H100 PCIe), and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC), every RELION `Class2D` (EM and VDAM), `Class3D` (40 A and 15 A), and `Refine3D` MPI (64 px) workload, Blush `128^3`, `192^3`, `256^3`, and RELION hook, and CPU-only Bayesian Polishing / CTF Refinement.
 
 | Workload | 1x Blackhole | 1x H100 Stock | 1x H100 Best Fair | Raw vs Fair | Per-$ (DGX / QuietBox 2) | Per-$ (PCIe / QuietBox 2) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -31,20 +31,20 @@ Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing
 | **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | 14.71 s (12.55 s warm) | 15.06 s | **13.79 s** (`--j 8 --preread`) | 0.94x (**1.02x** vs stock) | **11.72x** | **6.25x** |
 | **RELION `Refine3D` MPI** (`64 px`, 1x BH vs 1x H100) | **12.70 s** | 26.08 s | 20.94 s (`--j 8 --preread`) | **1.65x** | **20.61x** | **10.99x** |
 | **Blush RELION hook `182^3`** (EMPIAR-11807 88 kDa) | **1.75 s** | 2.31 s | 2.31 s (stock hook) | **1.32x** | **16.48x** | **8.79x** |
-| **Blush 3D U-Net `128^3`** (27 blk) | 0.187 s | 0.785 s | **0.160 s** (`B=16`) | 0.86x (**4.20x** vs stock) | **10.71x** | **5.71x** |
-| **Blush 3D U-Net `192^3`** (117 blk) | 0.784 s | 4.097 s | **0.680 s** (`B=16`) | 0.87x (**5.23x** vs stock) | **10.85x** | **5.79x** |
-| **Blush 3D U-Net `256^3`** (287 blk) | **2.014 s** | 9.002 s | 2.375 s (`B=16`) | **1.18x** (**4.47x** vs stock) | **14.74x** | **7.86x** |
-| **Blush 3D U-Net `360^3`** (913 blk) | 6.324 s | 32.588 s | **4.521 s** (`B=16`) | 0.71x (**5.15x** vs stock) | **8.94x** | **4.77x** |
+| **Blush 3D U-Net `128^3`** (27 blk) | **0.150 s** | 0.785 s | 0.160 s (`B=16`) | **1.07x** (**5.23x** vs stock) | **13.36x** | **7.12x** |
+| **Blush 3D U-Net `192^3`** (117 blk) | **0.617 s** | 4.097 s | 0.680 s (`B=16`) | **1.10x** (**6.64x** vs stock) | **13.79x** | **7.35x** |
+| **Blush 3D U-Net `256^3`** (287 blk) | **1.535 s** | 9.002 s | 2.375 s (`B=16`) | **1.55x** (**5.87x** vs stock) | **19.35x** | **10.32x** |
+| **Blush 3D U-Net `360^3`** (913 blk) | 4.875 s | 32.588 s | **4.521 s** (`B=16`) | 0.93x (**6.69x** vs stock) | **11.59x** | **6.18x** |
 | **Topaz-Denoise `unet`** (`3838x3710`) | 0.329 s (`1280+96` tiled) | 1.100 s | **0.302 s** (full-frame `fp16`) | 0.92x (**3.34x** vs stock) | **11.46x** | **6.11x** |
 | **Topaz-Denoise `unet-small`** (`3838x3710`) | 0.318 s (`1280+96` tiled) | 1.054 s | **0.292 s** (full-frame `bf16`) | 0.92x (**3.31x** vs stock) | **11.46x** | **6.11x** |
 | **Topaz `resnet8_u64` strided `s=4`** | 244.53 mic/s | 138.21 mic/s | **718.72 mic/s** (`bf16 B=16`) | 0.34x (**1.77x** vs stock) | **4.25x** | **2.27x** |
 | **Topaz `resnet8_u64` dense `s=8`** | 93.53 mic/s | 44.57 mic/s | **325.17 mic/s** (`bf16 B=8`) | 0.29x (**2.10x** vs stock) | **3.60x** | **1.92x** |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | 76,790 / 112,218 cls/s | 58,601 cls/s (`B=64`) | **133,686** (`B=64`) / **215,359** (`B=256`) | 0.57x / 0.52x | **7.18x** / **6.51x** | **3.83x** / **3.47x** |
-| **2D FFT box=256 C2C** (on-device) | 556.9k img/s | 1,401.7k (fp32) | **2,113.4k img/s** (fp16) | 0.26x | **3.29x** | **1.76x** |
+| **2D FFT box=256 C2C** (on-device) | 794.0k img/s | 1,401.7k (fp32) | **2,113.4k img/s** (fp16) | 0.38x | **4.70x** | **2.50x** |
 | **Bayesian Polish `128x40`** (CPU-only in RELION) | **18,115 fr/s** | 761 fr/s (224-core Xeon) | 761 fr/s (CPU-only) | **23.8x** vs host CPU | n/a | n/a |
 | **CTF Refine `256`** defocus / all 4 (CPU-only) | **2,064 / 1,330 ptcl/s** | 113 / 64 ptcl/s (Xeon) | 113 / 64 ptcl/s (CPU-only) | **18.3x / 20.9x** vs host CPU | n/a | n/a |
 
-Where H100 SXM5 wins on raw latency: small-box `InitialModel` VDAM (`64 px`, 14.71 s benchlocked vs 13.79 s on H100's 224-core Xeon host; 12.55 s warm on Blackhole) and large-batch neural workloads (`Topaz`, `ClassRanker`, `Topaz-Denoise`, `Blush` at `128/192/360`), where Blackhole still leads by **3.60x to 11.72x/$** vs DGX H100.
+Where H100 SXM5 wins on raw latency: small-box `InitialModel` VDAM (`64 px`, 14.71 s benchlocked vs 13.79 s on H100's 224-core Xeon host; 12.55 s warm on Blackhole), large-batch neural workloads (`Topaz`, `ClassRanker`, `Topaz-Denoise`, `Blush` at `360^3`), and HBM3-bandwidth-bound Box-256 2D FFT (where Blackhole hits 99.9% of physical GDDR6 roofline at `794.0k img/s`), while Blackhole still leads by **3.60x to 11.72x/$** vs DGX H100.
 
 ## Summary: Blackhole vs NVIDIA A100 SXM4
 
@@ -58,16 +58,16 @@ Where H100 SXM5 wins on raw latency: small-box `InitialModel` VDAM (`64 px`, 14.
 | **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | **14.71 s** | 44.64 s | 44.64 s (`--j 4`) | **3.03x** | **17.70x** | **8.09x** |
 | **RELION `Refine3D` MPI** (`64 px`, 1x BH vs 1x A100) | **12.70 s** | 42.40 s | 41.86 s (`--j 8 --preread`) | **3.30x** | **19.23x** | **8.79x** |
 | **Blush RELION hook `182^3`** (EMPIAR-11807 88 kDa) | **1.75 s** | 2.33 s | 2.33 s (stock hook) | **1.33x** | **7.77x** | **3.55x** |
-| **Blush 3D U-Net `128^3`** (27 blk) | **0.187 s** | 1.05 s | 0.43 s (`fp16 B=16`) | **2.32x** (**5.59x** vs stock) | **13.56x** | **6.20x** |
-| **Blush 3D U-Net `192^3`** (117 blk) | **0.784 s** | 3.29 s | 0.82 s (`fp16 B=16`) | **1.04x** (**4.19x** vs stock) | **6.08x** | **2.78x** |
-| **Blush 3D U-Net `256^3`** (287 blk) | **2.014 s** | 8.74 s | 2.50 s (`fp16 B=16`) | **1.24x** (**4.34x** vs stock) | **7.24x** | **3.31x** |
-| **Blush 3D U-Net `360^3`** (913 blk) | **6.324 s** | 25.74 s | 6.53 s (`fp16 B=16`) | **1.03x** (**4.07x** vs stock) | **6.02x** | **2.75x** |
+| **Blush 3D U-Net `128^3`** (27 blk) | **0.150 s** | 1.05 s | 0.43 s (`fp16 B=16`) | **2.90x** (**6.97x** vs stock) | **16.90x** | **7.73x** |
+| **Blush 3D U-Net `192^3`** (117 blk) | **0.617 s** | 3.29 s | 0.82 s (`fp16 B=16`) | **1.32x** (**5.33x** vs stock) | **7.72x** | **3.53x** |
+| **Blush 3D U-Net `256^3`** (287 blk) | **1.535 s** | 8.74 s | 2.50 s (`fp16 B=16`) | **1.63x** (**5.69x** vs stock) | **9.51x** | **4.35x** |
+| **Blush 3D U-Net `360^3`** (913 blk) | **4.875 s** | 25.74 s | 6.53 s (`fp16 B=16`) | **1.34x** (**5.28x** vs stock) | **7.81x** | **3.57x** |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **76,790 / 112,218 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | **1.13x** (`B=64`) / 0.81x (`B=256`) | **6.59x** (`B=64`) / **4.71x** (`B=256`) | **3.01x** (`B=64`) / **2.15x** (`B=256`) |
 | **Topaz-Denoise `unet`** (`3838x3710`) | **0.329 s** (`1280+96` tiled) | 1.864 s (tiled) | 0.373 s (full-frame `fp16`) | **1.14x** (**5.66x** vs stock) | **6.62x** | **3.03x** |
 | **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.318 s** (`1280+96` tiled) | 1.814 s (tiled) | 0.359 s (full-frame `fp16`) | **1.13x** (**5.70x** vs stock) | **6.59x** | **3.01x** |
 | **Topaz `resnet8_u64` strided `s=4`** | **244.53 mic/s** (`B=8`, `B=1`: 225.64) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 0.78x (**3.49x** vs stock) | **4.57x** | **2.09x** |
 | **Topaz `resnet8_u64` dense `s=8`** | **93.53 mic/s** (10.69 ms) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.71x (**4.08x** vs stock) | **4.12x** | **1.88x** |
-| **2D FFT box=256 C2C** (on-device) | **556.9k img/s** | 628.9k (fp32) | 1,064.7k (fp16) | 0.52x | **3.05x** | **1.39x** |
+| **2D FFT box=256 C2C** (on-device) | **794.0k img/s** | 628.9k (fp32) | 1,064.7k (fp16) | 0.75x (**1.26x** vs fp32) | **4.35x** | **1.99x** |
 
 ## 1. 3D Auto-Refinement: EMPIAR-10028 (80S Ribosome, 105,247 particles, box 360)
 
@@ -102,15 +102,15 @@ Measured on EMPIAR-11807 / EMD-17754 (88 kDa Human CAK-CT7030 kinase, `strides=3
 
 | Box / Test | Blocks | 1x Blackhole | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | Active AICLK |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| 128^3 | 27 | **0.187 s** (6.37 ms/blk) | 1.05 s (20.3 ms/blk) | 0.43 s (2.19 ms/blk) | 4.13 s | 0.999861 | 0.999820 | 1350 MHz |
-| 192^3 | 117 | **0.784 s** (6.27 ms/blk) | 3.29 s (20.2 ms/blk) | 0.82 s (2.11 ms/blk) | 15.82 s | 0.999748 | 0.999793 | 1337 to 1350 MHz |
-| 256^3 | 287 | **2.014 s** (6.28 ms/blk) | 8.74 s (20.7 ms/blk) | 2.50 s (2.20 ms/blk) | 43.88 s | 0.999244 | 0.998904 | 1325 to 1350 MHz |
-| 360^3 (non-32) | 913 | **6.324 s** (6.30 ms/blk) | 25.74 s (20.5 ms/blk) | 6.53 s (2.15 ms/blk) | 1.14 s/1-blk ref | 0.999951 (center64) | 0.999956 (center64) | 1318 to 1350 MHz |
+| 128^3 | 27 | **0.150 s** (5.01 ms/blk) | 1.05 s (20.3 ms/blk) | 0.43 s (2.19 ms/blk) | 3.04 s | 0.999860 | 0.999880 | 1350 MHz |
+| 192^3 | 117 | **0.617 s** (4.81 ms/blk) | 3.29 s (20.2 ms/blk) | 0.82 s (2.11 ms/blk) | 15.68 s | 0.999862 | 0.999872 | 1343 to 1350 MHz |
+| 256^3 | 287 | **1.535 s** (4.81 ms/blk) | 8.74 s (20.7 ms/blk) | 2.50 s (2.20 ms/blk) | 32.57 s | 0.999579 | 0.999367 | 1325 to 1350 MHz |
+| 360^3 (non-32) | 913 | **4.875 s** (4.79 ms/blk) | 25.74 s (20.5 ms/blk) | 6.53 s (2.15 ms/blk) | 1.01 s/1-blk ref | 0.999908 (center64) | 0.999923 (center64) | 1318 to 1350 MHz |
 | EMPIAR-11807 88 kDa (`182^3`) | 81 | **1.78 s** (1.08 s model) | 1.94 s (63 blk) | 0.88 s (63 blk) | 8.78 s | 0.999933 / 0.999942 | 0.9997 | 1337 to 1343 MHz |
 | EMPIAR-11807 low-SNR (1.5x noise) | 81 | Recovers 8.33 A -> **3.007 A** | **3.007 A** | **3.007 A** | **3.007 A** | 0.999859 / 0.999850 | 0.9999 | 1343+ MHz |
 | RELION-5 `external_reconstruct.star` hook | 81 | **1.75 s** (`mode=refine`) | 2.33 s (63 blk stock) | 2.33 s (stock hook) | n/a | Verified E2E (0 NaNs) | n/a | 1350 MHz med |
 
-On 1x Blackhole, Blush beats stock upstream `relion-blush` on A100 raw across every volume size (4.07x to 5.59x, and 1.33x on the RELION external reconstruct hook), beats custom batched `fp16 B=16` A100 raw across all four volume sizes (`128^3`: 2.32x, `192^3`: 1.04x, `256^3`: 1.24x, `360^3`: 1.03x), beats H100 SXM5 fair `B=16` raw at `256^3` (`2.014 s` vs `2.375 s`, **1.18x faster**), and beats A100 fair per dollar under both pricing anchors (**6.02x to 13.56x/$** DGX, **2.75x to 6.20x/$** PCIe). See [`docs/blush.md`](blush.md).
+On 1x Blackhole, Blush beats stock upstream `relion-blush` on A100 raw across every volume size (5.28x to 6.97x, and 1.33x on the RELION external reconstruct hook), beats custom batched `fp16 B=16` A100 raw across all four volume sizes (`128^3`: 2.90x, `192^3`: 1.32x, `256^3`: 1.63x, `360^3`: 1.34x), beats H100 SXM5 fair `B=16` raw on three of four sizes (`128^3`: 1.07x, `192^3`: 1.10x, `256^3`: **1.55x faster** at `1.535 s` vs `2.375 s`), and beats A100 fair per dollar under both pricing anchors (**7.72x to 16.90x/$** DGX, **3.53x to 7.73x/$** PCIe). See [`docs/blush.md`](blush.md).
 
 ## 4. Picking, Denoising, and 2D Class Ranking (1x Blackhole vs 1x A100 SXM4 & CPU)
 
@@ -128,13 +128,12 @@ Every neural stage beats best-fair NVIDIA A100 per dollar under both pricing anc
 
 ## 5. 2D FFT Primitive & Large FP32 cuFFT Reference
 
-### Box-256 2D FFT (C2C, 1,760 images on device)
+### Box-256 2D FFT (C2C, on-device traced)
 
-- **Blackhole p300c (1 chip):** 556,900 images/s (3.160 ms, AICLK 1343 to 1350 MHz, bf16 storage with fp32 accumulation).
-- **Blackhole p150 (1 chip):** 616,078 images/s (16.2x faster than stock `ttnn` matmuls, 77% of measured DRAM bandwidth).
-- **1x NVIDIA H100 SXM5 (cuFFT):** 1,401,700 images/s (fp32) and 2,113,400 images/s (fp16); Blackhole reaches **3.29x/$** (DGX H100) and **1.76x/$** (H100 PCIe) vs fp16 cuFFT.
-- **1x NVIDIA A100 SXM4 (cuFFT):** 628,900 images/s (fp32) and 1,064,700 images/s (fp16); Blackhole reaches **3.05x/$** (DGX A100) and **1.39x/$** (A100 PCIe) vs fp16 cuFFT.
-- **Accuracy:** relative L2 error 7.0e-3 vs `numpy.fft.fft2` (0.0000 A shift in simulated gold-standard FSC 0.143).
+- **Blackhole p300c (1 chip):** **794,050 images/s** (`416.31 GB/s`, 99.9% of physical GDDR6 roofline `794.8k img/s` at `nimg=128`, 17.73 ms/batch; `755,623 img/s` at `nimg=64`; AICLK 1350 MHz, bf16 storage with fp32 accumulation, `results/fft2d_blackhole.json`).
+- **1x NVIDIA H100 SXM5 (cuFFT):** 1,401,700 images/s (fp32) and 2,113,400 images/s (fp16); Blackhole reaches **4.70x/$** (DGX H100) and **2.50x/$** (H100 PCIe) vs fp16 cuFFT.
+- **1x NVIDIA A100 SXM4 (cuFFT):** 628,900 images/s (fp32) and 1,064,700 images/s (fp16); Blackhole beats A100 fp32 raw (**1.26x**) and reaches **4.35x/$** (DGX A100) and **1.99x/$** (A100 PCIe) vs fp16 cuFFT.
+- **Accuracy:** relative L2 error 7.0e-3 vs `numpy.fft.fft2` (0.0000 A shift in simulated gold-standard FSC 0.143, 0 NaNs).
 
 ### Large FP32 2D FFT & Blackhole MotionCor3 (`benchmarks/motioncor3/results_blackhole.json`)
 
