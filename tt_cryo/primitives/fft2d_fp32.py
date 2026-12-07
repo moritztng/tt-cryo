@@ -924,7 +924,7 @@ class FFT2DFP32:
         plan = self._plan_1d(n, inverse=inverse)
         n1, n2 = plan.n1, plan.n2
         n1_pad, n2_pad = plan.n1_pad, plan.n2_pad
-        need_pad = (int(xr3.shape[1]) != n1_pad) or (int(xr3.shape[2]) != n2_pad)
+        need_pad = (not pre_transposed) and ((int(xr3.shape[1]) != n1_pad) or (int(xr3.shape[2]) != n2_pad))
         if need_pad:
             xr_w = ttnn.pad(xr3, [(0, 0), (0, n1_pad - int(xr3.shape[1])), (0, n2_pad - int(xr3.shape[2]))], 0.0)
             xi_w = (
@@ -1287,9 +1287,10 @@ class FFT2DFP32:
 
         plan_w = self._plan_1d(w, inverse=False)
         w1, w2 = plan_w.n1, plan_w.n2
-        w2_keep = min(w2, (w_half + w1 - 1) // w1) if w2 > 1 else None
+        w_pad_target = min(w, ((w_half + 31) // 32) * 32)
+        w2_keep = min(w2, (w_pad_target + w1 - 1) // w1) if w2 > 1 else None
         w_out = (w2_keep * w1) if w2_keep is not None else w
-        w_pad = min(w_out, ((w_half + 31) // 32) * 32)
+        w_pad = min(w_out, w_pad_target)
         w_out_bf16 = (self.precision == "fast") and (h * w >= 4 * 1024 * 1024)
         plan_h = self._plan_1d(h, inverse=False)
         h_tile_aligned = (plan_h.n1 % 32 == 0) and (plan_h.n2 % 32 == 0)
