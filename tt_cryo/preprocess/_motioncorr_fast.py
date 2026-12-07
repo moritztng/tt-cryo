@@ -38,7 +38,7 @@ static inline uint16_t f32_to_bf16_rne(float v) {
 }
 
 void f32_to_bf16_c(const float * __restrict__ src, uint16_t * __restrict__ dst, size_t n) {
-    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(8))
+    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(4))
     for (size_t i = 0; i < n; i++) {
         dst[i] = f32_to_bf16_rne(src[i]);
     }
@@ -75,7 +75,7 @@ void warp_frame_poly_bf16_c(
     const float c14 = (float)c1[4];
     const float c15 = (float)c1[5];
 
-    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
+    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(8))
     for (int y = 0; y < h; y++) {
         const float ny = ((float)y - half_h) * inv_half_h;
         const float ny2 = ny * ny;
@@ -144,7 +144,7 @@ void warp_frame_poly_c(
     const float c14 = (float)c1[4];
     const float c15 = (float)c1[5];
 
-    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
+    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(8))
     for (int y = 0; y < h; y++) {
         const float ny = ((float)y - half_h) * inv_half_h;
         const float ny2 = ny * ny;
