@@ -679,17 +679,13 @@ class MotionCor3Engine:
         ex_c = (np.cos(ang_x) * wx[:, None]).astype(np.float32)
         ex_s = (np.sin(ang_x) * wx[:, None]).astype(np.float32)
 
-        if self.config.align_precision == "fp32":
-            ey_c_sl, ey_s_sl = self.fft_align._make_ozaki_pair(ey_c, ey_s)
-            ex_c_sl, ex_s_sl = self.fft_align._make_ozaki_pair(ex_c, ex_s)
-            entry = (ey_c_sl, ey_s_sl, ex_c_sl, ex_s_sl)
-        else:
-            entry = (
-                self.fft._to_tt(ey_c, tile=True),
-                self.fft._to_tt(ey_s, tile=True),
-                self.fft._to_tt(ex_c, tile=True),
-                self.fft._to_tt(ex_s, tile=True),
-            )
+        ey_cs = np.concatenate([ey_c, ey_s], axis=1)
+        entry = (
+            self.fft._to_tt(ey_cs, tile=True),
+            self.fft._to_tt(ey_s, tile=True),
+            self.fft._to_tt(ex_c, tile=True),
+            self.fft._to_tt(ex_s, tile=True),
+        )
         self._corner_dft_cache[key] = entry
         return entry
 
@@ -780,63 +776,53 @@ class MotionCor3Engine:
                 ttnn.deallocate(sh_r)
                 ttnn.deallocate(sh_i)
 
-            if use_ozaki:
-                xc_r2 = ttnn.reshape(xc_r, (n_frames * k_band, 2 * k_band))
-                xc_i2 = ttnn.reshape(xc_i, (n_frames * k_band, 2 * k_band))
-                a_r, a_i = self.fft_align._mm_ozaki_pair(xc_r2, ey_c, ey_s)
-                b_r, b_i = self.fft_align._mm_ozaki_pair(xc_i2, ey_c, ey_s)
-                ttnn.deallocate(xc_r2)
-                ttnn.deallocate(xc_i2)
-                tmp_r2 = ttnn.sub(a_r, b_i)
-                tmp_i2 = ttnn.add(a_i, b_r)
-                ttnn.deallocate(a_r)
-                ttnn.deallocate(a_i)
-                ttnn.deallocate(b_r)
-                ttnn.deallocate(b_i)
+            def _mm_kchunk(a: Any, b: Any, kc: int) -> Any:
+                b_dim, m_dim, k_dim = int(a.shape[0]), int(a.shape[1]), int(a.shape[2])
+                n_dim = int(b.shape[1])
+                if not use_ozaki or k_dim <= kc:
+                    return self.fft._mm_fast(a, b)
+                acc: Any = None
+                for c0 in range(0, k_dim, kc):
+                    c1 = min(c0 + kc, k_dim)
+                    a_sub = ttnn.slice(a, [0, 0, c0], [b_dim, m_dim, c1])
+                    b_sub = ttnn.slice(b, [c0, 0], [c1, n_dim])
+                    part = self.fft._mm_fast(a_sub, b_sub)
+                    ttnn.deallocate(a_sub)
+                    ttnn.deallocate(b_sub)
+                    if acc is None:
+                        acc = part
+                    else:
+                        ttnn.add_(acc, part)
+                        ttnn.deallocate(part)
+                return acc
 
-                tmp_r3 = ttnn.reshape(tmp_r2, (n_frames, k_band, 2 * sw))
-                tmp_i3 = ttnn.reshape(tmp_i2, (n_frames, k_band, 2 * sw))
-                tmp_rt = ttnn.transpose(tmp_r3, 1, 2)
-                tmp_it = ttnn.transpose(tmp_i3, 1, 2)
-                ttnn.deallocate(tmp_r3)
-                ttnn.deallocate(tmp_i3)
-
-                tmp_rt2 = ttnn.reshape(tmp_rt, (n_frames * 2 * sw, k_band))
-                tmp_it2 = ttnn.reshape(tmp_it, (n_frames * 2 * sw, k_band))
-                c_r, c_i_unused = self.fft_align._mm_ozaki_pair(tmp_rt2, ex_c, ex_s)
-                d_r_unused, d_i = self.fft_align._mm_ozaki_pair(tmp_it2, ex_c, ex_s)
-                ttnn.deallocate(tmp_rt2)
-                ttnn.deallocate(tmp_it2)
-                ttnn.deallocate(c_i_unused)
-                ttnn.deallocate(d_r_unused)
-                surf_2d = ttnn.sub(c_r, d_i)
-                ttnn.deallocate(c_r)
-                ttnn.deallocate(d_i)
-                surf_tt = ttnn.reshape(surf_2d, (n_frames, 2 * sw, 2 * sw))
-            else:
-                a_r = self.fft._mm(xc_r, ey_c)
-                a_i = self.fft._mm(xc_r, ey_s)
-                b_r = self.fft._mm(xc_i, ey_c)
-                b_i = self.fft._mm(xc_i, ey_s)
-                ttnn.deallocate(xc_r)
-                ttnn.deallocate(xc_i)
-                tmp_r = ttnn.sub(a_r, b_i)
-                tmp_i = ttnn.add(a_i, b_r)
-                ttnn.deallocate(a_r)
-                ttnn.deallocate(a_i)
-                ttnn.deallocate(b_r)
-                ttnn.deallocate(b_i)
-                tmp_rt = ttnn.transpose(tmp_r, 1, 2)
-                tmp_it = ttnn.transpose(tmp_i, 1, 2)
-                ttnn.deallocate(tmp_r)
-                ttnn.deallocate(tmp_i)
-                c_r = self.fft._mm(tmp_rt, ex_c)
-                d_i = self.fft._mm(tmp_it, ex_s)
-                ttnn.deallocate(tmp_rt)
-                ttnn.deallocate(tmp_it)
-                surf_tt = ttnn.sub(c_r, d_i)
-                ttnn.deallocate(c_r)
-                ttnn.deallocate(d_i)
+            kc = 256
+            sw2 = 2 * sw
+            a_ri = _mm_kchunk(xc_r, ey_c, kc)
+            b_ri = _mm_kchunk(xc_i, ey_c, kc)
+            ttnn.deallocate(xc_r)
+            ttnn.deallocate(xc_i)
+            a_r = ttnn.slice(a_ri, [0, 0, 0], [n_frames, k_band, sw2])
+            a_i = ttnn.slice(a_ri, [0, 0, sw2], [n_frames, k_band, 2 * sw2])
+            ttnn.deallocate(a_ri)
+            b_r = ttnn.slice(b_ri, [0, 0, 0], [n_frames, k_band, sw2])
+            b_i = ttnn.slice(b_ri, [0, 0, sw2], [n_frames, k_band, 2 * sw2])
+            ttnn.deallocate(b_ri)
+            ttnn.sub_(a_r, b_i)
+            ttnn.add_(a_i, b_r)
+            ttnn.deallocate(b_r)
+            ttnn.deallocate(b_i)
+            tmp_rt = ttnn.transpose(a_r, 1, 2)
+            tmp_it = ttnn.transpose(a_i, 1, 2)
+            ttnn.deallocate(a_r)
+            ttnn.deallocate(a_i)
+            c_r = _mm_kchunk(tmp_rt, ex_c, kc)
+            d_i = _mm_kchunk(tmp_it, ex_s, kc)
+            ttnn.deallocate(tmp_rt)
+            ttnn.deallocate(tmp_it)
+            ttnn.sub_(c_r, d_i)
+            ttnn.deallocate(d_i)
+            surf_tt = c_r
 
             surfs = self.fft._from_tt(surf_tt)
             ttnn.deallocate(surf_tt)
@@ -889,9 +875,9 @@ class MotionCor3Engine:
                 f = frames[t]
                 u16 = f32_to_bf16_fast(f)
                 if u16 is not None:
-                    t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w1, w2)
+                    t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w)
                 else:
-                    t_bf = torch_mod.from_numpy(np.ascontiguousarray(f, dtype=np.float32)).reshape(h, w1, w2).to(torch_mod.bfloat16)
+                    t_bf = torch_mod.from_numpy(np.ascontiguousarray(f, dtype=np.float32)).reshape(h, w).to(torch_mod.bfloat16)
                 yield ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         band_r_list: list[Any] = []
@@ -905,7 +891,7 @@ class MotionCor3Engine:
                     rm_bf_dev = rm_host.to(self.device)
                 else:
                     ttnn.copy_host_to_device_tensor(rm_host, rm_bf_dev)
-                tl_bf = ttnn.tilize(rm_bf_dev)
+                tl_bf = ttnn.tilize(ttnn.reshape(rm_bf_dev, (h, w1, w2)))
                 yr, yi = self.fft.rfft2_device_4d(tl_bf, h, w)
                 ttnn.deallocate(tl_bf)
                 r2d = ttnn.reshape(yr, (w_keep, h))
@@ -993,13 +979,13 @@ class MotionCor3Engine:
             for t in range(n_frames):
                 f = frames[t]
                 if isinstance(f, np.ndarray) and f.dtype == np.uint16 and f.flags.c_contiguous:
-                    t_bf = torch_mod.from_numpy(f).view(torch_mod.bfloat16).reshape(h, w1, w2)
+                    t_bf = torch_mod.from_numpy(f).view(torch_mod.bfloat16).reshape(h, w)
                 else:
                     u16 = f32_to_bf16_fast(f)
                     if u16 is not None:
-                        t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w1, w2)
+                        t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w)
                     else:
-                        t_bf = torch_mod.from_numpy(np.ascontiguousarray(f, dtype=np.float32)).reshape(h, w1, w2).to(torch_mod.bfloat16)
+                        t_bf = torch_mod.from_numpy(np.ascontiguousarray(f, dtype=np.float32)).reshape(h, w).to(torch_mod.bfloat16)
                 yield ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         specs_r: list[Any] = []
@@ -1016,7 +1002,7 @@ class MotionCor3Engine:
                     rm_bf_dev = rm_host.to(self.device)
                 else:
                     ttnn.copy_host_to_device_tensor(rm_host, rm_bf_dev)
-                tl_bf = ttnn.tilize(rm_bf_dev)
+                tl_bf = ttnn.tilize(ttnn.reshape(rm_bf_dev, (h, w1, w2)))
                 yr, yi = self.fft.rfft2_device_4d(tl_bf, h, w)
                 ttnn.deallocate(tl_bf)
 
@@ -1153,16 +1139,28 @@ class MotionCor3Engine:
                         cy, sy = ttnn.cos(py), ttnn.sin(py)
                         ttnn.deallocate(px)
                         ttnn.deallocate(py)
-                        tr = ttnn.sub(ttnn.mul(yr, cx), ttnn.mul(yi, sx))
-                        ti = ttnn.add(ttnn.mul(yr, sx), ttnn.mul(yi, cx))
+                        tr = ttnn.mul(yr, cx)
+                        m1 = ttnn.mul(yi, sx)
+                        ttnn.sub_(tr, m1)
+                        ttnn.deallocate(m1)
+                        ti = ttnn.mul(yr, sx)
                         ttnn.deallocate(yr)
+                        m2 = ttnn.mul(yi, cx)
                         ttnn.deallocate(yi)
+                        ttnn.add_(ti, m2)
+                        ttnn.deallocate(m2)
                         ttnn.deallocate(cx)
                         ttnn.deallocate(sx)
-                        yr = ttnn.sub(ttnn.mul(tr, cy), ttnn.mul(ti, sy))
-                        yi = ttnn.add(ttnn.mul(tr, sy), ttnn.mul(ti, cy))
+                        yr = ttnn.mul(tr, cy)
+                        m3 = ttnn.mul(ti, sy)
+                        ttnn.sub_(yr, m3)
+                        ttnn.deallocate(m3)
+                        yi = ttnn.mul(tr, sy)
                         ttnn.deallocate(tr)
+                        m4 = ttnn.mul(ti, cy)
                         ttnn.deallocate(ti)
+                        ttnn.add_(yi, m4)
+                        ttnn.deallocate(m4)
                         ttnn.deallocate(cy)
                         ttnn.deallocate(sy)
 
@@ -1438,6 +1436,310 @@ class MotionCor3Engine:
             spec_tt=(spec_r, spec_i),
             use_fp32_ifft=use_fp32_ifft,
         )
+
+    def _align_patches_batched_on_device(
+        self,
+        all_patches: np.ndarray,
+        all_res_gx: np.ndarray,
+        all_res_gy: np.ndarray,
+        *,
+        bfactor: float,
+        max_iter: int,
+        tol_px: float,
+        search_window: int,
+        full_h: int,
+        full_w: int,
+        smooth: bool = False,
+        anchor_ref: int | None = 0,
+    ) -> np.ndarray:
+        """Align all ``P`` local patches ``(P, T, H, W)`` in one batched Blackhole loop."""
+        ttnn = self.fft._ttnn
+        torch_mod = self.fft._torch
+        from tt_cryo.preprocess._motioncorr_fast import f32_to_bf16_fast
+
+        n_patches, n_frames, h, w = all_patches.shape
+        fx = np.fft.rfftfreq(w).astype(np.float32)
+        fy = np.fft.fftfreq(h).astype(np.float32)
+        r2_full = (fx[None, :] * (float(w) / float(full_w))) ** 2 + (
+            fy[:, None] * (float(h) / float(full_h))
+        ) ** 2
+
+        total_frames = n_patches * n_frames
+        flat_frames = all_patches.reshape(total_frames, h, w)
+        max_chunk = max(1, (16 * 1024 * 1024) // (h * w))
+
+        sr_parts: list[Any] = []
+        si_parts: list[Any] = []
+        for i0 in range(0, total_frames, max_chunk):
+            i1 = min(i0 + max_chunk, total_frames)
+            cb = i1 - i0
+            u16 = f32_to_bf16_fast(flat_frames[i0:i1])
+            if u16 is not None:
+                t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16)
+            else:
+                t_bf = torch_mod.from_numpy(np.ascontiguousarray(flat_frames[i0:i1], dtype=np.float32)).to(torch_mod.bfloat16)
+            rm_bf = ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+            xr_tt = ttnn.tilize(rm_bf)
+            ttnn.deallocate(rm_bf)
+            yr_tt, yi_tt = self.fft.rfft2_device_batched(xr_tt, cb, h, w, keep_padded=True)
+            ttnn.deallocate(xr_tt)
+            sr_parts.append(yr_tt)
+            si_parts.append(yi_tt)
+
+        if len(sr_parts) == 1:
+            spec_r_flat, spec_i_flat = sr_parts[0], si_parts[0]
+        else:
+            spec_r_flat = ttnn.concat(sr_parts, dim=0)
+            spec_i_flat = ttnn.concat(si_parts, dim=0)
+            for t in sr_parts:
+                ttnn.deallocate(t)
+            for t in si_parts:
+                ttnn.deallocate(t)
+
+        w_half = w // 2 + 1
+        w_pad = int(spec_r_flat.shape[2])
+        fx_pad = np.zeros((w_pad,), dtype=np.float32)
+        fx_pad[:w_half] = fx
+
+        # Apply residual global pre-shifts across all P*T frames in one batched pass
+        res_gx_flat = all_res_gx.reshape(total_frames).astype(np.float32)
+        res_gy_flat = all_res_gy.reshape(total_frames).astype(np.float32)
+        px = (-2.0 * np.pi) * (res_gx_flat[:, None] * fx_pad[None, :])
+        py = (-2.0 * np.pi) * (res_gy_flat[:, None] * fy[None, :])
+        cx = self.fft._to_tt(np.cos(px)[:, None, :], tile=True)
+        sx = self.fft._to_tt(np.sin(px)[:, None, :], tile=True)
+        cy = self.fft._to_tt(np.cos(py)[:, :, None], tile=True)
+        sy = self.fft._to_tt(np.sin(py)[:, :, None], tile=True)
+        tr = ttnn.mul(spec_r_flat, cx)
+        m1 = ttnn.mul(spec_i_flat, sx)
+        ttnn.sub_(tr, m1)
+        ttnn.deallocate(m1)
+        ti = ttnn.mul(spec_r_flat, sx)
+        ttnn.deallocate(spec_r_flat)
+        m2 = ttnn.mul(spec_i_flat, cx)
+        ttnn.deallocate(spec_i_flat)
+        ttnn.add_(ti, m2)
+        ttnn.deallocate(m2)
+        ttnn.deallocate(cx)
+        ttnn.deallocate(sx)
+        spec_r_flat = ttnn.mul(tr, cy)
+        m3 = ttnn.mul(ti, sy)
+        ttnn.sub_(spec_r_flat, m3)
+        ttnn.deallocate(m3)
+        spec_i_flat = ttnn.mul(tr, sy)
+        ttnn.deallocate(tr)
+        m4 = ttnn.mul(ti, cy)
+        ttnn.deallocate(ti)
+        ttnn.add_(spec_i_flat, m4)
+        ttnn.deallocate(m4)
+        ttnn.deallocate(cy)
+        ttnn.deallocate(sy)
+
+        spec_r_bf = ttnn.typecast(spec_r_flat, ttnn.bfloat16)
+        spec_i_bf = ttnn.typecast(spec_i_flat, ttnn.bfloat16)
+        ttnn.deallocate(spec_r_flat)
+        ttnn.deallocate(spec_i_flat)
+        spec_r = ttnn.reshape(spec_r_bf, (n_patches, n_frames, h, w_pad))
+        spec_i = ttnn.reshape(spec_i_bf, (n_patches, n_frames, h, w_pad))
+
+        shifts = np.zeros((n_patches, n_frames, 2), dtype=np.float64)
+        active = np.ones((n_patches,), dtype=bool)
+        sw = min(int(search_window), h // 2, w // 2)
+        sw_c = max(16, ((sw + 15) // 16) * 16)
+        sw_c = min(sw_c, (h // 2) & ~15, (w // 2) & ~15)
+        use_direct_corner = (sw_c >= 16) and (2 * sw_c < h) and (2 * sw_c < w)
+        sw_pad = ((sw + 31) // 32) * 32
+        crop_corners = (2 * sw_pad < h) and (2 * sw_pad < w)
+
+        if use_direct_corner:
+            c_key = ("patch_corner", h, w, w_pad, sw_c)
+            c_entry = self._corner_dft_cache.get(c_key)
+            if c_entry is None:
+                x_idx = np.concatenate([np.arange(0, sw_c), np.arange(w - sw_c, w)]).astype(np.float64)
+                y_idx = np.concatenate([np.arange(0, sw_c), np.arange(h - sw_c, h)]).astype(np.float64)
+                kx = np.arange(w_half, dtype=np.float64)[:, None]
+                ky = np.arange(h, dtype=np.float64)[:, None]
+                alpha = np.full((w_half, 1), 2.0, dtype=np.float64)
+                alpha[0, 0] = 1.0
+                if w % 2 == 0:
+                    alpha[w_half - 1, 0] = 1.0
+                ang_x = (2.0 * np.pi / float(w)) * (kx * x_idx[None, :])
+                ex_cs = np.zeros((w_pad, 4 * sw_c), dtype=np.float32)
+                ex_cs[:w_half, : 2 * sw_c] = (alpha * np.cos(ang_x)).astype(np.float32)
+                ex_cs[:w_half, 2 * sw_c :] = (alpha * np.sin(ang_x)).astype(np.float32)
+                ang_y = (2.0 * np.pi / float(h)) * (ky * y_idx[None, :])
+                scale = 1.0 / float(h * w)
+                ey_c = (scale * np.cos(ang_y)).astype(np.float32)
+                ey_s = (scale * np.sin(ang_y)).astype(np.float32)
+                ex_cs_tt = self.fft._to_tt(ex_cs, tile=True, dtype=ttnn.bfloat16)
+                ey_c_tt = self.fft._to_tt(ey_c, tile=True, dtype=ttnn.bfloat16)
+                ey_s_tt = self.fft._to_tt(ey_s, tile=True, dtype=ttnn.bfloat16)
+                c_entry = (ex_cs_tt, ey_c_tt, ey_s_tt)
+                self._corner_dft_cache[c_key] = c_entry
+            ex_cs_tt, ey_c_tt, ey_s_tt = c_entry
+
+        try:
+            for it in range(max_iter):
+                if not np.any(active):
+                    break
+                cur_b = max(20.0, float(bfactor) - 2.0 * float(it))
+                lp_np = np.zeros((1, 1, h, w_pad), dtype=np.float32)
+                lp_np[0, 0, :, :w_half] = np.exp(-2.0 * cur_b * r2_full).astype(np.float32)
+                lp_np[0, 0, 0, 0] = 0.0
+                lp_tt = self.fft._to_tt(lp_np, tile=True, dtype=ttnn.bfloat16)
+
+                if it == 0:
+                    sh_r, sh_i = spec_r, spec_i
+                    owns_sh = False
+                else:
+                    sx_cur = shifts[:, :, 0].reshape(total_frames).astype(np.float32)
+                    sy_cur = shifts[:, :, 1].reshape(total_frames).astype(np.float32)
+                    px = (-2.0 * np.pi) * (sx_cur[:, None] * fx_pad[None, :])
+                    py = (-2.0 * np.pi) * (sy_cur[:, None] * fy[None, :])
+                    cx = self.fft._to_tt(np.cos(px).reshape(n_patches, n_frames, 1, w_pad), tile=True, dtype=ttnn.bfloat16)
+                    sx = self.fft._to_tt(np.sin(px).reshape(n_patches, n_frames, 1, w_pad), tile=True, dtype=ttnn.bfloat16)
+                    cy = self.fft._to_tt(np.cos(py).reshape(n_patches, n_frames, h, 1), tile=True, dtype=ttnn.bfloat16)
+                    sy = self.fft._to_tt(np.sin(py).reshape(n_patches, n_frames, h, 1), tile=True, dtype=ttnn.bfloat16)
+                    tr = ttnn.mul(spec_r, cx)
+                    m1 = ttnn.mul(spec_i, sx)
+                    ttnn.sub_(tr, m1)
+                    ttnn.deallocate(m1)
+                    ti = ttnn.mul(spec_r, sx)
+                    m2 = ttnn.mul(spec_i, cx)
+                    ttnn.add_(ti, m2)
+                    ttnn.deallocate(m2)
+                    ttnn.deallocate(cx)
+                    ttnn.deallocate(sx)
+                    sh_r = ttnn.mul(tr, cy)
+                    m3 = ttnn.mul(ti, sy)
+                    ttnn.sub_(sh_r, m3)
+                    ttnn.deallocate(m3)
+                    sh_i = ttnn.mul(tr, sy)
+                    ttnn.deallocate(tr)
+                    m4 = ttnn.mul(ti, cy)
+                    ttnn.deallocate(ti)
+                    ttnn.add_(sh_i, m4)
+                    ttnn.deallocate(m4)
+                    ttnn.deallocate(cy)
+                    ttnn.deallocate(sy)
+                    owns_sh = True
+
+                sum_r = ttnn.sum(sh_r, dim=1, keepdim=True)
+                sum_i = ttnn.sum(sh_i, dim=1, keepdim=True)
+                ref_r = ttnn.sub(sum_r, sh_r)
+                ref_i = ttnn.sub(sum_i, sh_i)
+                ttnn.deallocate(sum_r)
+                ttnn.deallocate(sum_i)
+
+                xc_r = ttnn.mul(ref_r, sh_r)
+                m1 = ttnn.mul(ref_i, sh_i)
+                ttnn.add_(xc_r, m1)
+                ttnn.deallocate(m1)
+                ttnn.mul_(xc_r, lp_tt)
+                xc_i = ttnn.mul(ref_i, sh_r)
+                m2 = ttnn.mul(ref_r, sh_i)
+                ttnn.sub_(xc_i, m2)
+                ttnn.deallocate(m2)
+                ttnn.mul_(xc_i, lp_tt)
+                ttnn.deallocate(ref_r)
+                ttnn.deallocate(ref_i)
+                ttnn.deallocate(lp_tt)
+                if owns_sh:
+                    ttnn.deallocate(sh_r)
+                    ttnn.deallocate(sh_i)
+
+                xc_r_flat = ttnn.reshape(xc_r, (total_frames, h, w_pad))
+                xc_i_flat = ttnn.reshape(xc_i, (total_frames, h, w_pad))
+                if use_direct_corner:
+                    sw2 = 2 * sw_c
+                    u_cs = self.fft._mm_fast(xc_r_flat, ex_cs_tt)
+                    v_cs = self.fft._mm_fast(xc_i_flat, ex_cs_tt)
+                    ttnn.deallocate(xc_r)
+                    ttnn.deallocate(xc_i)
+                    u_c = ttnn.slice(u_cs, [0, 0, 0], [total_frames, h, sw2])
+                    u_s = ttnn.slice(u_cs, [0, 0, sw2], [total_frames, h, 2 * sw2])
+                    ttnn.deallocate(u_cs)
+                    v_c = ttnn.slice(v_cs, [0, 0, 0], [total_frames, h, sw2])
+                    v_s = ttnn.slice(v_cs, [0, 0, sw2], [total_frames, h, 2 * sw2])
+                    ttnn.deallocate(v_cs)
+                    ttnn.sub_(u_c, v_s)
+                    ttnn.add_(u_s, v_c)
+                    ttnn.deallocate(v_c)
+                    ttnn.deallocate(v_s)
+                    a_rt = ttnn.transpose(u_c, 1, 2)
+                    a_it = ttnn.transpose(u_s, 1, 2)
+                    ttnn.deallocate(u_c)
+                    ttnn.deallocate(u_s)
+                    c_r = self.fft._mm_fast(a_rt, ey_c_tt)
+                    d_i = self.fft._mm_fast(a_it, ey_s_tt)
+                    ttnn.deallocate(a_rt)
+                    ttnn.deallocate(a_it)
+                    ttnn.sub_(c_r, d_i)
+                    ttnn.deallocate(d_i)
+                    surf_t = ttnn.transpose(c_r, 1, 2)
+                    ttnn.deallocate(c_r)
+                    surfs = self.fft._from_tt(surf_t).reshape(n_patches, n_frames, sw2, sw2)
+                    ttnn.deallocate(surf_t)
+                else:
+                    surfs_list = []
+                    for i0 in range(0, total_frames, max_chunk):
+                        i1 = min(i0 + max_chunk, total_frames)
+                        cb = i1 - i0
+                        if cb == total_frames:
+                            sub_r, sub_i = xc_r_flat, xc_i_flat
+                            owns_sub = False
+                        else:
+                            sub_r = ttnn.slice(xc_r_flat, [i0, 0, 0], [i1, h, w_pad])
+                            sub_i = ttnn.slice(xc_i_flat, [i0, 0, 0], [i1, h, w_pad])
+                            owns_sub = True
+                        yr = self.fft.irfft2_device_batched(
+                            sub_r, sub_i, cb, h, w, corner_rows=sw_pad if crop_corners else None
+                        )
+                        if owns_sub:
+                            ttnn.deallocate(sub_r)
+                            ttnn.deallocate(sub_i)
+                        if crop_corners:
+                            h_c = 2 * sw_pad
+                            left = ttnn.slice(yr, [0, 0, 0], [cb, h_c, sw_pad])
+                            right = ttnn.slice(yr, [0, 0, w - sw_pad], [cb, h_c, w])
+                            ttnn.deallocate(yr)
+                            small = ttnn.concat([left, right], dim=2)
+                            ttnn.deallocate(left)
+                            ttnn.deallocate(right)
+                            surfs_list.append(self.fft._from_tt(small))
+                            ttnn.deallocate(small)
+                        else:
+                            surfs_list.append(self.fft._from_tt(yr))
+                            ttnn.deallocate(yr)
+                    ttnn.deallocate(xc_r)
+                    ttnn.deallocate(xc_i)
+
+                    surfs = (surfs_list[0] if len(surfs_list) == 1 else np.concatenate(surfs_list, axis=0)).reshape(
+                        n_patches, n_frames, -1, 2 * sw_pad if crop_corners else w
+                    )
+                for pi in range(n_patches):
+                    if not active[pi]:
+                        continue
+                    max_delta = 0.0
+                    for t in range(n_frames):
+                        dx, dy = find_subpixel_peak(surfs[pi, t], search_window=search_window)
+                        shifts[pi, t, 0] += dx
+                        shifts[pi, t, 1] += dy
+                        step = float(np.hypot(dx, dy))
+                        if step > max_delta:
+                            max_delta = step
+                    if max_delta < tol_px:
+                        active[pi] = False
+
+            for pi in range(n_patches):
+                if smooth and n_frames >= 12:
+                    shifts[pi] = _smooth_shifts_mc3(shifts[pi])
+                if anchor_ref is not None:
+                    shifts[pi] -= shifts[pi, anchor_ref : anchor_ref + 1, :]
+            return shifts
+        finally:
+            ttnn.deallocate(spec_r)
+            ttnn.deallocate(spec_i)
 
     def _align_spectra_on_device(
         self,
@@ -1782,14 +2084,14 @@ class MotionCor3Engine:
         def _iter_bf16_frames() -> Iterable[Any]:
             for f in frames:
                 if isinstance(f, np.ndarray) and f.dtype == np.uint16 and f.flags.c_contiguous:
-                    t_bf = torch_mod.from_numpy(f).view(torch_mod.bfloat16).reshape(h, w1, w2)
+                    t_bf = torch_mod.from_numpy(f).view(torch_mod.bfloat16).reshape(h, w)
                 else:
                     u16 = f32_to_bf16_fast(f)
                     if u16 is not None:
-                        t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w1, w2)
+                        t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w)
                     else:
                         t_f32 = torch_mod.from_numpy(np.ascontiguousarray(f, dtype=np.float32))
-                        t_bf = t_f32.reshape(h, w1, w2).to(torch_mod.bfloat16)
+                        t_bf = t_f32.reshape(h, w).to(torch_mod.bfloat16)
                 yield ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         if use_bf16_h2d:
@@ -1809,7 +2111,7 @@ class MotionCor3Engine:
                         rm_bf_dev = frame.to(self.device)
                     else:
                         ttnn.copy_host_to_device_tensor(frame, rm_bf_dev)
-                    tl_bf = ttnn.tilize(rm_bf_dev)
+                    tl_bf = ttnn.tilize(ttnn.reshape(rm_bf_dev, (h, w1, w2)))
                     yr, yi = self.fft.rfft2_device_4d(tl_bf, h, w)
                     ttnn.deallocate(tl_bf)
                 elif use_4d_native:
@@ -2212,68 +2514,115 @@ class MotionCor3Engine:
                 patch_shifts = np.zeros((py, px, n_frames, 2), dtype=np.float64)
                 centers = np.zeros((py * px, 2), dtype=np.float64)
                 idx = 0
-                patch_buf = np.empty((n_frames, pxh, pxw), dtype=np.float32)
-                p_res_gx = np.empty((n_frames,), dtype=np.float32)
-                p_res_gy = np.empty((n_frames,), dtype=np.float32)
                 patch_ref = anchor_ref if anchor_ref is not None else (n_frames // 2)
-
-                for iy, y0 in enumerate(ys):
-                    for ix, x0 in enumerate(xs):
-                        centers[idx, 0] = x0 + 0.5 * patch_w
-                        centers[idx, 1] = y0 + 0.5 * patch_h
-                        idx += 1
-                        if ds_frames is not None:
-                            dy0 = int(y0 // p_bin)
-                            dx0 = int(x0 // p_bin)
-                            for t in range(n_frames):
-                                sy0 = int(np.clip(dy0 - int_gy[t], 0, ds_h - pxh))
-                                sx0 = int(np.clip(dx0 - int_gx[t], 0, ds_w - pxw))
-                                patch_buf[t] = ds_frames[t, sy0 : sy0 + pxh, sx0 : sx0 + pxw]
-                                p_res_gx[t] = float(global_shifts[t, 0] / float(p_bin) - (dx0 - sx0))
-                                p_res_gy[t] = float(global_shifts[t, 1] / float(p_bin) - (dy0 - sy0))
-                        else:
-                            for t in range(n_frames):
-                                sy0 = int(np.clip(y0 - int_gy[t], 0, h - patch_h))
-                                sx0 = int(np.clip(x0 - int_gx[t], 0, w - patch_w))
-                                crop = frames[t, sy0 : sy0 + patch_h, sx0 : sx0 + patch_w]
-                                if p_bin > 1:
-                                    patch_buf[t] = crop.reshape(pxh, p_bin, pxw, p_bin).mean(axis=(1, 3))
-                                else:
-                                    patch_buf[t] = crop
-                                p_res_gx[t] = float((global_shifts[t, 0] - (x0 - sx0)) / float(p_bin))
-                                p_res_gy[t] = float((global_shifts[t, 1] - (y0 - sy0)) / float(p_bin))
-                        if self.device is not None and pxh % 32 == 0 and pxw % 32 == 0:
-                            local_sh = self._align_frames_on_device(
-                                patch_buf,
-                                bfactor=cfg.bfactor,
-                                max_iter=max(5, cfg.max_iter - 5),
-                                tol_px=cfg.tol_px / float(p_bin),
-                                search_window=local_sw,
-                                full_h=patch_h,
-                                full_w=patch_w,
-                                smooth=cfg.smooth_trajectory,
-                                anchor_ref=patch_ref,
-                                pre_shifts=(p_res_gx, p_res_gy),
-                                use_fp32_ifft=False,
-                            )
-                        else:
-                            res_phase = (-2.0 * np.pi) * (p_res_gx[:, None, None] * pfx + p_res_gy[:, None, None] * pfy)
-                            res_ramp = (np.cos(res_phase) + 1j * np.sin(res_phase)).astype(np.complex64)
-                            patch_specs = self.fft.rfft2(patch_buf) * res_ramp
-                            local_sh = self._align_spectra_iterative(
-                                patch_specs,
-                                pxh,
-                                pxw,
-                                bfactor=cfg.bfactor,
-                                max_iter=max(5, cfg.max_iter - 5),
-                                tol_px=cfg.tol_px / float(p_bin),
-                                search_window=local_sw,
-                                full_h=patch_h,
-                                full_w=patch_w,
-                                smooth=cfg.smooth_trajectory,
-                                anchor_ref=patch_ref,
-                            )
-                        patch_shifts[iy, ix] = local_sh * float(p_bin)
+                use_batched_patches = (
+                    self.device is not None and pxh % 32 == 0 and pxw % 32 == 0 and (py * px) > 1
+                )
+                if use_batched_patches:
+                    n_p = py * px
+                    all_patches = np.empty((n_p, n_frames, pxh, pxw), dtype=np.float32)
+                    all_res_gx = np.empty((n_p, n_frames), dtype=np.float32)
+                    all_res_gy = np.empty((n_p, n_frames), dtype=np.float32)
+                    for iy, y0 in enumerate(ys):
+                        for ix, x0 in enumerate(xs):
+                            centers[idx, 0] = x0 + 0.5 * patch_w
+                            centers[idx, 1] = y0 + 0.5 * patch_h
+                            if ds_frames is not None:
+                                dy0 = int(y0 // p_bin)
+                                dx0 = int(x0 // p_bin)
+                                for t in range(n_frames):
+                                    sy0 = int(np.clip(dy0 - int_gy[t], 0, ds_h - pxh))
+                                    sx0 = int(np.clip(dx0 - int_gx[t], 0, ds_w - pxw))
+                                    all_patches[idx, t] = ds_frames[t, sy0 : sy0 + pxh, sx0 : sx0 + pxw]
+                                    all_res_gx[idx, t] = float(global_shifts[t, 0] / float(p_bin) - (dx0 - sx0))
+                                    all_res_gy[idx, t] = float(global_shifts[t, 1] / float(p_bin) - (dy0 - sy0))
+                            else:
+                                for t in range(n_frames):
+                                    sy0 = int(np.clip(y0 - int_gy[t], 0, h - patch_h))
+                                    sx0 = int(np.clip(x0 - int_gx[t], 0, w - patch_w))
+                                    crop = frames[t, sy0 : sy0 + patch_h, sx0 : sx0 + patch_w]
+                                    if p_bin > 1:
+                                        all_patches[idx, t] = crop.reshape(pxh, p_bin, pxw, p_bin).mean(axis=(1, 3))
+                                    else:
+                                        all_patches[idx, t] = crop
+                                    all_res_gx[idx, t] = float((global_shifts[t, 0] - (x0 - sx0)) / float(p_bin))
+                                    all_res_gy[idx, t] = float((global_shifts[t, 1] - (y0 - sy0)) / float(p_bin))
+                            idx += 1
+                    batched_sh = self._align_patches_batched_on_device(
+                        all_patches,
+                        all_res_gx,
+                        all_res_gy,
+                        bfactor=cfg.bfactor,
+                        max_iter=max(5, cfg.max_iter - 5),
+                        tol_px=cfg.tol_px / float(p_bin),
+                        search_window=local_sw,
+                        full_h=patch_h,
+                        full_w=patch_w,
+                        smooth=cfg.smooth_trajectory,
+                        anchor_ref=patch_ref,
+                    )
+                    patch_shifts = (batched_sh * float(p_bin)).reshape(py, px, n_frames, 2)
+                else:
+                    patch_buf = np.empty((n_frames, pxh, pxw), dtype=np.float32)
+                    p_res_gx = np.empty((n_frames,), dtype=np.float32)
+                    p_res_gy = np.empty((n_frames,), dtype=np.float32)
+                    for iy, y0 in enumerate(ys):
+                        for ix, x0 in enumerate(xs):
+                            centers[idx, 0] = x0 + 0.5 * patch_w
+                            centers[idx, 1] = y0 + 0.5 * patch_h
+                            idx += 1
+                            if ds_frames is not None:
+                                dy0 = int(y0 // p_bin)
+                                dx0 = int(x0 // p_bin)
+                                for t in range(n_frames):
+                                    sy0 = int(np.clip(dy0 - int_gy[t], 0, ds_h - pxh))
+                                    sx0 = int(np.clip(dx0 - int_gx[t], 0, ds_w - pxw))
+                                    patch_buf[t] = ds_frames[t, sy0 : sy0 + pxh, sx0 : sx0 + pxw]
+                                    p_res_gx[t] = float(global_shifts[t, 0] / float(p_bin) - (dx0 - sx0))
+                                    p_res_gy[t] = float(global_shifts[t, 1] / float(p_bin) - (dy0 - sy0))
+                            else:
+                                for t in range(n_frames):
+                                    sy0 = int(np.clip(y0 - int_gy[t], 0, h - patch_h))
+                                    sx0 = int(np.clip(x0 - int_gx[t], 0, w - patch_w))
+                                    crop = frames[t, sy0 : sy0 + patch_h, sx0 : sx0 + patch_w]
+                                    if p_bin > 1:
+                                        patch_buf[t] = crop.reshape(pxh, p_bin, pxw, p_bin).mean(axis=(1, 3))
+                                    else:
+                                        patch_buf[t] = crop
+                                    p_res_gx[t] = float((global_shifts[t, 0] - (x0 - sx0)) / float(p_bin))
+                                    p_res_gy[t] = float((global_shifts[t, 1] - (y0 - sy0)) / float(p_bin))
+                            if self.device is not None and pxh % 32 == 0 and pxw % 32 == 0:
+                                local_sh = self._align_frames_on_device(
+                                    patch_buf,
+                                    bfactor=cfg.bfactor,
+                                    max_iter=max(5, cfg.max_iter - 5),
+                                    tol_px=cfg.tol_px / float(p_bin),
+                                    search_window=local_sw,
+                                    full_h=patch_h,
+                                    full_w=patch_w,
+                                    smooth=cfg.smooth_trajectory,
+                                    anchor_ref=patch_ref,
+                                    pre_shifts=(p_res_gx, p_res_gy),
+                                    use_fp32_ifft=False,
+                                )
+                            else:
+                                res_phase = (-2.0 * np.pi) * (p_res_gx[:, None, None] * pfx + p_res_gy[:, None, None] * pfy)
+                                res_ramp = (np.cos(res_phase) + 1j * np.sin(res_phase)).astype(np.complex64)
+                                patch_specs = self.fft.rfft2(patch_buf) * res_ramp
+                                local_sh = self._align_spectra_iterative(
+                                    patch_specs,
+                                    pxh,
+                                    pxw,
+                                    bfactor=cfg.bfactor,
+                                    max_iter=max(5, cfg.max_iter - 5),
+                                    tol_px=cfg.tol_px / float(p_bin),
+                                    search_window=local_sw,
+                                    full_h=patch_h,
+                                    full_w=patch_w,
+                                    smooth=cfg.smooth_trajectory,
+                                    anchor_ref=patch_ref,
+                                )
+                            patch_shifts[iy, ix] = local_sh * float(p_bin)
 
                 # Fit robust 3D spatial-temporal polynomial (Zheng et al. 2017 Eq. 3)
                 patch_coeffs = fit_patch_polynomial_3d(
