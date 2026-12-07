@@ -663,8 +663,16 @@ def _cmd_build_relion(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _parse_chips_arg(raw: str | None, fallback_chip: int) -> list[int]:
+    if not raw:
+        return [int(fallback_chip)]
+    chips = [int(tok.strip()) for tok in str(raw).split(",") if tok.strip()]
+    return chips or [int(fallback_chip)]
+
+
 def _cmd_motioncorr(args: argparse.Namespace) -> int:
     child_stdout = _child_stdout_for_json(args.json)
+    chips = _parse_chips_arg(getattr(args, "chips", None), int(args.chip))
     payload = run_motioncorr(
         args.input,
         args.out,
@@ -676,8 +684,19 @@ def _cmd_motioncorr(args: argparse.Namespace) -> int:
         bin_factor=args.bin_factor,
         pixel_size_angstrom=args.pixel_size,
         voltage_kv=args.voltage,
-        device_id=args.chip,
+        device_id=chips[0],
+        chips=chips,
         gain_path=args.gain,
+        fmint_path=args.fmint,
+        eer_grouping=args.eer_grouping,
+        eer_sampling=args.eer_sampling,
+        eer_threads=args.eer_threads,
+        rot_gain=args.rot_gain,
+        flip_gain=args.flip_gain,
+        invert_gain=args.invert_gain,
+        defect_file=args.defect_file,
+        fm_ref=args.fm_ref,
+        align_precision=args.align_precision,
         threads=args.threads,
         ranks=args.ranks,
         dry_run=args.dry_run,
@@ -695,7 +714,9 @@ def _cmd_motioncorr(args: argparse.Namespace) -> int:
     if payload.get("command"):
         lines.append("  cmd: " + " ".join(payload["command"]))
     if payload.get("output_star"):
-        lines.append(f"  star: {payload['output_star']} ({len(payload.get('movies', []))} movies)")
+        tput = payload.get("throughput_movies_per_hr")
+        tput_str = f", {tput:.0f} mov/hr" if tput else ""
+        lines.append(f"  star: {payload['output_star']} ({len(payload.get('movies', []))} movies{tput_str})")
     if payload.get("error"):
         lines.append(f"  error: {payload['error']}")
     _emit("motioncorr", payload, args.json, lines, exit_code=exit_code, error=payload.get("error"), args=args)
@@ -1391,7 +1412,7 @@ def build_parser() -> AXArgumentParser:
     p_build.set_defaults(func=_cmd_build_relion)
 
     p_mc = sub.add_parser("motioncorr", help="Run Blackhole/CPU MotionCor3 patch-based movie motion correction.")
-    p_mc.add_argument("--i", "--movies", dest="input", required=True, help="Input movie MRC, directory of MRCs, or movies STAR file.")
+    p_mc.add_argument("--i", "--movies", dest="input", required=True, help="Input movie (.eer/.tif/.tiff/.mrc/.mrcs), directory, or movies STAR file.")
     p_mc.add_argument("--o", "--out", dest="out", required=True, help="Output directory for aligned sums and STAR metadata.")
     p_mc.add_argument("--backend", choices=["blackhole", "cpu", "relion"], default="blackhole", help="Execution backend (default: blackhole).")
     p_mc.add_argument("--patch-x", type=int, default=5, help="Local patch grid columns (default: 5; 1 for global-only).")
@@ -1401,8 +1422,19 @@ def build_parser() -> AXArgumentParser:
     p_mc.add_argument("--pixel-size", type=float, default=1.0, help="Pixel size in Angstroms (default: 1.0).")
     p_mc.add_argument("--voltage", type=float, default=300.0, help="Microscope accelerating voltage in kV (default: 300.0).")
     p_mc.add_argument("--bin-factor", type=int, default=1, help="Output Fourier binning factor (default: 1).")
-    p_mc.add_argument("--gain", default=None, help="Optional gain reference MRC file.")
+    p_mc.add_argument("--gain", default=None, help="Optional gain reference (.mrc/.gain/.tif/.dm4).")
+    p_mc.add_argument("--rot-gain", type=int, default=0, help="Gain rotation (0/90/180/270 deg or MotionCor3 0/1/2/3 CCW 90-deg steps).")
+    p_mc.add_argument("--flip-gain", type=int, choices=[0, 1, 2], default=0, help="Gain flip (0=none, 1=upside-down, 2=left-right).")
+    p_mc.add_argument("--invert-gain", action=argparse.BooleanOptionalAction, default=None, help="Invert gain reference (default: auto, True for .eer, False for .mrc/.tif).")
+    p_mc.add_argument("--defect-file", default=None, help="Optional camera defect file (MotionCor3 text or MRC/TIFF mask).")
+    p_mc.add_argument("--fmint", default=None, help="MotionCor3 FmIntFile path for EER frame fractionation and per-frame doses.")
+    p_mc.add_argument("--eer-grouping", type=int, default=None, help="Raw EER frames per fraction (used if --fmint is omitted).")
+    p_mc.add_argument("--eer-sampling", type=int, choices=[1, 2], default=1, help="EER rendering upsampling (1=4k, 2=8k; default: 1).")
+    p_mc.add_argument("--eer-threads", type=int, default=4, help="Host CPU decode threads per worker for EER decoding (default: 4).")
+    p_mc.add_argument("--fm-ref", default="0", help="Reference frame: 0 (first), middle (N//2), -1 (MotionCor3 native), or frame index.")
+    p_mc.add_argument("--align-precision", choices=["fp32", "fast"], default="fp32", help="XCF alignment precision on Blackhole (default: fp32 Ozaki).")
     p_mc.add_argument("--chip", type=int, default=0, help="Tenstorrent device index (default: 0).")
+    p_mc.add_argument("--chips", default=None, help="Comma-separated Blackhole chips for multi-chip streaming (e.g. 0,1,2,3).")
     p_mc.add_argument("--threads", type=int, default=4, help="CPU worker threads for relion backend (default: 4).")
     p_mc.add_argument("--ranks", type=int, default=1, help="MPI rank count for relion backend (default: 1).")
     p_mc.add_argument("--dry-run", action="store_true", help="Print plan without executing.")
@@ -1598,6 +1630,13 @@ def build_parser() -> AXArgumentParser:
         default="auto",
         help="Execution backend for neural stages (default: auto).",
     )
+    p_live.add_argument("--gain", default=None, help="Optional gain reference (.mrc/.gain/.tif/.dm4) for live MotionCorr.")
+    p_live.add_argument("--rot-gain", type=int, default=0, help="Gain rotation (0/90/180/270 deg or MotionCor3 0/1/2/3).")
+    p_live.add_argument("--flip-gain", type=int, choices=[0, 1, 2], default=0, help="Gain flip (0=none, 1=upside-down, 2=left-right).")
+    p_live.add_argument("--defect-file", default=None, help="Optional camera defect file for live MotionCorr.")
+    p_live.add_argument("--fmint", default=None, help="Optional MotionCor3 FmIntFile for live EER fractionation.")
+    p_live.add_argument("--eer-grouping", type=int, default=None, help="Raw EER frames per fraction (default: auto).")
+    p_live.add_argument("--eer-sampling", type=int, choices=[1, 2], default=1, help="EER rendering upsampling (1=4k, 2=8k).")
     p_live.add_argument("--max-seconds", type=float, default=None, help="Optional duration limit before clean exit.")
     p_live.add_argument("--dry-run", action="store_true", help="Print live lane plan and configuration without starting.")
     p_live.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")

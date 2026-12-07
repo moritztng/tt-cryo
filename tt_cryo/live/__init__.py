@@ -197,6 +197,13 @@ def run_live_cli(args: Any) -> int:
         poll_interval_s=float(args.poll_interval),
         stable_seconds=float(args.stable_seconds),
         backend=str(args.backend),
+        gain_path=getattr(args, "gain", None),
+        rot_gain=int(getattr(args, "rot_gain", 0) or 0),
+        flip_gain=int(getattr(args, "flip_gain", 0) or 0),
+        defect_file=getattr(args, "defect_file", None),
+        fmint_path=getattr(args, "fmint", None),
+        eer_grouping=getattr(args, "eer_grouping", None),
+        eer_sampling=int(getattr(args, "eer_sampling", 1) or 1),
         dry_run=bool(args.dry_run),
     )
     plan = build_lane_assignment(devices)

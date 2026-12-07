@@ -141,6 +141,13 @@ class LiveConfig:
     recursive_watch: bool = True
     backend: str = "auto"  # auto | ttnn | torch | cpu
     motioncorr_backend: str = "auto"  # auto | blackhole | relion | numpy
+    gain_path: str | None = None
+    rot_gain: int = 0
+    flip_gain: int = 0
+    defect_file: str | None = None
+    fmint_path: str | None = None
+    eer_grouping: int | None = None
+    eer_sampling: int = 1
     relion_bin: str | None = None
     ctffind_exe: str | None = None
     threads: int = 4

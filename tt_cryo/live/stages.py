@@ -375,25 +375,53 @@ class LiveStageExecutor:
         mc_dir.mkdir(parents=True, exist_ok=True)
         out_mrc = mc_dir / f"{stem}_aligned.mrc"
 
-        # 1. Native Blackhole MotionCor3 backend (reusing shared resident device handle)
+        # 1. Native Blackhole MotionCor3 backend (.eer/.tif/.tiff/.mrc/.mrcs, persistent device)
         if (
             self.config.motioncorr_backend in ("auto", "blackhole")
             and chip is not None
             and self._has_ttnn
-            and movie_path.suffix.lower() in (".mrc", ".mrcs")
+            and movie_path.suffix.lower() in (".eer", ".tif", ".tiff", ".mrc", ".mrcs")
             and Path(f"/dev/tenstorrent/{chip}").exists()
         ):
             try:
-                from tt_cryo.preprocess.motioncorr import MotionCor3Engine, MotionCorrConfig
+                from tt_cryo.preprocess.motioncorr import (
+                    MotionCor3Engine,
+                    MotionCorrConfig,
+                    _load_movie_for_motioncorr,
+                    _prepare_gain_ref,
+                )
 
-                arr = _load_movie_array(movie_path)
+                is_eer = movie_path.suffix.lower() == ".eer"
                 px = float(self.config.pixel_size)
+                io_cfg = MotionCorrConfig(
+                    pixel_size_angstrom=px,
+                    voltage_kv=float(self.config.voltage_kv),
+                    fmint_path=self.config.fmint_path,
+                    eer_grouping=self.config.eer_grouping,
+                    eer_sampling=self.config.eer_sampling,
+                    rot_gain=self.config.rot_gain,
+                    flip_gain=self.config.flip_gain,
+                    defect_file=self.config.defect_file,
+                    backend="blackhole",
+                    device_id=chip,
+                )
+                target_shape = (
+                    (4096 * max(1, int(io_cfg.eer_sampling)), 4096 * max(1, int(io_cfg.eer_sampling)))
+                    if is_eer
+                    else None
+                )
+                gain_ref = _prepare_gain_ref(
+                    self.config.gain_path, io_cfg, is_eer=is_eer, target_shape=target_shape
+                )
+                arr, frame_doses, _, gain_applied = _load_movie_for_motioncorr(
+                    movie_path, io_cfg, gain_ref=gain_ref if is_eer else None
+                )
                 if arr.ndim == 3 and arr.shape[0] > 1:
                     n_frames, h, w = arr.shape
                     patch_x, patch_y = (5, 5) if min(h, w) >= 1024 else (1, 1)
                     dose_per_frame = (
                         float(self.config.dose_e_per_a2) / float(n_frames)
-                        if self.config.dose_e_per_a2 and self.config.dose_e_per_a2 > 0
+                        if (frame_doses is None and self.config.dose_e_per_a2 and self.config.dose_e_per_a2 > 0)
                         else None
                     )
                     key = (chip, patch_x, patch_y)
@@ -416,7 +444,11 @@ class LiveStageExecutor:
                             eng.config.pixel_size_angstrom = px
                             eng.config.voltage_kv = float(self.config.voltage_kv)
                             eng.config.dose_per_frame = dose_per_frame
-                        mc_res = eng.correct(arr)
+                        mc_res = eng.correct(
+                            arr,
+                            gain_ref=None if gain_applied else gain_ref,
+                            frame_doses=frame_doses,
+                        )
                     aligned = (
                         mc_res.sum_dose_weighted
                         if mc_res.sum_dose_weighted is not None
