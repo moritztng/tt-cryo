@@ -1048,6 +1048,345 @@ void kernel_main() {
 """
 
 
+
+_MP3D_KERNEL_VERSION = "v2"
+
+_MP3D_TILE_READER_SRC = r"""
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    const uint32_t in_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t start_t = get_arg_val<uint32_t>(0);
+    const uint32_t num_t = get_arg_val<uint32_t>(1);
+
+    constexpr auto in_args = TensorAccessorArgs<0>();
+    const auto s_in = TensorAccessor(in_args, in_addr, 2048);
+
+    for (uint32_t i = 0; i < num_t; ++i) {
+        const uint32_t t = start_t + i;
+        const uint32_t od = t >> 5;
+        const uint32_t oh = t & 31u;
+        const uint32_t d0 = od << 1;
+        const uint32_t d1 = d0 + 1u;
+        const uint32_t h0 = oh << 1;
+        const uint32_t h1 = h0 + 1u;
+        const uint32_t b00 = (d0 << 7) + (h0 << 1);
+        const uint32_t b01 = (d0 << 7) + (h1 << 1);
+        const uint32_t b10 = (d1 << 7) + (h0 << 1);
+        const uint32_t b11 = (d1 << 7) + (h1 << 1);
+
+        for (uint32_t wh = 0; wh < 2u; ++wh) {
+            cb_reserve_back(0, 4);
+            const uint32_t l1 = get_write_ptr(0);
+            noc_async_read_tile(b00 + wh, s_in, l1);
+            noc_async_read_tile(b01 + wh, s_in, l1 + 2048u);
+            noc_async_read_tile(b10 + wh, s_in, l1 + 4096u);
+            noc_async_read_tile(b11 + wh, s_in, l1 + 6144u);
+            noc_async_read_barrier();
+            cb_push_back(0, 4);
+        }
+    }
+}
+"""
+
+_MP3D_TILE_COMPUTE_SRC = r"""
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/binary_max_min.h"
+
+void kernel_main() {
+    const uint32_t num_t = get_arg_val<uint32_t>(1);
+    const uint32_t total_halves = num_t << 1;
+
+    init_sfpu(0, 1);
+    copy_tile_init(0);
+    binary_max_tile_init();
+
+    for (uint32_t i = 0; i < total_halves; ++i) {
+        cb_wait_front(0, 4);
+        tile_regs_acquire();
+        copy_tile(0, 0, 0);
+        copy_tile(0, 1, 1);
+        binary_max_tile(0, 1, 0);
+        copy_tile(0, 2, 1);
+        binary_max_tile(0, 1, 0);
+        copy_tile(0, 3, 1);
+        binary_max_tile(0, 1, 0);
+        tile_regs_commit();
+        cb_pop_front(0, 4);
+
+        cb_reserve_back(1, 1);
+        tile_regs_wait();
+        pack_tile(0, 1);
+        tile_regs_release();
+        cb_push_back(1, 1);
+    }
+}
+"""
+
+_MP3D_TILE_WRITER_SRC = r"""
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+
+static inline uint16_t bf16_max_u16(uint16_t a, uint16_t b) {
+    uint16_t oa = (a & 0x8000u) ? static_cast<uint16_t>(~a) : static_cast<uint16_t>(a | 0x8000u);
+    uint16_t ob = (b & 0x8000u) ? static_cast<uint16_t>(~b) : static_cast<uint16_t>(b | 0x8000u);
+    return (oa >= ob) ? a : b;
+}
+
+static inline void reduce_face_pairs(uint16_t* __restrict dst, const uint16_t* __restrict src) {
+    for (uint32_t r = 0; r < 8u; ++r) {
+        const uint16_t* s0 = src + (r << 5);
+        const uint16_t* s1 = s0 + 16u;
+        uint16_t* d = dst + (r << 4);
+        #pragma GCC unroll 16
+        for (uint32_t c = 0; c < 16u; ++c) {
+            d[c] = bf16_max_u16(s0[c], s1[c]);
+        }
+    }
+}
+
+void kernel_main() {
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t start_t = get_arg_val<uint32_t>(0);
+    const uint32_t num_t = get_arg_val<uint32_t>(1);
+
+    constexpr auto out_args = TensorAccessorArgs<0>();
+    const auto s_out = TensorAccessor(out_args, out_addr, 2048);
+
+    const uint32_t out_base = get_write_ptr(2);
+    for (uint32_t i = 0; i < num_t; ++i) {
+        cb_wait_front(1, 2);
+        if (i >= 2u) {
+            noc_async_writes_flushed();
+        }
+        const uint32_t out_l1 = out_base + ((i & 1u) << 11);
+        const uint16_t* m0 = reinterpret_cast<const uint16_t*>(get_read_ptr(1));
+        const uint16_t* m1 = m0 + 1024u;
+        uint16_t* dst = reinterpret_cast<uint16_t*>(out_l1);
+
+        reduce_face_pairs(dst, m0);
+        reduce_face_pairs(dst + 128u, m0 + 512u);
+        reduce_face_pairs(dst + 256u, m0 + 256u);
+        reduce_face_pairs(dst + 384u, m0 + 768u);
+        reduce_face_pairs(dst + 512u, m1);
+        reduce_face_pairs(dst + 640u, m1 + 512u);
+        reduce_face_pairs(dst + 768u, m1 + 256u);
+        reduce_face_pairs(dst + 896u, m1 + 768u);
+
+        cb_pop_front(1, 2);
+        noc_async_write_tile(start_t + i, s_out, out_l1);
+    }
+    noc_async_write_barrier();
+}
+"""
+
+
+
+_UP_ADD_KERNEL_VERSION = "v1"
+
+_UP_ADD_READER_SRC = r"""
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+
+static constexpr uint8_t IDX0[64] = {0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30, 30, 31};
+static constexpr uint8_t IDX1[64] = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30, 30, 31, 31, 31};
+
+void kernel_main() {
+    const uint32_t u_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t in_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t skip_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t start_p = get_arg_val<uint32_t>(0);
+    const uint32_t num_p = get_arg_val<uint32_t>(1);
+
+    constexpr auto u_args = TensorAccessorArgs<0>();
+    constexpr auto in_args = TensorAccessorArgs<u_args.next_compile_time_args_offset()>();
+    constexpr auto skip_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
+    const auto s_u = TensorAccessor(u_args, u_addr, 2048);
+    const auto s_in = TensorAccessor(in_args, in_addr, 2048);
+    const auto s_skip = TensorAccessor(skip_args, skip_addr, 2048);
+
+    // Preload 2 tiles of U (64x32) once into cb 0
+    cb_reserve_back(0, 2);
+    const uint32_t u_l1 = get_write_ptr(0);
+    noc_async_read_tile(0, s_u, u_l1);
+    noc_async_read_tile(1, s_u, u_l1 + 2048u);
+    noc_async_read_barrier();
+    cb_push_back(0, 2);
+
+    for (uint32_t i = 0; i < num_p; ++i) {
+        const uint32_t p = start_p + i;
+        const uint32_t od = p >> 6;
+        const uint32_t oh = p & 63u;
+        const uint32_t id0 = IDX0[od];
+        const uint32_t id1 = IDX1[od];
+        const uint32_t ih0 = IDX0[oh];
+        const uint32_t ih1 = IDX1[oh];
+
+        cb_reserve_back(1, 4);
+        cb_reserve_back(2, 2);
+        const uint32_t in_l1 = get_write_ptr(1);
+        const uint32_t sk_l1 = get_write_ptr(2);
+        noc_async_read_tile((id0 << 5) + ih0, s_in, in_l1);
+        noc_async_read_tile((id0 << 5) + ih1, s_in, in_l1 + 2048u);
+        noc_async_read_tile((id1 << 5) + ih0, s_in, in_l1 + 4096u);
+        noc_async_read_tile((id1 << 5) + ih1, s_in, in_l1 + 6144u);
+        noc_async_read_tile((p << 1), s_skip, sk_l1);
+        noc_async_read_tile((p << 1) + 1u, s_skip, sk_l1 + 2048u);
+        noc_async_read_barrier();
+        cb_push_back(1, 4);
+        cb_push_back(2, 2);
+    }
+}
+"""
+
+_UP_ADD_COMPUTE_SRC = r"""
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/matmul.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+
+static constexpr uint32_t W0_BITS[64] = {0x3f800000u, 0x3f020821u, 0x3c820821u, 0x3f061862u, 0x3d020821u, 0x3f0a28a3u, 0x3d430c31u, 0x3f0e38e4u, 0x3d820821u, 0x3f124925u, 0x3da28a29u, 0x3f165966u, 0x3dc30c31u, 0x3f1a69a7u, 0x3de38e39u, 0x3f1e79e8u, 0x3e020821u, 0x3f228a29u, 0x3e124925u, 0x3f269a6au, 0x3e228a29u, 0x3f2aaaabu, 0x3e32cb2du, 0x3f2ebaecu, 0x3e430c31u, 0x3f32cb2du, 0x3e534d35u, 0x3f36db6eu, 0x3e638e39u, 0x3f3aebafu, 0x3e73cf3du, 0x3f3efbf0u, 0x3e820821u, 0x3f430c31u, 0x3e8a28a3u, 0x3f471c72u, 0x3e924925u, 0x3f4b2cb3u, 0x3e9a69a7u, 0x3f4f3cf4u, 0x3ea28a29u, 0x3f534d35u, 0x3eaaaaabu, 0x3f575d76u, 0x3eb2cb2du, 0x3f5b6db7u, 0x3ebaebafu, 0x3f5f7df8u, 0x3ec30c31u, 0x3f638e39u, 0x3ecb2cb3u, 0x3f679e7au, 0x3ed34d35u, 0x3f6baebbu, 0x3edb6db7u, 0x3f6fbefcu, 0x3ee38e39u, 0x3f73cf3du, 0x3eebaebbu, 0x3f77df7eu, 0x3ef3cf3du, 0x3f7befbfu, 0x3efbefbfu, 0x3f800000u};
+static constexpr uint32_t W1_BITS[64] = {0x00000000u, 0x3efbefbfu, 0x3f7befbfu, 0x3ef3cf3du, 0x3f77df7eu, 0x3eebaebbu, 0x3f73cf3du, 0x3ee38e39u, 0x3f6fbefcu, 0x3edb6db7u, 0x3f6baebbu, 0x3ed34d35u, 0x3f679e7au, 0x3ecb2cb3u, 0x3f638e39u, 0x3ec30c31u, 0x3f5f7df8u, 0x3ebaebafu, 0x3f5b6db7u, 0x3eb2cb2du, 0x3f575d76u, 0x3eaaaaabu, 0x3f534d35u, 0x3ea28a29u, 0x3f4f3cf4u, 0x3e9a69a7u, 0x3f4b2cb3u, 0x3e924925u, 0x3f471c72u, 0x3e8a28a3u, 0x3f430c31u, 0x3e820821u, 0x3f3efbf0u, 0x3e73cf3du, 0x3f3aebafu, 0x3e638e39u, 0x3f36db6eu, 0x3e534d35u, 0x3f32cb2du, 0x3e430c31u, 0x3f2ebaecu, 0x3e32cb2du, 0x3f2aaaabu, 0x3e228a29u, 0x3f269a6au, 0x3e124925u, 0x3f228a29u, 0x3e020821u, 0x3f1e79e8u, 0x3de38e39u, 0x3f1a69a7u, 0x3dc30c31u, 0x3f165966u, 0x3da28a29u, 0x3f124925u, 0x3d820821u, 0x3f0e38e4u, 0x3d430c31u, 0x3f0a28a3u, 0x3d020821u, 0x3f061862u, 0x3c820821u, 0x3f020821u, 0x00000000u};
+
+void kernel_main() {
+    const uint32_t start_p = get_arg_val<uint32_t>(0);
+    const uint32_t num_p = get_arg_val<uint32_t>(1);
+
+    mm_init(0, 3, 16);
+    cb_wait_front(0, 2);
+
+    for (uint32_t i = 0; i < num_p; ++i) {
+        const uint32_t p = start_p + i;
+        const uint32_t od = p >> 6;
+        const uint32_t oh = p & 63u;
+        const uint32_t wh0 = W0_BITS[oh];
+        const uint32_t wh1 = W1_BITS[oh];
+        const uint32_t wd0 = W0_BITS[od];
+        const uint32_t wd1 = W1_BITS[od];
+
+        // Phase 1: Bilinear (D, H) -> cb 3
+        cb_wait_front(1, 4);
+        copy_tile_to_dst_init_short(1);
+        binop_with_scalar_tile_init();
+        add_binary_tile_init();
+        tile_regs_acquire();
+        copy_tile(1, 0, 0);
+        mul_unary_tile(0, wh0);
+        copy_tile(1, 1, 1);
+        mul_unary_tile(1, wh1);
+        add_binary_tile(0, 1, 0);
+        mul_unary_tile(0, wd0);
+
+        copy_tile(1, 2, 1);
+        mul_unary_tile(1, wh0);
+        copy_tile(1, 3, 2);
+        mul_unary_tile(2, wh1);
+        add_binary_tile(1, 2, 1);
+        mul_unary_tile(1, wd1);
+
+        add_binary_tile(0, 1, 0);
+        tile_regs_commit();
+        cb_pop_front(1, 4);
+
+        cb_reserve_back(3, 1);
+        tile_regs_wait();
+        pack_tile(0, 3);
+        tile_regs_release();
+        cb_push_back(3, 1);
+
+        // Phase 2: U0 @ m + skip0, U1 @ m + skip1 -> cb 16
+        cb_wait_front(3, 1);
+        cb_wait_front(2, 2);
+        mm_init_short(0, 3);
+        tile_regs_acquire();
+        matmul_tiles(0, 3, 0, 0, 0);
+        matmul_tiles(0, 3, 1, 0, 1);
+        copy_tile_to_dst_init_short(2);
+        add_binary_tile_init();
+        copy_tile(2, 0, 2);
+        copy_tile(2, 1, 3);
+        add_binary_tile(0, 2, 0);
+        add_binary_tile(1, 3, 1);
+        tile_regs_commit();
+        cb_pop_front(3, 1);
+        cb_pop_front(2, 2);
+
+        cb_reserve_back(16, 2);
+        tile_regs_wait();
+        pack_tile(0, 16);
+        pack_tile(1, 16);
+        tile_regs_release();
+        cb_push_back(16, 2);
+    }
+    cb_pop_front(0, 2);
+}
+"""
+
+_UP_ADD_WRITER_SRC = r"""
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t start_p = get_arg_val<uint32_t>(0);
+    const uint32_t num_p = get_arg_val<uint32_t>(1);
+
+    constexpr auto out_args = TensorAccessorArgs<0>();
+    const auto s_out = TensorAccessor(out_args, out_addr, 2048);
+
+    for (uint32_t i = 0; i < num_p; ++i) {
+        const uint32_t p = start_p + i;
+        cb_wait_front(16, 2);
+        const uint32_t l1 = get_read_ptr(16);
+        noc_async_write_tile((p << 1), s_out, l1);
+        noc_async_write_tile((p << 1) + 1u, s_out, l1 + 2048u);
+        noc_async_writes_flushed();
+        cb_pop_front(16, 2);
+    }
+    noc_async_write_barrier();
+}
+"""
+
+
+def _ensure_up_add_kernels() -> tuple[str, str, str]:
+    base = Path.home() / ".cache" / "tt-cryo" / "kernels"
+    kdir = base / f"blush_up_add_{_UP_ADD_KERNEL_VERSION}"
+    kdir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name, body in zip(
+        ("reader.cpp", "compute.cpp", "writer.cpp"),
+        (_UP_ADD_READER_SRC, _UP_ADD_COMPUTE_SRC, _UP_ADD_WRITER_SRC),
+    ):
+        fp = kdir / name
+        if not fp.exists() or fp.read_text() != body:
+            fp.write_text(body)
+        paths.append(str(fp))
+    return paths[0], paths[1], paths[2]
+
+
+def _ensure_mp3d_tile_kernels() -> tuple[str, str, str]:
+    base = Path.home() / ".cache" / "tt-cryo" / "kernels"
+    kdir = base / f"blush_mp3d_tile_{_MP3D_KERNEL_VERSION}"
+    kdir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name, body in zip(
+        ("reader.cpp", "compute.cpp", "writer.cpp"),
+        (_MP3D_TILE_READER_SRC, _MP3D_TILE_COMPUTE_SRC, _MP3D_TILE_WRITER_SRC),
+    ):
+        fp = kdir / name
+        if not fp.exists() or fp.read_text() != body:
+            fp.write_text(body)
+        paths.append(str(fp))
+    return paths[0], paths[1], paths[2]
+
+
 def _ensure_s64_fused_kernels() -> tuple[tuple[str, str, str], tuple[str, str, str], tuple[str, str, str]]:
     base = Path.home() / ".cache" / "tt-cryo" / "kernels"
     out = []
@@ -1160,6 +1499,27 @@ class BlushUNetTTNN:
         self._out_hosts: dict[int, tuple[torch.Tensor, Any]] = {}
         self._dsa_paths = _ensure_dsa_kernels()
         self._dsa_stats_paths, self._stats_fin_paths, self._aff_silu_paths = _ensure_s64_fused_kernels()
+        self._mp3d_tile_paths = _ensure_mp3d_tile_kernels()
+        self._up_add_paths = _ensure_up_add_kernels()
+        u_mat = torch.zeros((64, 32), dtype=torch.float32)
+        for _o in range(64):
+            if _o == 0:
+                u_mat[0, 0] = 1.0
+            elif _o == 63:
+                u_mat[63, 31] = 1.0
+            else:
+                _num = _o * 31
+                _i0 = _num // 63
+                _a = (_num % 63) / 63.0
+                u_mat[_o, _i0] = 1.0 - _a
+                u_mat[_o, _i0 + 1] = _a
+        self._up_w_mat_32_64 = ttnn.from_torch(
+            u_mat.reshape(1, 1, 64, 32).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
         self._c0_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
         self._f32_norm_cache: dict[int, tuple[Any, Any]] = {}
         try:
@@ -1744,6 +2104,131 @@ class BlushUNetTTNN:
         )
         prog = ttnn.ProgramDescriptor(kernels=[k_r, k_c, k_w], semaphores=[], cbs=cbs)
         ttnn.generic_op([y_tile, scale_t, bias_t, out], prog)
+        return out
+
+    def _max_pool3d_2_tile_fused(self, x_tile: Any, dram_tile: bool = False) -> Any:
+        """Single-pass exact TILE-to-TILE MaxPool3d(2) for (1, 1, 64^3, 32) -> (1, 1, 32^3, 32)."""
+        ttnn = self.ttnn
+        from tt_cryo.primitives import core_split
+
+        total_out_tiles = 1024  # 32 * 32
+        mem_cfg = ttnn.DRAM_MEMORY_CONFIG if dram_tile else ttnn.L1_MEMORY_CONFIG
+        out = ttnn.allocate_tensor_on_device(
+            (1, 1, 32 * 32 * 32, 32), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, mem_cfg
+        )
+        _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(self.grid, total_out_tiles, 0)
+
+        def _cb(idx: int, depth: int) -> Any:
+            fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)
+            return ttnn.CBDescriptor(total_size=depth * 2048, core_ranges=grid, format_descriptors=[fmt])
+
+        cbs = [_cb(0, 8), _cb(1, 4), _cb(2, 2)]
+        rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        first = 0
+        for group, per in ((cg1, w1), (cg2, w2)):
+            for cr in group.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        rt_r[cx][cy] = [first, per]
+                        rt_c[cx][cy] = [first, per]
+                        rt_w[cx][cy] = [first, per]
+                        first += per
+
+        r_path, c_path, w_path = self._mp3d_tile_paths
+        k_r = ttnn.KernelDescriptor(
+            kernel_source=r_path,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ttnn.TensorAccessorArgs(x_tile).get_compile_time_args(),
+            common_runtime_args=[x_tile.buffer_address()],
+            runtime_args=rt_r,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        k_c = ttnn.KernelDescriptor(
+            kernel_source=c_path,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=[],
+            common_runtime_args=[],
+            runtime_args=rt_c,
+            config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2),
+        )
+        k_w = ttnn.KernelDescriptor(
+            kernel_source=w_path,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+            common_runtime_args=[out.buffer_address()],
+            runtime_args=rt_w,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        prog = ttnn.ProgramDescriptor(kernels=[k_r, k_c, k_w], semaphores=[], cbs=cbs)
+        ttnn.generic_op([x_tile, out], prog)
+        return out
+
+    def _upsample_add_s64_fused(self, h32_tile: Any, skip0_tile: Any) -> Any:
+        """Single-pass fused trilinear 32->64 upsample (align_corners=True) + add(skip0) in TILE_LAYOUT."""
+        ttnn = self.ttnn
+        from tt_cryo.primitives import core_split
+
+        total_pairs = 64 * 64  # 4096 (od, oh) pairs -> 8192 output tiles
+        out = ttnn.allocate_tensor_on_device(
+            (1, 1, 64 * 64 * 64, 32), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.L1_MEMORY_CONFIG
+        )
+        _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(self.grid, total_pairs, 0)
+
+        def _cb(idx: int, depth: int) -> Any:
+            fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)
+            return ttnn.CBDescriptor(total_size=depth * 2048, core_ranges=grid, format_descriptors=[fmt])
+
+        cbs = [_cb(0, 2), _cb(1, 8), _cb(2, 4), _cb(3, 2), _cb(16, 4)]
+        rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        first = 0
+        for group, per in ((cg1, w1), (cg2, w2)):
+            for cr in group.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        rt_r[cx][cy] = [first, per]
+                        rt_c[cx][cy] = [first, per]
+                        rt_w[cx][cy] = [first, per]
+                        first += per
+
+        r_path, c_path, w_path = self._up_add_paths
+        u_t = self._up_w_mat_32_64
+        ct_r = (
+            list(ttnn.TensorAccessorArgs(u_t).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(h32_tile).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(skip0_tile).get_compile_time_args())
+        )
+        k_r = ttnn.KernelDescriptor(
+            kernel_source=r_path,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ct_r,
+            common_runtime_args=[u_t.buffer_address(), h32_tile.buffer_address(), skip0_tile.buffer_address()],
+            runtime_args=rt_r,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        k_c = ttnn.KernelDescriptor(
+            kernel_source=c_path,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=[],
+            common_runtime_args=[],
+            runtime_args=rt_c,
+            config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2),
+        )
+        k_w = ttnn.KernelDescriptor(
+            kernel_source=w_path,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+            common_runtime_args=[out.buffer_address()],
+            runtime_args=rt_w,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        prog = ttnn.ProgramDescriptor(kernels=[k_r, k_c, k_w], semaphores=[], cbs=cbs)
+        ttnn.generic_op([u_t, h32_tile, skip0_tile, out], prog)
         return out
 
     def _conv3d_via_2d(self, x: Any, layer: _TTConvNormAct, b: int, dealloc_in: bool = False) -> Any:
@@ -2426,6 +2911,12 @@ class BlushUNetTTNN:
             ttnn.deallocate(x_t)
             x_tt = ttnn.reshape(x_rm, (sub_b, s, s, s, CHANNEL_ALIGN))
             in_dealloc = True
+        if self._use_add_skip_merge and s == 64 and sub_b == 1 and align_channels(self.width) == 32:
+            h_tile = self._run_double_conv(x_tt, self.inc, sub_b, dealloc_in=in_dealloc, return_tile=True)
+            skip0 = ttnn.to_memory_config(h_tile, dram)
+            pooled = self._max_pool3d_2_tile_fused(h_tile, dram_tile=pool_dram_tile)
+            ttnn.deallocate(h_tile)
+            return pooled, skip0
         if self._use_add_skip_merge:
             h, skip0 = self._run_double_conv(x_tt, self.inc, sub_b, dealloc_in=in_dealloc, return_both=True)
         else:
@@ -2443,11 +2934,17 @@ class BlushUNetTTNN:
         cur_s = s // 2
         cur_ch = self.up[self.depth - 2][1].out_ch if self.depth >= 2 else self.down[0][1].out_ch
         if self._use_add_skip_merge:
-            up_tile = self._trilinear_upsample_2(h_chunk, sub_b, cur_s, align_channels(cur_ch), return_tile=True)
-            if dealloc_h:
-                ttnn.deallocate(h_chunk)
-            ttnn.add_(up_tile, skip0)
-            ttnn.deallocate(skip0)
+            if s == 64 and cur_s == 32 and sub_b == 1 and align_channels(cur_ch) == 32:
+                up_tile = self._upsample_add_s64_fused(h_chunk, skip0)
+                if dealloc_h:
+                    ttnn.deallocate(h_chunk)
+                ttnn.deallocate(skip0)
+            else:
+                up_tile = self._trilinear_upsample_2(h_chunk, sub_b, cur_s, align_channels(cur_ch), return_tile=True)
+                if dealloc_h:
+                    ttnn.deallocate(h_chunk)
+                ttnn.add_(up_tile, skip0)
+                ttnn.deallocate(skip0)
             if self.up[self.depth - 1][0].conv2d_w is not None:
                 cat = up_tile
             else:
