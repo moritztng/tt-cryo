@@ -283,6 +283,216 @@ def _conv3d_block_dims(c_in_pad: int, c_out_pad: int, d: int, h: int, w: int) ->
     return min(d, 4), min(h, 4), min(w, 4), c_in_blk, c_out_blk
 
 
+
+_DSA_KERNEL_VERSION = "v1"
+
+_DSA_READER_SRC = r"""
+#include "api/dataflow/dataflow_api.h"
+void kernel_main() {
+    constexpr auto in_args = TensorAccessorArgs<0>();
+    const uint32_t in_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t S = get_common_arg_val<uint32_t>(1);
+    const uint32_t TR = get_common_arg_val<uint32_t>(2);
+    const uint32_t CT = get_common_arg_val<uint32_t>(3);
+    const uint32_t first_tile = get_arg_val<uint32_t>(0);
+    const uint32_t num_tiles = get_arg_val<uint32_t>(1);
+
+    constexpr uint32_t cb_mid = 0, cb_m1 = 1, cb_p1 = 2, cb_zero = 3;
+    const uint32_t page_bytes = get_tile_size(cb_mid);
+    const auto s_in = TensorAccessor(in_args, in_addr, page_bytes);
+    const uint32_t row_tiles_in = 3 * CT;
+
+    cb_reserve_back(cb_zero, 1);
+    volatile tt_l1_ptr uint32_t* zp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_zero));
+    for (uint32_t i = 0; i < (page_bytes >> 2); ++i) zp[i] = 0;
+    cb_push_back(cb_zero, 1);
+
+    uint32_t row = first_tile / CT;
+    uint32_t ct = first_tile - row * CT;
+    uint32_t slice_idx = row / TR;
+    uint32_t tr = row - slice_idx * TR;
+    uint32_t d = slice_idx % S;
+
+    uint32_t rem = num_tiles;
+    while (rem > 0) {
+        const uint32_t blk = rem < 4 ? rem : 4;
+        cb_reserve_back(cb_mid, blk);
+        cb_reserve_back(cb_m1, blk);
+        cb_reserve_back(cb_p1, blk);
+        uint32_t w_mid = get_write_ptr(cb_mid);
+        uint32_t w_m1 = get_write_ptr(cb_m1);
+        uint32_t w_p1 = get_write_ptr(cb_p1);
+        for (uint32_t i = 0; i < blk; ++i) {
+            const uint32_t r_in = row * row_tiles_in;
+            noc_async_read_tile(r_in + CT + ct, s_in, w_mid);
+            if (d > 0) {
+                noc_async_read_tile((row - TR) * row_tiles_in + ct, s_in, w_m1);
+            }
+            if (d + 1 < S) {
+                noc_async_read_tile((row + TR) * row_tiles_in + 2 * CT + ct, s_in, w_p1);
+            }
+            w_mid += page_bytes;
+            w_m1 += page_bytes;
+            w_p1 += page_bytes;
+            if (++ct == CT) {
+                ct = 0;
+                ++row;
+                if (++tr == TR) {
+                    tr = 0;
+                    if (++d == S) d = 0;
+                }
+            }
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_mid, blk);
+        cb_push_back(cb_m1, blk);
+        cb_push_back(cb_p1, blk);
+        rem -= blk;
+    }
+}
+"""
+
+_DSA_COMPUTE_SRC = r"""
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary.h"
+
+void kernel_main() {
+    const uint32_t S = get_common_arg_val<uint32_t>(0);
+    const uint32_t TR = get_common_arg_val<uint32_t>(1);
+    const uint32_t CT = get_common_arg_val<uint32_t>(2);
+    const uint32_t first_tile = get_arg_val<uint32_t>(0);
+    const uint32_t num_tiles = get_arg_val<uint32_t>(1);
+
+    constexpr uint32_t cb_mid = 0, cb_m1 = 1, cb_p1 = 2, cb_zero = 3, cb_out = 16;
+    binary_op_init_common(cb_mid, cb_m1, cb_out);
+    cb_wait_front(cb_zero, 1);
+
+    uint32_t row = first_tile / CT;
+    uint32_t ct = first_tile - row * CT;
+    uint32_t slice_idx = row / TR;
+    uint32_t tr = row - slice_idx * TR;
+    uint32_t d = slice_idx % S;
+
+    uint32_t rem = num_tiles;
+    while (rem > 0) {
+        const uint32_t blk = rem < 4 ? rem : 4;
+        const bool all_interior = (d > 0) && (d + 1 < S) && (tr * CT + ct + blk <= TR * CT);
+        cb_wait_front(cb_mid, blk);
+        cb_wait_front(cb_m1, blk);
+        cb_wait_front(cb_p1, blk);
+        cb_reserve_back(cb_out, blk);
+        tile_regs_acquire();
+        if (all_interior) {
+            add_tiles_init(cb_mid, cb_m1, false);
+            for (uint32_t i = 0; i < blk; ++i) {
+                add_tiles(cb_mid, cb_m1, i, i, i);
+            }
+            add_tiles_init(cb_p1, cb_zero, true);
+            for (uint32_t i = 0; i < blk; ++i) {
+                add_tiles(cb_p1, cb_zero, i, 0, i);
+            }
+            for (uint32_t i = 0; i < blk; ++i) {
+                if (++ct == CT) {
+                    ct = 0;
+                    if (++tr == TR) {
+                        tr = 0;
+                        if (++d == S) d = 0;
+                    }
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < blk; ++i) {
+                const bool has_m1 = (d > 0);
+                const bool has_p1 = (d + 1 < S);
+                if (has_m1 && has_p1) {
+                    add_tiles_init(cb_mid, cb_m1, false);
+                    add_tiles(cb_mid, cb_m1, i, i, i);
+                    add_tiles_init(cb_p1, cb_zero, true);
+                    add_tiles(cb_p1, cb_zero, i, 0, i);
+                } else if (has_m1) {
+                    add_tiles_init(cb_mid, cb_m1, false);
+                    add_tiles(cb_mid, cb_m1, i, i, i);
+                } else if (has_p1) {
+                    add_tiles_init(cb_mid, cb_p1, false);
+                    add_tiles(cb_mid, cb_p1, i, i, i);
+                } else {
+                    add_tiles_init(cb_mid, cb_zero, false);
+                    add_tiles(cb_mid, cb_zero, i, 0, i);
+                }
+                if (++ct == CT) {
+                    ct = 0;
+                    if (++tr == TR) {
+                        tr = 0;
+                        if (++d == S) d = 0;
+                    }
+                }
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < blk; ++i) {
+            pack_tile(i, cb_out);
+        }
+        tile_regs_release();
+        cb_pop_front(cb_mid, blk);
+        cb_pop_front(cb_m1, blk);
+        cb_pop_front(cb_p1, blk);
+        cb_push_back(cb_out, blk);
+        rem -= blk;
+    }
+    cb_pop_front(cb_zero, 1);
+}
+"""
+
+_DSA_WRITER_SRC = r"""
+#include "api/dataflow/dataflow_api.h"
+void kernel_main() {
+    constexpr auto out_args = TensorAccessorArgs<0>();
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t first_tile = get_arg_val<uint32_t>(0);
+    const uint32_t num_tiles = get_arg_val<uint32_t>(1);
+
+    constexpr uint32_t cb_out = 16;
+    const uint32_t page_bytes = get_tile_size(cb_out);
+    const auto s_out = TensorAccessor(out_args, out_addr, page_bytes);
+
+    uint32_t idx = first_tile;
+    uint32_t rem = num_tiles;
+    while (rem > 0) {
+        const uint32_t blk = rem < 4 ? rem : 4;
+        cb_wait_front(cb_out, blk);
+        uint32_t r_ptr = get_read_ptr(cb_out);
+        for (uint32_t i = 0; i < blk; ++i) {
+            noc_async_write_tile(idx + i, s_out, r_ptr);
+            r_ptr += page_bytes;
+        }
+        noc_async_write_barrier();
+        cb_pop_front(cb_out, blk);
+        idx += blk;
+        rem -= blk;
+    }
+}
+"""
+
+
+def _ensure_dsa_kernels() -> tuple[str, str, str]:
+    kdir = Path.home() / ".cache" / "tt-cryo" / "kernels" / f"blush_dsa_{_DSA_KERNEL_VERSION}"
+    kdir.mkdir(parents=True, exist_ok=True)
+    paths: list[str] = []
+    for name, body in (
+        ("reader.cpp", _DSA_READER_SRC),
+        ("compute.cpp", _DSA_COMPUTE_SRC),
+        ("writer.cpp", _DSA_WRITER_SRC),
+    ):
+        fp = kdir / name
+        if not fp.exists() or fp.read_text() != body:
+            fp.write_text(body)
+        paths.append(str(fp))
+    return paths[0], paths[1], paths[2]
+
+
 @dataclass
 class _TTConvNormAct:
     in_ch: int
@@ -301,6 +511,7 @@ class _TTConvNormAct:
     beta: Any
     beta_b2: Any = None
     beta_b4: Any = None
+    beta_b8: Any = None
     conv2d_w: Any = None
     conv2d_b: Any = None
     conv2d_cfg: Any = None
@@ -371,6 +582,8 @@ class BlushUNetTTNN:
         )
         self._traces: dict[int, tuple[Any, Any, Any]] = {}
         self._trace_failed: set[int] = set()
+        self._out_hosts: dict[int, tuple[torch.Tensor, Any]] = {}
+        self._dsa_paths = _ensure_dsa_kernels()
         try:
             device.enable_program_cache()
         except Exception:
@@ -520,7 +733,13 @@ class BlushUNetTTNN:
             layout=ttnn.TILE_LAYOUT,
             device=self.device,
         )
-        self._allocations.extend([w_tt, b_tt, g_tt, beta_tt, beta_b2_tt, beta_b4_tt])
+        beta_b8_tt = ttnn.from_torch(
+            beta.reshape(1, 1, 1, out_pad).repeat(8, 1, 1, 1).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        self._allocations.extend([w_tt, b_tt, g_tt, beta_tt, beta_b2_tt, beta_b4_tt, beta_b8_tt])
 
         # Prepare HEIGHT_SHARDED bfloat8_b conv2d(Cin -> 3*Cout) for s in (64, 32, 16)
         c2_w = c2_b = c2_cfg = c2_ckc = None
@@ -535,7 +754,7 @@ class BlushUNetTTNN:
             c2_ckc = (
                 ttnn.init_device_compute_kernel_config(
                     self.device.arch(),
-                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_fidelity=ttnn.MathFidelity.HiFi3,
                     math_approx_mode=False,
                     fp32_dest_acc_en=False,
                     packer_l1_acc=True,
@@ -546,7 +765,7 @@ class BlushUNetTTNN:
             c2_cfg = ttnn.Conv2dConfig(
                 weights_dtype=ttnn.bfloat16 if spatial == 64 else ttnn.bfloat8_b,
                 shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                act_block_h_override=64,
+                act_block_h_override=256 if spatial == 64 else 64,
                 deallocate_activation=True,
                 reallocate_halo_output=False,
                 enable_act_double_buffer=True,
@@ -583,7 +802,7 @@ class BlushUNetTTNN:
             )
             ttnn.deallocate(dummy_o)
             self._allocations.extend([c2_w, c2_b])
-            for zs_b in ((1,) if spatial == 64 else (1, 2, 4)):
+            for zs_b in ((1,) if spatial == 64 else (1, 2, 4, 8)):
                 zs_key = (spatial, out_pad, zs_b)
                 if zs_key not in self._zero_slices:
                     zs = ttnn.from_torch(
@@ -613,6 +832,7 @@ class BlushUNetTTNN:
             beta=beta_tt,
             beta_b2=beta_b2_tt,
             beta_b4=beta_b4_tt,
+            beta_b8=beta_b8_tt,
             conv2d_w=c2_w,
             conv2d_b=c2_b,
             conv2d_cfg=c2_cfg,
@@ -652,6 +872,71 @@ class BlushUNetTTNN:
         m2 = ttnn.mean(m1, dim=1, keepdim=True, memory_config=mem_cfg, compute_kernel_config=self.ckc_hifi2)
         ttnn.deallocate(m1)
         return m2
+
+    def _depth_shift_add(self, ob_sh: Any, b: int, s: int, cout: int) -> Any:
+        """Fused depth-axis shift-add on HEIGHT_SHARDED or INTERLEAVED conv2d output."""
+        ttnn = self.ttnn
+        from tt_cryo.primitives import core_split
+
+        hw = s * s
+        tr = hw // CHANNEL_ALIGN
+        ct = cout // CHANNEL_ALIGN
+        total_tiles = b * s * tr * ct
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([b, 1, s * hw, cout]),
+            ttnn.bfloat16,
+            ttnn.TILE_LAYOUT,
+            self.device,
+            ttnn.L1_MEMORY_CONFIG,
+        )
+        _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(self.grid, total_tiles, 0)
+
+        def _cb(idx: int, depth: int = 8) -> Any:
+            fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)
+            return ttnn.CBDescriptor(total_size=depth * 2048, core_ranges=grid, format_descriptors=[fmt])
+
+        cbs = [_cb(0, 8), _cb(1, 8), _cb(2, 8), _cb(3, 1), _cb(16, 8)]
+        rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        first = 0
+        for group, per in ((cg1, w1), (cg2, w2)):
+            for cr in group.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        rt_r[cx][cy] = [first, per]
+                        rt_c[cx][cy] = [first, per]
+                        rt_w[cx][cy] = [first, per]
+                        first += per
+
+        r_path, c_path, w_path = self._dsa_paths
+        k_r = ttnn.KernelDescriptor(
+            kernel_source=r_path,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ttnn.TensorAccessorArgs(ob_sh).get_compile_time_args(),
+            common_runtime_args=[ob_sh.buffer_address(), s, tr, ct],
+            runtime_args=rt_r,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        k_c = ttnn.KernelDescriptor(
+            kernel_source=c_path,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=[],
+            common_runtime_args=[s, tr, ct],
+            runtime_args=rt_c,
+            config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4),
+        )
+        k_w = ttnn.KernelDescriptor(
+            kernel_source=w_path,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+            common_runtime_args=[out.buffer_address()],
+            runtime_args=rt_w,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        prog = ttnn.ProgramDescriptor(kernels=[k_r, k_c, k_w], semaphores=[], cbs=cbs)
+        return ttnn.generic_op([ob_sh, out], prog)
 
     def _conv3d_via_2d(self, x: Any, layer: _TTConvNormAct, b: int, dealloc_in: bool = False) -> Any:
         """Exact 3x3x3 conv3d via HEIGHT_SHARDED 2D conv (Cin -> 3*Cout) + L1 depth shift-add.
@@ -712,22 +997,28 @@ class BlushUNetTTNN:
                 conv_config=layer.conv2d_cfg,
                 compute_config=c2_ckc,
             )
-            zs_2d = ttnn.reshape(zs, (1, 1, hw, cout))
-            yb = ttnn.slice(ob_sh, [0, 0, 0, cout], [1, 1, 64 * hw, 2 * cout], memory_config=l1)
-            m1_b = ttnn.slice(ob_sh, [0, 0, 0, 0], [1, 1, 63 * hw, cout], memory_config=l1)
-            m1 = ttnn.concat([zs_2d, m1_b], dim=2, memory_config=l1)
-            ttnn.deallocate(m1_b)
-            ttnn.add_(yb, m1)
-            ttnn.deallocate(m1)
-            p1_b = ttnn.slice(ob_sh, [0, 0, hw, 2 * cout], [1, 1, 64 * hw, 3 * cout], memory_config=l1)
+            yb = self._depth_shift_add(ob_sh, 1, s, cout)
             ttnn.deallocate(ob_sh)
-            p1 = ttnn.concat([p1_b, zs_2d], dim=2, memory_config=l1)
-            ttnn.deallocate(p1_b)
-            ttnn.add_(yb, p1)
-            ttnn.deallocate(p1)
             return yb
 
-        if s in (32, 16) and b in (1, 2, 4):
+        if s == 32 and b == 8:
+            x_d = ttnn.to_memory_config(x_src, dram) if x_src.memory_config() != dram else x_src
+            if dealloc_src and x_d is not x_src:
+                ttnn.deallocate(x_src)
+            c0 = self._conv3d_via_2d(ttnn.slice(x_d, [0, 0, 0, 0], [4, s, hw, cin], memory_config=l1), layer, 4, dealloc_in=True)
+            c0_d = ttnn.to_memory_config(c0, dram)
+            ttnn.deallocate(c0)
+            c1 = self._conv3d_via_2d(ttnn.slice(x_d, [4, 0, 0, 0], [8, s, hw, cin], memory_config=l1), layer, 4, dealloc_in=True)
+            if dealloc_src or x_d is not x_src:
+                ttnn.deallocate(x_d)
+            c1_d = ttnn.to_memory_config(c1, dram)
+            ttnn.deallocate(c1)
+            out8 = ttnn.concat([c0_d, c1_d], dim=0, memory_config=l1)
+            ttnn.deallocate(c0_d)
+            ttnn.deallocate(c1_d)
+            return out8
+
+        if s in (32, 16) and b in (1, 2, 4, 8):
             zs_b = self._zero_slices[(s, cout, b)]
             x_flat = ttnn.reshape(x_src, (1, 1, b * s * hw, cin))
             ob_sh = ttnn.conv2d(
@@ -748,32 +1039,9 @@ class BlushUNetTTNN:
             )
             if dealloc_src:
                 ttnn.deallocate(x_src)
-            yb = ttnn.reshape(
-                ttnn.slice(ob_sh, [0, 0, 0, cout], [1, 1, b * s * hw, 2 * cout], memory_config=l1),
-                (b, s, hw, cout),
-            )
-            m1_all = ttnn.reshape(
-                ttnn.slice(ob_sh, [0, 0, 0, 0], [1, 1, b * s * hw, cout], memory_config=l1),
-                (b, s, hw, cout),
-            )
-            p1_all = ttnn.reshape(
-                ttnn.slice(ob_sh, [0, 0, 0, 2 * cout], [1, 1, b * s * hw, 3 * cout], memory_config=l1),
-                (b, s, hw, cout),
-            )
+            yb = self._depth_shift_add(ob_sh, b, s, cout)
             ttnn.deallocate(ob_sh)
-            m1_b = ttnn.slice(m1_all, [0, 0, 0, 0], [b, s - 1, hw, cout], memory_config=l1)
-            ttnn.deallocate(m1_all)
-            m1 = ttnn.concat([zs_b, m1_b], dim=1, memory_config=l1)
-            ttnn.deallocate(m1_b)
-            ttnn.add_(yb, m1)
-            ttnn.deallocate(m1)
-            p1_b = ttnn.slice(p1_all, [0, 1, 0, 0], [b, s, hw, cout], memory_config=l1)
-            ttnn.deallocate(p1_all)
-            p1 = ttnn.concat([p1_b, zs_b], dim=1, memory_config=l1)
-            ttnn.deallocate(p1_b)
-            ttnn.add_(yb, p1)
-            ttnn.deallocate(p1)
-            return ttnn.reshape(yb, (b, 1, s * hw, cout))
+            return yb
 
         batch_outs: list[Any] = []
         for bi in range(b):
@@ -956,6 +1224,7 @@ class BlushUNetTTNN:
         # Fused L1-resident InstanceNorm3d(affine=True, eps=1e-5) + SiLU in TILE_LAYOUT
         silu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)]
         beta_use = (
+            layer.beta_b8 if (b == 8 and layer.beta_b8 is not None) else
             layer.beta_b4 if (b == 4 and layer.beta_b4 is not None) else
             layer.beta_b2 if (b == 2 and layer.beta_b2 is not None) else
             layer.beta
@@ -1105,7 +1374,7 @@ class BlushUNetTTNN:
 
         return ttnn.reshape(md, (b, hs, hs, hs, c_pad))
 
-    def _max_pool3d_2(self, x: Any, b: int, s: int, c_pad: int) -> Any:
+    def _max_pool3d_2(self, x: Any, b: int, s: int, c_pad: int, dram_tile: bool = False) -> Any:
         """Exact MaxPool3d(2) via two native ttnn.max_pool2d passes (H,W then D)."""
         ttnn = self.ttnn
         hs = s // 2
@@ -1134,9 +1403,12 @@ class BlushUNetTTNN:
                     stride=[2, 1],
                     padding=[0, 0],
                     dilation=[1, 1],
-                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG if dram_tile else ttnn.L1_MEMORY_CONFIG,
+                    output_layout=ttnn.TILE_LAYOUT if dram_tile else ttnn.ROW_MAJOR_LAYOUT,
                 )
                 ttnn.deallocate(hw)
+                if dram_tile:
+                    return ttnn.reshape(d, (b, hs, hs * hs, c_pad))
                 return ttnn.reshape(d, (b, hs, hs, hs, c_pad))
             except RuntimeError as exc:
                 if "L1_SMALL" not in str(exc):
@@ -1255,7 +1527,7 @@ class BlushUNetTTNN:
             return out_t
         return out
 
-    def _run_s64_in_chunk(self, x_chunk: Any, sub_b: int, dealloc_in: bool = True) -> tuple[Any, Any]:
+    def _run_s64_in_chunk(self, x_chunk: Any, sub_b: int, dealloc_in: bool = True, pool_dram_tile: bool = False) -> tuple[Any, Any]:
         ttnn = self.ttnn
         l1 = ttnn.L1_MEMORY_CONFIG
         dram = ttnn.DRAM_MEMORY_CONFIG
@@ -1280,7 +1552,7 @@ class BlushUNetTTNN:
         else:
             h = self._run_double_conv(x_tt, self.inc, sub_b, dealloc_in=in_dealloc)
             skip0 = ttnn.to_memory_config(h, dram)
-        pooled = self._max_pool3d_2(h, sub_b, s, align_channels(self.width))
+        pooled = self._max_pool3d_2(h, sub_b, s, align_channels(self.width), dram_tile=pool_dram_tile)
         ttnn.deallocate(h)
         return pooled, skip0
 
@@ -1369,13 +1641,16 @@ class BlushUNetTTNN:
             skip0_chunks: list[Any] = []
             for k in range(b):
                 x_k = ttnn.slice(x_raw, [k, 0, 0, 0], [k + 1, 1, (s * s * s) // 256, 512], memory_config=l1)
-                p_k, s0_k = self._run_s64_in_chunk(x_k, sub_b=1, dealloc_in=True)
-                pooled_chunks.append(ttnn.to_memory_config(p_k, dram))
-                ttnn.deallocate(p_k)
+                p_k, s0_k = self._run_s64_in_chunk(x_k, sub_b=1, dealloc_in=True, pool_dram_tile=self._use_max_pool2d)
+                if p_k.memory_config() != dram:
+                    pooled_chunks.append(ttnn.to_memory_config(p_k, dram))
+                    ttnn.deallocate(p_k)
+                else:
+                    pooled_chunks.append(p_k)
                 skip0_chunks.append(s0_k)
             if dealloc_input:
                 ttnn.deallocate(x_raw)
-            pooled = ttnn.concat(pooled_chunks, dim=0, memory_config=l1)
+            pooled = ttnn.concat(pooled_chunks, dim=0, memory_config=dram if b > 4 else l1)
             for p_k in pooled_chunks:
                 ttnn.deallocate(p_k)
         else:
@@ -1475,7 +1750,7 @@ class BlushUNetTTNN:
         try:
             # Pre-allocate input buffers and warm up b=4, 2, 1 before capturing traces
             # so no device allocations happen while a trace is active.
-            batch_list = [4, 2, 1] if (b == 4 and self.block_size == 64 and not self._traces) else [b]
+            batch_list = [8, 4, 2, 1] if (b == 8 and self.block_size == 64 and not self._traces) else ([4, 2, 1] if (b == 4 and self.block_size == 64 and not self._traces) else [b])
             in_devs: dict[int, Any] = {}
             for bb in batch_list:
                 if bb == b:
@@ -1525,7 +1800,15 @@ class BlushUNetTTNN:
         ttnn = self.ttnn
         if pending_out is None:
             _, _, out_dev = self._traces[b]
-            return ttnn.to_torch(out_dev)
+            if b not in self._out_hosts:
+                y_t = ttnn.to_torch(out_dev)
+                h_t = torch.empty_like(y_t)
+                h_tt = ttnn.from_torch(h_t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                self._out_hosts[b] = (h_t, h_tt)
+                return y_t
+            h_t, h_tt = self._out_hosts[b]
+            ttnn.copy_device_to_host_tensor(out_dev, h_tt, blocking=True)
+            return ttnn.to_torch(h_tt)
         y_raw = ttnn.to_torch(pending_out)
         ttnn.deallocate(pending_out)
         return y_raw
@@ -1562,7 +1845,7 @@ class BlushUNetTTNN:
             )
 
         b_total = int(grid.shape[0])
-        if b_total in (1, 2, 4):
+        if b_total in (1, 2, 4, 8):
             inp, grid_standard, mean, std = self._prepare_block_host(grid, local_std)
             pending = self.submit_block_async(inp, b=b_total)
             return self.read_block_output(pending, grid_standard, mean, std, b=b_total)

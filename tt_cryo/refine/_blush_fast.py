@@ -102,18 +102,24 @@ void local_std_3d_c(
                     r1[x] = a1;
                     r2[x] = a2;
                 }
-                /* Interior (SIMD-vectorized across x: outer j, inner x) */
+                /* Interior (symmetric kernel folding + SIMD across x) */
                 if (x < x_mid_end) {
                     int x_start = x;
-                    memset(r1 + x_start, 0, (size_t)(x_mid_end - x_start) * sizeof(float));
-                    memset(r2 + x_start, 0, (size_t)(x_mid_end - x_start) * sizeof(float));
-                    for (int j = -rad; j <= rad; j++) {
-                        float kv = k[j + rad];
-                        const float *vshift = vrow + j;
+                    float k0 = k[rad];
+                    for (int xi = x_start; xi < x_mid_end; xi++) {
+                        float vv = vrow[xi];
+                        r1[xi] = k0 * vv;
+                        r2[xi] = k0 * (vv * vv);
+                    }
+                    for (int j = 1; j <= rad; j++) {
+                        float kv = k[rad + j];
+                        const float *vm = vrow - j;
+                        const float *vp = vrow + j;
                         for (int xi = x_start; xi < x_mid_end; xi++) {
-                            float vv = vshift[xi];
-                            r1[xi] += kv * vv;
-                            r2[xi] += kv * (vv * vv);
+                            float a = vm[xi];
+                            float b = vp[xi];
+                            r1[xi] += kv * (a + b);
+                            r2[xi] += kv * (a * a + b * b);
                         }
                     }
                     x = x_mid_end;
@@ -140,17 +146,38 @@ void local_std_3d_c(
             for (int y = 0; y < h; y++) {
                 float *o1 = d1 + (size_t)y * (size_t)w;
                 float *o2 = d2 + (size_t)y * (size_t)w;
-                memset(o1, 0, (size_t)w * sizeof(float));
-                memset(o2, 0, (size_t)w * sizeof(float));
-                int y0 = (y - rad >= 0) ? (y - rad) : 0;
-                int y1 = (y + rad < h) ? (y + rad) : (h - 1);
-                for (int yy = y0; yy <= y1; yy++) {
-                    float kv = k[yy - y + rad];
-                    const float *r1 = s1 + (size_t)yy * (size_t)w;
-                    const float *r2 = s2 + (size_t)yy * (size_t)w;
+                if (y >= rad && y + rad < h) {
+                    float k0 = k[rad];
+                    const float *c1 = s1 + (size_t)y * (size_t)w;
+                    const float *c2 = s2 + (size_t)y * (size_t)w;
                     for (int x = 0; x < w; x++) {
-                        o1[x] += kv * r1[x];
-                        o2[x] += kv * r2[x];
+                        o1[x] = k0 * c1[x];
+                        o2[x] = k0 * c2[x];
+                    }
+                    for (int j = 1; j <= rad; j++) {
+                        float kv = k[rad + j];
+                        const float *m1 = s1 + (size_t)(y - j) * (size_t)w;
+                        const float *p1 = s1 + (size_t)(y + j) * (size_t)w;
+                        const float *m2 = s2 + (size_t)(y - j) * (size_t)w;
+                        const float *p2 = s2 + (size_t)(y + j) * (size_t)w;
+                        for (int x = 0; x < w; x++) {
+                            o1[x] += kv * (m1[x] + p1[x]);
+                            o2[x] += kv * (m2[x] + p2[x]);
+                        }
+                    }
+                } else {
+                    memset(o1, 0, (size_t)w * sizeof(float));
+                    memset(o2, 0, (size_t)w * sizeof(float));
+                    int y0 = (y - rad >= 0) ? (y - rad) : 0;
+                    int y1 = (y + rad < h) ? (y + rad) : (h - 1);
+                    for (int yy = y0; yy <= y1; yy++) {
+                        float kv = k[yy - y + rad];
+                        const float *r1 = s1 + (size_t)yy * (size_t)w;
+                        const float *r2 = s2 + (size_t)yy * (size_t)w;
+                        for (int x = 0; x < w; x++) {
+                            o1[x] += kv * r1[x];
+                            o2[x] += kv * r2[x];
+                        }
                     }
                 }
             }
@@ -174,16 +201,37 @@ void local_std_3d_c(
             double slice_sum = 0.0;
 
             for (int y = 0; y < h; y++) {
-                memset(row1, 0, (size_t)w * sizeof(float));
-                memset(row2, 0, (size_t)w * sizeof(float));
                 size_t y_off = (size_t)y * (size_t)w;
-                for (int zz = z0; zz <= z1; zz++) {
-                    float kv = k[zz - z + rad];
-                    const float *p1 = t1 + (size_t)zz * hw + y_off;
-                    const float *p2 = t2 + (size_t)zz * hw + y_off;
+                if (z >= rad && z + rad < d) {
+                    float k0 = k[rad];
+                    const float *c1 = t1 + (size_t)z * hw + y_off;
+                    const float *c2 = t2 + (size_t)z * hw + y_off;
                     for (int x = 0; x < w; x++) {
-                        row1[x] += kv * p1[x];
-                        row2[x] += kv * p2[x];
+                        row1[x] = k0 * c1[x];
+                        row2[x] = k0 * c2[x];
+                    }
+                    for (int j = 1; j <= rad; j++) {
+                        float kv = k[rad + j];
+                        const float *m1 = t1 + (size_t)(z - j) * hw + y_off;
+                        const float *p1 = t1 + (size_t)(z + j) * hw + y_off;
+                        const float *m2 = t2 + (size_t)(z - j) * hw + y_off;
+                        const float *p2 = t2 + (size_t)(z + j) * hw + y_off;
+                        for (int x = 0; x < w; x++) {
+                            row1[x] += kv * (m1[x] + p1[x]);
+                            row2[x] += kv * (m2[x] + p2[x]);
+                        }
+                    }
+                } else {
+                    memset(row1, 0, (size_t)w * sizeof(float));
+                    memset(row2, 0, (size_t)w * sizeof(float));
+                    for (int zz = z0; zz <= z1; zz++) {
+                        float kv = k[zz - z + rad];
+                        const float *p1 = t1 + (size_t)zz * hw + y_off;
+                        const float *p2 = t2 + (size_t)zz * hw + y_off;
+                        for (int x = 0; x < w; x++) {
+                            row1[x] += kv * p1[x];
+                            row2[x] += kv * p2[x];
+                        }
                     }
                 }
                 float *orow = oslice + y_off;
