@@ -380,7 +380,7 @@ class TTNNClassRanker:
             compute_kernel_config=self.compute_config,
         )
         ttnn.deallocate(x_t)
-        out = ttnn.sum(partial, dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.sum(partial, dim=0, memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(partial)
         return out
 
@@ -410,7 +410,13 @@ class TTNNClassRanker:
             if self._traces:
                 self.release_traces()
             xh = ttnn.from_torch(t_img_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-            x_dev = ttnn.allocate_tensor_on_device(xh.spec, self.device)
+            x_spec = ttnn.TensorSpec(
+                xh.shape,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                buffer_type=ttnn.BufferType.L1,
+            )
+            x_dev = ttnn.allocate_tensor_on_device(x_spec, self.device)
             ttnn.copy_host_to_device_tensor(xh, x_dev)
             x_4d = ttnn.reshape(x_dev, (b_pad, IMG_SIZE // 2, IMG_SIZE // 2, 4))
             out_dev = self._run_graph(x_4d, b_pad)
@@ -475,14 +481,10 @@ class TTNNClassRanker:
             ]
             return np.concatenate(parts, axis=0)[:n]
 
-        def _prep(ci: int) -> tuple[Any, Any]:
+        def _prep(ci: int) -> Any:
             im_c = imgs_full[ci * step : (ci + 1) * step]
-            fe_c = feats_full[ci * step : (ci + 1) * step]
             t_in = _prep_images_s2d_bf16_wide(im_c)
-            t_fe = float32_to_bf16_torch(fe_c)
-            xh = ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-            fh = ttnn.from_torch(t_fe, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
-            return xh, fh
+            return ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         out_parts: list[np.ndarray] = [None] * n_chunks  # type: ignore[list-item]
         start_c = 0
@@ -497,21 +499,21 @@ class TTNNClassRanker:
                 )
             return np.concatenate(out_parts, axis=0)[:n]
 
-        tid, x_dev, f_dev, out_dev = self._traces[step]
-        xh_cur, fh_cur = _prep(start_c)
+        tid, x_dev, out_dev = self._traces[step]
+        xh_cur = _prep(start_c)
         ttnn.copy_host_to_device_tensor(xh_cur, x_dev)
-        ttnn.copy_host_to_device_tensor(fh_cur, f_dev)
         ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
         prev_c = start_c
         for ci in range(start_c + 1, n_chunks):
-            xh_nxt, fh_nxt = _prep(ci)
+            xh_nxt = _prep(ci)
             out_bf16 = ttnn.to_torch(out_dev)
             ttnn.copy_host_to_device_tensor(xh_nxt, x_dev)
-            ttnn.copy_host_to_device_tensor(fh_nxt, f_dev)
             ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
-            out_parts[prev_c] = bf16_torch_to_float32(out_bf16)[:, 0]
+            h_img = bf16_torch_to_float32(out_bf16)[:, :FEAT_EXT_W2]
+            out_parts[prev_c] = self._finish_head(h_img, feats_full[prev_c * step : (prev_c + 1) * step])
             prev_c = ci
-        out_parts[prev_c] = bf16_torch_to_float32(ttnn.to_torch(out_dev))[:, 0]
+        h_img = bf16_torch_to_float32(ttnn.to_torch(out_dev))[:, :FEAT_EXT_W2]
+        out_parts[prev_c] = self._finish_head(h_img, feats_full[prev_c * step : (prev_c + 1) * step])
         return np.concatenate(out_parts, axis=0)[:n]
 
 
