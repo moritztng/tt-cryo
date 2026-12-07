@@ -1,0 +1,347 @@
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -2941,6 +2941,165 @@
+                         offset,
+                         ipart_length);
+ 
++                long int my_nr_significant_coarse_samples = 0;
++                XFLOAT significant_weight = (XFLOAT)0.0;
++#ifdef ALTCPU
++                static const bool tt_fast_sort = []{
++                    const char *e = std::getenv("TT_RELION_FAST_SORT");
++                    return !(e && e[0] == '0' && e[1] == '\0');
++                }();
++                if (tt_fast_sort && sizeof(XFLOAT) == 4)
++                {
++                    const float *uptr = reinterpret_cast<const float *>(unsorted_ipart.getHostPtr());
++                    uint32_t cnt[2048];
++                    double bsum[2048];
++                    std::memset(cnt, 0, sizeof(cnt));
++                    std::memset(bsum, 0, sizeof(bsum));
++                    size_t filteredSize = 0;
++                    float max_val = uptr[0];
++                    size_t max_idx = 0;
++                    for (unsigned long i = 0; i < ipart_length; ++i)
++                    {
++                        float v = uptr[i];
++                        if (v > max_val) { max_val = v; max_idx = i; }
++                        if (v > 0.0f)
++                        {
++                            uint32_t bits;
++                            std::memcpy(&bits, &v, 4);
++                            uint32_t b = bits >> 20;
++                            cnt[b]++;
++                            bsum[b] += (double)v;
++                            filteredSize++;
++                        }
++                    }
++                    if (filteredSize == 0)
++                    {
++                        std::cerr << std::endl;
++                        std::cerr << " fn_img= " << sp.current_img << std::endl;
++                        std::cerr << " adaptive_fraction= " << baseMLO->adaptive_fraction << std::endl;
++                        std::cerr << " min_diff2= " << op.min_diff2 << std::endl;
++                        CRITICAL(ERRFILTEREDZERO);
++                    }
++                    double total_sum = 0.0;
++                    for (int b = 0; b < 2048; ++b) total_sum += bsum[b];
++                    op.sum_weight = (XFLOAT)total_sum;
++                    double threshold = (double)((1 - baseMLO->adaptive_fraction) * op.sum_weight);
++
++                    int star_b = -1;
++                    double run_sum = 0.0;
++                    size_t run_cnt = 0;
++                    for (int b = 0; b < 2048; ++b)
++                    {
++                        if (cnt[b] == 0) continue;
++                        if (run_sum + bsum[b] > threshold)
++                        {
++                            star_b = b;
++                            break;
++                        }
++                        run_sum += bsum[b];
++                        run_cnt += cnt[b];
++                    }
++
++                    thread_local std::vector<float> tls_bkt;
++                    size_t thresholdIdx = 0;
++                    if (star_b >= 0)
++                    {
++                        tls_bkt.clear();
++                        tls_bkt.reserve(cnt[star_b]);
++                        const uint32_t sb = (uint32_t)star_b;
++                        for (unsigned long i = 0; i < ipart_length; ++i)
++                        {
++                            float v = uptr[i];
++                            if (v > 0.0f)
++                            {
++                                uint32_t bits;
++                                std::memcpy(&bits, &v, 4);
++                                if ((bits >> 20) == sb) tls_bkt.push_back(v);
++                            }
++                        }
++                        std::sort(tls_bkt.begin(), tls_bkt.end());
++                        double acc = run_sum;
++                        size_t j = 0;
++                        for (; j < tls_bkt.size(); ++j)
++                        {
++                            acc += (double)tls_bkt[j];
++                            if (acc > threshold) break;
++                        }
++                        if (j >= tls_bkt.size()) j = tls_bkt.size() - 1;
++                        thresholdIdx = run_cnt + j;
++                        significant_weight = (XFLOAT)tls_bkt[j];
++                    }
++                    else
++                    {
++                        thresholdIdx = 0;
++                        for (int b = 0; b < 2048; ++b)
++                        {
++                            if (cnt[b] > 0)
++                            {
++                                float mn = std::numeric_limits<float>::infinity();
++                                const uint32_t sb = (uint32_t)b;
++                                for (unsigned long i = 0; i < ipart_length; ++i)
++                                {
++                                    float v = uptr[i];
++                                    if (v > 0.0f)
++                                    {
++                                        uint32_t bits;
++                                        std::memcpy(&bits, &v, 4);
++                                        if ((bits >> 20) == sb && v < mn) mn = v;
++                                    }
++                                }
++                                significant_weight = (XFLOAT)mn;
++                                break;
++                            }
++                        }
++                    }
++
++                    CTOC(accMLO->timer,"sort");
++
++                    my_nr_significant_coarse_samples = filteredSize - thresholdIdx;
++                    if (my_nr_significant_coarse_samples == 0)
++                        CRITICAL(ERRNOSIGNIFS);
++
++                    if (baseMLO->maximum_significants > 0 &&
++                            my_nr_significant_coarse_samples > baseMLO->maximum_significants)
++                    {
++                        my_nr_significant_coarse_samples = baseMLO->maximum_significants;
++                        thresholdIdx = filteredSize - my_nr_significant_coarse_samples;
++                        size_t pcnt = 0;
++                        for (int b = 0; b < 2048; ++b)
++                        {
++                            if (pcnt + cnt[b] > thresholdIdx)
++                            {
++                                tls_bkt.clear();
++                                tls_bkt.reserve(cnt[b]);
++                                const uint32_t sb = (uint32_t)b;
++                                for (unsigned long i = 0; i < ipart_length; ++i)
++                                {
++                                    float v = uptr[i];
++                                    if (v > 0.0f)
++                                    {
++                                        uint32_t bits;
++                                        std::memcpy(&bits, &v, 4);
++                                        if ((bits >> 20) == sb) tls_bkt.push_back(v);
++                                    }
++                                }
++                                size_t k = thresholdIdx - pcnt;
++                                std::nth_element(tls_bkt.begin(), tls_bkt.begin() + k, tls_bkt.end());
++                                significant_weight = (XFLOAT)tls_bkt[k];
++                                break;
++                            }
++                            pcnt += cnt[b];
++                        }
++                    }
++
++                    op.max_index.coarseIdx = max_idx;
++                    op.max_weight = (XFLOAT)max_val;
++                }
++                else
++#endif
++                {
++
++
+                 AccPtr<XFLOAT> filtered = ptrFactory.make<XFLOAT>((size_t)unsorted_ipart.getSize());
+ #if defined(_SYCL_ENABLED) && defined(USE_ONEDPL)
+ 				filtered.setStreamAccType(devAcc);
+@@ -2990,7 +3149,7 @@
+ 
+                 op.sum_weight = cumulative_sum.getAccValueAt(cumulative_sum.getSize() - 1);
+ 
+-                long int my_nr_significant_coarse_samples;
++
+                 size_t thresholdIdx = findThresholdIdxInCumulativeSum<XFLOAT>(cumulative_sum,
+                         (1 - baseMLO->adaptive_fraction) * op.sum_weight);
+ 
+@@ -3022,13 +3181,14 @@
+                     thresholdIdx = filteredSize - my_nr_significant_coarse_samples;
+                 }
+ 
+-                XFLOAT significant_weight = sorted.getAccValueAt(thresholdIdx);
++                significant_weight = sorted.getAccValueAt(thresholdIdx);
+ 
+                 CTIC(accMLO->timer,"getArgMaxOnDevice");
+                 std::pair<size_t, XFLOAT> max_pair = AccUtilities::getArgMaxOnDevice<XFLOAT>(unsorted_ipart);
+                 CTOC(accMLO->timer,"getArgMaxOnDevice");
+                 op.max_index.coarseIdx = max_pair.first;
+                 op.max_weight = max_pair.second;
++                }
+ 
+                 // Store nr_significant_coarse_samples for this particle
+                 // Don't do this for multibody, as it would be overwritten for each body,
+--- a/src/acc/cpu/cpu_kernels/diff2.h
++++ b/src/acc/cpu/cpu_kernels/diff2.h
+@@ -318,6 +318,151 @@
+ 	
+ 	alignas(MEM_ALIGN) XFLOAT s[translation_num];   
+ 	
++	static const bool tt_fast_fine = []{
++		const char *e = std::getenv("TT_RELION_FAST_FINE");
++		return !(e && e[0] == '0' && e[1] == '\0');
++	}();
++	if (tt_fast_fine && grid_size >= 4 && image_size <= 8192 && translation_num <= 256) {
++		uint8_t t_used[256];
++		int t_to_u[256];
++		std::memset(t_used, 0, translation_num);
++		unsigned long n_used = 0;
++		for (unsigned long bid = 0; bid < grid_size; bid++) {
++			unsigned long t0 = d_trans_idx[d_job_idx[bid]];
++			unsigned long tn = (unsigned long)d_job_num[bid];
++			for (unsigned long i = 0; i < tn; i++) {
++				if (!t_used[t0 + i]) { t_used[t0 + i] = 1; n_used++; }
++			}
++		}
++		// Pack only active (x, y) pixels in exact scan order into contiguous arrays
++		thread_local std::vector<int> tl_ax;
++		thread_local std::vector<int> tl_ay;
++		thread_local std::vector<XFLOAT> tl_hc;
++		thread_local std::vector<XFLOAT> tl_ir;
++		thread_local std::vector<XFLOAT> tl_ii;
++		thread_local std::vector<XFLOAT> tl_rre;
++		thread_local std::vector<XFLOAT> tl_rim;
++		thread_local std::vector<XFLOAT> tl_sh_re;
++		thread_local std::vector<XFLOAT> tl_sh_im;
++		tl_ax.clear();
++		tl_ay.clear();
++		tl_hc.clear();
++		tl_ir.clear();
++		tl_ii.clear();
++		{
++			unsigned long pixel = 0;
++			for (int iy = 0; iy < ySize; iy++) {
++				int xstart = 0, xend = xSize;
++				int y = iy;
++				if (iy > projector.maxR) {
++					if (iy >= ySize - projector.maxR)
++						y = iy - ySize;
++					else {
++						xstart = projector.maxR;
++						xend   = xstart + 1;
++					}
++				}
++				for (int x = xstart; x < xend; x++) {
++					size_t p = pixel + (size_t)x;
++#ifdef ACC_DOUBLE_PRECISION
++					XFLOAT h = sqrt(g_corr_img[p] * (XFLOAT)0.5);
++#else
++					XFLOAT h = sqrtf(g_corr_img[p] * (XFLOAT)0.5);
++#endif
++					tl_ax.push_back(x);
++					tl_ay.push_back(y);
++					tl_hc.push_back(h);
++					tl_ir.push_back(g_imgs_real[p] * h);
++					tl_ii.push_back(g_imgs_imag[p] * h);
++				}
++				pixel += (unsigned long)xSize;
++			}
++		}
++		const size_t n_act = tl_ax.size();
++		const size_t n_pad = (n_act + 15) & ~(size_t)15;
++		if (tl_rre.size() < n_pad) { tl_rre.resize(n_pad); tl_rim.resize(n_pad); }
++		const size_t sh_need = (size_t)n_used * n_pad;
++		if (tl_sh_re.size() < sh_need) { tl_sh_re.resize(sh_need); tl_sh_im.resize(sh_need); }
++
++		unsigned long ui = 0;
++		for (unsigned long t = 0; t < translation_num; ++t) {
++			if (t_used[t]) {
++				t_to_u[t] = (int)ui;
++				trans_x[ui] = g_trans_x[t];
++				trans_y[ui] = g_trans_y[t];
++				ui++;
++			} else {
++				t_to_u[t] = -1;
++			}
++		}
++		computeSincosLookupTable2D(n_used, trans_x, trans_y,
++				xSize, ySize,
++				&sin_x[0][0], &cos_x[0][0],
++				&sin_y[0][0], &cos_y[0][0]);
++
++		const int *ax = tl_ax.data();
++		const int *ay = tl_ay.data();
++		const XFLOAT *hc = tl_hc.data();
++		const XFLOAT *ir = tl_ir.data();
++		const XFLOAT *ii = tl_ii.data();
++		for (unsigned long u = 0; u < n_used; ++u) {
++			XFLOAT *sre = tl_sh_re.data() + (size_t)u * n_pad;
++			XFLOAT *sim = tl_sh_im.data() + (size_t)u * n_pad;
++			const XFLOAT *tcx = &cos_x[u][0];
++			const XFLOAT *tsx = &sin_x[u][0];
++			const XFLOAT *tcy_arr = &cos_y[u][0];
++			const XFLOAT *tsy_arr = &sin_y[u][0];
++			for (size_t p = 0; p < n_act; ++p) {
++				int x = ax[p];
++				int y = ay[p];
++				XFLOAT tcy = (y < 0) ? tcy_arr[-y] : tcy_arr[y];
++				XFLOAT tsy = (y < 0) ? -tsy_arr[-y] : tsy_arr[y];
++				XFLOAT ss = tsx[x] * tcy + tcx[x] * tsy;
++				XFLOAT cc = tcx[x] * tcy - tsx[x] * tsy;
++				sre[p] = cc * ir[p] - ss * ii[p];
++				sim[p] = cc * ii[p] + ss * ir[p];
++			}
++		}
++		XFLOAT *rre = tl_rre.data();
++		XFLOAT *rim = tl_rim.data();
++		for (unsigned long bid = 0; bid < grid_size; bid++) {
++			unsigned long trans_num = (unsigned long)d_job_num[bid];
++			unsigned long t_base    = d_trans_idx[d_job_idx[bid]];
++			size_t offset = d_rot_idx[d_job_idx[bid]] * 9;
++			XFLOAT e1 = g_eulers[offset  ], e2 = g_eulers[offset+1];
++			XFLOAT e3 = g_eulers[offset+3], e4 = g_eulers[offset+4];
++			XFLOAT e5 = g_eulers[offset+6], e6 = g_eulers[offset+7];
++#if _OPENMP >= 201307
++			#pragma omp simd simdlen(SIMD_LEN)
++#endif
++			for (size_t p = 0; p < n_act; ++p) {
++				XFLOAT rr, ri;
++				if (REF3D)
++					projector.project3Dmodel(ax[p], ay[p], e1, e2, e3, e4, e5, e6, rr, ri);
++				else
++					projector.project2Dmodel(ax[p], ay[p], e1, e2, e3, e4, rr, ri);
++				rre[p] = rr * hc[p];
++				rim[p] = ri * hc[p];
++			}
++			for (unsigned long itrans = 0; itrans < trans_num; itrans++) {
++				int u = t_to_u[t_base + itrans];
++				const XFLOAT *sre = tl_sh_re.data() + (size_t)u * n_pad;
++				const XFLOAT *sim = tl_sh_im.data() + (size_t)u * n_pad;
++				XFLOAT sum = (XFLOAT)0.0;
++#if _OPENMP >= 201307
++				#pragma omp simd reduction(+:sum) simdlen(SIMD_LEN)
++#endif
++				for (size_t p = 0; p < n_act; ++p) {
++					XFLOAT dr = rre[p] - sre[p];
++					XFLOAT di = rim[p] - sim[p];
++					sum += dr * dr + di * di;
++				}
++				unsigned long int iy = d_job_idx[bid] + itrans;
++				g_diff2s[iy] += sum + sum_init;
++			}
++		}
++		return;
++	}
+ 	// Now do calculations
+ 	for (unsigned long bid = 0; bid < grid_size; bid++) {
+ 		unsigned long trans_num        = (unsigned long)d_job_num[bid];     
