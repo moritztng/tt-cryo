@@ -3804,9 +3804,13 @@ class BlushDenoiser:
                 buf_key = (batch_sz, bs)
                 cached_bufs = self._host_batch_bufs.get(buf_key)
                 if cached_bufs is None:
-                    inp_bufs = [torch.zeros((batch_sz, 1, (bs * bs * bs) // 256, 512), dtype=torch.bfloat16) for _ in range(2)]
+                    inp_bufs = [torch.empty((batch_sz, 1, (bs * bs * bs) // 256, 512), dtype=torch.bfloat16) for _ in range(2)]
+                    for b_t in inp_bufs:
+                        b_t.zero_()
                     inp_u16s = [b_t.view(torch.uint16).numpy() for b_t in inp_bufs]
-                    gs_bufs = [np.zeros((batch_sz, bs, bs, bs), dtype=np.float32) for _ in range(2)]
+                    gs_bufs = [np.empty((batch_sz, bs, bs, bs), dtype=np.float32) for _ in range(2)]
+                    for g_a in gs_bufs:
+                        g_a.fill(0.0)
                     mean_bufs = [np.zeros((batch_sz,), dtype=np.float32) for _ in range(2)]
                     std_bufs = [np.zeros((batch_sz,), dtype=np.float32) for _ in range(2)]
                     cached_bufs = (inp_bufs, inp_u16s, gs_bufs, mean_bufs, std_bufs)
