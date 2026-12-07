@@ -494,7 +494,7 @@ def _ensure_dsa_kernels() -> tuple[str, str, str]:
     return paths[0], paths[1], paths[2]
 
 
-_S64_FUSED_KERNEL_VERSION = "v8"
+_S64_FUSED_KERNEL_VERSION = "v11"
 
 _DSA_STATS_READER_SRC = r"""
 #include "api/dataflow/dataflow_api.h"
@@ -779,26 +779,32 @@ void kernel_main() {
     constexpr auto s1_args = TensorAccessorArgs<0>();
     constexpr auto s2_args = TensorAccessorArgs<s1_args.next_compile_time_args_offset()>();
     constexpr auto g_args  = TensorAccessorArgs<s2_args.next_compile_time_args_offset()>();
+    constexpr auto b_args  = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     const uint32_t s1_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t s2_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t g_addr  = get_common_arg_val<uint32_t>(2);
-    const uint32_t ncores  = get_common_arg_val<uint32_t>(3);
-    const uint32_t inv_n_bits = get_common_arg_val<uint32_t>(4);
-    const uint32_t eps_bits   = get_common_arg_val<uint32_t>(5);
+    const uint32_t b_addr  = get_common_arg_val<uint32_t>(3);
+    const uint32_t ncores  = get_common_arg_val<uint32_t>(4);
+    const uint32_t inv_n_bits = get_common_arg_val<uint32_t>(5);
+    const uint32_t eps_bits   = get_common_arg_val<uint32_t>(6);
 
-    constexpr uint32_t cb_s1 = 0, cb_s2 = 1, cb_g = 2, cb_invn = 3, cb_eps = 4;
+    constexpr uint32_t cb_s1 = 0, cb_s2 = 1, cb_g = 2, cb_b = 3, cb_invn = 4, cb_eps = 5;
     const uint32_t pb = 4096;
     const auto ss1 = TensorAccessor(s1_args, s1_addr, pb);
     const auto ss2 = TensorAccessor(s2_args, s2_addr, pb);
     const auto sg  = TensorAccessor(g_args, g_addr, pb);
+    const auto sb  = TensorAccessor(b_args, b_addr, pb);
 
     fill_f32_tile(cb_invn, inv_n_bits);
     fill_f32_tile(cb_eps, eps_bits);
 
     cb_reserve_back(cb_g, 1);
+    cb_reserve_back(cb_b, 1);
     noc_async_read_tile(0, sg, get_write_ptr(cb_g));
+    noc_async_read_tile(0, sb, get_write_ptr(cb_b));
     noc_async_read_barrier();
     cb_push_back(cb_g, 1);
+    cb_push_back(cb_b, 1);
 
     for (uint32_t i = 0; i < ncores; ++i) {
         cb_reserve_back(cb_s1, 1);
@@ -823,13 +829,14 @@ _STATS_FIN_COMPUTE_SRC = r"""
 
 void kernel_main() {
     const uint32_t ncores = get_common_arg_val<uint32_t>(0);
-    constexpr uint32_t cb_s1 = 0, cb_s2 = 1, cb_g = 2, cb_invn = 3, cb_eps = 4;
-    constexpr uint32_t cb_mean = 16, cb_scale = 17;
+    constexpr uint32_t cb_s1 = 0, cb_s2 = 1, cb_g = 2, cb_b = 3, cb_invn = 4, cb_eps = 5;
+    constexpr uint32_t cb_scale = 16, cb_ebias = 17;
 
-    init_sfpu(cb_s1, cb_mean);
+    init_sfpu(cb_s1, cb_scale);
     cb_wait_front(cb_invn, 1);
     cb_wait_front(cb_eps, 1);
     cb_wait_front(cb_g, 1);
+    cb_wait_front(cb_b, 1);
 
     tile_regs_acquire();
     copy_tile_to_dst_init_short(cb_s1);
@@ -867,136 +874,88 @@ void kernel_main() {
     copy_tile(cb_g, 0, 2);
     mul_binary_tile_init();
     mul_binary_tile(1, 2, 1);
+    mul_binary_tile(0, 1, 2);
+    copy_tile(cb_b, 0, 3);
+    sub_binary_tile_init();
+    sub_binary_tile(3, 2, 2);
 
     tile_regs_commit();
     tile_regs_wait();
-    cb_reserve_back(cb_mean, 1);
     cb_reserve_back(cb_scale, 1);
-    pack_tile(0, cb_mean);
+    cb_reserve_back(cb_ebias, 1);
     pack_tile(1, cb_scale);
+    pack_tile(2, cb_ebias);
     tile_regs_release();
 
-    cb_push_back(cb_mean, 1);
     cb_push_back(cb_scale, 1);
+    cb_push_back(cb_ebias, 1);
     cb_pop_front(cb_invn, 1);
     cb_pop_front(cb_eps, 1);
     cb_pop_front(cb_g, 1);
+    cb_pop_front(cb_b, 1);
 }
 """
 
 _STATS_FIN_WRITER_SRC = r"""
 #include "api/dataflow/dataflow_api.h"
 void kernel_main() {
-    constexpr auto m_args  = TensorAccessorArgs<0>();
-    constexpr auto sc_args = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
-    const uint32_t m_addr  = get_common_arg_val<uint32_t>(0);
-    const uint32_t sc_addr = get_common_arg_val<uint32_t>(1);
-    constexpr uint32_t cb_mean = 16, cb_scale = 17;
-    const uint32_t pb = get_tile_size(cb_mean);
-    const auto s_m  = TensorAccessor(m_args, m_addr, pb);
+    constexpr auto sc_args = TensorAccessorArgs<0>();
+    constexpr auto eb_args = TensorAccessorArgs<sc_args.next_compile_time_args_offset()>();
+    const uint32_t sc_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t eb_addr = get_common_arg_val<uint32_t>(1);
+    constexpr uint32_t cb_scale = 16, cb_ebias = 17;
+    const uint32_t pb = get_tile_size(cb_scale);
     const auto s_sc = TensorAccessor(sc_args, sc_addr, pb);
-    cb_wait_front(cb_mean, 1);
+    const auto s_eb = TensorAccessor(eb_args, eb_addr, pb);
     cb_wait_front(cb_scale, 1);
-    noc_async_write_tile(0, s_m, get_read_ptr(cb_mean));
+    cb_wait_front(cb_ebias, 1);
     noc_async_write_tile(0, s_sc, get_read_ptr(cb_scale));
+    noc_async_write_tile(0, s_eb, get_read_ptr(cb_ebias));
     noc_async_write_barrier();
-    cb_pop_front(cb_mean, 1);
     cb_pop_front(cb_scale, 1);
+    cb_pop_front(cb_ebias, 1);
 }
 """
 
 _AFF_SILU_READER_SRC = r"""
 #include "api/dataflow/dataflow_api.h"
-static FORCE_INLINE uint16_t f32_to_bf16_rne(float x) {
-    union { float f; uint32_t u; } v = { x };
-    uint32_t lsb = (v.u >> 16) & 1u;
-    uint32_t rounded = v.u + 0x7fffu + lsb;
-    return static_cast<uint16_t>(rounded >> 16);
-}
-static FORCE_INLINE float bf16_to_f32(uint16_t b) {
-    union { uint32_t u; float f; } v = { static_cast<uint32_t>(b) << 16 };
-    return v.f;
-}
 void kernel_main() {
     constexpr auto y_args = TensorAccessorArgs<0>();
-    constexpr auto m_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
-    constexpr auto s_args = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
+    constexpr auto s_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
     constexpr auto b_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     const uint32_t y_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t m_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t s_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t b_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t s_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t b_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t num_tiles  = get_arg_val<uint32_t>(1);
 
-    constexpr uint32_t cb_y = 0, cb_mhi = 1, cb_s = 2, cb_beff = 3, cb_zero = 4;
-    constexpr uint32_t cb_tmp_m = 6, cb_tmp_s = 7, cb_tmp_b = 8;
-    const uint32_t pby = get_tile_size(cb_y);
-    const uint32_t pbf = 4096;
-    const auto sy = TensorAccessor(y_args, y_addr, pby);
-    const auto sm = TensorAccessor(m_args, m_addr, pbf);
-    const auto ss = TensorAccessor(s_args, s_addr, pbf);
-    const auto sb = TensorAccessor(b_args, b_addr, pbf);
+    constexpr uint32_t cb_y = 0, cb_s = 1, cb_b = 2, cb_zero = 3;
+    const uint32_t pb = get_tile_size(cb_y);
+    const auto sy = TensorAccessor(y_args, y_addr, pb);
+    const auto ss = TensorAccessor(s_args, s_addr, pb);
+    const auto sb = TensorAccessor(b_args, b_addr, pb);
 
     cb_reserve_back(cb_zero, 1);
     volatile tt_l1_ptr uint32_t* zp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_zero));
-    for (uint32_t i = 0; i < (pby >> 2); ++i) zp[i] = 0;
+    for (uint32_t i = 0; i < (pb >> 2); ++i) zp[i] = 0;
     cb_push_back(cb_zero, 1);
 
-    cb_reserve_back(cb_tmp_m, 1);
-    cb_reserve_back(cb_tmp_s, 1);
-    cb_reserve_back(cb_tmp_b, 1);
-    uint32_t wm = get_write_ptr(cb_tmp_m);
-    uint32_t ws = get_write_ptr(cb_tmp_s);
-    uint32_t wb = get_write_ptr(cb_tmp_b);
-    noc_async_read_tile(0, sm, wm);
-    noc_async_read_tile(0, ss, ws);
-    noc_async_read_tile(0, sb, wb);
-    noc_async_read_barrier();
-
-    cb_reserve_back(cb_mhi, 1);
     cb_reserve_back(cb_s, 1);
-    cb_reserve_back(cb_beff, 1);
-    volatile tt_l1_ptr float* mp = reinterpret_cast<volatile tt_l1_ptr float*>(wm);
-    volatile tt_l1_ptr float* sp = reinterpret_cast<volatile tt_l1_ptr float*>(ws);
-    volatile tt_l1_ptr float* bp = reinterpret_cast<volatile tt_l1_ptr float*>(wb);
-    volatile tt_l1_ptr uint16_t* mhip  = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_mhi));
-    volatile tt_l1_ptr uint16_t* sbfp  = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_s));
-    volatile tt_l1_ptr uint16_t* beffp = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_beff));
-
-    for (uint32_t c = 0; c < 16; ++c) {
-        float m0 = mp[c], s0 = sp[c], b0 = bp[c];
-        float m1 = mp[256 + c], s1 = sp[256 + c], b1 = bp[256 + c];
-        uint16_t mh0 = f32_to_bf16_rne(m0);
-        uint16_t mh1 = f32_to_bf16_rne(m1);
-        float mlo0 = m0 - bf16_to_f32(mh0);
-        float mlo1 = m1 - bf16_to_f32(mh1);
-        uint16_t sb0 = f32_to_bf16_rne(s0);
-        uint16_t sb1 = f32_to_bf16_rne(s1);
-        uint16_t be0 = f32_to_bf16_rne(b0 - mlo0 * s0);
-        uint16_t be1 = f32_to_bf16_rne(b1 - mlo1 * s1);
-        for (uint32_t r = 0; r < 16; ++r) {
-            uint32_t i0 = r * 16 + c;
-            uint32_t i1 = 256 + r * 16 + c;
-            uint32_t i2 = 512 + r * 16 + c;
-            uint32_t i3 = 768 + r * 16 + c;
-            mhip[i0] = mh0 ^ 0x8000u; mhip[i2] = mh0 ^ 0x8000u; mhip[i1] = mh1 ^ 0x8000u; mhip[i3] = mh1 ^ 0x8000u;
-            sbfp[i0] = sb0; sbfp[i2] = sb0; sbfp[i1] = sb1; sbfp[i3] = sb1;
-            beffp[i0] = be0; beffp[i2] = be0; beffp[i1] = be1; beffp[i3] = be1;
-        }
-    }
-    cb_push_back(cb_mhi, 1);
+    cb_reserve_back(cb_b, 1);
+    noc_async_read_tile(0, ss, get_write_ptr(cb_s));
+    noc_async_read_tile(0, sb, get_write_ptr(cb_b));
+    noc_async_read_barrier();
     cb_push_back(cb_s, 1);
-    cb_push_back(cb_beff, 1);
+    cb_push_back(cb_b, 1);
 
     uint32_t idx = first_tile, rem = num_tiles;
     while (rem > 0) {
-        const uint32_t blk = rem < 4 ? rem : 4;
+        const uint32_t blk = rem < 8 ? rem : 8;
         cb_reserve_back(cb_y, blk);
         uint32_t w = get_write_ptr(cb_y);
         for (uint32_t i = 0; i < blk; ++i) {
             noc_async_read_tile(idx + i, sy, w);
-            w += pby;
+            w += pb;
         }
         noc_async_read_barrier();
         cb_push_back(cb_y, blk);
@@ -1015,49 +974,47 @@ _AFF_SILU_COMPUTE_SRC = r"""
 
 void kernel_main() {
     const uint32_t num_tiles = get_arg_val<uint32_t>(1);
-    constexpr uint32_t cb_y = 0, cb_mhi = 1, cb_s = 2, cb_beff = 3, cb_zero = 4, cb_d = 5, cb_out = 16;
+    constexpr uint32_t cb_y = 0, cb_s = 1, cb_b = 2, cb_zero = 3, cb_bf = 4, cb_out = 16;
 
-    binary_op_init_common(cb_y, cb_mhi, cb_out);
+    binary_op_init_common(cb_y, cb_s, cb_out);
     cb_wait_front(cb_zero, 1);
-    cb_wait_front(cb_mhi, 1);
     cb_wait_front(cb_s, 1);
-    cb_wait_front(cb_beff, 1);
+    cb_wait_front(cb_b, 1);
+
+    cb_reserve_back(cb_bf, 1);
+    tile_regs_acquire();
+    add_bcast_rows_init_short(cb_zero, cb_b);
+    add_tiles_bcast_rows(cb_zero, cb_b, 0, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_bf);
+    tile_regs_release();
+    cb_push_back(cb_bf, 1);
+    cb_wait_front(cb_bf, 1);
 
     uint32_t rem = num_tiles;
     while (rem > 0) {
-        const uint32_t blk = rem < 4 ? rem : 4;
+        const uint32_t blk = rem < 8 ? rem : 8;
         cb_wait_front(cb_y, blk);
-        cb_reserve_back(cb_d, blk);
-        tile_regs_acquire();
-        add_tiles_init(cb_y, cb_mhi, false);
-        for (uint32_t i = 0; i < blk; ++i) add_tiles(cb_y, cb_mhi, i, 0, i);
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t i = 0; i < blk; ++i) pack_tile(i, cb_d);
-        tile_regs_release();
-        cb_pop_front(cb_y, blk);
-        cb_push_back(cb_d, blk);
-
-        cb_wait_front(cb_d, blk);
         cb_reserve_back(cb_out, blk);
         tile_regs_acquire();
-        mul_bcast_rows_init_short(cb_d, cb_s);
-        for (uint32_t i = 0; i < blk; ++i) mul_tiles_bcast_rows(cb_d, cb_s, i, 0, i);
-        add_tiles_init(cb_zero, cb_beff, true);
-        for (uint32_t i = 0; i < blk; ++i) add_tiles(cb_zero, cb_beff, 0, 0, i);
+        mul_bcast_rows_init_short(cb_y, cb_s);
+        for (uint32_t i = 0; i < blk; ++i) mul_tiles_bcast_rows(cb_y, cb_s, i, 0, i);
+        add_tiles_init(cb_zero, cb_bf, true);
+        for (uint32_t i = 0; i < blk; ++i) add_tiles(cb_zero, cb_bf, 0, 0, i);
         silu_tile_init();
         for (uint32_t i = 0; i < blk; ++i) silu_tile(i);
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t i = 0; i < blk; ++i) pack_tile(i, cb_out);
         tile_regs_release();
-        cb_pop_front(cb_d, blk);
+        cb_pop_front(cb_y, blk);
         cb_push_back(cb_out, blk);
         rem -= blk;
     }
-    cb_pop_front(cb_mhi, 1);
+    cb_pop_front(cb_bf, 1);
     cb_pop_front(cb_s, 1);
-    cb_pop_front(cb_beff, 1);
+    cb_pop_front(cb_b, 1);
     cb_pop_front(cb_zero, 1);
 }
 """
@@ -1074,7 +1031,7 @@ void kernel_main() {
     const auto s_out = TensorAccessor(out_args, out_addr, pb);
     uint32_t idx = first_tile, rem = num_tiles;
     while (rem > 0) {
-        const uint32_t blk = rem < 4 ? rem : 4;
+        const uint32_t blk = rem < 8 ? rem : 8;
         cb_wait_front(cb_out, blk);
         uint32_t r = get_read_ptr(cb_out);
         for (uint32_t i = 0; i < blk; ++i) {
@@ -1545,7 +1502,7 @@ class BlushUNetTTNN:
             compile_time_args=[],
             common_runtime_args=[s, tr, ct],
             runtime_args=rt_c,
-            config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4),
+            config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2),
         )
         k_w = ttnn.KernelDescriptor(
             kernel_source=w_path,
@@ -1658,36 +1615,38 @@ class BlushUNetTTNN:
         return out, ps1, ps2, ncores, n1_cnt, w1, w2
 
     def _stats_finalize(
-        self, ps1: Any, ps2: Any, gamma_f32: Any, ncores: int, n1_cnt: int, w1: int, w2: int, nvox: int
+        self, ps1: Any, ps2: Any, gamma_f32: Any, beta_f32: Any, ncores: int, nvox: int
     ) -> tuple[Any, Any]:
-        """1-core IEEE fp32 Steiner parallel-axis reduction to (mean_f32, scale_f32) tiles."""
+        """1-core IEEE fp32 reduction of per-core sums to (scale, eff_bias) bf16 tiles."""
         import struct
 
         ttnn = self.ttnn
-        mean_t = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, 1, CHANNEL_ALIGN]), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.L1_MEMORY_CONFIG
+        sc = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, 1, CHANNEL_ALIGN]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.L1_MEMORY_CONFIG
         )
-        sc_t = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, 1, CHANNEL_ALIGN]), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.L1_MEMORY_CONFIG
+        eb = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, 1, CHANNEL_ALIGN]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.L1_MEMORY_CONFIG
         )
 
-        def _cb(idx: int, depth: int = 2) -> Any:
-            fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.float32, page_size=4096)
-            return ttnn.CBDescriptor(total_size=depth * 4096, core_ranges=self._c0_grid, format_descriptors=[fmt])
+        def _cb(idx: int, depth: int = 2, dt: Any = ttnn.float32, ps: int = 4096) -> Any:
+            fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=ps)
+            return ttnn.CBDescriptor(total_size=depth * ps, core_ranges=self._c0_grid, format_descriptors=[fmt])
 
-        cbs = [_cb(0, 2), _cb(1, 2), _cb(2, 1), _cb(3, 1), _cb(4, 1), _cb(16, 1), _cb(17, 1)]
+        cbs = [
+            _cb(0, 2), _cb(1, 2), _cb(2, 1), _cb(3, 1), _cb(4, 1), _cb(5, 1),
+            _cb(16, 1, ttnn.bfloat16, 2048), _cb(17, 1, ttnn.bfloat16, 2048),
+        ]
         f2u = lambda x: struct.unpack("<I", struct.pack("<f", float(x)))[0]
-        n1_vox = max(1, w1) * 32
-        n2_vox = max(1, w2) * 32
         r_path, c_path, w_path = self._stats_fin_paths
         ct_r = (
             list(ttnn.TensorAccessorArgs(ps1).get_compile_time_args())
             + list(ttnn.TensorAccessorArgs(ps2).get_compile_time_args())
             + list(ttnn.TensorAccessorArgs(gamma_f32).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(beta_f32).get_compile_time_args())
         )
         ct_w = (
-            list(ttnn.TensorAccessorArgs(mean_t).get_compile_time_args())
-            + list(ttnn.TensorAccessorArgs(sc_t).get_compile_time_args())
+            list(ttnn.TensorAccessorArgs(sc).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(eb).get_compile_time_args())
         )
         k_r = ttnn.KernelDescriptor(
             kernel_source=r_path,
@@ -1695,7 +1654,7 @@ class BlushUNetTTNN:
             core_ranges=self._c0_grid,
             compile_time_args=ct_r,
             common_runtime_args=[
-                ps1.buffer_address(), ps2.buffer_address(), gamma_f32.buffer_address(),
+                ps1.buffer_address(), ps2.buffer_address(), gamma_f32.buffer_address(), beta_f32.buffer_address(),
                 ncores, f2u(1.0 / nvox), f2u(1e-5),
             ],
             runtime_args=ttnn.RuntimeArgs(),
@@ -1715,16 +1674,16 @@ class BlushUNetTTNN:
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=self._c0_grid,
             compile_time_args=ct_w,
-            common_runtime_args=[mean_t.buffer_address(), sc_t.buffer_address()],
+            common_runtime_args=[sc.buffer_address(), eb.buffer_address()],
             runtime_args=ttnn.RuntimeArgs(),
             config=ttnn.WriterConfigDescriptor(),
         )
         prog = ttnn.ProgramDescriptor(kernels=[k_r, k_c, k_w], semaphores=[], cbs=cbs)
-        ttnn.generic_op([ps1, ps2, gamma_f32, mean_t, sc_t], prog)
-        return mean_t, sc_t
+        ttnn.generic_op([ps1, ps2, gamma_f32, beta_f32, sc, eb], prog)
+        return sc, eb
 
-    def _affine_silu(self, y_tile: Any, mean_f32: Any, scale_f32: Any, beta_f32: Any) -> Any:
-        """Single-pass fp32-exact fused silu((y - mean) * scale + beta) across all cores."""
+    def _affine_silu(self, y_tile: Any, scale_t: Any, bias_t: Any) -> Any:
+        """Single-pass blk=8 fused silu(y * scale + eff_bias) across all cores."""
         ttnn = self.ttnn
         from tt_cryo.primitives import core_split
 
@@ -1734,15 +1693,11 @@ class BlushUNetTTNN:
         )
         _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(self.grid, total_tiles, 0)
 
-        def _cb(idx: int, depth: int, dt: Any = ttnn.bfloat16, ps: int = 2048) -> Any:
-            fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=ps)
-            return ttnn.CBDescriptor(total_size=depth * ps, core_ranges=grid, format_descriptors=[fmt])
+        def _cb(idx: int, depth: int = 16) -> Any:
+            fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)
+            return ttnn.CBDescriptor(total_size=depth * 2048, core_ranges=grid, format_descriptors=[fmt])
 
-        cbs = [
-            _cb(0, 16), _cb(1, 1), _cb(2, 1), _cb(3, 1), _cb(4, 1), _cb(5, 8),
-            _cb(6, 1, ttnn.float32, 4096), _cb(7, 1, ttnn.float32, 4096), _cb(8, 1, ttnn.float32, 4096),
-            _cb(16, 16),
-        ]
+        cbs = [_cb(0, 16), _cb(1, 1), _cb(2, 1), _cb(3, 1), _cb(4, 1), _cb(16, 16)]
         rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         first = 0
         for group, per in ((cg1, w1), (cg2, w2)):
@@ -1757,18 +1712,15 @@ class BlushUNetTTNN:
         r_path, c_path, w_path = self._aff_silu_paths
         ct_r = (
             list(ttnn.TensorAccessorArgs(y_tile).get_compile_time_args())
-            + list(ttnn.TensorAccessorArgs(mean_f32).get_compile_time_args())
-            + list(ttnn.TensorAccessorArgs(scale_f32).get_compile_time_args())
-            + list(ttnn.TensorAccessorArgs(beta_f32).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(scale_t).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(bias_t).get_compile_time_args())
         )
         k_r = ttnn.KernelDescriptor(
             kernel_source=r_path,
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=grid,
             compile_time_args=ct_r,
-            common_runtime_args=[
-                y_tile.buffer_address(), mean_f32.buffer_address(), scale_f32.buffer_address(), beta_f32.buffer_address()
-            ],
+            common_runtime_args=[y_tile.buffer_address(), scale_t.buffer_address(), bias_t.buffer_address()],
             runtime_args=rt_r,
             config=ttnn.ReaderConfigDescriptor(),
         )
@@ -1779,7 +1731,7 @@ class BlushUNetTTNN:
             compile_time_args=[],
             common_runtime_args=[],
             runtime_args=rt_c,
-            config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4),
+            config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2),
         )
         k_w = ttnn.KernelDescriptor(
             kernel_source=w_path,
@@ -1791,7 +1743,7 @@ class BlushUNetTTNN:
             config=ttnn.WriterConfigDescriptor(),
         )
         prog = ttnn.ProgramDescriptor(kernels=[k_r, k_c, k_w], semaphores=[], cbs=cbs)
-        ttnn.generic_op([y_tile, mean_f32, scale_f32, beta_f32, out], prog)
+        ttnn.generic_op([y_tile, scale_t, bias_t, out], prog)
         return out
 
     def _conv3d_via_2d(self, x: Any, layer: _TTConvNormAct, b: int, dealloc_in: bool = False) -> Any:
@@ -2096,13 +2048,13 @@ class BlushUNetTTNN:
             )
             y_tile, ps1, ps2, ncores, n1_cnt, w1, w2 = self._depth_shift_add_stats(ob_sh, s, cout)
             ttnn.deallocate(ob_sh)
-            mean_f32, scale_f32 = self._stats_finalize(ps1, ps2, gamma_f32, ncores, n1_cnt, w1, w2, nvox)
+            scale, ebias = self._stats_finalize(ps1, ps2, gamma_f32, beta_f32, ncores, nvox)
             ttnn.deallocate(ps1)
             ttnn.deallocate(ps2)
-            act = self._affine_silu(y_tile, mean_f32, scale_f32, beta_f32)
+            act = self._affine_silu(y_tile, scale, ebias)
             ttnn.deallocate(y_tile)
-            ttnn.deallocate(mean_f32)
-            ttnn.deallocate(scale_f32)
+            ttnn.deallocate(scale)
+            ttnn.deallocate(ebias)
             if return_tile:
                 return act
             if return_both:
