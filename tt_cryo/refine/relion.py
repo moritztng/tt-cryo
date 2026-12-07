@@ -214,14 +214,98 @@ class _Server:
         self.inflight = 0                   # batches reserved on, sent to or running on this chip (under _glock)
         self.t_sent = 0.0                   # timestamp when the last request was written (oldest-running tie-break)
 
+    def _shared_sock_path(self):
+        explicit = os.environ.get("TT_RELION_SERVER_SOCK", "").strip()
+        if explicit:
+            return explicit, False
+        shared = os.environ.get("TT_RELION_SHARED_CHIP", "auto").strip().lower()
+        if shared in ("0", "false", "no", "off"):
+            return None, False
+        world_size = int(os.environ.get("OMPI_COMM_WORLD_SIZE", os.environ.get("PMI_SIZE", "1")) or "1")
+        if shared != "1" and world_size <= 1:
+            return None, False
+        if os.environ.get("RLX_RANK_CHIPS", "").strip():
+            return None, False
+        cid = (self.chip or os.environ.get("TT_VISIBLE_DEVICES", "0")).split(",")[0].strip() or "0"
+        job = (os.environ.get("OMPI_MCA_orte_ess_jobid")
+               or os.environ.get("PMIX_NAMESPACE")
+               or str(os.getppid()))
+        safe_job = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in job)[:48]
+        return "/tmp/tt_relion_shared_%d_chip%s_%s.sock" % (os.getuid(), cid, safe_job), True
+
     def _start(self):
         import subprocess
+        sock_path, auto_spawn = self._shared_sock_path()
+        self._sock_path = sock_path
+        self._auto_spawn = auto_spawn
+        self._sock = None
+        if sock_path:
+            if auto_spawn:
+                import fcntl
+                lock_path = sock_path + ".lock"
+                with open(lock_path, "a+") as lfd:
+                    fcntl.flock(lfd, fcntl.LOCK_EX)
+                    try:
+                        if not self._try_connect(sock_path):
+                            lfd.seek(0)
+                            old_pid = lfd.read().strip()
+                            alive = False
+                            if old_pid.isdigit():
+                                try:
+                                    os.kill(int(old_pid), 0)
+                                    alive = True
+                                except OSError:
+                                    alive = False
+                            if not alive:
+                                pin = ["taskset", "-c", _SERVER_CPUS] if _SERVER_CPUS else []
+                                idle_s = os.environ.get("TT_RELION_SHARED_IDLE_S", "2.0")
+                                sp = subprocess.Popen(
+                                    pin + [_PYTHON, "-m", "tt_cryo.refine.device_server", _FIDELITY,
+                                           "--listen", sock_path, "--idle-exit", idle_s],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    env=self._env, start_new_session=True,
+                                )
+                                lfd.seek(0)
+                                lfd.truncate()
+                                lfd.write(str(sp.pid))
+                                lfd.flush()
+                    finally:
+                        fcntl.flock(lfd, fcntl.LOCK_UN)
+            return
         pin = ["taskset", "-c", _SERVER_CPUS] if _SERVER_CPUS else []
         self.p = subprocess.Popen(pin + [_PYTHON, "-m", "tt_cryo.refine.device_server", _FIDELITY],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self._env, text=True)
 
+    def _try_connect(self, sock_path):
+        import socket
+        import types
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            c.connect(sock_path)
+        except OSError:
+            c.close()
+            return False
+        self._sock = c
+        self.p = types.SimpleNamespace(
+            stdin=c.makefile("w", buffering=1),
+            stdout=c.makefile("r", buffering=1),
+            poll=lambda: None,
+            wait=lambda timeout=None: 0,
+            terminate=lambda: c.close(),
+        )
+        return True
+
     def wait_ready(self, retries=3):
         """Wait for the server's 'ready' handshake after open_device; respawn on transient FW-init timeout."""
+        if getattr(self, "_sock_path", None):
+            if self._sock is not None:
+                return
+            deadline = time.time() + float(os.environ.get("TT_RELION_SHARED_WAIT_S", "60.0"))
+            while time.time() < deadline:
+                if self._try_connect(self._sock_path):
+                    return
+                time.sleep(0.05)
+            raise RuntimeError("shared device server sock=%s timed out waiting to connect" % self._sock_path)
         for attempt in range(retries + 1):
             line = self.p.stdout.readline().strip()
             if line == "ready":
@@ -730,6 +814,8 @@ def shutdown():
         try:
             if s.p is not None and s.p.stdin is not None and not s.p.stdin.closed:
                 s.p.stdin.close()
+            if getattr(s, "_sock", None) is not None:
+                s._sock.close()
         except Exception:
             pass
     for s in srvs:

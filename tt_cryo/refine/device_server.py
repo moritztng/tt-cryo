@@ -74,6 +74,101 @@ class _Stdin:
 STDIN = _Stdin()
 
 
+def _listen_requests(sock_path, idle_exit=0.0):
+    """Serve multiple local clients (e.g. MPI worker ranks sharing one chip) over an AF_UNIX socket."""
+    import selectors
+    import socket
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ls.bind(sock_path)
+    ls.listen(64)
+    sel = selectors.DefaultSelector()
+    sel.register(ls, selectors.EVENT_READ)
+    buf, segs, conns = {}, {}, {}
+    seen_any = False
+    empty_since = None
+    rr = []
+    try:
+        while True:
+            src = next((fd for fd in rr if fd in buf and b"\n" in buf[fd]), None)
+            if src is None:
+                timeout = None
+                if idle_exit > 0.0 and seen_any and not conns:
+                    if empty_since is None:
+                        empty_since = time.time()
+                    rem = idle_exit - (time.time() - empty_since)
+                    if rem <= 0.0:
+                        return
+                    timeout = rem
+                events = sel.select(timeout=timeout)
+                if not events:
+                    if idle_exit > 0.0 and seen_any and not conns and empty_since is not None and (time.time() - empty_since) >= idle_exit:
+                        return
+                    continue
+                for key, _ in events:
+                    if key.fileobj is ls:
+                        c = ls.accept()[0]
+                        fd = c.fileno()
+                        sel.register(c, selectors.EVENT_READ)
+                        buf[fd], segs[fd], conns[fd] = b"", {}, c
+                        rr.append(fd)
+                        seen_any = True
+                        empty_since = None
+                        continue
+                    fd = key.fd
+                    try:
+                        got = os.read(fd, 1 << 16)
+                    except OSError:
+                        got = b""
+                    if got:
+                        buf[fd] += got
+                    else:
+                        sel.unregister(key.fileobj)
+                        key.fileobj.close()
+                        for s_ in segs.pop(fd, {}).values():
+                            s_.close()
+                        buf.pop(fd, None)
+                        conns.pop(fd, None)
+                        if fd in rr:
+                            rr.remove(fd)
+                        if not conns and seen_any:
+                            empty_since = time.time()
+                continue
+            # Rotate round-robin so two MPI ranks share the chip fairly
+            rr.remove(src)
+            rr.append(src)
+            line, _, buf[src] = buf[src].partition(b"\n")
+            c = conns[src]
+            def _say(a, sock=c):
+                try:
+                    sock.sendall(a.encode())
+                except OSError:
+                    pass
+            yield line.decode(), _say, segs[src], False
+    finally:
+        for c in list(conns.values()):
+            try:
+                c.close()
+            except OSError:
+                pass
+        for d_ in segs.values():
+            for s_ in d_.values():
+                try:
+                    s_.close()
+                except Exception:
+                    pass
+        try:
+            ls.close()
+        except OSError:
+            pass
+        if os.path.exists(sock_path):
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+
+
 def _requests(reply, chip, held):
     """The requests in the order they are served, as (line, say, segs, guest): say writes the reply, segs is that
     client's shared segments by name. Without TT_RELION_GUEST that is stdin, line by line."""
@@ -221,7 +316,21 @@ def _tune_glibc_malloc():
 def main():
     _tune_glibc_malloc()
     import signal
-    signal.signal(signal.SIGINT, signal.SIG_IGN)    # a stopped run closes stdin: the loop ends and the totals print
+    listen_sock = None
+    idle_exit = 0.0
+    args = sys.argv[2:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--listen" and i + 1 < len(args):
+            listen_sock = args[i + 1]
+            i += 2
+        elif args[i] == "--idle-exit" and i + 1 < len(args):
+            idle_exit = float(args[i + 1])
+            i += 2
+        else:
+            i += 1
+    if not listen_sock:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)    # a stopped run closes stdin: the loop ends and the totals print
     reply = os.fdopen(os.dup(1), "w", buffering=1)
     os.dup2(2, 1)                       # library chatter goes to stderr, never into the protocol
     from multiprocessing import shared_memory
@@ -258,8 +367,9 @@ def main():
         nc2 = int(os.environ.get("TT_RELION_COARSE_NORM_DIGITS", "0")) or None
         res = Resident(dev, n, n2, nc, nc2)
         res.free = res._dram_free()
-    reply.write("ready\n")
-    reply.flush()
+    if not listen_sock:
+        reply.write("ready\n")
+        reply.flush()
     cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=getattr(ttnn.MathFidelity, sys.argv[1]),
                                           math_approx_mode=False, fp32_dest_acc_en=True,
                                           packer_l1_acc=True)
@@ -272,8 +382,10 @@ def main():
     wavg_n, wavg_s = 0, 0.0             # wavg requests and the seconds in them
     up = mm = down = 0.0
     cpu0 = None
-    for line, say, segs, guest in _requests(reply, cid, lambda: (res.model_key if res is not None else None) or ""):
-        if res is not None and res.hook is None and not guest_mode:
+    req_iter = (_listen_requests(listen_sock, idle_exit=idle_exit) if listen_sock
+                else _requests(reply, cid, lambda: (res.model_key if res is not None else None) or ""))
+    for line, say, segs, guest in req_iter:
+        if res is not None and res.hook is None and not guest_mode and not listen_sock:
             from tt_cryo.refine import resident
             if resident.OVERLAP:
                 res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache)
@@ -303,7 +415,7 @@ def main():
                 split = " up %.4f run %.4f" % spl.t if req["op"] == "splat" else ""       # the batch's upload and kernel seconds
                 print("TTSPLAT %.4f %.4f %s %s%s" % (t0, time.time() - t0, req["op"], " ".join(str(d) for d in req["dims"]), split),
                       file=sys.stderr, flush=True)
-            reply.write("ok\n")
+            say("ok\n")
             continue
         if req.get("op") == "wavg":
             # RELION's wavg sums of N particles as shell sums (Resident.wavg_shells). The segment (wavg_wire): float64 w [O, T]
