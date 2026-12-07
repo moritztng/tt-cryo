@@ -1144,7 +1144,7 @@ class Resident:
             _free(old, t_m)
         return A
 
-    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0, tight_rows=False):
+    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0, tight_rows=True):
         """d2's host part: the row layout, then the particle side (U, V, M, A2 when the chip makes the rows, else
         A, A2) and the norms as float32 hi + lo halves."""
         dr, sel, nb, rows = self._layout(pn, len(xr), hifi4=hifi4, tight_rows=tight_rows)
@@ -1180,9 +1180,9 @@ class Resident:
         hifi4 = COARSE_HIFI4 if has_prior else 0
         need_m = not (hifi4 and ref_key is not None and self.ref_key == (ref_key, self.nc, self.nc2, hifi4))
         with self._on(pkey):
-            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4)
+            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4, tight_rows=True)
 
-    def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None, tight_rows=False):
+    def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None, tight_rows=True):
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
         (tx[r], ty[r]) (phase = x tx + y ty, RELION's units), so particles may bring different numbers of translations.
 
