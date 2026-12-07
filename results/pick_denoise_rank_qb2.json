@@ -201,10 +201,10 @@
       "a100_stock_b64_cls_s": 52133.0,
       "a100_best_b64_cls_s": 67955.0,
       "a100_best_b256_cls_s": 139125.0,
-      "raw_vs_a100_best_b64": 2.339,
-      "perf_per_dollar_dgx_vs_a100_best_b64": 13.65,
-      "perf_per_dollar_pcie_vs_a100_best_b64": 6.24,
-      "perf_per_dollar_dgx_vs_a100_best_b256": 7.52
+      "raw_vs_a100_best_b64": 2.121,
+      "perf_per_dollar_dgx_vs_a100_best_b64": 12.36,
+      "perf_per_dollar_pcie_vs_a100_best_b64": 5.66,
+      "perf_per_dollar_dgx_vs_a100_best_b256": 7.51
     }
   }
 }
