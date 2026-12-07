@@ -72,12 +72,12 @@ All Blackhole timings below were measured on a single Blackhole p300c card with 
 
 | Job | 1x Blackhole | 1x A100 Best Fair | 16-core CPU | vs A100 Raw | Parity vs CPU |
 |---|---:|---:|---:|---:|---|
-| `Class2D` EM (`K=50`, 1,000 ptcls, 2 iters) | **10.65 s** (`dev=0.55 s`) | 18.84 s | 31.33 s | **1.77x** | Agreement 1.0000, weighted corr 1.0000 |
-| `Class2D` VDAM (`K=50`, 1,000 ptcls, 10 iters) | **17.77 s** (`dev=1.61 s`) | 47.11 s | 98.40 s | **2.65x** | Agreement 1.0000, weighted corr 0.999999 |
-| `Class3D` (`K=3`, 40 A, 200 ptcls, 2 iters) | **10.55 s** (`dev=1.41 s`) | 22.87 s | 20.13 s | **2.17x** | Agreement 1.0000, map Pearson 1.0000 |
-| `Class3D` (`K=3`, 15 A, 400 ptcls, 3 iters) | **14.27 s** (`dev=3.78 s`) | 32.07 s | 37.67 s | **2.25x** | Agreement 1.0000, map Pearson 1.0000 |
-| `InitialModel` VDAM (64 px, 500 ptcls, 20 iters) | **34.42 s** (`dev=10.10 s`) | 44.64 s | 87.34 s | **1.30x** (**7.57x/$**) | Map Pearson 1.0000, FSC (>15 A) 1.0000 |
+| `Class2D` EM (`K=50`, 1,000 ptcls, 2 iters) | **8.49 s** (`dev=0.55 s`) | 18.84 s | 31.33 s | **2.22x** | Agreement 1.0000, weighted corr 1.0000 |
+| `Class2D` VDAM (`K=50`, 1,000 ptcls, 10 iters) | **14.70 s** (`dev=1.71 s`) | 47.11 s | 98.40 s | **3.20x** | Agreement 1.0000, weighted corr 0.999999 |
+| `Class3D` (`K=3`, 40 A, 200 ptcls, 2 iters) | **9.70 s** (`dev=1.41 s`) | 22.87 s | 20.13 s | **2.36x** | Agreement 1.0000, map Pearson 1.0000 |
+| `Class3D` (`K=3`, 15 A, 400 ptcls, 3 iters) | **13.55 s** (`dev=3.78 s`) | 32.07 s | 37.67 s | **2.37x** | Agreement 1.0000, map Pearson 1.0000 |
+| `InitialModel` VDAM (64 px, 500 ptcls, 20 iters) | **19.73 s** (`dev=10.94 s`) | 44.64 s | 87.34 s | **2.26x** (**13.20x/$**) | Map Pearson 1.0000, FSC (>15 A) 1.0000 |
 
-**Note on `Class2D` throughput:** Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default; disable with `TT_RELION_MULTI2D=0`) packs all `K` classes per particle into one device call, pairs a compiled OpenMP C reference projector (`project_2d_multi_c`) with an on-chip shift-basis cache and blocked dense-output transpose, and lowers `TT_RELION_COARSE_MIN_WORK=1000000` so early VDAM iterations, `Class3D`, and `InitialModel` run directly on Blackhole. On `K=50` at 256 px (AICLK 1337 to 1350 MHz), 1,000 particles finishes in **10.65 s** on EM (**1.77x** faster than 1x A100 SXM4) and **17.77 s** on VDAM (**2.65x** faster than 1x A100 SXM4).
+**Note on `Class2D` throughput:** Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default; disable with `TT_RELION_MULTI2D=0`) packs all `K` classes per particle into one device call, pairs a compiled OpenMP C reference projector (`project_2d_multi_c`) with an on-chip shift-basis cache and blocked dense-output transpose, and lowers `TT_RELION_COARSE_MIN_WORK=1000000` so early VDAM iterations, `Class3D`, and `InitialModel` run directly on Blackhole. Combined with the lock-free TLS small-volume backprojector and SGD LUT/SIMD patch (`integrations/relion/relion5-bp-tls.patch`), 1,000 particles at 256 px (`K=50`, AICLK 1318 to 1350 MHz) finishes in **8.49 s** on EM (**1.10x** faster than 1x H100 SXM5 and **2.22x** faster than 1x A100 SXM4) and **14.70 s** on VDAM (**1.44x** faster than 1x H100 SXM5 and **3.20x** faster than 1x A100 SXM4).
 
 For full 32-chip Blackhole Galaxy `Refine3D` scaling (1,338 s on EMPIAR-10028 80S ribosome, 2.08x vs 8x A100 at 3.24 A) and complete A100 comparisons, see [benchmarks.md](benchmarks.md).
