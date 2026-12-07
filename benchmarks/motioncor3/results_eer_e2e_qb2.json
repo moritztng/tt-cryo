@@ -1,0 +1,173 @@
+{
+  "host": "Tenstorrent Blackhole QuietBox 2 (4x p300c)",
+  "dataset": {
+    "name": "EMPIAR-10424",
+    "detector": "Thermo Fisher Falcon 4 (EER)",
+    "sample": "Mouse Apoferritin (300 kV Titan Krios, 40 e-/A^2, 0.457 A/px)",
+    "movies_count": 16,
+    "movie_size_mb_median": 177.7,
+    "raw_eer_frames": 434,
+    "eer_compression": 65001,
+    "eer_grouping": 11,
+    "grouped_fractions": 39,
+    "frame_shape": [
+      4096,
+      4096
+    ],
+    "gain_reference": "gainImage_8k_defMasked.mrc"
+  },
+  "align_precision": "fp32",
+  "eer_threads_per_worker": 2,
+  "modes": [
+    {
+      "patch": "1x1",
+      "chips": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "total_movies": 16,
+      "measured_4chip_wall_s": 28.138,
+      "orchestrator_span_s": 38.834,
+      "measured_4chip_movies_per_hour": 2047.0,
+      "effective_s_per_movie_per_chip": 7.035,
+      "stage_breakdown_median_s": {
+        "disk_read_s": 0.1393,
+        "decode_gain_s": 4.3789,
+        "blackhole_compute_s": 6.1749,
+        "mrc_write_s": 0.4723,
+        "serial_sum_s": 11.1654,
+        "overlap_hidden_s": 4.1309
+      },
+      "stage_breakdown_mean_s": {
+        "disk_read_s": 0.1531,
+        "decode_gain_s": 4.192,
+        "blackhole_compute_s": 5.5381,
+        "mrc_write_s": 0.4964
+      },
+      "aiclk_mhz_min_across_chips": 1337.0,
+      "aiclk_mhz_median_across_chips": 1350.0,
+      "per_chip": [
+        {
+          "chip": 0,
+          "movies": 4,
+          "wall_s": 28.138,
+          "movies_per_hour": 511.8,
+          "aiclk_mhz_min": 1343.0,
+          "aiclk_mhz_median": 1350.0
+        },
+        {
+          "chip": 1,
+          "movies": 4,
+          "wall_s": 27.578,
+          "movies_per_hour": 522.2,
+          "aiclk_mhz_min": 1337.0,
+          "aiclk_mhz_median": 1350.0
+        },
+        {
+          "chip": 2,
+          "movies": 4,
+          "wall_s": 27.279,
+          "movies_per_hour": 527.9,
+          "aiclk_mhz_min": 1343.0,
+          "aiclk_mhz_median": 1350.0
+        },
+        {
+          "chip": 3,
+          "movies": 4,
+          "wall_s": 27.876,
+          "movies_per_hour": 516.6,
+          "aiclk_mhz_min": 1343.0,
+          "aiclk_mhz_median": 1350.0
+        }
+      ],
+      "parity_vs_cpu": {
+        "movie": "FoilHole_24015405_Data_24016401_24016403_20200225_0014_Fractions.mrc.eer",
+        "frames": 39,
+        "raw_eer_frames": 434,
+        "shift_rms_vs_cpu_px": 0.000795,
+        "pcc_unweighted": 0.999991,
+        "pcc_dose_weighted": 0.999991,
+        "total_motion_px": 34.468,
+        "cpu_elapsed_s": 9.774,
+        "bh_elapsed_s": 3.274
+      }
+    },
+    {
+      "patch": "5x5",
+      "chips": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "total_movies": 16,
+      "measured_4chip_wall_s": 38.81,
+      "orchestrator_span_s": 39.288,
+      "measured_4chip_movies_per_hour": 1484.2,
+      "effective_s_per_movie_per_chip": 9.702,
+      "stage_breakdown_median_s": {
+        "disk_read_s": 0.1463,
+        "decode_gain_s": 3.6429,
+        "blackhole_compute_s": 8.3356,
+        "mrc_write_s": 0.4274,
+        "serial_sum_s": 12.5523,
+        "overlap_hidden_s": 2.8498
+      },
+      "stage_breakdown_mean_s": {
+        "disk_read_s": 0.144,
+        "decode_gain_s": 3.6144,
+        "blackhole_compute_s": 8.0371,
+        "mrc_write_s": 0.5289
+      },
+      "aiclk_mhz_min_across_chips": 1337.0,
+      "aiclk_mhz_median_across_chips": 1350.0,
+      "per_chip": [
+        {
+          "chip": 0,
+          "movies": 4,
+          "wall_s": 37.495,
+          "movies_per_hour": 384.0,
+          "aiclk_mhz_min": 1337.0,
+          "aiclk_mhz_median": 1350.0
+        },
+        {
+          "chip": 1,
+          "movies": 4,
+          "wall_s": 38.81,
+          "movies_per_hour": 371.0,
+          "aiclk_mhz_min": 1337.0,
+          "aiclk_mhz_median": 1350.0
+        },
+        {
+          "chip": 2,
+          "movies": 4,
+          "wall_s": 37.179,
+          "movies_per_hour": 387.3,
+          "aiclk_mhz_min": 1343.0,
+          "aiclk_mhz_median": 1350.0
+        },
+        {
+          "chip": 3,
+          "movies": 4,
+          "wall_s": 38.049,
+          "movies_per_hour": 378.5,
+          "aiclk_mhz_min": 1343.0,
+          "aiclk_mhz_median": 1350.0
+        }
+      ],
+      "parity_vs_cpu": {
+        "movie": "FoilHole_24015405_Data_24016401_24016403_20200225_0014_Fractions.mrc.eer",
+        "frames": 39,
+        "raw_eer_frames": 434,
+        "shift_rms_vs_cpu_px": 0.001417,
+        "pcc_unweighted": 0.999992,
+        "pcc_dose_weighted": 0.999988,
+        "total_motion_px": 34.463,
+        "cpu_elapsed_s": 10.808,
+        "bh_elapsed_s": 5.802
+      }
+    }
+  ]
+}

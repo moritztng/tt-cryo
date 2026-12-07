@@ -12,7 +12,7 @@ Reuses ``tt_microscopy.primitives.device`` (``open_device``, ``aiclk``),
 
 Usage (on QuietBox 2, ideally wrapped in benchlock.sh):
     PYTHONPATH=. python benchmarks/motioncor3/bench_eer_e2e_qb2.py \
-        --data-dir /home/ttuser/.cache/tt-microscopy/empiar-10424 \
+        --data-dir ~/.cache/tt-microscopy/empiar-10424 \
         --out benchmarks/motioncor3/results_eer_e2e_qb2.json
 """
 
@@ -68,105 +68,110 @@ def _run_worker(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     sync_dir = Path(args.sync_dir)
-
-    cfg = MotionCorrConfig(
-        patch_x=args.patch,
-        patch_y=args.patch,
-        bfactor=args.bfactor,
-        xcf_bin=2,
-        bin_factor=1,
-        dose_per_frame=args.dose_per_frame,
-        pixel_size_angstrom=args.pixel_size,
-        voltage_kv=300.0,
-        backend="blackhole",
-        device_id=chip,
-        eer_grouping=args.eer_grouping,
-        eer_threads=args.eer_threads,
-        align_precision=args.align_precision,
-    )
+    patches = [int(x) for x in str(args.patches).split(",") if x.strip()]
 
     dev = open_device(chip)
     try:
         gain_cache: dict[tuple[str, tuple[int, int] | None, bool], np.ndarray] = {}
-        with MotionCor3Engine(cfg, device=dev) as eng:
-            # Warmup on first movie (discarded from timed metrics)
-            warm_out = out_dir / "_warmup"
-            warm_out.mkdir(parents=True, exist_ok=True)
-            _ = correct_movie(
-                movies[0],
-                warm_out,
-                config=cfg,
-                gain_path=gain_path,
-                engine=eng,
-                gain_cache=gain_cache,
+        mode_payloads: dict[str, dict[str, Any]] = {}
+        for patch in patches:
+            cfg = MotionCorrConfig(
+                patch_x=patch,
+                patch_y=patch,
+                bfactor=args.bfactor,
+                xcf_bin=2,
+                bin_factor=1,
+                dose_per_frame=args.dose_per_frame,
+                pixel_size_angstrom=args.pixel_size,
+                voltage_kv=300.0,
+                backend="blackhole",
+                device_id=chip,
+                eer_grouping=args.eer_grouping,
+                eer_threads=args.eer_threads,
+                align_precision=args.align_precision,
             )
-            shutil.rmtree(warm_out, ignore_errors=True)
+            mode_out = out_dir / f"p{patch}"
+            mode_out.mkdir(parents=True, exist_ok=True)
 
-            # Signal ready and wait for synchronized 4-chip start barrier
-            (sync_dir / f"ready_{chip}").write_text("ok\n", encoding="utf-8")
-            go_file = sync_dir / "go"
-            while not go_file.is_file():
-                time.sleep(0.005)
-
-            clks: list[float] = []
-            stop_ev = threading.Event()
-            sampler = threading.Thread(
-                target=_sample_aiclk_during, args=(chip, stop_ev, clks), daemon=True
-            )
-            sampler.start()
-
-            t_wall0 = time.perf_counter()
-            records: list[dict[str, Any]] = []
-            with ThreadPoolExecutor(max_workers=1) as io_pool:
-                fut = io_pool.submit(
-                    _load_movie_for_motioncorr,
+            with MotionCor3Engine(cfg, device=dev) as eng:
+                # Warmup on first movie (discarded from timed metrics)
+                warm_out = mode_out / "_warmup"
+                warm_out.mkdir(parents=True, exist_ok=True)
+                _ = correct_movie(
                     movies[0],
+                    warm_out,
+                    config=cfg,
                     gain_path=gain_path,
+                    engine=eng,
                     gain_cache=gain_cache,
-                    eer_grouping=cfg.eer_grouping,
-                    eer_threads=cfg.eer_threads,
                 )
-                for idx, mp in enumerate(movies):
-                    preloaded = fut.result()
-                    if idx + 1 < len(movies):
-                        fut = io_pool.submit(
-                            _load_movie_for_motioncorr,
-                            movies[idx + 1],
-                            gain_path=gain_path,
-                            gain_cache=gain_cache,
-                            eer_grouping=cfg.eer_grouping,
-                            eer_threads=cfg.eer_threads,
-                        )
-                    rec = correct_movie(
-                        mp,
-                        out_dir,
-                        config=cfg,
+                shutil.rmtree(warm_out, ignore_errors=True)
+
+                # Signal ready and wait for synchronized 4-chip start barrier
+                (sync_dir / f"ready_p{patch}_{chip}").write_text("ok\n", encoding="utf-8")
+                go_file = sync_dir / f"go_p{patch}"
+                while not go_file.is_file():
+                    time.sleep(0.005)
+
+                clks: list[float] = []
+                stop_ev = threading.Event()
+                sampler = threading.Thread(
+                    target=_sample_aiclk_during, args=(chip, stop_ev, clks), daemon=True
+                )
+                sampler.start()
+
+                t_wall0 = time.perf_counter()
+                records: list[dict[str, Any]] = []
+                with ThreadPoolExecutor(max_workers=1) as io_pool:
+                    fut = io_pool.submit(
+                        _load_movie_for_motioncorr,
+                        movies[0],
                         gain_path=gain_path,
-                        engine=eng,
                         gain_cache=gain_cache,
-                        preloaded=preloaded,
+                        eer_grouping=cfg.eer_grouping,
+                        eer_threads=cfg.eer_threads,
                     )
-                    records.append(rec)
-            t_wall1 = time.perf_counter()
+                    for idx, mp in enumerate(movies):
+                        preloaded = fut.result()
+                        if idx + 1 < len(movies):
+                            fut = io_pool.submit(
+                                _load_movie_for_motioncorr,
+                                movies[idx + 1],
+                                gain_path=gain_path,
+                                gain_cache=gain_cache,
+                                eer_grouping=cfg.eer_grouping,
+                                eer_threads=cfg.eer_threads,
+                            )
+                        rec = correct_movie(
+                            mp,
+                            mode_out,
+                            config=cfg,
+                            gain_path=gain_path,
+                            engine=eng,
+                            gain_cache=gain_cache,
+                            preloaded=preloaded,
+                        )
+                        records.append(rec)
+                t_wall1 = time.perf_counter()
 
-            stop_ev.set()
-            sampler.join(timeout=1.0)
+                stop_ev.set()
+                sampler.join(timeout=1.0)
 
-        payload = {
-            "chip": chip,
-            "patch": f"{args.patch}x{args.patch}",
-            "movies_processed": len(records),
-            "wall_start_s": t_wall0,
-            "wall_end_s": t_wall1,
-            "wall_s": t_wall1 - t_wall0,
-            "aiclk_mhz_median": round(statistics.median(clks), 1) if clks else float(aiclk(chip)),
-            "aiclk_mhz_min": round(min(clks), 1) if clks else float(aiclk(chip)),
-            "aiclk_mhz_max": round(max(clks), 1) if clks else float(aiclk(chip)),
-            "stage_timings": [r["stage_timings_s"] for r in records],
-            "total_motions_px": [round(float(r["total_motion_px"]), 3) for r in records],
-            "frames_per_movie": [int(r["frames"]) for r in records],
-        }
-        Path(args.worker_result).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            mode_payloads[f"{patch}x{patch}"] = {
+                "chip": chip,
+                "patch": f"{patch}x{patch}",
+                "movies_processed": len(records),
+                "wall_start_s": t_wall0,
+                "wall_end_s": t_wall1,
+                "wall_s": t_wall1 - t_wall0,
+                "aiclk_mhz_median": round(statistics.median(clks), 1) if clks else float(aiclk(chip)),
+                "aiclk_mhz_min": round(min(clks), 1) if clks else float(aiclk(chip)),
+                "aiclk_mhz_max": round(max(clks), 1) if clks else float(aiclk(chip)),
+                "stage_timings": [r["stage_timings_s"] for r in records],
+                "total_motions_px": [round(float(r["total_motion_px"]), 3) for r in records],
+                "frames_per_movie": [int(r["frames"]) for r in records],
+            }
+        Path(args.worker_result).write_text(json.dumps(mode_payloads, indent=2) + "\n", encoding="utf-8")
         return 0
     finally:
         ttnn.close_device(dev)
@@ -249,108 +254,12 @@ def _run_parity(args: argparse.Namespace) -> int:
         ttnn.close_device(dev)
 
 
-def _run_4chip_mode(
-    *,
+def _summarize_mode(
     patch: int,
     chips: list[int],
-    movies: list[Path],
-    gain_path: Path | None,
-    eer_grouping: int,
-    eer_threads: int,
-    bfactor: float,
-    dose_per_frame: float,
-    pixel_size: float,
-    align_precision: str,
-    lease_holder: str,
+    worker_results: list[dict[str, Any]],
+    orchestrator_span_s: float,
 ) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix=f"eer_e2e_p{patch}_") as tmp:
-        tmp_path = Path(tmp)
-        sync_dir = tmp_path / "sync"
-        sync_dir.mkdir()
-
-        # Partition movies round-robin across the 4 chips
-        per_chip_movies: dict[int, list[str]] = {c: [] for c in chips}
-        for i, mp in enumerate(movies):
-            per_chip_movies[chips[i % len(chips)]].append(str(mp))
-
-        procs: list[tuple[int, subprocess.Popen[str], Path]] = []
-        for c in chips:
-            m_json = tmp_path / f"movies_{c}.json"
-            m_json.write_text(json.dumps(per_chip_movies[c]), encoding="utf-8")
-            res_json = tmp_path / f"result_{c}.json"
-            out_dir = tmp_path / f"out_{c}"
-
-            per_worker_threads = max(1, (os.cpu_count() or 8) // max(1, len(chips)))
-            env = os.environ.copy()
-            env["TT_VISIBLE_DEVICES"] = str(c)
-            env["TT_BIO_LEASE_CARDS"] = str(c)
-            env["TT_BIO_LEASE_HOLDER"] = lease_holder
-            env["OMP_NUM_THREADS"] = str(per_worker_threads)
-            env["OPENBLAS_NUM_THREADS"] = str(per_worker_threads)
-            env["MKL_NUM_THREADS"] = str(per_worker_threads)
-            env["NUMEXPR_NUM_THREADS"] = str(per_worker_threads)
-
-            cmd = [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "--worker",
-                "--chip",
-                str(c),
-                "--patch",
-                str(patch),
-                "--movies-json",
-                str(m_json),
-                "--out-dir",
-                str(out_dir),
-                "--sync-dir",
-                str(sync_dir),
-                "--worker-result",
-                str(res_json),
-                "--eer-grouping",
-                str(eer_grouping),
-                "--eer-threads",
-                str(eer_threads),
-                "--bfactor",
-                str(bfactor),
-                "--dose-per-frame",
-                str(dose_per_frame),
-                "--pixel-size",
-                str(pixel_size),
-                "--align-precision",
-                align_precision,
-            ]
-            if gain_path is not None:
-                cmd.extend(["--gain", str(gain_path)])
-            proc = subprocess.Popen(cmd, env=env)
-            procs.append((c, proc, res_json))
-
-        # Wait until all 4 workers finish warmup and signal ready
-        deadline = time.perf_counter() + 180.0
-        while True:
-            ready = sum(1 for c in chips if (sync_dir / f"ready_{c}").is_file())
-            if ready == len(chips):
-                break
-            for c, proc, _ in procs:
-                if proc.poll() is not None and proc.returncode != 0:
-                    raise RuntimeError(f"Worker chip {c} exited early with rc={proc.returncode}")
-            if time.perf_counter() > deadline:
-                for _, proc, _ in procs:
-                    proc.terminate()
-                raise TimeoutError("Timed out waiting for 4 workers to warm up")
-            time.sleep(0.05)
-
-        t_go = time.perf_counter()
-        (sync_dir / "go").write_text("go\n", encoding="utf-8")
-
-        worker_results: list[dict[str, Any]] = []
-        for c, proc, res_json in procs:
-            rc = proc.wait(timeout=300)
-            if rc != 0:
-                raise RuntimeError(f"Worker chip {c} failed with rc={rc}")
-            worker_results.append(json.loads(res_json.read_text(encoding="utf-8")))
-        t_done = time.perf_counter()
-
-    # True measured 4-chip wall clock from synchronized start to last worker finish
     wall_s = max(r["wall_s"] for r in worker_results)
     total_movies = sum(r["movies_processed"] for r in worker_results)
     mov_per_hr_4chip = total_movies * 3600.0 / wall_s
@@ -378,7 +287,7 @@ def _run_4chip_mode(
         "chips": chips,
         "total_movies": total_movies,
         "measured_4chip_wall_s": round(wall_s, 3),
-        "orchestrator_span_s": round(t_done - t_go, 3),
+        "orchestrator_span_s": round(orchestrator_span_s, 3),
         "measured_4chip_movies_per_hour": round(mov_per_hr_4chip, 1),
         "effective_s_per_movie_per_chip": round(eff_per_movie_per_chip, 3),
         "stage_breakdown_median_s": {
@@ -411,9 +320,156 @@ def _run_4chip_mode(
     }
 
 
+def _run_4chip_modes(
+    *,
+    patches: list[int],
+    chips: list[int],
+    movies: list[Path],
+    gain_path: Path | None,
+    eer_grouping: int,
+    eer_threads: int,
+    bfactor: float,
+    dose_per_frame: float,
+    pixel_size: float,
+    align_precision: str,
+    lease_holder: str,
+) -> list[dict[str, Any]]:
+    with tempfile.TemporaryDirectory(prefix="eer_e2e_4chip_") as tmp:
+        tmp_path = Path(tmp)
+        sync_dir = tmp_path / "sync"
+        sync_dir.mkdir()
+
+        # Partition movies round-robin across the 4 chips
+        per_chip_movies: dict[int, list[str]] = {c: [] for c in chips}
+        for i, mp in enumerate(movies):
+            per_chip_movies[chips[i % len(chips)]].append(str(mp))
+
+        procs: list[tuple[int, subprocess.Popen[str], Path]] = []
+        try:
+            for c in chips:
+                m_json = tmp_path / f"movies_{c}.json"
+                m_json.write_text(json.dumps(per_chip_movies[c]), encoding="utf-8")
+                res_json = tmp_path / f"result_{c}.json"
+                out_dir = tmp_path / f"out_{c}"
+
+                # Reserve CPU cores evenly across workers (compute BLAS + overlapped EER threads)
+                per_worker_threads = max(1, (os.cpu_count() or 8) // max(1, len(chips) * 2))
+                env = os.environ.copy()
+                env["TT_VISIBLE_DEVICES"] = str(c)
+                env["TT_BIO_LEASE_CARDS"] = str(c)
+                env["TT_BIO_LEASE_HOLDER"] = lease_holder
+                env["OMP_NUM_THREADS"] = str(per_worker_threads)
+                env["OPENBLAS_NUM_THREADS"] = str(per_worker_threads)
+                env["MKL_NUM_THREADS"] = str(per_worker_threads)
+                env["NUMEXPR_NUM_THREADS"] = str(per_worker_threads)
+
+                cmd = [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--worker",
+                    "--chip",
+                    str(c),
+                    "--patches",
+                    ",".join(str(p) for p in patches),
+                    "--movies-json",
+                    str(m_json),
+                    "--out-dir",
+                    str(out_dir),
+                    "--sync-dir",
+                    str(sync_dir),
+                    "--worker-result",
+                    str(res_json),
+                    "--eer-grouping",
+                    str(eer_grouping),
+                    "--eer-threads",
+                    str(eer_threads),
+                    "--bfactor",
+                    str(bfactor),
+                    "--dose-per-frame",
+                    str(dose_per_frame),
+                    "--pixel-size",
+                    str(pixel_size),
+                    "--align-precision",
+                    align_precision,
+                ]
+                if gain_path is not None:
+                    cmd.extend(["--gain", str(gain_path)])
+                proc = subprocess.Popen(cmd, env=env)
+                procs.append((c, proc, res_json))
+
+            spans: dict[int, float] = {}
+            for idx_p, patch in enumerate(patches):
+                deadline = time.perf_counter() + 180.0
+                while True:
+                    ready = sum(1 for c in chips if (sync_dir / f"ready_p{patch}_{c}").is_file())
+                    if ready == len(chips):
+                        break
+                    for c, proc, _ in procs:
+                        if proc.poll() is not None and proc.returncode != 0:
+                            raise RuntimeError(f"Worker chip {c} exited early with rc={proc.returncode}")
+                    if time.perf_counter() > deadline:
+                        raise TimeoutError(f"Timed out waiting for workers to warm up patch {patch}x{patch}")
+                    time.sleep(0.05)
+
+                t_go = time.perf_counter()
+                (sync_dir / f"go_p{patch}").write_text("go\n", encoding="utf-8")
+
+                if idx_p + 1 < len(patches):
+                    next_patch = patches[idx_p + 1]
+                    deadline_done = time.perf_counter() + 300.0
+                    while True:
+                        next_ready = sum(
+                            1 for c in chips if (sync_dir / f"ready_p{next_patch}_{c}").is_file()
+                        )
+                        if next_ready == len(chips):
+                            break
+                        for c, proc, _ in procs:
+                            if proc.poll() is not None and proc.returncode != 0:
+                                raise RuntimeError(
+                                    f"Worker chip {c} exited early with rc={proc.returncode}"
+                                )
+                        if time.perf_counter() > deadline_done:
+                            raise TimeoutError(f"Timed out waiting for patch {patch}x{patch}")
+                        time.sleep(0.05)
+                    spans[patch] = time.perf_counter() - t_go
+                else:
+                    for c, proc, _ in procs:
+                        rc = proc.wait(timeout=300)
+                        if rc != 0:
+                            raise RuntimeError(f"Worker chip {c} failed with rc={rc}")
+                    spans[patch] = time.perf_counter() - t_go
+
+            all_worker_payloads = [
+                json.loads(res_json.read_text(encoding="utf-8")) for _, _, res_json in procs
+            ]
+        finally:
+            for _, proc, _ in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+            for _, proc, _ in procs:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    return [
+        _summarize_mode(
+            patch,
+            chips,
+            [wp[f"{patch}x{patch}"] for wp in all_worker_payloads],
+            spans[patch],
+        )
+        for patch in patches
+    ]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data-dir", type=Path, default=Path("/home/ttuser/.cache/tt-microscopy/empiar-10424"))
+    ap.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path.home() / ".cache" / "tt-microscopy" / "empiar-10424",
+    )
     ap.add_argument("--chips", type=str, default="0,1,2,3")
     ap.add_argument("--eer-grouping", type=int, default=11)
     ap.add_argument("--eer-threads", type=int, default=2)
@@ -427,7 +483,7 @@ def main() -> int:
     ap.add_argument("--worker", action="store_true")
     ap.add_argument("--parity-only", action="store_true")
     ap.add_argument("--chip", type=int, default=0)
-    ap.add_argument("--patch", type=int, default=1)
+    ap.add_argument("--patches", type=str, default="1,5")
     ap.add_argument("--movies-json", type=str, default="")
     ap.add_argument("--movie", type=str, default="")
     ap.add_argument("--gain", type=str, default="")
@@ -493,27 +549,26 @@ def main() -> int:
         parity = json.loads(parity_json.read_text(encoding="utf-8"))
     print("Parity vs CPU:", json.dumps(parity, indent=2), flush=True)
 
-    # 2. Run measured 4-chip concurrent E2E for 1x1 and 5x5
-    modes: list[dict[str, Any]] = []
-    for patch in (1, 5):
-        res = _run_4chip_mode(
-            patch=patch,
-            chips=chips,
-            movies=movies,
-            gain_path=gain_path,
-            eer_grouping=args.eer_grouping,
-            eer_threads=args.eer_threads,
-            bfactor=args.bfactor,
-            dose_per_frame=args.dose_per_frame,
-            pixel_size=args.pixel_size,
-            align_precision=args.align_precision,
-            lease_holder=args.lease_holder,
-        )
-        res["parity_vs_cpu"] = parity[f"{patch}x{patch}"]
-        modes.append(res)
+    # 2. Run measured 4-chip concurrent E2E for 1x1 and 5x5 in one persistent 4-worker session
+    patches = [int(x) for x in args.patches.split(",") if x.strip()]
+    modes = _run_4chip_modes(
+        patches=patches,
+        chips=chips,
+        movies=movies,
+        gain_path=gain_path,
+        eer_grouping=args.eer_grouping,
+        eer_threads=args.eer_threads,
+        bfactor=args.bfactor,
+        dose_per_frame=args.dose_per_frame,
+        pixel_size=args.pixel_size,
+        align_precision=args.align_precision,
+        lease_holder=args.lease_holder,
+    )
+    for res in modes:
+        res["parity_vs_cpu"] = parity[res["patch"]]
         sb = res["stage_breakdown_median_s"]
         print(
-            f"4-CHIP EER E2E {patch}x{patch}: {res['measured_4chip_movies_per_hour']:.1f} mov/hr "
+            f"4-CHIP EER E2E {res['patch']}: {res['measured_4chip_movies_per_hour']:.1f} mov/hr "
             f"({res['total_movies']} movies in {res['measured_4chip_wall_s']:.2f} s; "
             f"disk={sb['disk_read_s']*1000:.0f}ms dec+gain={sb['decode_gain_s']*1000:.0f}ms "
             f"bh={sb['blackhole_compute_s']*1000:.0f}ms wr={sb['mrc_write_s']*1000:.0f}ms "
