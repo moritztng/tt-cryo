@@ -18,7 +18,7 @@ Every performance number in `tt-cryo` follows two rules:
 
 ## Summary: Blackhole vs NVIDIA H100 SXM5
 
-Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing anchors (**3.95x to 22.69x/$** vs DGX H100, **2.11x to 12.10x/$** vs conservative H100 PCIe), and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC and real `.eer`), every RELION `Class2D` (EM and VDAM), `Class3D` (40 A and 15 A), and `Refine3D` MPI (64 px) workload, Blush `128^3`, `192^3`, `256^3`, and RELION hook, Topaz-Denoise (`unet` and `unet-small`), `ClassRanker v1.0` (`B=64`), and CPU-only Bayesian Polishing / CTF Refinement.
+Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing anchors (**3.95x to 22.69x/$** vs DGX H100, **2.11x to 12.10x/$** vs conservative H100 PCIe), and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC and real `.eer`), all 6 RELION workloads (`Class2D` EM and VDAM, `Class3D` 40 A and 15 A, `InitialModel` VDAM, and `Refine3D` MPI 64 px), all 4 Blush 3D U-Net sizes (`128^3` through `360^3`) plus the RELION hook, Topaz-Denoise (`unet` and `unet-small`), `ClassRanker v1.0` (`B=64`), and CPU-only Bayesian Polishing / CTF Refinement.
 
 | Workload | 1x Blackhole | 1x H100 Stock | 1x H100 Best Fair | Raw vs Fair | Per-$ (DGX / QuietBox 2) | Per-$ (PCIe / QuietBox 2) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -28,13 +28,13 @@ Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing
 | **RELION `Class2D` VDAM 1k** (`256 px, K=50, 10 it`) | **14.70 s** | 22.98 s | 21.10 s (`--j 8 --preread`) | **1.44x** | **17.94x** | **9.57x** |
 | **RELION `Class3D` 40 A** (`256 px, K=3, 200 ptcls`) | **9.70 s** | 11.79 s | 11.57 s (`--j 8 --preread`) | **1.19x** | **14.91x** | **7.95x** |
 | **RELION `Class3D` 15 A** (`256 px, K=3, 400 ptcls`) | **13.55 s** | 17.54 s | 16.88 s (`--j 8 --preread`) | **1.25x** | **15.58x** | **8.31x** |
-| **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | 14.71 s (12.55 s warm) | 15.06 s | **13.79 s** (`--j 8 --preread`) | 0.94x (**1.02x** vs stock) | **11.72x** | **6.25x** |
+| **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | **12.17 s** (`12.08 s` min) | 15.06 s | 13.79 s (`--j 8 --preread`) | **1.13x** (**1.24x** vs stock) | **14.16x** | **7.55x** |
 | **RELION `Refine3D` MPI** (`64 px`, 1x BH vs 1x H100) | **12.70 s** | 26.08 s | 20.94 s (`--j 8 --preread`) | **1.65x** | **20.61x** | **10.99x** |
 | **Blush RELION hook `182^3`** (EMPIAR-11807 88 kDa) | **1.75 s** | 2.31 s | 2.31 s (stock hook) | **1.32x** | **16.48x** | **8.79x** |
-| **Blush 3D U-Net `128^3`** (27 blk) | **0.150 s** | 0.785 s | 0.160 s (`B=16`) | **1.07x** (**5.23x** vs stock) | **13.36x** | **7.12x** |
-| **Blush 3D U-Net `192^3`** (117 blk) | **0.617 s** | 4.097 s | 0.680 s (`B=16`) | **1.10x** (**6.64x** vs stock) | **13.79x** | **7.35x** |
-| **Blush 3D U-Net `256^3`** (287 blk) | **1.535 s** | 9.002 s | 2.375 s (`B=16`) | **1.55x** (**5.87x** vs stock) | **19.35x** | **10.32x** |
-| **Blush 3D U-Net `360^3`** (913 blk) | 4.875 s | 32.588 s | **4.521 s** (`B=16`) | 0.93x (**6.69x** vs stock) | **11.59x** | **6.18x** |
+| **Blush 3D U-Net `128^3`** (27 blk) | **0.138 s** | 0.785 s | 0.160 s (`B=16`) | **1.16x** (**5.68x** vs stock) | **14.46x** | **7.71x** |
+| **Blush 3D U-Net `192^3`** (117 blk) | **0.557 s** | 4.097 s | 0.680 s (`B=16`) | **1.22x** (**7.36x** vs stock) | **15.26x** | **8.14x** |
+| **Blush 3D U-Net `256^3`** (287 blk) | **1.356 s** | 9.002 s | 2.375 s (`B=16`) | **1.75x** (**6.64x** vs stock) | **21.90x** | **11.68x** |
+| **Blush 3D U-Net `360^3`** (913 blk) | **4.291 s** | 32.588 s | 4.521 s (`B=16`) | **1.05x** (**7.59x** vs stock) | **13.17x** | **7.02x** |
 | **Topaz-Denoise `unet`** (`3838x3710`) | **0.296 s** (`1280+96` tiled) | 1.100 s | 0.302 s (full-frame `fp16`) | **1.02x** (**3.72x** vs stock) | **12.73x** | **6.79x** |
 | **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.287 s** (`1280+96` tiled) | 1.054 s | 0.292 s (full-frame `bf16`) | **1.02x** (**3.67x** vs stock) | **12.70x** | **6.78x** |
 | **Topaz `resnet8_u64` strided `s=4`** | 318.62 mic/s | 138.21 mic/s | **718.72 mic/s** (`bf16 B=16`) | 0.44x (**2.31x** vs stock) | **5.54x** | **2.96x** |
@@ -44,7 +44,7 @@ Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing
 | **Bayesian Polish `128x40`** (CPU-only in RELION) | **18,115 fr/s** | 761 fr/s (224-core Xeon) | 761 fr/s (CPU-only) | **23.8x** vs host CPU | n/a | n/a |
 | **CTF Refine `256`** defocus / all 4 (CPU-only) | **2,064 / 1,330 ptcl/s** | 113 / 64 ptcl/s (Xeon) | 113 / 64 ptcl/s (CPU-only) | **18.3x / 20.9x** vs host CPU | n/a | n/a |
 
-Where H100 SXM5 wins on raw latency: small-box `InitialModel` VDAM (`64 px`, 14.71 s benchlocked vs 13.79 s on H100's 224-core Xeon host; 12.55 s warm on Blackhole), large-batch neural workloads (`Topaz`, `ClassRanker B=256`, `Blush` at `360^3`), and HBM3-bandwidth-bound Box-256 2D FFT (where Blackhole hits 99.9% of physical GDDR6 roofline at `794.0k img/s`), while Blackhole still leads by **3.95x to 11.72x/$** vs DGX H100.
+Where H100 SXM5 wins on raw latency: large-batch neural workloads (`Topaz`, `ClassRanker B=256`) and HBM3-bandwidth-bound Box-256 2D FFT (where Blackhole hits 99.9% of physical GDDR6 roofline at `794.0k img/s`), while Blackhole still leads by **3.95x to 10.41x/$** vs DGX H100.
 
 ## Summary: Blackhole vs NVIDIA A100 SXM4
 
@@ -55,13 +55,13 @@ Where H100 SXM5 wins on raw latency: small-box `InitialModel` VDAM (`64 px`, 14.
 | **RELION `Class2D` VDAM 1k** (`256 px, K=50, 10 it`) | **14.70 s** | 47.11 s | 47.11 s (`--j 4`) | **3.20x** | **18.69x** | **8.55x** |
 | **RELION `Class3D` 40 A** (`256 px, K=3, 200 ptcls`) | **9.70 s** | 23.70 s | 22.87 s (`--j 16 --preread`) | **2.36x** | **13.76x** | **6.29x** |
 | **RELION `Class3D` 15 A** (`256 px, K=3, 400 ptcls`) | **13.55 s** | 34.35 s | 32.07 s (`--j 16 --preread`) | **2.37x** | **13.81x** | **6.31x** |
-| **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | **14.71 s** | 44.64 s | 44.64 s (`--j 4`) | **3.03x** | **17.70x** | **8.09x** |
+| **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | **12.17 s** | 44.64 s | 44.64 s (`--j 4`) | **3.67x** | **21.40x** | **9.78x** |
 | **RELION `Refine3D` MPI** (`64 px`, 1x BH vs 1x A100) | **12.70 s** | 42.40 s | 41.86 s (`--j 8 --preread`) | **3.30x** | **19.23x** | **8.79x** |
 | **Blush RELION hook `182^3`** (EMPIAR-11807 88 kDa) | **1.75 s** | 2.33 s | 2.33 s (stock hook) | **1.33x** | **7.77x** | **3.55x** |
-| **Blush 3D U-Net `128^3`** (27 blk) | **0.150 s** | 1.05 s | 0.43 s (`fp16 B=16`) | **2.90x** (**6.97x** vs stock) | **16.90x** | **7.73x** |
-| **Blush 3D U-Net `192^3`** (117 blk) | **0.617 s** | 3.29 s | 0.82 s (`fp16 B=16`) | **1.32x** (**5.33x** vs stock) | **7.72x** | **3.53x** |
-| **Blush 3D U-Net `256^3`** (287 blk) | **1.535 s** | 8.74 s | 2.50 s (`fp16 B=16`) | **1.63x** (**5.69x** vs stock) | **9.51x** | **4.35x** |
-| **Blush 3D U-Net `360^3`** (913 blk) | **4.875 s** | 25.74 s | 6.53 s (`fp16 B=16`) | **1.34x** (**5.28x** vs stock) | **7.81x** | **3.57x** |
+| **Blush 3D U-Net `128^3`** (27 blk) | **0.138 s** | 1.05 s | 0.43 s (`fp16 B=16`) | **3.11x** (**7.59x** vs stock) | **18.14x** | **8.29x** |
+| **Blush 3D U-Net `192^3`** (117 blk) | **0.557 s** | 3.29 s | 0.82 s (`fp16 B=16`) | **1.47x** (**5.91x** vs stock) | **8.59x** | **3.93x** |
+| **Blush 3D U-Net `256^3`** (287 blk) | **1.356 s** | 8.74 s | 2.50 s (`fp16 B=16`) | **1.84x** (**6.45x** vs stock) | **10.76x** | **4.92x** |
+| **Blush 3D U-Net `360^3`** (913 blk) | **4.291 s** | 25.74 s | 6.53 s (`fp16 B=16`) | **1.52x** (**6.00x** vs stock) | **8.88x** | **4.06x** |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **144,115 / 179,305 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | **2.12x** (`B=64`) / **1.29x** (`B=256`) | **12.36x** (`B=64`) / **7.51x** (`B=256`) | **5.66x** (`B=64`) / **3.44x** (`B=256`) |
 | **Topaz-Denoise `unet`** (`3838x3710`) | **0.296 s** (`1280+96` tiled) | 1.864 s (tiled) | 0.373 s (full-frame `fp16`) | **1.26x** (**6.30x** vs stock) | **7.35x** | **3.36x** |
 | **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.287 s** (`1280+96` tiled) | 1.814 s (tiled) | 0.359 s (full-frame `fp16`) | **1.25x** (**6.32x** vs stock) | **7.29x** | **3.34x** |
@@ -91,10 +91,10 @@ Measured on one Blackhole p300c card (`workstation` preset with warm kernel cach
 | `Class2D` VDAM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 10 iters | **14.70 s** (`dev=1.71 s`) | 47.11 s | 98.40 s | **3.20x** | Agreement 1.0000, psi MAD 0.0 deg, corr 0.999999 | 1318 to 1350 MHz |
 | `Class3D` (`K=3`, 40 A) | 256 px, 200 ptcls, 2 iters | **9.70 s** (`dev=1.41 s`) | 22.87 s | 20.13 s | **2.36x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1343 to 1350 MHz |
 | `Class3D` (`K=3`, 15 A) | 256 px, 400 ptcls, 3 iters | **13.55 s** (`dev=3.78 s`) | 32.07 s | 37.67 s | **2.37x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1337 to 1350 MHz |
-| `InitialModel` VDAM | 64 px tutorial, 500 ptcls, 20 iters | **14.71 s** (`dev=7.42 s`) | 44.64 s | 87.34 s | **3.03x** (**17.70x/$**) | Map Pearson 1.0000, FSC (>15 A) 1.0000 | 1325 to 1350 MHz |
+| `InitialModel` VDAM | 64 px tutorial, 500 ptcls, 20 iters | **12.17 s** (`dev=6.24 s`) | 44.64 s | 87.34 s | **3.67x** (**21.40x/$**) | Map Pearson 1.0000, FSC (>15 A) 1.0000 | 1325 to 1350 MHz |
 | `Refine3D` MPI (`-np 3`) | 64 px tutorial, 500 ptcls | **12.70 s** (1 chip, `dev=0.58 s`) | 41.86 s (1 GPU) | 52.33 s | **3.30x** (**19.23x/$**) | Full/half Pearson 1.0000, FSC 1.0000, 8.71 A | 1343 to 1350 MHz |
 
-Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default) collapses all `K` classes per particle into one device call, pairs a compiled OpenMP C reference projector (`project_2d_multi_c`) with an on-chip shift-basis cache and blocked dense-output transpose, and uses `HiFi4` on the 2D multi-class path while keeping 3D coarse passes on Ozaki (`COARSE_HIFI4=0`) for exact 1.0000 map parity at 15 A. Combining that with the lock-free TLS small-volume backprojector (`integrations/relion/relion5-bp-tls.patch`), the radix-sort and packed fine-pass patch (`integrations/relion/relion5-host-fast.patch`), and multi-client 1-chip MPI sharing (`device_server.py --listen`), 1x Blackhole beats 1x H100 SXM5 raw on all four 256 px `Class2D`/`Class3D` jobs (`1.10x` to `1.44x`) and 64 px `Refine3D` MPI (**12.70 s**, `1.65x` raw vs H100, `3.30x` raw vs A100), and cuts `InitialModel` VDAM wall time to **14.71 s** benchlocked (`12.55 s` warm, `3.03x` raw vs A100). On 256 px `Class2D`, device compute is 6.5% of EM wall time (0.55 s / 8.49 s) and 11.6% of VDAM wall time (1.71 s / 14.70 s).
+Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default) collapses all `K` classes per particle into one device call, pairs a compiled OpenMP C reference projector (`project_2d_multi_c`) with an on-chip shift-basis cache and blocked dense-output transpose, and uses `HiFi4` on the 2D multi-class path while keeping 3D coarse passes on Ozaki (`COARSE_HIFI4=0`) with tight row-bucket padding (`tight_rows=True`) for exact 1.0000 map parity at 15 A. Combining that with the lock-free TLS small-volume backprojector (`integrations/relion/relion5-bp-tls.patch`), the radix-sort and packed fine-pass patch (`integrations/relion/relion5-host-fast.patch`), and multi-client 1-chip MPI sharing (`device_server.py --listen`), 1x Blackhole beats 1x H100 SXM5 raw on all 6 RELION-5 jobs (`Class2D` EM/VDAM, `Class3D` 40 A/15 A, `InitialModel` VDAM at **12.17 s** [`1.13x` raw vs H100, `3.67x` raw vs A100], and 64 px `Refine3D` MPI at **12.70 s** [`1.65x` raw vs H100, `3.30x` raw vs A100]). On 256 px `Class2D`, device compute is 6.5% of EM wall time (0.55 s / 8.49 s) and 11.6% of VDAM wall time (1.71 s / 14.70 s).
 
 ## 3. Blush 3D U-Net Regularization & Small-Particle (<100 kDa) Validation
 
@@ -102,15 +102,15 @@ Measured on EMPIAR-11807 / EMD-17754 (88 kDa Human CAK-CT7030 kinase, `strides=3
 
 | Box / Test | Blocks | 1x Blackhole | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | Active AICLK |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| 128^3 | 27 | **0.150 s** (5.01 ms/blk) | 1.05 s (20.3 ms/blk) | 0.43 s (2.19 ms/blk) | 3.04 s | 0.999860 | 0.999880 | 1350 MHz |
-| 192^3 | 117 | **0.617 s** (4.81 ms/blk) | 3.29 s (20.2 ms/blk) | 0.82 s (2.11 ms/blk) | 15.68 s | 0.999862 | 0.999872 | 1343 to 1350 MHz |
-| 256^3 | 287 | **1.535 s** (4.81 ms/blk) | 8.74 s (20.7 ms/blk) | 2.50 s (2.20 ms/blk) | 32.57 s | 0.999579 | 0.999367 | 1325 to 1350 MHz |
-| 360^3 (non-32) | 913 | **4.875 s** (4.79 ms/blk) | 25.74 s (20.5 ms/blk) | 6.53 s (2.15 ms/blk) | 1.01 s/1-blk ref | 0.999908 (center64) | 0.999923 (center64) | 1318 to 1350 MHz |
+| 128^3 | 27 | **0.138 s** (4.62 ms/blk) | 1.05 s (20.3 ms/blk) | 0.43 s (2.19 ms/blk) | 3.07 s | 0.999942 | 0.999939 | 1337 to 1350 MHz |
+| 192^3 | 117 | **0.557 s** (4.45 ms/blk) | 3.29 s (20.2 ms/blk) | 0.82 s (2.11 ms/blk) | 12.22 s | 0.999825 | 0.999820 | 1337 to 1350 MHz |
+| 256^3 | 287 | **1.356 s** (4.46 ms/blk) | 8.74 s (20.7 ms/blk) | 2.50 s (2.20 ms/blk) | 29.32 s | 0.999481 | 0.999195 | 1325 to 1350 MHz |
+| 360^3 (non-32) | 913 | **4.291 s** (4.43 ms/blk) | 25.74 s (20.5 ms/blk) | 6.53 s (2.15 ms/blk) | 0.79 s/1-blk ref | 0.999873 (center64) | 0.999890 (center64) | 1325 to 1350 MHz |
 | EMPIAR-11807 88 kDa (`182^3`) | 81 | **1.78 s** (1.08 s model) | 1.94 s (63 blk) | 0.88 s (63 blk) | 8.78 s | 0.999933 / 0.999942 | 0.9997 | 1337 to 1343 MHz |
 | EMPIAR-11807 low-SNR (1.5x noise) | 81 | Recovers 8.33 A -> **3.007 A** | **3.007 A** | **3.007 A** | **3.007 A** | 0.999859 / 0.999850 | 0.9999 | 1343+ MHz |
 | RELION-5 `external_reconstruct.star` hook | 81 | **1.75 s** (`mode=refine`) | 2.33 s (63 blk stock) | 2.33 s (stock hook) | n/a | Verified E2E (0 NaNs) | n/a | 1350 MHz med |
 
-On 1x Blackhole, Blush beats stock upstream `relion-blush` on A100 raw across every volume size (5.28x to 6.97x, and 1.33x on the RELION external reconstruct hook), beats custom batched `fp16 B=16` A100 raw across all four volume sizes (`128^3`: 2.90x, `192^3`: 1.32x, `256^3`: 1.63x, `360^3`: 1.34x), beats H100 SXM5 fair `B=16` raw on three of four sizes (`128^3`: 1.07x, `192^3`: 1.10x, `256^3`: **1.55x faster** at `1.535 s` vs `2.375 s`), and beats A100 fair per dollar under both pricing anchors (**7.72x to 16.90x/$** DGX, **3.53x to 7.73x/$** PCIe). See [`docs/blush.md`](blush.md).
+On 1x Blackhole, Blush beats stock upstream `relion-blush` on A100 raw across every volume size (5.91x to 7.59x, and 1.33x on the RELION external reconstruct hook), beats custom batched `fp16 B=16` A100 raw across all four volume sizes (`128^3`: 3.11x, `192^3`: 1.47x, `256^3`: 1.84x, `360^3`: 1.52x), beats H100 SXM5 fair `B=16` raw across all four sizes (`128^3`: 1.16x, `192^3`: 1.22x, `256^3`: **1.75x faster** at `1.356 s` vs `2.375 s`, `360^3`: 1.05x at `4.291 s` vs `4.521 s`), and beats A100 fair per dollar under both pricing anchors (**8.59x to 18.14x/$** DGX, **3.93x to 8.29x/$** PCIe). See [`docs/blush.md`](blush.md).
 
 ## 4. Picking, Denoising, and 2D Class Ranking (1x Blackhole vs 1x A100 SXM4 & CPU)
 

@@ -13,7 +13,7 @@ regularization, gold-standard 3D auto-refinement, CTF refinement, Bayesian polis
 microscope-side live QC through one RELION STAR-native CLI.
 
 - **2.08x faster, 3.31x per dollar vs 8x NVIDIA A100** on full EMPIAR-10028 80S ribosome `Refine3D` (22m 18s on 1x Blackhole Galaxy vs 46m 23s on 8x A100, 3.24 Å masked).
-- **3.95x to 22.69x per dollar vs 1x NVIDIA H100 SXM5** across every stage (beats H100 raw on MotionCor3 `1.62x-1.82x` MRC and `1.47x-1.93x` real `.eer`, RELION `Class2D`/`Class3D`/`Refine3D` `1.10x-1.65x`, Blush `128^3`/`192^3`/`256^3` & hook `1.07x-1.55x`, Topaz-Denoise `1.02x`, and ClassRanker `B=64` `1.08x`), plus **1.02x to 3.30x faster raw vs 1x A100** across RELION classification, InitialModel, Refine3D, all four Blush sizes, Topaz-Denoise, Topaz `s=4`, and ClassRanker `B=64`/`B=256`.
+- **3.95x to 22.69x per dollar vs 1x NVIDIA H100 SXM5** across every stage (beats H100 raw on MotionCor3 `1.62x-1.82x` MRC and `1.47x-1.93x` real `.eer`, all 6 RELION `Class2D`/`Class3D`/`InitialModel`/`Refine3D` jobs `1.10x-1.65x`, all 4 Blush sizes & hook `1.05x-1.75x`, Topaz-Denoise `1.02x`, and ClassRanker `B=64` `1.08x`), plus **1.02x to 3.67x faster raw vs 1x A100** across RELION classification, InitialModel, Refine3D, all four Blush sizes, Topaz-Denoise, Topaz `s=4`, and ClassRanker `B=64`/`B=256`.
 - **Commercial-safe defaults** with standard RELION STAR, MRC2014, native Falcon 4 `.eer`, and TIFF support (no academic-only tools such as crYOLO or MotionCor2).
 
 ## Quick start
@@ -97,9 +97,9 @@ for PCIe pricing (H100 PCIe $25k, A100 PCIe $10k), stock vs fair baselines, raw 
 
 | Workload | 1x Blackhole | 1x H100 SXM5 Fair | 1x A100 SXM4 Fair (or CPU) | Speedup (Raw / DGX/$) | Parity |
 |---|---|---|---|---|---|
-| **RELION `InitialModel` VDAM** (64 px, 500 ptcls) | **14.71 s** (12.55 s warm) | 13.79 s | 44.64 s (A100) | **11.7x/$** vs H100; **3.03x** raw (**17.7x/$**) vs A100 | Map Pearson 1.0000, FSC (>15 A) 1.0000 |
+| **RELION `InitialModel` VDAM** (64 px, 500 ptcls) | **12.17 s** (1x chip) | 13.79 s | 44.64 s (A100) | **1.13x** raw (**14.2x/$**) vs H100; **3.67x** raw (**21.4x/$**) vs A100 | Map Pearson 1.0000, FSC (>15 A) 1.0000 |
 | **RELION `Refine3D` MPI** (64 px, 500 ptcls) | **12.70 s** (1x chip) | 20.94 s | 41.86 s (A100) | **1.65x** raw (**20.6x/$**) vs H100; **3.30x** raw (**19.2x/$**) vs A100 | Full/half Pearson 1.0000, 8.71 A |
-| **Blush 3D U-Net** (`128^3` / `192^3` / `256^3` / `360^3`) | **0.15 / 0.62 / 1.53 / 4.87 s** | 0.16 / 0.68 / 2.38 / 4.52 s (`B=16`) | 0.43 / 0.82 / 2.50 / 6.53 s (`fp16 B=16`) | **1.07x-1.55x** raw `128^3`-`256^3` (**11.6x-19.4x/$**) vs H100; **1.32x-2.90x** raw (**7.72x-16.9x/$**) vs A100 | PCC >= 0.9995, FSC >= 0.9993, 0 NaNs |
+| **Blush 3D U-Net** (`128^3` / `192^3` / `256^3` / `360^3`) | **0.14 / 0.56 / 1.36 / 4.29 s** | 0.16 / 0.68 / 2.38 / 4.52 s (`B=16`) | 0.43 / 0.82 / 2.50 / 6.53 s (`fp16 B=16`) | **1.05x-1.75x** raw all 4 (**13.2x-21.9x/$**) vs H100; **1.47x-3.11x** raw (**8.59x-18.1x/$**) vs A100 | PCC >= 0.9994, FSC >= 0.9991, 0 NaNs |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **144,115 / 179,305 cls/s** | 133,686 / 215,359 cls/s | 67,955 / 139,125 cls/s | **1.08x** raw `B=64` (**13.5x / 10.4x/$**) vs H100; **2.12x / 1.29x** raw (**12.4x / 7.51x/$**) vs A100 | PCC 0.999947, 100% selection match |
 | **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **18,115 / 6,110 fr/s** | 761 fr/s (224-core Xeon) | 870 / 274 fr/s (16-core CPU) | **23.8x** vs H100 host CPU; **20.8x / 22.3x** vs 16-core CPU | Shift RMS 0.00045 / 0.00078 px, PCC 0.999999 |
 | **CTF Refinement** (`box 256`, defocus / all 4) | **2,064 / 1,330 ptcl/s** | 113 / 64 ptcl/s (224-core Xeon) | 174 / 101 ptcl/s (16-core CPU) | **18.3x / 20.9x** vs H100 host CPU; **11.8x / 13.2x** vs 16-core CPU | Defocus RMS 0.00130 A, 0 NaNs |
