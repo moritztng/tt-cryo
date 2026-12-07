@@ -18,12 +18,12 @@ Every performance number in `tt-cryo` follows two rules:
 
 ## Summary: Blackhole vs NVIDIA H100 SXM5
 
-Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing anchors (**3.95x to 20.61x/$** vs DGX H100, **2.11x to 10.99x/$** vs conservative H100 PCIe), and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC), every RELION `Class2D` (EM and VDAM), `Class3D` (40 A and 15 A), and `Refine3D` MPI (64 px) workload, Blush `128^3`, `192^3`, `256^3`, and RELION hook, Topaz-Denoise (`unet` and `unet-small`), `ClassRanker v1.0` (`B=64`), and CPU-only Bayesian Polishing / CTF Refinement.
+Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing anchors (**3.95x to 22.69x/$** vs DGX H100, **2.11x to 12.10x/$** vs conservative H100 PCIe), and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC and real `.eer`), every RELION `Class2D` (EM and VDAM), `Class3D` (40 A and 15 A), and `Refine3D` MPI (64 px) workload, Blush `128^3`, `192^3`, `256^3`, and RELION hook, Topaz-Denoise (`unet` and `unet-small`), `ClassRanker v1.0` (`B=64`), and CPU-only Bayesian Polishing / CTF Refinement.
 
 | Workload | 1x Blackhole | 1x H100 Stock | 1x H100 Best Fair | Raw vs Fair | Per-$ (DGX / QuietBox 2) | Per-$ (PCIe / QuietBox 2) |
 |---|---:|---:|---:|---:|---:|---:|
-| **MotionCor3 `40x4096^2` `1x1` MRC** | **2.23 s** (1,614 mov/h) | 3.055 s (1,179 mov/h) | 3.055 s (native CUDA) | **1.37x** | **17.13x** | **9.13x** |
-| **MotionCor3 `40x4096^2` `5x5` MRC** | **2.62 s** (1,374 mov/h) | 3.155 s (1,141 mov/h) | 3.155 s (native CUDA) | **1.20x** | **15.05x** | **8.03x** |
+| **MotionCor3 `40x4096^2` `1x1` MRC** | **1.68 s** (2,139 mov/h) | 3.055 s (1,179 mov/h) | 3.055 s (native CUDA) | **1.82x** | **22.69x** | **12.10x** |
+| **MotionCor3 `40x4096^2` `5x5` MRC** | **1.95 s** (1,846 mov/h) | 3.155 s (1,141 mov/h) | 3.155 s (native CUDA) | **1.62x** | **20.21x** | **10.78x** |
 | **RELION `Class2D` EM 1k** (`256 px, K=50, 2 it`) | **8.49 s** | 9.55 s | 9.35 s (`--j 8 --preread`) | **1.10x** | **13.76x** | **7.34x** |
 | **RELION `Class2D` VDAM 1k** (`256 px, K=50, 10 it`) | **14.70 s** | 22.98 s | 21.10 s (`--j 8 --preread`) | **1.44x** | **17.94x** | **9.57x** |
 | **RELION `Class3D` 40 A** (`256 px, K=3, 200 ptcls`) | **9.70 s** | 11.79 s | 11.57 s (`--j 8 --preread`) | **1.19x** | **14.91x** | **7.95x** |
@@ -141,20 +141,20 @@ Measured on 1x Blackhole p300c at verified active AICLK 1343 to 1350 MHz (median
 
 | Shape / Detector | BH FP32 `rfft2` (ms) | BH FP32 rel L2 | BH Fast `rfft2` (ms) | A100 FP32 cuFFT (ms) | H100 FP32 cuFFT (ms) | Active AICLK |
 |---|---:|---:|---:|---:|---:|---|
-| `512x512` (5x5 patch) | 7.36 | 7.9e-6 | 1.30 | 0.0046 (`B=25`) | 0.0024 (`B=25`) | 1350 MHz |
-| `1024x1024` | 13.06 | 8.7e-6 | 2.51 | 0.0160 (`B=16`) | 0.0080 (`B=16`) | 1343 to 1350 MHz |
-| `2048x2048` (alignment XCF) | 47.10 | 8.7e-6 | 8.92 | 0.0658 (`B=8`) | 0.0324 (`B=8`) | 1343 to 1350 MHz |
-| `4096x4096` (Falcon4 / EER) | 176.34 | 1.00e-5 | 38.82 | 0.3268 / 0.2763 (`B=1`/`8`) | 0.1627 / 0.1270 (`B=1`/`8`) | 1343 to 1350 MHz |
-| `4092x5760` (K3) | 279.95 | 1.00e-5 | 43.76 | 0.8821 / 0.8841 (`B=1`/`4`) | 0.4434 / 0.4241 (`B=1`/`4`) | 1343 to 1350 MHz |
+| `512x512` (5x5 patch) | 4.45 | 1.79e-5 | 1.32 | 0.0046 (`B=25`) | 0.0024 (`B=25`) | 1350 MHz |
+| `1024x1024` | 8.15 | 1.78e-5 | 2.30 | 0.0160 (`B=16`) | 0.0080 (`B=16`) | 1350 MHz |
+| `2048x2048` (alignment XCF) | 29.02 | 1.70e-5 | 6.72 | 0.0658 (`B=8`) | 0.0324 (`B=8`) | 1343 to 1350 MHz |
+| `4096x4096` (Falcon4 / EER) | 112.25 | 1.65e-5 | 24.76 | 0.3268 / 0.2763 (`B=1`/`8`) | 0.1627 / 0.1270 (`B=1`/`8`) | 1343 to 1350 MHz |
+| `4092x5760` (K3) | 192.70 | 1.36e-5 | 33.03 | 0.8821 / 0.8841 (`B=1`/`4`) | 0.4434 / 0.4241 (`B=1`/`4`) | 1337 to 1350 MHz |
 
 End-to-end Blackhole MotionCor3 (`tt-cryo motioncorr --backend blackhole`, `40x4096x4096` movie, active AICLK 1343 to 1350 MHz) vs native UCSF MotionCor3 CUDA on 1x NVIDIA H100 SXM5 (SM clock 1830 MHz):
 
 | Mode | 1x Blackhole | 1x H100 SXM5 (Native CUDA) | 4-Chip QuietBox 2 Throughput | Shift RMS vs CPU | Dose-Weighted PCC | Active AICLK |
 |---|---:|---:|---:|---:|---:|---|
-| Global (`1x1`) | **2.23 s/movie** | 3.055 s/movie (1,179 mov/hr) | **6,456.5 movies/hr** | 0.0035 px | 0.999997 | 1343 to 1350 MHz |
-| Patch (`5x5`) | **2.62 s/movie** | 3.155 s/movie (1,141 mov/hr) | **5,500.5 movies/hr** | 0.0015 px | 0.999999 | 1343 to 1350 MHz |
+| Global (`1x1`) | **1.68 s/movie** | 3.055 s/movie (1,179 mov/hr) | **8,555.5 movies/hr** | 0.0009 px | 0.999998 | 1343 to 1350 MHz |
+| Patch (`5x5`) | **1.95 s/movie** | 3.155 s/movie (1,141 mov/hr) | **7,382.1 movies/hr** | 0.0008 px | 0.999997 | 1343 to 1350 MHz |
 
-This easily outpaces microscope-side 500 to 1,000 movies/hr acquisition on a 4-chip QuietBox 2 (5.19x / 3.89x faster than 16-core CPU, and **1.37x / 1.20x faster raw** than native UCSF MotionCor3 on 1x H100 SXM5) with sub-0.004 px shift parity against CPU reference. On real EMPIAR-10424 Falcon 4 `.eer` movies (native C/pthread EER decode, gain, MotionCor3, dose weighting, async MRC write, active AICLK 1350 MHz), 4-chip QuietBox 2 sustains **3,095 movies/hr** end-to-end (`2,683 mov/hr` cold 32-movie batch, `5,158 mov/hr` Blackhole compute capacity) with **0.01027 px** pooled median shift agreement against native UCSF MotionCor3 CUDA (dose-weighted PCC `0.99944`). Native H100 SXM5 reference timings for K2 (`3838x3710`, 24 fr: 2.06 / 2.14 s), K3 (`5760x4092`, 40 fr: 3.90 / 4.01 s), and real EMPIAR-10424 Falcon 4 `.eer` movies (3.44 / 3.41 s, 1,046 / 1,055 mov/hr) are recorded in [`benchmarks/h100/results_h100.json`](../benchmarks/h100/results_h100.json).
+This easily outpaces microscope-side 500 to 1,000 movies/hr acquisition on a 4-chip QuietBox 2 (6.90x / 9.34x faster than 16-core CPU, and **1.82x / 1.62x faster raw** than native UCSF MotionCor3 on 1x H100 SXM5) with sub-0.001 px shift parity against CPU reference. On real 5-movie EMPIAR-10424 Falcon 4 `.eer` movies on 1x Blackhole (active AICLK 1343 to 1350 MHz), Blackhole runs `1x1` in **1.78 s** (`1.93x` raw vs H100 `3.44 s`, `0.00990 px` median shift error vs native CUDA MotionCor3) and `5x5` in **2.32 s** (`1.47x` raw vs H100 `3.41 s`, `0.04684 px` median shift error); across 4 chips end-to-end (including disk EER decode, gain, dose weighting, and async MRC write), QuietBox 2 sustains **3,095 movies/hr** (`2,683 mov/hr` cold 32-movie batch, `5,158 mov/hr` compute capacity) with **0.01027 px** pooled median shift agreement (dose-weighted PCC `0.99944`). Native H100 SXM5 reference timings for K2 (`3838x3710`, 24 fr: 2.06 / 2.14 s), K3 (`5760x4092`, 40 fr: 3.90 / 4.01 s), and real EMPIAR-10424 Falcon 4 `.eer` movies (3.44 / 3.41 s, 1,046 / 1,055 mov/hr) are recorded in [`benchmarks/h100/results_h100.json`](../benchmarks/h100/results_h100.json).
 
 ## 6. Bayesian Polishing & CTF Refinement (1x Blackhole vs 16-Core Host CPU)
 
