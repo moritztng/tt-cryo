@@ -37,6 +37,8 @@ static inline uint16_t f32_to_bf16_rne(float f) {
 
 /* Exact separable 3D Gaussian local standard deviation matching get_local_std().
  * Zero-padded boundaries, identical to dense Toeplitz _gaussian_blur_matrix().
+ * If inv_mean_out is non-NULL, skips the 4th normalization pass and writes 1/mean_std
+ * so prep_volume_c can fuse the scaling into its single masking pass.
  */
 void local_std_3d_c(
     const float * __restrict__ vol,
@@ -45,7 +47,10 @@ void local_std_3d_c(
     int h,
     int w,
     const float * __restrict__ k,
-    int rad
+    int rad,
+    float * __restrict__ inv_mean_out,
+    double * __restrict__ vol_mean_out,
+    double * __restrict__ vol_std_out
 ) {
     const size_t hw = (size_t)h * (size_t)w;
     const size_t n = (size_t)d * hw;
@@ -70,10 +75,13 @@ void local_std_3d_c(
     float *t2 = s_t2;
 
     /* Pass 1 & 2 fused per Z-slice: blur W into thread-local slice, then blur H into t1/t2 */
-    #pragma omp parallel
+    double vol_sum = 0.0;
+    double vol_sum_x2 = 0.0;
+    #pragma omp parallel reduction(+:vol_sum,vol_sum_x2)
     {
         float *s1 = (float *)malloc(hw * sizeof(float));
         float *s2 = (float *)malloc(hw * sizeof(float));
+        float *v2row = (float *)malloc((size_t)w * sizeof(float));
 
         #pragma omp for schedule(static)
         for (int z = 0; z < d; z++) {
@@ -83,6 +91,17 @@ void local_std_3d_c(
                 const float *vrow = vslice + (size_t)y * (size_t)w;
                 float *r1 = s1 + (size_t)y * (size_t)w;
                 float *r2 = s2 + (size_t)y * (size_t)w;
+
+                double r_s1 = 0.0, r_s2 = 0.0;
+                for (int xi = 0; xi < w; xi++) {
+                    float vv = vrow[xi];
+                    float v2 = vv * vv;
+                    v2row[xi] = v2;
+                    r_s1 += (double)vv;
+                    r_s2 += (double)v2;
+                }
+                vol_sum += r_s1;
+                vol_sum_x2 += r_s2;
 
                 int x = 0;
                 int x_mid_end = w - rad;
@@ -95,9 +114,8 @@ void local_std_3d_c(
                     int j1 = (x + rad < w) ? rad : (w - 1 - x);
                     for (int j = j0; j <= j1; j++) {
                         float kv = k[j + rad];
-                        float vv = vrow[x + j];
-                        a1 += kv * vv;
-                        a2 += kv * vv * vv;
+                        a1 += kv * vrow[x + j];
+                        a2 += kv * v2row[x + j];
                     }
                     r1[x] = a1;
                     r2[x] = a2;
@@ -107,19 +125,18 @@ void local_std_3d_c(
                     int x_start = x;
                     float k0 = k[rad];
                     for (int xi = x_start; xi < x_mid_end; xi++) {
-                        float vv = vrow[xi];
-                        r1[xi] = k0 * vv;
-                        r2[xi] = k0 * (vv * vv);
+                        r1[xi] = k0 * vrow[xi];
+                        r2[xi] = k0 * v2row[xi];
                     }
                     for (int j = 1; j <= rad; j++) {
                         float kv = k[rad + j];
                         const float *vm = vrow - j;
                         const float *vp = vrow + j;
+                        const float *v2m = v2row - j;
+                        const float *v2p = v2row + j;
                         for (int xi = x_start; xi < x_mid_end; xi++) {
-                            float a = vm[xi];
-                            float b = vp[xi];
-                            r1[xi] += kv * (a + b);
-                            r2[xi] += kv * (a * a + b * b);
+                            r1[xi] += kv * (vm[xi] + vp[xi]);
+                            r2[xi] += kv * (v2m[xi] + v2p[xi]);
                         }
                     }
                     x = x_mid_end;
@@ -131,9 +148,8 @@ void local_std_3d_c(
                     int j1 = w - 1 - x;
                     for (int j = j0; j <= j1; j++) {
                         float kv = k[j + rad];
-                        float vv = vrow[x + j];
-                        a1 += kv * vv;
-                        a2 += kv * vv * vv;
+                        a1 += kv * vrow[x + j];
+                        a2 += kv * v2row[x + j];
                     }
                     r1[x] = a1;
                     r2[x] = a2;
@@ -184,38 +200,52 @@ void local_std_3d_c(
         }
         free(s1);
         free(s2);
+        free(v2row);
     }
 
-    /* Pass 3: Blur along D and compute sqrt(max(g2 - g*g, 0)) + global sum */
+    /* Pass 3: Blur along D with L1/L2-resident ring buffer per y-plane (1x DRAM read per element). */
     double total_sum = 0.0;
+    const int klen = 2 * rad + 1;
     #pragma omp parallel reduction(+:total_sum)
     {
+        float *ring1 = (float *)malloc((size_t)klen * (size_t)w * sizeof(float));
+        float *ring2 = (float *)malloc((size_t)klen * (size_t)w * sizeof(float));
         float *row1 = (float *)malloc((size_t)w * sizeof(float));
         float *row2 = (float *)malloc((size_t)w * sizeof(float));
 
         #pragma omp for schedule(static)
-        for (int z = 0; z < d; z++) {
-            int z0 = (z - rad >= 0) ? (z - rad) : 0;
-            int z1 = (z + rad < d) ? (z + rad) : (d - 1);
-            float *oslice = out + (size_t)z * hw;
-            double slice_sum = 0.0;
-
-            for (int y = 0; y < h; y++) {
-                size_t y_off = (size_t)y * (size_t)w;
+        for (int y = 0; y < h; y++) {
+            const size_t y_off = (size_t)y * (size_t)w;
+            double y_sum = 0.0;
+            /* Preload z = 0..min(rad, d-1) into ring buffer */
+            int init_end = (rad < d) ? rad : (d - 1);
+            for (int zz = 0; zz <= init_end; zz++) {
+                int slot = zz % klen;
+                memcpy(ring1 + (size_t)slot * (size_t)w, t1 + (size_t)zz * hw + y_off, (size_t)w * sizeof(float));
+                memcpy(ring2 + (size_t)slot * (size_t)w, t2 + (size_t)zz * hw + y_off, (size_t)w * sizeof(float));
+            }
+            for (int z = 0; z < d; z++) {
+                /* Load z + rad if in bounds (for z > 0, since z=0 already preloaded z=rad) */
+                if (z > 0 && z + rad < d) {
+                    int zz = z + rad;
+                    int slot = zz % klen;
+                    memcpy(ring1 + (size_t)slot * (size_t)w, t1 + (size_t)zz * hw + y_off, (size_t)w * sizeof(float));
+                    memcpy(ring2 + (size_t)slot * (size_t)w, t2 + (size_t)zz * hw + y_off, (size_t)w * sizeof(float));
+                }
                 if (z >= rad && z + rad < d) {
                     float k0 = k[rad];
-                    const float *c1 = t1 + (size_t)z * hw + y_off;
-                    const float *c2 = t2 + (size_t)z * hw + y_off;
+                    const float *c1 = ring1 + (size_t)(z % klen) * (size_t)w;
+                    const float *c2 = ring2 + (size_t)(z % klen) * (size_t)w;
                     for (int x = 0; x < w; x++) {
                         row1[x] = k0 * c1[x];
                         row2[x] = k0 * c2[x];
                     }
                     for (int j = 1; j <= rad; j++) {
                         float kv = k[rad + j];
-                        const float *m1 = t1 + (size_t)(z - j) * hw + y_off;
-                        const float *p1 = t1 + (size_t)(z + j) * hw + y_off;
-                        const float *m2 = t2 + (size_t)(z - j) * hw + y_off;
-                        const float *p2 = t2 + (size_t)(z + j) * hw + y_off;
+                        const float *m1 = ring1 + (size_t)((z - j) % klen) * (size_t)w;
+                        const float *p1 = ring1 + (size_t)((z + j) % klen) * (size_t)w;
+                        const float *m2 = ring2 + (size_t)((z - j) % klen) * (size_t)w;
+                        const float *p2 = ring2 + (size_t)((z + j) % klen) * (size_t)w;
                         for (int x = 0; x < w; x++) {
                             row1[x] += kv * (m1[x] + p1[x]);
                             row2[x] += kv * (m2[x] + p2[x]);
@@ -224,33 +254,48 @@ void local_std_3d_c(
                 } else {
                     memset(row1, 0, (size_t)w * sizeof(float));
                     memset(row2, 0, (size_t)w * sizeof(float));
+                    int z0 = (z - rad >= 0) ? (z - rad) : 0;
+                    int z1 = (z + rad < d) ? (z + rad) : (d - 1);
                     for (int zz = z0; zz <= z1; zz++) {
                         float kv = k[zz - z + rad];
-                        const float *p1 = t1 + (size_t)zz * hw + y_off;
-                        const float *p2 = t2 + (size_t)zz * hw + y_off;
+                        const float *p1 = ring1 + (size_t)(zz % klen) * (size_t)w;
+                        const float *p2 = ring2 + (size_t)(zz % klen) * (size_t)w;
                         for (int x = 0; x < w; x++) {
                             row1[x] += kv * p1[x];
                             row2[x] += kv * p2[x];
                         }
                     }
                 }
-                float *orow = oslice + y_off;
+                float *orow = out + (size_t)z * hw + y_off;
+                float rsum = 0.0f;
                 for (int x = 0; x < w; x++) {
                     float v = row2[x] - row1[x] * row1[x];
                     float s = (v > 0.0f) ? sqrtf(v) : 0.0f;
                     orow[x] = s;
-                    slice_sum += (double)s;
+                    rsum += s;
                 }
+                y_sum += (double)rsum;
             }
-            total_sum += slice_sum;
+            total_sum += y_sum;
         }
+        free(ring1);
+        free(ring2);
         free(row1);
         free(row2);
     }
 
+    if (vol_mean_out != NULL && vol_std_out != NULL) {
+        double vmean = vol_sum / (double)n;
+        double vvar = vol_sum_x2 - vol_sum * vmean;
+        if (vvar < 0.0) vvar = 0.0;
+        *vol_mean_out = vmean;
+        *vol_std_out = (n > 1) ? sqrt(vvar / (double)(n - 1)) : 0.0;
+    }
     double mean_std = total_sum / (double)n;
-    if (mean_std > 0.0) {
-        float inv_mean = (float)(1.0 / mean_std);
+    float inv_mean = (mean_std > 0.0) ? (float)(1.0 / mean_std) : 1.0f;
+    if (inv_mean_out != NULL) {
+        *inv_mean_out = inv_mean;
+    } else if (mean_std > 0.0) {
         #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < n; i++) {
             out[i] *= inv_mean;
@@ -258,7 +303,7 @@ void local_std_3d_c(
     }
 }
 
-/* Fused radial mask + global mean/std + vol_norm + in_std masking. */
+/* Fused radial mask + single-pass global mean/std + vol_norm + in_std scaling/masking. */
 void prep_volume_c(
     const float * __restrict__ vol,
     float * __restrict__ in_std,
@@ -268,29 +313,35 @@ void prep_volume_c(
     int h,
     int w,
     int build_radial_mask,
+    float in_std_scale,
+    int have_stats,
     double *mean_out,
     double *std_out
 ) {
     const size_t hw = (size_t)h * (size_t)w;
     const size_t n = (size_t)d * hw;
 
-    double sum = 0.0;
-    #pragma omp parallel for reduction(+:sum) schedule(static)
-    for (size_t i = 0; i < n; i++) {
-        sum += (double)vol[i];
+    double mean, std_val;
+    if (have_stats) {
+        mean = *mean_out;
+        std_val = *std_out;
+    } else {
+        double sum = 0.0;
+        double sum_x2 = 0.0;
+        #pragma omp parallel for reduction(+:sum,sum_x2) schedule(static)
+        for (size_t i = 0; i < n; i++) {
+            double v = (double)vol[i];
+            sum += v;
+            sum_x2 += v * v;
+        }
+        mean = sum / (double)n;
+        double var_num = sum_x2 - sum * mean;
+        if (var_num < 0.0) var_num = 0.0;
+        /* Match torch.std() default Bessel correction (ddof=1) */
+        std_val = (n > 1) ? sqrt(var_num / (double)(n - 1)) : 0.0;
+        *mean_out = mean;
+        *std_out = std_val;
     }
-    double mean = sum / (double)n;
-
-    double sum_sq = 0.0;
-    #pragma omp parallel for reduction(+:sum_sq) schedule(static)
-    for (size_t i = 0; i < n; i++) {
-        double diff = (double)vol[i] - mean;
-        sum_sq += diff * diff;
-    }
-    /* Match torch.std() default Bessel correction (ddof=1) */
-    double std_val = (n > 1) ? sqrt(sum_sq / (double)(n - 1)) : 0.0;
-    *mean_out = mean;
-    *std_out = std_val;
 
     const float fmean = (float)mean;
     const float inv_std = (float)(1.0 / (std_val + 1e-8));
@@ -314,7 +365,7 @@ void prep_volume_c(
                     float m = ((lzy2 + lx * lx) <= r2_max) ? 1.0f : 0.0f;
                     mask[off + x] = m;
                     vol_norm[off + x] = (vol[off + x] - fmean) * inv_std * m;
-                    in_std[off + x] *= m;
+                    in_std[off + x] *= (m * in_std_scale);
                 }
             }
         }
@@ -323,7 +374,7 @@ void prep_volume_c(
         for (size_t i = 0; i < n; i++) {
             float m = mask[i];
             vol_norm[i] = (vol[i] - fmean) * inv_std * m;
-            in_std[i] *= m;
+            in_std[i] *= (m * in_std_scale);
         }
     }
 }
@@ -348,6 +399,7 @@ void prepare_batch_bf16_c(
     const size_t hw = (size_t)h * (size_t)w;
     const size_t b_vox = (size_t)bs * (size_t)bs * (size_t)bs;
 
+    #pragma omp parallel for schedule(static) if(batch_sz >= 2)
     for (int bi = 0; bi < batch_sz; bi++) {
         const int z0 = coords[3 * bi + 0];
         const int y0 = coords[3 * bi + 1];
@@ -433,6 +485,7 @@ void overlap_add_bf16_c(
         const float *gs = gs_in + (size_t)bi * b_vox;
 
         if (bs == 64) {
+            #pragma omp parallel for schedule(static)
             for (int dz = 0; dz < 64; dz++) {
                 const size_t zoff = (size_t)(z0 + dz) * hw;
                 const size_t loc_z = (size_t)dz * 4096;
@@ -519,24 +572,51 @@ void filter_active_coords_c(
     int n_coords,
     const int32_t * __restrict__ coords,
     float thresh,
+    int is_radial_sphere,
     uint8_t * __restrict__ keep_out
 ) {
     const size_t hw = (size_t)h * (size_t)w;
     const double cutoff = (double)thresh * (double)((size_t)bs * (size_t)bs * (size_t)bs);
-    #pragma omp parallel for schedule(static)
+    const float bz2 = 0.5f * (float)d;
+    const float radius = bz2 + 1.0f;
+    const float r2_max = radius * radius;
+    const float step = (d > 1) ? ((float)d / (float)(d - 1)) : 0.0f;
+
+    #pragma omp parallel for schedule(dynamic, 16)
     for (int i = 0; i < n_coords; i++) {
         const int z0 = coords[3 * i + 0];
         const int y0 = coords[3 * i + 1];
         const int x0 = coords[3 * i + 2];
+        if (is_radial_sphere) {
+            float az0 = -bz2 + (float)z0 * step, az1 = -bz2 + (float)(z0 + bs - 1) * step;
+            float ay0 = -bz2 + (float)y0 * step, ay1 = -bz2 + (float)(y0 + bs - 1) * step;
+            float ax0 = -bz2 + (float)x0 * step, ax1 = -bz2 + (float)(x0 + bs - 1) * step;
+            float mz = (fabsf(az0) > fabsf(az1)) ? fabsf(az0) : fabsf(az1);
+            float my = (fabsf(ay0) > fabsf(ay1)) ? fabsf(ay0) : fabsf(ay1);
+            float mx = (fabsf(ax0) > fabsf(ax1)) ? fabsf(ax0) : fabsf(ax1);
+            if (mz * mz + my * my + mx * mx <= r2_max) {
+                keep_out[i] = 1;
+                continue;
+            }
+            float nz = (az0 > 0.0f) ? az0 : ((az1 < 0.0f) ? -az1 : 0.0f);
+            float ny = (ay0 > 0.0f) ? ay0 : ((ay1 < 0.0f) ? -ay1 : 0.0f);
+            float nx = (ax0 > 0.0f) ? ax0 : ((ax1 < 0.0f) ? -ax1 : 0.0f);
+            if (nz * nz + ny * ny + nx * nx > r2_max) {
+                keep_out[i] = 0;
+                continue;
+            }
+        }
         double s = 0.0;
         for (int dz = 0; dz < bs; dz++) {
             const float *zs = mask + (size_t)(z0 + dz) * hw;
+            float zsum = 0.0f;
             for (int dy = 0; dy < bs; dy++) {
                 const float *row = zs + (size_t)(y0 + dy) * (size_t)w + x0;
                 for (int dx = 0; dx < bs; dx++) {
-                    s += (double)row[dx];
+                    zsum += row[dx];
                 }
             }
+            s += (double)zsum;
         }
         keep_out[i] = (s >= cutoff) ? 1 : 0;
     }
@@ -592,13 +672,13 @@ def _load_lib() -> ctypes.CDLL | None:
         i32p = ctypes.POINTER(ctypes.c_int32)
         u16p = ctypes.POINTER(ctypes.c_uint16)
 
-        lib.local_std_3d_c.argtypes = [f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, f32p, ctypes.c_int]
+        lib.local_std_3d_c.argtypes = [f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, f32p, ctypes.c_int, f32p, f64p, f64p]
         lib.local_std_3d_c.restype = None
 
         lib.prep_volume_c.argtypes = [
             f32p, f32p, f32p, f32p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_int, f64p, f64p,
+            ctypes.c_int, ctypes.c_float, ctypes.c_int, f64p, f64p,
         ]
         lib.prep_volume_c.restype = None
 
@@ -628,6 +708,7 @@ def _load_lib() -> ctypes.CDLL | None:
             ctypes.c_int,
             ctypes.c_void_p,
             ctypes.c_float,
+            ctypes.c_int,
             ctypes.c_void_p,
         ]
         lib.filter_active_coords_c.restype = None
@@ -645,7 +726,13 @@ def _load_lib() -> ctypes.CDLL | None:
     return _LIB
 
 
-def local_std_3d_fast(vol: np.ndarray, size: int = 10) -> np.ndarray | None:
+def local_std_3d_fast(
+    vol: np.ndarray,
+    size: int = 10,
+    out: np.ndarray | None = None,
+    return_scale: bool = False,
+    return_vol_stats: bool = False,
+) -> Any:
     lib = _load_lib()
     if lib is None:
         return None
@@ -654,14 +741,25 @@ def local_std_3d_fast(vol: np.ndarray, size: int = 10) -> np.ndarray | None:
     ls = np.linspace(-1.5, 1.5, 2 * size + 1, dtype=np.float32)
     k = np.exp(-(ls * ls)).astype(np.float32)
     k = np.ascontiguousarray(k / float(np.sum(k)), dtype=np.float32)
-    out = np.empty((d, h, w), dtype=np.float32)
+    if out is None or out.shape != (d, h, w) or out.dtype != np.float32:
+        out = np.empty((d, h, w), dtype=np.float32)
+    inv_mean = ctypes.c_float(1.0)
+    vmean = ctypes.c_double(0.0)
+    vstd = ctypes.c_double(0.0)
     lib.local_std_3d_c(
         src.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         d, h, w,
         k.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         int(size),
+        ctypes.byref(inv_mean) if return_scale else None,
+        ctypes.byref(vmean) if return_vol_stats else None,
+        ctypes.byref(vstd) if return_vol_stats else None,
     )
+    if return_vol_stats:
+        return out, float(inv_mean.value), float(vmean.value), float(vstd.value)
+    if return_scale:
+        return out, float(inv_mean.value)
     return out
 
 
@@ -671,6 +769,10 @@ def prep_volume_fast(
     mask: np.ndarray | None,
     *,
     build_radial_mask: bool,
+    in_std_scale: float = 1.0,
+    precomputed_stats: tuple[float, float] | None = None,
+    vol_norm_out: np.ndarray | None = None,
+    mask_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, float] | None:
     lib = _load_lib()
     if lib is None:
@@ -679,12 +781,19 @@ def prep_volume_fast(
     std_arr = np.ascontiguousarray(in_std, dtype=np.float32)
     d, h, w = int(src.shape[0]), int(src.shape[1]), int(src.shape[2])
     if mask is None:
-        mask_arr = np.empty((d, h, w), dtype=np.float32)
+        if mask_out is not None and mask_out.shape == (d, h, w) and mask_out.dtype == np.float32:
+            mask_arr = mask_out
+        else:
+            mask_arr = np.empty((d, h, w), dtype=np.float32)
     else:
         mask_arr = np.ascontiguousarray(mask, dtype=np.float32)
-    vol_norm = np.empty((d, h, w), dtype=np.float32)
-    mean_v = ctypes.c_double(0.0)
-    std_v = ctypes.c_double(0.0)
+    if vol_norm_out is not None and vol_norm_out.shape == (d, h, w) and vol_norm_out.dtype == np.float32:
+        vol_norm = vol_norm_out
+    else:
+        vol_norm = np.empty((d, h, w), dtype=np.float32)
+    have_stats = 1 if precomputed_stats is not None else 0
+    mean_v = ctypes.c_double(precomputed_stats[0] if precomputed_stats is not None else 0.0)
+    std_v = ctypes.c_double(precomputed_stats[1] if precomputed_stats is not None else 0.0)
     lib.prep_volume_c(
         src.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         std_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -692,6 +801,8 @@ def prep_volume_fast(
         vol_norm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         d, h, w,
         1 if build_radial_mask else 0,
+        float(in_std_scale),
+        have_stats,
         ctypes.byref(mean_v),
         ctypes.byref(std_v),
     )
@@ -794,6 +905,7 @@ def filter_active_coords_fast(
     coords: list[tuple[int, int, int]],
     bs: int,
     thresh: float = 0.3,
+    is_radial_sphere: bool = False,
 ) -> list[tuple[int, int, int]] | None:
     lib = _load_lib()
     if lib is None or not coords:
@@ -811,6 +923,7 @@ def filter_active_coords_fast(
         int(len(coords)),
         c_arr.ctypes.data,
         float(thresh),
+        1 if is_radial_sphere else 0,
         keep.ctypes.data,
     )
     return [coords[i] for i in range(len(coords)) if keep[i]]
@@ -825,3 +938,11 @@ def alloc_zero_three_fast(shape: tuple[int, int, int]) -> tuple[np.ndarray, np.n
     c = np.empty(shape, dtype=np.float32)
     lib.zero_three_buffers_c(a.ctypes.data, b.ctypes.data, c.ctypes.data, int(a.size))
     return a, b, c
+
+
+def zero_three_inplace_fast(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+    lib = _load_lib()
+    if lib is None:
+        return False
+    lib.zero_three_buffers_c(a.ctypes.data, b.ctypes.data, c.ctypes.data, int(a.size))
+    return True
