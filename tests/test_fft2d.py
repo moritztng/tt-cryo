@@ -51,7 +51,7 @@ def test_device_matches_numpy(chip):
     except Exception as e:  # no card visible
         pytest.skip(f"no Tenstorrent device: {e}")
     try:
-        fft = FFT2D(dev, box=N)
+        fft = FFT2D(dev, box=N, images_per_core=16)
         x = images(fft.batch + 5, seed=1)         # not a multiple of the batch: exercises padding
         got = fft(x)
         ref = np.fft.fft2(x)

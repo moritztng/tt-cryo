@@ -73,8 +73,8 @@ class FFT2D:
     output tiles the writer drains behind one barrier (must divide the tiles of one image).
     """
 
-    def __init__(self, device, box: int = 256, dtype: str = "bf16", images_per_core: int = 16,
-                 x_depth: int = 2, out_depth: int = 32, chunk: int = 16, fidelity: str = "HiFi2"):
+    def __init__(self, device, box: int = 256, dtype: str = "bf16", images_per_core: int = 64,
+                 x_depth: int = 2, out_depth: int = 64, chunk: int = 32, fidelity: str = "HiFi2"):
         import ttnn
 
         if (box, dtype) not in SUPPORTED:
@@ -110,9 +110,9 @@ class FFT2D:
         c = 0
         for cy in range(g.y):
             for cx in range(g.x):
-                rrt[cx][cy] = [self.f.buffer_address(), x.buffer_address(), c * self.nimg * ntile]
+                rrt[cx][cy] = [self.f.buffer_address(), x.buffer_address(), c * self.nimg * ntile, c]
                 crt[cx][cy] = [0]
-                wrt[cx][cy] = [o.buffer_address(), c * self.nimg * ntile]
+                wrt[cx][cy] = [o.buffer_address(), c * self.nimg * ntile, c]
                 c += 1
 
         def kernel(src, ct, rt, cfg):
@@ -166,12 +166,27 @@ class FFT2D:
         staged = self.upload(img)
         self.run(staged)
         self.ttnn.synchronize_device(self.dev)
-        best = float("inf")
-        for _ in range(reps):
-            t0 = time.perf_counter()
+        tid = None
+        try:
+            tid = self.ttnn.begin_trace_capture(self.dev, cq_id=0)
             self.run(staged)
+            self.ttnn.end_trace_capture(self.dev, tid, cq_id=0)
             self.ttnn.synchronize_device(self.dev)
-            best = min(best, time.perf_counter() - t0)
+        except Exception:
+            tid = None
+        best = float("inf")
+        try:
+            for _ in range(reps):
+                t0 = time.perf_counter()
+                if tid is not None:
+                    self.ttnn.execute_trace(self.dev, tid, cq_id=0, blocking=False)
+                else:
+                    self.run(staged)
+                self.ttnn.synchronize_device(self.dev)
+                best = min(best, time.perf_counter() - t0)
+        finally:
+            if tid is not None:
+                self.ttnn.release_trace(self.dev, tid)
         got = from_tiles(self.ttnn.to_torch(staged[1]).reshape(-1, TILE, TILE), self.batch, self.n)
         ref = np.fft.fft2(img, axes=(-2, -1))
         return {"box": self.n, "images": self.batch, "seconds": best, "images_per_s": self.batch / best,
