@@ -293,8 +293,8 @@ class TTNNTopazPicker:
         self.model_name = model_name
         self._trace_enabled: bool = True
         self._traces: dict[tuple[Any, ...], tuple[int, Any, Any, int, int]] = {}
-        self.compute_config = make_compute_config(device, math_fidelity="HiFi2", fp32_dest_acc_en=True)
-        self._conv4_compute_config = make_compute_config(device, math_fidelity="HiFi2", fp32_dest_acc_en=False)
+        self.compute_config = make_compute_config(device, math_fidelity="HiFi2", fp32_dest_acc_en=False)
+        self._conv4_compute_config = make_compute_config(device, math_fidelity="LoFi", fp32_dest_acc_en=False)
         self._conv4_dense_compute_config = make_compute_config(device, math_fidelity="LoFi", fp32_dest_acc_en=False)
         self._dram_compute_config = make_compute_config(device, math_fidelity="HiFi4", fp32_dest_acc_en=True)
         if state_dict is not None:
@@ -607,7 +607,7 @@ class TTNNTopazPicker:
             h2_4_tile = ttnn.to_layout(
                 ttnn.reshape(h2_p, (1, 1, 4 * sub_px, c2)),
                 ttnn.TILE_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=h2_mc,
             )
             ttnn.deallocate(h2_p)
             r3, r3h, r3w = ops["res3_conv0"](h2_4_tile, self.device, cc4, 4, sh, sw)
