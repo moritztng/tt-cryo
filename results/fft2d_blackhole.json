@@ -1,0 +1,38 @@
+{
+  "kernel": "fft2d_c2c_256_fused_bf16",
+  "hardware": "Blackhole P300c (1 chip)",
+  "physical_gddr6_roofline_img_per_s": {
+    "64": 791600.0,
+    "128": 794800.0
+  },
+  "physical_gddr6_roofline_gb_per_s": {
+    "64": 415.0,
+    "128": 416.7
+  },
+  "results": [
+    {
+      "box_size": 256,
+      "nimg": 64,
+      "batch": 7040,
+      "img_per_s": 755623.0,
+      "gb_per_s": 396.16,
+      "ms_per_batch": 9.3168,
+      "rel_l2": 0.007013,
+      "nan_count": 0,
+      "aiclk_mhz_max": 1350,
+      "aiclk_mhz_median_active": 1350
+    },
+    {
+      "box_size": 256,
+      "nimg": 128,
+      "batch": 14080,
+      "img_per_s": 794049.8,
+      "gb_per_s": 416.31,
+      "ms_per_batch": 17.7319,
+      "rel_l2": 0.007013,
+      "nan_count": 0,
+      "aiclk_mhz_max": 1350,
+      "aiclk_mhz_median_active": 1350
+    }
+  ]
+}
