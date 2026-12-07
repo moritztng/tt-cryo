@@ -311,9 +311,22 @@ class TTNNTopazPicker:
         )
         w0_folded_8ch[:, :4] = w0_folded
         kw_l1 = dict(l1_full=True, shard_layout="height", act_block_h_override=128)
-        kw_l1_bfp8 = dict(l1_full=True, shard_layout="height", act_block_h_override=128, weights_dtype="bfloat8_b")
-        kw_l1_auto_bfp8 = dict(l1_full=True, shard_layout="height", act_block_h_override=0, weights_dtype="bfloat8_b")
-        kw_l1_64_bfp8 = dict(l1_full=True, shard_layout="height", act_block_h_override=64, weights_dtype="bfloat8_b")
+        kw_l1_bfp8 = dict(
+            l1_full=True, shard_layout="height", act_block_h_override=128,
+            weights_dtype="bfloat8_b", enable_weights_double_buffer=True,
+        )
+        kw_l1_auto_bfp8 = dict(
+            l1_full=True, shard_layout="height", act_block_h_override=0,
+            weights_dtype="bfloat8_b", enable_weights_double_buffer=True,
+        )
+        kw_l1_64_bfp8 = dict(
+            l1_full=True, shard_layout="height", act_block_h_override=64,
+            weights_dtype="bfloat8_b", enable_weights_double_buffer=True,
+        )
+        kw_l1_224_bfp8 = dict(
+            l1_full=True, shard_layout="height", act_block_h_override=224,
+            weights_dtype="bfloat8_b", enable_weights_double_buffer=True, enable_act_double_buffer=True,
+        )
         self._l1_ops = {
             "conv0_s2d": TTNNConv2dOp.from_torch(
                 w0_folded, sd["features.features.0.conv.bias"], stride=1, padding=0, activation="relu",
@@ -324,6 +337,7 @@ class TTNNTopazPicker:
                 weights_dtype="bfloat8_b", l1_full=True, shard_layout="height",
                 reshard_if_not_optimal=False, reallocate_halo_output=False,
                 deallocate_activation=False, act_block_h_override=128,
+                enable_weights_double_buffer=True,
             ),
             "res1_conv0": TTNNConv2dOp.from_torch(
                 sd["features.features.1.conv0.weight"], sd["features.features.1.conv0.bias"],
@@ -343,7 +357,7 @@ class TTNNTopazPicker:
             ),
             "res2_conv1_s1": TTNNConv2dOp.from_torch(
                 sd["features.features.2.conv1.weight"], sd["features.features.2.conv1.bias"],
-                stride=1, padding=2, dilation=2, activation=None, deallocate_activation=True, **kw_l1_64_bfp8
+                stride=1, padding=2, dilation=2, activation=None, deallocate_activation=True, **kw_l1_224_bfp8
             ),
             "res2_proj": TTNNConv2dOp.from_torch(
                 sd["features.features.2.proj.weight"], None,
@@ -351,7 +365,7 @@ class TTNNTopazPicker:
             ),
             "res2_proj_s1": TTNNConv2dOp.from_torch(
                 sd["features.features.2.proj.weight"], None,
-                stride=1, padding=0, dilation=1, activation=None, deallocate_activation=True, **kw_l1_64_bfp8
+                stride=1, padding=0, dilation=1, activation=None, deallocate_activation=True, **kw_l1_224_bfp8
             ),
             "res3_conv0": TTNNConv2dOp.from_torch(
                 sd["features.features.3.conv0.weight"], sd["features.features.3.conv0.bias"],
@@ -365,6 +379,7 @@ class TTNNTopazPicker:
                 sd["features.features.3.conv1.weight"], sd["features.features.3.conv1.bias"],
                 stride=1, padding=2, dilation=2, activation=None, deallocate_activation=True,
                 l1_full=True, shard_layout="height", act_block_h_override=64, reallocate_halo_output=True, weights_dtype="bfloat8_b",
+                enable_weights_double_buffer=True, enable_act_double_buffer=True,
             ),
             "conv4_l1": TTNNConv2dOp.from_torch(
                 sd["features.features.4.conv.weight"], sd["features.features.4.conv.bias"],
@@ -595,8 +610,8 @@ class TTNNTopazPicker:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             ttnn.deallocate(h2_p)
-            r3, r3h, r3w = ops["res3_conv0"](h2_4_tile, self.device, cc, 4, sh, sw)
-            r3, r3h, r3w = ops["res3_conv1_b4"](r3, self.device, cc, 4, r3h, r3w)
+            r3, r3h, r3w = ops["res3_conv0"](h2_4_tile, self.device, cc4, 4, sh, sw)
+            r3, r3h, r3w = ops["res3_conv1_b4"](r3, self.device, cc4, 4, r3h, r3w)
             h3_mc = ttnn.L1_MEMORY_CONFIG if l1_h2 else ttnn.DRAM_MEMORY_CONFIG
             r3_dram = ttnn.sharded_to_interleaved(r3, h3_mc)
             ttnn.deallocate(r3)

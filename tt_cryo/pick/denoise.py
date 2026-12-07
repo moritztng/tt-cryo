@@ -681,6 +681,7 @@ class TTNNTopazDenoiser:
                 shard_layout="height",
                 deallocate_activation=dealloc,
                 act_block_h_override=abh,
+                enable_weights_double_buffer=True,
             )
 
         ops = (
@@ -740,7 +741,7 @@ class TTNNTopazDenoiser:
             n_px = b * hh0 * hw0
             pad_c = self._enc1_pad_c
             if b == 1 and hw0 % 32 == 0 and hh0 >= 128 and n_px > 80_000 and getattr(self, "enc1_poly_l1", None) is not None:
-                max_sh = 112
+                max_sh = 160
                 e1_strips: list[tuple[int, int, int, int]] = []
                 y0_e = 0
                 while y0_e < hh0:

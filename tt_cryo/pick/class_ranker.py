@@ -374,6 +374,8 @@ class TTNNClassRanker:
                     reallocate_halo_output=False,
                     deallocate_activation=dealloc,
                     act_block_h_override=abh,
+                    enable_weights_double_buffer=True,
+                    enable_act_double_buffer=True,
                 )
             )
         return convs
@@ -567,7 +569,7 @@ class TTNNClassRanker:
 
         def _prep(ci: int) -> Any:
             im_c = imgs_full[ci * step : (ci + 1) * step]
-            t_in = _prep_images_s2d_bf16_wide(im_c)
+            t_in = _prep_images_s2d_4x2_bf16(im_c)
             return ttnn.from_torch(t_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         out_parts: list[np.ndarray] = [None] * n_chunks  # type: ignore[list-item]
