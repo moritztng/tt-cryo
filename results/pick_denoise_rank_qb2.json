@@ -201,9 +201,9 @@
       "a100_stock_b64_cls_s": 52133.0,
       "a100_best_b64_cls_s": 67955.0,
       "a100_best_b256_cls_s": 139125.0,
-      "raw_vs_a100_best_b64": 1.59,
-      "perf_per_dollar_dgx_vs_a100_best_b64": 9.27,
-      "perf_per_dollar_pcie_vs_a100_best_b64": 4.24,
+      "raw_vs_a100_best_b64": 1.13,
+      "perf_per_dollar_dgx_vs_a100_best_b64": 6.59,
+      "perf_per_dollar_pcie_vs_a100_best_b64": 3.01,
       "perf_per_dollar_dgx_vs_a100_best_b256": 4.71
     }
   }
