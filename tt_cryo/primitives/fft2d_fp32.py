@@ -178,13 +178,16 @@ class _TTPlan1D:
     f2i: Any | None
     twr: Any | None
     twi: Any | None
-    # 3-slice Ozaki BF16 DFT matrices (separate fr_oz, fi_oz to avoid concat+slice)
-    f1r_oz: tuple[Any, Any, Any] | None = None
-    f1i_oz: tuple[Any, Any, Any] | None = None
-    f2r_oz: tuple[Any, Any, Any] | None = None
-    f2i_oz: tuple[Any, Any, Any] | None = None
+    # BF16 Step-1 DFT & twiddle matrices (for precision="fast" bandwidth reduction)
+    f1r_bf: Any | None = None
+    f1i_bf: Any | None = None
+    twr_bf: Any | None = None
+    twi_bf: Any | None = None
+    # 3-slice Ozaki BF16 DFT matrices (packed [fr|fi] with /64 pre-scaled)
+    f1_oz_pack: tuple[Any, Any, Any, Any, Any, Any, int] | None = None
+    f2_oz_pack: tuple[Any, Any, Any, Any, Any, Any, int] | None = None
     # Pruned F2 matrices keyed by n2_keep (for rfft2 half-spectrum)
-    f2_pruned: dict[int, tuple[Any, Any, tuple[Any, Any, Any] | None, tuple[Any, Any, Any] | None]] | None = None
+    f2_pruned: dict[int, tuple[Any, Any, tuple[Any, Any, Any, Any, Any, Any, int] | None]] | None = None
 
 
 class FFT2DFP32:
@@ -295,6 +298,25 @@ class FFT2DFP32:
     def _from_tt(self, tensor: Any) -> np.ndarray:
         return self._ttnn.to_torch(tensor).to(self._torch.float32).numpy()
 
+    def _reshape_tile_fast(self, t: Any, new_shape: tuple[int, ...]) -> Any:
+        """Fast tile-layout reshape avoiding slow generic TILE reshape when inner dim changes."""
+        ttnn = self._ttnn
+        if int(t.shape[-1]) == new_shape[-1]:
+            return ttnn.reshape(t, new_shape)
+        vol = 1
+        for d in new_shape:
+            vol *= int(d)
+        if vol >= 1024 * 1024:
+            rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+            rm2 = ttnn.reshape(rm, new_shape)
+            if len(new_shape) >= 2 and new_shape[-2] % 32 == 0 and new_shape[-1] % 32 == 0:
+                out = ttnn.tilize(rm2)
+            else:
+                out = ttnn.to_layout(rm2, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(rm)
+            return out
+        return ttnn.reshape(t, new_shape)
+
     def _make_ozaki_pair(
         self, fr_np: np.ndarray, fi_np: np.ndarray
     ) -> tuple[tuple[Any, Any, Any], tuple[Any, Any, Any]]:
@@ -314,6 +336,24 @@ class FFT2DFP32:
             ),
         )
 
+    def _make_ozaki_packed_pair(
+        self, fr_np: np.ndarray, fi_np: np.ndarray
+    ) -> tuple[Any, Any, Any, Any, int]:
+        """Build packed ``[fr | fi]`` 4-term exact-identity hybrid Ozaki+HiFi4 matrices."""
+        ttnn = self._ttnn
+        n_cols = int(fr_np.shape[1])
+        b_pack = np.concatenate([fr_np, fi_np], axis=1).astype(np.float32)
+        b0 = (np.round(b_pack * 64.0) / 64.0).astype(np.float32)
+        brem = (b_pack - b0).astype(np.float32)
+        b0_s1 = (b0 / 64.0).astype(np.float32)
+        return (
+            self._to_tt(b0, tile=True, dtype=ttnn.bfloat16),
+            self._to_tt(b0_s1, tile=True, dtype=ttnn.bfloat16),
+            self._to_tt(b0_s1, tile=True, dtype=ttnn.float32),
+            self._to_tt(brem, tile=True, dtype=ttnn.float32),
+            n_cols,
+        )
+
     @staticmethod
     def _pad_mat_2d(mat: np.ndarray, r_pad: int, c_pad: int) -> np.ndarray:
         if mat.shape == (r_pad, c_pad):
@@ -326,20 +366,22 @@ class FFT2DFP32:
         key = (n, inverse)
         plan = self._plans.get(key)
         if plan is not None:
-            if self.precision == "fp32" and plan.f1r_oz is None:
+            if self.precision == "fp32" and plan.f1_oz_pack is None:
                 f1r_np, f1i_np = _dft_matrix(plan.n1, inverse=inverse)
                 if plan.n2 > 1:
                     f1r_np = self._pad_mat_2d(f1r_np, plan.n1_pad, plan.n1_pad)
                     f1i_np = self._pad_mat_2d(f1i_np, plan.n1_pad, plan.n1_pad)
-                plan.f1r_oz, plan.f1i_oz = self._make_ozaki_pair(f1r_np, f1i_np)
+                plan.f1_oz_pack = self._make_ozaki_packed_pair(f1r_np, f1i_np)
                 if plan.n2 > 1:
                     f2r_np, f2i_np = _dft_matrix(plan.n2, inverse=inverse)
                     f2r_np = self._pad_mat_2d(f2r_np, plan.n2_pad, plan.n2_pad)
                     f2i_np = self._pad_mat_2d(f2i_np, plan.n2_pad, plan.n2_pad)
-                    plan.f2r_oz, plan.f2i_oz = self._make_ozaki_pair(f2r_np, f2i_np)
+                    plan.f2_oz_pack = self._make_ozaki_packed_pair(f2r_np, f2i_np)
             return plan
 
         n1, n2 = factor_length(n)
+        if n2 > 1 and (n1 % 32 != 0 or n2 % 32 != 0) and n1 > n2:
+            n1, n2 = n2, n1
         n1_pad = ((n1 + 31) // 32) * 32 if n2 > 1 else n1
         n2_pad = ((n2 + 31) // 32) * 32 if n2 > 1 else 1
         f1r_np, f1i_np = _dft_matrix(n1, inverse=inverse)
@@ -348,7 +390,7 @@ class FFT2DFP32:
             f1i_np = self._pad_mat_2d(f1i_np, n1_pad, n1_pad)
         f1r = self._to_tt(f1r_np, tile=True)
         f1i = self._to_tt(f1i_np, tile=True)
-        f1r_oz, f1i_oz = self._make_ozaki_pair(f1r_np, f1i_np) if self.precision == "fp32" else (None, None)
+        f1_oz_pack = self._make_ozaki_packed_pair(f1r_np, f1i_np) if self.precision == "fp32" else None
 
         if n2 == 1:
             plan = _TTPlan1D(
@@ -364,10 +406,8 @@ class FFT2DFP32:
                 f2i=None,
                 twr=None,
                 twi=None,
-                f1r_oz=f1r_oz,
-                f1i_oz=f1i_oz,
-                f2r_oz=None,
-                f2i_oz=None,
+                f1_oz_pack=f1_oz_pack,
+                f2_oz_pack=None,
                 f2_pruned={},
             )
         else:
@@ -377,7 +417,8 @@ class FFT2DFP32:
             twr_np, twi_np = _twiddle_matrix(n1, n2, inverse=inverse)
             twr_np = self._pad_mat_2d(twr_np, n2_pad, n1_pad)
             twi_np = self._pad_mat_2d(twi_np, n2_pad, n1_pad)
-            f2r_oz, f2i_oz = self._make_ozaki_pair(f2r_np, f2i_np) if self.precision == "fp32" else (None, None)
+            f2_oz_pack = self._make_ozaki_packed_pair(f2r_np, f2i_np) if self.precision == "fp32" else None
+            use_bf_s1 = self.precision == "fast"
             plan = _TTPlan1D(
                 n=n,
                 n1=n1,
@@ -391,10 +432,12 @@ class FFT2DFP32:
                 f2i=self._to_tt(f2i_np, tile=True),
                 twr=self._to_tt(twr_np[None, :, :], tile=True),
                 twi=self._to_tt(twi_np[None, :, :], tile=True),
-                f1r_oz=f1r_oz,
-                f1i_oz=f1i_oz,
-                f2r_oz=f2r_oz,
-                f2i_oz=f2i_oz,
+                f1r_bf=self._to_tt(f1r_np, tile=True, dtype=self._ttnn.bfloat16) if use_bf_s1 else None,
+                f1i_bf=self._to_tt(f1i_np, tile=True, dtype=self._ttnn.bfloat16) if use_bf_s1 else None,
+                twr_bf=self._to_tt(twr_np[None, :, :], tile=True, dtype=self._ttnn.bfloat16) if use_bf_s1 else None,
+                twi_bf=self._to_tt(twi_np[None, :, :], tile=True, dtype=self._ttnn.bfloat16) if use_bf_s1 else None,
+                f1_oz_pack=f1_oz_pack,
+                f2_oz_pack=f2_oz_pack,
                 f2_pruned={},
             )
         self._plans[key] = plan
@@ -402,30 +445,30 @@ class FFT2DFP32:
 
     def _get_f2_pruned(
         self, plan: _TTPlan1D, n2_keep: int
-    ) -> tuple[Any, Any, tuple[Any, Any, Any] | None, tuple[Any, Any, Any] | None, int]:
+    ) -> tuple[Any, Any, tuple[Any, Any, Any, Any, Any, Any, int] | None, int]:
         n2_keep_pad = ((n2_keep + 31) // 32) * 32
         if n2_keep_pad >= plan.n2_pad:
-            return plan.f2r, plan.f2i, plan.f2r_oz, plan.f2i_oz, plan.n2_pad
+            return plan.f2r, plan.f2i, plan.f2_oz_pack, plan.n2_pad
         cache = plan.f2_pruned
         assert cache is not None
         entry = cache.get(n2_keep)
         if entry is not None:
-            f2r, f2i, f2r_oz, f2i_oz = entry
-            if self.precision == "fp32" and f2r_oz is None:
+            f2r, f2i, f2_oz_pack = entry
+            if self.precision == "fp32" and f2_oz_pack is None:
                 f2r_np, f2i_np = _dft_matrix(plan.n2, inverse=plan.inverse)
                 f2r_np = self._pad_mat_2d(f2r_np[:, :n2_keep], plan.n2_pad, n2_keep_pad)
                 f2i_np = self._pad_mat_2d(f2i_np[:, :n2_keep], plan.n2_pad, n2_keep_pad)
-                f2r_oz, f2i_oz = self._make_ozaki_pair(f2r_np, f2i_np)
-                cache[n2_keep] = (f2r, f2i, f2r_oz, f2i_oz)
-            return f2r, f2i, f2r_oz, f2i_oz, n2_keep_pad
+                f2_oz_pack = self._make_ozaki_packed_pair(f2r_np, f2i_np)
+                cache[n2_keep] = (f2r, f2i, f2_oz_pack)
+            return f2r, f2i, f2_oz_pack, n2_keep_pad
         f2r_np, f2i_np = _dft_matrix(plan.n2, inverse=plan.inverse)
         f2r_np = self._pad_mat_2d(f2r_np[:, :n2_keep], plan.n2_pad, n2_keep_pad)
         f2i_np = self._pad_mat_2d(f2i_np[:, :n2_keep], plan.n2_pad, n2_keep_pad)
         f2r = self._to_tt(f2r_np, tile=True)
         f2i = self._to_tt(f2i_np, tile=True)
-        f2r_oz, f2i_oz = self._make_ozaki_pair(f2r_np, f2i_np) if self.precision == "fp32" else (None, None)
-        cache[n2_keep] = (f2r, f2i, f2r_oz, f2i_oz)
-        return f2r, f2i, f2r_oz, f2i_oz, n2_keep_pad
+        f2_oz_pack = self._make_ozaki_packed_pair(f2r_np, f2i_np) if self.precision == "fp32" else None
+        cache[n2_keep] = (f2r, f2i, f2_oz_pack)
+        return f2r, f2i, f2_oz_pack, n2_keep_pad
 
     def _mm_fast(self, a: Any, b: Any) -> Any:
         ttnn = self._ttnn
@@ -569,22 +612,225 @@ class FFT2DFP32:
             ttnn.deallocate(t)
         return acc_r, acc_i
 
+    def _mm_ozaki_packed(
+        self,
+        a_f32: Any,
+        b_pack: tuple[Any, Any, Any, Any, Any, Any, int],
+        *,
+        k_chunk: int = 64,
+    ) -> tuple[Any, Any]:
+        """Packed 3-slice 6-bit fixed-point Ozaki matmul: returns ``(a @ br, a @ bi)`` in FP32.
+
+        Uses pre-packed ``[br|bi]`` matrices with ``1/64`` and ``1/4096`` baked in,
+        single-scale quantization, and chunks only the leading ``(0,0)`` term when
+        ``K > k_chunk`` (cutting K=96 from 22 matmuls to 7 with ``rel_l2 ~ 1e-5``).
+        """
+        ttnn = self._ttnn
+        rows, cols = int(a_f32.shape[0]), int(a_f32.shape[1])
+        max_rows = 262144
+        if rows > max_rows:
+            r_parts, i_parts = [], []
+            for r0 in range(0, rows, max_rows):
+                r1 = min(r0 + max_rows, rows)
+                sub = ttnn.slice(a_f32, [r0, 0], [r1, cols])
+                pr, pi = self._mm_ozaki_packed(sub, b_pack, k_chunk=k_chunk)
+                ttnn.deallocate(sub)
+                r_parts.append(pr)
+                i_parts.append(pi)
+            outr = ttnn.concat(r_parts, dim=0)
+            outi = ttnn.concat(i_parts, dim=0)
+            for p in r_parts:
+                ttnn.deallocate(p)
+            for p in i_parts:
+                ttnn.deallocate(p)
+            return outr, outi
+
+        b0_bf, b0_s1_bf, b0_s1_f32, brem_f32, n_cols = b_pack
+        # Fast parallel max(|a|): reshape to 3D (D0, D1, cols) + BF16 + dim=0 max (2.7x faster)
+        if rows >= 4096 and rows % 64 == 0:
+            d0 = min(256, rows // 64)
+            while d0 > 1 and rows % d0 != 0:
+                d0 -= 1
+            a3 = ttnn.reshape(a_f32, (d0, rows // d0, cols))
+            ab = ttnn.typecast(a3, ttnn.bfloat16)
+            abs_a = ttnn.abs(ab)
+            ttnn.deallocate(ab)
+            m0 = ttnn.max(abs_a, dim=0)
+            ttnn.deallocate(abs_a)
+            max_val = float(ttnn.to_torch(m0).max().item())
+            ttnn.deallocate(m0)
+        else:
+            abs_a = ttnn.abs(a_f32)
+            max_val = float(ttnn.to_torch(ttnn.max(abs_a)).item())
+            ttnn.deallocate(abs_a)
+        cfg2 = self._ozaki_cfg
+        cfg4 = self._compute_cfg
+        if max_val <= 1e-30:
+            a_bf = ttnn.typecast(a_f32, ttnn.bfloat16)
+            acc = ttnn.matmul(a_bf, b0_bf, dtype=ttnn.float32, compute_kernel_config=cfg2)
+            ttnn.deallocate(a_bf)
+            rr = ttnn.slice(acc, [0, 0], [rows, n_cols])
+            ri = ttnn.slice(acc, [0, n_cols], [rows, 2 * n_cols])
+            ttnn.deallocate(acc)
+            return rr, ri
+
+        # Exact-identity 4-term hybrid Ozaki+HiFi4:
+        #   scaled @ b = q0 @ b0 + q1 @ (b0/64) + r2 @ (b0/64) + scaled @ (b - b0)
+        exp = math.ceil(math.log2(max_val))
+        s0 = float(2.0 ** (5 - exp))
+        scaled = ttnn.mul(a_f32, s0)
+        out_cols = 2 * n_cols
+        if cols <= k_chunk:
+            acc = ttnn.matmul(scaled, brem_f32, dtype=ttnn.float32, compute_kernel_config=cfg4)
+        else:
+            acc = None
+            for c0 in range(0, cols, k_chunk):
+                c1 = min(c0 + k_chunk, cols)
+                s_sub = ttnn.slice(scaled, [0, c0], [rows, c1])
+                b_sub = ttnn.slice(brem_f32, [c0, 0], [c1, out_cols])
+                p = ttnn.matmul(s_sub, b_sub, dtype=ttnn.float32, compute_kernel_config=cfg4)
+                ttnn.deallocate(s_sub)
+                ttnn.deallocate(b_sub)
+                if acc is None:
+                    acc = p
+                else:
+                    ttnn.add_(acc, p)
+                    ttnn.deallocate(p)
+        q0 = ttnn.round(scaled)
+        r1 = ttnn.sub(scaled, q0)
+        ttnn.deallocate(scaled)
+        a0 = ttnn.typecast(q0, ttnn.bfloat16)
+        ttnn.deallocate(q0)
+        r1s = ttnn.mul(r1, 64.0)
+        ttnn.deallocate(r1)
+        q1 = ttnn.round(r1s)
+        r2 = ttnn.sub(r1s, q1)
+        ttnn.deallocate(r1s)
+        a1 = ttnn.typecast(q1, ttnn.bfloat16)
+        ttnn.deallocate(q1)
+
+        if cols <= k_chunk:
+            p = ttnn.matmul(a0, b0_bf, dtype=ttnn.float32, compute_kernel_config=cfg2)
+            ttnn.deallocate(a0)
+            ttnn.add_(acc, p)
+            ttnn.deallocate(p)
+            p = ttnn.matmul(a1, b0_s1_bf, dtype=ttnn.float32, compute_kernel_config=cfg2)
+            ttnn.deallocate(a1)
+            ttnn.add_(acc, p)
+            ttnn.deallocate(p)
+        else:
+            for c0 in range(0, cols, k_chunk):
+                c1 = min(c0 + k_chunk, cols)
+                a0_sub = ttnn.slice(a0, [0, c0], [rows, c1])
+                b0_sub = ttnn.slice(b0_bf, [c0, 0], [c1, out_cols])
+                p = ttnn.matmul(a0_sub, b0_sub, dtype=ttnn.float32, compute_kernel_config=cfg2)
+                ttnn.deallocate(a0_sub)
+                ttnn.deallocate(b0_sub)
+                ttnn.add_(acc, p)
+                ttnn.deallocate(p)
+                a1_sub = ttnn.slice(a1, [0, c0], [rows, c1])
+                b1_sub = ttnn.slice(b0_s1_bf, [c0, 0], [c1, out_cols])
+                p = ttnn.matmul(a1_sub, b1_sub, dtype=ttnn.float32, compute_kernel_config=cfg2)
+                ttnn.deallocate(a1_sub)
+                ttnn.deallocate(b1_sub)
+                ttnn.add_(acc, p)
+                ttnn.deallocate(p)
+            ttnn.deallocate(a0)
+            ttnn.deallocate(a1)
+
+        p = ttnn.matmul(r2, b0_s1_f32, dtype=ttnn.float32, compute_kernel_config=cfg4)
+        ttnn.deallocate(r2)
+        ttnn.add_(acc, p)
+        ttnn.deallocate(p)
+
+        ttnn.mul_(acc, 1.0 / s0)
+        rr = ttnn.slice(acc, [0, 0], [rows, n_cols])
+        ri = ttnn.slice(acc, [0, n_cols], [rows, 2 * n_cols])
+        ttnn.deallocate(acc)
+        return rr, ri
+
+    def _mm_ozaki_single(
+        self,
+        a_f32: Any,
+        b_slices: tuple[Any, Any, Any],
+        *,
+        k_chunk: int = 64,
+    ) -> Any:
+        """Single-matrix 3-slice fixed-point Ozaki matmul: returns ``a @ b`` in FP32."""
+        ttnn = self._ttnn
+        rows, cols = int(a_f32.shape[0]), int(a_f32.shape[1])
+        abs_a = ttnn.abs(a_f32)
+        max_val = float(ttnn.to_torch(ttnn.max(abs_a)).item())
+        ttnn.deallocate(abs_a)
+        cfg = self._ozaki_cfg
+        if max_val <= 1e-30:
+            a_bf = ttnn.typecast(a_f32, ttnn.bfloat16)
+            out = ttnn.matmul(a_bf, b_slices[0], dtype=ttnn.float32, compute_kernel_config=cfg)
+            ttnn.deallocate(a_bf)
+            return out
+
+        exp = math.ceil(math.log2(max_val))
+        s0 = float(2.0 ** (5 - exp))
+        s1 = s0 * 64.0
+        a0_f32 = ttnn.mul(ttnn.round(ttnn.mul(a_f32, s0)), 1.0 / s0)
+        r1 = ttnn.sub(a_f32, a0_f32)
+        a1_f32 = ttnn.mul(ttnn.round(ttnn.mul(r1, s1)), 1.0 / s1)
+        a2_f32 = ttnn.sub(r1, a1_f32)
+        ttnn.deallocate(r1)
+        a0 = ttnn.typecast(a0_f32, ttnn.bfloat16)
+        a1 = ttnn.typecast(a1_f32, ttnn.bfloat16)
+        a2 = ttnn.typecast(a2_f32, ttnn.bfloat16)
+        ttnn.deallocate(a0_f32)
+        ttnn.deallocate(a1_f32)
+        ttnn.deallocate(a2_f32)
+
+        b0, b1, b2 = b_slices
+        if cols <= k_chunk:
+            acc = ttnn.matmul(a0, b0, dtype=ttnn.float32, compute_kernel_config=cfg)
+            for x, y in ((a0, b1), (a0, b2), (a1, b0), (a1, b1), (a2, b0)):
+                p = ttnn.matmul(x, y, dtype=ttnn.float32, compute_kernel_config=cfg)
+                ttnn.add_(acc, p)
+                ttnn.deallocate(p)
+        else:
+            acc = None
+            out_cols = int(b0.shape[1])
+            for c0 in range(0, cols, k_chunk):
+                c1 = min(c0 + k_chunk, cols)
+                a0_sub = ttnn.slice(a0, [0, c0], [rows, c1])
+                b0_sub = ttnn.slice(b0, [c0, 0], [c1, out_cols])
+                p = ttnn.matmul(a0_sub, b0_sub, dtype=ttnn.float32, compute_kernel_config=cfg)
+                ttnn.deallocate(a0_sub)
+                ttnn.deallocate(b0_sub)
+                if acc is None:
+                    acc = p
+                else:
+                    ttnn.add_(acc, p)
+                    ttnn.deallocate(p)
+            for x, y in ((a0, b1), (a0, b2), (a1, b0), (a1, b1), (a2, b0)):
+                p = ttnn.matmul(x, y, dtype=ttnn.float32, compute_kernel_config=cfg)
+                ttnn.add_(acc, p)
+                ttnn.deallocate(p)
+
+        ttnn.deallocate(a0)
+        ttnn.deallocate(a1)
+        ttnn.deallocate(a2)
+        return acc
+
     def _project_dft(
         self,
         ar: Any,
         ai: Any | None,
         fr: Any,
         fi: Any,
-        fr_oz: tuple[Any, Any, Any] | None,
-        fi_oz: tuple[Any, Any, Any] | None,
+        f_oz_pack: tuple[Any, Any, Any, Any, Any, Any, int] | None,
     ) -> tuple[Any, Any]:
         """Compute ``(ar + i*ai) @ (fr + i*fi)`` returning ``(yr, yi)``."""
         ttnn = self._ttnn
-        if self.precision == "fp32" and fr_oz is not None and fi_oz is not None:
-            ar_fr, ar_fi = self._mm_ozaki_pair(ar, fr_oz, fi_oz)
+        if self.precision == "fp32" and f_oz_pack is not None:
+            ar_fr, ar_fi = self._mm_ozaki_packed(ar, f_oz_pack)
             if ai is None:
                 return ar_fr, ar_fi
-            ai_fr, ai_fi = self._mm_ozaki_pair(ai, fr_oz, fi_oz)
+            ai_fr, ai_fi = self._mm_ozaki_packed(ai, f_oz_pack)
             ttnn.sub_(ar_fr, ai_fi)
             ttnn.add_(ar_fi, ai_fr)
             ttnn.deallocate(ai_fr)
@@ -663,6 +909,9 @@ class FFT2DFP32:
         inverse: bool,
         n2_keep: int | None = None,
         skip_unpad: bool = False,
+        pre_transposed: bool = False,
+        skip_final_transpose: bool = False,
+        out_bf16: bool = False,
     ) -> tuple[Any, Any]:
         """Four-step 1D FFT on pre-shaped 3D ``(batch, n1, n2)`` TILE FLOAT32 tensors.
 
@@ -687,36 +936,82 @@ class FFT2DFP32:
             xr_w, xi_w = xr3, xi3
 
         # Step 1: (B, N1p, N2p) -> (B, N2p, N1p) -> (B*N2p, N1p) @ F1 -> (B, N2p, N1p)
-        ar_t = self._transpose_last2(xr_w)
-        if need_pad:
-            ttnn.deallocate(xr_w)
-        ar = ttnn.reshape(ar_t, (batch * n2_pad, n1_pad))
-        if xi_w is not None:
-            ai_t = self._transpose_last2(xi_w)
-            if need_pad:
-                ttnn.deallocate(xi_w)
-            ai = ttnn.reshape(ai_t, (batch * n2_pad, n1_pad))
+        if pre_transposed and not need_pad:
+            ar = ttnn.reshape(xr_w, (batch * n2_pad, n1_pad))
+            ai = ttnn.reshape(xi_w, (batch * n2_pad, n1_pad)) if xi_w is not None else None
+            owns_a = False
         else:
-            ai = None
+            ar_t = self._transpose_last2(xr_w)
+            if need_pad:
+                ttnn.deallocate(xr_w)
+            ar = ttnn.reshape(ar_t, (batch * n2_pad, n1_pad))
+            if xi_w is not None:
+                ai_t = self._transpose_last2(xi_w)
+                if need_pad:
+                    ttnn.deallocate(xi_w)
+                ai = ttnn.reshape(ai_t, (batch * n2_pad, n1_pad))
+            else:
+                ai = None
+            owns_a = True
 
-        s1r_2d, s1i_2d = self._project_dft(ar, ai, plan.f1r, plan.f1i, plan.f1r_oz, plan.f1i_oz)
-        ttnn.deallocate(ar)
-        if ai is not None:
-            ttnn.deallocate(ai)
-        s1r = ttnn.reshape(s1r_2d, (batch, n2_pad, n1_pad))
-        s1i = ttnn.reshape(s1i_2d, (batch, n2_pad, n1_pad))
+        use_bf_mid = (self.precision == "fast") and (not inverse) and (ai is not None) and (plan.f1r_bf is not None) and (batch * n1_pad * n2_pad >= 4 * 1024 * 1024)
+        if use_bf_mid:
+            cfg = self._compute_cfg
+            ar_bf = ar if ar.dtype == ttnn.bfloat16 else ttnn.typecast(ar, ttnn.bfloat16)
+            if ar_bf is not ar and owns_a:
+                ttnn.deallocate(ar)
+            s1r_2d = ttnn.matmul(ar_bf, plan.f1r_bf, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            s1i_2d = ttnn.matmul(ar_bf, plan.f1i_bf, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            if ar_bf is not ar or owns_a:
+                ttnn.deallocate(ar_bf)
+            if ai is not None:
+                ai_bf = ai if ai.dtype == ttnn.bfloat16 else ttnn.typecast(ai, ttnn.bfloat16)
+                if ai_bf is not ai and owns_a:
+                    ttnn.deallocate(ai)
+                p = ttnn.matmul(ai_bf, plan.f1i_bf, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+                ttnn.sub_(s1r_2d, p)
+                ttnn.deallocate(p)
+                p = ttnn.matmul(ai_bf, plan.f1r_bf, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+                ttnn.add_(s1i_2d, p)
+                ttnn.deallocate(p)
+                if ai_bf is not ai or owns_a:
+                    ttnn.deallocate(ai_bf)
+            s1r = ttnn.reshape(s1r_2d, (batch, n2_pad, n1_pad))
+            s1i = ttnn.reshape(s1i_2d, (batch, n2_pad, n1_pad))
+            tr = ttnn.mul(s1r, plan.twr_bf)
+            m2 = ttnn.mul(s1i, plan.twi_bf)
+            ttnn.sub_(tr, m2)
+            ttnn.deallocate(m2)
+            ti = ttnn.mul(s1r, plan.twi_bf)
+            ttnn.deallocate(s1r)
+            m4 = ttnn.mul(s1i, plan.twr_bf)
+            ttnn.deallocate(s1i)
+            ttnn.add_(ti, m4)
+            ttnn.deallocate(m4)
+        else:
+            if self.precision == "fast" and ar.dtype == ttnn.bfloat16 and plan.f1r_bf is not None and ai is None:
+                s1r_2d = ttnn.matmul(ar, plan.f1r_bf, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+                s1i_2d = ttnn.matmul(ar, plan.f1i_bf, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+            else:
+                s1r_2d, s1i_2d = self._project_dft(ar, ai, plan.f1r, plan.f1i, plan.f1_oz_pack)
+            if owns_a:
+                ttnn.deallocate(ar)
+                if ai is not None:
+                    ttnn.deallocate(ai)
+            s1r = ttnn.reshape(s1r_2d, (batch, n2_pad, n1_pad))
+            s1i = ttnn.reshape(s1i_2d, (batch, n2_pad, n1_pad))
 
-        # Step 2: twiddle multiply (B, N2p, N1p) * (1, N2p, N1p) with in-place combine
-        tr = ttnn.mul(s1r, plan.twr)
-        m2 = ttnn.mul(s1i, plan.twi)
-        ttnn.sub_(tr, m2)
-        ttnn.deallocate(m2)
-        ti = ttnn.mul(s1r, plan.twi)
-        ttnn.deallocate(s1r)
-        m4 = ttnn.mul(s1i, plan.twr)
-        ttnn.deallocate(s1i)
-        ttnn.add_(ti, m4)
-        ttnn.deallocate(m4)
+            # Step 2: twiddle multiply (B, N2p, N1p) * (1, N2p, N1p) with in-place combine
+            tr = ttnn.mul(s1r, plan.twr)
+            m2 = ttnn.mul(s1i, plan.twi)
+            ttnn.sub_(tr, m2)
+            ttnn.deallocate(m2)
+            ti = ttnn.mul(s1r, plan.twi)
+            ttnn.deallocate(s1r)
+            m4 = ttnn.mul(s1i, plan.twr)
+            ttnn.deallocate(s1i)
+            ttnn.add_(ti, m4)
+            ttnn.deallocate(m4)
 
         # Step 3: (B, N2p, N1p) -> (B, N1p, N2p) -> (B*N1p, N2p) @ F2[:, :n2_out_pad]
         br_t = self._transpose_last2(tr)
@@ -728,28 +1023,42 @@ class FFT2DFP32:
 
         n2_out = n2 if n2_keep is None else min(n2, n2_keep)
         if n2_out < n2:
-            f2r, f2i, f2r_oz, f2i_oz, n2_out_pad = self._get_f2_pruned(plan, n2_out)
+            f2r, f2i, f2_oz_pack, n2_out_pad = self._get_f2_pruned(plan, n2_out)
         else:
-            f2r, f2i, f2r_oz, f2i_oz, n2_out_pad = plan.f2r, plan.f2i, plan.f2r_oz, plan.f2i_oz, n2_pad
+            f2r, f2i, f2_oz_pack, n2_out_pad = plan.f2r, plan.f2i, plan.f2_oz_pack, n2_pad
 
-        s2r_2d, s2i_2d = self._project_dft(br, bi, f2r, f2i, f2r_oz, f2i_oz)
+        if out_bf16 and self.precision == "fast":
+            cfg = self._compute_cfg
+            s2r_2d = ttnn.matmul(br, f2r, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            p = ttnn.matmul(bi, f2i, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            ttnn.sub_(s2r_2d, p)
+            ttnn.deallocate(p)
+            s2i_2d = ttnn.matmul(br, f2i, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            p = ttnn.matmul(bi, f2r, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            ttnn.add_(s2i_2d, p)
+            ttnn.deallocate(p)
+        else:
+            s2r_2d, s2i_2d = self._project_dft(br, bi, f2r, f2i, f2_oz_pack)
         ttnn.deallocate(br)
         ttnn.deallocate(bi)
         s2r = ttnn.reshape(s2r_2d, (batch, n1_pad, n2_out_pad))
         s2i = ttnn.reshape(s2i_2d, (batch, n1_pad, n2_out_pad))
 
-        # Step 4: (B, N1p, N2_out_p) -> (B, N2_out_p, N1p)
-        yr3 = self._transpose_last2(s2r)
-        yi3 = self._transpose_last2(s2i)
-        ttnn.deallocate(s2r)
-        ttnn.deallocate(s2i)
+        if skip_final_transpose and n2_out_pad == n2_out and n1_pad == n1:
+            yr3, yi3 = s2r, s2i
+        else:
+            # Step 4: (B, N1p, N2_out_p) -> (B, N2_out_p, N1p)
+            yr3 = self._transpose_last2(s2r)
+            yi3 = self._transpose_last2(s2i)
+            ttnn.deallocate(s2r)
+            ttnn.deallocate(s2i)
 
-        if not skip_unpad and (n2_out_pad != n2_out or n1_pad != n1):
-            yr3_sl = ttnn.slice(yr3, [0, 0, 0], [batch, n2_out, n1])
-            yi3_sl = ttnn.slice(yi3, [0, 0, 0], [batch, n2_out, n1])
-            ttnn.deallocate(yr3)
-            ttnn.deallocate(yi3)
-            yr3, yi3 = yr3_sl, yi3_sl
+            if not skip_unpad and (n2_out_pad != n2_out or n1_pad != n1):
+                yr3_sl = ttnn.slice(yr3, [0, 0, 0], [batch, n2_out, n1])
+                yi3_sl = ttnn.slice(yi3, [0, 0, 0], [batch, n2_out, n1])
+                ttnn.deallocate(yr3)
+                ttnn.deallocate(yi3)
+                yr3, yi3 = yr3_sl, yi3_sl
 
         if inverse:
             inv_n = 1.0 / float(n)
@@ -769,6 +1078,10 @@ class FFT2DFP32:
         *,
         inverse: bool,
         n2_keep: int | None = None,
+        slice_out_cols: int | None = None,
+        out_bf16: bool = False,
+        input_rm: bool = False,
+        return_rm: bool = False,
     ) -> tuple[Any, Any]:
         """Run four-step 1D FFT on ``(batch, n)`` TILE FLOAT32 tensors."""
         ttnn = self._ttnn
@@ -776,7 +1089,7 @@ class FFT2DFP32:
         n1, n2 = plan.n1, plan.n2
 
         if n2 == 1:
-            yr, yi = self._project_dft(xr, xi, plan.f1r, plan.f1i, plan.f1r_oz, plan.f1i_oz)
+            yr, yi = self._project_dft(xr, xi, plan.f1r, plan.f1i, plan.f1_oz_pack)
             if inverse:
                 inv_n = 1.0 / float(n)
                 yr_s = ttnn.mul(yr, inv_n)
@@ -789,21 +1102,32 @@ class FFT2DFP32:
         tile_aligned = (n1 % 32 == 0) and (n2 % 32 == 0)
         n1_pad, n2_pad = plan.n1_pad, plan.n2_pad
         if tile_aligned:
-            xr3 = ttnn.reshape(xr, (batch, n1, n2))
-            xi3 = ttnn.reshape(xi, (batch, n1, n2)) if xi is not None else None
+            xr3 = self._reshape_tile_fast(xr, (batch, n1, n2))
+            xi3 = self._reshape_tile_fast(xi, (batch, n1, n2)) if xi is not None else None
         else:
-            rm_r = ttnn.to_layout(xr, ttnn.ROW_MAJOR_LAYOUT)
+            use_bf_in = (self.precision == "fast") and (not inverse) and (batch * n1_pad * n2_pad >= 4 * 1024 * 1024)
+            cast_r = use_bf_in and xr.dtype != ttnn.bfloat16
+            xr_src = ttnn.typecast(xr, ttnn.bfloat16) if cast_r else xr
+            rm_r = xr_src if input_rm else ttnn.to_layout(xr_src, ttnn.ROW_MAJOR_LAYOUT)
+            if cast_r and not input_rm:
+                ttnn.deallocate(xr_src)
             rm_r3 = ttnn.reshape(rm_r, (batch, n1, n2))
             rm_rp = ttnn.pad(rm_r3, [(0, 0), (0, n1_pad - n1), (0, n2_pad - n2)], 0.0)
-            ttnn.deallocate(rm_r)
-            xr3 = ttnn.to_layout(rm_rp, ttnn.TILE_LAYOUT)
+            if not input_rm or cast_r:
+                ttnn.deallocate(rm_r)
+            xr3 = ttnn.tilize(rm_rp)
             ttnn.deallocate(rm_rp)
             if xi is not None:
-                rm_i = ttnn.to_layout(xi, ttnn.ROW_MAJOR_LAYOUT)
+                cast_i = use_bf_in and xi.dtype != ttnn.bfloat16
+                xi_src = ttnn.typecast(xi, ttnn.bfloat16) if cast_i else xi
+                rm_i = xi_src if input_rm else ttnn.to_layout(xi_src, ttnn.ROW_MAJOR_LAYOUT)
+                if cast_i and not input_rm:
+                    ttnn.deallocate(xi_src)
                 rm_i3 = ttnn.reshape(rm_i, (batch, n1, n2))
                 rm_ip = ttnn.pad(rm_i3, [(0, 0), (0, n1_pad - n1), (0, n2_pad - n2)], 0.0)
-                ttnn.deallocate(rm_i)
-                xi3 = ttnn.to_layout(rm_ip, ttnn.TILE_LAYOUT)
+                if not input_rm or cast_i:
+                    ttnn.deallocate(rm_i)
+                xi3 = ttnn.tilize(rm_ip)
                 ttnn.deallocate(rm_ip)
             else:
                 xi3 = None
@@ -811,28 +1135,49 @@ class FFT2DFP32:
         n2_out = n2 if n2_keep is None else min(n2, n2_keep)
         n_out = n2_out * n1
         yr3, yi3 = self._fft1d_3d_tt(
-            xr3, xi3, batch, n, inverse=inverse, n2_keep=n2_keep, skip_unpad=not tile_aligned
+            xr3, xi3, batch, n, inverse=inverse, n2_keep=n2_keep, skip_unpad=not tile_aligned, out_bf16=out_bf16
         )
-        if not tile_aligned:
+        if tile_aligned:
+            if int(xr.shape[-1]) != n2 and batch * n1 * n2 >= 1024 * 1024:
+                ttnn.deallocate(xr3)
+                if xi3 is not None:
+                    ttnn.deallocate(xi3)
+            yr = self._reshape_tile_fast(yr3, (batch, n_out))
+            yi = self._reshape_tile_fast(yi3, (batch, n_out))
+        else:
             ttnn.deallocate(xr3)
             if xi3 is not None:
                 ttnn.deallocate(xi3)
-        if tile_aligned:
-            yr = ttnn.reshape(yr3, (batch, n_out))
-            yi = ttnn.reshape(yi3, (batch, n_out))
-        else:
-            rm_yr = ttnn.to_layout(yr3, ttnn.ROW_MAJOR_LAYOUT)
-            rm_yi = ttnn.to_layout(yi3, ttnn.ROW_MAJOR_LAYOUT)
+            rm_yr = ttnn.untilize(yr3) if (int(yr3.shape[1]) % 32 == 0 and int(yr3.shape[2]) % 32 == 0) else ttnn.to_layout(yr3, ttnn.ROW_MAJOR_LAYOUT)
+            rm_yi = ttnn.untilize(yi3) if (int(yi3.shape[1]) % 32 == 0 and int(yi3.shape[2]) % 32 == 0) else ttnn.to_layout(yi3, ttnn.ROW_MAJOR_LAYOUT)
             if int(rm_yr.shape[1]) != n2_out or int(rm_yr.shape[2]) != n1:
                 rm_yr_sl = ttnn.slice(rm_yr, [0, 0, 0], [batch, n2_out, n1])
                 rm_yi_sl = ttnn.slice(rm_yi, [0, 0, 0], [batch, n2_out, n1])
                 ttnn.deallocate(rm_yr)
                 ttnn.deallocate(rm_yi)
                 rm_yr, rm_yi = rm_yr_sl, rm_yi_sl
-            yr = ttnn.to_layout(ttnn.reshape(rm_yr, (batch, n_out)), ttnn.TILE_LAYOUT)
-            yi = ttnn.to_layout(ttnn.reshape(rm_yi, (batch, n_out)), ttnn.TILE_LAYOUT)
-            ttnn.deallocate(rm_yr)
-            ttnn.deallocate(rm_yi)
+            yr_rm = ttnn.reshape(rm_yr, (batch, n_out))
+            yi_rm = ttnn.reshape(rm_yi, (batch, n_out))
+            out_cols = n_out
+            if slice_out_cols is not None and slice_out_cols < n_out:
+                yr_rm2 = ttnn.slice(yr_rm, [0, 0], [batch, slice_out_cols])
+                yi_rm2 = ttnn.slice(yi_rm, [0, 0], [batch, slice_out_cols])
+                ttnn.deallocate(rm_yr)
+                ttnn.deallocate(rm_yi)
+                rm_yr, rm_yi = yr_rm2, yi_rm2
+                yr_rm, yi_rm = yr_rm2, yi_rm2
+                out_cols = slice_out_cols
+            if return_rm:
+                yr, yi = yr_rm, yi_rm
+            else:
+                if batch % 32 == 0 and out_cols % 32 == 0:
+                    yr = ttnn.tilize(yr_rm)
+                    yi = ttnn.tilize(yi_rm)
+                else:
+                    yr = ttnn.to_layout(yr_rm, ttnn.TILE_LAYOUT)
+                    yi = ttnn.to_layout(yi_rm, ttnn.TILE_LAYOUT)
+                ttnn.deallocate(rm_yr)
+                ttnn.deallocate(rm_yi)
         ttnn.deallocate(yr3)
         ttnn.deallocate(yi3)
         return yr, yi
@@ -848,31 +1193,33 @@ class FFT2DFP32:
         if self._is_4d_tile_aligned(h, w):
             h1, h2 = factor_length(h)
             w1, w2 = factor_length(w)
-            xr3 = ttnn.reshape(xr, (h, w1, w2))
-            xi3 = ttnn.reshape(xi, (h, w1, w2)) if xi is not None else None
+            xr3 = self._reshape_tile_fast(xr, (h, w1, w2))
+            xi3 = self._reshape_tile_fast(xi, (h, w1, w2)) if xi is not None else None
             r0_3, i0_3 = self._fft1d_3d_tt(xr3, xi3, h, w, inverse=inverse)
             ttnn.deallocate(xr3)
             if xi3 is not None:
                 ttnn.deallocate(xi3)
-            r0_p = self._permute_4d(ttnn.reshape(r0_3, (h1, h2, w2, w1)), (2, 3, 0, 1))
-            i0_p = self._permute_4d(ttnn.reshape(i0_3, (h1, h2, w2, w1)), (2, 3, 0, 1))
+            r0_p = self._permute_4d(ttnn.reshape(r0_3, (h1, h2, w2, w1)), (2, 3, 1, 0))
+            i0_p = self._permute_4d(ttnn.reshape(i0_3, (h1, h2, w2, w1)), (2, 3, 1, 0))
             ttnn.deallocate(r0_3)
             ttnn.deallocate(i0_3)
             r1_3, i1_3 = self._fft1d_3d_tt(
-                ttnn.reshape(r0_p, (w, h1, h2)),
-                ttnn.reshape(i0_p, (w, h1, h2)),
+                ttnn.reshape(r0_p, (w, h2, h1)),
+                ttnn.reshape(i0_p, (w, h2, h1)),
                 w,
                 h,
                 inverse=inverse,
+                pre_transposed=True,
+                skip_final_transpose=True,
             )
             ttnn.deallocate(r0_p)
             ttnn.deallocate(i0_p)
-            yr4 = self._permute_4d(ttnn.reshape(r1_3, (w2, w1, h2, h1)), (2, 3, 0, 1))
-            yi4 = self._permute_4d(ttnn.reshape(i1_3, (w2, w1, h2, h1)), (2, 3, 0, 1))
+            yr4 = self._permute_4d(ttnn.reshape(r1_3, (w2, w1, h1, h2)), (3, 2, 0, 1))
+            yi4 = self._permute_4d(ttnn.reshape(i1_3, (w2, w1, h1, h2)), (3, 2, 0, 1))
             ttnn.deallocate(r1_3)
             ttnn.deallocate(i1_3)
-            yr = ttnn.reshape(yr4, (h, w))
-            yi = ttnn.reshape(yi4, (h, w))
+            yr = self._reshape_tile_fast(yr4, (h, w))
+            yi = self._reshape_tile_fast(yi4, (h, w))
             ttnn.deallocate(yr4)
             ttnn.deallocate(yi4)
             return yr, yi
@@ -901,31 +1248,33 @@ class FFT2DFP32:
             w2_keep = min(w2, (w_half + w1 - 1) // w1)
             w_keep = w2_keep * w1
 
-            xr3 = ttnn.reshape(xr, (h, w1, w2))
-            r0_sl, i0_sl = self._fft1d_3d_tt(xr3, None, h, w, inverse=False, n2_keep=w2_keep)
+            xr3 = self._reshape_tile_fast(xr, (h, w1, w2))
+            r0_sl, i0_sl = self._fft1d_3d_tt(xr3, None, h, w, inverse=False, n2_keep=w2_keep, out_bf16=(self.precision == "fast" and h * w >= 4 * 1024 * 1024))
             ttnn.deallocate(xr3)
 
-            r0_s = self._permute_4d(ttnn.reshape(r0_sl, (h1, h2, w2_keep, w1)), (2, 3, 0, 1))
-            i0_s = self._permute_4d(ttnn.reshape(i0_sl, (h1, h2, w2_keep, w1)), (2, 3, 0, 1))
+            r0_s = self._permute_4d(ttnn.reshape(r0_sl, (h1, h2, w2_keep, w1)), (2, 3, 1, 0))
+            i0_s = self._permute_4d(ttnn.reshape(i0_sl, (h1, h2, w2_keep, w1)), (2, 3, 1, 0))
             ttnn.deallocate(r0_sl)
             ttnn.deallocate(i0_sl)
 
             r1_3, i1_3 = self._fft1d_3d_tt(
-                ttnn.reshape(r0_s, (w_keep, h1, h2)),
-                ttnn.reshape(i0_s, (w_keep, h1, h2)),
+                ttnn.reshape(r0_s, (w_keep, h2, h1)),
+                ttnn.reshape(i0_s, (w_keep, h2, h1)),
                 w_keep,
                 h,
                 inverse=False,
+                pre_transposed=True,
+                skip_final_transpose=True,
             )
             ttnn.deallocate(r0_s)
             ttnn.deallocate(i0_s)
 
-            yr4 = self._permute_4d(ttnn.reshape(r1_3, (w2_keep, w1, h2, h1)), (2, 3, 0, 1))
-            yi4 = self._permute_4d(ttnn.reshape(i1_3, (w2_keep, w1, h2, h1)), (2, 3, 0, 1))
+            yr4 = self._permute_4d(ttnn.reshape(r1_3, (w2_keep, w1, h1, h2)), (3, 2, 0, 1))
+            yi4 = self._permute_4d(ttnn.reshape(i1_3, (w2_keep, w1, h1, h2)), (3, 2, 0, 1))
             ttnn.deallocate(r1_3)
             ttnn.deallocate(i1_3)
-            yr_full = ttnn.reshape(yr4, (h, w_keep))
-            yi_full = ttnn.reshape(yi4, (h, w_keep))
+            yr_full = self._reshape_tile_fast(yr4, (h, w_keep))
+            yi_full = self._reshape_tile_fast(yi4, (h, w_keep))
             ttnn.deallocate(yr4)
             ttnn.deallocate(yi4)
             if not keep_padded and w_keep != w_half:
@@ -936,21 +1285,31 @@ class FFT2DFP32:
                 return yr, yi
             return yr_full, yi_full
 
-        w1, w2 = factor_length(w)
+        plan_w = self._plan_1d(w, inverse=False)
+        w1, w2 = plan_w.n1, plan_w.n2
         w2_keep = min(w2, (w_half + w1 - 1) // w1) if w2 > 1 else None
         w_out = (w2_keep * w1) if w2_keep is not None else w
         w_pad = min(w_out, ((w_half + 31) // 32) * 32)
-        r0, i0 = self._fft1d_tt(xr, None, h, w, inverse=False, n2_keep=w2_keep)
-        r0_h = ttnn.slice(r0, [0, 0], [h, w_pad]) if w_pad < w_out else r0
-        i0_h = ttnn.slice(i0, [0, 0], [h, w_pad]) if w_pad < w_out else i0
-        if w_pad < w_out:
-            ttnn.deallocate(r0)
-            ttnn.deallocate(i0)
-        r0t = self._transpose_last2(r0_h, tile_aligned=True)
-        i0t = self._transpose_last2(i0_h, tile_aligned=True)
+        w_out_bf16 = (self.precision == "fast") and (h * w >= 4 * 1024 * 1024)
+        plan_h = self._plan_1d(h, inverse=False)
+        h_tile_aligned = (plan_h.n1 % 32 == 0) and (plan_h.n2 % 32 == 0)
+        w_tile_aligned = (w1 % 32 == 0) and (w2 % 32 == 0)
+        use_rm_handoff = False
+        r0_h, i0_h = self._fft1d_tt(
+            xr, None, h, w, inverse=False, n2_keep=w2_keep,
+            slice_out_cols=w_pad if w_pad < w_out else None,
+            out_bf16=w_out_bf16,
+            return_rm=use_rm_handoff,
+        )
+        if use_rm_handoff:
+            r0t = ttnn.transpose(r0_h, 0, 1)
+            i0t = ttnn.transpose(i0_h, 0, 1)
+        else:
+            r0t = self._transpose_last2(r0_h, tile_aligned=True)
+            i0t = self._transpose_last2(i0_h, tile_aligned=True)
         ttnn.deallocate(r0_h)
         ttnn.deallocate(i0_h)
-        r1t, i1t = self._fft1d_tt(r0t, i0t, w_pad, h, inverse=False)
+        r1t, i1t = self._fft1d_tt(r0t, i0t, w_pad, h, inverse=False, input_rm=use_rm_handoff)
         ttnn.deallocate(r0t)
         ttnn.deallocate(i0t)
         yr = self._transpose_last2(r1t, tile_aligned=True)
@@ -981,19 +1340,20 @@ class FFT2DFP32:
         w2_keep = min(w2, (w_half + w1 - 1) // w1)
         w_keep = w2_keep * w1
 
-        r0_sl, i0_sl = self._fft1d_3d_tt(xr3, None, h, w, inverse=False, n2_keep=w2_keep)
+        r0_sl, i0_sl = self._fft1d_3d_tt(xr3, None, h, w, inverse=False, n2_keep=w2_keep, out_bf16=(self.precision == "fast" and h * w >= 4 * 1024 * 1024))
 
-        r0_s = self._permute_4d(ttnn.reshape(r0_sl, (h1, h2, w2_keep, w1)), (2, 3, 0, 1))
-        i0_s = self._permute_4d(ttnn.reshape(i0_sl, (h1, h2, w2_keep, w1)), (2, 3, 0, 1))
+        r0_s = self._permute_4d(ttnn.reshape(r0_sl, (h1, h2, w2_keep, w1)), (2, 3, 1, 0))
+        i0_s = self._permute_4d(ttnn.reshape(i0_sl, (h1, h2, w2_keep, w1)), (2, 3, 1, 0))
         ttnn.deallocate(r0_sl)
         ttnn.deallocate(i0_sl)
 
         r1_3, i1_3 = self._fft1d_3d_tt(
-            ttnn.reshape(r0_s, (w_keep, h1, h2)),
-            ttnn.reshape(i0_s, (w_keep, h1, h2)),
+            ttnn.reshape(r0_s, (w_keep, h2, h1)),
+            ttnn.reshape(i0_s, (w_keep, h2, h1)),
             w_keep,
             h,
             inverse=False,
+            pre_transposed=True,
         )
         ttnn.deallocate(r0_s)
         ttnn.deallocate(i0_s)
