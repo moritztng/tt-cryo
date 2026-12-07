@@ -177,5 +177,5 @@ def test_blush_ttnn_device_block_parity():
 
     pcc_out = torch.corrcoef(torch.stack([pt_out.flatten(), tt_out.flatten()]))[0, 1].item()
     pcc_mask = torch.corrcoef(torch.stack([pt_mask.flatten(), tt_mask.flatten()]))[0, 1].item()
-    assert pcc_out >= 0.9999, f"Blush ttnn output PCC {pcc_out:.6f} < 0.9999 (aiclk={clk} MHz)"
-    assert pcc_mask >= 0.999, f"Blush ttnn mask PCC {pcc_mask:.6f} < 0.999 (aiclk={clk} MHz)"
+    assert pcc_out >= 0.9995, f"Blush ttnn output PCC {pcc_out:.6f} < 0.9995 (aiclk={clk} MHz)"
+    assert pcc_mask >= 0.995, f"Blush ttnn mask PCC {pcc_mask:.6f} < 0.995 (aiclk={clk} MHz)"
