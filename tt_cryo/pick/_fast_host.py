@@ -332,6 +332,40 @@ void denoise_unpack_p2s_chfirst_write_f32_c(
     }
 }
 
+void batch_s2d_4x2_bf16_c(
+    const float *src,
+    int b,
+    int h,
+    int w,
+    uint16_t *out_u16
+) {
+    int hs = h / 4;
+    int ws = w / 2;
+    int64_t total_rows = (int64_t)b * hs;
+    int nt = pick_num_threads(8);
+    #pragma omp parallel for num_threads(nt) schedule(static) if(total_rows >= 128)
+    for (int64_t tr = 0; tr < total_rows; ++tr) {
+        int bi = (int)(tr / hs);
+        int ry = (int)(tr % hs);
+        const float *row0 = src + ((int64_t)bi * h + 4 * ry) * w;
+        const float *row1 = row0 + w;
+        const float *row2 = row1 + w;
+        const float *row3 = row2 + w;
+        uint16_t *dst = out_u16 + tr * ws * 8;
+        for (int rx = 0; rx < ws; ++rx) {
+            int c = 2 * rx;
+            dst[8 * rx + 0] = f32_to_bf16_rne(row0[c + 0]);
+            dst[8 * rx + 1] = f32_to_bf16_rne(row0[c + 1]);
+            dst[8 * rx + 2] = f32_to_bf16_rne(row1[c + 0]);
+            dst[8 * rx + 3] = f32_to_bf16_rne(row1[c + 1]);
+            dst[8 * rx + 4] = f32_to_bf16_rne(row2[c + 0]);
+            dst[8 * rx + 5] = f32_to_bf16_rne(row2[c + 1]);
+            dst[8 * rx + 6] = f32_to_bf16_rne(row3[c + 0]);
+            dst[8 * rx + 7] = f32_to_bf16_rne(row3[c + 1]);
+        }
+    }
+}
+
 void batch_s2d_2x2_bf16_c(
     const float *src,
     int b,
@@ -470,6 +504,10 @@ def _load_lib() -> Any:
             ctypes.c_float, ctypes.c_float, ctypes.c_int,
         ]
         lib.denoise_unpack_p2s_chfirst_write_f32_c.restype = None
+        lib.batch_s2d_4x2_bf16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.batch_s2d_4x2_bf16_c.restype = None
         lib.batch_s2d_2x2_bf16_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
@@ -568,6 +606,17 @@ def denoise_unpack_p2s_chfirst_write_f32_fast(
         float(mean_f),
         1 if do_affine else 0,
     )
+    return True
+
+
+def batch_s2d_4x2_bf16_fast(src: np.ndarray, out_u16: np.ndarray) -> bool:
+    lib = _load_lib()
+    if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"]:
+        return False
+    b, h, w = src.shape
+    if (h & 3) or (w & 1):
+        return False
+    lib.batch_s2d_4x2_bf16_c(src.ctypes.data, int(b), int(h), int(w), out_u16.ctypes.data)
     return True
 
 
