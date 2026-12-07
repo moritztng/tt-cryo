@@ -46,6 +46,138 @@ static inline float bf16_to_f32(uint16_t u16) {
     return x.f;
 }
 
+static float _f16_lut[65536];
+static int _f16_lut_ready = 0;
+
+static float _decode_f16_bits(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) << 31;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x3FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    union { uint32_t u; float f; } x;
+    x.u = bits;
+    return x.f;
+}
+
+static void _ensure_f16_lut(void) {
+    if (_f16_lut_ready) return;
+    for (int i = 0; i < 65536; ++i) {
+        _f16_lut[i] = _decode_f16_bits((uint16_t)i);
+    }
+    _f16_lut_ready = 1;
+}
+
+void std_mean_f16_c(const uint16_t *src, int64_t n, double *out_mean, double *out_std) {
+    _ensure_f16_lut();
+    int nt = pick_num_threads(16);
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    #pragma omp parallel for num_threads(nt) reduction(+:sum,sum_sq) schedule(static) if(n >= 65536)
+    for (int64_t i = 0; i < n; ++i) {
+        double v = (double)_f16_lut[src[i]];
+        sum += v;
+        sum_sq += v * v;
+    }
+    double mean = (n > 0) ? (sum / (double)n) : 0.0;
+    double var = (n > 0) ? (sum_sq / (double)n - mean * mean) : 0.0;
+    if (var < 0.0) var = 0.0;
+    *out_mean = mean;
+    *out_std = sqrt(var);
+}
+
+void denoise_prep_tile_s2d_bf16_from_f16_c(
+    const uint16_t *src,
+    int src_h,
+    int src_w,
+    const int64_t *iy_map,
+    const int64_t *ix_map,
+    int y0,
+    int x0,
+    int padding,
+    int tile,
+    float mean_f,
+    float inv_std,
+    int do_affine,
+    uint16_t *out_u16
+) {
+    _ensure_f16_lut();
+    int hh = tile / 2;
+    int hw = tile / 2;
+    int sx0 = x0 - padding;
+    int fast_x = (ix_map == NULL) || (sx0 >= 0 && sx0 + tile <= src_w);
+    int nt = pick_num_threads(16);
+
+    #pragma omp parallel for num_threads(nt) schedule(static) if(hh >= 64)
+    for (int ry = 0; ry < hh; ++ry) {
+        int64_t sy0 = (iy_map != NULL) ? iy_map[y0 + 2 * ry] : (int64_t)(y0 + 2 * ry);
+        int64_t sy1 = (iy_map != NULL) ? iy_map[y0 + 2 * ry + 1] : (int64_t)(y0 + 2 * ry + 1);
+        const uint16_t *row0 = src + sy0 * (int64_t)src_w;
+        const uint16_t *row1 = src + sy1 * (int64_t)src_w;
+        uint16_t *dst = out_u16 + (int64_t)ry * hw * 4;
+
+        if (fast_x) {
+            int base_x = (ix_map != NULL) ? sx0 : x0;
+            const uint16_t *r0 = row0 + base_x;
+            const uint16_t *r1 = row1 + base_x;
+            if (do_affine) {
+                for (int rx = 0; rx < hw; ++rx) {
+                    int c = 2 * rx;
+                    dst[4 * rx + 0] = f32_to_bf16_rne((_f16_lut[r0[c + 0]] - mean_f) * inv_std);
+                    dst[4 * rx + 1] = f32_to_bf16_rne((_f16_lut[r0[c + 1]] - mean_f) * inv_std);
+                    dst[4 * rx + 2] = f32_to_bf16_rne((_f16_lut[r1[c + 0]] - mean_f) * inv_std);
+                    dst[4 * rx + 3] = f32_to_bf16_rne((_f16_lut[r1[c + 1]] - mean_f) * inv_std);
+                }
+            } else {
+                for (int rx = 0; rx < hw; ++rx) {
+                    int c = 2 * rx;
+                    dst[4 * rx + 0] = f32_to_bf16_rne(_f16_lut[r0[c + 0]]);
+                    dst[4 * rx + 1] = f32_to_bf16_rne(_f16_lut[r0[c + 1]]);
+                    dst[4 * rx + 2] = f32_to_bf16_rne(_f16_lut[r1[c + 0]]);
+                    dst[4 * rx + 3] = f32_to_bf16_rne(_f16_lut[r1[c + 1]]);
+                }
+            }
+        } else {
+            if (do_affine) {
+                for (int rx = 0; rx < hw; ++rx) {
+                    int64_t c0 = ix_map[x0 + 2 * rx];
+                    int64_t c1 = ix_map[x0 + 2 * rx + 1];
+                    dst[4 * rx + 0] = f32_to_bf16_rne((_f16_lut[row0[c0]] - mean_f) * inv_std);
+                    dst[4 * rx + 1] = f32_to_bf16_rne((_f16_lut[row0[c1]] - mean_f) * inv_std);
+                    dst[4 * rx + 2] = f32_to_bf16_rne((_f16_lut[row1[c0]] - mean_f) * inv_std);
+                    dst[4 * rx + 3] = f32_to_bf16_rne((_f16_lut[row1[c1]] - mean_f) * inv_std);
+                }
+            } else {
+                for (int rx = 0; rx < hw; ++rx) {
+                    int64_t c0 = ix_map[x0 + 2 * rx];
+                    int64_t c1 = ix_map[x0 + 2 * rx + 1];
+                    dst[4 * rx + 0] = f32_to_bf16_rne(_f16_lut[row0[c0]]);
+                    dst[4 * rx + 1] = f32_to_bf16_rne(_f16_lut[row0[c1]]);
+                    dst[4 * rx + 2] = f32_to_bf16_rne(_f16_lut[row1[c0]]);
+                    dst[4 * rx + 3] = f32_to_bf16_rne(_f16_lut[row1[c1]]);
+                }
+            }
+        }
+    }
+}
+
+
 void std_mean_f32_c(const float *src, int64_t n, double *out_mean, double *out_std) {
     int nt = pick_num_threads(8);
     double sum = 0.0;
@@ -311,6 +443,18 @@ def _load_lib() -> Any:
             ctypes.c_void_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ]
         lib.std_mean_f32_c.restype = None
+        lib.std_mean_f16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ]
+        lib.std_mean_f16_c.restype = None
+        lib.denoise_prep_tile_s2d_bf16_from_f16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.denoise_prep_tile_s2d_bf16_from_f16_c.restype = None
         lib.denoise_prep_tile_s2d_bf16_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
             ctypes.c_void_p, ctypes.c_void_p,
@@ -457,6 +601,56 @@ def topaz_prep_zero_padded_s2d_bf16_fast(
         int(x_off),
         int(hs),
         int(ws),
+        out_u16.ctypes.data,
+    )
+    return True
+
+
+def std_mean_f16_fast(arr: np.ndarray) -> tuple[float, float] | None:
+    lib = _load_lib()
+    if lib is None or arr.dtype != np.float16 or not arr.flags["C_CONTIGUOUS"]:
+        return None
+    m = ctypes.c_double(0.0)
+    s = ctypes.c_double(0.0)
+    lib.std_mean_f16_c(arr.ctypes.data, ctypes.c_int64(arr.size), ctypes.byref(m), ctypes.byref(s))
+    return float(s.value), float(m.value)
+
+
+def denoise_prep_tile_s2d_bf16_from_f16_fast(
+    src_img: np.ndarray,
+    iy_map: np.ndarray | None,
+    ix_map: np.ndarray | None,
+    y0: int,
+    x0: int,
+    padding: int,
+    tile: int,
+    mean_f: float,
+    inv_std: float,
+    do_affine: bool,
+    out_u16: np.ndarray,
+) -> bool:
+    lib = _load_lib()
+    if lib is None or src_img.dtype != np.float16 or not src_img.flags["C_CONTIGUOUS"]:
+        return False
+    if iy_map is not None and (iy_map.dtype != np.int64 or not iy_map.flags["C_CONTIGUOUS"]):
+        return False
+    if ix_map is not None and (ix_map.dtype != np.int64 or not ix_map.flags["C_CONTIGUOUS"]):
+        return False
+    iy_ptr = iy_map.ctypes.data if iy_map is not None else 0
+    ix_ptr = ix_map.ctypes.data if ix_map is not None else 0
+    lib.denoise_prep_tile_s2d_bf16_from_f16_c(
+        src_img.ctypes.data,
+        int(src_img.shape[0]),
+        int(src_img.shape[1]),
+        iy_ptr,
+        ix_ptr,
+        int(y0),
+        int(x0),
+        int(padding),
+        int(tile),
+        float(mean_f),
+        float(inv_std),
+        1 if do_affine else 0,
         out_u16.ctypes.data,
     )
     return True

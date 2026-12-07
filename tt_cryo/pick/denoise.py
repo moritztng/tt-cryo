@@ -22,7 +22,9 @@ import torch.nn.functional as F
 from tt_cryo.io.mrc import read_mrc, write_mrc
 from tt_cryo.pick._fast_host import (
     denoise_prep_tile_s2d_bf16_fast,
+    denoise_prep_tile_s2d_bf16_from_f16_fast,
     denoise_unpack_p2s_chfirst_write_f32_fast,
+    std_mean_f16_fast,
     std_mean_f32_fast,
 )
 from tt_cryo.pick._common import (
@@ -395,6 +397,19 @@ class TTNNTopazDenoiser:
                 dram_slice_pixels=185_000,
                 act_block_h_override=128,
             )
+            self.enc1_poly_l1 = TTNNConv2dOp.from_torch(
+                w7_all.contiguous(),
+                b7_all.contiguous(),
+                stride=1,
+                padding=3,
+                activation="leaky_relu",
+                weights_dtype="bfloat8_b",
+                output_dtype="bfloat16",
+                l1_full=True,
+                shard_layout="height",
+                deallocate_activation=True,
+                act_block_h_override=192,
+            )
 
         # Encoder convs (enc1..enc{n_levels+1}): fuse LeakyReLU(0.1) and emit ROW_MAJOR
         # directly so max_pool2d / upsample need zero layout conversions.
@@ -439,6 +454,7 @@ class TTNNTopazDenoiser:
                 stride=1,
                 padding=1,
                 weights_dtype="bfloat8_b",
+                output_dtype="bfloat8_b" if is_dec2 else "bfloat16",
                 l1_full=is_deep,
                 shard_layout="height" if is_deep else None,
                 dram_slice_pixels=185_000 if is_dec2 else 0,
@@ -456,6 +472,7 @@ class TTNNTopazDenoiser:
                 stride=1,
                 padding=1,
                 weights_dtype="bfloat8_b",
+                output_dtype="bfloat8_b" if is_dec2 else "bfloat16",
                 l1_full=is_deep,
                 shard_layout="height" if is_deep else None,
                 dram_slice_pixels=185_000 if is_dec2 else 0,
@@ -471,7 +488,7 @@ class TTNNTopazDenoiser:
                 activation="leaky_relu",
                 output_layout=None if dec2_poly_fused else "row_major",
                 weights_dtype="bfloat8_b",
-                output_dtype="bfloat16",
+                output_dtype="bfloat8_b" if (is_dec2 and dec2_poly_fused and not self.is_small) else "bfloat16",
                 l1_full=is_deep,
                 shard_layout="height" if is_deep else None,
                 deallocate_activation=is_deep,
@@ -643,7 +660,9 @@ class TTNNTopazDenoiser:
         if ops is not None:
             return ops
 
-        def _l1(op: TTNNConv2dOp, *, dealloc: bool = False, abh: int = 192) -> TTNNConv2dOp:
+        def _l1(
+            op: TTNNConv2dOp, *, dealloc: bool = False, abh: int = 192, out_dtype: str = "bfloat16"
+        ) -> TTNNConv2dOp:
             return TTNNConv2dOp(
                 weight_host=op.weight_host,
                 bias_host=op.bias_host,
@@ -657,7 +676,7 @@ class TTNNTopazDenoiser:
                 leaky_relu_slope=op.leaky_relu_slope,
                 output_layout=None,
                 weights_dtype=op.weights_dtype,
-                output_dtype="bfloat16",
+                output_dtype=out_dtype,
                 l1_full=True,
                 shard_layout="height",
                 deallocate_activation=dealloc,
@@ -665,8 +684,8 @@ class TTNNTopazDenoiser:
             )
 
         ops = (
-            _l1(self.dec1_0_a, dealloc=False, abh=192),
-            _l1(self.dec1_0_b, dealloc=False, abh=192),
+            _l1(self.dec1_0_a, dealloc=False, abh=192, out_dtype="bfloat8_b"),
+            _l1(self.dec1_0_b, dealloc=False, abh=192, out_dtype="bfloat8_b"),
             _l1(self.dec1_1_a, dealloc=True, abh=192),
             _l1(self.dec1_1_b, dealloc=True, abh=192),
             _l1(self.dec1_2, dealloc=True, abh=192),
@@ -720,18 +739,63 @@ class TTNNTopazDenoiser:
             hh0, hw0 = h0 // 2, w0 // 2
             n_px = b * hh0 * hw0
             pad_c = self._enc1_pad_c
-            z, _, _ = self.enc1_poly_fused(x0_4d, self.device, self.lofi_compute_config, b, hh0, hw0)
-            z01, z23 = ttnn.split(z, 2 * pad_c, dim=3)
-            ttnn.deallocate(z)
-            m02 = ttnn.maximum(z01, z23)
-            ttnn.deallocate(z01)
-            ttnn.deallocate(z23)
-            p0, p1 = ttnn.split(m02, pad_c, dim=3)
-            ttnn.deallocate(m02)
-            m_all = ttnn.maximum(p0, p1)
-            ttnn.deallocate(p0)
-            ttnn.deallocate(p1)
-            cur = m_all
+            if b == 1 and hw0 % 32 == 0 and hh0 >= 128 and n_px > 80_000 and getattr(self, "enc1_poly_l1", None) is not None:
+                max_sh = 96
+                e1_strips: list[tuple[int, int, int, int]] = []
+                y0_e = 0
+                while y0_e < hh0:
+                    if y0_e == 0:
+                        yi0, yi1 = 0, min(hh0, max_sh)
+                        y1_e = hh0 if yi1 == hh0 else (yi1 - 3)
+                    else:
+                        yi0 = max(0, y0_e - 3)
+                        yi1 = yi0 + max_sh
+                        if yi1 >= hh0:
+                            yi1 = hh0
+                            yi0 = max(0, hh0 - max_sh)
+                            y1_e = hh0
+                        else:
+                            y1_e = yi1 - 3
+                    e1_strips.append((yi0, yi1, y0_e - yi0, y1_e - yi0))
+                    y0_e = y1_e
+                e1_parts: list[Any] = []
+                for yi0, yi1, t0_e, t1_e in e1_strips:
+                    sh_e = yi1 - yi0
+                    xs = ttnn.slice(x0_4d, [0, yi0, 0, 0], [1, yi1, hw0, 4], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    zs, _, _ = self.enc1_poly_l1(xs, self.device, self.lofi_compute_config, 1, sh_e, hw0)
+                    z_l1 = ttnn.sharded_to_interleaved(zs, ttnn.L1_MEMORY_CONFIG)
+                    ttnn.deallocate(zs)
+                    z01, z23 = ttnn.split(z_l1, 2 * pad_c, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
+                    ttnn.deallocate(z_l1)
+                    m02 = ttnn.maximum(z01, z23, memory_config=ttnn.L1_MEMORY_CONFIG)
+                    ttnn.deallocate(z01)
+                    ttnn.deallocate(z23)
+                    p0, p1 = ttnn.split(m02, pad_c, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
+                    ttnn.deallocate(m02)
+                    ms = ttnn.maximum(p0, p1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    ttnn.deallocate(p0)
+                    ttnn.deallocate(p1)
+                    if t0_e > 0 or t1_e < sh_e:
+                        mc_ = ttnn.slice(ms, [0, 0, t0_e * hw0, 0], [1, 1, t1_e * hw0, pad_c], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                        ttnn.deallocate(ms)
+                        e1_parts.append(mc_)
+                    else:
+                        e1_parts.append(ms)
+                cur = ttnn.concat(e1_parts, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                for p_ in e1_parts:
+                    ttnn.deallocate(p_)
+            else:
+                z, _, _ = self.enc1_poly_fused(x0_4d, self.device, self.lofi_compute_config, b, hh0, hw0)
+                z01, z23 = ttnn.split(z, 2 * pad_c, dim=3)
+                ttnn.deallocate(z)
+                m02 = ttnn.maximum(z01, z23)
+                ttnn.deallocate(z01)
+                ttnn.deallocate(z23)
+                p0, p1 = ttnn.split(m02, pad_c, dim=3)
+                ttnn.deallocate(m02)
+                cur = ttnn.maximum(p0, p1)
+                ttnn.deallocate(p0)
+                ttnn.deallocate(p1)
             ch, cw = hh0, hw0
             skips.append(cur)
             start_lvl = 1
@@ -754,6 +818,8 @@ class TTNNTopazDenoiser:
         # Decoder blocks (dec5..dec2 or dec3..dec2): split c0 eliminates ROW_MAJOR concat
         for blk_idx, (c0_up, c0_sk, c1) in enumerate(self.dec_blocks):
             skip_4d = skips[self.n_levels - 1 - blk_idx]
+            is_dec2_blk = blk_idx == len(self.dec_blocks) - 1
+            cc_blk = self.lofi_compute_config if is_dec2_blk else self.compute_config
             if h_cur.is_sharded():
                 h_d = ttnn.sharded_to_interleaved(h_cur, ttnn.DRAM_MEMORY_CONFIG)
                 ttnn.deallocate(h_cur)
@@ -763,8 +829,8 @@ class TTNNTopazDenoiser:
             h_4d = ttnn.reshape(h_cur, (b, hh, hw, hc))
             up = ttnn.upsample(h_4d, scale_factor=2, mode="nearest")
             uh, uw = hh * 2, hw * 2
-            y_up, oh, ow = c0_up(up, self.device, self.compute_config, b, uh, uw)
-            y_sk, _, _ = c0_sk(skip_4d, self.device, self.compute_config, b, uh, uw)
+            y_up, oh, ow = c0_up(up, self.device, cc_blk, b, uh, uw)
+            y_sk, _, _ = c0_sk(skip_4d, self.device, cc_blk, b, uh, uw)
             if y_up.is_sharded() and y_sk.is_sharded() and y_up.memory_config() == y_sk.memory_config():
                 h_cur = ttnn.add(y_up, y_sk, activations=[lrelu], memory_config=y_up.memory_config())
             else:
@@ -779,7 +845,7 @@ class TTNNTopazDenoiser:
                 h_cur = ttnn.add(y_up, y_sk, activations=[lrelu])
             ttnn.deallocate(y_up)
             ttnn.deallocate(y_sk)
-            h_cur, hh, hw = c1(h_cur, self.device, self.compute_config, b, oh, ow)
+            h_cur, hh, hw = c1(h_cur, self.device, cc_blk, b, oh, ow)
             hc = c1.out_channels
 
         # Top decoder dec1
@@ -794,7 +860,7 @@ class TTNNTopazDenoiser:
                 x0_32 = ttnn.matmul(
                     x0_t, self._x0_pad_mat,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    dtype=ttnn.bfloat16,
+                    dtype=h_cur.dtype,
                 )
                 ttnn.deallocate(x0_t)
                 cat_in = ttnn.concat([h_cur, x0_32], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -826,9 +892,9 @@ class TTNNTopazDenoiser:
                 for yi0, yi1, t0, t1 in strips:
                     sh_s = yi1 - yi0
                     cat_s = ttnn.slice(cat_in, [0, 0, yi0 * hw, 0], [1, 1, yi1 * hw, cat_c], memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                    ha, _, _ = d0a_l1(cat_s, self.device, self.compute_config, 1, sh_s, hw)
+                    ha, _, _ = d0a_l1(cat_s, self.device, self.lofi_compute_config, 1, sh_s, hw)
                     y1a, _, _ = d1a_l1(ha, self.device, self.compute_config, 1, sh_s, hw)
-                    hb, _, _ = d0b_l1(cat_s, self.device, self.compute_config, 1, sh_s, hw)
+                    hb, _, _ = d0b_l1(cat_s, self.device, self.lofi_compute_config, 1, sh_s, hw)
                     ttnn.deallocate(cat_s)
                     y1b, _, _ = d1b_l1(hb, self.device, self.compute_config, 1, sh_s, hw)
                     h_d1 = ttnn.add(y1a, y1b, activations=[lrelu], memory_config=y1a.memory_config())
@@ -858,7 +924,7 @@ class TTNNTopazDenoiser:
                 x0_32 = ttnn.matmul(
                     x0_t, self._x0_pad_mat,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    dtype=ttnn.bfloat16,
+                    dtype=h_cur.dtype,
                 )
                 ttnn.deallocate(x0_t)
                 cat_in = ttnn.concat([h_cur, x0_32], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -1045,6 +1111,8 @@ class TTNNTopazDenoiser:
                     patch = np.take(src_img[sy0:sy1], ix_map[x0 : x0 + tile], axis=1)
                 else:
                     patch = np.take(src_img[iy_map[y0 : y0 + tile]], ix_map[x0 : x0 + tile], axis=1)
+            if patch.dtype != np.float32:
+                patch = patch.astype(np.float32)
             if do_affine:
                 return (patch - mean_f) * inv_std
             return patch
@@ -1065,7 +1133,8 @@ class TTNNTopazDenoiser:
             return
 
         wide = wide_row_major_shape(self._input_shape(1, tile, tile))
-        src_contig = np.ascontiguousarray(src_img, dtype=np.float32)
+        src_is_f16 = (src_img.dtype == np.float16 and src_img.flags["C_CONTIGUOUS"])
+        src_contig = src_img if src_is_f16 else np.ascontiguousarray(src_img, dtype=np.float32)
         iy_c = np.ascontiguousarray(iy_map, dtype=np.int64) if iy_map is not None else None
         ix_c = np.ascontiguousarray(ix_map, dtype=np.int64) if ix_map is not None else None
         out_contig = out_arr if out_arr.flags["C_CONTIGUOUS"] else None
@@ -1083,7 +1152,8 @@ class TTNNTopazDenoiser:
         def _prep_host(y0: int, x0: int) -> Any:
             if _prep_buf is not None:
                 buf = _prep_buf
-                if denoise_prep_tile_s2d_bf16_fast(
+                _prep_fn = denoise_prep_tile_s2d_bf16_from_f16_fast if src_is_f16 else denoise_prep_tile_s2d_bf16_fast
+                if _prep_fn(
                     src_contig, iy_c, ix_c, y0, x0, padding, tile,
                     float(mean_f), float(inv_std), do_affine, buf,
                 ):
@@ -1183,25 +1253,57 @@ def denoise_micrograph(
     if padding < 0 or padding % 32 != 0:
         raise ValueError(f"padding must be a non-negative multiple of 32, got {padding}")
 
-    if isinstance(image, np.ndarray) and image.ndim == 2 and image.dtype == np.float16 and image.flags["C_CONTIGUOUS"]:
+    is_f16_ttnn = (
+        isinstance(engine, TTNNTopazDenoiser)
+        and isinstance(image, np.ndarray)
+        and image.ndim == 2
+        and image.dtype == np.float16
+        and image.flags["C_CONTIGUOUS"]
+    )
+    if is_f16_ttnn:
+        sm = std_mean_f16_fast(image)
+        if sm is not None:
+            std, mean = sm
+            arr_c = image
+            arr = image
+        else:
+            arr_c = torch.from_numpy(image).to(torch.float32).numpy()
+            arr = arr_c
+            sm = std_mean_f32_fast(arr_c)
+            if sm is not None:
+                std, mean = sm
+            else:
+                t_arr = torch.from_numpy(arr_c)
+                std_t, mean_t = torch.std_mean(t_arr, unbiased=False)
+                mean = float(mean_t.item())
+                std = float(std_t.item())
+    elif isinstance(image, np.ndarray) and image.ndim == 2 and image.dtype == np.float16 and image.flags["C_CONTIGUOUS"]:
         arr_c = torch.from_numpy(image).to(torch.float32).numpy()
         arr = arr_c
+        sm = std_mean_f32_fast(arr_c)
+        if sm is not None:
+            std, mean = sm
+        else:
+            t_arr = torch.from_numpy(arr_c)
+            std_t, mean_t = torch.std_mean(t_arr, unbiased=False)
+            mean = float(mean_t.item())
+            std = float(std_t.item())
     else:
         arr = np.asarray(image, dtype=np.float32)
         if arr.ndim != 2:
             raise ValueError(f"Expected 2D micrograph, got shape {arr.shape}")
         arr_c = np.ascontiguousarray(arr, dtype=np.float32)
+        sm = std_mean_f32_fast(arr_c)
+        if sm is not None:
+            std, mean = sm
+        else:
+            t_arr = torch.from_numpy(arr_c)
+            std_t, mean_t = torch.std_mean(t_arr, unbiased=False)
+            mean = float(mean_t.item())
+            std = float(std_t.item())
     h, w = arr_c.shape
-    sm = std_mean_f32_fast(arr_c)
-    if sm is not None:
-        std, mean = sm
-    else:
-        t_arr = torch.from_numpy(arr_c)
-        std_t, mean_t = torch.std_mean(t_arr, unbiased=False)
-        mean = float(mean_t.item())
-        std = float(std_t.item())
     if std < 1e-8:
-        return arr.copy()
+        return np.asarray(arr, dtype=np.float32).copy()
     # Pad bottom/right to cover full image in patch_size steps, then reflect-pad halo `padding`
     ny = max(1, (h + patch_size - 1) // patch_size)
     nx = max(1, (w + patch_size - 1) // patch_size)
