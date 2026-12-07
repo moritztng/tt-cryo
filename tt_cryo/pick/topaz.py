@@ -290,6 +290,7 @@ class TTNNTopazPicker:
         self._traces: dict[tuple[Any, ...], tuple[int, Any, Any, int, int]] = {}
         self.compute_config = make_compute_config(device, math_fidelity="HiFi2", fp32_dest_acc_en=True)
         self._conv4_compute_config = make_compute_config(device, math_fidelity="HiFi2", fp32_dest_acc_en=False)
+        self._conv4_dense_compute_config = make_compute_config(device, math_fidelity="LoFi", fp32_dest_acc_en=False)
         self._dram_compute_config = make_compute_config(device, math_fidelity="HiFi4", fp32_dest_acc_en=True)
         if state_dict is not None:
             sd = state_dict
@@ -307,7 +308,7 @@ class TTNNTopazPicker:
         self._l1_ops = {
             "conv0_s2d": TTNNConv2dOp.from_torch(
                 w0_folded, sd["features.features.0.conv.bias"], stride=1, padding=0, activation="relu",
-                l1_full=True, shard_layout="height", act_block_h_override=0,
+                l1_full=True, shard_layout="height", act_block_h_override=0, reallocate_halo_output=False,
             ),
             "res1_conv0": TTNNConv2dOp.from_torch(
                 sd["features.features.1.conv0.weight"], sd["features.features.1.conv0.bias"],
@@ -521,7 +522,7 @@ class TTNNTopazPicker:
         u = self.units
         c2 = 2 * u
         cc = self.compute_config
-        cc4 = self._conv4_compute_config
+        cc4 = self._conv4_dense_compute_config
         relu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]
 
         # Stage 1 (b=1 outer phase): conv0 + in-L1 res1 + in-L1 res2 (stride=1)

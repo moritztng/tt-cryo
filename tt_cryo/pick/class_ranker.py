@@ -268,7 +268,7 @@ class TTNNClassRanker:
 
     def _build_convs(self, tier: str) -> list[TTNNConv2dOp]:
         sd = self._sd
-        abh_poly = 0 if tier == "small" else 128
+        abh_poly = 0 if tier == "small" else (96 if tier == "mid" else 128)
         convs: list[TTNNConv2dOp] = [
             TTNNConv2dOp.from_torch(
                 self._w0p,
@@ -329,12 +329,13 @@ class TTNNClassRanker:
                     reshard_if_not_optimal=False,
                     reallocate_halo_output=True,
                     deallocate_activation=True,
+                    act_block_h_override=64 if tier == "large" else 0,
                 )
             )
         return convs
 
     def _get_convs(self, b_pad: int) -> list[TTNNConv2dOp]:
-        tier = "small" if b_pad <= 128 else "large"
+        tier = "small" if b_pad <= 64 else ("mid" if b_pad <= 128 else "large")
         convs = self._convs_by_tier.get(tier)
         if convs is None:
             convs = self._build_convs(tier)
@@ -344,11 +345,16 @@ class TTNNClassRanker:
     def release_traces(self) -> None:
         import ttnn
 
-        for tid, *_ in self._traces.values():
+        for tid, x_dev, out_dev in self._traces.values():
             try:
                 ttnn.release_trace(self.device, tid)
             except Exception:
                 pass
+            for t_ in (x_dev, out_dev):
+                try:
+                    ttnn.deallocate(t_)
+                except Exception:
+                    pass
         self._traces.clear()
 
     def _run_graph(self, x: Any, b_pad: int) -> Any:
@@ -422,7 +428,9 @@ class TTNNClassRanker:
             out_dev = self._run_graph(x_4d, b_pad)
             ttnn.synchronize_device(self.device)
             h_img = bf16_torch_to_float32(ttnn.to_torch(out_dev))[:orig_n, :FEAT_EXT_W2]
+            ttnn.deallocate(out_dev)
             scores = self._finish_head(h_img, feats)
+            tid = None
             try:
                 tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                 x_4d_t = ttnn.reshape(x_dev, (b_pad, IMG_SIZE // 2, IMG_SIZE // 2, 4))
@@ -431,6 +439,11 @@ class TTNNClassRanker:
                 ttnn.synchronize_device(self.device)
                 self._traces[b_pad] = (tid, x_dev, out_dev_t)
             except RuntimeError:
+                if tid is not None:
+                    try:
+                        ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    except Exception:
+                        pass
                 self._trace_enabled = False
             return scores
 
