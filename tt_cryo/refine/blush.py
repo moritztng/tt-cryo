@@ -3570,6 +3570,11 @@ class BlushDenoiser:
         self._owns_device = False
         self.device = device
         self.ckpt_path: Path | None = None
+        self._weight_cache: dict[int, tuple[torch.Tensor, np.ndarray]] = {}
+        self._host_batch_bufs: dict[
+            tuple[int, int],
+            tuple[list[torch.Tensor], list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray]],
+        ] = {}
 
         if state_dict is not None:
             torch_model = BlushUNetTorch().eval()
@@ -3712,7 +3717,12 @@ class BlushDenoiser:
             vol_norm = ((vol_t - mean) / (std + 1e-8)) * mask_t
             in_std.mul_(mask_t)
 
-        weight_block = torch.from_numpy(make_weight_box(self.block_size, margin=10))
+        w_cached = self._weight_cache.get(self.block_size)
+        if w_cached is None:
+            w_np = np.ascontiguousarray(make_weight_box(self.block_size, margin=10), dtype=np.float32)
+            w_cached = (torch.from_numpy(w_np), w_np)
+            self._weight_cache[self.block_size] = w_cached
+        weight_block, weight_np_c = w_cached
         shape_3d = (int(vol_norm.shape[0]), int(vol_norm.shape[1]), int(vol_norm.shape[2]))
         zero_three = alloc_zero_three_fast(shape_3d)
         if zero_three is not None:
@@ -3790,14 +3800,18 @@ class BlushDenoiser:
                 infer_np_c = infer_grid.numpy()
                 mask_np_c = mask_grid.numpy()
                 count_np_c = count_grid.numpy()
-                weight_np_c = np.ascontiguousarray(weight_block.numpy(), dtype=np.float32)
-
-                # Double-buffered pre-allocated host buffers for zero-alloc C prep & overlap-add
-                inp_bufs = [torch.empty((batch_sz, 1, (bs * bs * bs) // 256, 512), dtype=torch.bfloat16) for _ in range(2)]
-                inp_u16s = [b_t.view(torch.uint16).numpy() for b_t in inp_bufs]
-                gs_bufs = [np.empty((batch_sz, bs, bs, bs), dtype=np.float32) for _ in range(2)]
-                mean_bufs = [np.empty((batch_sz,), dtype=np.float32) for _ in range(2)]
-                std_bufs = [np.empty((batch_sz,), dtype=np.float32) for _ in range(2)]
+                # Double-buffered persistent host buffers for zero-alloc, zero-page-fault C prep & overlap-add
+                buf_key = (batch_sz, bs)
+                cached_bufs = self._host_batch_bufs.get(buf_key)
+                if cached_bufs is None:
+                    inp_bufs = [torch.zeros((batch_sz, 1, (bs * bs * bs) // 256, 512), dtype=torch.bfloat16) for _ in range(2)]
+                    inp_u16s = [b_t.view(torch.uint16).numpy() for b_t in inp_bufs]
+                    gs_bufs = [np.zeros((batch_sz, bs, bs, bs), dtype=np.float32) for _ in range(2)]
+                    mean_bufs = [np.zeros((batch_sz,), dtype=np.float32) for _ in range(2)]
+                    std_bufs = [np.zeros((batch_sz,), dtype=np.float32) for _ in range(2)]
+                    cached_bufs = (inp_bufs, inp_u16s, gs_bufs, mean_bufs, std_bufs)
+                    self._host_batch_bufs[buf_key] = cached_bufs
+                inp_bufs, inp_u16s, gs_bufs, mean_bufs, std_bufs = cached_bufs
 
                 def _prep_batch(chunk: list[tuple[int, int, int]], slot: int) -> tuple[Any, Any, Any, Any, bool, int]:
                     eff_b = len(chunk) if (use_fast_c and batch_sz == 8 and len(chunk) in (1, 2, 4)) else batch_sz
