@@ -1406,7 +1406,7 @@ def _run_ctf_post_odd_even(
     cbs = (
         [_cb_fp32(ttnn, i, grid, 2) for i in (0, 1, 2, 3, 4, 5, 6, 7)]
         + [_cb_fp32(ttnn, i, grid, 2) for i in (16, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 29, 30, 31)]
-        + [_cb_fp32(ttnn, i, grid, 1) for i in (8, 24)]
+        + [_cb_fp32(ttnn, i, grid, 1) for i in (8, 9, 10, 11, 12, 13, 14, 15, 24)]
     )
 
     in_t = [or_2d, oi_2d, rr_2d, ri_2d, a_tt, b_tt, sg_tt, cg_tt, mask_32]
@@ -1502,7 +1502,7 @@ def _run_ctf_post_aniso(
         + [
             _cb_fp32(ttnn, i, grid, 2)
             for i in (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30)
-        ] + [_cb_fp32(ttnn, i, grid, 1) for i in (9, 10, 11)
+        ] + [_cb_fp32(ttnn, i, grid, 1) for i in (9, 10, 11)] + [_cb_fp32(ttnn, 12, grid, 3)
         ]
     )
 

@@ -318,7 +318,7 @@ def test_polish_fast_host_matches_numpy_fallback(monkeypatch):
 )
 def test_blackhole_device_polish_and_ctf_parity():
     import ttnn
-    from tt_cryo.primitives.device import open_device
+    from tt_cryo.polish._common import open_device_2cq as open_device
 
     chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     dev = open_device(chip)
@@ -345,7 +345,7 @@ def test_blackhole_device_polish_and_ctf_parity():
 
         # CTF refine parity at box 256
         rng = np.random.default_rng(123)
-        n_p, box, pix = 32, 256, 1.0
+        n_p, box, pix = 160, 256, 1.0
         kx, ky, _ = rfft2_freq_grid(box, pix)
         du0 = rng.uniform(10000.0, 20000.0, size=n_p)
         dv0 = du0 + 250.0

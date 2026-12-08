@@ -68,29 +68,12 @@ void kernel_main() {
     const auto o7_acc    = TensorAccessor(o7_args, o7_addr, tile_bytes);
     const auto o8_acc    = TensorAccessor(o8_args, o8_addr, tile_bytes);
 
-    constexpr uint32_t acc_cbs[9] = {13, 14, 15, 25, 26, 27, 28, 29, 30};
-
     for (uint32_t i = 0; i < k_len; ++i) {
         const uint32_t kt = k_start + i;
         cb_reserve_back(9, 1);
         noc_async_read_tile(kt, amask_acc, get_write_ptr(9));
-        if (accum) {
-            for (uint32_t k = 0; k < 9; ++k) cb_reserve_back(acc_cbs[k], 1);
-            noc_async_read_tile(kt, o0_acc, get_write_ptr(13));
-            noc_async_read_tile(kt, o1_acc, get_write_ptr(14));
-            noc_async_read_tile(kt, o2_acc, get_write_ptr(15));
-            noc_async_read_tile(kt, o3_acc, get_write_ptr(25));
-            noc_async_read_tile(kt, o4_acc, get_write_ptr(26));
-            noc_async_read_tile(kt, o5_acc, get_write_ptr(27));
-            noc_async_read_tile(kt, o6_acc, get_write_ptr(28));
-            noc_async_read_tile(kt, o7_acc, get_write_ptr(29));
-            noc_async_read_tile(kt, o8_acc, get_write_ptr(30));
-        }
         noc_async_read_barrier();
         cb_push_back(9, 1);
-        if (accum) {
-            for (uint32_t k = 0; k < 9; ++k) cb_push_back(acc_cbs[k], 1);
-        }
 
         for (uint32_t rt = 0; rt < p_tiles; ++rt) {
             const uint32_t t = rt * kt_total + kt;
@@ -106,6 +89,32 @@ void kernel_main() {
             noc_async_read_tile(t, sg_acc,  get_write_ptr(8));
             noc_async_read_barrier();
             for (uint32_t c = 0; c < 9; ++c) cb_push_back(c, 1);
+
+            if (accum && rt == 0) {
+                cb_reserve_back(12, 3);
+                uint32_t wp = get_write_ptr(12);
+                noc_async_read_tile(kt, o0_acc, wp);
+                noc_async_read_tile(kt, o1_acc, wp + tile_bytes);
+                noc_async_read_tile(kt, o2_acc, wp + 2 * tile_bytes);
+                noc_async_read_barrier();
+                cb_push_back(12, 3);
+
+                cb_reserve_back(12, 3);
+                wp = get_write_ptr(12);
+                noc_async_read_tile(kt, o3_acc, wp);
+                noc_async_read_tile(kt, o4_acc, wp + tile_bytes);
+                noc_async_read_tile(kt, o5_acc, wp + 2 * tile_bytes);
+                noc_async_read_barrier();
+                cb_push_back(12, 3);
+
+                cb_reserve_back(12, 3);
+                wp = get_write_ptr(12);
+                noc_async_read_tile(kt, o6_acc, wp);
+                noc_async_read_tile(kt, o7_acc, wp + tile_bytes);
+                noc_async_read_tile(kt, o8_acc, wp + 2 * tile_bytes);
+                noc_async_read_barrier();
+                cb_push_back(12, 3);
+            }
         }
     }
 }
