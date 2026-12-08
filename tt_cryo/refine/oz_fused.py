@@ -63,10 +63,10 @@ def oz_fused(A, B, n, rb=RB, nb=NB, bt=False, q=1, adm=False, bdm=False):
     reader = ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=acc(A) + acc(B) + [rb, nb, kr, NRUN, RT, OT, NRB, NCB, int(bt), n, int(adm), q, int(bdm), ZIG],
                                    runtime_args=rt, common_runtime_args=[A.buffer_address(), B.buffer_address()],
-                                   config=ttnn.ReaderConfigDescriptor())
+                                   config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
     writer = ttnn.KernelDescriptor(kernel_source=str(KDIR / "writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=acc(S) + [rb, nb, RT, OT, NRB, NCB, n, ZIG], runtime_args=rt,
-                                   common_runtime_args=[S.buffer_address()], config=ttnn.WriterConfigDescriptor())
+                                   common_runtime_args=[S.buffer_address()], config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None))
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
     modes[24] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -78,6 +78,30 @@ def oz_fused(A, B, n, rb=RB, nb=NB, bt=False, q=1, adm=False, bdm=False):
 
 
 ADIR = kernel_dir("oz_all")
+_OZ_ALL_PLAN_CACHE: dict[tuple, tuple] = {}
+_OZ_CUT_PLAN_CACHE: dict[tuple, tuple] = {}
+_FPATH = getattr(getattr(getattr(ttnn, 'KernelDescriptor', None), 'SourceType', None), 'FILE_PATH', None)
+_READER_CFG = (ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None)
+_WRITER_CFG = (ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None)
+
+
+def _build_grid_rt(g, units: int):
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
+    rt = ttnn.RuntimeArgs()
+    first = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx in range(cr.start.x, cr.end.x + 1):
+                for cy in range(cr.start.y, cr.end.y + 1):
+                    rt[cx][cy] = [first, per]
+                    first += per
+    assert first == units
+    return grid, rt
+
+
+def _make_cb(grid, i, dt, page, depth):
+    fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
+    return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
 
 
 def oz_all(A, B, ea, eb, n, rb=None, nb=None):
@@ -132,46 +156,38 @@ def oz_all(A, B, ea, eb, n, rb=None, nb=None):
     units = NRB * NCB
     hi = ttnn.allocate_tensor_on_device(ttnn.Shape([R, O]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     lo = ttnn.allocate_tensor_on_device(ttnn.Shape([R, O]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
-    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
-
-    def cb(i, dt, page, depth):
-        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
-        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
-
-    cbs = [cb(0, ttnn.bfloat16, 2048, n * rb * kr),
-           cb(1, ttnn.bfloat16, 2048, b_depth * kr * nb),
-           cb(2, ttnn.float32, 4096, 2),
-           cb(3, ttnn.int32, 128, rb + nb),
-           cb(24, ttnn.float32, 4096, n * rb * nb),
-           cb(16, ttnn.float32, 4096, 2),
-           cb(17, ttnn.float32, 4096, 2)]
-    rt = ttnn.RuntimeArgs()
-    first = 0
-    for group, per in ((cg1, w1), (cg2, w2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [first, per]
-                    first += per
-    assert first == units
-    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
-    reader = ttnn.KernelDescriptor(kernel_source=str(ADIR / "reader.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(A) + acc(B) + acc(ea) + acc(eb) + [rb, nb, kr, NRUN, RT, OT, NCB, n],
-                                   runtime_args=rt,
+    pkey = (int(g.x), int(g.y), rb, nb, kr, NRUN, RT, OT, NCB, n, b_depth)
+    plan = _OZ_ALL_PLAN_CACHE.get(pkey)
+    if plan is None:
+        grid, rt = _build_grid_rt(g, units)
+        cbs = [_make_cb(grid, 0, ttnn.bfloat16, 2048, n * rb * kr),
+               _make_cb(grid, 1, ttnn.bfloat16, 2048, b_depth * kr * nb),
+               _make_cb(grid, 2, ttnn.float32, 4096, 2),
+               _make_cb(grid, 3, ttnn.int32, 128, rb + nb),
+               _make_cb(grid, 24, ttnn.float32, 4096, n * rb * nb),
+               _make_cb(grid, 16, ttnn.float32, 4096, 2),
+               _make_cb(grid, 17, ttnn.float32, 4096, 2)]
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+        r_ct = acc(A) + acc(B) + acc(ea) + acc(eb) + [rb, nb, kr, NRUN, RT, OT, NCB, n]
+        w_ct = acc(hi) + acc(lo) + [rb, nb, OT, NCB]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        modes[24] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        compute = ttnn.KernelDescriptor(kernel_source=str(ADIR / "compute.cpp"), source_type=_FPATH, core_ranges=grid,
+                                        compile_time_args=[rb, nb, kr, NRUN, n], runtime_args=rt, config=cfg)
+        plan = (grid, rt, cbs, r_ct, w_ct, compute, str(ADIR / "reader.cpp"), str(ADIR / "writer.cpp"))
+        _OZ_ALL_PLAN_CACHE[pkey] = plan
+    grid, rt, cbs, r_ct, w_ct, compute, r_src, w_src = plan
+    reader = ttnn.KernelDescriptor(kernel_source=r_src, source_type=_FPATH, core_ranges=grid,
+                                   compile_time_args=r_ct, runtime_args=rt,
                                    common_runtime_args=[A.buffer_address(), B.buffer_address(), ea.buffer_address(), eb.buffer_address()],
-                                   config=ttnn.ReaderConfigDescriptor())
-    writer = ttnn.KernelDescriptor(kernel_source=str(ADIR / "writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(hi) + acc(lo) + [rb, nb, OT, NCB],
-                                   runtime_args=rt, common_runtime_args=[hi.buffer_address(), lo.buffer_address()],
-                                   config=ttnn.WriterConfigDescriptor())
-    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
-    modes = [ttnn.UnpackToDestMode.Default] * 64
-    modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    modes[24] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    cfg.unpack_to_dest_mode = modes
-    compute = ttnn.KernelDescriptor(kernel_source=str(ADIR / "compute.cpp"), source_type=path, core_ranges=grid,
-                                    compile_time_args=[rb, nb, kr, NRUN, n], runtime_args=rt, config=cfg)
+                                   config=_READER_CFG)
+    writer = ttnn.KernelDescriptor(kernel_source=w_src, source_type=_FPATH, core_ranges=grid,
+                                   compile_time_args=w_ct, runtime_args=rt,
+                                   common_runtime_args=[hi.buffer_address(), lo.buffer_address()],
+                                   config=_WRITER_CFG)
     ttnn.generic_op([A, B, ea, eb, hi, lo], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return hi, lo
 
@@ -215,11 +231,11 @@ def oz_combine(S, ea, eb, n, q=1):
     reader = ttnn.KernelDescriptor(kernel_source=str(CDIR / "reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=acc(S) + acc(ea) + acc(eb) + [n, RT, OT], runtime_args=rt,
                                    common_runtime_args=[S.buffer_address(), ea.buffer_address(), eb.buffer_address()],
-                                   config=ttnn.ReaderConfigDescriptor())
+                                   config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
     writer = ttnn.KernelDescriptor(kernel_source=str(CDIR / "writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=acc(hi) + acc(lo), runtime_args=rt,
                                    common_runtime_args=[hi.buffer_address(), lo.buffer_address()],
-                                   config=ttnn.WriterConfigDescriptor())
+                                   config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None))
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for i in (0, 2):
@@ -244,39 +260,32 @@ def oz_cut(X, ea, n, grp=2):
     D = ttnn.allocate_tensor_on_device(ttnn.Shape([n, R, K]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     units = RT * KT
     g = dev.compute_with_storage_grid_size()
-    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
-
-    def cb(i, dt, page, depth):
-        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
-        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
-
-    cbs = [cb(0, ttnn.float32, 4096, 2), cb(1, ttnn.float32, 4096, 2), cb(2, ttnn.int32, 128, 1),
-           cb(16, ttnn.bfloat16, 2048, 12)]
-    rt = ttnn.RuntimeArgs()
-    first = 0
-    for group, per in ((cg1, w1), (cg2, w2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [first, per]
-                    first += per
-    assert first == units
-    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
-    reader = ttnn.KernelDescriptor(kernel_source=str(XDIR / "reader.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(X) + acc(ea) + [KT], runtime_args=rt,
+    pkey = (int(g.x), int(g.y), RT, KT, n, grp)
+    plan = _OZ_CUT_PLAN_CACHE.get(pkey)
+    if plan is None:
+        grid, rt = _build_grid_rt(g, units)
+        cbs = [_make_cb(grid, 0, ttnn.float32, 4096, 2), _make_cb(grid, 1, ttnn.float32, 4096, 2),
+               _make_cb(grid, 2, ttnn.int32, 128, 1), _make_cb(grid, 16, ttnn.bfloat16, 2048, 12)]
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+        r_ct = acc(X) + acc(ea) + [KT]
+        w_ct = acc(D) + [n, units]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for i in (0, 1):
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        compute = ttnn.KernelDescriptor(kernel_source=str(XDIR / "compute.cpp"), source_type=_FPATH, core_ranges=grid,
+                                        compile_time_args=[n, grp], runtime_args=rt, config=cfg)
+        plan = (grid, rt, cbs, r_ct, w_ct, compute, str(XDIR / "reader.cpp"), str(XDIR / "writer.cpp"))
+        _OZ_CUT_PLAN_CACHE[pkey] = plan
+    grid, rt, cbs, r_ct, w_ct, compute, r_src, w_src = plan
+    reader = ttnn.KernelDescriptor(kernel_source=r_src, source_type=_FPATH, core_ranges=grid,
+                                   compile_time_args=r_ct, runtime_args=rt,
                                    common_runtime_args=[X.buffer_address(), ea.buffer_address()],
-                                   config=ttnn.ReaderConfigDescriptor())
-    writer = ttnn.KernelDescriptor(kernel_source=str(XDIR / "writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(D) + [n, units], runtime_args=rt,
-                                   common_runtime_args=[D.buffer_address()], config=ttnn.WriterConfigDescriptor())
-    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-    modes = [ttnn.UnpackToDestMode.Default] * 64
-    for i in (0, 1):
-        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    cfg.unpack_to_dest_mode = modes
-    compute = ttnn.KernelDescriptor(kernel_source=str(XDIR / "compute.cpp"), source_type=path, core_ranges=grid,
-                                    compile_time_args=[n, grp], runtime_args=rt, config=cfg)
+                                   config=_READER_CFG)
+    writer = ttnn.KernelDescriptor(kernel_source=w_src, source_type=_FPATH, core_ranges=grid,
+                                   compile_time_args=w_ct, runtime_args=rt,
+                                   common_runtime_args=[D.buffer_address()], config=_WRITER_CFG)
     ttnn.generic_op([X, ea, D], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return D
 
@@ -327,10 +336,10 @@ def _cand_enqueue(D, thr, rows, cols, cap):
     cargs = [D.buffer_address(), thr.buffer_address(), OUT.buffer_address(), CNT.buffer_address(), OT, cap_half, cols, rows]
     kr = ttnn.KernelDescriptor(kernel_source=str(KCDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                                core_ranges=grid, compile_time_args=ct_base + [0], runtime_args=rt_r,
-                               common_runtime_args=cargs, config=ttnn.ReaderConfigDescriptor())
+                               common_runtime_args=cargs, config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
     kw = ttnn.KernelDescriptor(kernel_source=str(KCDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                                core_ranges=grid, compile_time_args=ct_base + [4], runtime_args=rt_w,
-                               common_runtime_args=cargs, config=ttnn.WriterConfigDescriptor())
+                               common_runtime_args=cargs, config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None))
     ttnn.generic_op([D, thr, OUT, CNT], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
     return OUT, CNT, nslots, cap_half
 
@@ -406,10 +415,10 @@ def row_min_enqueue(D, cols, nb_max=None):
     cargs = [D.buffer_address(), OUT.buffer_address(), OT, cols, NB]
     kr = ttnn.KernelDescriptor(kernel_source=str(KMDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                                core_ranges=grid, compile_time_args=ct_base + [0], runtime_args=rt_r,
-                               common_runtime_args=cargs, config=ttnn.ReaderConfigDescriptor())
+                               common_runtime_args=cargs, config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
     kw = ttnn.KernelDescriptor(kernel_source=str(KMDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                                core_ranges=grid, compile_time_args=ct_base + [2], runtime_args=rt_w,
-                               common_runtime_args=cargs, config=ttnn.WriterConfigDescriptor())
+                               common_runtime_args=cargs, config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None))
     ttnn.generic_op([D, OUT], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
     return OUT, RT, NB
 

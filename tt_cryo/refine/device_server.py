@@ -301,14 +301,14 @@ def _ahead(res, ahead, segs, np, pix_cache):
 
 
 def _tune_glibc_malloc():
-    """Keep large host D2H / numpy buffers on the heap instead of mmap/munmap per call."""
+    """Keep large host staging / D2H / numpy buffers on the heap instead of mmap/munmap per call."""
     try:
         import ctypes
         libc = ctypes.CDLL("libc.so.6")
         libc.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
         libc.mallopt.restype = ctypes.c_int
-        libc.mallopt(-3, 64 * 1024 * 1024)  # M_MMAP_THRESHOLD = 64 MB
-        libc.mallopt(-1, 64 * 1024 * 1024)  # M_TRIM_THRESHOLD = 64 MB
+        libc.mallopt(-3, 128 * 1024 * 1024)  # M_MMAP_THRESHOLD = 128 MB
+        libc.mallopt(-1, -1)                 # M_TRIM_THRESHOLD = disabled
     except Exception:
         pass
 
@@ -344,17 +344,18 @@ def main():
         from tt_cryo.primitives.device import pin
         pin(int(cid))
     import ttnn
+    from tt_cryo.refine.resident import open_device_2cq
     if slots > 0:
         import fcntl
         slot = (int(cid) if cid.isdigit() else os.getpid()) % slots
         with open("/tmp/tt_relion_open_%d_%d.lock" % (os.getuid(), slot), "a+") as lfd:
             fcntl.flock(lfd, fcntl.LOCK_EX)
             try:
-                dev = ttnn.open_device(device_id=0)
+                dev = open_device_2cq(device_id=0)
             finally:
                 fcntl.flock(lfd, fcntl.LOCK_UN)
     else:
-        dev = ttnn.open_device(device_id=0)
+        dev = open_device_2cq(device_id=0)
     guest_mode = os.environ.get("TT_RELION_GUEST", "0") not in ("", "0")
     ahead = [None, None]                # TT_RELION_OVERLAP: the request line whose host operands are made, and they
     pix_cache = {}                      # P -> (pkey, x_copy, y_copy) to avoid per-batch tobytes() copies
