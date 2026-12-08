@@ -41,8 +41,8 @@ Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing
 | **Topaz `resnet8_u64` dense `s=8`** | 182.93 mic/s | 44.57 mic/s | **325.17 mic/s** (`bf16 B=8`) | 0.56x (**4.10x** vs stock) | **7.03x** | **3.75x** |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **236,130 / 295,943 cls/s** | 58,601 cls/s (`B=64`) | 133,686 (`B=64`) / 215,359 (`B=256`) | **1.77x / 1.37x** | **22.08x / 17.18x** | **11.78x / 9.16x** |
 | **2D FFT box=256 C2C** (on-device) | 794.0k img/s | 1,401.7k (fp32) | **2,113.4k img/s** (fp16) | 0.38x | **4.70x** | **2.50x** |
-| **Bayesian Polish `128x40`** (CPU-only in RELION) | **18,115 fr/s** | 761 fr/s (224-core Xeon) | 761 fr/s (CPU-only) | **23.8x** vs host CPU | n/a | n/a |
-| **CTF Refine `256`** defocus / all 4 (CPU-only) | **2,064 / 1,330 ptcl/s** | 113 / 64 ptcl/s (Xeon) | 113 / 64 ptcl/s (CPU-only) | **18.3x / 20.9x** vs host CPU | n/a | n/a |
+| **Bayesian Polish `128x40`** (CPU-only in RELION) | **28,854 fr/s** | 761 fr/s (224-core Xeon) | 761 fr/s (CPU-only) | **37.9x** vs host CPU | n/a | n/a |
+| **CTF Refine `256`** defocus / all 4 (CPU-only) | **3,933 / 2,704 ptcl/s** | 113 / 64 ptcl/s (Xeon) | 113 / 64 ptcl/s (CPU-only) | **34.9x / 42.4x** vs host CPU | n/a | n/a |
 
 Where H100 SXM5 wins on raw latency: large-batch Topaz picking (`s=4`, `s=8`) and HBM3-bandwidth-bound Box-256 2D FFT (where Blackhole hits 99.9% of physical GDDR6 roofline at `794.0k img/s`), while Blackhole still leads by **4.70x to 8.13x/$** vs DGX H100.
 
@@ -158,11 +158,11 @@ This easily outpaces microscope-side 500 to 1,000 movies/hr acquisition on a 4-c
 
 ## 6. Bayesian Polishing & CTF Refinement (1x Blackhole vs 16-Core Host CPU)
 
-Measured on 1x Blackhole p300c (QuietBox 2, active AICLK 1350 MHz, min sampled >= 1337 MHz) versus the float64 16-core host CPU reference (`results/polish_ctf_qb2.json`). Full usage and parity breakdown live in [`docs/polish-ctf.md`](polish-ctf.md).
+Measured on 1x Blackhole p300c (QuietBox 2, active AICLK 1350 MHz, min sampled >= 1312 MHz) versus the float64 16-core host CPU reference (`results/polish_ctf_qb2.json`). Full usage and parity breakdown live in [`docs/polish-ctf.md`](polish-ctf.md).
 
 | Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles (1x BH / 4x QB2 / 32x Galaxy) | Parity vs fp64 |
 |---|---:|---:|---:|---:|---|
-| Polish `box 128`, 40 fr (256 ptcl) | **0.57 s** (18,115 fr/s) | 11.77 s (870 fr/s) | **20.83x** (13.99x xcorr) | 3.7 / 0.9 / 0.1 min | Shift RMS 0.00045 px, PCC 0.999999 |
-| Polish `box 256`, 40 fr (128 ptcl) | **0.84 s** (6,110 fr/s) | 18.67 s (274 fr/s) | **22.28x** (25.47x xcorr) | 10.9 / 2.7 / 0.3 min | Shift RMS 0.00078 px, PCC 0.999999 |
-| CTF Refine `box 256`, defocus (1,024 ptcl) | **0.50 s** (2,064 ptcl/s) | 5.87 s (174 ptcl/s) | **11.84x** | 0.8 / 0.2 / 0.03 min | Defocus RMS 0.00130 A, 0 NaNs |
-| CTF Refine `box 256`, all 4 modes (1,024 ptcl) | **0.77 s** (1,330 ptcl/s) | 10.16 s (101 ptcl/s) | **13.19x** | 1.3 / 0.3 / 0.04 min | Beam tilt 0.000004 mrad, mag 0.00030% |
+| Polish `box 128`, 40 fr (256 ptcl) | **0.35 s** (28,854 fr/s) | 11.77 s (870 fr/s) | **33.17x** (17.27x xcorr) | 2.3 / 0.6 / 0.07 min | Shift RMS 0.00037 px, PCC 0.999999 |
+| Polish `box 256`, 40 fr (128 ptcl) | **0.37 s** (13,729 fr/s) | 18.67 s (274 fr/s) | **50.05x** (46.09x xcorr) | 4.9 / 1.2 / 0.15 min | Shift RMS 0.00035 px, PCC 0.999999 |
+| CTF Refine `box 256`, defocus (1,024 ptcl) | **0.26 s** (3,933 ptcl/s) | 5.87 s (174 ptcl/s) | **22.55x** | 0.4 / 0.1 / 0.01 min | Defocus RMS 0.0150 A, 0 NaNs |
+| CTF Refine `box 256`, all 4 modes (1,024 ptcl) | **0.38 s** (2,704 ptcl/s) | 10.16 s (101 ptcl/s) | **26.82x** | 0.6 / 0.15 / 0.02 min | Beam tilt 0.000002 mrad, mag 0.000005% |

@@ -70,27 +70,27 @@ Measured on QuietBox 2 (single Blackhole chip, active `AICLK 1350 MHz`, full JSO
 
 | Stage | Workload | Metric | Measured | Gate |
 |---|---|---|---:|---:|
-| Bayesian Polishing | Box 128, 30 frames | Shift RMS vs fp64 | 0.00045 px | < 0.05 px |
-| Bayesian Polishing | Box 256, 30 frames | Shift RMS vs fp64 | 0.00078 px | < 0.05 px |
-| Bayesian Polishing | Box 360, 30 frames | Shift RMS vs fp64 | 0.00032 px | < 0.05 px |
-| Bayesian Polishing | Box 128/256/360 | Trajectory error vs ground truth | 0.017-0.019 px | < 0.15 px |
+| Bayesian Polishing | Box 128, 30 frames | Shift RMS vs fp64 | 0.00037 px | < 0.05 px |
+| Bayesian Polishing | Box 256, 30 frames | Shift RMS vs fp64 | 0.00035 px | < 0.05 px |
+| Bayesian Polishing | Box 360, 30 frames | Shift RMS vs fp64 | 0.00030 px | < 0.05 px |
+| Bayesian Polishing | Box 128/256/360 | Trajectory error vs ground truth | 0.064-0.123 px | < 0.15 px |
 | Bayesian Polishing | Box 128/256/360 | Polished stack PCC vs fp64 | 0.999999-1.000000 | >= 0.999 |
-| CTF Refinement | Box 256 | Defocus RMS vs fp64 | 0.00130 A | < 5.0 A |
-| CTF Refinement | Box 256 | Beam tilt error | 0.000004 mrad | < 0.01 mrad |
-| CTF Refinement | Box 256 | Odd / Even Zernike rel error | 0.0005% / 0.0046% | < 1.0% |
-| CTF Refinement | Box 256 | Anisotropic mag max error | 0.00030% | < 0.05% |
+| CTF Refinement | Box 256 | Defocus RMS vs fp64 | 0.0150 A | < 5.0 A |
+| CTF Refinement | Box 256 | Beam tilt error | 0.000002 mrad | < 0.01 mrad |
+| CTF Refinement | Box 256 | Odd / Even Zernike rel error | 0.0002% / 0.0107% | < 1.0% |
+| CTF Refinement | Box 256 | Anisotropic mag max error | 0.000005% | < 0.05% |
 
 All parity runs produced 0 NaNs.
 
 ## Throughput Benchmarks (Blackhole vs 16-Core Host CPU)
 
-Measured on QuietBox 2 (single Blackhole chip at `AICLK 1350 MHz`, min sampled `>= 1337 MHz`, vs 16-core host CPU):
+Measured on QuietBox 2 (single Blackhole chip at `AICLK 1350 MHz`, min sampled `>= 1312 MHz`, vs 16-core host CPU):
 
 | Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles (1x BH / 4x QB2 / 32x Galaxy) |
 |---|---:|---:|---:|---:|
-| Polish box 128, 40 frames (256 ptcl, 10,240 frames) | **0.57 s** (18,115 fr/s) | 11.77 s (870 fr/s) | **20.83x** | 3.7 / 0.9 / 0.1 min |
-| Polish box 256, 40 frames (128 ptcl, 5,120 frames) | **0.84 s** (6,110 fr/s) | 18.67 s (274 fr/s) | **22.28x** | 10.9 / 2.7 / 0.3 min |
-| CTF Refine box 256, defocus only (1,024 ptcl) | **0.50 s** (2,064 ptcl/s) | 5.87 s (174 ptcl/s) | **11.84x** | 0.8 / 0.2 / 0.03 min |
-| CTF Refine box 256, all 4 modes (1,024 ptcl) | **0.77 s** (1,330 ptcl/s) | 10.16 s (101 ptcl/s) | **13.19x** | 1.3 / 0.3 / 0.04 min |
+| Polish box 128, 40 frames (256 ptcl, 10,240 frames) | **0.35 s** (28,854 fr/s) | 11.77 s (870 fr/s) | **33.17x** | 2.3 / 0.6 / 0.07 min |
+| Polish box 256, 40 frames (128 ptcl, 5,120 frames) | **0.37 s** (13,729 fr/s) | 18.67 s (274 fr/s) | **50.05x** | 4.9 / 1.2 / 0.15 min |
+| CTF Refine box 256, defocus only (1,024 ptcl) | **0.26 s** (3,933 ptcl/s) | 5.87 s (174 ptcl/s) | **22.55x** | 0.4 / 0.1 / 0.01 min |
+| CTF Refine box 256, all 4 modes (1,024 ptcl) | **0.38 s** (2,704 ptcl/s) | 10.16 s (101 ptcl/s) | **26.82x** | 0.6 / 0.15 / 0.02 min |
 
 For reference, on CB1-Gi (EMPIAR-10288, ~100k particles), upstream CPU-only RELION 5 takes 237.9 min for polishing (298.5 min including training) and 43.0 min for two rounds of CTF refinement on a 48-vCPU node.
