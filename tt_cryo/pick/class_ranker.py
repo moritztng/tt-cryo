@@ -31,10 +31,12 @@ from tt_cryo.pick._common import (
     TTNNConv2dOp,
     compute_pcc,
     ensure_weight,
+    has_multi_cq,
     make_compute_config,
+    open_device,
     pad_batch_array,
 )
-from tt_cryo.primitives.device import open_device, to_device_row_major_wide, wide_row_major_shape
+from tt_cryo.primitives.device import to_device_row_major_wide, wide_row_major_shape
 
 CLASSRANKER_URL = "https://zenodo.org/records/14618982/files/classranker_v1.0.ckpt.gz"
 CLASSRANKER_SHA256 = "68a9855c16d7bab64b7e73e1e1442c7bf898f227ffd9a19c48ddfd2cf0646d73"
@@ -214,19 +216,20 @@ def fold_conv2_s2_p1_poly4x2_to_2x2(
 
 
 _CR_PREP_BUFS: dict[int, np.ndarray] = {}
-_CR_PREP_4X2_BUFS: dict[int, np.ndarray] = {}
+_CR_PREP_4X2_BUFS: dict[tuple[int, int], np.ndarray] = {}
 
 
-def _prep_images_s2d_4x2_bf16(imgs: np.ndarray, *, reuse_buf: bool = False) -> torch.Tensor:
+def _prep_images_s2d_4x2_bf16(imgs: np.ndarray, *, reuse_buf: bool = False, slot: int = 0) -> torch.Tensor:
     """Convert `(B, 64, 64)` float32 class images to bf16 4x2 space-to-depth `(1, 1, B*512, 8)`."""
     b = int(imgs.shape[0])
-    imgs_c = np.ascontiguousarray(imgs, dtype=np.float32)
+    imgs_c = imgs if (imgs.dtype == np.float32 and imgs.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(imgs, dtype=np.float32)
     nhw = b * (IMG_SIZE // 4) * (IMG_SIZE // 2)
-    out_u16 = _CR_PREP_4X2_BUFS.get(b) if reuse_buf else None
+    key = (b, slot)
+    out_u16 = _CR_PREP_4X2_BUFS.get(key) if reuse_buf else None
     if out_u16 is None:
         out_u16 = np.empty((b, IMG_SIZE // 4, IMG_SIZE // 2, 8), dtype=np.uint16)
         if reuse_buf:
-            _CR_PREP_4X2_BUFS[b] = out_u16
+            _CR_PREP_4X2_BUFS[key] = out_u16
     if batch_s2d_4x2_bf16_fast(imgs_c, out_u16):
         return torch.from_numpy(out_u16.reshape(1, 1, nhw, 8)).view(torch.bfloat16)
     u16 = float32_to_bf16_torch(imgs_c).view(torch.uint16).numpy()
@@ -258,19 +261,20 @@ def _prep_images_s2d_bf16_wide(imgs: np.ndarray, *, reuse_buf: bool = False) -> 
 _CR_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
 _K_DEQUANT_S2D_4X2 = str(_CR_KERNELS_DIR / "dequant_s2d_4x2" / "reader.cpp")
 _K_SK16_TILIZE_SHARDED = str(_CR_KERNELS_DIR / "sk16_tilize_sharded" / "reader.cpp")
-_CR_PREP_U8_BUFS: dict[int, tuple[np.ndarray, torch.Tensor]] = {}
+_CR_PREP_U8_BUFS: dict[tuple[int, int], tuple[np.ndarray, torch.Tensor]] = {}
 
 
-def _prep_images_u8_lut(imgs: np.ndarray, *, reuse_buf: bool = False) -> torch.Tensor:
-    """Quantize `(B, 64, 64)` float32 class images to `(B + 1, 4096)` uint8 with a 256-entry bf16 LUT in row B."""
+def _prep_images_u8_lut(imgs: np.ndarray, *, reuse_buf: bool = False, slot: int = 0) -> torch.Tensor:
+    """Quantize `(B, 64, 64)` float32 class images to `(B + 8, 4096)` uint8 with an 8-bank bf16 LUT."""
     b = int(imgs.shape[0])
     imgs_c = imgs if (imgs.dtype == np.float32 and imgs.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(imgs, dtype=np.float32)
-    entry = _CR_PREP_U8_BUFS.get(b) if reuse_buf else None
+    key = (b, slot)
+    entry = _CR_PREP_U8_BUFS.get(key) if reuse_buf else None
     if entry is None:
         buf_u8 = np.zeros((b + 8, IMG_SIZE * IMG_SIZE), dtype=np.uint8)
         buf_t = torch.from_numpy(buf_u8)
         if reuse_buf:
-            _CR_PREP_U8_BUFS[b] = (buf_u8, buf_t)
+            _CR_PREP_U8_BUFS[key] = (buf_u8, buf_t)
     else:
         buf_u8, buf_t = entry
     if batch_quantize_u8_lut_fast(imgs_c, buf_u8):
@@ -439,7 +443,9 @@ class TTNNClassRanker:
 
         self.device = device
         self._trace_enabled: bool = True
-        self._traces: dict[int, tuple[int, Any, Any, Any]] = {}
+        self._multi_cq: bool = has_multi_cq(device)
+        self._traces: dict[int, tuple[Any, ...]] = {}
+        self._traces_2cq: dict[int, tuple[Any, ...]] = {}
         # LoFi + fp32_dest_acc_en=False + bfloat8_b weights/activations clears PCC >= 0.9995 and 100% sel match
         self.compute_config = make_compute_config(device, math_fidelity="LoFi", fp32_dest_acc_en=False)
         sd = state_dict if state_dict is not None else load_class_ranker_state_dict(weights_path)
@@ -556,6 +562,20 @@ class TTNNClassRanker:
                     except Exception:
                         pass
         self._traces.clear()
+        for entry in self._traces_2cq.values():
+            tids, in_devs, out_devs = entry[0], entry[1], entry[2]
+            for tid in tids:
+                try:
+                    ttnn.release_trace(self.device, tid)
+                except Exception:
+                    pass
+            for t_ in (*in_devs, *out_devs, *entry[4:]):
+                if hasattr(t_, "buffer_address"):
+                    try:
+                        ttnn.deallocate(t_)
+                    except Exception:
+                        pass
+        self._traces_2cq.clear()
 
     def _run_graph(self, x: Any, b_pad: int) -> Any:
         import ttnn
@@ -605,6 +625,11 @@ class TTNNClassRanker:
         np.maximum(z, 0.0, out=z)
         return (z @ self._fc3_w_T)[:, 0] + self._fc3_b
 
+    def _finish_head_pre(self, h_img: np.ndarray, feat_part: np.ndarray) -> np.ndarray:
+        z = h_img + feat_part
+        np.maximum(z, 0.0, out=z)
+        return (z @ self._fc3_w_T)[:, 0] + self._fc3_b
+
     def _make_sharded_input_spec(self, shape: Any, b_pad: int) -> Any:
         import ttnn
 
@@ -625,17 +650,18 @@ class TTNNClassRanker:
             buffer_type=ttnn.BufferType.L1,
         )
 
-    def _get_host_out(self, b_pad: int) -> Any:
+    def _get_host_out(self, b_pad: int, slot: int = 0) -> Any:
         import ttnn
 
-        ho = self._host_out_cache.get(b_pad)
+        key = (b_pad, slot)
+        ho = self._host_out_cache.get(key)
         if ho is None:
             ho = ttnn.from_torch(
                 torch.empty((b_pad, FEAT_EXT_W2), dtype=torch.bfloat16),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
             )
-            self._host_out_cache[b_pad] = ho
+            self._host_out_cache[key] = ho
         return ho
 
     def _score_chunk(self, imgs: np.ndarray, feats: np.ndarray) -> np.ndarray:
@@ -657,12 +683,13 @@ class TTNNClassRanker:
                     xh = ttnn.Tensor(t_in)
                 ttnn.copy_host_to_device_tensor(xh, in_dev)
                 ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
-                host_out = self._get_host_out(b_pad)
+                feat_part = feats @ self._fc2_w_feat_T + self._fc12_b
+                host_out = self._get_host_out(b_pad, 0)
                 ttnn.copy_device_to_host_tensor(out_dev, host_out)
                 h_img = bf16_torch_to_float32(ttnn.to_torch(host_out))[:orig_n, :FEAT_EXT_W2]
-                return self._finish_head(h_img, feats)
+                return self._finish_head_pre(h_img, feat_part)
 
-            if self._traces:
+            if self._traces or self._traces_2cq:
                 self.release_traces()
             if use_u8:
                 t_u8 = _prep_images_u8_lut(imgs_pad, reuse_buf=True)
@@ -736,7 +763,130 @@ class TTNNClassRanker:
         ttnn.deallocate(out)
         return self._finish_head(h_img, feats)
 
-    def score_batch(self, images: np.ndarray, features: np.ndarray) -> np.ndarray:
+    def _ensure_2cq_traces(self, step: int, imgs0: np.ndarray, feats0: np.ndarray) -> np.ndarray | None:
+        """Ensure ping-pong double-buffered traces exist for chunk size `step` on a 2-CQ device."""
+        import ttnn
+
+        if step in self._traces_2cq:
+            return None
+        if self._traces or self._traces_2cq:
+            self.release_traces()
+
+        use_u8 = step >= 128
+        if use_u8:
+            t_u8 = _prep_images_u8_lut(imgs0, reuse_buf=True, slot=0)
+            xh = ttnn.from_torch(t_u8, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT)
+            in0 = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([step + 8, IMG_SIZE * IMG_SIZE]),
+                ttnn.uint8,
+                ttnn.ROW_MAJOR_LAYOUT,
+                self.device,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            in1 = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([step + 8, IMG_SIZE * IMG_SIZE]),
+                ttnn.uint8,
+                ttnn.ROW_MAJOR_LAYOUT,
+                self.device,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            x_spec = self._make_sharded_input_spec(ttnn.Shape([1, 1, step * 512, 8]), step)
+            x_dev = ttnn.allocate_tensor_on_device(x_spec, self.device)
+            ttnn.copy_host_to_device_tensor(xh, in0)
+            _dequant_s2d_4x2_op(in0, x_dev, step)
+            out0 = self._run_graph(x_dev, step)
+            ttnn.synchronize_device(self.device)
+            h_img = bf16_torch_to_float32(ttnn.to_torch(out0))[:, :FEAT_EXT_W2]
+            ttnn.deallocate(out0)
+            scores0 = self._finish_head(h_img, feats0)
+
+            # Warm up slot 1 before trace capture so program cache entries for in1 are populated
+            ttnn.copy_host_to_device_tensor(xh, in1)
+            _dequant_s2d_4x2_op(in1, x_dev, step)
+            out1_w = self._run_graph(x_dev, step)
+            ttnn.synchronize_device(self.device)
+            ttnn.deallocate(out1_w)
+
+            tid0 = tid1 = None
+            try:
+                tid0 = ttnn.begin_trace_capture(self.device, cq_id=0)
+                _dequant_s2d_4x2_op(in0, x_dev, step)
+                out_dev0 = self._run_graph(x_dev, step)
+                ttnn.end_trace_capture(self.device, tid0, cq_id=0)
+                ttnn.synchronize_device(self.device)
+
+                tid1 = ttnn.begin_trace_capture(self.device, cq_id=0)
+                _dequant_s2d_4x2_op(in1, x_dev, step)
+                out_dev1 = self._run_graph(x_dev, step)
+                ttnn.end_trace_capture(self.device, tid1, cq_id=0)
+                ttnn.synchronize_device(self.device)
+                self._traces_2cq[step] = ((tid0, tid1), (in0, in1), (out_dev0, out_dev1), True, x_dev)
+            except RuntimeError:
+                for tid in (tid0, tid1):
+                    if tid is not None:
+                        try:
+                            ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                        except Exception:
+                            pass
+                for t_ in (in0, in1, x_dev):
+                    try:
+                        ttnn.deallocate(t_)
+                    except Exception:
+                        pass
+                self._multi_cq = False
+            return scores0
+
+        t_bf16 = _prep_images_s2d_4x2_bf16(imgs0, reuse_buf=True, slot=0)
+        xh = ttnn.Tensor(t_bf16)
+        x_spec = self._make_sharded_input_spec(xh.shape, step)
+        in0 = ttnn.allocate_tensor_on_device(x_spec, self.device)
+        in1 = ttnn.allocate_tensor_on_device(x_spec, self.device)
+        ttnn.copy_host_to_device_tensor(xh, in0)
+        out0 = self._run_graph(in0, step)
+        ttnn.synchronize_device(self.device)
+        h_img = bf16_torch_to_float32(ttnn.to_torch(out0))[:, :FEAT_EXT_W2]
+        ttnn.deallocate(out0)
+        scores0 = self._finish_head(h_img, feats0)
+
+        ttnn.copy_host_to_device_tensor(xh, in1)
+        out1_w = self._run_graph(in1, step)
+        ttnn.synchronize_device(self.device)
+        ttnn.deallocate(out1_w)
+
+        tid0 = tid1 = None
+        try:
+            tid0 = ttnn.begin_trace_capture(self.device, cq_id=0)
+            out_dev0 = self._run_graph(in0, step)
+            ttnn.end_trace_capture(self.device, tid0, cq_id=0)
+            ttnn.synchronize_device(self.device)
+
+            tid1 = ttnn.begin_trace_capture(self.device, cq_id=0)
+            out_dev1 = self._run_graph(in1, step)
+            ttnn.end_trace_capture(self.device, tid1, cq_id=0)
+            ttnn.synchronize_device(self.device)
+            self._traces_2cq[step] = ((tid0, tid1), (in0, in1), (out_dev0, out_dev1), False)
+        except RuntimeError:
+            for tid in (tid0, tid1):
+                if tid is not None:
+                    try:
+                        ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    except Exception:
+                        pass
+            for t_ in (in0, in1):
+                try:
+                    ttnn.deallocate(t_)
+                except Exception:
+                    pass
+            self._multi_cq = False
+        return scores0
+
+    def score_batch(
+        self,
+        images: np.ndarray,
+        features: np.ndarray,
+        *,
+        chunk_size: int | None = None,
+    ) -> np.ndarray:
         """Score `(N, 64, 64)` class images and `(N, 24)` feature vectors on Blackhole."""
         imgs = np.asarray(images, dtype=np.float32)
         feats = np.asarray(features, dtype=np.float32)
@@ -750,11 +900,11 @@ class TTNNClassRanker:
         import ttnn
 
         n = int(imgs.shape[0])
-        if n <= self._MAX_L1_BATCH:
+        step = self._MAX_L1_BATCH if chunk_size is None else min(int(chunk_size), self._MAX_L1_BATCH)
+        if n <= step:
             return self._score_chunk(imgs, feats)
 
-        step = self._MAX_L1_BATCH
-        # Pad full batch to multiple of `step` so every chunk reuses the single B=256 trace
+        # Pad full batch to multiple of `step` so every chunk reuses the same trace
         n_chunks = (n + step - 1) // step
         n_tot = n_chunks * step
         if n_tot != n:
@@ -774,6 +924,80 @@ class TTNNClassRanker:
 
         out_parts: list[np.ndarray] = [None] * n_chunks  # type: ignore[list-item]
         start_c = 0
+
+        # 2-CQ ping-pong path: CQ1 H2D(ci) + D2H(ci-1) overlapped with CQ0 trace(ci-1) / trace(ci)
+        if self._multi_cq:
+            warm = self._ensure_2cq_traces(step, imgs_full[:step], feats_full[:step])
+            if warm is not None:
+                out_parts[0] = warm
+                start_c = 1
+            if start_c < n_chunks and step in self._traces_2cq:
+                tids, in_devs, out_devs, is_u8 = self._traces_2cq[step][:4]
+                host_outs = (self._get_host_out(step, 0), self._get_host_out(step, 1))
+
+                def _prep_2cq(ci: int, slot: int) -> Any:
+                    im_c = imgs_full[ci * step : (ci + 1) * step]
+                    if is_u8:
+                        t_in = _prep_images_u8_lut(im_c, reuse_buf=True, slot=slot)
+                        return ttnn.from_torch(t_in, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT)
+                    t_in = _prep_images_s2d_4x2_bf16(im_c, reuse_buf=True, slot=slot)
+                    return ttnn.Tensor(t_in)
+
+                ev_tr: list[Any] = [None, None]
+                ev_d2h: list[Any] = [None, None]
+                pending_d2h_ci: list[int | None] = [None, None]
+                prev_tr_slot: int | None = None
+                prev_tr_ci: int | None = None
+                kept_xh: list[Any] = [None, None]
+
+                for ci in range(start_c, n_chunks):
+                    s = ci & 1
+                    if ev_d2h[s] is not None:
+                        ttnn.event_synchronize(ev_d2h[s])
+                        done_ci = pending_d2h_ci[s]
+                        h_img = bf16_torch_to_float32(ttnn.to_torch(host_outs[s]))[:, :FEAT_EXT_W2]
+                        out_parts[done_ci] = self._finish_head(
+                            h_img, feats_full[done_ci * step : (done_ci + 1) * step]
+                        )
+                        ev_d2h[s] = None
+                        pending_d2h_ci[s] = None
+
+                    xh = _prep_2cq(ci, s)
+                    kept_xh[s] = xh
+                    ttnn.copy_host_to_device_tensor(xh, in_devs[s], cq_id=1)
+                    ev_h2d = ttnn.record_event(self.device, 1)
+                    ttnn.wait_for_event(0, ev_h2d)
+                    ttnn.execute_trace(self.device, tids[s], cq_id=0, blocking=False)
+                    ev_tr[s] = ttnn.record_event(self.device, 0)
+
+                    if prev_tr_slot is not None:
+                        ps = prev_tr_slot
+                        ttnn.wait_for_event(1, ev_tr[ps])
+                        ttnn.copy_device_to_host_tensor(out_devs[ps], host_outs[ps], blocking=False, cq_id=1)
+                        ev_d2h[ps] = ttnn.record_event(self.device, 1)
+                        pending_d2h_ci[ps] = prev_tr_ci
+                    prev_tr_slot = s
+                    prev_tr_ci = ci
+
+                if prev_tr_slot is not None:
+                    ps = prev_tr_slot
+                    ttnn.wait_for_event(1, ev_tr[ps])
+                    ttnn.copy_device_to_host_tensor(out_devs[ps], host_outs[ps], blocking=False, cq_id=1)
+                    ev_d2h[ps] = ttnn.record_event(self.device, 1)
+                    pending_d2h_ci[ps] = prev_tr_ci
+
+                for s in (0, 1):
+                    if ev_d2h[s] is not None:
+                        ttnn.event_synchronize(ev_d2h[s])
+                        done_ci = pending_d2h_ci[s]
+                        h_img = bf16_torch_to_float32(ttnn.to_torch(host_outs[s]))[:, :FEAT_EXT_W2]
+                        out_parts[done_ci] = self._finish_head(
+                            h_img, feats_full[done_ci * step : (done_ci + 1) * step]
+                        )
+                kept_xh.clear()
+                return np.concatenate(out_parts, axis=0)[:n]
+
+        # 1-CQ fallback path
         if step not in self._traces:
             out_parts[0] = self._score_chunk(imgs_full[:step], feats_full[:step])
             start_c = 1
@@ -787,14 +1011,14 @@ class TTNNClassRanker:
 
         entry = self._traces[step]
         tid, in_dev, out_dev, is_u8 = entry[0], entry[1], entry[2], entry[3]
-        host_out = self._get_host_out(step)
+        host_out = self._get_host_out(step, 0)
 
         def _prep(ci: int) -> Any:
             im_c = imgs_full[ci * step : (ci + 1) * step]
             if is_u8:
-                t_in = _prep_images_u8_lut(im_c, reuse_buf=True)
+                t_in = _prep_images_u8_lut(im_c, reuse_buf=True, slot=0)
                 return ttnn.from_torch(t_in, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT)
-            t_in = _prep_images_s2d_4x2_bf16(im_c, reuse_buf=True)
+            t_in = _prep_images_s2d_4x2_bf16(im_c, reuse_buf=True, slot=0)
             return ttnn.Tensor(t_in)
 
         xh_cur = _prep(start_c)

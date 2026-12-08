@@ -17,12 +17,65 @@ from typing import Any
 import numpy as np
 import torch
 
-from tt_cryo.primitives.device import aiclk
+from tt_cryo.primitives.device import aiclk, guard_concat, pin
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "tt-cryo" / "weights"
 DEFAULT_L1_SMALL_SIZE = 131072
-DEFAULT_TRACE_REGION_SIZE = 64 * 1024 * 1024
+DEFAULT_TRACE_REGION_SIZE = 96 * 1024 * 1024
+DEFAULT_NUM_COMMAND_QUEUES = 2
 BATCH_PAD_MULTIPLE = 32
+
+_DEVICE_MULTI_CQ: dict[int, bool] = {}
+
+
+def open_device(
+    chip: int = 0,
+    *,
+    l1_small_size: int = DEFAULT_L1_SMALL_SIZE,
+    trace_region_size: int = DEFAULT_TRACE_REGION_SIZE,
+    num_command_queues: int = DEFAULT_NUM_COMMAND_QUEUES,
+) -> Any:
+    """Open a single Blackhole chip configured for pick/denoise/rank (2-CQ by default)."""
+    pin(chip)
+    import ttnn
+
+    guard_concat(ttnn)
+    kw: dict[str, Any] = {}
+    if l1_small_size > 0:
+        kw["l1_small_size"] = l1_small_size
+    if trace_region_size > 0:
+        kw["trace_region_size"] = trace_region_size
+    if num_command_queues > 0:
+        kw["num_command_queues"] = int(num_command_queues)
+    dev = ttnn.open_device(device_id=0, **kw)
+    _DEVICE_MULTI_CQ[id(dev)] = int(num_command_queues) >= 2
+    return dev
+
+
+def has_multi_cq(device: Any) -> bool:
+    """Return True if `device` was opened with >= 2 hardware command queues."""
+    key = id(device)
+    cached = _DEVICE_MULTI_CQ.get(key)
+    if cached is not None:
+        return cached
+    fn = getattr(device, "num_hw_cqs", None)
+    if callable(fn):
+        try:
+            res = int(fn()) >= 2
+            _DEVICE_MULTI_CQ[key] = res
+            return res
+        except Exception:
+            pass
+    try:
+        import ttnn
+
+        ev = ttnn.record_event(device, 1)
+        ttnn.event_synchronize(ev)
+        res = True
+    except Exception:
+        res = False
+    _DEVICE_MULTI_CQ[key] = res
+    return res
 
 
 def cache_root() -> Path:
