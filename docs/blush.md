@@ -55,12 +55,12 @@ Measured on EMPIAR-11807 half-map 1 cropped/padded to 128 to 360 voxels (`stride
 
 | Box | Blocks | Blackhole total (ms/blk) | 1x A100 Stock | 1x A100 Fair (`fp16 B=16`) | 8-thr CPU | Volume PCC | FSC mean | AICLK (MHz) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 128 | 27 | **0.138 s** (4.62 ms) | 1.05 s | 0.43 s | 3.07 s | 0.999942 | 0.999939 | 1337 to 1350 |
-| 192 | 117 | **0.557 s** (4.45 ms) | 3.29 s | 0.82 s | 12.22 s | 0.999825 | 0.999820 | 1337 to 1350 |
-| 256 | 287 | **1.356 s** (4.46 ms) | 8.74 s | 2.50 s | 29.32 s | 0.999481 | 0.999195 | 1325 to 1350 |
-| 360 (non-32) | 913 | **4.291 s** (4.43 ms) | 25.74 s | 6.53 s | 0.79 s/1-blk ref | 0.999873 (center64) | 0.999890 (center64) | 1325 to 1350 |
+| 128 | 27 | **0.112 s** (3.56 ms) | 1.05 s | 0.43 s | 3.78 s | 0.999753 | 0.999819 | 1350 |
+| 192 | 117 | **0.435 s** (3.40 ms) | 3.29 s | 0.82 s | 17.92 s | 0.999764 | 0.999855 | 1337 to 1350 |
+| 256 | 287 | **1.077 s** (3.44 ms) | 8.74 s | 2.50 s | 43.62 s | 0.999288 | 0.999028 | 1331 to 1350 |
+| 360 (non-32) | 913 | **3.368 s** (3.39 ms) | 25.74 s | 6.53 s | 1.15 s/1-blk ref | 0.999876 (center64) | 0.999895 (center64) | 1325 to 1350 |
 
-Eight-block (`B=8`, with `B=4`/`B=2`/`B=1` tail traces) traced execution with ring-buffer local-std C preprocessing, `HiFi2`/`LoFi` conv precision, fused `s=64` shift-add, instance-norm stats, zero-softfloat `affine_silu`, tile MaxPool3d, trilinear upsample+skip-add, `HEIGHT_SHARDED` `bfloat16` `conv2d` at `s=64/32/16`, persistent pre-faulted host batch buffers, overlapped host staging, and OpenMP C overlap-add brings model throughput to **4.43 to 4.62 ms/block**. This beats stock upstream `relion-blush` on 1x A100 raw across every volume size (**5.91x to 7.59x**), beats custom batched `fp16 B=16` A100 raw across all four volume sizes (**1.47x to 3.11x**), and beats H100 SXM5 fair `B=16` raw across all four sizes (`128^3`: 1.16x, `192^3`: 1.22x, `256^3`: **1.75x faster** at `1.356 s` vs `2.375 s`, `360^3`: 1.05x at `4.291 s` vs `4.521 s`). See [`docs/benchmarks.md`](benchmarks.md).
+Eight-block (`B=8`, with `B=4`/`B=2`/`B=1` tail traces) traced execution with dual-command-queue (`num_command_queues=2`, automatic 1-CQ fallback) H2D/compute/D2H pipelining, custom TT-Metal kernels, ring-buffer local-std C preprocessing, `HiFi2`/`LoFi` conv precision, persistent pre-faulted host batch buffers, and OpenMP C overlap-add brings model throughput to **3.39 to 3.56 ms/block**. This beats stock upstream `relion-blush` on 1x A100 raw across every volume size (**7.55x to 9.36x**), beats custom batched `fp16 B=16` A100 raw across all four volume sizes (**1.88x to 3.89x**), and beats H100 SXM5 fair `B=16` raw across all four sizes (`128^3`: 1.43x, `192^3`: 1.56x, `256^3`: **2.21x faster** at `1.077 s` vs `2.375 s`, `360^3`: 1.34x at `3.368 s` vs `4.521 s`). See [`docs/benchmarks.md`](benchmarks.md).
 
 ## Implementation notes
 
