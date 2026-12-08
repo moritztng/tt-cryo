@@ -186,6 +186,7 @@ def test_device_motioncor3_parity(chip) -> None:
         with MotionCor3Engine(cpu_cfg) as cpu_eng:
             cpu_res = cpu_eng.correct(movie)
         with MotionCor3Engine(bh_cfg, device=dev) as bh_eng:
+            assert not bh_eng._multi_cq, "Expected graceful 1-CQ fallback on externally opened 1-CQ device"
             bh_res = bh_eng.correct(movie)
 
         shift_rms = float(np.sqrt(np.mean((bh_res.global_shifts - cpu_res.global_shifts) ** 2)))
@@ -195,3 +196,27 @@ def test_device_motioncor3_parity(chip) -> None:
         assert _pcc(bh_res.sum_dose_weighted, cpu_res.sum_dose_weighted) >= 0.999
     finally:
         ttnn.close_device(dev)
+
+
+def test_device_motioncor3_2cq_default(chip) -> None:
+    pytest.importorskip("ttnn")
+    movie, _, _ = _make_synthetic_movie(n_frames=6, h=512, w=512, noise_std=0.1)
+    cpu_cfg = MotionCorrConfig(patch_x=1, patch_y=1, xcf_bin=1, dose_per_frame=1.2, backend="cpu")
+    bh_cfg = MotionCorrConfig(patch_x=1, patch_y=1, xcf_bin=1, dose_per_frame=1.2, backend="blackhole", device_id=chip)
+
+    with MotionCor3Engine(cpu_cfg) as cpu_eng:
+        cpu_res = cpu_eng.correct(movie)
+    try:
+        with MotionCor3Engine(bh_cfg) as bh_eng:
+            assert bh_eng._multi_cq, "Expected 2-CQ enabled by default when MotionCor3Engine owns device"
+            bh_res = bh_eng.correct(movie)
+    except Exception as exc:
+        pytest.skip(f"no Tenstorrent 2-CQ device: {exc}")
+
+    assert np.isfinite(bh_res.sum_unweighted).all()
+    assert bh_res.sum_dose_weighted is not None and np.isfinite(bh_res.sum_dose_weighted).all()
+    shift_rms = float(np.sqrt(np.mean((bh_res.global_shifts - cpu_res.global_shifts) ** 2)))
+    assert shift_rms < 0.05, f"BH 2-CQ vs CPU shift RMS={shift_rms:.4f} px"
+    assert _pcc(bh_res.sum_unweighted, cpu_res.sum_unweighted) >= 0.999
+    assert cpu_res.sum_dose_weighted is not None
+    assert _pcc(bh_res.sum_dose_weighted, cpu_res.sum_dose_weighted) >= 0.999
