@@ -706,11 +706,11 @@ class TTNNTopazPicker:
         r, rh, rw = ops["res2_conv0"](h, self.device, cc, b, hh, hw)
         r, rh, rw = ops["res2_conv1"](r, self.device, cc, b, rh, rw)
         p, _, _ = ops["res2_proj"](h, self.device, cc, b, hh, hw)
-        if r.memory_config() == p.memory_config():
+        try:
             h = ttnn.add(r, p, activations=relu_act, memory_config=r.memory_config())
             ttnn.deallocate(r)
             ttnn.deallocate(p)
-        else:
+        except RuntimeError:
             r_dram = ttnn.sharded_to_interleaved(r, ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(r)
             p_dram = ttnn.sharded_to_interleaved(p, ttnn.DRAM_MEMORY_CONFIG)
