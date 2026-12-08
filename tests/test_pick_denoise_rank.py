@@ -324,6 +324,8 @@ def test_blackhole_device_parity_all_three():
         den_tt = denoise_micrograph(crop, TTNNTopazDenoiser(dev, model_name="unet-small"), patch_size=256, padding=64)
         assert compute_pcc(den_tt, den_pt) >= 0.995
     finally:
+        from tt_cryo.pick._common import clear_multi_cq_cache
+        clear_multi_cq_cache(dev)
         ttnn.close_device(dev)
 
 
@@ -602,3 +604,93 @@ def test_fast_host_kernels_bit_exact():
     assert int(np.abs(buf_u8[:16].astype(np.int32) - q_ref_s2d.astype(np.int32)).max()) <= 1
     for bank in range(1, 8):
         assert np.array_equal(buf_u8[16 + bank, :512], buf_u8[16, :512])
+
+
+def test_has_multi_cq_detection_and_cache():
+    """has_multi_cq detects num_hw_cqs() cleanly and clear_multi_cq_cache invalidates it."""
+    from tt_cryo.pick._common import clear_multi_cq_cache, has_multi_cq
+
+    class _FakeDev:
+        def __init__(self, n: int):
+            self._n = n
+
+        def num_hw_cqs(self) -> int:
+            return self._n
+
+    d2 = _FakeDev(2)
+    d1 = _FakeDev(1)
+    try:
+        assert has_multi_cq(d2) is True
+        assert has_multi_cq(d1) is False
+        d2._n = 1
+        # Cached until cleared
+        assert has_multi_cq(d2) is True
+        clear_multi_cq_cache(d2)
+        assert has_multi_cq(d2) is False
+    finally:
+        clear_multi_cq_cache(d2)
+        clear_multi_cq_cache(d1)
+
+
+@pytest.mark.skipif(
+    os.environ.get("TT_CRYO_DEVICE_TESTS") != "1",
+    reason="Set TT_CRYO_DEVICE_TESTS=1 with TT_VISIBLE_DEVICES=<card> to run Blackhole device parity tests",
+)
+def test_blackhole_2cq_pipelining_all_three():
+    """End-to-end 2-CQ ping-pong parity across Topaz, Topaz-Denoise, and ClassRanker on Blackhole."""
+    import ttnn
+
+    from tt_cryo.pick._common import (
+        clear_multi_cq_cache,
+        compute_pcc,
+        has_multi_cq,
+        open_device,
+    )
+    from tt_cryo.pick.class_ranker import TTNNClassRanker, load_torch_class_ranker, score_classes_torch
+    from tt_cryo.pick.denoise import TTNNTopazDenoiser, denoise_micrograph, load_torch_denoiser
+    from tt_cryo.pick.topaz import TTNNTopazPicker, load_torch_topaz
+
+    chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
+    dev = open_device(chip)
+    try:
+        assert has_multi_cq(dev) is True
+        rng = np.random.default_rng(123)
+
+        # 1. ClassRanker 2-CQ multi-chunk streaming (192 classes, chunk_size=64 -> 3 chunks)
+        imgs = rng.standard_normal((192, 64, 64)).astype(np.float32) * 0.5
+        feats = rng.standard_normal((192, 24)).astype(np.float32) * 0.2
+        net_cr = load_torch_class_ranker()
+        cr_pt = score_classes_torch(imgs, feats, model=net_cr)
+        eng_cr = TTNNClassRanker(dev)
+        cr_tt = eng_cr.score_batch(imgs, feats, chunk_size=64)
+        eng_cr.release_traces()
+        assert not np.isnan(cr_tt).any()
+        assert compute_pcc(cr_tt, cr_pt) >= 0.995
+
+        # 2. Topaz 2-CQ batched dense + strided
+        mic_s = rng.standard_normal((128, 128)).astype(np.float32)
+        mic_b = [mic_s, np.flip(mic_s, 0).copy(), np.flip(mic_s, 1).copy()]
+        net_top = load_torch_topaz("resnet8_u64")
+        with torch.no_grad():
+            ref_d = net_top(torch.from_numpy(mic_s)[None, None], mode="dense")[0, 0].numpy()
+            ref_s = net_top(torch.from_numpy(mic_s)[None, None], mode="strided")[0, 0].numpy()
+        eng_top = TTNNTopazPicker(dev, model_name="resnet8_u64")
+        got_d = eng_top.score_batch(mic_b, mode="dense")
+        got_s = eng_top.score_batch(mic_b, mode="strided")
+        eng_top.release_traces()
+        assert not np.isnan(got_d[0]).any() and not np.isnan(got_s[0]).any()
+        assert compute_pcc(got_d[0], ref_d) >= 0.999
+        assert compute_pcc(got_s[0], ref_s) >= 0.999
+
+        # 3. Topaz-Denoise 2-CQ multi-tile unet-small (4 tiles at patch_size=512, padding=96)
+        crop = rng.standard_normal((640, 640)).astype(np.float32)
+        net_dn = load_torch_denoiser("unet-small")
+        ref_dn = denoise_micrograph(crop, net_dn, patch_size=512, padding=96)
+        eng_dn = TTNNTopazDenoiser(dev, model_name="unet-small")
+        got_dn = denoise_micrograph(crop, eng_dn, patch_size=512, padding=96)
+        eng_dn.release_traces()
+        assert not np.isnan(got_dn).any()
+        assert compute_pcc(got_dn, ref_dn) >= 0.999
+    finally:
+        clear_multi_cq_cache(dev)
+        ttnn.close_device(dev)

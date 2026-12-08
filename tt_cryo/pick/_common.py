@@ -78,6 +78,14 @@ def has_multi_cq(device: Any) -> bool:
     return res
 
 
+def clear_multi_cq_cache(device: Any | None = None) -> None:
+    """Clear cached 2-CQ probe state (call after closing a device if reusing the process)."""
+    if device is None:
+        _DEVICE_MULTI_CQ.clear()
+    else:
+        _DEVICE_MULTI_CQ.pop(id(device), None)
+
+
 def cache_root() -> Path:
     env = os.environ.get("TT_CRYO_WEIGHTS_DIR")
     if env:
