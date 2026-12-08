@@ -1,4 +1,4 @@
-"""Zero-NVIDIA cryo-EM platform on Tenstorrent Blackhole hardware."""
+"""Fast, commercial-safe cryo-EM platform on Tenstorrent Blackhole hardware."""
 
 __version__ = "0.2.3"
 

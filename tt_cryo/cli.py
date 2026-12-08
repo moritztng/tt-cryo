@@ -1360,7 +1360,7 @@ def _add_relion_subparser(
 def build_parser() -> AXArgumentParser:
     parser = AXArgumentParser(
         prog="tt-cryo",
-        description="Zero-NVIDIA cryo-EM platform on Tenstorrent Blackhole hardware.",
+        description="Fast, commercial-safe cryo-EM platform on Tenstorrent Blackhole hardware.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"tt-cryo {__version__}")
     parser.add_argument(
