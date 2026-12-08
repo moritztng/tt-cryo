@@ -493,6 +493,46 @@ void topaz_prep_zero_padded_s2d_bf16_c(
         }
     }
 }
+
+void fp32_to_bf16_c(const float *src, int64_t n, uint16_t *dst) {
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n >= 65536)
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] = f32_to_bf16_rne(src[i]);
+    }
+}
+
+void batch_quantize_u8_lut_c(const float *__restrict__ src, int b, int n_per_img, uint8_t *__restrict__ out_u8) {
+    const int64_t total = (int64_t)b * (int64_t)n_per_img;
+    float lo = src[0], hi = src[0];
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(min:lo) reduction(max:hi) schedule(static) if(total >= 65536)
+#endif
+    for (int64_t i = 0; i < total; ++i) {
+        float v = src[i];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    float span = hi - lo;
+    if (span < 1e-8f) span = 1e-8f;
+    const float inv_scale = 255.0f / span;
+    const float scale = span / 255.0f;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(total >= 65536)
+#endif
+    for (int64_t i = 0; i < total; ++i) {
+        float q = (src[i] - lo) * inv_scale + 0.5f;
+        int qi = (int)q;
+        if (qi < 0) qi = 0;
+        else if (qi > 255) qi = 255;
+        out_u8[i] = (uint8_t)qi;
+    }
+    uint16_t *lut = (uint16_t *)(out_u8 + total);
+    for (int k = 0; k < 256; ++k) {
+        lut[k] = f32_to_bf16_rne(lo + (float)k * scale);
+    }
+}
 """
 
 _LIB: Any = None
@@ -593,6 +633,10 @@ def _load_lib() -> Any:
             ctypes.c_void_p,
         ]
         lib.topaz_prep_zero_padded_s2d_bf16_c.restype = None
+        lib.fp32_to_bf16_c.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+        lib.fp32_to_bf16_c.restype = None
+        lib.batch_quantize_u8_lut_c.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        lib.batch_quantize_u8_lut_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -812,4 +856,24 @@ def denoise_prep_tile_s2d_bf16_from_f16_fast(
         1 if do_affine else 0,
         out_u16.ctypes.data,
     )
+    return True
+
+
+def fp32_to_bf16_fast(src: np.ndarray, out_u16: np.ndarray) -> bool:
+    lib = _load_lib()
+    if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"]:
+        return False
+    lib.fp32_to_bf16_c(src.ctypes.data, ctypes.c_int64(src.size), out_u16.ctypes.data)
+    return True
+
+
+def batch_quantize_u8_lut_fast(src: np.ndarray, out_u8: np.ndarray) -> bool:
+    lib = _load_lib()
+    if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"]:
+        return False
+    b = int(src.shape[0])
+    n_per_img = int(src.size // b) if b > 0 else 0
+    if n_per_img < 512 or out_u8.size < (b + 1) * n_per_img:
+        return False
+    lib.batch_quantize_u8_lut_c(src.ctypes.data, b, n_per_img, out_u8.ctypes.data)
     return True
