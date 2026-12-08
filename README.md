@@ -7,10 +7,14 @@
    ╚═╝      ╚═╝            ╚═════╝╚═╝  ╚═╝   ╚═╝    ╚═════╝
 ```
 
-Fast, commercial-safe cryo-EM single-particle analysis on Tenstorrent Blackhole. Run motion
+Fast, commercial-safe cryo-EM single-particle analysis on Tenstorrent hardware. Run motion
 correction, denoising, particle picking, 2D/3D classification, ab-initio modeling, Blush 3D
 regularization, gold-standard 3D auto-refinement, CTF refinement, Bayesian polishing, and
-microscope-side live QC on QuietBox 2 and Galaxy through one RELION STAR-native CLI.
+microscope-side live QC on Tenstorrent workstations (QuietBox 2) and Galaxy systems through one
+RELION STAR-native CLI.
+
+Open-source cryo-EM software and public benchmarks developed in collaboration with researchers at
+NIH/NCI.
 
 - **Full 80S ribosome 3D refinement in 22m 18s** on one 32-chip Tenstorrent Blackhole Galaxy (EMPIAR-10028, 105k particles, 3.24 Å masked): **2.08x faster** and **3.31x per dollar** than an 8x NVIDIA A100 server.
 - **Single-chip Blackhole throughput across every stage** on a $15k QuietBox 2 ($3,750/chip): **4.70x to 27.57x per dollar vs 1x NVIDIA H100 SXM5**, beating H100 raw on MotionCor3 (`1.74x-2.19x` MRC and `1.48x-2.43x` real `.eer`), all 6 RELION `Class2D`/`Class3D`/`InitialModel`/`Refine3D` jobs (`1.10x-1.65x`), all 4 Blush sizes & hook (`1.32x-2.21x`), Topaz-Denoise (`1.42x`), and ClassRanker `B=64`/`B=256` (`1.77x`/`1.37x`), plus **1.38x to 3.89x faster raw vs 1x A100** across every RELION and neural stage.
@@ -35,7 +39,7 @@ tt-cryo live --watch /data/krios/session_01 --out /data/live/session_01 --device
 <summary>Stage-by-stage CLI commands (denoise, pick, classify2d, rank, refine with Blush)</summary>
 
 ```bash
-# Motion correction, denoising, and particle picking on Blackhole card 0
+# Motion correction, denoising, and particle picking on Tenstorrent card 0
 tt-cryo motioncorr --i movies.star --o MotionCorr/job001 --backend blackhole --chip 0
 tt-cryo denoise --micrographs micrographs.star --out Denoise/job003 --chip 0
 tt-cryo pick --micrographs Denoise/job003 --out Pick/job004 --chip 0
@@ -57,20 +61,20 @@ Every stage exchanges standard RELION STAR and MRC2014 files.
 
 | Stage | Command | Accelerator | Implementation / Model | License |
 |---|---|---|---|---|
-| Motion Correction | `tt-cryo motioncorr` | Blackhole / CPU | MotionCor3-compatible patch alignment + dose weighting | MIT |
-| Preprocess | `tt-cryo preprocess` | Blackhole / CPU | MotionCorr, CTFFIND5/4, Particle Extract | MIT / GPL-2.0 / Janelia |
-| Denoise | `tt-cryo denoise` | Blackhole (`ttnn`) | Topaz-Denoise 2D U-Net (`unet`, `unet-small`) | MIT port / GPL-3.0 weights |
-| Pick | `tt-cryo pick` | Blackhole (`ttnn`) | Topaz ResNet8 (`resnet8_u64`, `resnet8_u32`) | MIT port / GPL-3.0 weights |
-| 2D Classification | `tt-cryo classify2d` | Blackhole (`src/acc/tt`) | RELION 5 `Class2D` (EM / VDAM) | GPL-2.0 overlay |
-| 2D Class Curation | `tt-cryo rank` | Blackhole (`ttnn`) | RELION `ClassRanker v1.0` | MIT port / GPL-3.0 weights |
-| Ab-initio 3D | `tt-cryo init-model` | Blackhole (`src/acc/tt`) | RELION 5 `InitialModel` (VDAM) | GPL-2.0 overlay |
-| 3D Classification | `tt-cryo classify3d` | Blackhole (`src/acc/tt`) | RELION 5 `Class3D` (multi-class / decoy) | GPL-2.0 overlay |
-| 3D Auto-Refine | `tt-cryo refine` | Blackhole (`src/acc/tt`) | RELION 5 `Refine3D` (optional `--blush`) | GPL-2.0 overlay |
-| Map Regularization | `tt-cryo blush` | Blackhole (`ttnn`) | RELION 5 Blush 3D U-Net (`v1.0`) | MIT |
-| CTF Refinement | `tt-cryo ctf-refine` | Blackhole (`ttnn`) / CPU | Per-particle defocus, beam tilt, aberrations, aniso mag | MIT |
-| Bayesian Polishing | `tt-cryo polish` | Blackhole (`ttnn`) / CPU | Spatial-temporal GP motion refinement + dose weighting | MIT |
-| Live Streaming & QC | `tt-cryo live` | QuietBox 2 (4x BH) | On-the-fly streaming loop + local web QC dashboard | MIT |
-| Unified Pipeline | `tt-cryo run` | CPU + Blackhole | STAR-native runner (`--stages`, `--resume`) | MIT |
+| Motion Correction | `tt-cryo motioncorr` | Tenstorrent / CPU | MotionCor3-compatible patch alignment + dose weighting | MIT |
+| Preprocess | `tt-cryo preprocess` | Tenstorrent / CPU | MotionCorr, CTFFIND5/4, Particle Extract | MIT / GPL-2.0 / Janelia |
+| Denoise | `tt-cryo denoise` | Tenstorrent (`ttnn`) | Topaz-Denoise 2D U-Net (`unet`, `unet-small`) | MIT port / GPL-3.0 weights |
+| Pick | `tt-cryo pick` | Tenstorrent (`ttnn`) | Topaz ResNet8 (`resnet8_u64`, `resnet8_u32`) | MIT port / GPL-3.0 weights |
+| 2D Classification | `tt-cryo classify2d` | Tenstorrent (`src/acc/tt`) | RELION 5 `Class2D` (EM / VDAM) | GPL-2.0 overlay |
+| 2D Class Curation | `tt-cryo rank` | Tenstorrent (`ttnn`) | RELION `ClassRanker v1.0` | MIT port / GPL-3.0 weights |
+| Ab-initio 3D | `tt-cryo init-model` | Tenstorrent (`src/acc/tt`) | RELION 5 `InitialModel` (VDAM) | GPL-2.0 overlay |
+| 3D Classification | `tt-cryo classify3d` | Tenstorrent (`src/acc/tt`) | RELION 5 `Class3D` (multi-class / decoy) | GPL-2.0 overlay |
+| 3D Auto-Refine | `tt-cryo refine` | Tenstorrent (`src/acc/tt`) | RELION 5 `Refine3D` (optional `--blush`) | GPL-2.0 overlay |
+| Map Regularization | `tt-cryo blush` | Tenstorrent (`ttnn`) | RELION 5 Blush 3D U-Net (`v1.0`) | MIT |
+| CTF Refinement | `tt-cryo ctf-refine` | Tenstorrent (`ttnn`) / CPU | Per-particle defocus, beam tilt, aberrations, aniso mag | MIT |
+| Bayesian Polishing | `tt-cryo polish` | Tenstorrent (`ttnn`) / CPU | Spatial-temporal GP motion refinement + dose weighting | MIT |
+| Live Streaming & QC | `tt-cryo live` | QuietBox 2 (4 chips) | On-the-fly streaming loop + local web QC dashboard | MIT |
+| Unified Pipeline | `tt-cryo run` | CPU + Tenstorrent | STAR-native runner (`--stages`, `--resume`) | MIT |
 
 ## Verified benchmarks vs NVIDIA H100 & A100
 
@@ -112,10 +116,10 @@ for PCIe pricing (H100 PCIe $25k, A100 PCIe $10k), stock vs fair baselines, raw 
 - [`docs/quickstart.md`](docs/quickstart.md): workstation (QuietBox 2) and 32-chip Galaxy setup
 - [`docs/live-streaming.md`](docs/live-streaming.md): microscope-side streaming (`tt-cryo live`) and web QC dashboard
 - [`docs/benchmarks.md`](docs/benchmarks.md): full H100 and A100 vs Blackhole tables, PCIe pricing, AICLK protocol, and repro scripts
-- [`docs/relion-engine.md`](docs/relion-engine.md): `Class2D`, `Class3D`, `InitialModel`, and `Refine3D` on Blackhole
+- [`docs/relion-engine.md`](docs/relion-engine.md): `Class2D`, `Class3D`, `InitialModel`, and `Refine3D` on Tenstorrent
 - [`docs/blush.md`](docs/blush.md): Blush 3D U-Net regularization and 88 kDa small-particle validation
-- [`docs/polish-ctf.md`](docs/polish-ctf.md): Blackhole Bayesian Polishing and CTF Refinement usage, parity, and throughput
-- [`docs/picking-denoising.md`](docs/picking-denoising.md): Topaz, Topaz-Denoise, and ClassRanker on Blackhole
+- [`docs/polish-ctf.md`](docs/polish-ctf.md): Tenstorrent Bayesian Polishing and CTF Refinement usage, parity, and throughput
+- [`docs/picking-denoising.md`](docs/picking-denoising.md): Topaz, Topaz-Denoise, and ClassRanker on Tenstorrent
 - [`docs/architecture.md`](docs/architecture.md): package layout, STAR/MRC data flow, and license boundaries
 - [`docs/resident-estep.md`](docs/resident-estep.md) and [`docs/particle-prep.md`](docs/particle-prep.md): resident E-step and particle preparation internals
 

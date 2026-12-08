@@ -1,4 +1,4 @@
-"""Fast, commercial-safe cryo-EM platform on Tenstorrent Blackhole hardware."""
+"""Fast, commercial-safe cryo-EM platform for Tenstorrent hardware."""
 
 __version__ = "0.2.3"
 

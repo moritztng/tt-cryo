@@ -1,6 +1,6 @@
-# Bayesian Polishing and CTF Refinement on Blackhole
+# Bayesian Polishing and CTF Refinement on Tenstorrent
 
-`tt-cryo polish` and `tt-cryo ctf-refine` accelerate the final two refinement stages of a single-particle cryo-EM pipeline on Tenstorrent Blackhole. Both commands read and write standard RELION-5 STAR and MRC files and integrate directly into `tt-cryo run`.
+`tt-cryo polish` and `tt-cryo ctf-refine` accelerate the final two refinement stages of a single-particle cryo-EM pipeline on Tenstorrent hardware. Both commands read and write standard RELION-5 STAR and MRC files and integrate directly into `tt-cryo run`.
 
 ## Quick Usage
 

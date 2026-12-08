@@ -1,6 +1,6 @@
-# RELION-5 Engine on Tenstorrent Blackhole
+# RELION-5 Engine on Tenstorrent
 
-`tt-cryo` extends RELION 5's expectation step (`src/acc/tt`) across single-particle classification, ab-initio model generation, and 3D auto-refinement on Tenstorrent Blackhole.
+`tt-cryo` extends RELION 5's expectation step (`src/acc/tt`) across single-particle classification, ab-initio model generation, and 3D auto-refinement on Tenstorrent hardware.
 
 ## Supported RELION-5 stages
 

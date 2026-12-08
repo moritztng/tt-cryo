@@ -2,7 +2,7 @@
 
 `tt-cryo` organizes single-particle cryo-EM by workflow stage rather than by one upstream tool.
 All stages exchange standard RELION STAR and MRC2014 files, so you can run the full pipeline or
-drop individual Blackhole-accelerated stages into an existing RELION-5 workflow.
+drop individual Tenstorrent-accelerated stages into an existing RELION-5 workflow.
 
 ## Package layout
 

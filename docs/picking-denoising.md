@@ -1,6 +1,6 @@
-# Picking, Denoising, and 2D Class Ranking on Blackhole
+# Picking, Denoising, and 2D Class Ranking on Tenstorrent
 
-`tt-cryo` runs three commercial-safe cryo-EM neural models natively on Tenstorrent Blackhole (`ttnn`):
+`tt-cryo` runs three commercial-safe cryo-EM neural models natively on Tenstorrent hardware (`ttnn`):
 
 - **Topaz** (`tt-cryo pick`): ResNet8 particle picking (`resnet8_u64` / `resnet8_u32`) with Fourier-crop downsampling, exact 2x2 space-to-depth input folding, and 2D non-maximum suppression to RELION coordinate `.star` files.
 - **Topaz-Denoise** (`tt-cryo denoise`): 2D U-Net micrograph denoising (`unet` / `unet-small`) with reflect-padded 32-aligned tiled overlap-add for arbitrary micrograph sizes (3838x3710, 4096x4096, 5760x4092).
