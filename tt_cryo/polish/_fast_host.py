@@ -382,6 +382,107 @@ void f32_to_bf16_rne_c(const float *src, uint16_t *dst, int64_t n) {
         dst[i] = (uint16_t)((x.u + 0x7FFFu + lsb) >> 16);
     }
 }
+
+/* Fast OpenMP velocity spatial precision matmul + loss + grad update:
+ * k_mv_x = k_inv @ mg_vel_x, k_mv_y = k_inv @ mg_vel_y
+ * vel_loss = 0.5 * lam_vel * sum(xy_x * k_mv_x + xy_y * k_mv_y)
+ * grad_buf[:, :, 0] += lam_vel * k_mv_x; grad_buf[:, :, 1] += lam_vel * k_mv_y
+ */
+double gp_vel_grad_c(
+    const double *k_inv,
+    const double *mg_vel_x,
+    const double *mg_vel_y,
+    const double *xy,
+    int n_part,
+    int n_frames,
+    double lam_vel,
+    double *grad_buf
+) {
+    int nt = polish_num_threads(16);
+    double vel_dot = 0.0;
+
+    #pragma omp parallel for num_threads(nt) reduction(+:vel_dot) schedule(static) if(n_part >= 32)
+    for (int p = 0; p < n_part; ++p) {
+        const double *krow = k_inv + (int64_t)p * n_part;
+        const double *xyp = xy + (int64_t)p * n_frames * 2;
+        double *gp = grad_buf + (int64_t)p * n_frames * 2;
+        double acc_x[256];
+        double acc_y[256];
+        if (n_frames <= 256) {
+            for (int f = 0; f < n_frames; ++f) {
+                acc_x[f] = 0.0;
+                acc_y[f] = 0.0;
+            }
+            for (int q = 0; q < n_part; ++q) {
+                double w = krow[q];
+                const double *mxq = mg_vel_x + (int64_t)q * n_frames;
+                const double *myq = mg_vel_y + (int64_t)q * n_frames;
+                for (int f = 0; f < n_frames; ++f) {
+                    acc_x[f] += w * mxq[f];
+                    acc_y[f] += w * myq[f];
+                }
+            }
+            for (int f = 0; f < n_frames; ++f) {
+                vel_dot += xyp[2 * f + 0] * acc_x[f] + xyp[2 * f + 1] * acc_y[f];
+                gp[2 * f + 0] += lam_vel * acc_x[f];
+                gp[2 * f + 1] += lam_vel * acc_y[f];
+            }
+        } else {
+            for (int f = 0; f < n_frames; ++f) {
+                double sx = 0.0;
+                double sy = 0.0;
+                for (int q = 0; q < n_part; ++q) {
+                    double w = krow[q];
+                    sx += w * mg_vel_x[(int64_t)q * n_frames + f];
+                    sy += w * mg_vel_y[(int64_t)q * n_frames + f];
+                }
+                vel_dot += xyp[2 * f + 0] * sx + xyp[2 * f + 1] * sy;
+                gp[2 * f + 0] += lam_vel * sx;
+                gp[2 * f + 1] += lam_vel * sy;
+            }
+        }
+    }
+    return 0.5 * lam_vel * vel_dot;
+}
+
+/* Fast OpenMP defocus search trig tables (K_full, G) in float32. */
+void ctf_defocus_trig_tables_c(
+    const double *alpha_f,
+    const float *mask_flat,
+    const double *dz_grid,
+    int64_t k_full,
+    int g_steps,
+    float *out_c1,
+    float *out_s1,
+    float *out_c2,
+    float *out_s2
+) {
+    int nt = polish_num_threads(16);
+    #pragma omp parallel for num_threads(nt) schedule(static) if(k_full >= 1024)
+    for (int64_t k = 0; k < k_full; ++k) {
+        double m = (double)mask_flat[k];
+        int64_t base = k * g_steps;
+        if (m == 0.0) {
+            for (int g = 0; g < g_steps; ++g) {
+                out_c1[base + g] = 0.0f;
+                out_s1[base + g] = 0.0f;
+                out_c2[base + g] = 0.0f;
+                out_s2[base + g] = 0.0f;
+            }
+            continue;
+        }
+        double a = alpha_f[k];
+        for (int g = 0; g < g_steps; ++g) {
+            double phi = a * dz_grid[g];
+            double c = cos(phi);
+            double s = sin(phi);
+            out_c1[base + g] = (float)(2.0 * c * m);
+            out_s1[base + g] = (float)(2.0 * s * m);
+            out_c2[base + g] = (float)(-0.5 * (c * c - s * s) * m);
+            out_s2[base + g] = (float)(0.5 * (2.0 * s * c) * m);
+        }
+    }
+}
 """
 
 _LIB: Any = None
@@ -465,6 +566,17 @@ def _load_lib() -> Any:
         lib.ctf_post_modes_accum_c.restype = None
         lib.f32_to_bf16_rne_c.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
         lib.f32_to_bf16_rne_c.restype = None
+        lib.gp_vel_grad_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_void_p,
+        ]
+        lib.gp_vel_grad_c.restype = ctypes.c_double
+        lib.ctf_defocus_trig_tables_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.ctf_defocus_trig_tables_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -661,3 +773,81 @@ def f32_to_bf16_u16_fast(arr: np.ndarray) -> np.ndarray | None:
     out = np.empty(arr.shape, dtype=np.uint16)
     lib.f32_to_bf16_rne_c(arr.ctypes.data, out.ctypes.data, ctypes.c_int64(arr.size))
     return out
+
+
+def f32_to_bf16_u16_into(arr: np.ndarray, out: np.ndarray) -> bool:
+    """Convert contiguous float32 array into a pre-allocated uint16 buffer via OpenMP RNE."""
+    lib = _load_lib()
+    if lib is None or arr.dtype != np.float32 or not arr.flags["C_CONTIGUOUS"]:
+        return False
+    if out.dtype != np.uint16 or not out.flags["C_CONTIGUOUS"] or out.size != arr.size:
+        return False
+    lib.f32_to_bf16_rne_c(arr.ctypes.data, out.ctypes.data, ctypes.c_int64(arr.size))
+    return True
+
+
+def gp_vel_grad_fast(
+    k_inv: np.ndarray,
+    mg_vel_x: np.ndarray,
+    mg_vel_y: np.ndarray,
+    xy: np.ndarray,
+    lam_vel: float,
+    grad_buf: np.ndarray,
+) -> float | None:
+    """Fused OpenMP k_inv @ mg_vel + vel_loss + grad_buf update."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    if not (
+        k_inv.dtype == np.float64 and k_inv.flags["C_CONTIGUOUS"]
+        and mg_vel_x.dtype == np.float64 and mg_vel_x.flags["C_CONTIGUOUS"]
+        and mg_vel_y.dtype == np.float64 and mg_vel_y.flags["C_CONTIGUOUS"]
+        and xy.dtype == np.float64 and xy.flags["C_CONTIGUOUS"]
+        and grad_buf.dtype == np.float64 and grad_buf.flags["C_CONTIGUOUS"]
+    ):
+        return None
+    n_part, n_frames = mg_vel_x.shape
+    return float(
+        lib.gp_vel_grad_c(
+            k_inv.ctypes.data,
+            mg_vel_x.ctypes.data,
+            mg_vel_y.ctypes.data,
+            xy.ctypes.data,
+            int(n_part),
+            int(n_frames),
+            float(lam_vel),
+            grad_buf.ctypes.data,
+        )
+    )
+
+
+def ctf_defocus_trig_tables_fast(
+    alpha_f: np.ndarray,
+    mask_flat: np.ndarray,
+    dz_grid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Build (c1, s1, c2, s2) float32 defocus search tables in OpenMP C."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    af = np.ascontiguousarray(alpha_f, dtype=np.float64)
+    mf = np.ascontiguousarray(mask_flat, dtype=np.float32)
+    dz = np.ascontiguousarray(dz_grid, dtype=np.float64)
+    k_full = int(af.size)
+    g_steps = int(dz.size)
+    c1 = np.empty((k_full, g_steps), dtype=np.float32)
+    s1 = np.empty((k_full, g_steps), dtype=np.float32)
+    c2 = np.empty((k_full, g_steps), dtype=np.float32)
+    s2 = np.empty((k_full, g_steps), dtype=np.float32)
+    lib.ctf_defocus_trig_tables_c(
+        af.ctypes.data,
+        mf.ctypes.data,
+        dz.ctypes.data,
+        ctypes.c_int64(k_full),
+        int(g_steps),
+        c1.ctypes.data,
+        s1.ctypes.data,
+        c2.ctypes.data,
+        s2.ctypes.data,
+    )
+    return c1, s1, c2, s2

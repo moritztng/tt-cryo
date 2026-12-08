@@ -22,21 +22,25 @@ from scipy.optimize import minimize
 
 from ..io.mrc import read_mrc
 from ..io.star import StarBlock, read_star, write_star
-from ..primitives.device import open_device
 from ._common import (
+    AsyncBF16Uploader,
     BlackholeFourierEngine,
+    _POLISH_KERNELS_DIR,
+    _cb_fp32,
+    _make_compute_cfg,
     electron_wavelength_angstrom,
     eval_ctf_2d,
     eval_ctf_phase_2d,
     even_zernike_basis,
     odd_zernike_basis,
     odd_zernike_to_beam_tilt,
+    open_device_2cq as open_device,
     padded_fft_box,
     project_volume_central_slice,
     rfft2_freq_grid,
     sample_aiclk,
 )
-from ._fast_host import ctf_post_modes_accum_fast
+from ._fast_host import ctf_defocus_trig_tables_fast, ctf_post_modes_accum_fast
 
 
 @dataclass(frozen=True)
@@ -1179,28 +1183,435 @@ def _solve_aniso_from_acc(
     return AnisoMagResult(mag_matrix=mag_mat, aniso_mag_pct=aniso_pct, iso_scale=iso_scale)
 
 
-def _refine_ctf_resident_tt(
-    obs_particles: np.ndarray,
-    ref_projections: np.ndarray,
-    du: np.ndarray,
-    dv: np.ndarray,
-    ang: np.ndarray,
-    cfg: CtfRefineConfig,
+_CTF_STATIC_CACHE: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
+
+
+def _run_ctf_defocus_prep(
+    device: Any,
+    ttnn: Any,
+    or_2d: Any,
+    oi_2d: Any,
+    rr_2d: Any,
+    ri_2d: Any,
+    s0_tt: Any,
+    c0_tt: Any,
+    mask_32: Any,
+) -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Fused FP32 kernel: (or, oi, rr, ri, s0, c0, mask) -> (a, b, m1, m2, m3, m4)."""
+    from ..primitives import core_split
+
+    p, k_full = (int(d) for d in or_2d.shape)
+    kt_total = k_full // 32
+    n_tiles = (p // 32) * kt_total
+    shape = ttnn.Shape([p, k_full])
+    outs = [
+        ttnn.allocate_tensor_on_device(shape, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+        for _ in range(6)
+    ]
+
+    grid_sz = device.compute_with_storage_grid_size()
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(grid_sz, n_tiles, 0)
+    cbs = [_cb_fp32(ttnn, i, grid, 2) for i in (0, 1, 2, 3, 4, 5, 6, 16, 17, 18, 19, 20, 21)]
+
+    in_t = [or_2d, oi_2d, rr_2d, ri_2d, s0_tt, c0_tt, mask_32]
+    in_addrs = [t.buffer_address() for t in in_t]
+    out_addrs = [t.buffer_address() for t in outs]
+
+    rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    first = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx_i in range(cr.start.x, cr.end.x + 1):
+                for cy_i in range(cr.start.y, cr.end.y + 1):
+                    rt_r[cx_i][cy_i] = in_addrs + [first, per, kt_total]
+                    rt_c[cx_i][cy_i] = [first, per]
+                    rt_w[cx_i][cy_i] = out_addrs + [first, per]
+                    first += per
+
+    ct_r: list[int] = []
+    for ten in in_t:
+        ct_r += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+    ct_w: list[int] = []
+    for ten in outs:
+        ct_w += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+
+    kdir = _POLISH_KERNELS_DIR / "ctf_defocus_prep"
+    prog = ttnn.ProgramDescriptor(
+        kernels=[
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "reader.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=ct_r,
+                common_runtime_args=[],
+                runtime_args=rt_r,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "compute.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=[],
+                common_runtime_args=[],
+                runtime_args=rt_c,
+                config=_make_compute_cfg(ttnn, 22),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "writer.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=ct_w,
+                common_runtime_args=[],
+                runtime_args=rt_w,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+        ],
+        semaphores=[],
+        cbs=cbs,
+    )
+    ttnn.generic_op(in_t + outs, prog)
+    return outs[0], outs[1], outs[2], outs[3], outs[4], outs[5]
+
+
+def _run_ctf_defocus_newton(
+    device: Any,
+    ttnn: Any,
+    a_tt: Any,
+    b_tt: Any,
+    s0_tt: Any,
+    c0_tt: Any,
+    alpha_32: Any,
+    dz_32: Any,
+) -> tuple[Any, Any]:
+    """Fused FP32 Newton step: computes (g1, g2) partial sums of shape (P, S*32) in L1."""
+    from ..primitives import core_split
+
+    p, k_full = (int(d) for d in a_tt.shape)
+    p_tiles = p // 32
+    kt_total = k_full // 32
+    grid_sz = device.compute_with_storage_grid_size()
+    max_cores = int(grid_sz.x) * int(grid_sz.y)
+    n_seg = max(1, min(kt_total, max_cores // max(1, p_tiles)))
+    n_work = p_tiles * n_seg
+
+    shape_out = ttnn.Shape([p, n_seg * 32])
+    g1_part = ttnn.allocate_tensor_on_device(shape_out, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    g2_part = ttnn.allocate_tensor_on_device(shape_out, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(grid_sz, n_work, 0)
+    cbs = (
+        [_cb_fp32(ttnn, i, grid, 2) for i in (0, 1, 2, 3, 4)]
+        + [_cb_fp32(ttnn, i, grid, 1) for i in (5, 16, 17, 24, 25, 26, 27)]
+    )
+
+    in_t = [a_tt, b_tt, s0_tt, c0_tt, alpha_32, dz_32]
+    in_addrs = [t.buffer_address() for t in in_t]
+    out_addrs = [g1_part.buffer_address(), g2_part.buffer_address()]
+
+    seg_base = kt_total // n_seg
+    seg_rem = kt_total % n_seg
+
+    rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    work_idx = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx_i in range(cr.start.x, cr.end.x + 1):
+                for cy_i in range(cr.start.y, cr.end.y + 1):
+                    if per > 0 and work_idx < n_work:
+                        rt = work_idx // n_seg
+                        s = work_idx % n_seg
+                        k_start = s * seg_base + min(s, seg_rem)
+                        k_len = seg_base + (1 if s < seg_rem else 0)
+                        out_tile = rt * n_seg + s
+                        rt_r[cx_i][cy_i] = in_addrs + [rt, k_start, k_len, kt_total]
+                        rt_c[cx_i][cy_i] = [k_len]
+                        rt_w[cx_i][cy_i] = out_addrs + [out_tile, k_len]
+                        work_idx += per
+                    else:
+                        rt_r[cx_i][cy_i] = in_addrs + [0, 0, 0, kt_total]
+                        rt_c[cx_i][cy_i] = [0]
+                        rt_w[cx_i][cy_i] = out_addrs + [0, 0]
+
+    ct_r: list[int] = []
+    for ten in in_t:
+        ct_r += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+    ct_w: list[int] = []
+    for ten in (g1_part, g2_part):
+        ct_w += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+
+    kdir = _POLISH_KERNELS_DIR / "ctf_defocus_newton"
+    prog = ttnn.ProgramDescriptor(
+        kernels=[
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "reader.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=ct_r,
+                common_runtime_args=[],
+                runtime_args=rt_r,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "compute.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=[],
+                common_runtime_args=[],
+                runtime_args=rt_c,
+                config=_make_compute_cfg(ttnn, 28),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "writer.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=ct_w,
+                common_runtime_args=[],
+                runtime_args=rt_w,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+        ],
+        semaphores=[],
+        cbs=cbs,
+    )
+    ttnn.generic_op(in_t + [g1_part, g2_part], prog)
+    return g1_part, g2_part
+
+
+def _run_ctf_post_odd_even(
+    device: Any,
+    ttnn: Any,
+    or_2d: Any,
+    oi_2d: Any,
+    rr_2d: Any,
+    ri_2d: Any,
+    a_tt: Any,
+    b_tt: Any,
+    sg_tt: Any,
+    cg_tt: Any,
+    mask_32: Any,
+    out_accs: list[Any],
+    *,
+    accum: bool,
+    do_even: bool,
+) -> None:
+    """Fused FP32 odd+even aberration accumulator into 7 running (32, K) tensors."""
+    from ..primitives import core_split
+
+    p, k_full = (int(d) for d in or_2d.shape)
+    p_tiles = p // 32
+    kt_total = k_full // 32
+
+    grid_sz = device.compute_with_storage_grid_size()
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(grid_sz, kt_total, 0)
+    cbs = (
+        [_cb_fp32(ttnn, i, grid, 2) for i in (0, 1, 2, 3, 4, 5, 6, 7)]
+        + [_cb_fp32(ttnn, i, grid, 2) for i in (16, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 29, 30, 31)]
+        + [_cb_fp32(ttnn, i, grid, 1) for i in (8, 24)]
+    )
+
+    in_t = [or_2d, oi_2d, rr_2d, ri_2d, a_tt, b_tt, sg_tt, cg_tt, mask_32]
+    all_r = in_t + out_accs
+    r_addrs = [t.buffer_address() for t in all_r]
+    w_addrs = [t.buffer_address() for t in out_accs]
+    acc_flag = 1 if accum else 0
+    ev_flag = 1 if do_even else 0
+
+    rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    first = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx_i in range(cr.start.x, cr.end.x + 1):
+                for cy_i in range(cr.start.y, cr.end.y + 1):
+                    rt_r[cx_i][cy_i] = r_addrs + [first, per, p_tiles, kt_total, acc_flag, ev_flag]
+                    rt_c[cx_i][cy_i] = [per, p_tiles, acc_flag, ev_flag]
+                    rt_w[cx_i][cy_i] = w_addrs + [first, per, ev_flag]
+                    first += per
+
+    ct_r: list[int] = []
+    for ten in all_r:
+        ct_r += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+    ct_w: list[int] = []
+    for ten in out_accs:
+        ct_w += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+
+    kdir = _POLISH_KERNELS_DIR / "ctf_post_odd_even"
+    prog = ttnn.ProgramDescriptor(
+        kernels=[
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "reader.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=ct_r,
+                common_runtime_args=[],
+                runtime_args=rt_r,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "compute.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=[],
+                common_runtime_args=[],
+                runtime_args=rt_c,
+                config=_make_compute_cfg(ttnn, 32),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "writer.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=ct_w,
+                common_runtime_args=[],
+                runtime_args=rt_w,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+        ],
+        semaphores=[],
+        cbs=cbs,
+    )
+    ttnn.generic_op(all_r, prog)
+
+
+def _run_ctf_post_aniso(
+    device: Any,
+    ttnn: Any,
+    or_2d: Any,
+    oi_2d: Any,
+    rr_2d: Any,
+    ri_2d: Any,
+    dxr_2d: Any,
+    dxi_2d: Any,
+    dyr_2d: Any,
+    dyi_2d: Any,
+    sg_tt: Any,
+    amask_32: Any,
+    out_accs: list[Any],
+    *,
+    accum: bool,
+) -> None:
+    """Fused FP32 anisotropic magnification accumulator into 9 running (32, K) tensors."""
+    from ..primitives import core_split
+
+    p, k_full = (int(d) for d in or_2d.shape)
+    p_tiles = p // 32
+    kt_total = k_full // 32
+
+    grid_sz = device.compute_with_storage_grid_size()
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(grid_sz, kt_total, 0)
+    cbs = (
+        [_cb_fp32(ttnn, i, grid, 2) for i in (0, 1, 2, 3, 4, 5, 6, 7, 8)]
+        + [
+            _cb_fp32(ttnn, i, grid, 2)
+            for i in (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30)
+        ] + [_cb_fp32(ttnn, i, grid, 1) for i in (9, 10, 11)
+        ]
+    )
+
+    in_t = [or_2d, oi_2d, rr_2d, ri_2d, dxr_2d, dxi_2d, dyr_2d, dyi_2d, sg_tt, amask_32]
+    all_r = in_t + out_accs
+    r_addrs = [t.buffer_address() for t in all_r]
+    w_addrs = [t.buffer_address() for t in out_accs]
+    acc_flag = 1 if accum else 0
+
+    rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    first = 0
+    for group, per in ((cg1, w1), (cg2, w2)):
+        for cr in group.ranges():
+            for cx_i in range(cr.start.x, cr.end.x + 1):
+                for cy_i in range(cr.start.y, cr.end.y + 1):
+                    rt_r[cx_i][cy_i] = r_addrs + [first, per, p_tiles, kt_total, acc_flag]
+                    rt_c[cx_i][cy_i] = [per, p_tiles, acc_flag]
+                    rt_w[cx_i][cy_i] = w_addrs + [first, per]
+                    first += per
+
+    ct_r: list[int] = []
+    for ten in all_r:
+        ct_r += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+    ct_w: list[int] = []
+    for ten in out_accs:
+        ct_w += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+
+    kdir = _POLISH_KERNELS_DIR / "ctf_post_aniso"
+    prog = ttnn.ProgramDescriptor(
+        kernels=[
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "reader.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=ct_r,
+                common_runtime_args=[],
+                runtime_args=rt_r,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "compute.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=[],
+                common_runtime_args=[],
+                runtime_args=rt_c,
+                config=_make_compute_cfg(ttnn, 31),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(kdir / "writer.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=ct_w,
+                common_runtime_args=[],
+                runtime_args=rt_w,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+        ],
+        semaphores=[],
+        cbs=cbs,
+    )
+    ttnn.generic_op(all_r, prog)
+
+
+def _get_ctf_static_tensors(
     engine: BlackholeFourierEngine,
-    aiclk_samples: list[int],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[float, float], np.ndarray, AnisoMagResult]:
-    """Single-pass device-resident Blackhole CTF refinement (zero FFT D2H/H2D roundtrip)."""
+    box: int,
+    cfg: CtfRefineConfig,
+    do_defocus: bool,
+    do_aniso: bool,
+) -> dict[str, Any]:
+    """Build or reuse cached static device tensors for CTF refinement."""
     import torch
     import ttnn
 
     device = engine.device
-    compute_cfg = engine._compute_cfg
-    obs_arr = np.asarray(obs_particles, dtype=np.float32)
-    ref_arr = np.asarray(ref_projections, dtype=np.float32)
-    n_part, box, _ = obs_arr.shape
     w_half = box // 2 + 1
     w_pad = engine.half_width_pad(box)
     k_full = box * w_pad
+    cache_key = (
+        id(device),
+        box,
+        w_pad,
+        float(cfg.pixel_size_a),
+        float(cfg.voltage_kv),
+        float(cfg.cs_mm),
+        float(cfg.amp_contrast),
+        float(cfg.min_res_a),
+        None if cfg.max_res_a is None else float(cfg.max_res_a),
+        float(cfg.defocus_range_a),
+        int(cfg.defocus_grid_steps),
+        bool(do_defocus),
+        bool(do_aniso),
+    )
+    cached = _CTF_STATIC_CACHE.get(cache_key)
+    if cached is not None:
+        cached_dev, entry = cached
+        if cached_dev is device and entry["mask_32"].is_allocated():
+            return entry
+
+    if len(_CTF_STATIC_CACHE) >= 2:
+        for k_old in list(_CTF_STATIC_CACHE.keys()):
+            _, old_e = _CTF_STATIC_CACHE.pop(k_old)
+            for ten in old_e.get("tensors", []):
+                try:
+                    if ten.is_allocated():
+                        ttnn.deallocate(ten)
+                except Exception:
+                    pass
 
     kx, ky, k2 = rfft2_freq_grid(box, cfg.pixel_size_a)
     mask = _freq_mask(k2, cfg.pixel_size_a, min_res_a=cfg.min_res_a, max_res_a=cfg.max_res_a)
@@ -1213,7 +1624,6 @@ def _refine_ctf_resident_tt(
     lam = electron_wavelength_angstrom(cfg.voltage_kv)
     cs_a = float(cfg.cs_mm) * 1.0e7
     phi0 = math.asin(float(np.clip(cfg.amp_contrast, 0.0, 1.0)))
-    k_scale = 0.5 / float(cfg.pixel_size_a)
 
     mask_pad = np.zeros((box, w_pad), dtype=np.float32)
     mask_pad[:, :w_half] = mask.astype(np.float32)
@@ -1233,7 +1643,13 @@ def _refine_ctf_resident_tt(
         buf = np.ascontiguousarray(vec.astype(np.float32).reshape(1, k_full))
         return ttnn.from_torch(torch.from_numpy(buf), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
 
+    def _up_row32(vec: np.ndarray) -> Any:
+        row = vec.astype(np.float32).reshape(1, k_full)
+        buf = np.ascontiguousarray(np.broadcast_to(row, (32, k_full)))
+        return ttnn.from_torch(torch.from_numpy(buf), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
     mask_tt = _up_row(mask_flat)
+    mask_32 = _up_row32(mask_flat)
     grid_tt = (
         _up_row((kx_f * kx_f) * mask_flat),
         _up_row((kx_f * ky_f) * mask_flat),
@@ -1241,16 +1657,9 @@ def _refine_ctf_resident_tt(
         _up_row((-0.5 * math.pi * cs_a * (lam ** 3) * (k2_f * k2_f) + phi0) * mask_flat),
         k_full,
     )
+    tensors: list[Any] = [mask_tt, mask_32, *grid_tt[:4]]
 
-    static_tensors: list[Any] = [mask_tt, *grid_tt[:4]]
-
-    do_defocus = bool(cfg.fit_defocus)
-    do_odd = bool(cfg.fit_beamtilt or cfg.fit_aberrations)
-    do_even = bool(cfg.fit_aberrations)
-    do_aniso = bool(cfg.fit_aniso_mag)
-    do_post = do_odd or do_even or do_aniso
-
-    c1_tt = s1_tt = c2_tt = s2_tt = alpha_tt = alpha2_tt = None
+    c1_tt = s1_tt = c2_tt = s2_tt = alpha_tt = alpha_32 = None
     dz_grid = np.empty(0, dtype=np.float64)
     step_max = 0.0
     if do_defocus:
@@ -1258,85 +1667,159 @@ def _refine_ctf_resident_tt(
         dz_grid = np.linspace(-float(cfg.defocus_range_a), float(cfg.defocus_range_a), g_steps, dtype=np.float64)
         step_max = float(dz_grid[1] - dz_grid[0]) * 1.5
         alpha_f = (math.pi * lam * k2_f) * mask_flat
-        c1_np = (2.0 * np.cos(alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]
-        s1_np = (2.0 * np.sin(alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]
-        c2_np = (-0.5 * np.cos(2.0 * alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]
-        s2_np = (0.5 * np.sin(2.0 * alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]
+        fast_trig = ctf_defocus_trig_tables_fast(alpha_f, mask_flat, dz_grid)
+        if fast_trig is not None:
+            c1_np, s1_np, c2_np, s2_np = fast_trig
+        else:
+            c1_np = ((2.0 * np.cos(alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]).astype(np.float32)
+            s1_np = ((2.0 * np.sin(alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]).astype(np.float32)
+            c2_np = ((-0.5 * np.cos(2.0 * alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]).astype(np.float32)
+            s2_np = ((0.5 * np.sin(2.0 * alpha_f[:, None] * dz_grid[None, :])) * mask_flat[:, None]).astype(np.float32)
 
         c1_tt = engine._upload_tile_fp32(c1_np)
         s1_tt = engine._upload_tile_fp32(s1_np)
         c2_tt = engine._upload_tile_fp32(c2_np)
         s2_tt = engine._upload_tile_fp32(s2_np)
         alpha_tt = _up_row(alpha_f)
-        alpha2_tt = _up_row(alpha_f * alpha_f)
-        static_tensors.extend([c1_tt, s1_tt, c2_tt, s2_tt, alpha_tt, alpha2_tt])
+        alpha_32 = _up_row32(alpha_f)
+        tensors.extend([c1_tt, s1_tt, c2_tt, s2_tt, alpha_tt, alpha_32])
 
-    aniso_mask_tt = dx_mat_tt = dy_mat_t_tt = None
+    aniso_mask_32 = dx_mat_tt = dy_mat_t_tt = None
     if do_aniso:
         am_pad = np.zeros((box, w_pad), dtype=np.float32)
         am_pad[:, :w_half] = aniso_mask.astype(np.float32)
-        aniso_mask_tt = _up_row(am_pad.ravel())
+        aniso_mask_32 = _up_row32(am_pad.ravel())
         dk = 1.0 / (float(box) * float(cfg.pixel_size_a))
         inv_2dk = np.float32(0.5 / dk)
-        # Central difference matrices: (R @ Dx)[y, x] = (R[y, x+1] - R[y, x-1]) * inv_2dk
         dx_mat = np.zeros((w_pad, w_pad), dtype=np.float32)
         for x in range(1, w_half - 1):
             dx_mat[x + 1, x] = inv_2dk
             dx_mat[x - 1, x] = -inv_2dk
-        # (R^T @ Dy^T)[x, y] = (R[y+1, x] - R[y-1, x]) * inv_2dk
         dy_mat_t = np.zeros((box, box), dtype=np.float32)
         for y in range(1, box - 1):
             dy_mat_t[y + 1, y] = inv_2dk
             dy_mat_t[y - 1, y] = -inv_2dk
         dx_mat_tt = ttnn.from_torch(torch.from_numpy(dx_mat), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
         dy_mat_t_tt = ttnn.from_torch(torch.from_numpy(dy_mat_t), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-        static_tensors.extend([aniso_mask_tt, dx_mat_tt, dy_mat_t_tt])
+        tensors.extend([aniso_mask_32, dx_mat_tt, dy_mat_t_tt])
+
+    entry = {
+        "kx": kx,
+        "ky": ky,
+        "mask": mask,
+        "aniso_mask": aniso_mask,
+        "lam": lam,
+        "mask_tt": mask_tt,
+        "mask_32": mask_32,
+        "grid_tt": grid_tt,
+        "c1_tt": c1_tt,
+        "s1_tt": s1_tt,
+        "c2_tt": c2_tt,
+        "s2_tt": s2_tt,
+        "alpha_tt": alpha_tt,
+        "alpha_32": alpha_32,
+        "dz_grid": dz_grid,
+        "step_max": step_max,
+        "aniso_mask_32": aniso_mask_32,
+        "dx_mat_tt": dx_mat_tt,
+        "dy_mat_t_tt": dy_mat_t_tt,
+        "tensors": tensors,
+    }
+    _CTF_STATIC_CACHE[cache_key] = (device, entry)
+    return entry
+
+
+def _refine_ctf_resident_tt(
+    obs_particles: np.ndarray,
+    ref_projections: np.ndarray,
+    du: np.ndarray,
+    dv: np.ndarray,
+    ang: np.ndarray,
+    cfg: CtfRefineConfig,
+    engine: BlackholeFourierEngine,
+    aiclk_samples: list[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[float, float], np.ndarray, AnisoMagResult]:
+    """Single-pass 2-CQ device-resident Blackhole CTF refinement with fused TT-Metal kernels."""
+    import torch
+    import ttnn
+
+    device = engine.device
+    compute_cfg = engine._compute_cfg
+    obs_arr = np.asarray(obs_particles, dtype=np.float32)
+    ref_arr = np.asarray(ref_projections, dtype=np.float32)
+    n_part, box, _ = obs_arr.shape
+    w_half = box // 2 + 1
+    w_pad = engine.half_width_pad(box)
+    k_full = box * w_pad
+    k_scale = 0.5 / float(cfg.pixel_size_a)
+
+    do_defocus = bool(cfg.fit_defocus)
+    do_odd = bool(cfg.fit_beamtilt or cfg.fit_aberrations)
+    do_even = bool(cfg.fit_aberrations)
+    do_aniso = bool(cfg.fit_aniso_mag)
+    do_post = do_odd or do_even or do_aniso
+
+    st = _get_ctf_static_tensors(engine, box, cfg, do_defocus, do_aniso)
+    kx, ky = st["kx"], st["ky"]
+    mask, aniso_mask = st["mask"], st["aniso_mask"]
+    lam = st["lam"]
+    mask_32 = st["mask_32"]
+    grid_tt = st["grid_tt"]
+    c1_tt, s1_tt, c2_tt, s2_tt = st["c1_tt"], st["s1_tt"], st["c2_tt"], st["s2_tt"]
+    alpha_tt, alpha_32 = st["alpha_tt"], st["alpha_32"]
+    dz_grid, step_max = st["dz_grid"], st["step_max"]
+    aniso_mask_32, dx_mat_tt, dy_mat_t_tt = st["aniso_mask_32"], st["dx_mat_tt"], st["dy_mat_t_tt"]
 
     du_cur = du.copy()
     dv_cur = dv.copy()
     dz_all = np.zeros(n_part, dtype=np.float64)
 
-    # Running 1D accumulators of shape (1, k_full) on device
-    acc_keys: list[str] = []
-    if do_odd or do_even:
-        acc_keys.extend(["odd_re", "odd_im"])
-    if do_even:
-        acc_keys.extend(["h00", "h01", "h11", "g1r", "g1i"])
-    if do_aniso:
-        acc_keys.extend(["axx", "axy", "ayy", "bx_r", "bx_i", "bx_ref", "by_r", "by_i", "by_ref"])
-    accs: dict[str, Any] = {k: None for k in acc_keys}
-
-    def _accum(name: str, val_tt: Any) -> None:
-        prev = accs[name]
-        if prev is None:
-            accs[name] = val_tt
-        else:
-            nxt = ttnn.add(prev, val_tt)
-            ttnn.deallocate(prev)
-            ttnn.deallocate(val_tt)
-            accs[name] = nxt
-
     chunk = 128 if box >= 256 else 256
     chunk = min(chunk, max(32, ((n_part + 31) // 32) * 32))
 
-    try:
-        for i0 in range(0, n_part, chunk):
-            i1 = min(n_part, i0 + chunk)
-            cb = i1 - i0
-            if cb == chunk:
-                obs_in = np.ascontiguousarray(obs_arr[i0:i1])
-                ref_in = np.ascontiguousarray(ref_arr[i0:i1])
-            else:
-                obs_in = np.zeros((chunk, box, box), dtype=np.float32)
-                ref_in = np.zeros((chunk, box, box), dtype=np.float32)
-                obs_in[:cb] = obs_arr[i0:i1]
-                ref_in[:cb] = ref_arr[i0:i1]
+    odd_even_accs: list[Any] = []
+    aniso_accs: list[Any] = []
+    acc_shape = ttnn.Shape([32, k_full])
+    if do_odd or do_even:
+        odd_even_accs = [
+            ttnn.allocate_tensor_on_device(acc_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+            for _ in range(7)
+        ]
+    if do_aniso:
+        aniso_accs = [
+            ttnn.allocate_tensor_on_device(acc_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+            for _ in range(9)
+        ]
 
-            obs_x = engine._upload_tile_real_input(obs_in)
+    chunk_ranges: list[tuple[int, int]] = []
+    stream_arrays: list[np.ndarray] = []
+    for i0 in range(0, n_part, chunk):
+        i1 = min(n_part, i0 + chunk)
+        cb = i1 - i0
+        chunk_ranges.append((i0, i1))
+        if cb == chunk:
+            stream_arrays.append(obs_arr[i0:i1])
+            stream_arrays.append(ref_arr[i0:i1])
+        else:
+            obs_in = np.zeros((chunk, box, box), dtype=np.float32)
+            ref_in = np.zeros((chunk, box, box), dtype=np.float32)
+            obs_in[:cb] = obs_arr[i0:i1]
+            ref_in[:cb] = ref_arr[i0:i1]
+            stream_arrays.append(obs_in)
+            stream_arrays.append(ref_in)
+
+    use_bf16_wire = bool(engine.precision != "fp32" and (chunk * box * box) >= 262144)
+    uploader = AsyncBF16Uploader(device, ttnn, torch, (chunk, box, box), use_bf16=use_bf16_wire)
+    stream_it = uploader.stream_tilized_fp32(stream_arrays)
+
+    try:
+        for chunk_idx, (i0, i1) in enumerate(chunk_ranges):
+            cb = i1 - i0
+            obs_x = next(stream_it)
             or_3d, oi_3d = engine._rfft2_batched_device(obs_x, chunk, box)
             ttnn.deallocate(obs_x)
 
-            ref_x = engine._upload_tile_real_input(ref_in)
+            ref_x = next(stream_it)
             rr_3d, ri_3d = engine._rfft2_batched_device(ref_x, chunk, box)
             ttnn.deallocate(ref_x)
 
@@ -1344,15 +1827,6 @@ def _refine_ctf_resident_tt(
             oi_2d = ttnn.reshape(oi_3d, (chunk, k_full))
             rr_2d = ttnn.reshape(rr_3d, (chunk, k_full))
             ri_2d = ttnn.reshape(ri_3d, (chunk, k_full))
-
-            # a_tt = Re(obs * conj(ref)) * mask, b_tt = |ref|^2 * mask (reused across defocus/odd/even)
-            a_raw = ttnn.add(ttnn.multiply(or_2d, rr_2d), ttnn.multiply(oi_2d, ri_2d))
-            a_tt = ttnn.multiply(a_raw, mask_tt)
-            ttnn.deallocate(a_raw)
-
-            b_raw = ttnn.add(ttnn.multiply(rr_2d, rr_2d), ttnn.multiply(ri_2d, ri_2d))
-            b_tt = ttnn.multiply(b_raw, mask_tt)
-            ttnn.deallocate(b_raw)
 
             du_c = np.zeros(chunk, dtype=np.float64)
             dv_c = np.zeros(chunk, dtype=np.float64)
@@ -1369,20 +1843,11 @@ def _refine_ctf_resident_tt(
             sg_tt = s0_tt
             cg_tt = c0_tt
 
-            if do_defocus:
-                m1 = ttnn.multiply(a_tt, s0_tt)
-                m2 = ttnn.multiply(a_tt, c0_tt)
-                c0_sq = ttnn.multiply(c0_tt, c0_tt)
-                s0_sq = ttnn.multiply(s0_tt, s0_tt)
-                cos2 = ttnn.subtract(c0_sq, s0_sq)
-                ttnn.deallocate(c0_sq)
-                ttnn.deallocate(s0_sq)
-                sin2 = ttnn.multiply(ttnn.multiply(s0_tt, c0_tt), 2.0)
-                m3 = ttnn.multiply(b_tt, cos2)
-                m4 = ttnn.multiply(b_tt, sin2)
-                ttnn.deallocate(cos2)
-                ttnn.deallocate(sin2)
+            a_tt, b_tt, m1, m2, m3, m4 = _run_ctf_defocus_prep(
+                device, ttnn, or_2d, oi_2d, rr_2d, ri_2d, s0_tt, c0_tt, mask_32
+            )
 
+            if do_defocus:
                 e1 = ttnn.matmul(m1, c1_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg)
                 e2 = ttnn.matmul(m2, s1_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg)
                 e3 = ttnn.matmul(m3, c2_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg)
@@ -1412,48 +1877,24 @@ def _refine_ctf_resident_tt(
                 best_idx = np.argmin(cost, axis=1)
                 dz = dz_grid[best_idx].copy()
 
-                dz_buf = np.zeros((chunk, 1), dtype=np.float32)
+                dz_buf32 = np.zeros((chunk, 32), dtype=np.float32)
                 for _ in range(3):
-                    dz_buf[:cb, 0] = dz.astype(np.float32)
-                    dz_tt = ttnn.from_torch(torch.from_numpy(dz_buf), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-                    dphi = ttnn.multiply(dz_tt, alpha_tt)
-                    ttnn.deallocate(dz_tt)
-                    sd = ttnn.sin(dphi)
-                    cd = ttnn.cos(dphi)
-                    ttnn.deallocate(dphi)
+                    dz_buf32[:cb, :] = dz.astype(np.float32)[:, None]
+                    dz_32_tt = ttnn.from_torch(
+                        torch.from_numpy(dz_buf32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+                    )
+                    g1_part, g2_part = _run_ctf_defocus_newton(
+                        device, ttnn, a_tt, b_tt, s0_tt, c0_tt, alpha_32, dz_32_tt
+                    )
+                    ttnn.deallocate(dz_32_tt)
 
-                    sa = ttnn.add(ttnn.multiply(s0_tt, cd), ttnn.multiply(c0_tt, sd))
-                    ca = ttnn.subtract(ttnn.multiply(c0_tt, cd), ttnn.multiply(s0_tt, sd))
-                    ttnn.deallocate(sd)
-                    ttnn.deallocate(cd)
+                    g1_np = ttnn.to_torch(g1_part).to(torch.float32).numpy()[:cb].astype(np.float64)
+                    g2_np = ttnn.to_torch(g2_part).to(torch.float32).numpy()[:cb].astype(np.float64)
+                    ttnn.deallocate(g1_part)
+                    ttnn.deallocate(g2_part)
 
-                    a_ca = ttnn.multiply(a_tt, ca)
-                    b_saca = ttnn.multiply(b_tt, ttnn.multiply(sa, ca))
-                    g1_k = ttnn.multiply(alpha_tt, ttnn.add(a_ca, b_saca))
-                    ttnn.deallocate(a_ca)
-                    ttnn.deallocate(b_saca)
-                    g1_tt = ttnn.sum(g1_k, dim=1)
-                    ttnn.deallocate(g1_k)
-
-                    ca2 = ttnn.multiply(ca, ca)
-                    sa2 = ttnn.multiply(sa, sa)
-                    b_c2 = ttnn.multiply(b_tt, ttnn.subtract(ca2, sa2))
-                    ttnn.deallocate(ca2)
-                    ttnn.deallocate(sa2)
-                    a_sa = ttnn.multiply(a_tt, sa)
-                    ttnn.deallocate(sa)
-                    ttnn.deallocate(ca)
-                    g2_k = ttnn.multiply(alpha2_tt, ttnn.subtract(b_c2, a_sa))
-                    ttnn.deallocate(b_c2)
-                    ttnn.deallocate(a_sa)
-                    g2_tt = ttnn.sum(g2_k, dim=1)
-                    ttnn.deallocate(g2_k)
-
-                    g1 = 2.0 * ttnn.to_torch(g1_tt).to(torch.float32).numpy().ravel()[:cb].astype(np.float64)
-                    g2 = 2.0 * ttnn.to_torch(g2_tt).to(torch.float32).numpy().ravel()[:cb].astype(np.float64)
-                    ttnn.deallocate(g1_tt)
-                    ttnn.deallocate(g2_tt)
-
+                    g1 = 2.0 * np.sum(g1_np, axis=1)
+                    g2 = 2.0 * np.sum(g2_np, axis=1)
                     step = np.where(g2 > 1e-12, -g1 / np.maximum(g2, 1e-12), 0.0)
                     dz += np.clip(step, -step_max, step_max)
 
@@ -1463,9 +1904,11 @@ def _refine_ctf_resident_tt(
                 dv_cur[i0:i1] += dz
 
                 if do_post:
-                    # Update sin/cos to exact final defocus via angle addition (zero extra trig pass)
-                    dz_buf[:cb, 0] = dz.astype(np.float32)
-                    dz_tt = ttnn.from_torch(torch.from_numpy(dz_buf), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+                    dz_buf1 = np.zeros((chunk, 1), dtype=np.float32)
+                    dz_buf1[:cb, 0] = dz.astype(np.float32)
+                    dz_tt = ttnn.from_torch(
+                        torch.from_numpy(dz_buf1), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+                    )
                     dphi = ttnn.multiply(dz_tt, alpha_tt)
                     ttnn.deallocate(dz_tt)
                     sd = ttnn.sin(dphi)
@@ -1477,33 +1920,49 @@ def _refine_ctf_resident_tt(
                     ttnn.deallocate(cd)
                     ttnn.deallocate(s0_tt)
                     ttnn.deallocate(c0_tt)
+            else:
+                ttnn.deallocate(m1)
+                ttnn.deallocate(m2)
+                ttnn.deallocate(m3)
+                ttnn.deallocate(m4)
 
             if do_post:
-                ctf_tt = ttnn.neg(sg_tt)
+                accum_flag = chunk_idx > 0
                 if do_odd or do_even:
-                    im_raw = ttnn.subtract(ttnn.multiply(oi_2d, rr_2d), ttnn.multiply(or_2d, ri_2d))
-                    im_tt = ttnn.multiply(im_raw, mask_tt)
-                    ttnn.deallocate(im_raw)
-                    _accum("odd_re", ttnn.sum(ttnn.multiply(ctf_tt, a_tt), dim=0))
-                    _accum("odd_im", ttnn.sum(ttnn.multiply(ctf_tt, im_tt), dim=0))
-                    if do_even:
-                        ncg_tt = ttnn.neg(cg_tt)
-                        _accum("h00", ttnn.sum(ttnn.multiply(b_tt, ttnn.multiply(sg_tt, sg_tt)), dim=0))
-                        _accum("h01", ttnn.sum(ttnn.multiply(b_tt, ttnn.multiply(sg_tt, cg_tt)), dim=0))
-                        _accum("h11", ttnn.sum(ttnn.multiply(b_tt, ttnn.multiply(cg_tt, cg_tt)), dim=0))
-                        _accum("g1r", ttnn.sum(ttnn.multiply(ncg_tt, a_tt), dim=0))
-                        _accum("g1i", ttnn.sum(ttnn.multiply(ncg_tt, im_tt), dim=0))
-                        ttnn.deallocate(ncg_tt)
-                    ttnn.deallocate(im_tt)
+                    _run_ctf_post_odd_even(
+                        device,
+                        ttnn,
+                        or_2d,
+                        oi_2d,
+                        rr_2d,
+                        ri_2d,
+                        a_tt,
+                        b_tt,
+                        sg_tt,
+                        cg_tt,
+                        mask_32,
+                        odd_even_accs,
+                        accum=accum_flag,
+                        do_even=do_even,
+                    )
 
                 if do_aniso:
-                    # Finite-difference reference derivatives via tile-aligned FPU matmul
                     dx_r_2d = ttnn.reshape(
-                        ttnn.matmul(ttnn.reshape(rr_3d, (chunk * box, w_pad)), dx_mat_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg),
+                        ttnn.matmul(
+                            ttnn.reshape(rr_3d, (chunk * box, w_pad)),
+                            dx_mat_tt,
+                            dtype=ttnn.float32,
+                            compute_kernel_config=compute_cfg,
+                        ),
                         (chunk, k_full),
                     )
                     dx_i_2d = ttnn.reshape(
-                        ttnn.matmul(ttnn.reshape(ri_3d, (chunk * box, w_pad)), dx_mat_tt, dtype=ttnn.float32, compute_kernel_config=compute_cfg),
+                        ttnn.matmul(
+                            ttnn.reshape(ri_3d, (chunk * box, w_pad)),
+                            dx_mat_tt,
+                            dtype=ttnn.float32,
+                            compute_kernel_config=compute_cfg,
+                        ),
                         (chunk, k_full),
                     )
                     rr_t = ttnn.reshape(ttnn.permute(rr_3d, (0, 2, 1)), (chunk * w_pad, box))
@@ -1517,46 +1976,27 @@ def _refine_ctf_resident_tt(
                     ttnn.deallocate(dy_rt)
                     ttnn.deallocate(dy_it)
 
-                    ctf_a = ttnn.multiply(ctf_tt, aniso_mask_tt)
-                    ctf2_a = ttnn.multiply(ctf_a, ctf_a)
-
-                    gxx = ttnn.add(ttnn.multiply(dx_r_2d, dx_r_2d), ttnn.multiply(dx_i_2d, dx_i_2d))
-                    gxy = ttnn.add(ttnn.multiply(dx_r_2d, dy_r_2d), ttnn.multiply(dx_i_2d, dy_i_2d))
-                    gyy = ttnn.add(ttnn.multiply(dy_r_2d, dy_r_2d), ttnn.multiply(dy_i_2d, dy_i_2d))
-                    _accum("axx", ttnn.sum(ttnn.multiply(ctf2_a, gxx), dim=0))
-                    _accum("axy", ttnn.sum(ttnn.multiply(ctf2_a, gxy), dim=0))
-                    _accum("ayy", ttnn.sum(ttnn.multiply(ctf2_a, gyy), dim=0))
-                    ttnn.deallocate(gxx)
-                    ttnn.deallocate(gxy)
-                    ttnn.deallocate(gyy)
-
-                    ox_r = ttnn.add(ttnn.multiply(or_2d, dx_r_2d), ttnn.multiply(oi_2d, dx_i_2d))
-                    ox_i = ttnn.subtract(ttnn.multiply(oi_2d, dx_r_2d), ttnn.multiply(or_2d, dx_i_2d))
-                    rx = ttnn.add(ttnn.multiply(rr_2d, dx_r_2d), ttnn.multiply(ri_2d, dx_i_2d))
-                    _accum("bx_r", ttnn.sum(ttnn.multiply(ctf_a, ox_r), dim=0))
-                    _accum("bx_i", ttnn.sum(ttnn.multiply(ctf_a, ox_i), dim=0))
-                    _accum("bx_ref", ttnn.sum(ttnn.multiply(ctf2_a, rx), dim=0))
-                    ttnn.deallocate(ox_r)
-                    ttnn.deallocate(ox_i)
-                    ttnn.deallocate(rx)
+                    _run_ctf_post_aniso(
+                        device,
+                        ttnn,
+                        or_2d,
+                        oi_2d,
+                        rr_2d,
+                        ri_2d,
+                        dx_r_2d,
+                        dx_i_2d,
+                        dy_r_2d,
+                        dy_i_2d,
+                        sg_tt,
+                        aniso_mask_32,
+                        aniso_accs,
+                        accum=accum_flag,
+                    )
                     ttnn.deallocate(dx_r_2d)
                     ttnn.deallocate(dx_i_2d)
-
-                    oy_r = ttnn.add(ttnn.multiply(or_2d, dy_r_2d), ttnn.multiply(oi_2d, dy_i_2d))
-                    oy_i = ttnn.subtract(ttnn.multiply(oi_2d, dy_r_2d), ttnn.multiply(or_2d, dy_i_2d))
-                    ry = ttnn.add(ttnn.multiply(rr_2d, dy_r_2d), ttnn.multiply(ri_2d, dy_i_2d))
-                    _accum("by_r", ttnn.sum(ttnn.multiply(ctf_a, oy_r), dim=0))
-                    _accum("by_i", ttnn.sum(ttnn.multiply(ctf_a, oy_i), dim=0))
-                    _accum("by_ref", ttnn.sum(ttnn.multiply(ctf2_a, ry), dim=0))
-                    ttnn.deallocate(oy_r)
-                    ttnn.deallocate(oy_i)
-                    ttnn.deallocate(ry)
                     ttnn.deallocate(dy_r_2d)
                     ttnn.deallocate(dy_i_2d)
-                    ttnn.deallocate(ctf_a)
-                    ttnn.deallocate(ctf2_a)
 
-                ttnn.deallocate(ctf_tt)
                 if not do_defocus:
                     clk = sample_aiclk(cfg.chip)
                     if clk is not None:
@@ -1571,10 +2011,12 @@ def _refine_ctf_resident_tt(
             ttnn.deallocate(rr_3d)
             ttnn.deallocate(ri_3d)
 
-        # Read back tiny 1D accumulators (160 KB each) and solve on host
-        def _read_masked(name: str, m2d: np.ndarray) -> np.ndarray:
-            t = accs[name]
-            arr_2d = ttnn.to_torch(t).to(torch.float32).numpy().reshape(box, w_pad)[:, :w_half]
+        stream_it.close()
+
+        def _read_acc(ten_32: Any, m2d: np.ndarray) -> np.ndarray:
+            row_tt = ttnn.sum(ten_32, dim=0)
+            arr_2d = ttnn.to_torch(row_tt).to(torch.float32).numpy().reshape(box, w_pad)[:, :w_half]
+            ttnn.deallocate(row_tt)
             return arr_2d[m2d].astype(np.float64)
 
         odd_z = np.zeros(6, dtype=np.float64)
@@ -1586,11 +2028,12 @@ def _refine_ctf_resident_tt(
         c_odd = np.ones(kx_m.size, dtype=np.float64)
         s_odd = np.zeros(kx_m.size, dtype=np.float64)
 
+        odd_re_cached = odd_im_cached = None
         if do_odd:
-            odd_re = _read_masked("odd_re", mask)
-            odd_im = _read_masked("odd_im", mask)
+            odd_re_cached = _read_acc(odd_even_accs[0], mask)
+            odd_im_cached = _read_acc(odd_even_accs[1], mask)
             odd_z, beam_tilt = _solve_odd_from_acc(
-                odd_re, odd_im, kx_m, ky_m, k_scale=k_scale, voltage_kv=cfg.voltage_kv, cs_mm=cfg.cs_mm
+                odd_re_cached, odd_im_cached, kx_m, ky_m, k_scale=k_scale, voltage_kv=cfg.voltage_kv, cs_mm=cfg.cs_mm
             )
             if do_even or do_aniso:
                 odd_phase = np.tensordot(odd_z, odd_zernike_basis(kx_m, ky_m, k_scale), axes=([0], [0]))
@@ -1598,13 +2041,13 @@ def _refine_ctf_resident_tt(
                 s_odd = np.sin(odd_phase)
 
         if do_even:
-            h00 = _read_masked("h00", mask)
-            h01 = _read_masked("h01", mask)
-            h11 = _read_masked("h11", mask)
-            g0r = _read_masked("odd_re", mask)
-            g0i = _read_masked("odd_im", mask)
-            g1r = _read_masked("g1r", mask)
-            g1i = _read_masked("g1i", mask)
+            h00 = _read_acc(odd_even_accs[2], mask)
+            h01 = _read_acc(odd_even_accs[3], mask)
+            h11 = _read_acc(odd_even_accs[4], mask)
+            g0r = odd_re_cached if odd_re_cached is not None else _read_acc(odd_even_accs[0], mask)
+            g0i = odd_im_cached if odd_im_cached is not None else _read_acc(odd_even_accs[1], mask)
+            g1r = _read_acc(odd_even_accs[5], mask)
+            g1i = _read_acc(odd_even_accs[6], mask)
             g0 = c_odd * g0r + s_odd * g0i
             g1 = c_odd * g1r + s_odd * g1i
             even_z = _solve_even_from_acc(h00, h01, h11, g0, g1, kx_m, ky_m, k_scale=k_scale)
@@ -1618,20 +2061,20 @@ def _refine_ctf_resident_tt(
             else:
                 ca = np.ones(kx_a.size, dtype=np.float64)
                 sa = np.zeros(kx_a.size, dtype=np.float64)
-            axx = _read_masked("axx", aniso_mask)
-            axy = _read_masked("axy", aniso_mask)
-            ayy = _read_masked("ayy", aniso_mask)
-            bx = ca * _read_masked("bx_r", aniso_mask) + sa * _read_masked("bx_i", aniso_mask) - _read_masked("bx_ref", aniso_mask)
-            by = ca * _read_masked("by_r", aniso_mask) + sa * _read_masked("by_i", aniso_mask) - _read_masked("by_ref", aniso_mask)
+            axx = _read_acc(aniso_accs[0], aniso_mask)
+            axy = _read_acc(aniso_accs[1], aniso_mask)
+            ayy = _read_acc(aniso_accs[2], aniso_mask)
+            bx = ca * _read_acc(aniso_accs[3], aniso_mask) + sa * _read_acc(aniso_accs[4], aniso_mask) - _read_acc(aniso_accs[5], aniso_mask)
+            by = ca * _read_acc(aniso_accs[6], aniso_mask) + sa * _read_acc(aniso_accs[7], aniso_mask) - _read_acc(aniso_accs[8], aniso_mask)
             mag_res = _solve_aniso_from_acc(axx, axy, ayy, bx, by, kx_a, ky_a)
 
         return du_cur, dv_cur, dz_all, odd_z, beam_tilt, even_z, mag_res
     finally:
-        for t in static_tensors:
+        stream_it.close()
+        for t in odd_even_accs:
             ttnn.deallocate(t)
-        for t in accs.values():
-            if t is not None:
-                ttnn.deallocate(t)
+        for t in aniso_accs:
+            ttnn.deallocate(t)
 
 
 def refine_ctf_from_arrays(
