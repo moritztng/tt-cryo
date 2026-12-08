@@ -4,7 +4,7 @@
 
 ## Why Blush matters for small particles (<100 kDa)
 
-Small drug-discovery targets (kinases, GPCRs, ion channels) suffer from low signal-to-noise ratios in single-particle cryo-EM. Standard gold-standard 3D refinement can overfit noise or stall at low resolution. Blush applies a pretrained 5-level 3D U-Net prior to half-maps between iterations, suppressing solvent noise while preserving secondary structure without requiring an NVIDIA GPU.
+Small drug-discovery targets (kinases, GPCRs, ion channels) suffer from low signal-to-noise ratios in single-particle cryo-EM. Standard gold-standard 3D refinement can overfit noise or stall at low resolution. Blush applies a pretrained 5-level 3D U-Net prior to half-maps between iterations, suppressing solvent noise while preserving secondary structure natively on Tenstorrent Blackhole.
 
 ## Usage
 
@@ -45,7 +45,7 @@ Validated on real experimental half-maps of the 88 kDa Human CAK-CT7030 kinase c
 |---|---|---|---|---|
 | Native half-maps (`182^3`, 81 blocks) | Gold-standard FSC=0.143 / wall time | 3.007 A (1.94 s A100 63 blk / 8.78 s CPU) | 3.007 A (**1.78 s**, 1.08 s model) | PCC 0.999933 / 0.999942, FSC mean 0.9997, 0 NaNs |
 | Low-SNR stress (1.5x noise) | Raw FSC=0.5: 8.33 A -> denoised FSC=0.5 | 3.007 A | 3.007 A | PCC 0.999859 / 0.999850, FSC mean 0.9999, 0 NaNs |
-| RELION-5 `external_reconstruct.star` hook | `mode=refine`, 81 blocks | 2.33 s (A100 63 blk stock) | **1.75 s** @ 1350 MHz | Verified end-to-end (zero NVIDIA GPU) |
+| RELION-5 `external_reconstruct.star` hook | `mode=refine`, 81 blocks | 2.33 s (A100 63 blk stock) | **1.75 s** @ 1350 MHz | Verified end-to-end on Blackhole |
 
 Source data: `benchmarks/empiar_11807/results_blackhole.json`, `benchmarks/a100/results_a100.json`, and `benchmarks/empiar_11807/validate_cak.py`.
 

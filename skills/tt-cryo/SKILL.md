@@ -1,11 +1,11 @@
 ---
 name: tt-cryo
-description: Install, discover, verify, build, and run zero-NVIDIA cryo-EM workflows on Tenstorrent Blackhole hardware (or CPU-only with RELION speed patches) using the `tt-cryo` CLI. Use when setting up cryo-EM on Tenstorrent, inspecting CLI schema, diagnosing host/device readiness, building patched RELION 5, streaming live microscope data, or launching MotionCor3, denoising, picking, 2D/3D classification, ClassRanker, Blush regularization, 3D auto-refinement, CTF refinement, or Bayesian polishing jobs.
+description: Install, discover, verify, build, and run commercial-safe cryo-EM workflows on Tenstorrent Blackhole hardware (or CPU-only with RELION speed patches) using the `tt-cryo` CLI. Use when setting up cryo-EM on Tenstorrent, inspecting CLI schema, diagnosing host/device readiness, building patched RELION 5, streaming live microscope data, or launching MotionCor3, denoising, picking, 2D/3D classification, ClassRanker, Blush regularization, 3D auto-refinement, CTF refinement, or Bayesian polishing jobs.
 ---
 
 # tt-cryo
 
-Run zero-NVIDIA single-particle cryo-EM workflows on Tenstorrent Blackhole hardware (32-chip Galaxy or 1 to 4 card QuietBox 2) and apply standalone RELION 5 CPU speed patches through the `tt-cryo` CLI.
+Run end-to-end single-particle cryo-EM workflows on Tenstorrent Blackhole hardware (32-chip Galaxy or 1 to 4 card QuietBox 2) and apply standalone RELION 5 CPU speed patches through the `tt-cryo` CLI.
 
 Every `tt-cryo` subcommand supports `--json` for a uniform structured envelope (`ok`, `schema_version`, `command`, `subcommand`, `exit_code`, `data`, `qc_verdict`, `next_actions`, `warnings`, `error`, `remediation`) and `--dry-run` for previewing commands before touching disk or launching jobs. Even argument validation failures, uncaught exceptions, and Blackhole UMD/tt-metal C++ logs are isolated so stdout always stays valid JSON when `--json` is passed.
 

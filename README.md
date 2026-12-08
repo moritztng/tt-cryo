@@ -7,13 +7,13 @@
    ╚═╝      ╚═╝            ╚═════╝╚═╝  ╚═╝   ╚═╝    ╚═════╝
 ```
 
-Zero-NVIDIA, commercial-safe cryo-EM single-particle analysis on Tenstorrent Blackhole. Run motion
+Fast, commercial-safe cryo-EM single-particle analysis on Tenstorrent Blackhole. Run motion
 correction, denoising, particle picking, 2D/3D classification, ab-initio modeling, Blush 3D
 regularization, gold-standard 3D auto-refinement, CTF refinement, Bayesian polishing, and
-microscope-side live QC through one RELION STAR-native CLI.
+microscope-side live QC on QuietBox 2 and Galaxy through one RELION STAR-native CLI.
 
-- **2.08x faster, 3.31x per dollar vs 8x NVIDIA A100** on full EMPIAR-10028 80S ribosome `Refine3D` (22m 18s on 1x Blackhole Galaxy vs 46m 23s on 8x A100, 3.24 Å masked).
-- **4.70x to 27.57x per dollar vs 1x NVIDIA H100 SXM5** across every stage (beats H100 raw on MotionCor3 `1.74x-2.19x` MRC and `1.48x-2.43x` real `.eer`, all 6 RELION `Class2D`/`Class3D`/`InitialModel`/`Refine3D` jobs `1.10x-1.65x`, all 4 Blush sizes & hook `1.32x-2.21x`, Topaz-Denoise `1.42x`, and ClassRanker `B=64`/`B=256` `1.77x`/`1.37x`), plus **1.38x to 3.89x faster raw vs 1x A100** across every RELION and neural stage (classification, InitialModel, Refine3D, all four Blush sizes, Topaz-Denoise, Topaz `s=4`/`s=8`, and ClassRanker).
+- **Full 80S ribosome 3D refinement in 22m 18s** on one 32-chip Tenstorrent Blackhole Galaxy (EMPIAR-10028, 105k particles, 3.24 Å masked): **2.08x faster** and **3.31x per dollar** than an 8x NVIDIA A100 server.
+- **Single-chip Blackhole throughput across every stage** on a $15k QuietBox 2 ($3,750/chip): **4.70x to 27.57x per dollar vs 1x NVIDIA H100 SXM5**, beating H100 raw on MotionCor3 (`1.74x-2.19x` MRC and `1.48x-2.43x` real `.eer`), all 6 RELION `Class2D`/`Class3D`/`InitialModel`/`Refine3D` jobs (`1.10x-1.65x`), all 4 Blush sizes & hook (`1.32x-2.21x`), Topaz-Denoise (`1.42x`), and ClassRanker `B=64`/`B=256` (`1.77x`/`1.37x`), plus **1.38x to 3.89x faster raw vs 1x A100** across every RELION and neural stage.
 - **Commercial-safe defaults** with standard RELION STAR, MRC2014, native Falcon 4 `.eer`, and TIFF support (no academic-only tools such as crYOLO or MotionCor2).
 
 ## Quick start

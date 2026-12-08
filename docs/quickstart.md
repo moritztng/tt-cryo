@@ -1,6 +1,6 @@
 # Quickstart
 
-Set up a zero-NVIDIA cryo-EM workstation (QuietBox 2, 4x Blackhole) or 32-chip Blackhole Galaxy with `tt-cryo`.
+Set up a Tenstorrent Blackhole cryo-EM workstation (QuietBox 2, 4x Blackhole) or 32-chip Blackhole Galaxy with `tt-cryo`.
 
 ## 1. Install `tt-cryo`
 
@@ -135,7 +135,7 @@ Preview, execute, or resume a multi-stage workflow with `tt-cryo run`, or inspec
 # Discover all commands, flags, exit codes, and I/O contracts (host-only, no card opened)
 tt-cryo schema --json
 
-# Dry-run the full zero-NVIDIA SPA pipeline
+# Dry-run the full Blackhole SPA pipeline
 tt-cryo run --i movies.star --o spa_run/ --preset workstation --blush --dry-run
 
 # Run or safely resume a subset of stages (skips stages with verified atomic receipts)

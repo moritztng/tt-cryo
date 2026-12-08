@@ -13,7 +13,7 @@ Validates:
      protein): proves gold-standard half1-vs-half2 FSC improvement and exact
      Blackhole-vs-PyTorch parity.
   3. Drop-in RELION-5 external regularization hook (`external_reconstruct.star`)
-     with zero NVIDIA GPU.
+     running natively on Tenstorrent Blackhole.
 """
 
 from __future__ import annotations
