@@ -25,7 +25,7 @@ void kernel_main() {
     const uint32_t lut_l1 = get_write_ptr(cb_lut);
     const uint32_t u8_l1 = get_write_ptr(cb_u8);
 
-    noc_async_read(s_in.get_noc_addr(lut_page, 0), lut_l1, 512);
+    noc_async_read(s_in.get_noc_addr(lut_page + ((byte_start >> 12) & 7u), 0), lut_l1, 512);
 
     uint32_t cur = byte_start;
     uint32_t rem = n_bytes;
