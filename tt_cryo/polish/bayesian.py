@@ -23,7 +23,7 @@ from scipy.optimize import Bounds, minimize
 
 from ..io.mrc import read_mrc, write_mrc
 from ..io.star import StarBlock, read_star, write_star
-from ..primitives.device import open_device
+from ._common import open_device_2cq as open_device
 from contextlib import nullcontext
 
 from ._common import (
@@ -35,7 +35,7 @@ from ._common import (
     quadratic_subpixel_peak_batch,
     rfft2_freq_grid,
 )
-from ._fast_host import gp_bilinear_and_temporal_fast, normalize_and_peak_patches_fast
+from ._fast_host import gp_bilinear_and_temporal_fast, gp_vel_grad_fast, normalize_and_peak_patches_fast
 
 
 def _single_thread_blas():
@@ -312,13 +312,15 @@ def estimate_trajectories_gp(
             out = gp_bilinear_and_temporal_fast(normed_c, xy, lam_acc, grad_buf, mg_vel_x, mg_vel_y)
             assert out is not None
             data_loss, acc_loss = out
-            k_mv_x = k_inv @ mg_vel_x
-            k_mv_y = k_inv @ mg_vel_y
-            vel_loss = 0.5 * lam_vel * (
-                float(np.sum(xy[:, :, 0] * k_mv_x)) + float(np.sum(xy[:, :, 1] * k_mv_y))
-            )
-            grad_buf[:, :, 0] += lam_vel * k_mv_x
-            grad_buf[:, :, 1] += lam_vel * k_mv_y
+            vel_loss = gp_vel_grad_fast(k_inv, mg_vel_x, mg_vel_y, xy, lam_vel, grad_buf)
+            if vel_loss is None:
+                k_mv_x = k_inv @ mg_vel_x
+                k_mv_y = k_inv @ mg_vel_y
+                vel_loss = 0.5 * lam_vel * (
+                    float(np.sum(xy[:, :, 0] * k_mv_x)) + float(np.sum(xy[:, :, 1] * k_mv_y))
+                )
+                grad_buf[:, :, 0] += lam_vel * k_mv_x
+                grad_buf[:, :, 1] += lam_vel * k_mv_y
             return data_loss + vel_loss + acc_loss, grad_buf.ravel().copy()
 
         xf = np.clip(xy[:, :, 0].ravel() + cx, 1.0, float(w - 2) - 1e-6)
@@ -521,7 +523,7 @@ def polish_particles_from_arrays(
 
         # 1. Batched per-particle, per-frame 2D Fourier cross-correlation on Blackhole
         t_xc0 = time.perf_counter()
-        resident_chunks: list[tuple[int, int, Any, Any]] = []
+        resident_chunks: list[tuple[Any, ...]] = []
         ref_rfft_cached: np.ndarray | None = None
         if engine.device is not None:
             cc_patches, resident_chunks, ref_rfft_cached = engine.polish_xcorr_resident_tt(
@@ -579,7 +581,7 @@ def polish_particles_from_arrays(
                 if engine.device is not None and padded_fft_box(h) == h:
                     flat_frames = np.ascontiguousarray(frames.reshape(n_part * n_frames, h, w))
                     frames_fft = engine.batched_rfft2(flat_frames).reshape(n_part, n_frames, h, h // 2 + 1)
-                    ref_fft = ref_rfft_cached if ref_rfft_cached is not None else engine.batched_rfft2(np.ascontiguousarray(refs, dtype=np.float32))
+                    ref_fft = engine.batched_rfft2(np.ascontiguousarray(refs, dtype=np.float32))
                 else:
                     frames_fft = np.fft.rfft2(frames.astype(np.float64), axes=(-2, -1))
                     ref_fft = np.fft.rfft2(refs.astype(np.float64), axes=(-2, -1))
@@ -600,9 +602,10 @@ def polish_particles_from_arrays(
             if resident_chunks:
                 import ttnn
 
-                for _, _, fr_t, fi_t in resident_chunks:
-                    ttnn.deallocate(fr_t)
-                    ttnn.deallocate(fi_t)
+                for item in resident_chunks:
+                    for t_dev in item[2:]:
+                        if t_dev is not None:
+                            ttnn.deallocate(t_dev)
 
         elapsed_s = time.perf_counter() - t_total0
         traj_norms = np.sqrt(np.sum(trajectories * trajectories, axis=-1))

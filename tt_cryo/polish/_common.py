@@ -2,16 +2,243 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
-from typing import Any
+import os
+from pathlib import Path
+from typing import Any, Iterator
 
 import numpy as np
 from scipy.ndimage import map_coordinates
 
-from ..primitives.device import aiclk as _read_aiclk
+from ..primitives.device import aiclk as _read_aiclk, guard_concat as _guard_concat, pin as _pin
 from ..primitives.fft2d_fp32 import FFT2DFP32, _dft_matrix
-from ._fast_host import f32_to_bf16_u16_fast
+from ._fast_host import f32_to_bf16_u16_fast, f32_to_bf16_u16_into
 
+_POLISH_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+_DEVICE_MULTI_CQ: dict[int, bool] = {}
+
+
+def default_num_command_queues() -> int:
+    """Return configured command queue count (TT_CRYO_NUM_CQS, default 2; 1 forces 1-CQ fallback)."""
+    raw = os.environ.get("TT_CRYO_NUM_CQS", "2").strip()
+    try:
+        v = int(raw)
+        return 1 if v <= 1 else 2
+    except ValueError:
+        return 2
+
+
+def open_device_2cq(chip: int = 0, *, num_command_queues: int | None = None) -> Any:
+    """Open a single Blackhole chip with 2 command queues by default (automatic 1-CQ fallback)."""
+    _pin(chip)
+    import ttnn
+
+    _guard_concat(ttnn)
+    n_cqs = default_num_command_queues() if num_command_queues is None else int(num_command_queues)
+    if n_cqs >= 2:
+        try:
+            dev = ttnn.open_device(device_id=0, num_command_queues=2)
+            _DEVICE_MULTI_CQ[id(dev)] = True
+            return dev
+        except Exception:
+            pass
+    dev = ttnn.open_device(device_id=0)
+    _DEVICE_MULTI_CQ[id(dev)] = False
+    return dev
+
+
+def has_multi_cq(device: Any) -> bool:
+    """Return True if ``device`` has >= 2 hardware command queues and TT_CRYO_NUM_CQS != 1."""
+    if device is None or default_num_command_queues() <= 1:
+        return False
+    key = id(device)
+    cached = _DEVICE_MULTI_CQ.get(key)
+    if cached is not None:
+        return cached
+    fn = getattr(device, "num_hw_cqs", None)
+    if callable(fn):
+        try:
+            res = int(fn()) >= 2
+            _DEVICE_MULTI_CQ[key] = res
+            return res
+        except Exception:
+            pass
+    try:
+        import ttnn
+
+        ev = ttnn.record_event(device, 1)
+        ttnn.event_synchronize(ev)
+        res = True
+    except Exception:
+        res = False
+    _DEVICE_MULTI_CQ[key] = res
+    return res
+
+
+def clear_multi_cq_cache(device: Any | None = None) -> None:
+    if device is None:
+        _DEVICE_MULTI_CQ.clear()
+    else:
+        _DEVICE_MULTI_CQ.pop(id(device), None)
+
+
+def _cb_fp32(ttnn: Any, idx: int, grid: Any, depth: int = 2) -> Any:
+    return ttnn.CBDescriptor(
+        total_size=depth * 4096,
+        core_ranges=grid,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.float32, page_size=4096)],
+    )
+
+
+def _make_compute_cfg(ttnn: Any, max_cb: int = 24) -> Any:
+    c_cfg = ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4)
+    c_modes = [ttnn.UnpackToDestMode.Default] * 64
+    for ci in range(max_cb):
+        c_modes[ci] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    c_cfg.unpack_to_dest_mode = c_modes
+    return c_cfg
+
+
+_HOST_U16_POOL: dict[tuple[int, ...], list[np.ndarray]] = {}
+
+
+_MALLOPT_DONE = False
+
+
+def _enable_fast_host_malloc() -> None:
+    """Raise glibc mmap threshold so repeated 16-64 MB host tensor copies reuse heap instead of mmap page faults."""
+    global _MALLOPT_DONE
+    if _MALLOPT_DONE:
+        return
+    _MALLOPT_DONE = True
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(-3, 128 * 1024 * 1024)  # M_MMAP_THRESHOLD = 128 MB
+        libc.mallopt(-1, -1)                 # M_TRIM_THRESHOLD = disabled
+    except Exception:
+        pass
+
+
+def _get_u16_slots(shape: tuple[int, ...]) -> list[np.ndarray]:
+    slots = _HOST_U16_POOL.get(shape)
+    if slots is None:
+        slots = [np.empty(shape, dtype=np.uint16), np.empty(shape, dtype=np.uint16)]
+        _HOST_U16_POOL[shape] = slots
+    return slots
+
+
+class AsyncBF16Uploader:
+    """2-CQ ping-pong BF16 H2D streamer with background host f32->bf16 + from_torch prefetch.
+
+    Overlaps CPU float32->bfloat16 conversion and CQ1 PCIe DMA with CQ0 compute.
+    Automatically falls back to synchronous 1-CQ when ``not has_multi_cq(device)``.
+    """
+
+    def __init__(self, device: Any, ttnn: Any, torch: Any, shape: tuple[int, ...], *, use_bf16: bool = True) -> None:
+        self.device = device
+        self.ttnn = ttnn
+        self.torch = torch
+        self.shape = tuple(int(d) for d in shape)
+        self.use_bf16 = bool(use_bf16)
+        self.multi_cq = has_multi_cq(device)
+        _enable_fast_host_malloc()
+
+    def _prep_host(self, arr_f32: np.ndarray, slot_u16: np.ndarray | None) -> Any:
+        ttnn, torch = self.ttnn, self.torch
+        a = np.ascontiguousarray(arr_f32, dtype=np.float32)
+        if self.use_bf16:
+            if slot_u16 is not None and f32_to_bf16_u16_into(a, slot_u16):
+                t_bf = torch.from_numpy(slot_u16).view(torch.bfloat16)
+            else:
+                u16 = f32_to_bf16_u16_fast(a)
+                t_bf = torch.from_numpy(u16).view(torch.bfloat16) if u16 is not None else torch.from_numpy(a).to(torch.bfloat16).contiguous()
+            return ttnn.Tensor(t_bf)
+        return ttnn.Tensor(torch.from_numpy(a))
+
+    def stream_tilized_fp32(self, chunk_arrays: list[np.ndarray]) -> Iterator[Any]:
+        """Yield device FP32 TILE_LAYOUT tensors of ``self.shape`` for each array in ``chunk_arrays``."""
+        if not chunk_arrays:
+            return
+        ttnn = self.ttnn
+        dtype = ttnn.bfloat16 if self.use_bf16 else ttnn.float32
+        n_chunks = len(chunk_arrays)
+
+        if (not self.multi_cq) or n_chunks == 1:
+            u16_buf = _get_u16_slots(self.shape)[0] if self.use_bf16 else None
+            dev_buf = ttnn.allocate_tensor_on_device(
+                ttnn.Shape(list(self.shape)), dtype, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            try:
+                for arr in chunk_arrays:
+                    h_tt = self._prep_host(arr, u16_buf)
+                    ttnn.copy_host_to_device_tensor(h_tt, dev_buf)
+                    x_tl = ttnn.tilize(dev_buf)
+                    if self.use_bf16:
+                        x_f32 = ttnn.typecast(x_tl, ttnn.float32)
+                        ttnn.deallocate(x_tl)
+                        yield x_f32
+                    else:
+                        yield x_tl
+            finally:
+                ttnn.synchronize_device(self.device)
+                ttnn.deallocate(dev_buf)
+            return
+
+        # 2-CQ ping-pong: yield x_f32 BEFORE awaiting next host prep so CQ0 compute runs concurrently!
+        u16_slots = _get_u16_slots(self.shape) if self.use_bf16 else [None, None]
+        dev_bufs = [
+            ttnn.allocate_tensor_on_device(
+                ttnn.Shape(list(self.shape)), dtype, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            ),
+            ttnn.allocate_tensor_on_device(
+                ttnn.Shape(list(self.shape)), dtype, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            ),
+        ]
+        ev_h2d: list[Any] = [None, None]
+        ev_tilize: list[Any] = [None, None]
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            # Kick off chunk 0 H2D on CQ1 and prefetch chunk 1 host prep in background
+            h0 = self._prep_host(chunk_arrays[0], u16_slots[0])
+            fut_next = pool.submit(self._prep_host, chunk_arrays[1], u16_slots[1]) if n_chunks > 1 else None
+            ttnn.copy_host_to_device_tensor(h0, dev_bufs[0], cq_id=1)
+            ev_h2d[0] = ttnn.record_event(self.device, 1)
+
+            for idx in range(n_chunks):
+                cur = idx & 1
+                nxt = 1 - cur
+                ttnn.wait_for_event(0, ev_h2d[cur])
+                x_tl = ttnn.tilize(dev_bufs[cur])
+                ev_tilize[cur] = ttnn.record_event(self.device, 0)
+                if self.use_bf16:
+                    x_f32 = ttnn.typecast(x_tl, ttnn.float32)
+                    ttnn.deallocate(x_tl)
+                else:
+                    x_f32 = x_tl
+
+                # Yield immediately so caller enqueues heavy CQ0 compute (rfft2 + cmul + ifft)
+                # while background thread finishes chunk idx+1 host prep!
+                yield x_f32
+
+                # Now kick off chunk idx+1 H2D on CQ1 (device-side wait on ev_tilize[nxt], zero host sync)
+                if idx + 1 < n_chunks:
+                    assert fut_next is not None
+                    h_nxt = fut_next.result()
+                    if ev_tilize[nxt] is not None:
+                        ttnn.wait_for_event(1, ev_tilize[nxt])
+                    ttnn.copy_host_to_device_tensor(h_nxt, dev_bufs[nxt], cq_id=1)
+                    ev_h2d[nxt] = ttnn.record_event(self.device, 1)
+                    if idx + 2 < n_chunks:
+                        fut_next = pool.submit(self._prep_host, chunk_arrays[idx + 2], u16_slots[cur])
+                    else:
+                        fut_next = None
+        finally:
+            pool.shutdown(wait=True)
+            ttnn.synchronize_device(self.device)
+            for b in dev_bufs:
+                ttnn.deallocate(b)
 
 def sample_aiclk(chip: int) -> int | None:
     """Read Blackhole AI clock in MHz, returning None if sysfs is unavailable."""
@@ -356,7 +583,10 @@ class BlackholeFourierEngine:
         self._dft_cache: dict[tuple[int, bool], tuple[Any, Any, Any]] = {}
         self._rfft_row_cache: dict[int, tuple[Any, int]] = {}
         self._ifft_patch_cache: dict[tuple[int, int], tuple[Any, Any, Any]] = {}
+        self._ifft_patch_t_cache: dict[tuple[int, int], tuple[Any, Any, Any]] = {}
         self._irfft_half_cache: dict[int, tuple[Any, Any, Any]] = {}
+        self._irfft_half_t_cache: dict[int, tuple[Any, Any, Any]] = {}
+        self._multi_cq: bool = has_multi_cq(device)
         self.aiclk_samples_mhz: list[int] = []
 
         if device is not None:
@@ -430,6 +660,28 @@ class BlackholeFourierEngine:
             ttnn.deallocate(u)
             return out
         return ttnn.to_torch(tt_tensor).to(torch.float32).numpy()
+
+    def _download_fast_f32(self, tt_tensor: Any) -> np.ndarray:
+        """Read device FP32 TILE_LAYOUT tensor to host float32, halving PCIe via BF16 wire in fast mode."""
+        ttnn, torch = self._ttnn, self._torch
+        shape = tuple(int(d) for d in tt_tensor.shape)
+        numel = 1
+        for d in shape:
+            numel *= d
+        if (
+            self.precision != "fp32"
+            and len(shape) >= 2
+            and numel >= 262144
+            and (shape[-2] % 32 == 0)
+            and (shape[-1] % 32 == 0)
+        ):
+            bf = ttnn.typecast(tt_tensor, ttnn.bfloat16)
+            u = ttnn.untilize(bf)
+            ttnn.deallocate(bf)
+            out = ttnn.to_torch(u).to(torch.float32).numpy()
+            ttnn.deallocate(u)
+            return out
+        return self._download_fp32(tt_tensor)
 
     @staticmethod
     def half_width_pad(n: int) -> int:
@@ -697,6 +949,409 @@ class BlackholeFourierEngine:
         ttnn.deallocate(out_t)
         return out
 
+    def _get_ifft_patch_t_1d(self, n: int, slice_size: int) -> tuple[Any, Any, Any]:
+        """Cached cropped inverse DFT matrices for transposed half-spectrum ``(B, W_pad, N) -> (B, S, S)``."""
+        key = (n, slice_size)
+        cached = self._ifft_patch_t_cache.get(key)
+        if cached is not None:
+            return cached
+        w_half = n // 2 + 1
+        w_pad = self.half_width_pad(n)
+        s_half = slice_size // 2
+        shifts = (np.arange(-s_half, s_half, dtype=np.float64) % n)[None, :]
+        v_idx = np.arange(w_half, dtype=np.float64)[:, None]
+        u_idx = np.arange(n, dtype=np.float64)[:, None]
+        inv_n = 1.0 / float(n)
+
+        ang_uy = (2.0 * math.pi * inv_n) * (u_idx @ shifts)
+        w_uy_r = (inv_n * np.cos(ang_uy)).astype(np.float32)
+        w_uy_i = (inv_n * np.sin(ang_uy)).astype(np.float32)
+
+        ang_vx = (2.0 * math.pi * inv_n) * (v_idx @ shifts)
+        w_vx_r = np.zeros((w_pad, slice_size), dtype=np.float32)
+        w_vx_i = np.zeros((w_pad, slice_size), dtype=np.float32)
+        w_vx_r[:w_half, :] = (inv_n * np.cos(ang_vx)).astype(np.float32)
+        w_vx_i[:w_half, :] = (inv_n * np.sin(ang_vx)).astype(np.float32)
+
+        ttnn, torch = self._ttnn, self._torch
+        w_uy_ri_tt = ttnn.from_torch(
+            torch.from_numpy(np.ascontiguousarray(np.concatenate([w_uy_r, w_uy_i], axis=1))),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        w_vx_r_tt = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(w_vx_r)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        w_vx_i_tt = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(w_vx_i)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        self._ifft_patch_t_cache[key] = (w_uy_ri_tt, w_vx_r_tt, w_vx_i_tt)
+        return w_uy_ri_tt, w_vx_r_tt, w_vx_i_tt
+
+    def _get_irfft_half_t_1d(self, n: int) -> tuple[Any, Any, Any]:
+        """Cached inverse DFT matrices for transposed half-spectrum ``(B, W_pad, N) -> (B, N, N)``."""
+        cached = self._irfft_half_t_cache.get(n)
+        if cached is not None:
+            return cached
+        w_half = n // 2 + 1
+        w_pad = self.half_width_pad(n)
+        x_idx = np.arange(n, dtype=np.float64)[None, :]
+        v_idx = np.arange(w_half, dtype=np.float64)[:, None]
+        u_idx = np.arange(n, dtype=np.float64)[:, None]
+        inv_n = 1.0 / float(n)
+
+        mult = np.full((w_half, 1), 2.0, dtype=np.float64)
+        mult[0, 0] = 1.0
+        if n % 2 == 0:
+            mult[w_half - 1, 0] = 1.0
+
+        ang_uy = (2.0 * math.pi * inv_n) * (u_idx @ x_idx)
+        w_uy_r = (inv_n * np.cos(ang_uy)).astype(np.float32)
+        w_uy_i = (inv_n * np.sin(ang_uy)).astype(np.float32)
+
+        ang_vx = (2.0 * math.pi * inv_n) * (v_idx @ x_idx)
+        w_vx_r = np.zeros((w_pad, n), dtype=np.float32)
+        w_vx_i = np.zeros((w_pad, n), dtype=np.float32)
+        w_vx_r[:w_half, :] = (inv_n * mult * np.cos(ang_vx)).astype(np.float32)
+        w_vx_i[:w_half, :] = (inv_n * mult * np.sin(ang_vx)).astype(np.float32)
+
+        ttnn, torch = self._ttnn, self._torch
+        w_uy_ri_tt = ttnn.from_torch(
+            torch.from_numpy(np.ascontiguousarray(np.concatenate([w_uy_r, w_uy_i], axis=1))),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+        )
+        w_vx_r_tt = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(w_vx_r)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        w_vx_i_tt = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(w_vx_i)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        self._irfft_half_t_cache[n] = (w_uy_ri_tt, w_vx_r_tt, w_vx_i_tt)
+        return w_uy_ri_tt, w_vx_r_tt, w_vx_i_tt
+
+    def _rfft2_batched_transposed_device(self, xr: Any, b: int, n: int) -> tuple[Any, Any]:
+        """Batched half-spectrum 2D rfft ``(B, N, N)`` -> transposed ``(B, W_pad, N)`` (zero final permute)."""
+        ttnn = self._ttnn
+        fri_h, w_pad = self._get_rfft_row_1d(n)
+        xr_2d = ttnn.reshape(xr, (b * n, n))
+        out0 = ttnn.matmul(xr_2d, fri_h, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        r0_2d = ttnn.slice(out0, [0, 0], [b * n, w_pad])
+        i0_2d = ttnn.slice(out0, [0, w_pad], [b * n, 2 * w_pad])
+        ttnn.deallocate(out0)
+
+        r0_3d = ttnn.reshape(r0_2d, (b, n, w_pad))
+        i0_3d = ttnn.reshape(i0_2d, (b, n, w_pad))
+        r0t = ttnn.reshape(ttnn.permute(r0_3d, (0, 2, 1)), (b * w_pad, n))
+        i0t = ttnn.reshape(ttnn.permute(i0_3d, (0, 2, 1)), (b * w_pad, n))
+        ttnn.deallocate(r0_3d)
+        ttnn.deallocate(i0_3d)
+
+        r1t, i1t = self._fft1d_direct_tt(r0t, i0t, b * w_pad, n, inverse=False)
+        ttnn.deallocate(r0t)
+        ttnn.deallocate(i0t)
+
+        return ttnn.reshape(r1t, (b, w_pad, n)), ttnn.reshape(i1t, (b, w_pad, n))
+
+    def _ifft2_half_transposed_to_patch_device(
+        self,
+        pr_t: Any,
+        pi_t: Any,
+        b: int,
+        n: int,
+        slice_size: int,
+    ) -> Any:
+        """Exact centered ``(B, slice_size, slice_size)`` real IFFT2 from transposed ``(B, W_pad, N)`` (zero final permute)."""
+        ttnn = self._ttnn
+        w_pad = self.half_width_pad(n)
+        w_uy_ri, w_vx_r, w_vx_i = self._get_ifft_patch_t_1d(n, slice_size)
+
+        pr_2d = ttnn.reshape(pr_t, (b * w_pad, n))
+        pi_2d = ttnn.reshape(pi_t, (b * w_pad, n))
+        ar = ttnn.matmul(pr_2d, w_uy_ri, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        ai = ttnn.matmul(pi_2d, w_uy_ri, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+
+        tr = ttnn.subtract(
+            ttnn.slice(ar, [0, 0], [b * w_pad, slice_size]),
+            ttnn.slice(ai, [0, slice_size], [b * w_pad, 2 * slice_size]),
+        )
+        ti = ttnn.add(
+            ttnn.slice(ar, [0, slice_size], [b * w_pad, 2 * slice_size]),
+            ttnn.slice(ai, [0, 0], [b * w_pad, slice_size]),
+        )
+        ttnn.deallocate(ar)
+        ttnn.deallocate(ai)
+
+        # Permute (B, W_pad, S) -> (B, S, W_pad), then Row IDFT -> (B, S, S) directly in (y, x) order
+        tr_p = ttnn.reshape(ttnn.permute(ttnn.reshape(tr, (b, w_pad, slice_size)), (0, 2, 1)), (b * slice_size, w_pad))
+        ti_p = ttnn.reshape(ttnn.permute(ttnn.reshape(ti, (b, w_pad, slice_size)), (0, 2, 1)), (b * slice_size, w_pad))
+        ttnn.deallocate(tr)
+        ttnn.deallocate(ti)
+
+        m_rr = ttnn.matmul(tr_p, w_vx_r, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        m_ii = ttnn.matmul(ti_p, w_vx_i, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        ttnn.deallocate(tr_p)
+        ttnn.deallocate(ti_p)
+        cc_2d = ttnn.subtract(m_rr, m_ii)
+        ttnn.deallocate(m_rr)
+        ttnn.deallocate(m_ii)
+        return ttnn.reshape(cc_2d, (b, slice_size, slice_size))
+
+    def _irfft2_half_transposed_device(self, sr_t: Any, si_t: Any, b: int, n: int) -> Any:
+        """Exact real 2D ``irfft2`` from transposed half-spectrum ``(B, W_pad, N)`` -> ``(B, N, N)`` (zero final permute)."""
+        ttnn = self._ttnn
+        w_pad = self.half_width_pad(n)
+        w_uy_ri, w_vx_r, w_vx_i = self._get_irfft_half_t_1d(n)
+
+        sr_2d = ttnn.reshape(sr_t, (b * w_pad, n))
+        si_2d = ttnn.reshape(si_t, (b * w_pad, n))
+        ar = ttnn.matmul(sr_2d, w_uy_ri, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        ai = ttnn.matmul(si_2d, w_uy_ri, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+
+        tr = ttnn.subtract(
+            ttnn.slice(ar, [0, 0], [b * w_pad, n]),
+            ttnn.slice(ai, [0, n], [b * w_pad, 2 * n]),
+        )
+        ti = ttnn.add(
+            ttnn.slice(ar, [0, n], [b * w_pad, 2 * n]),
+            ttnn.slice(ai, [0, 0], [b * w_pad, n]),
+        )
+        ttnn.deallocate(ar)
+        ttnn.deallocate(ai)
+
+        tr_p = ttnn.reshape(ttnn.permute(ttnn.reshape(tr, (b, w_pad, n)), (0, 2, 1)), (b * n, w_pad))
+        ti_p = ttnn.reshape(ttnn.permute(ttnn.reshape(ti, (b, w_pad, n)), (0, 2, 1)), (b * n, w_pad))
+        ttnn.deallocate(tr)
+        ttnn.deallocate(ti)
+
+        m_rr = ttnn.matmul(tr_p, w_vx_r, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        m_ii = ttnn.matmul(ti_p, w_vx_i, dtype=ttnn.float32, compute_kernel_config=self._compute_cfg)
+        ttnn.deallocate(tr_p)
+        ttnn.deallocate(ti_p)
+        out_2d = ttnn.subtract(m_rr, m_ii)
+        ttnn.deallocate(m_rr)
+        ttnn.deallocate(m_ii)
+        return ttnn.reshape(out_2d, (b, n, n))
+
+    def _run_polish_cmul_bcast(self, fr: Any, fi: Any, rr: Any, ri: Any) -> tuple[Any, Any]:
+        """Fused FP32 complex multiply with frame broadcast: ``(P, F, W_pad, N) * (P, 1, W_pad, N)``."""
+        ttnn = self._ttnn
+        from ..primitives import core_split
+
+        p, f_frames, w_pad, n = (int(d) for d in fr.shape)
+        s_tiles = (w_pad // 32) * (n // 32)
+        n_tiles = p * f_frames * s_tiles
+        pr = ttnn.allocate_tensor_on_device(ttnn.Shape([p, f_frames, w_pad, n]), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
+        pi = ttnn.allocate_tensor_on_device(ttnn.Shape([p, f_frames, w_pad, n]), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
+
+        grid_sz = self.device.compute_with_storage_grid_size()
+        _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(grid_sz, n_tiles, 0)
+        cbs = [_cb_fp32(ttnn, i, grid, 2) for i in (0, 1, 2, 3, 16, 17)]
+
+        rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        first = 0
+        for group, per in ((cg1, w1), (cg2, w2)):
+            for cr in group.ranges():
+                for cx_i in range(cr.start.x, cr.end.x + 1):
+                    for cy_i in range(cr.start.y, cr.end.y + 1):
+                        rt_r[cx_i][cy_i] = [first, per]
+                        rt_c[cx_i][cy_i] = [first, per]
+                        rt_w[cx_i][cy_i] = [first, per]
+                        first += per
+
+        in_t = [fr, fi, rr, ri]
+        ct_r = [f_frames, s_tiles]
+        for ten in in_t:
+            ct_r += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+        ct_w: list[int] = []
+        for ten in (pr, pi):
+            ct_w += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+
+        kdir = _POLISH_KERNELS_DIR / "polish_cmul_bcast"
+        k_r = ttnn.KernelDescriptor(
+            kernel_source=str(kdir / "reader.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ct_r,
+            common_runtime_args=[ten.buffer_address() for ten in in_t],
+            runtime_args=rt_r,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        k_c = ttnn.KernelDescriptor(
+            kernel_source=str(kdir / "compute.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=[],
+            common_runtime_args=[],
+            runtime_args=rt_c,
+            config=_make_compute_cfg(ttnn, 18),
+        )
+        k_w = ttnn.KernelDescriptor(
+            kernel_source=str(kdir / "writer.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ct_w,
+            common_runtime_args=[pr.buffer_address(), pi.buffer_address()],
+            runtime_args=rt_w,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        ttnn.generic_op([fr, fi, rr, ri, pr, pi], ttnn.ProgramDescriptor(kernels=[k_r, k_c, k_w], semaphores=[], cbs=cbs))
+        return pr, pi
+
+    def _run_polish_reextract_dw_sum(
+        self,
+        fr: Any,
+        fi: Any,
+        px_r: Any,
+        px_i: Any,
+        py_r: Any,
+        py_i: Any,
+        dw: Any,
+    ) -> tuple[Any, Any]:
+        """Fused FP32 separable phase shift + dose-weighted sum over frames -> ``(P, W_pad, N)``."""
+        ttnn = self._ttnn
+        from ..primitives import core_split
+
+        p, f_frames, w_pad, n = (int(d) for d in fr.shape)
+        tw, tn = w_pad // 32, n // 32
+        n_tiles = p * tw * tn
+        sr = ttnn.allocate_tensor_on_device(ttnn.Shape([p, w_pad, n]), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
+        si = ttnn.allocate_tensor_on_device(ttnn.Shape([p, w_pad, n]), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
+
+        grid_sz = self.device.compute_with_storage_grid_size()
+        _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(grid_sz, n_tiles, 0)
+        cbs = (
+            [_cb_fp32(ttnn, i, grid, 2) for i in range(7)]
+            + [_cb_fp32(ttnn, i, grid, 1) for i in (12, 13, 14, 15)]
+            + [_cb_fp32(ttnn, i, grid, 2) for i in (16, 17)]
+        )
+
+        rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        first = 0
+        for group, per in ((cg1, w1), (cg2, w2)):
+            for cr in group.ranges():
+                for cx_i in range(cr.start.x, cr.end.x + 1):
+                    for cy_i in range(cr.start.y, cr.end.y + 1):
+                        rt_r[cx_i][cy_i] = [first, per]
+                        rt_c[cx_i][cy_i] = [first, per]
+                        rt_w[cx_i][cy_i] = [first, per]
+                        first += per
+
+        in_t = [fr, fi, px_r, px_i, py_r, py_i, dw]
+        ct_r = [f_frames, tw, tn]
+        for ten in in_t:
+            ct_r += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+        ct_w: list[int] = []
+        for ten in (sr, si):
+            ct_w += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+
+        kdir = _POLISH_KERNELS_DIR / "polish_reextract_dw_sum"
+        k_r = ttnn.KernelDescriptor(
+            kernel_source=str(kdir / "reader.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ct_r,
+            common_runtime_args=[ten.buffer_address() for ten in in_t],
+            runtime_args=rt_r,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        k_c = ttnn.KernelDescriptor(
+            kernel_source=str(kdir / "compute.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=[f_frames],
+            common_runtime_args=[],
+            runtime_args=rt_c,
+            config=_make_compute_cfg(ttnn, 18),
+        )
+        k_w = ttnn.KernelDescriptor(
+            kernel_source=str(kdir / "writer.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ct_w,
+            common_runtime_args=[sr.buffer_address(), si.buffer_address()],
+            runtime_args=rt_w,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        ttnn.generic_op(in_t + [sr, si], ttnn.ProgramDescriptor(kernels=[k_r, k_c, k_w], semaphores=[], cbs=cbs))
+        return sr, si
+
+    def _run_polish_reextract_bfac_accum(
+        self,
+        fr: Any,
+        fi: Any,
+        px_r: Any,
+        px_i: Any,
+        py_r: Any,
+        py_i: Any,
+        ref_r: Any,
+        ref_i: Any,
+        num_acc: Any,
+        pow_acc: Any,
+        *,
+        p_valid: int,
+        accum_prev: bool,
+    ) -> None:
+        """Fused FP32 separable phase shift + B-factor num/pow accumulation across particles (in-place)."""
+        ttnn = self._ttnn
+        from ..primitives import core_split
+
+        _, f_frames, w_pad, n = (int(d) for d in fr.shape)
+        tw, tn = w_pad // 32, n // 32
+        n_tiles = f_frames * tw * tn
+
+        grid_sz = self.device.compute_with_storage_grid_size()
+        _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(grid_sz, n_tiles, 0)
+        cbs = (
+            [_cb_fp32(ttnn, i, grid, 2) for i in range(8)]
+            + [_cb_fp32(ttnn, i, grid, 1) for i in (8, 9, 10, 11, 12, 13)]
+            + [_cb_fp32(ttnn, i, grid, 2) for i in (16, 17)]
+        )
+
+        acc_flag = 1 if accum_prev else 0
+        rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        first = 0
+        for group, per in ((cg1, w1), (cg2, w2)):
+            for cr in group.ranges():
+                for cx_i in range(cr.start.x, cr.end.x + 1):
+                    for cy_i in range(cr.start.y, cr.end.y + 1):
+                        rt_r[cx_i][cy_i] = [first, per, int(p_valid), acc_flag]
+                        rt_c[cx_i][cy_i] = [first, per, int(p_valid), acc_flag]
+                        rt_w[cx_i][cy_i] = [first, per]
+                        first += per
+
+        in_t = [fr, fi, px_r, px_i, py_r, py_i, ref_r, ref_i, num_acc, pow_acc]
+        ct_r = [f_frames, tw, tn]
+        for ten in in_t:
+            ct_r += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+        ct_w: list[int] = []
+        for ten in (num_acc, pow_acc):
+            ct_w += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
+
+        kdir = _POLISH_KERNELS_DIR / "polish_reextract_bfac_accum"
+        k_r = ttnn.KernelDescriptor(
+            kernel_source=str(kdir / "reader.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ct_r,
+            common_runtime_args=[ten.buffer_address() for ten in in_t],
+            runtime_args=rt_r,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        k_c = ttnn.KernelDescriptor(
+            kernel_source=str(kdir / "compute.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=[],
+            common_runtime_args=[],
+            runtime_args=rt_c,
+            config=_make_compute_cfg(ttnn, 18),
+        )
+        k_w = ttnn.KernelDescriptor(
+            kernel_source=str(kdir / "writer.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=ct_w,
+            common_runtime_args=[num_acc.buffer_address(), pow_acc.buffer_address()],
+            runtime_args=rt_w,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        ttnn.generic_op(in_t, ttnn.ProgramDescriptor(kernels=[k_r, k_c, k_w], semaphores=[], cbs=cbs))
+
     def _fft2_batched_device(
         self,
         xr: Any,
@@ -934,80 +1589,119 @@ class BlackholeFourierEngine:
         highpass_px: float = 2.0,
         patch_size: int = 64,
         keep_resident: bool = True,
-    ) -> tuple[np.ndarray, list[tuple[int, int, Any, Any]], np.ndarray]:
-        """Single-pass Blackhole xcorr that uploads each particle ref ONCE and caches frame half-spectra in DRAM.
-
-        Returns ``(cc_patches [P, F, patch, patch], resident_chunks, ref_rfft [P, N, W_h])``.
-        Caller MUST deallocate tensors in ``resident_chunks`` (or pass them to ``polish_reextract_resident_tt``).
-        """
-        ttnn, torch = self._ttnn, self._torch
+    ) -> tuple[np.ndarray, list[tuple[int, int, Any, Any, Any, Any]], np.ndarray]:
+        """Single-pass 2-CQ Blackhole xcorr with device-resident refs, transposed FFT, and fused cmul."""
+        ttnn = self._ttnn
         arr = np.asarray(frames, dtype=np.float32)
+        refs_arr = np.asarray(refs_real, dtype=np.float32)
         n_part, n_frames, h, w = arr.shape
         n = padded_fft_box(max(h, w))
+        w_half = n // 2 + 1
         w_pad = self.half_width_pad(n)
         slice_size = max(64, ((patch_size + 31) // 32) * 32)
 
-        ref_r_all, ref_i_all, ref_rfft = self.prepare_ref_specs_half_for_xcorr(
-            refs_real,
-            bfactor=bfactor,
-            highpass_px=highpass_px,
-        )
-
-        # Larger particle chunks amortize dispatch, H2D, and dim=0 reduction overhead on Blackhole
         if n <= 128:
-            p_chunk = max(1, min(n_part, 16))
+            p_chunk = max(1, min(n_part, 32))
         elif n <= 256:
-            p_chunk = max(1, min(n_part, 16))
+            p_chunk = max(1, min(n_part, 8))
         else:
             p_chunk = max(1, min(n_part, 2))
 
-        # Keep frame half-spectra resident in Blackhole DRAM if <= 4 GB and box is unpadded
         est_bytes = n_part * n_frames * n * w_pad * 8
         can_keep = bool(keep_resident and h == n and w == n and est_bytes <= 4 * 1024 * 1024 * 1024)
 
-        cc_patches = np.empty((n_part, n_frames, patch_size, patch_size), dtype=np.float32)
-        resident_chunks: list[tuple[int, int, Any, Any]] = []
-        pending_cc: list[tuple[int, int, Any]] = []
+        # Precompute Hermitian + highpass/B-factor xcorr weight in transposed (1, W_pad, N) layout
+        fy = np.fft.fftfreq(n)[:, None]
+        fx = np.fft.rfftfreq(n)[None, :]
+        k2 = fx * fx + fy * fy
+        weight = np.ones((n, w_half), dtype=np.float64)
+        weight[0, 0] = 0.0
+        if highpass_px > 0.0:
+            k_min = float(highpass_px) / float(n)
+            weight[k2 < k_min * k_min] = 0.0
+        if bfactor > 0.0:
+            weight *= np.exp(-0.25 * float(bfactor) * k2)
+        mult = np.full((1, w_half), 2.0, dtype=np.float64)
+        mult[0, 0] = 1.0
+        if n % 2 == 0:
+            mult[0, w_half - 1] = 1.0
+        wm_t = np.zeros((1, w_pad, n), dtype=np.float32)
+        wm_t[0, :w_half, :] = (weight * mult).T.astype(np.float32)
+        wm_tt = self._upload_tile_fp32(wm_t)
+        neg_wm_tt = self._upload_tile_fp32(-wm_t)
 
+        # Compute all reference half-spectra ONCE on device (transposed (P_pad, W_pad, N))
+        # and keep ref_pow (N, W_h) for B-factor estimation without downloading full ref spectra.
+        n_pad_refs = ((n_part + p_chunk - 1) // p_chunk) * p_chunk
+        ref_buf = np.zeros((n_pad_refs, n, n), dtype=np.float32)
+        ref_buf[:n_part, :h, :w] = refs_arr
+        ref_chunks_dev: list[tuple[Any, Any]] = []
+        ref_pow_acc: Any = None
         try:
-            for chunk_idx, p0 in enumerate(range(0, n_part, p_chunk)):
+            for p0 in range(0, n_part, p_chunk):
                 p1 = min(n_part, p0 + p_chunk)
                 cp = p1 - p0
-                b_fixed = p_chunk * n_frames
+                ref_x = self._upload_tile_fp32(ref_buf[p0 : p0 + p_chunk])
+                rr_t, ri_t = self._rfft2_batched_transposed_device(ref_x, p_chunk, n)
+                ttnn.deallocate(ref_x)
+                # Accumulate ref_pow over valid particles (zero-padded refs contribute 0)
+                rp_c = ttnn.sum(ttnn.add(ttnn.multiply(rr_t, rr_t), ttnn.multiply(ri_t, ri_t)), dim=0)
+                if ref_pow_acc is None:
+                    ref_pow_acc = rp_c
+                else:
+                    nxt_rp = ttnn.add(ref_pow_acc, rp_c)
+                    ttnn.deallocate(ref_pow_acc)
+                    ttnn.deallocate(rp_c)
+                    ref_pow_acc = nxt_rp
+                ref_chunks_dev.append((rr_t, ri_t))
+
+            b_fixed = p_chunk * n_frames
+            chunk_ranges: list[tuple[int, int]] = []
+            chunk_bufs: list[np.ndarray] = []
+            for p0 in range(0, n_part, p_chunk):
+                p1 = min(n_part, p0 + p_chunk)
+                cp = p1 - p0
+                chunk_ranges.append((p0, p1))
                 if cp == p_chunk and h == n and w == n:
-                    buf = np.ascontiguousarray(arr[p0:p1].reshape(b_fixed, n, n))
-                    rr_np = np.ascontiguousarray(ref_r_all[p0:p1, None, :, :])
-                    ri_np = np.ascontiguousarray(ref_i_all[p0:p1, None, :, :])
+                    chunk_bufs.append(arr[p0:p1].reshape(b_fixed, n, n))
                 else:
                     buf = np.zeros((b_fixed, n, n), dtype=np.float32)
                     buf[: cp * n_frames, :h, :w] = arr[p0:p1].reshape(cp * n_frames, h, w)
-                    rr_np = np.zeros((p_chunk, 1, n, w_pad), dtype=np.float32)
-                    ri_np = np.zeros((p_chunk, 1, n, w_pad), dtype=np.float32)
-                    rr_np[:cp, 0] = ref_r_all[p0:p1]
-                    ri_np[:cp, 0] = ref_i_all[p0:p1]
+                    chunk_bufs.append(buf)
 
-                xr = self._upload_tile_real_input(buf)
-                fr_3d, fi_3d = self._rfft2_batched_device(xr, b_fixed, n)
+            use_bf16_wire = bool(self.precision != "fp32" and (b_fixed * n * n) >= 262144)
+            uploader = AsyncBF16Uploader(self.device, ttnn, self._torch, (b_fixed, n, n), use_bf16=use_bf16_wire)
+
+            cc_patches = np.empty((n_part, n_frames, patch_size, patch_size), dtype=np.float32)
+            resident_chunks: list[tuple[int, int, Any, Any, Any, Any]] = []
+            pending_cc: list[tuple[int, int, Any]] = []
+
+            for chunk_idx, ((p0, p1), xr) in enumerate(zip(chunk_ranges, uploader.stream_tilized_fp32(chunk_bufs))):
+                rr_raw, ri_raw = ref_chunks_dev[chunk_idx]
+                fr_3d, fi_3d = self._rfft2_batched_transposed_device(xr, b_fixed, n)
                 ttnn.deallocate(xr)
 
-                fr_4d = ttnn.reshape(fr_3d, (p_chunk, n_frames, n, w_pad))
-                fi_4d = ttnn.reshape(fi_3d, (p_chunk, n_frames, n, w_pad))
+                fr_4d = ttnn.reshape(fr_3d, (p_chunk, n_frames, w_pad, n))
+                fi_4d = ttnn.reshape(fi_3d, (p_chunk, n_frames, w_pad, n))
 
-                rr_4d = self._upload_tile_fp32(rr_np)
-                ri_4d = self._upload_tile_fp32(ri_np)
+                rr_xc = ttnn.reshape(ttnn.multiply(rr_raw, wm_tt), (p_chunk, 1, w_pad, n))
+                ri_xc = ttnn.reshape(ttnn.multiply(ri_raw, neg_wm_tt), (p_chunk, 1, w_pad, n))
 
-                pr_4d = ttnn.subtract(ttnn.multiply(fr_4d, rr_4d), ttnn.multiply(fi_4d, ri_4d))
-                pi_4d = ttnn.add(ttnn.multiply(fr_4d, ri_4d), ttnn.multiply(fi_4d, rr_4d))
-                ttnn.deallocate(rr_4d)
-                ttnn.deallocate(ri_4d)
+                pr_4d, pi_4d = self._run_polish_cmul_bcast(fr_4d, fi_4d, rr_xc, ri_xc)
+                ttnn.deallocate(rr_xc)
+                ttnn.deallocate(ri_xc)
 
                 if can_keep:
-                    resident_chunks.append((p0, p1, fr_4d, fi_4d))
+                    resident_chunks.append((p0, p1, fr_4d, fi_4d, rr_raw, ri_raw))
+                    ref_chunks_dev[chunk_idx] = (None, None)
                 else:
                     ttnn.deallocate(fr_4d)
                     ttnn.deallocate(fi_4d)
+                    ttnn.deallocate(rr_raw)
+                    ttnn.deallocate(ri_raw)
+                    ref_chunks_dev[chunk_idx] = (None, None)
 
-                cc_patch = self._ifft2_half_to_patch_device(pr_4d, pi_4d, b_fixed, n, slice_size)
+                cc_patch = self._ifft2_half_transposed_to_patch_device(pr_4d, pi_4d, b_fixed, n, slice_size)
                 ttnn.deallocate(pr_4d)
                 ttnn.deallocate(pi_4d)
                 if chunk_idx % 4 == 0:
@@ -1017,57 +1711,74 @@ class BlackholeFourierEngine:
             self.record_aiclk()
             for p0, p1, cc_patch in pending_cc:
                 cp = p1 - p0
-                host_patch = self._download_fp32(cc_patch)[: cp * n_frames]
+                host_patch = self._download_fast_f32(cc_patch)[: cp * n_frames]
                 ttnn.deallocate(cc_patch)
                 if slice_size != patch_size:
                     off = (slice_size - patch_size) // 2
                     host_patch = host_patch[:, off : off + patch_size, off : off + patch_size]
                 cc_patches[p0:p1] = host_patch.reshape(cp, n_frames, patch_size, patch_size)
             pending_cc.clear()
+
+            ref_pow_host = self._download_fp32(ref_pow_acc).T[:, :w_half].astype(np.float64)
         except Exception:
             for _, _, cc_t in pending_cc:
                 ttnn.deallocate(cc_t)
-            for _, _, fr_t, fi_t in resident_chunks:
+            for _, _, fr_t, fi_t, rr_t, ri_t in resident_chunks:
                 ttnn.deallocate(fr_t)
                 ttnn.deallocate(fi_t)
+                if rr_t is not None:
+                    ttnn.deallocate(rr_t)
+                if ri_t is not None:
+                    ttnn.deallocate(ri_t)
+            for rr_t, ri_t in ref_chunks_dev:
+                if rr_t is not None:
+                    ttnn.deallocate(rr_t)
+                if ri_t is not None:
+                    ttnn.deallocate(ri_t)
             raise
+        finally:
+            ttnn.deallocate(wm_tt)
+            ttnn.deallocate(neg_wm_tt)
+            if ref_pow_acc is not None:
+                ttnn.deallocate(ref_pow_acc)
 
-        return cc_patches, resident_chunks, ref_rfft
+        return cc_patches, resident_chunks, ref_pow_host
 
     def polish_reextract_resident_tt(
         self,
-        resident_chunks: list[tuple[int, int, Any, Any]],
-        ref_rfft: np.ndarray,
+        resident_chunks: list[tuple[int, int, Any, Any, Any, Any]],
+        ref_pow: np.ndarray,
         trajectories_px: np.ndarray,
         dose_weights: np.ndarray,
         k2: np.ndarray,
         *,
         dose_per_frame: float = 1.0,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """On-device separable phase-shift, dose-weighted sum, B-factor reduction, and batched irfft2."""
+        """Fused on-device separable phase-shift, dose-weighted sum, B-factor reduction, and batched irfft2."""
         ttnn, torch = self._ttnn, self._torch
         n_part, n_frames, _ = trajectories_px.shape
-        n = ref_rfft.shape[1]
+        n = int(ref_pow.shape[0])
         w_half = n // 2 + 1
         w_pad = self.half_width_pad(n)
 
-        ky_1d = (2.0 * math.pi * np.fft.fftfreq(n)).astype(np.float32).reshape(1, 1, n, 1)
-        kx_1d = np.zeros((1, 1, 1, w_pad), dtype=np.float32)
-        kx_1d[0, 0, 0, :w_half] = (2.0 * math.pi * np.fft.rfftfreq(n)).astype(np.float32)
-        ky_tt = ttnn.from_torch(torch.from_numpy(ky_1d), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
-        kx_tt = ttnn.from_torch(torch.from_numpy(kx_1d), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        kx_col = np.zeros((1, 1, w_pad, 32), dtype=np.float32)
+        kx_col[0, 0, :w_half, :] = (2.0 * math.pi * np.fft.rfftfreq(n)).astype(np.float32)[:, None]
+        ky_row = np.broadcast_to((2.0 * math.pi * np.fft.fftfreq(n)).astype(np.float32).reshape(1, 1, 1, n), (1, 1, 32, n)).copy()
+        kx_tt = self._upload_tile_fp32(kx_col)
+        ky_tt = self._upload_tile_fp32(ky_row)
 
-        dw_pad = np.zeros((1, n_frames, n, w_pad), dtype=np.float32)
-        dw_pad[0, :, :, :w_half] = dose_weights.astype(np.float32, copy=False)
-        dw_tt = self._upload_tile_fp32(dw_pad)
+        dw_t = np.zeros((n_frames, w_pad, n), dtype=np.float32)
+        dw_t[:, :w_half, :] = np.transpose(dose_weights.astype(np.float32, copy=False), (0, 2, 1))
+        dw_tt = self._upload_tile_fp32(dw_t)
+
+        num_acc = ttnn.allocate_tensor_on_device(ttnn.Shape([n_frames, w_pad, n]), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
+        pow_acc = ttnn.allocate_tensor_on_device(ttnn.Shape([n_frames, w_pad, n]), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
 
         polished = np.empty((n_part, n, n), dtype=np.float32)
-        num_acc: Any = None
-        pow_acc: Any = None
         sum_chunks: list[tuple[int, int, Any, Any]] = []
 
         try:
-            for chunk_idx, (p0, p1, fr_4d, fi_4d) in enumerate(resident_chunks):
+            for chunk_idx, (p0, p1, fr_4d, fi_4d, ref_r_3d, ref_i_3d) in enumerate(resident_chunks):
                 cp = p1 - p0
                 p_chunk = int(fr_4d.shape[0])
                 try:
@@ -1078,86 +1789,79 @@ class BlackholeFourierEngine:
 
                     dx_tt = ttnn.from_torch(torch.from_numpy(dx), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
                     dy_tt = ttnn.from_torch(torch.from_numpy(dy), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
-                    ang_y_tt = ttnn.multiply(dy_tt, ky_tt)
-                    ang_x_tt = ttnn.multiply(dx_tt, kx_tt)
+                    ang_x = ttnn.multiply(dx_tt, kx_tt)
+                    ang_y = ttnn.multiply(dy_tt, ky_tt)
                     ttnn.deallocate(dx_tt)
                     ttnn.deallocate(dy_tt)
 
-                    py_r = ttnn.cos(ang_y_tt)
-                    py_i = ttnn.sin(ang_y_tt)
-                    ttnn.deallocate(ang_y_tt)
-                    px_r = ttnn.cos(ang_x_tt)
-                    px_i = ttnn.sin(ang_x_tt)
-                    ttnn.deallocate(ang_x_tt)
+                    px_r = ttnn.cos(ang_x)
+                    px_i = ttnn.sin(ang_x)
+                    ttnn.deallocate(ang_x)
+                    py_r = ttnn.cos(ang_y)
+                    py_i = ttnn.sin(ang_y)
+                    ttnn.deallocate(ang_y)
 
-                    # Apply separable phase shift: aligned = frame_fft * py * px
-                    tr = ttnn.subtract(ttnn.multiply(fr_4d, py_r), ttnn.multiply(fi_4d, py_i))
-                    ti = ttnn.add(ttnn.multiply(fr_4d, py_i), ttnn.multiply(fi_4d, py_r))
-                    ttnn.deallocate(py_r)
-                    ttnn.deallocate(py_i)
-
-                    al_r = ttnn.subtract(ttnn.multiply(tr, px_r), ttnn.multiply(ti, px_i))
-                    al_i = ttnn.add(ttnn.multiply(tr, px_i), ttnn.multiply(ti, px_r))
-                    ttnn.deallocate(tr)
-                    ttnn.deallocate(ti)
-                    ttnn.deallocate(px_r)
-                    ttnn.deallocate(px_i)
-
-                    # Dose-weighted sum over frames (dim=1) -> (p_chunk, N, W_pad)
-                    sum_r = ttnn.sum(ttnn.multiply(al_r, dw_tt), dim=1)
-                    sum_i = ttnn.sum(ttnn.multiply(al_i, dw_tt), dim=1)
+                    sum_r, sum_i = self._run_polish_reextract_dw_sum(fr_4d, fi_4d, px_r, px_i, py_r, py_i, dw_tt)
                     sum_chunks.append((p0, p1, sum_r, sum_i))
 
-                    # B-factor numerator & power reduction across particles (dim=0) -> (F, N, W_pad)
-                    ref_r_np = np.zeros((p_chunk, 1, n, w_pad), dtype=np.float32)
-                    ref_i_np = np.zeros((p_chunk, 1, n, w_pad), dtype=np.float32)
-                    ref_r_np[:cp, 0, :, :w_half] = ref_rfft[p0:p1].real
-                    ref_i_np[:cp, 0, :, :w_half] = ref_rfft[p0:p1].imag
-                    ref_r_4d = self._upload_tile_fp32(ref_r_np)
-                    ref_i_4d = self._upload_tile_fp32(ref_i_np)
-
-                    num_c = ttnn.sum(ttnn.add(ttnn.multiply(al_r, ref_r_4d), ttnn.multiply(al_i, ref_i_4d)), dim=0)
-                    pow_c = ttnn.sum(ttnn.add(ttnn.multiply(al_r, al_r), ttnn.multiply(al_i, al_i)), dim=0)
-                    ttnn.deallocate(ref_r_4d)
-                    ttnn.deallocate(ref_i_4d)
-                    ttnn.deallocate(al_r)
-                    ttnn.deallocate(al_i)
-
-                    if num_acc is None:
-                        num_acc = num_c
-                        pow_acc = pow_c
-                    else:
-                        new_num = ttnn.add(num_acc, num_c)
-                        new_pow = ttnn.add(pow_acc, pow_c)
-                        ttnn.deallocate(num_acc)
-                        ttnn.deallocate(pow_acc)
-                        ttnn.deallocate(num_c)
-                        ttnn.deallocate(pow_c)
-                        num_acc = new_num
-                        pow_acc = new_pow
+                    self._run_polish_reextract_bfac_accum(
+                        fr_4d,
+                        fi_4d,
+                        px_r,
+                        px_i,
+                        py_r,
+                        py_i,
+                        ref_r_3d,
+                        ref_i_3d,
+                        num_acc,
+                        pow_acc,
+                        p_valid=cp,
+                        accum_prev=(chunk_idx > 0),
+                    )
+                    ttnn.deallocate(px_r)
+                    ttnn.deallocate(px_i)
+                    ttnn.deallocate(py_r)
+                    ttnn.deallocate(py_i)
 
                     if chunk_idx % 4 == 0:
                         self.record_aiclk()
                 finally:
                     ttnn.deallocate(fr_4d)
                     ttnn.deallocate(fi_4d)
+                    ttnn.deallocate(ref_r_3d)
+                    ttnn.deallocate(ref_i_3d)
 
-            # Batched on-device irfft2 across all chunks with zero mid-loop D2H stalls
+            # Concatenate sum_r / sum_i across all chunks into ONE batched irfft2 call
             pol_chunks: list[tuple[int, int, Any]] = []
             try:
-                for p0, p1, sr, si in sum_chunks:
-                    pc = int(sr.shape[0])
-                    pol_tt = self._irfft2_half_device(sr, si, pc, n)
-                    ttnn.deallocate(sr)
-                    ttnn.deallocate(si)
-                    pol_chunks.append((p0, p1, pol_tt))
-                sum_chunks.clear()
-                self.record_aiclk()
-                for p0, p1, pol_tt in pol_chunks:
-                    cp = p1 - p0
-                    polished[p0:p1] = self._download_fp32(pol_tt)[:cp]
-                    ttnn.deallocate(pol_tt)
-                pol_chunks.clear()
+                if len(sum_chunks) > 1 and all(int(c[2].shape[0]) == int(sum_chunks[0][2].shape[0]) for c in sum_chunks):
+                    sr_all = ttnn.concat([c[2] for c in sum_chunks], dim=0)
+                    si_all = ttnn.concat([c[3] for c in sum_chunks], dim=0)
+                    for _, _, sr, si in sum_chunks:
+                        ttnn.deallocate(sr)
+                        ttnn.deallocate(si)
+                    total_p = int(sr_all.shape[0])
+                    sum_chunks.clear()
+                    pol_all = self._irfft2_half_transposed_device(sr_all, si_all, total_p, n)
+                    ttnn.deallocate(sr_all)
+                    ttnn.deallocate(si_all)
+                    self.record_aiclk()
+                    polished[:] = self._download_fp32(pol_all)[:n_part]
+                    ttnn.deallocate(pol_all)
+                else:
+                    for p0, p1, sr, si in sum_chunks:
+                        pc = int(sr.shape[0])
+                        pol_tt = self._irfft2_half_transposed_device(sr, si, pc, n)
+                        ttnn.deallocate(sr)
+                        ttnn.deallocate(si)
+                        pol_chunks.append((p0, p1, pol_tt))
+                    sum_chunks.clear()
+                    self.record_aiclk()
+                    for p0, p1, pol_tt in pol_chunks:
+                        cp = p1 - p0
+                        polished[p0:p1] = self._download_fp32(pol_tt)[:cp]
+                        ttnn.deallocate(pol_tt)
+                    pol_chunks.clear()
             finally:
                 for _, _, sr, si in sum_chunks:
                     ttnn.deallocate(sr)
@@ -1165,18 +1869,15 @@ class BlackholeFourierEngine:
                 for _, _, pt in pol_chunks:
                     ttnn.deallocate(pt)
 
-            num_host = self._download_fp32(num_acc)[:, :, :w_half].astype(np.float64)
-            pow_host = self._download_fp32(pow_acc)[:, :, :w_half].astype(np.float64)
+            num_host = np.transpose(self._download_fp32(num_acc), (0, 2, 1))[:, :, :w_half].astype(np.float64)
+            pow_host = np.transpose(self._download_fp32(pow_acc), (0, 2, 1))[:, :, :w_half].astype(np.float64)
         finally:
             ttnn.deallocate(ky_tt)
             ttnn.deallocate(kx_tt)
             ttnn.deallocate(dw_tt)
-            if num_acc is not None:
-                ttnn.deallocate(num_acc)
-            if pow_acc is not None:
-                ttnn.deallocate(pow_acc)
+            ttnn.deallocate(num_acc)
+            ttnn.deallocate(pow_acc)
 
-        # Compute empirical B-factors from the reduced (F, N, W_h) spectra
         k_max = float(np.sqrt(np.max(k2)))
         n_shells = min(12, max(4, n // 16))
         edges = np.linspace(0.05 * k_max, 0.85 * k_max, n_shells + 1)
@@ -1184,7 +1885,6 @@ class BlackholeFourierEngine:
         shell_k2 = 0.5 * (edges[:-1] ** 2 + edges[1:] ** 2)
         shell_masks = [(k_mag >= edges[s]) & (k_mag < edges[s + 1]) for s in range(n_shells)]
 
-        ref_pow = np.sum(ref_rfft.real.astype(np.float64) ** 2 + ref_rfft.imag.astype(np.float64) ** 2, axis=0)
         cc2d = num_host / np.sqrt(np.maximum(pow_host * ref_pow[None, :, :], 1e-24))
         shell_corr = np.zeros((n_frames, n_shells), dtype=np.float64)
         for s, sm in enumerate(shell_masks):
