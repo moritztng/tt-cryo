@@ -346,7 +346,7 @@ void batch_s2d_4x2_bf16_c(
     int hs = h / 4;
     int ws = w / 2;
     int64_t total_rows = (int64_t)b * hs;
-    int nt = pick_num_threads(8);
+    int nt = pick_num_threads(total_rows >= 2048 ? 4 : 2);
     #pragma omp parallel for num_threads(nt) schedule(static) if(total_rows >= 128)
     for (int64_t tr = 0; tr < total_rows; ++tr) {
         int bi = (int)(tr / hs);
@@ -499,8 +499,9 @@ void topaz_prep_zero_padded_s2d_bf16_c(
 }
 
 void fp32_to_bf16_c(const float *src, int64_t n, uint16_t *dst) {
+    const int nt = pick_num_threads(4);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if(n >= 65536)
+    #pragma omp parallel for num_threads(nt) schedule(static) if(n >= 65536)
 #endif
     for (int64_t i = 0; i < n; ++i) {
         dst[i] = f32_to_bf16_rne(src[i]);
@@ -511,11 +512,12 @@ void batch_quantize_u8_lut_c(const float *__restrict__ src, int b, int n_per_img
     // Quantize (B, 64, 64) float32 -> (B, 16, 32, 8) uint8 in 4x2 space-to-depth order,
     // with 256-entry bf16 LUT replicated into 8 pages (rows B .. B+7) to avoid DRAM bank hotspot.
     const int64_t total = (int64_t)b * (int64_t)n_per_img;
+    const int nt = pick_num_threads(4);
     float lo = src[0], hi = src[0];
 #ifdef __AVX2__
     const int64_t n_vec = total & ~31LL;
 #ifdef _OPENMP
-    #pragma omp parallel for reduction(min:lo) reduction(max:hi) schedule(static) if(total >= 65536)
+    #pragma omp parallel for num_threads(nt) reduction(min:lo) reduction(max:hi) schedule(static) if(total >= 65536)
 #endif
     for (int64_t blk = 0; blk < n_vec; blk += 1024) {
         int64_t end = blk + 1024;
@@ -541,7 +543,7 @@ void batch_quantize_u8_lut_c(const float *__restrict__ src, int b, int n_per_img
     }
 #else
 #ifdef _OPENMP
-    #pragma omp parallel for reduction(min:lo) reduction(max:hi) schedule(static) if(total >= 65536)
+    #pragma omp parallel for num_threads(nt) reduction(min:lo) reduction(max:hi) schedule(static) if(total >= 65536)
 #endif
     for (int64_t i = 0; i < total; ++i) {
         float v = src[i];
@@ -561,7 +563,7 @@ void batch_quantize_u8_lut_c(const float *__restrict__ src, int b, int n_per_img
         const __m256 vzero = _mm256_setzero_ps();
         const __m256 v255 = _mm256_set1_ps(255.0f);
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(b >= 16)
+        #pragma omp parallel for num_threads(nt) schedule(static) if(b >= 16)
 #endif
         for (int bi = 0; bi < b; ++bi) {
             const float *im = src + (int64_t)bi * 4096;
@@ -602,7 +604,7 @@ void batch_quantize_u8_lut_c(const float *__restrict__ src, int b, int n_per_img
         }
 #else
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(b >= 16)
+        #pragma omp parallel for num_threads(nt) schedule(static) if(b >= 16)
 #endif
         for (int bi = 0; bi < b; ++bi) {
             const float *im = src + (int64_t)bi * 4096;

@@ -122,10 +122,10 @@ def main() -> int:
             _ = top_tt.score_batch(m8_batch, mode="dense")
             ttnn.synchronize_device(dev)
             t1 = time.perf_counter()
-            for _ in range(3):
+            for _ in range(5):
                 _ = top_tt.score_batch(m8_batch, mode="dense")
             ttnn.synchronize_device(dev)
-            tt_d8_b8_s = (time.perf_counter() - t1) / (3 * len(m8_batch))
+            tt_d8_b8_s = (time.perf_counter() - t1) / (5 * len(m8_batch))
         clk_d8 = clk.summary
 
         # Strided s=4 warmup + parity + timed
@@ -145,10 +145,10 @@ def main() -> int:
             _ = top_tt.score_batch(m4_batch, mode="strided")
             ttnn.synchronize_device(dev)
             t1 = time.perf_counter()
-            for _ in range(5):
+            for _ in range(10):
                 _ = top_tt.score_batch(m4_batch, mode="strided")
             ttnn.synchronize_device(dev)
-            tt_s4_b8_s = (time.perf_counter() - t1) / (5 * len(m4_batch))
+            tt_s4_b8_s = (time.perf_counter() - t1) / (10 * len(m4_batch))
         clk_s4 = clk.summary
         top_tt.release_traces()
 
@@ -270,23 +270,26 @@ def main() -> int:
         ttnn.synchronize_device(dev)
         with AiclkSampler(args.chip) as clk:
             t0 = time.perf_counter()
-            _ = eng_cr.score_batch(imgs64_stream, feats64_stream, chunk_size=64)
+            for _ in range(3):
+                _ = eng_cr.score_batch(imgs64_stream, feats64_stream, chunk_size=64)
             ttnn.synchronize_device(dev)
-            tt_cr_batch_s = (time.perf_counter() - t0) / 30
+            tt_cr_batch_s = (time.perf_counter() - t0) / 90
 
             _ = eng_cr.score_batch(imgs128_stream[:256], feats128_stream[:256], chunk_size=128)
             ttnn.synchronize_device(dev)
             t1 = time.perf_counter()
-            _ = eng_cr.score_batch(imgs128_stream, feats128_stream, chunk_size=128)
+            for _ in range(3):
+                _ = eng_cr.score_batch(imgs128_stream, feats128_stream, chunk_size=128)
             ttnn.synchronize_device(dev)
-            tt_cr_b128_s = (time.perf_counter() - t1) / 30
+            tt_cr_b128_s = (time.perf_counter() - t1) / 90
 
             _ = eng_cr.score_batch(imgs256_stream[:512], feats256_stream[:512], chunk_size=256)
             ttnn.synchronize_device(dev)
             t2 = time.perf_counter()
-            _ = eng_cr.score_batch(imgs256_stream, feats256_stream, chunk_size=256)
+            for _ in range(3):
+                _ = eng_cr.score_batch(imgs256_stream, feats256_stream, chunk_size=256)
             ttnn.synchronize_device(dev)
-            tt_cr_b256_s = (time.perf_counter() - t2) / 20
+            tt_cr_b256_s = (time.perf_counter() - t2) / 60
         eng_cr.release_traces()
         results["class_ranker_v1"] = {
             "num_classes_eval": int(len(imgs_cr)),
