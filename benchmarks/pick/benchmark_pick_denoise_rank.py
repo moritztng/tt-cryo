@@ -341,9 +341,9 @@ def main() -> int:
             "bh_wave1_b64_cls_s": 22324.0, "bh_wave2_b64_cls_s": cr_b64_bh,
             "bh_wave2_b128_cls_s": cr_b128_bh, "bh_wave2_b256_cls_s": cr_b256_bh,
             "a100_stock_b64_cls_s": 52133.0, "a100_best_b64_cls_s": 67955.0, "a100_best_b256_cls_s": 139125.0,
-            "raw_vs_a100_best_b64": round(cr_b128_bh / 67955.0, 3),
-            "perf_per_dollar_dgx_vs_a100_best_b64": round((cr_b128_bh / 67955.0) * dgx_ratio, 2),
-            "perf_per_dollar_pcie_vs_a100_best_b64": round((cr_b128_bh / 67955.0) * pcie_ratio, 2),
+            "raw_vs_a100_best_b64": round(cr_b64_bh / 67955.0, 3),
+            "perf_per_dollar_dgx_vs_a100_best_b64": round((cr_b64_bh / 67955.0) * dgx_ratio, 2),
+            "perf_per_dollar_pcie_vs_a100_best_b64": round((cr_b64_bh / 67955.0) * pcie_ratio, 2),
             "perf_per_dollar_dgx_vs_a100_best_b256": round((cr_b256_bh / 139125.0) * dgx_ratio, 2),
         },
     }

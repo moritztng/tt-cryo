@@ -54,4 +54,8 @@ Issues = "https://github.com/moritztng/tt-cryo/issues"
 include = ["tt_cryo*", "tt_relion*"]
 
 [tool.setuptools.package-data]
-tt_cryo = ["primitives/kernels/**/*"]
+tt_cryo = [
+    "primitives/kernels/**/*",
+    "pick/kernels/**/*",
+    "refine/kernels/**/*",
+]
