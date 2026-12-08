@@ -1,11 +1,19 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
+static inline uint32_t mul2_f32_bits(uint32_t u) {
+    uint32_t e = (u >> 23) & 0xFFu;
+    if (e > 0u && e < 0xFEu) return u + (1u << 23);
+    if (e == 0u) return (u & 0x80000000u) | ((u & 0x7FFFFFu) << 1);
+    return (e == 0xFEu) ? ((u & 0x80000000u) | 0x7F800000u) : u;
+}
+
 void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<0>();
     constexpr auto rmap_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr uint32_t A0 = rmap_args.next_compile_time_args_offset();
     constexpr uint32_t OUT_RM = get_compile_time_arg_val(A0);
+    constexpr uint32_t SCALE2 = get_compile_time_arg_val(A0 + 1);
 
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t rmap_addr = get_common_arg_val<uint32_t>(1);
@@ -34,6 +42,10 @@ void kernel_main() {
             for (uint32_t t = t0; t < t1; ++t) {
                 uint32_t rt = t * NBT + nbt;
                 cb_wait_front(16, 1);
+                if constexpr (SCALE2 != 0) {
+                    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(get_read_ptr(16));
+                    for (uint32_t i = 0; i < 1024; ++i) p[i] = mul2_f32_bits(p[i]);
+                }
                 noc_async_write_tile(rt * OT + ot, out_gen, get_read_ptr(16));
                 noc_async_write_barrier();
                 cb_pop_front(16, 1);
@@ -73,8 +85,13 @@ void kernel_main() {
                     uint32_t f_right = f_left + 256;
                     uint32_t dst_off = lr * 32;
                     volatile uint32_t* rb = row_buf + dst_off;
-                    for (uint32_t c = 0; c < 16; ++c) rb[c] = tile[f_left + c];
-                    for (uint32_t c = 0; c < 16; ++c) rb[16 + c] = tile[f_right + c];
+                    if constexpr (SCALE2 != 0) {
+                        for (uint32_t c = 0; c < 16; ++c) rb[c] = mul2_f32_bits(tile[f_left + c]);
+                        for (uint32_t c = 0; c < 16; ++c) rb[16 + c] = mul2_f32_bits(tile[f_right + c]);
+                    } else {
+                        for (uint32_t c = 0; c < 16; ++c) rb[c] = tile[f_left + c];
+                        for (uint32_t c = 0; c < 16; ++c) rb[16 + c] = tile[f_right + c];
+                    }
                     uint64_t dst_noc = out_gen.get_noc_addr((uint32_t)dst_r, col_byte_off);
                     noc_async_write(row_l1 + dst_off * 4, dst_noc, 128);
                 }

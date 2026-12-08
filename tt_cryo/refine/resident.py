@@ -25,7 +25,69 @@ import ttnn
 from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
                        dense_window_cut_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
-from .d2_assemble import d2_assemble
+from .d2_assemble import d2_assemble, shift_combine
+
+_DEVICE_MULTI_CQ: dict[int, bool] = {}
+_MALLOPT_DONE = False
+
+
+def _tune_glibc_malloc() -> None:
+    global _MALLOPT_DONE
+    if _MALLOPT_DONE:
+        return
+    _MALLOPT_DONE = True
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.mallopt.restype = ctypes.c_int
+        libc.mallopt(-3, 128 * 1024 * 1024)  # M_MMAP_THRESHOLD = 128 MB
+        libc.mallopt(-1, -1)                 # M_TRIM_THRESHOLD = disabled
+    except Exception:
+        pass
+
+
+def default_num_command_queues() -> int:
+    """Return configured command queue count (TT_CRYO_NUM_CQS, default 2; 1 forces 1-CQ fallback)."""
+    raw = os.environ.get("TT_CRYO_NUM_CQS", "2").strip()
+    try:
+        return 1 if int(raw) <= 1 else 2
+    except ValueError:
+        return 2
+
+
+def open_device_2cq(device_id: int = 0, *, num_command_queues: int | None = None):
+    """Open a Blackhole device with 2 command queues by default, falling back automatically to 1-CQ."""
+    _tune_glibc_malloc()
+    n_cqs = default_num_command_queues() if num_command_queues is None else int(num_command_queues)
+    if n_cqs >= 2:
+        try:
+            dev = ttnn.open_device(device_id=device_id, num_command_queues=2)
+            _DEVICE_MULTI_CQ[id(dev)] = True
+            return dev
+        except Exception:
+            pass
+    dev = ttnn.open_device(device_id=device_id)
+    _DEVICE_MULTI_CQ[id(dev)] = False
+    return dev
+
+
+def has_multi_cq(device) -> bool:
+    """Return True if device has >= 2 hardware command queues and TT_CRYO_NUM_CQS != 1."""
+    if device is None or default_num_command_queues() <= 1:
+        return False
+    key = id(device)
+    cached = _DEVICE_MULTI_CQ.get(key)
+    if cached is not None:
+        return cached
+    try:
+        ev = ttnn.record_event(device, 1)
+        ttnn.wait_for_event(0, ev)
+        _DEVICE_MULTI_CQ[key] = True
+        return True
+    except Exception:
+        _DEVICE_MULTI_CQ[key] = False
+        return False
 _OZ_CAND_COMPACT = cand_compact
 from . import proj_lerp as _proj_lerp
 from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
@@ -228,7 +290,10 @@ class Resident:
         # norm_digits: digits of the sum w |P|^2 product alone. Its element products are all positive, so every one
         # the digit pairs i + j < n cut off lowers the sum; it runs on one row per particle, so more digits there
         # cost a few percent of the cross product.
+        _tune_glibc_malloc()
         self.dev, self.n, self.n2 = dev, digits, norm_digits or digits
+        self.multi_cq = has_multi_cq(dev)
+        self._cq1_hold = []
         self.nc = coarse_digits or digits
         self.nc2 = coarse_norm_digits or (self.n2 if coarse_digits is None else coarse_digits)
         self.tab = None
@@ -359,13 +424,47 @@ class Resident:
             self._rmap_cache[key] = t
         return t
 
-    def _put(self, x, layout=ttnn.TILE_LAYOUT):
-        return ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)), dtype=ttnn.float32,
-                               layout=layout, device=self.dev)
+    def _put(self, x, layout=ttnn.TILE_LAYOUT, cq=0):
+        t = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32))
+        if cq == 1 and getattr(self, "multi_cq", False):
+            return ttnn.from_torch(t, dtype=ttnn.float32, layout=layout, device=self.dev, queue_id=1)
+        return ttnn.from_torch(t, dtype=ttnn.float32, layout=layout, device=self.dev)
 
-    def _ti(self, e, m):
+    def _ti(self, e, m, cq=0):
         e = np.pad(np.asarray(e, np.int32), (0, m - len(e))).reshape(-1, 32)
-        return ttnn.from_torch(torch.from_numpy(e), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+        t = torch.from_numpy(e)
+        if cq == 1 and getattr(self, "multi_cq", False):
+            return ttnn.from_torch(t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, queue_id=1)
+        return ttnn.from_torch(t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+
+    def _cq1_to_cq0(self):
+        if getattr(self, "multi_cq", False):
+            ev = ttnn.record_event(self.dev, 1)
+            ttnn.wait_for_event(0, ev)
+
+    def _cq0_to_cq1(self):
+        if getattr(self, "multi_cq", False):
+            ev = ttnn.record_event(self.dev, 0)
+            ttnn.wait_for_event(1, ev)
+
+    def _d2h_enqueue(self, t):
+        if getattr(self, "multi_cq", False):
+            ev0 = ttnn.record_event(self.dev, 0)
+            ttnn.wait_for_event(1, ev0)
+            h = t.cpu(blocking=False, cq_id=1)
+            ev1 = ttnn.record_event(self.dev, 1)
+            return (h, ev1, t)
+        return (ttnn.to_torch(t).numpy(), None, t)
+
+    def _d2h_finish(self, item):
+        h, ev1, dev_t = item
+        if ev1 is not None:
+            ttnn.event_synchronize(ev1)
+            arr = ttnn.to_torch(h).numpy()
+        else:
+            arr = h
+        ttnn.deallocate(dev_t)
+        return arr
 
     def _free_model_refs(self, entry):
         for r in entry["refs"]:
@@ -573,10 +672,14 @@ class Resident:
             out.append(dict(O=len(e), B=B, B2=ttnn.multiply(B, B)))
         return out
 
-    def _digits(self, X, e, rows, n=None):
+    def _digits(self, X, e, rows, n=None, tea=None):
         pr, pk = rows - int(X.shape[0]), self.Kp - int(X.shape[1])
         Xp = ttnn.pad(X, [(0, pr), (0, pk)], 0.0) if pr or pk else X
-        d = oz_cut(Xp, self._ti(e, rows), n or self.n)
+        own_tea = tea is None
+        t_e = self._ti(e, rows) if own_tea else tea
+        d = oz_cut(Xp, t_e, n or self.n)
+        if own_tea and isinstance(t_e, ttnn.Tensor):
+            ttnn.deallocate(t_e)
         if Xp is not X:
             ttnn.deallocate(Xp)
         return d
@@ -614,7 +717,8 @@ class Resident:
                     ttnn.deallocate(s); ttnn.deallocate(r[name])
                 else:
                     eb = _exp(self._rowmax(Xb))
-                    r[name + "d"], r[name + "e"] = self._digits(Xb, eb, Op, n2 if name == "B2" else n), eb
+                    teb = self._ti(eb, Op)
+                    r[name + "d"], r[name + "e"], r[name + "te"] = self._digits(Xb, eb, Op, n2 if name == "B2" else n, tea=teb), eb, teb
                     for t in (s, Xb, r[name]):
                         ttnn.deallocate(t)
                 del r[name]
@@ -623,27 +727,39 @@ class Resident:
         return [(np.ldexp(1.0, ee) * (m > 0)).astype(np.float32) for ee, m in ((e, mb), (e2, mb2))]
 
     # ---- one batch -----------------------------------------------------------------------------------------
-    def _product(self, Ad, ea, rows, r, name, n=None):
+    def _product(self, Ad, ea, rows, r, name, n=None, tea=None):
         Op = -(-r["O"] // OBLK) * OBLK
         n = n or (self.n2 if name == "B2" else self.n)
         eb = r[name + "e"]
         assert int(ea.min()) + int(eb.min()) - 2 * n > -126 and int(ea.max()) + int(eb.max()) < 127
         ts = time.time()
+        own_tea = tea is None
+        cached_teb = r.get(name + "te")
+        own_teb = cached_teb is None
         if OZ_ALL:
-            tea, teb = self._ti(ea, rows), self._ti(eb, Op)
-            res = oz_all(Ad, r[name + "d"], tea, teb, n)
+            t_ea = self._ti(ea, rows) if own_tea else tea
+            t_eb = self._ti(eb, Op) if own_teb else cached_teb
+            res = oz_all(Ad, r[name + "d"], t_ea, t_eb, n)
             if res is not None:
-                ttnn.deallocate(tea); ttnn.deallocate(teb)
+                if own_tea:
+                    ttnn.deallocate(t_ea)
+                if own_teb:
+                    ttnn.deallocate(t_eb)
                 self._sub("px_oz_s" if name == "B" else "pn_oz_s", ts)
                 return res
         else:
-            tea, teb = None, None
+            t_ea, t_eb = None, None
         S = oz_fused(Ad, r[name + "d"], n, rb=min(rows, RBLK) // 32, bt=True)
         ts = self._sub("px_oz_s" if name == "B" else "pn_oz_s", ts)
-        if tea is None:
-            tea, teb = self._ti(ea, rows), self._ti(eb, Op)
-        hi, lo = oz_combine(S, tea, teb, n)
-        ttnn.deallocate(S); ttnn.deallocate(tea); ttnn.deallocate(teb)
+        if t_ea is None:
+            t_ea = self._ti(ea, rows) if own_tea else tea
+            t_eb = self._ti(eb, Op) if own_teb else cached_teb
+        hi, lo = oz_combine(S, t_ea, t_eb, n)
+        ttnn.deallocate(S)
+        if own_tea:
+            ttnn.deallocate(t_ea)
+        if own_teb:
+            ttnn.deallocate(t_eb)
         self._sub("px_comb_s" if name == "B" else "pn_comb_s", ts)
         return hi, lo
 
@@ -932,7 +1048,7 @@ class Resident:
                                      float(np.abs(x).max()), float(np.abs(y).max())) if ok else None
         return self.phase[self.pkey] is not None
 
-    def _shift(self, U, V, tx, ty, dr, nb, rows):
+    def _shift(self, U, V, tx, ty, dr, nb, rows, hifi4_shift=False):
         """A [rows, K] = cos(th) U + sin(th) V on the chip, th = x tx + y ty: the rows of _operands without the
         upload. U, V [norm rows, K]; device row slot * nb + norm row (_layout), so the images are copied by whole tiles.
 
@@ -950,8 +1066,9 @@ class Resident:
             r = ttnn.add(px, py)
             _free(ta, tb, px, py)
             return r
-        tU, tV = (_rep(self._put(np.pad(v, ((0, nb - len(v)), (0, 0)))), rows // nb) for v in (U, V))
         if self.dev is not None and rows <= 2048:
+            tU0 = self._put(np.pad(U, ((0, nb - len(U)), (0, 0))), cq=1)
+            tV0 = self._put(np.pad(V, ((0, nb - len(V)), (0, 0))), cq=1)
             tkey = (self.pkey, rows, np.ascontiguousarray(dr, np.int32).tobytes(),
                     np.ascontiguousarray(tx, np.float32).tobytes(), np.ascontiguousarray(ty, np.float32).tobytes())
             cached = self._turn_cache.get(tkey)
@@ -964,11 +1081,15 @@ class Resident:
                 while len(self._turn_cache) > 8:
                     _, (oc, os_) = self._turn_cache.popitem(last=False)
                     _free(oc, os_)
-            cu, sv = ttnn.multiply(c, tU), ttnn.multiply(s, tV)
-            _free(tU, tV)
-            A = ttnn.add(cu, sv)
-            _free(cu, sv)
+            self._cq1_to_cq0()
+            kp_out = self.Kp if (not hifi4_shift and self.Kp >= int(c.shape[1])) else int(c.shape[1])
+            A = shift_combine(c, s, tU0, tV0, Kp=kp_out)
+            if getattr(self, "multi_cq", False):
+                self._cq1_hold.extend((tU0, tV0))
+            else:
+                _free(tU0, tV0)
             return A
+        tU, tV = (_rep(self._put(np.pad(v, ((0, nb - len(v)), (0, 0)))), rows // nb) for v in (U, V))
         return self._turn_rows(tx, ty, lin, tU, tV)
 
     def _turn_rows(self, tx, ty, lin, tU, tV):
@@ -1212,7 +1333,7 @@ class Resident:
             plo = np.where(np.isfinite(plo), plo, FARP)
             kept, rmin = [], []
         t0 = t1 = self._mark_host("host_s", t0) if (PIPE_FINE and not SUB) else self._mark("host_s", t0)
-        t_nxh, t_nxl = self._put(pad(nxh)), self._put(pad(nxl))
+        t_nxh, t_nxl = self._put(pad(nxh), cq=1), self._put(pad(nxl), cq=1)
 
         def tsum(a, b):     # TwoSum in true-fp32 eltwise ops: a + b = s + err exactly
             s_ = ttnn.add(a, b)
@@ -1263,10 +1384,13 @@ class Resident:
                     self.refs, self.bal, self.ref_key = refs, (s, s2), rkey
             last = o0 + omax >= len(eul)
             A2 = A20 * s2                       # powers of two: exact in fp32
+            tea = tea2 = None
             if ops is None:
                 A = np.multiply(A0, s, out=A0 if last else None)
                 ea = None if hifi4 else _exp(_amax(A, 1))
-                tA = self._put(A)
+                tA = self._put(A, cq=1)
+                if not hifi4:
+                    tea = self._ti(ea, rows, cq=1)
             else:                               # a row's exponent from its particle's bound: cos^2 + sin^2 = 1 to 1e-6 there
                 if hifi4:
                     ea = None
@@ -1274,9 +1398,18 @@ class Resident:
                     ea = np.zeros((rows // nb, nb), np.int32)
                     ea[:, :len(M0)] = _exp((M0 * s).max(1) * (1 + 1e-5))
                     ea = ea.reshape(-1)
-                tA = self._shift(U0 * s, V0 * s, tx, ty, dr, nb, rows)
-            tA2 = self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))))
+                tA = self._shift(U0 * s, V0 * s, tx, ty, dr, nb, rows, hifi4_shift=bool(hifi4))
+                if not hifi4:
+                    tea = self._ti(ea, rows, cq=1)
+            if not hifi4 and self.dev is not None and self.Kp >= A2.shape[1]:
+                tA2 = self._put(np.pad(A2, ((0, nb - len(A2)), (0, self.Kp - A2.shape[1]))), cq=1)
+            else:
+                tA2 = self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))), cq=1)
             if hifi4:
+                if hifi4 == 2:
+                    ea2 = _exp(_amax(A2, 1))
+                    tea2 = self._ti(ea2, nb, cq=1)
+                self._cq1_to_cq0()
                 pr_a = rows - int(tA.shape[0])
                 tAp = ttnn.pad(tA, [(0, pr_a), (0, 0)], 0.0) if pr_a else tA
                 if hifi4 == 1:
@@ -1284,15 +1417,18 @@ class Resident:
                     tA2p = ttnn.pad(tA2, [(0, pr_a2), (0, 0)], 0.0) if pr_a2 else tA2
                     Ad = A2d = ea2 = None
                 else:
-                    ea2 = _exp(_amax(A2, 1))
-                    A2d = self._digits(tA2, ea2, nb, n2)
+                    A2d = self._digits(tA2, ea2, nb, n2, tea=tea2)
                     Ad = tA2p = None
             else:
                 ea2 = _exp(_amax(A2, 1))
-                Ad, A2d = self._digits(tA, ea, rows, n), self._digits(tA2, ea2, nb, n2)
+                tea2 = self._ti(ea2, nb, cq=1)
+                self._cq1_to_cq0()
+                Ad = self._digits(tA, ea, rows, n, tea=tea)
+                A2d = self._digits(tA2, ea2, nb, n2, tea=tea2)
                 tAp = tA2p = None
-            pipe = COARSE_PIPE and (prior is not None) and (not SUB) and (rmin_exact or rmin_onchip or skip_rmin)
+            pipe = COARSE_PIPE and (not SUB) and ((prior is None) or rmin_exact or rmin_onchip or skip_rmin)
             t0 = self._mark_host("imgdig_s", t0) if (PIPE_FINE and pipe) else self._mark("imgdig_s", t0, (rows, nb, self.Kp))
+            pending_d2h = []
             oo = o0
             for r in refs:
                 if hifi4:
@@ -1326,7 +1462,7 @@ class Resident:
                         D = ttnn.subtract(sh, Ch)
                         Cl = lo = None
                     else:
-                        Nh, Nl = self._product(A2d, ea2, nb, r, "B2", n2)
+                        Nh, Nl = self._product(A2d, ea2, nb, r, "B2", n2, tea=tea2)
                         ts = time.time()
                         sh, se = tsum(ttnn.multiply(Nh, 0.5), ttnn.add(ttnn.multiply(Nh, 0.0), t_nxh))
                         lo = ttnn.add(ttnn.add(se, ttnn.multiply(Nl, 0.5)), t_nxl)
@@ -1358,8 +1494,8 @@ class Resident:
                         D = ttnn.subtract(ttnn.add(sh, lo), Ch)
                         Cl = None
                 else:
-                    Ch, Cl = self._product(Ad, ea, rows, r, "B", n)
-                    Nh, Nl = self._product(A2d, ea2, nb, r, "B2", n2)
+                    Ch, Cl = self._product(Ad, ea, rows, r, "B", n, tea=tea)
+                    Nh, Nl = self._product(A2d, ea2, nb, r, "B2", n2, tea=tea2)
                     ts = time.time()
                     t_ph = t_pl = None
                     if prior is not None:
@@ -1383,7 +1519,8 @@ class Resident:
                     rmap_t = self._get_row_map(rows, dr) if use_rm else None
                     if self.dev is not None:
                         D = d2_assemble(Ch, Cl, Nh, Nl, t_nxh, t_nxl, t_ph, t_pl,
-                                        row_map_t=rmap_t, R_out=len(dr) if use_rm else 0)
+                                        row_map_t=rmap_t, R_out=len(dr) if use_rm else 0,
+                                        scale2=(prior is None))
                         sh = lo = None
                         for t in (Nh, Nl):
                             ttnn.deallocate(t)
@@ -1408,9 +1545,16 @@ class Resident:
                 if not pipe:
                     t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, -(-r["O"] // OBLK), prior is not None))
                 if prior is None:
-                    d_arr = ttnn.to_torch(D).numpy()
-                    d_view = d_arr[:, :r["O"]] if (not hifi4 and self.dev is not None) else d_arr[dr, :r["O"]]
-                    np.multiply(d_view, 2.0, out=out[:, oo:oo + r["O"]])     # the chip holds d2 / 2
+                    scaled_on_dev = (not hifi4 and self.dev is not None)
+                    if self.multi_cq and len(refs) > 1:
+                        pending_d2h.append((self._d2h_enqueue(D), oo, r["O"], scaled_on_dev))
+                        D = None  # freed in _d2h_finish
+                    else:
+                        d_arr = ttnn.to_torch(D).numpy()
+                        if scaled_on_dev:
+                            out[:, oo:oo + r["O"]] = d_arr[:, :r["O"]]
+                        else:
+                            np.multiply(d_arr[dr, :r["O"]], 2.0, out=out[:, oo:oo + r["O"]])     # the chip holds d2 / 2
                 else:                           # the row minima come back; the matrix waits for its window
                     if not skip_rmin:
                         if rmin_exact:
@@ -1436,11 +1580,27 @@ class Resident:
                 for t in (Ch, Cl, sh, lo) + ((D,) if prior is None else ()):
                     if t is not None:
                         ttnn.deallocate(t)
-            if pipe and refs:
-                t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, True, bool(hifi4), bool(rmin_exact)), len(refs))
-            for t in (tAp if tAp is not tA else None, tA2p if tA2p is not tA2 else None, tA, tA2, Ad, A2d):
+            if pending_d2h:
+                for item, oo_i, O_i, scaled_on_dev in pending_d2h:
+                    d_arr = self._d2h_finish(item)
+                    if scaled_on_dev:
+                        out[:, oo_i:oo_i + O_i] = d_arr[:, :O_i]
+                    else:
+                        np.multiply(d_arr[dr, :O_i], 2.0, out=out[:, oo_i:oo_i + O_i])
+                pending_d2h.clear()
+                t0 = self._mark_host("read_s", t0)
+            elif pipe and refs:
+                if prior is None:
+                    t0 = self._mark_host("prod_s", t0)
+                else:
+                    t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, True, bool(hifi4), bool(rmin_exact)), len(refs))
+            self._cq0_to_cq1()
+            for t in (tAp if tAp is not tA else None, tA2p if tA2p is not tA2 else None, tA, tA2, Ad, A2d, tea, tea2):
                 if t is not None:
                     ttnn.deallocate(t)
+            if self._cq1_hold:
+                _free(*self._cq1_hold)
+                self._cq1_hold.clear()
             if rkey is None:
                 for r in refs:
                     for v in r.values():
@@ -1465,6 +1625,7 @@ class Resident:
                 self._mark_host("read_s", t0)
             else:
                 self._mark("read_s", t0)
+        self._cq0_to_cq1()
         for t in (t_nxh, t_nxl):
             ttnn.deallocate(t)
         c = self.c

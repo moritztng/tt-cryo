@@ -49,10 +49,10 @@ def proj_lerp(table, idx, frc):
     reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=acc(table) + acc(idx) + acc(frc), runtime_args=rt,
                                    common_runtime_args=[table.buffer_address(), idx.buffer_address(), frc.buffer_address()],
-                                   config=ttnn.ReaderConfigDescriptor())
+                                   config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=acc(out), runtime_args=rt,
-                                   common_runtime_args=[out.buffer_address()], config=ttnn.WriterConfigDescriptor())
+                                   common_runtime_args=[out.buffer_address()], config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None))
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for i in (CB_V, CB_F, CB_X, CB_Y):
@@ -94,7 +94,7 @@ def corner_table(pages, table, X, Y):
     k = ttnn.KernelDescriptor(kernel_source=str(TAB_DIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                               core_ranges=grid, compile_time_args=acc(pages) + acc(table), runtime_args=rt,
                               common_runtime_args=[pages.buffer_address(), table.buffer_address(), X, X * Y, nvox],
-                              config=ttnn.ReaderConfigDescriptor())
+                              config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
     ttnn.generic_op([pages, table], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
 
 
@@ -371,7 +371,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                                    common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address(),
                                                         NC, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"]]
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
-                                   config=ttnn.ReaderConfigDescriptor())
+                                   config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
     if fold == 4:
         from .proj_rot_fused import get_fused_fold_paths
         c_src, w_src = get_fused_fold_paths(ROT_DIR)
@@ -386,7 +386,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                                    common_runtime_args=[out.buffer_address(), lane_map.buffer_address(), table.buffer_address(),
                                                         NC, SP, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"]]
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
-                                   config=ttnn.WriterConfigDescriptor())
+                                   config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None))
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for i in (CB_V, CB_F, CB_X, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_A, CB_GB, CB_ACC, CB_B, 20):
@@ -409,6 +409,12 @@ proj_rot.last_variant = (1, 0)
 PAGES_DIR = kernel_dir("direct_pages")
 
 
+_DIRECT_PAGES_PLAN_CACHE: dict[tuple, tuple] = {}
+_DP_FPATH = getattr(getattr(getattr(ttnn, 'KernelDescriptor', None), 'SourceType', None), 'FILE_PATH', None)
+_DP_RCFG = (ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None)
+_DP_WCFG = (ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None)
+
+
 def direct_pages(xy, G, params, n, NC, W):
     """Fused on-chip image-page builder for proj_rot's HALF layout: one generic_op replacing ~29 ttnn ops.
 
@@ -422,40 +428,47 @@ def direct_pages(xy, G, params, n, NC, W):
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([n, NC, 32, 32 * (2 * W + 1)]), ttnn.float32, ttnn.TILE_LAYOUT,
                                          dev, ttnn.DRAM_MEMORY_CONFIG)
     g = dev.compute_with_storage_grid_size()
-    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, U, 0)
+    pkey = (int(g.x), int(g.y), U)
+    plan = _DIRECT_PAGES_PLAN_CACHE.get(pkey)
+    if plan is None:
+        _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, U, 0)
 
-    def cb(i, dt, page, depth):
-        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
-        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
+        def cb(i, dt, page, depth):
+            fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
+            return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
 
-    f32 = ttnn.float32
-    cbs = [cb(0, f32, _PAGE, 8), cb(1, ttnn.uint32, _PAGE, 2), cb(2, f32, _PAGE, 2),
-           cb(3, f32, _PAGE, 2), cb(16, f32, _PAGE, 4)]
-    rt = ttnn.RuntimeArgs()
-    first = 0
-    for group, per in ((cg1, w1), (cg2, w2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rt[cx][cy] = [first, per]
-                    first += per
-    assert first == U
-    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    src = lambda name: str(PAGES_DIR / name)  # noqa: E731
-    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+        f32 = ttnn.float32
+        cbs = [cb(0, f32, _PAGE, 8), cb(1, ttnn.uint32, _PAGE, 2), cb(2, f32, _PAGE, 2),
+               cb(3, f32, _PAGE, 2), cb(16, f32, _PAGE, 4)]
+        rt = ttnn.RuntimeArgs()
+        first = 0
+        for group, per in ((cg1, w1), (cg2, w2)):
+            for cr in group.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        rt[cx][cy] = [first, per]
+                        first += per
+        assert first == U
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+        r_ct = acc(xy) + acc(G) + acc(params)
+        w_ct = acc(out)
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for i in (0, 2):
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        plan = (grid, rt, cbs, r_ct, w_ct, cfg,
+                str(PAGES_DIR / "reader.cpp"), str(PAGES_DIR / "writer.cpp"), str(PAGES_DIR / "compute.cpp"))
+        _DIRECT_PAGES_PLAN_CACHE[pkey] = plan
+    grid, rt, cbs, r_ct, w_ct, cfg, r_src, w_src, c_src = plan
     common = [xy.buffer_address(), G.buffer_address(), params.buffer_address(), out.buffer_address(), NC, n, W]
-    reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(xy) + acc(G) + acc(params), runtime_args=rt,
-                                   common_runtime_args=common, config=ttnn.ReaderConfigDescriptor())
-    writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=acc(out), runtime_args=rt,
-                                   common_runtime_args=common, config=ttnn.WriterConfigDescriptor())
-    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-    modes = [ttnn.UnpackToDestMode.Default] * 64
-    for i in (0, 2):
-        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    cfg.unpack_to_dest_mode = modes
-    compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
+    reader = ttnn.KernelDescriptor(kernel_source=r_src, source_type=_DP_FPATH, core_ranges=grid,
+                                   compile_time_args=r_ct, runtime_args=rt,
+                                   common_runtime_args=common, config=_DP_RCFG)
+    writer = ttnn.KernelDescriptor(kernel_source=w_src, source_type=_DP_FPATH, core_ranges=grid,
+                                   compile_time_args=w_ct, runtime_args=rt,
+                                   common_runtime_args=common, config=_DP_WCFG)
+    compute = ttnn.KernelDescriptor(kernel_source=c_src, source_type=_DP_FPATH, core_ranges=grid,
                                     compile_time_args=[], runtime_args=rt, common_runtime_args=common, config=cfg)
     ttnn.generic_op([xy, G, params, out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return out
@@ -701,12 +714,12 @@ def fold_lanes_fp32(D):
         reader = ttnn.KernelDescriptor(
             kernel_source=r_src, source_type=src_t, core_ranges=grid,
             compile_time_args=acc(tin), runtime_args=rt,
-            common_runtime_args=[tin.buffer_address(), n_in], config=ttnn.ReaderConfigDescriptor(),
+            common_runtime_args=[tin.buffer_address(), n_in], config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None),
         )
         writer = ttnn.KernelDescriptor(
             kernel_source=w_src, source_type=src_t, core_ranges=grid,
             compile_time_args=acc(tout), runtime_args=rt,
-            common_runtime_args=[tout.buffer_address()], config=ttnn.WriterConfigDescriptor(),
+            common_runtime_args=[tout.buffer_address()], config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None),
         )
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
