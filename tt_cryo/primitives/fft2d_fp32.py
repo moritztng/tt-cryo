@@ -296,7 +296,18 @@ class FFT2DFP32:
         return min(w, ((w_half + 31) // 32) * 32)
 
     def _from_tt(self, tensor: Any) -> np.ndarray:
-        return self._ttnn.to_torch(tensor).to(self._torch.float32).numpy()
+        ttnn = self._ttnn
+        if tensor.layout == ttnn.TILE_LAYOUT:
+            shape = tuple(int(d) for d in tensor.shape)
+            vol = 1
+            for d in shape:
+                vol *= d
+            if vol >= 1024 * 1024 and len(shape) >= 2 and shape[-2] % 32 == 0 and shape[-1] % 32 == 0:
+                rm = ttnn.untilize(tensor)
+                out = ttnn.to_torch(rm).to(self._torch.float32).numpy()
+                ttnn.deallocate(rm)
+                return out
+        return ttnn.to_torch(tensor).to(self._torch.float32).numpy()
 
     def _reshape_tile_fast(self, t: Any, new_shape: tuple[int, ...]) -> Any:
         """Fast tile-layout reshape avoiding slow generic TILE reshape when inner dim changes."""
