@@ -241,6 +241,7 @@ def estimate_trajectories_gp(
     pixel_size_a: float = 1.0,
     max_shift_px: float = 20.0,
     max_lbfgs_iter: int = 35,
+    precomputed_spatial: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     """Estimate smooth per-particle, per-frame trajectories ``(P, F, 2)`` in pixels.
 
@@ -269,7 +270,7 @@ def estimate_trajectories_gp(
     lam_vel = 1.0 / (sig_vel_px * sig_vel_px)
     lam_acc = 1.0 / (sig_acc_px * sig_acc_px)
 
-    k_inv, eigvals_inv, eigvecs = _spatial_precision_eig(coords_angst, s_div)
+    k_inv, eigvals_inv, eigvecs = precomputed_spatial if precomputed_spatial is not None else _spatial_precision_eig(coords_angst, s_div)
     g_vel, g_acc = _build_temporal_operators(n_frames)
 
     snr_scale = float(np.clip(np.median(peak_snr), 1.0, 100.0))
@@ -521,6 +522,21 @@ def polish_particles_from_arrays(
             chip=cfg.chip,
         )
 
+        # Overlap pure-host GP spatial eigendecomp + dose weights with Blackhole xcorr
+        precomp_box: list[Any] = [None, None, None]
+        precomp_thread = None
+        if engine.device is not None and n_frames > 1:
+            import threading
+
+            def _precomp_host() -> None:
+                precomp_box[0] = _spatial_precision_eig(coords_angst, cfg.s_div)
+                _, _, k2_loc = rfft2_freq_grid(h, cfg.pixel_size_a)
+                precomp_box[1] = k2_loc
+                precomp_box[2] = grant_grigorieff_dose_weights(n_frames, cfg.dose_per_frame, k2_loc)
+
+            precomp_thread = threading.Thread(target=_precomp_host, daemon=True)
+            precomp_thread.start()
+
         # 1. Batched per-particle, per-frame 2D Fourier cross-correlation on Blackhole
         t_xc0 = time.perf_counter()
         resident_chunks: list[tuple[Any, ...]] = []
@@ -549,6 +565,8 @@ def polish_particles_from_arrays(
         try:
             # 2. Spatial-temporal Gaussian-process trajectory estimation
             t_gp0 = time.perf_counter()
+            if precomp_thread is not None:
+                precomp_thread.join()
             trajectories = estimate_trajectories_gp(
                 cc_patches,
                 coords_angst,
@@ -559,13 +577,18 @@ def polish_particles_from_arrays(
                 pixel_size_a=cfg.pixel_size_a,
                 max_shift_px=cfg.max_shift_px,
                 max_lbfgs_iter=cfg.max_lbfgs_iter,
+                precomputed_spatial=precomp_box[0],
             )
             gp_s = time.perf_counter() - t_gp0
 
             # 3. Single-pass on-device separable phase-shift + dose-weighted re-extraction & B-factors
             t_re0 = time.perf_counter()
-            _, _, k2 = rfft2_freq_grid(h, cfg.pixel_size_a)
-            dose_weights = grant_grigorieff_dose_weights(n_frames, cfg.dose_per_frame, k2)
+            if precomp_box[1] is not None and precomp_box[2] is not None:
+                k2 = precomp_box[1]
+                dose_weights = precomp_box[2]
+            else:
+                _, _, k2 = rfft2_freq_grid(h, cfg.pixel_size_a)
+                dose_weights = grant_grigorieff_dose_weights(n_frames, cfg.dose_per_frame, k2)
             if engine.device is not None and resident_chunks and ref_rfft_cached is not None:
                 chunks_to_consume = resident_chunks
                 resident_chunks = []

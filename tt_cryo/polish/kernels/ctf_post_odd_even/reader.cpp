@@ -66,34 +66,34 @@ void kernel_main() {
         cb_reserve_back(8, 1);
         noc_async_read_tile(kt, mask_acc, get_write_ptr(8));
         if (accum) {
-            cb_reserve_back(25, 1);
-            cb_reserve_back(26, 1);
-            noc_async_read_tile(kt, o0_acc, get_write_ptr(25));
-            noc_async_read_tile(kt, o1_acc, get_write_ptr(26));
+            cb_reserve_back(9, 1);
+            cb_reserve_back(10, 1);
+            noc_async_read_tile(kt, o0_acc, get_write_ptr(9));
+            noc_async_read_tile(kt, o1_acc, get_write_ptr(10));
             if (do_even) {
-                cb_reserve_back(27, 1);
-                cb_reserve_back(28, 1);
-                cb_reserve_back(29, 1);
-                cb_reserve_back(30, 1);
-                cb_reserve_back(31, 1);
-                noc_async_read_tile(kt, o2_acc, get_write_ptr(27));
-                noc_async_read_tile(kt, o3_acc, get_write_ptr(28));
-                noc_async_read_tile(kt, o4_acc, get_write_ptr(29));
-                noc_async_read_tile(kt, o5_acc, get_write_ptr(30));
-                noc_async_read_tile(kt, o6_acc, get_write_ptr(31));
+                cb_reserve_back(11, 1);
+                cb_reserve_back(12, 1);
+                cb_reserve_back(13, 1);
+                cb_reserve_back(14, 1);
+                cb_reserve_back(15, 1);
+                noc_async_read_tile(kt, o2_acc, get_write_ptr(11));
+                noc_async_read_tile(kt, o3_acc, get_write_ptr(12));
+                noc_async_read_tile(kt, o4_acc, get_write_ptr(13));
+                noc_async_read_tile(kt, o5_acc, get_write_ptr(14));
+                noc_async_read_tile(kt, o6_acc, get_write_ptr(15));
             }
         }
         noc_async_read_barrier();
         cb_push_back(8, 1);
         if (accum) {
-            cb_push_back(25, 1);
-            cb_push_back(26, 1);
+            cb_push_back(9, 1);
+            cb_push_back(10, 1);
             if (do_even) {
-                cb_push_back(27, 1);
-                cb_push_back(28, 1);
-                cb_push_back(29, 1);
-                cb_push_back(30, 1);
-                cb_push_back(31, 1);
+                cb_push_back(11, 1);
+                cb_push_back(12, 1);
+                cb_push_back(13, 1);
+                cb_push_back(14, 1);
+                cb_push_back(15, 1);
             }
         }
 

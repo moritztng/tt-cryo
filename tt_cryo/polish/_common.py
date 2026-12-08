@@ -1704,19 +1704,34 @@ class BlackholeFourierEngine:
                 cc_patch = self._ifft2_half_transposed_to_patch_device(pr_4d, pi_4d, b_fixed, n, slice_size)
                 ttnn.deallocate(pr_4d)
                 ttnn.deallocate(pi_4d)
+                if self.precision != "fp32":
+                    cc_out = ttnn.typecast(cc_patch, ttnn.bfloat16)
+                    ttnn.deallocate(cc_patch)
+                else:
+                    cc_out = cc_patch
                 if chunk_idx % 4 == 0:
                     self.record_aiclk()
-                pending_cc.append((p0, p1, cc_patch))
+                pending_cc.append((p0, p1, cc_out))
 
             self.record_aiclk()
-            for p0, p1, cc_patch in pending_cc:
-                cp = p1 - p0
-                host_patch = self._download_fast_f32(cc_patch)[: cp * n_frames]
-                ttnn.deallocate(cc_patch)
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _copy_cc(p0_i: int, p1_i: int, cp_i: int, t_host: Any) -> None:
+                hp = t_host.float().numpy()[: cp_i * n_frames]
                 if slice_size != patch_size:
                     off = (slice_size - patch_size) // 2
-                    host_patch = host_patch[:, off : off + patch_size, off : off + patch_size]
-                cc_patches[p0:p1] = host_patch.reshape(cp, n_frames, patch_size, patch_size)
+                    hp = hp[:, off : off + patch_size, off : off + patch_size]
+                cc_patches[p0_i:p1_i] = hp.reshape(cp_i, n_frames, patch_size, patch_size)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = []
+                for p0, p1, cc_out in pending_cc:
+                    cp = p1 - p0
+                    t_host = ttnn.to_torch(cc_out)
+                    ttnn.deallocate(cc_out)
+                    futs.append(pool.submit(_copy_cc, p0, p1, cp, t_host))
+                for f in futs:
+                    f.result()
             pending_cc.clear()
 
             ref_pow_host = self._download_fp32(ref_pow_acc).T[:, :w_half].astype(np.float64)

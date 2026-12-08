@@ -51,7 +51,9 @@ void kernel_main() {
             // Step 2: odd_re += (-sg)*a, odd_im += (-sg)*im
             const uint32_t cb_o0 = is_last ? 16 : 25;
             const uint32_t cb_o1 = is_last ? 17 : 26;
-            if (has_prev) { cb_wait_front(25, 1); cb_wait_front(26, 1); }
+            const uint32_t p0 = (rt == 0) ? 9 : 25;
+            const uint32_t p1 = (rt == 0) ? 10 : 26;
+            if (has_prev) { cb_wait_front(p0, 1); cb_wait_front(p1, 1); }
             cb_reserve_back(cb_o0, 1);
             cb_reserve_back(cb_o1, 1);
 
@@ -63,9 +65,9 @@ void kernel_main() {
             copy_tile_to_dst_init_short(24); copy_tile(24, 0, 1); // im
             mul_binary_tile_init();          mul_binary_tile(2, 1, 1); // ctf*im
             if (has_prev) {
-                copy_tile_to_dst_init_short(25); copy_tile(25, 0, 3);
+                copy_tile_to_dst_init_short(p0); copy_tile(p0, 0, 3);
                 add_binary_tile_init();          add_binary_tile(0, 3, 0);
-                copy_tile_to_dst_init_short(26); copy_tile(26, 0, 3);
+                copy_tile_to_dst_init_short(p1); copy_tile(p1, 0, 3);
                 add_binary_tile_init();          add_binary_tile(1, 3, 1);
             }
             tile_regs_commit();
@@ -73,7 +75,7 @@ void kernel_main() {
             pack_tile(0, cb_o0);
             pack_tile(1, cb_o1);
             tile_regs_release();
-            if (has_prev) { cb_pop_front(25, 1); cb_pop_front(26, 1); }
+            if (has_prev) { cb_pop_front(p0, 1); cb_pop_front(p1, 1); }
             cb_push_back(cb_o0, 1);
             cb_push_back(cb_o1, 1);
 
@@ -82,7 +84,10 @@ void kernel_main() {
                 const uint32_t cb_o2 = is_last ? 18 : 27;
                 const uint32_t cb_o3 = is_last ? 19 : 28;
                 const uint32_t cb_o4 = is_last ? 20 : 29;
-                if (has_prev) { cb_wait_front(27, 1); cb_wait_front(28, 1); cb_wait_front(29, 1); }
+                const uint32_t p2 = (rt == 0) ? 11 : 27;
+                const uint32_t p3 = (rt == 0) ? 12 : 28;
+                const uint32_t p4 = (rt == 0) ? 13 : 29;
+                if (has_prev) { cb_wait_front(p2, 1); cb_wait_front(p3, 1); cb_wait_front(p4, 1); }
                 cb_reserve_back(cb_o2, 1);
                 cb_reserve_back(cb_o3, 1);
                 cb_reserve_back(cb_o4, 1);
@@ -102,11 +107,11 @@ void kernel_main() {
                 mul_binary_tile_init();         mul_binary_tile(3, 2, 2); // b*cg^2
 
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(27); copy_tile(27, 0, 3);
+                    copy_tile_to_dst_init_short(p2); copy_tile(p2, 0, 3);
                     add_binary_tile_init();          add_binary_tile(0, 3, 0);
-                    copy_tile_to_dst_init_short(28); copy_tile(28, 0, 3);
+                    copy_tile_to_dst_init_short(p3); copy_tile(p3, 0, 3);
                     add_binary_tile_init();          add_binary_tile(1, 3, 1);
-                    copy_tile_to_dst_init_short(29); copy_tile(29, 0, 3);
+                    copy_tile_to_dst_init_short(p4); copy_tile(p4, 0, 3);
                     add_binary_tile_init();          add_binary_tile(2, 3, 2);
                 }
                 tile_regs_commit();
@@ -115,7 +120,7 @@ void kernel_main() {
                 pack_tile(1, cb_o3);
                 pack_tile(2, cb_o4);
                 tile_regs_release();
-                if (has_prev) { cb_pop_front(27, 1); cb_pop_front(28, 1); cb_pop_front(29, 1); }
+                if (has_prev) { cb_pop_front(p2, 1); cb_pop_front(p3, 1); cb_pop_front(p4, 1); }
                 cb_push_back(cb_o2, 1);
                 cb_push_back(cb_o3, 1);
                 cb_push_back(cb_o4, 1);
@@ -123,7 +128,9 @@ void kernel_main() {
                 // Step 4: g1r += (-cg)*a, g1i += (-cg)*im
                 const uint32_t cb_o5 = is_last ? 21 : 30;
                 const uint32_t cb_o6 = is_last ? 22 : 31;
-                if (has_prev) { cb_wait_front(30, 1); cb_wait_front(31, 1); }
+                const uint32_t p5 = (rt == 0) ? 14 : 30;
+                const uint32_t p6 = (rt == 0) ? 15 : 31;
+                if (has_prev) { cb_wait_front(p5, 1); cb_wait_front(p6, 1); }
                 cb_reserve_back(cb_o5, 1);
                 cb_reserve_back(cb_o6, 1);
 
@@ -135,9 +142,9 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(24); copy_tile(24, 0, 1); // im
                 mul_binary_tile_init();          mul_binary_tile(2, 1, 1); // (-cg)*im
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(30); copy_tile(30, 0, 3);
+                    copy_tile_to_dst_init_short(p5); copy_tile(p5, 0, 3);
                     add_binary_tile_init();          add_binary_tile(0, 3, 0);
-                    copy_tile_to_dst_init_short(31); copy_tile(31, 0, 3);
+                    copy_tile_to_dst_init_short(p6); copy_tile(p6, 0, 3);
                     add_binary_tile_init();          add_binary_tile(1, 3, 1);
                 }
                 tile_regs_commit();
@@ -145,7 +152,7 @@ void kernel_main() {
                 pack_tile(0, cb_o5);
                 pack_tile(1, cb_o6);
                 tile_regs_release();
-                if (has_prev) { cb_pop_front(30, 1); cb_pop_front(31, 1); }
+                if (has_prev) { cb_pop_front(p5, 1); cb_pop_front(p6, 1); }
                 cb_push_back(cb_o5, 1);
                 cb_push_back(cb_o6, 1);
             }

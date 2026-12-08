@@ -46,7 +46,7 @@ void kernel_main() {
                 const uint32_t c0 = is_last ? 16 : 13;
                 const uint32_t c1 = is_last ? 17 : 14;
                 const uint32_t c2 = is_last ? 18 : 15;
-                if (has_prev) { cb_wait_front(13, 1); cb_wait_front(14, 1); cb_wait_front(15, 1); }
+                if (has_prev) { if (rt == 0) cb_wait_front(12, 3); else { cb_wait_front(13, 1); cb_wait_front(14, 1); cb_wait_front(15, 1); } }
                 cb_reserve_back(c0, 1); cb_reserve_back(c1, 1); cb_reserve_back(c2, 1);
 
                 tile_regs_acquire();
@@ -59,7 +59,7 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(11); copy_tile(11, 0, 3);
                 mul_binary_tile_init();          mul_binary_tile(0, 3, 0);
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(13); copy_tile(13, 0, 1);
+                    if (rt == 0) { copy_tile_to_dst_init_short(12); copy_tile(12, 0, 1); } else { copy_tile_to_dst_init_short(13); copy_tile(13, 0, 1); }
                     add_binary_tile_init();          add_binary_tile(0, 1, 0);
                 }
 
@@ -75,7 +75,7 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(11); copy_tile(11, 0, 3);
                 mul_binary_tile_init();          mul_binary_tile(1, 3, 1);
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(14); copy_tile(14, 0, 2);
+                    if (rt == 0) { copy_tile_to_dst_init_short(12); copy_tile(12, 1, 2); } else { copy_tile_to_dst_init_short(14); copy_tile(14, 0, 2); }
                     add_binary_tile_init();          add_binary_tile(1, 2, 1);
                 }
 
@@ -88,7 +88,7 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(11); copy_tile(11, 0, 3);
                 mul_binary_tile_init();          mul_binary_tile(2, 3, 2);
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(15); copy_tile(15, 0, 3);
+                    if (rt == 0) { copy_tile_to_dst_init_short(12); copy_tile(12, 2, 3); } else { copy_tile_to_dst_init_short(15); copy_tile(15, 0, 3); }
                     add_binary_tile_init();          add_binary_tile(2, 3, 2);
                 }
 
@@ -96,7 +96,7 @@ void kernel_main() {
                 tile_regs_wait();
                 pack_tile(0, c0); pack_tile(1, c1); pack_tile(2, c2);
                 tile_regs_release();
-                if (has_prev) { cb_pop_front(13, 1); cb_pop_front(14, 1); cb_pop_front(15, 1); }
+                if (has_prev) { if (rt == 0) cb_pop_front(12, 3); else { cb_pop_front(13, 1); cb_pop_front(14, 1); cb_pop_front(15, 1); } }
                 cb_push_back(c0, 1); cb_push_back(c1, 1); cb_push_back(c2, 1);
             }
 
@@ -105,7 +105,7 @@ void kernel_main() {
                 const uint32_t c0 = is_last ? 19 : 25;
                 const uint32_t c1 = is_last ? 20 : 26;
                 const uint32_t c2 = is_last ? 21 : 27;
-                if (has_prev) { cb_wait_front(25, 1); cb_wait_front(26, 1); cb_wait_front(27, 1); }
+                if (has_prev) { if (rt == 0) cb_wait_front(12, 3); else { cb_wait_front(25, 1); cb_wait_front(26, 1); cb_wait_front(27, 1); } }
                 cb_reserve_back(c0, 1); cb_reserve_back(c1, 1); cb_reserve_back(c2, 1);
 
                 tile_regs_acquire();
@@ -120,7 +120,7 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(10); copy_tile(10, 0, 1);
                 mul_binary_tile_init();          mul_binary_tile(0, 1, 0);
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(25); copy_tile(25, 0, 1);
+                    if (rt == 0) { copy_tile_to_dst_init_short(12); copy_tile(12, 0, 1); } else { copy_tile_to_dst_init_short(25); copy_tile(25, 0, 1); }
                     add_binary_tile_init();          add_binary_tile(0, 1, 0);
                 }
 
@@ -135,7 +135,7 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(10); copy_tile(10, 0, 2);
                 mul_binary_tile_init();          mul_binary_tile(1, 2, 1);
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(26); copy_tile(26, 0, 2);
+                    if (rt == 0) { copy_tile_to_dst_init_short(12); copy_tile(12, 1, 2); } else { copy_tile_to_dst_init_short(26); copy_tile(26, 0, 2); }
                     add_binary_tile_init();          add_binary_tile(1, 2, 1);
                 }
 
@@ -163,7 +163,7 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(11); copy_tile(11, 0, 1);
                 mul_binary_tile_init();          mul_binary_tile(0, 1, 0);
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(27); copy_tile(27, 0, 1);
+                    if (rt == 0) { copy_tile_to_dst_init_short(12); copy_tile(12, 2, 1); } else { copy_tile_to_dst_init_short(27); copy_tile(27, 0, 1); }
                     add_binary_tile_init();          add_binary_tile(0, 1, 0);
                 }
                 tile_regs_commit();
@@ -171,7 +171,7 @@ void kernel_main() {
                 pack_tile(0, c2);
                 tile_regs_release();
 
-                if (has_prev) { cb_pop_front(25, 1); cb_pop_front(26, 1); cb_pop_front(27, 1); }
+                if (has_prev) { if (rt == 0) cb_pop_front(12, 3); else { cb_pop_front(25, 1); cb_pop_front(26, 1); cb_pop_front(27, 1); } }
                 cb_push_back(c0, 1); cb_push_back(c1, 1); cb_push_back(c2, 1);
             }
 
@@ -180,7 +180,7 @@ void kernel_main() {
                 const uint32_t c0 = is_last ? 22 : 28;
                 const uint32_t c1 = is_last ? 23 : 29;
                 const uint32_t c2 = is_last ? 24 : 30;
-                if (has_prev) { cb_wait_front(28, 1); cb_wait_front(29, 1); cb_wait_front(30, 1); }
+                if (has_prev) { if (rt == 0) cb_wait_front(12, 3); else { cb_wait_front(28, 1); cb_wait_front(29, 1); cb_wait_front(30, 1); } }
                 cb_reserve_back(c0, 1); cb_reserve_back(c1, 1); cb_reserve_back(c2, 1);
 
                 tile_regs_acquire();
@@ -195,7 +195,7 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(10); copy_tile(10, 0, 1);
                 mul_binary_tile_init();          mul_binary_tile(0, 1, 0);
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(28); copy_tile(28, 0, 1);
+                    if (rt == 0) { copy_tile_to_dst_init_short(12); copy_tile(12, 0, 1); } else { copy_tile_to_dst_init_short(28); copy_tile(28, 0, 1); }
                     add_binary_tile_init();          add_binary_tile(0, 1, 0);
                 }
 
@@ -210,7 +210,7 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(10); copy_tile(10, 0, 2);
                 mul_binary_tile_init();          mul_binary_tile(1, 2, 1);
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(29); copy_tile(29, 0, 2);
+                    if (rt == 0) { copy_tile_to_dst_init_short(12); copy_tile(12, 1, 2); } else { copy_tile_to_dst_init_short(29); copy_tile(29, 0, 2); }
                     add_binary_tile_init();          add_binary_tile(1, 2, 1);
                 }
                 tile_regs_commit();
@@ -230,7 +230,7 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(11); copy_tile(11, 0, 1);
                 mul_binary_tile_init();          mul_binary_tile(0, 1, 0);
                 if (has_prev) {
-                    copy_tile_to_dst_init_short(30); copy_tile(30, 0, 1);
+                    if (rt == 0) { copy_tile_to_dst_init_short(12); copy_tile(12, 2, 1); } else { copy_tile_to_dst_init_short(30); copy_tile(30, 0, 1); }
                     add_binary_tile_init();          add_binary_tile(0, 1, 0);
                 }
                 tile_regs_commit();
@@ -238,7 +238,7 @@ void kernel_main() {
                 pack_tile(0, c2);
                 tile_regs_release();
 
-                if (has_prev) { cb_pop_front(28, 1); cb_pop_front(29, 1); cb_pop_front(30, 1); }
+                if (has_prev) { if (rt == 0) cb_pop_front(12, 3); else { cb_pop_front(28, 1); cb_pop_front(29, 1); cb_pop_front(30, 1); } }
                 cb_push_back(c0, 1); cb_push_back(c1, 1); cb_push_back(c2, 1);
             }
 
