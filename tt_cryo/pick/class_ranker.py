@@ -616,7 +616,7 @@ class TTNNClassRanker:
             compute_kernel_config=self.compute_config,
         )
         ttnn.deallocate(x_t)
-        out = ttnn.sum(partial, dim=0, memory_config=ttnn.L1_MEMORY_CONFIG)
+        out = ttnn.sum(partial, dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(partial)
         return out
 
