@@ -1029,7 +1029,7 @@ class MotionCor3Engine:
             else self.fft
         )
         self._corner_dft_cache: dict[tuple[int, int, int, int], tuple[Any, Any, Any, Any]] = {}
-        self._sp_freq_cache: dict[tuple[int, int, int], tuple[Any, Any]] = {}
+        self._sp_freq_cache: dict[tuple[int, int, int], tuple[Any, ...]] = {}
         self._sp_dw_cache: dict[tuple[Any, ...], tuple[Any, dict[float, Any]]] = {}
         self._acc_freq_cache: dict[tuple[Any, ...], tuple[Any, Any]] = {}
         self._acc_dw_cache: dict[tuple[Any, ...], tuple[Any, Any, dict[float, Any]]] = {}
@@ -1045,9 +1045,9 @@ class MotionCor3Engine:
                     else:
                         ttnn.deallocate(sl_tuple)
             self._corner_dft_cache.clear()
-            for fx_t, fy_t in self._sp_freq_cache.values():
-                ttnn.deallocate(fx_t)
-                ttnn.deallocate(fy_t)
+            for tup in self._sp_freq_cache.values():
+                for t_c in tup:
+                    ttnn.deallocate(t_c)
             self._sp_freq_cache.clear()
             for inv_t, sw_map in self._sp_dw_cache.values():
                 ttnn.deallocate(inv_t)
@@ -1197,11 +1197,12 @@ class MotionCor3Engine:
         in_tensors = [sr, si, sum_r, sum_i, wt, step, dw_r, dw_i]
         if has_shift:
             in_tensors += [cx, sx, cy, sy]
+        acc_tensors = in_tensors if has_shift else (in_tensors + [sr, sr, sr, sr])
 
         ct_r = [has_shift, n_tc]
-        for ten in in_tensors:
+        for ten in acc_tensors:
             ct_r += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
-        common_r = [ten.buffer_address() for ten in in_tensors]
+        common_r = [ten.buffer_address() for ten in acc_tensors]
 
         out_tensors = [sum_r, sum_i, wt, dw_r, dw_i]
         ct_w: list[int] = []
@@ -1218,6 +1219,11 @@ class MotionCor3Engine:
             runtime_args=rt_r,
             config=ttnn.ReaderConfigDescriptor(),
         )
+        c_cfg = ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4)
+        c_modes = [ttnn.UnpackToDestMode.Default] * 64
+        for _ci in range(21):
+            c_modes[_ci] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        c_cfg.unpack_to_dest_mode = c_modes
         k_c = ttnn.KernelDescriptor(
             kernel_source=c_path,
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -1225,7 +1231,7 @@ class MotionCor3Engine:
             compile_time_args=[has_shift],
             common_runtime_args=[],
             runtime_args=rt_c,
-            config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4),
+            config=c_cfg,
         )
         k_w = ttnn.KernelDescriptor(
             kernel_source=w_path,
@@ -1292,27 +1298,21 @@ class MotionCor3Engine:
 
             cur = 0
             while True:
-                nxt = 1 - cur
-                try:
-                    nxt_host = next(it)
-                    has_next = True
-                except StopIteration:
-                    nxt_host = None
-                    has_next = False
-
-                if has_next:
-                    if ev_tilize[nxt] is not None:
-                        ttnn.event_synchronize(ev_tilize[nxt])
-                    ttnn.copy_host_to_device_tensor(nxt_host, bufs[nxt], cq_id=1)
-                    ev_h2d[nxt] = ttnn.record_event(self.device, 1)
-
                 ttnn.wait_for_event(0, ev_h2d[cur])
                 tl_bf = ttnn.tilize(ttnn.reshape(bufs[cur], (h, w1, w2)))
                 ev_tilize[cur] = ttnn.record_event(self.device, 0)
                 yield tl_bf
 
-                if not has_next:
+                nxt = 1 - cur
+                try:
+                    nxt_host = next(it)
+                except StopIteration:
                     break
+
+                if ev_tilize[nxt] is not None:
+                    ttnn.event_synchronize(ev_tilize[nxt])
+                ttnn.copy_host_to_device_tensor(nxt_host, bufs[nxt], cq_id=1)
+                ev_h2d[nxt] = ttnn.record_event(self.device, 1)
                 cur = nxt
         finally:
             ttnn.synchronize_device(self.device)
@@ -1551,41 +1551,62 @@ class MotionCor3Engine:
         band_r_list: list[Any] = []
         band_i_list: list[Any] = []
         rm_bf_dev: Any = None
-        band_r_tt: Any = None
-        band_i_tt: Any = None
+        use_fused_band = (k_band % 32 == 0) and (h % 32 == 0) and (w_keep >= k_band)
+        band_r_tt: Any = (
+            ttnn.allocate_tensor_on_device(
+                (n_frames, k_band, 2 * k_band), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            if use_fused_band
+            else None
+        )
+        band_i_tt: Any = (
+            ttnn.allocate_tensor_on_device(
+                (n_frames, k_band, 2 * k_band), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            if use_fused_band
+            else None
+        )
         try:
-            for tl_bf in self._iter_tilized_frames_device(_prefetch_iter(_iter_bf16(), maxsize=2), h, w1, w2):
+            for t_idx, tl_bf in enumerate(
+                self._iter_tilized_frames_device(_prefetch_iter(_iter_bf16(), maxsize=2), h, w1, w2)
+            ):
                 yr, yi = self.fft.rfft2_device_4d(tl_bf, h, w)
                 ttnn.deallocate(tl_bf)
                 r2d = ttnn.reshape(yr, (w_keep, h))
                 i2d = ttnn.reshape(yi, (w_keep, h))
-                rp = r2d[:k_band, :k_band]
-                rn = r2d[:k_band, h - k_band : h]
-                ip = i2d[:k_band, :k_band]
-                in_ = i2d[:k_band, h - k_band : h]
-                ttnn.deallocate(r2d)
-                ttnn.deallocate(i2d)
-                br = ttnn.concat([rp, rn], dim=1)
-                bi = ttnn.concat([ip, in_], dim=1)
-                ttnn.deallocate(rp)
-                ttnn.deallocate(rn)
-                ttnn.deallocate(ip)
-                ttnn.deallocate(in_)
-                band_r_list.append(ttnn.reshape(br, (1, k_band, 2 * k_band)))
-                band_i_list.append(ttnn.reshape(bi, (1, k_band, 2 * k_band)))
+                if use_fused_band:
+                    self._extract_band_into_slot(r2d, i2d, band_r_tt, band_i_tt, t_idx, h, k_band)
+                    ttnn.deallocate(r2d)
+                    ttnn.deallocate(i2d)
+                else:
+                    rp = r2d[:k_band, :k_band]
+                    rn = r2d[:k_band, h - k_band : h]
+                    ip = i2d[:k_band, :k_band]
+                    in_ = i2d[:k_band, h - k_band : h]
+                    ttnn.deallocate(r2d)
+                    ttnn.deallocate(i2d)
+                    br = ttnn.concat([rp, rn], dim=1)
+                    bi = ttnn.concat([ip, in_], dim=1)
+                    ttnn.deallocate(rp)
+                    ttnn.deallocate(rn)
+                    ttnn.deallocate(ip)
+                    ttnn.deallocate(in_)
+                    band_r_list.append(ttnn.reshape(br, (1, k_band, 2 * k_band)))
+                    band_i_list.append(ttnn.reshape(bi, (1, k_band, 2 * k_band)))
 
             if rm_bf_dev is not None:
                 ttnn.deallocate(rm_bf_dev)
                 rm_bf_dev = None
 
-            band_r_tt = ttnn.concat(band_r_list, dim=0)
-            band_i_tt = ttnn.concat(band_i_list, dim=0)
-            for t_b in band_r_list:
-                ttnn.deallocate(t_b)
-            for t_b in band_i_list:
-                ttnn.deallocate(t_b)
-            band_r_list.clear()
-            band_i_list.clear()
+            if not use_fused_band:
+                band_r_tt = ttnn.concat(band_r_list, dim=0)
+                band_i_tt = ttnn.concat(band_i_list, dim=0)
+                for t_b in band_r_list:
+                    ttnn.deallocate(t_b)
+                for t_b in band_i_list:
+                    ttnn.deallocate(t_b)
+                band_r_list.clear()
+                band_i_list.clear()
 
             return self._align_band_direct_corner_device(
                 band_r_tt,
@@ -1656,11 +1677,26 @@ class MotionCor3Engine:
         band_r_list: list[Any] = []
         band_i_list: list[Any] = []
         rm_bf_dev: Any = None
-        band_r_tt: Any = None
-        band_i_tt: Any = None
+        use_fused_band = (k_band % 32 == 0) and (h % 32 == 0) and (w_keep >= k_band)
+        band_r_tt: Any = (
+            ttnn.allocate_tensor_on_device(
+                (n_frames, k_band, 2 * k_band), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            if use_fused_band
+            else None
+        )
+        band_i_tt: Any = (
+            ttnn.allocate_tensor_on_device(
+                (n_frames, k_band, 2 * k_band), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            if use_fused_band
+            else None
+        )
 
         try:
-            for tl_bf in self._iter_tilized_frames_device(_prefetch_iter(_iter_bf16_frames(), maxsize=2), h, w1, w2):
+            for t_idx, tl_bf in enumerate(
+                self._iter_tilized_frames_device(_prefetch_iter(_iter_bf16_frames(), maxsize=2), h, w1, w2)
+            ):
                 yr, yi = self.fft.rfft2_device_4d(tl_bf, h, w)
                 ttnn.deallocate(tl_bf)
 
@@ -1669,31 +1705,35 @@ class MotionCor3Engine:
                 specs_r.append(r2d)
                 specs_i.append(i2d)
 
-                rp = r2d[:k_band, :k_band]
-                rn = r2d[:k_band, h - k_band : h]
-                ip = i2d[:k_band, :k_band]
-                in_ = i2d[:k_band, h - k_band : h]
-                br = ttnn.concat([rp, rn], dim=1)
-                bi = ttnn.concat([ip, in_], dim=1)
-                ttnn.deallocate(rp)
-                ttnn.deallocate(rn)
-                ttnn.deallocate(ip)
-                ttnn.deallocate(in_)
-                band_r_list.append(ttnn.reshape(br, (1, k_band, 2 * k_band)))
-                band_i_list.append(ttnn.reshape(bi, (1, k_band, 2 * k_band)))
+                if use_fused_band:
+                    self._extract_band_into_slot(r2d, i2d, band_r_tt, band_i_tt, t_idx, h, k_band)
+                else:
+                    rp = r2d[:k_band, :k_band]
+                    rn = r2d[:k_band, h - k_band : h]
+                    ip = i2d[:k_band, :k_band]
+                    in_ = i2d[:k_band, h - k_band : h]
+                    br = ttnn.concat([rp, rn], dim=1)
+                    bi = ttnn.concat([ip, in_], dim=1)
+                    ttnn.deallocate(rp)
+                    ttnn.deallocate(rn)
+                    ttnn.deallocate(ip)
+                    ttnn.deallocate(in_)
+                    band_r_list.append(ttnn.reshape(br, (1, k_band, 2 * k_band)))
+                    band_i_list.append(ttnn.reshape(bi, (1, k_band, 2 * k_band)))
 
             if rm_bf_dev is not None:
                 ttnn.deallocate(rm_bf_dev)
                 rm_bf_dev = None
 
-            band_r_tt = ttnn.concat(band_r_list, dim=0)
-            band_i_tt = ttnn.concat(band_i_list, dim=0)
-            for t_b in band_r_list:
-                ttnn.deallocate(t_b)
-            for t_b in band_i_list:
-                ttnn.deallocate(t_b)
-            band_r_list.clear()
-            band_i_list.clear()
+            if not use_fused_band:
+                band_r_tt = ttnn.concat(band_r_list, dim=0)
+                band_i_tt = ttnn.concat(band_i_list, dim=0)
+                for t_b in band_r_list:
+                    ttnn.deallocate(t_b)
+                for t_b in band_i_list:
+                    ttnn.deallocate(t_b)
+                band_r_list.clear()
+                band_i_list.clear()
 
             global_shifts = self._align_band_direct_corner_device(
                 band_r_tt,
@@ -1723,9 +1763,11 @@ class MotionCor3Engine:
                 fy_np = np.fft.fftfreq(h).astype(np.float32)[None, :]
                 fx_tt = self.fft._to_tt(fx_np, tile=True)
                 fy_tt = self.fft._to_tt(fy_np, tile=True)
-                self._sp_freq_cache[freq_key] = (fx_tt, fy_tt)
+                fx_32_tt = self.fft._to_tt(np.broadcast_to(fx_np, (w_keep, 32)).copy(), tile=True)
+                fy_32_tt = self.fft._to_tt(np.broadcast_to(fy_np, (32, h)).copy(), tile=True)
+                self._sp_freq_cache[freq_key] = (fx_tt, fy_tt, fx_32_tt, fy_32_tt)
             else:
-                fx_tt, fy_tt = freq_entry
+                fx_tt, fy_tt, fx_32_tt, fy_32_tt = freq_entry
 
             use_dw = frame_doses is not None
             step_w_cache: dict[float, Any] = {}
@@ -1782,6 +1824,7 @@ class MotionCor3Engine:
             dw_i: Any = None
 
             try:
+                can_fuse_sp = use_dw and (h % 32 == 0) and (w_keep % 32 == 0)
                 for t in range(n_frames):
                     yr = specs_r[t]
                     yi = specs_i[t]
@@ -1790,6 +1833,31 @@ class MotionCor3Engine:
 
                     dx = float(global_shifts[t, 0])
                     dy = float(global_shifts[t, 1])
+                    if can_fuse_sp and sum_r is not None and dw_r is not None and wt_tt is not None:
+                        assert frame_doses is not None
+                        d_key = round(float(frame_doses[t]), 9)
+                        step_tt = step_w_cache[d_key]
+                        if abs(dx) > 1e-7 or abs(dy) > 1e-7:
+                            px = ttnn.multiply(fx_32_tt, float(-2.0 * np.pi * dx))
+                            py = ttnn.multiply(fy_32_tt, float(-2.0 * np.pi * dy))
+                            cx, sx = ttnn.cos(px), ttnn.sin(px)
+                            cy, sy = ttnn.cos(py), ttnn.sin(py)
+                            ttnn.deallocate(px)
+                            ttnn.deallocate(py)
+                            self._accum_dw_fused(
+                                yr, yi, sum_r, sum_i, wt_tt, step_tt, dw_r, dw_i,
+                                cx=cx, sx=sx, cy=cy, sy=sy, n_tc=h // 32,
+                            )
+                            ttnn.deallocate(cx)
+                            ttnn.deallocate(sx)
+                            ttnn.deallocate(cy)
+                            ttnn.deallocate(sy)
+                        else:
+                            self._accum_dw_fused(yr, yi, sum_r, sum_i, wt_tt, step_tt, dw_r, dw_i)
+                        ttnn.deallocate(yr)
+                        ttnn.deallocate(yi)
+                        continue
+
                     if abs(dx) > 1e-7 or abs(dy) > 1e-7:
                         px = ttnn.multiply(fx_tt, float(-2.0 * np.pi * dx))
                         py = ttnn.multiply(fy_tt, float(-2.0 * np.pi * dy))
@@ -2840,8 +2908,6 @@ class MotionCor3Engine:
                         dw_r = ttnn.mul(sr, wt_tt)
                         dw_i = ttnn.mul(si, wt_tt)
                 else:
-                    ttnn.add_(sum_r, sr)
-                    ttnn.add_(sum_i, si)
                     if use_dw:
                         if uniform_dw:
                             cur_step_tt = step_w_tt
@@ -2849,11 +2915,19 @@ class MotionCor3Engine:
                             assert eff_doses is not None
                             dk = round(float(eff_doses[t]), 9)
                             cur_step_tt = step_w_cache[dk]
-                        ttnn.multiply_(wt_tt, cur_step_tt)
-                        ttnn.multiply_(sr, wt_tt)
-                        ttnn.multiply_(si, wt_tt)
-                        ttnn.add_(dw_r, sr)
-                        ttnn.add_(dw_i, si)
+                        if use_4d_native or (use_padded and out_h % 32 == 0 and out_w_work % 32 == 0):
+                            self._accum_dw_fused(sr, si, sum_r, sum_i, wt_tt, cur_step_tt, dw_r, dw_i)
+                        else:
+                            ttnn.add_(sum_r, sr)
+                            ttnn.add_(sum_i, si)
+                            ttnn.multiply_(wt_tt, cur_step_tt)
+                            ttnn.multiply_(sr, wt_tt)
+                            ttnn.multiply_(si, wt_tt)
+                            ttnn.add_(dw_r, sr)
+                            ttnn.add_(dw_i, si)
+                    else:
+                        ttnn.add_(sum_r, sr)
+                        ttnn.add_(sum_i, si)
                     ttnn.deallocate(sr)
                     ttnn.deallocate(si)
 

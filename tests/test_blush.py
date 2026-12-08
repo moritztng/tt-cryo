@@ -169,6 +169,7 @@ def test_blush_ttnn_device_block_parity():
     import ttnn
     try:
         tt_model = BlushUNetTTNN(pt_model.state_dict(), device=dev)
+        assert not tt_model._multi_cq, "Expected graceful 1-CQ fallback on externally opened 1-CQ device"
         tt_out, tt_mask = tt_model.forward_block(grid, local_std)
         clk = aiclk(chip)
         tt_model.close()
@@ -179,3 +180,41 @@ def test_blush_ttnn_device_block_parity():
     pcc_mask = torch.corrcoef(torch.stack([pt_mask.flatten(), tt_mask.flatten()]))[0, 1].item()
     assert pcc_out >= 0.9995, f"Blush ttnn output PCC {pcc_out:.6f} < 0.9995 (aiclk={clk} MHz)"
     assert pcc_mask >= 0.995, f"Blush ttnn mask PCC {pcc_mask:.6f} < 0.995 (aiclk={clk} MHz)"
+
+
+@pytest.mark.skipif(
+    os.environ.get("TT_RUN_DEVICE_TESTS") != "1",
+    reason="Set TT_RUN_DEVICE_TESTS=1 with TT_VISIBLE_DEVICES=<card> to run Blackhole Blush 2-CQ test.",
+)
+def test_blush_ttnn_device_2cq_default_and_1cq_fallback():
+    from tt_cryo.primitives.device import open_device
+
+    chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
+    torch.manual_seed(1)
+    pt_model = BlushUNetTorch().eval()
+    sd = pt_model.state_dict()
+    vol = np.random.default_rng(7).standard_normal((96, 96, 96)).astype(np.float32)
+
+    with BlushDenoiser(backend="torch", state_dict=sd, strides=32) as pt_den:
+        ref = pt_den.denoise_volume(vol, strides=32, sample_aiclk=False)[0]
+
+    # Default 2-CQ path (owns device)
+    with BlushDenoiser(backend="ttnn", state_dict=sd, chip=chip, strides=32) as tt_den:
+        assert tt_den._model is not None and tt_den._model._multi_cq
+        out_2cq = tt_den.denoise_volume(vol, strides=32, sample_aiclk=False)[0]
+    assert np.isfinite(out_2cq).all()
+    pcc_2cq = float(np.corrcoef(ref.ravel(), out_2cq.ravel())[0, 1])
+    assert pcc_2cq >= 0.999, f"Blush 2-CQ volume PCC {pcc_2cq:.6f} < 0.999"
+
+    # Graceful 1-CQ fallback on externally opened 1-CQ device
+    import ttnn
+    dev = open_device(chip, l1_small_size=65536)
+    try:
+        with BlushDenoiser(backend="ttnn", state_dict=sd, device=dev, strides=32) as tt_1cq:
+            assert tt_1cq._model is not None and not tt_1cq._model._multi_cq
+            out_1cq = tt_1cq.denoise_volume(vol, strides=32, sample_aiclk=False)[0]
+    finally:
+        ttnn.close_device(dev)
+    assert np.isfinite(out_1cq).all()
+    pcc_1cq = float(np.corrcoef(ref.ravel(), out_1cq.ravel())[0, 1])
+    assert pcc_1cq >= 0.999, f"Blush 1-CQ fallback volume PCC {pcc_1cq:.6f} < 0.999"
