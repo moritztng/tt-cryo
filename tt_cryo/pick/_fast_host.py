@@ -18,6 +18,10 @@ import numpy as np
 _C_SRC = r"""
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <stddef.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -504,8 +508,38 @@ void fp32_to_bf16_c(const float *src, int64_t n, uint16_t *dst) {
 }
 
 void batch_quantize_u8_lut_c(const float *__restrict__ src, int b, int n_per_img, uint8_t *__restrict__ out_u8) {
+    // Quantize (B, 64, 64) float32 -> (B, 16, 32, 8) uint8 in 4x2 space-to-depth order,
+    // with 256-entry bf16 LUT replicated into 8 pages (rows B .. B+7) to avoid DRAM bank hotspot.
     const int64_t total = (int64_t)b * (int64_t)n_per_img;
     float lo = src[0], hi = src[0];
+#ifdef __AVX2__
+    const int64_t n_vec = total & ~31LL;
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(min:lo) reduction(max:hi) schedule(static) if(total >= 65536)
+#endif
+    for (int64_t blk = 0; blk < n_vec; blk += 1024) {
+        int64_t end = blk + 1024;
+        if (end > n_vec) end = n_vec;
+        __m256 vmin = _mm256_loadu_ps(src + blk);
+        __m256 vmax = vmin;
+        for (int64_t i = blk + 8; i < end; i += 8) {
+            __m256 v = _mm256_loadu_ps(src + i);
+            vmin = _mm256_min_ps(vmin, v);
+            vmax = _mm256_max_ps(vmax, v);
+        }
+        float tmp_min[8], tmp_max[8];
+        _mm256_storeu_ps(tmp_min, vmin);
+        _mm256_storeu_ps(tmp_max, vmax);
+        for (int k = 0; k < 8; ++k) {
+            if (tmp_min[k] < lo) lo = tmp_min[k];
+            if (tmp_max[k] > hi) hi = tmp_max[k];
+        }
+    }
+    for (int64_t i = n_vec; i < total; ++i) {
+        if (src[i] < lo) lo = src[i];
+        if (src[i] > hi) hi = src[i];
+    }
+#else
 #ifdef _OPENMP
     #pragma omp parallel for reduction(min:lo) reduction(max:hi) schedule(static) if(total >= 65536)
 #endif
@@ -514,23 +548,101 @@ void batch_quantize_u8_lut_c(const float *__restrict__ src, int b, int n_per_img
         if (v < lo) lo = v;
         if (v > hi) hi = v;
     }
+#endif
     float span = hi - lo;
     if (span < 1e-8f) span = 1e-8f;
     const float inv_scale = 255.0f / span;
     const float scale = span / 255.0f;
+
+    if (n_per_img == 4096) {
+#ifdef __AVX2__
+        const __m256 vscale = _mm256_set1_ps(inv_scale);
+        const __m256 vbias = _mm256_set1_ps(-lo * inv_scale + 0.5f);
+        const __m256 vzero = _mm256_setzero_ps();
+        const __m256 v255 = _mm256_set1_ps(255.0f);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if(total >= 65536)
+        #pragma omp parallel for schedule(static) if(b >= 16)
 #endif
-    for (int64_t i = 0; i < total; ++i) {
-        float q = (src[i] - lo) * inv_scale + 0.5f;
-        int qi = (int)q;
-        if (qi < 0) qi = 0;
-        else if (qi > 255) qi = 255;
-        out_u8[i] = (uint8_t)qi;
+        for (int bi = 0; bi < b; ++bi) {
+            const float *im = src + (int64_t)bi * 4096;
+            uint8_t *dst = out_u8 + (int64_t)bi * 4096;
+            for (int py = 0; py < 16; ++py) {
+                const float *r0 = im + (py * 4 + 0) * 64;
+                const float *r1 = im + (py * 4 + 1) * 64;
+                const float *r2 = im + (py * 4 + 2) * 64;
+                const float *r3 = im + (py * 4 + 3) * 64;
+                uint8_t *d = dst + py * 256;
+                // Process 8 x-columns (= 4 px groups = 32 output bytes) per iteration!
+                for (int x = 0; x < 64; x += 8) {
+                    __m256 f0 = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(_mm256_loadu_ps(r0 + x), vscale, vbias), vzero), v255);
+                    __m256 f1 = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(_mm256_loadu_ps(r1 + x), vscale, vbias), vzero), v255);
+                    __m256 f2 = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(_mm256_loadu_ps(r2 + x), vscale, vbias), vzero), v255);
+                    __m256 f3 = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(_mm256_loadu_ps(r3 + x), vscale, vbias), vzero), v255);
+                    __m256i i0 = _mm256_cvttps_epi32(f0);
+                    __m256i i1 = _mm256_cvttps_epi32(f1);
+                    __m256i i2 = _mm256_cvttps_epi32(f2);
+                    __m256i i3 = _mm256_cvttps_epi32(f3);
+                    // Pack 32-bit -> 16-bit -> 8-bit in lane order:
+                    // lane 0 has [0..3], lane 1 has [4..7]. packus_epi32(i0, i1) -> lane0: [r0[0..3], r1[0..3]], lane1: [r0[4..7], r1[4..7]]
+                    __m256i p01 = _mm256_packus_epi32(i0, i1);
+                    __m256i p23 = _mm256_packus_epi32(i2, i3);
+                    // packus_epi16(p01, p23) -> lane0: [r0[0..3], r1[0..3], r2[0..3], r3[0..3]], lane1: [r0[4..7], r1[4..7], r2[4..7], r3[4..7]]
+                    __m256i p = _mm256_packus_epi16(p01, p23);
+                    // Shuffle within each 128-bit lane to interleave 2-byte pairs:
+                    // [r0[0], r0[1], r1[0], r1[1], r2[0], r2[1], r3[0], r3[1],
+                    //  r0[2], r0[3], r1[2], r1[3], r2[2], r2[3], r3[2], r3[3]]
+                    const __m256i shuf = _mm256_setr_epi8(
+                        0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+                        0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15
+                    );
+                    __m256i res = _mm256_shuffle_epi8(p, shuf);
+                    _mm256_storeu_si256((__m256i *)(d + x * 4), res);
+                }
+            }
+        }
+#else
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(b >= 16)
+#endif
+        for (int bi = 0; bi < b; ++bi) {
+            const float *im = src + (int64_t)bi * 4096;
+            uint8_t *dst = out_u8 + (int64_t)bi * 4096;
+            for (int py = 0; py < 16; ++py) {
+                const float *r0 = im + (py * 4 + 0) * 64;
+                const float *r1 = im + (py * 4 + 1) * 64;
+                const float *r2 = im + (py * 4 + 2) * 64;
+                const float *r3 = im + (py * 4 + 3) * 64;
+                uint8_t *d = dst + py * 256;
+                for (int px = 0; px < 32; ++px) {
+                    const int x = px << 1;
+                    float vals[8] = {
+                        r0[x], r0[x + 1], r1[x], r1[x + 1],
+                        r2[x], r2[x + 1], r3[x], r3[x + 1],
+                    };
+                    for (int k = 0; k < 8; ++k) {
+                        int qi = (int)((vals[k] - lo) * inv_scale + 0.5f);
+                        if (qi < 0) qi = 0;
+                        else if (qi > 255) qi = 255;
+                        d[px * 8 + k] = (uint8_t)qi;
+                    }
+                }
+            }
+        }
+#endif
+    } else {
+        for (int64_t i = 0; i < total; ++i) {
+            int qi = (int)((src[i] - lo) * inv_scale + 0.5f);
+            if (qi < 0) qi = 0;
+            else if (qi > 255) qi = 255;
+            out_u8[i] = (uint8_t)qi;
+        }
     }
-    uint16_t *lut = (uint16_t *)(out_u8 + total);
+    uint16_t *lut0 = (uint16_t *)(out_u8 + total);
     for (int k = 0; k < 256; ++k) {
-        lut[k] = f32_to_bf16_rne(lo + (float)k * scale);
+        lut0[k] = f32_to_bf16_rne(lo + (float)k * scale);
+    }
+    for (int p = 1; p < 8; ++p) {
+        memcpy(out_u8 + total + (int64_t)p * 4096, lut0, 512);
     }
 }
 """
@@ -873,7 +985,7 @@ def batch_quantize_u8_lut_fast(src: np.ndarray, out_u8: np.ndarray) -> bool:
         return False
     b = int(src.shape[0])
     n_per_img = int(src.size // b) if b > 0 else 0
-    if n_per_img < 512 or out_u8.size < (b + 1) * n_per_img:
+    if n_per_img < 512 or out_u8.size < (b + 8) * n_per_img:
         return False
     lib.batch_quantize_u8_lut_c(src.ctypes.data, b, n_per_img, out_u8.ctypes.data)
     return True
