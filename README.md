@@ -101,8 +101,8 @@ for PCIe pricing (H100 PCIe $25k, A100 PCIe $10k), stock vs fair baselines, raw 
 | **RELION `Refine3D` MPI** (64 px, 500 ptcls) | **12.70 s** (1x chip) | 20.94 s | 41.86 s (A100) | **1.65x** raw (**20.6x/$**) vs H100; **3.30x** raw (**19.2x/$**) vs A100 | Full/half Pearson 1.0000, 8.71 A |
 | **Blush 3D U-Net** (`128^3` / `192^3` / `256^3` / `360^3`) | **0.11 / 0.44 / 1.08 / 3.37 s** | 0.16 / 0.68 / 2.38 / 4.52 s (`B=16`) | 0.43 / 0.82 / 2.50 / 6.53 s (`fp16 B=16`) | **1.34x-2.21x** raw all 4 (**16.8x-27.6x/$**) vs H100; **1.88x-3.89x** raw (**10.9x-22.7x/$**) vs A100 | PCC >= 0.9992, FSC >= 0.9990, 0 NaNs |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **236,130 / 295,943 cls/s** | 133,686 / 215,359 cls/s | 67,955 / 139,125 cls/s | **1.77x / 1.37x** raw (**22.1x / 17.2x/$**) vs H100; **3.47x / 2.13x** raw (**20.3x / 12.4x/$**) vs A100 | PCC 0.999947, 100% selection match |
-| **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **18,115 / 6,110 fr/s** | 761 fr/s (224-core Xeon) | 870 / 274 fr/s (16-core CPU) | **23.8x** vs H100 host CPU; **20.8x / 22.3x** vs 16-core CPU | Shift RMS 0.00045 / 0.00078 px, PCC 0.999999 |
-| **CTF Refinement** (`box 256`, defocus / all 4) | **2,064 / 1,330 ptcl/s** | 113 / 64 ptcl/s (224-core Xeon) | 174 / 101 ptcl/s (16-core CPU) | **18.3x / 20.9x** vs H100 host CPU; **11.8x / 13.2x** vs 16-core CPU | Defocus RMS 0.00130 A, 0 NaNs |
+| **Bayesian Polishing** (`box 128` / `256`, 40 fr) | **28,854 / 13,729 fr/s** | 761 fr/s (224-core Xeon) | 870 / 274 fr/s (16-core CPU) | **37.9x** vs H100 host CPU; **33.2x / 50.1x** vs 16-core CPU | Shift RMS 0.00037 / 0.00035 px, PCC 0.999999 |
+| **CTF Refinement** (`box 256`, defocus / all 4) | **3,933 / 2,704 ptcl/s** | 113 / 64 ptcl/s (224-core Xeon) | 174 / 101 ptcl/s (16-core CPU) | **34.9x / 42.4x** vs H100 host CPU; **22.6x / 26.8x** vs 16-core CPU | Defocus RMS 0.0150 A, 0 NaNs |
 | **Box-256 2D FFT** (on-device C2C) | **794.0k img/s** (p300c) | 2,113.4k img/s (`fp16`) | 1,064.7k img/s (`fp16`) | **4.70x/$** vs H100; **4.35x/$** vs A100 | Rel L2 7.0e-3 vs `numpy.fft` (0.0000 Å FSC shift) |
 
 </details>
