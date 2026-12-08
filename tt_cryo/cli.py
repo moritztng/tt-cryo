@@ -1360,7 +1360,7 @@ def _add_relion_subparser(
 def build_parser() -> AXArgumentParser:
     parser = AXArgumentParser(
         prog="tt-cryo",
-        description="Fast, commercial-safe cryo-EM platform on Tenstorrent Blackhole hardware.",
+        description="Fast, commercial-safe cryo-EM platform for Tenstorrent hardware.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"tt-cryo {__version__}")
     parser.add_argument(
@@ -1411,7 +1411,7 @@ def build_parser() -> AXArgumentParser:
     p_build.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p_build.set_defaults(func=_cmd_build_relion)
 
-    p_mc = sub.add_parser("motioncorr", help="Run Blackhole/CPU MotionCor3 patch-based movie motion correction.")
+    p_mc = sub.add_parser("motioncorr", help="Run Tenstorrent/CPU MotionCor3 patch-based movie motion correction.")
     p_mc.add_argument("--i", "--movies", dest="input", required=True, help="Input movie (.eer/.tif/.tiff/.mrc/.mrcs), directory, or movies STAR file.")
     p_mc.add_argument("--o", "--out", dest="out", required=True, help="Output directory for aligned sums and STAR metadata.")
     p_mc.add_argument("--backend", choices=["blackhole", "cpu", "relion"], default="blackhole", help="Execution backend (default: blackhole).")
@@ -1461,7 +1461,7 @@ def build_parser() -> AXArgumentParser:
     _add_relion_subparser(sub, "init-model", "Launch RELION-5 ab-initio 3D InitialModel on Tenstorrent.", 1, _cmd_init_model, with_vdam=True)
 
     for stage_name, (_, desc) in _NEURAL_STAGE_BACKENDS.items():
-        p_nn = sub.add_parser(stage_name, help=f"{desc} on Tenstorrent Blackhole.")
+        p_nn = sub.add_parser(stage_name, help=f"{desc} on Tenstorrent hardware.")
         if stage_name == "blush":
             p_nn.add_argument("star_file", nargs="?", default=None, help="Optional RELION external_reconstruct.star file.")
             p_nn.add_argument("--i", "--in-map", dest="input", help="Input 3D MRC map or RELION STAR file.")
@@ -1497,7 +1497,7 @@ def build_parser() -> AXArgumentParser:
         p_nn.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
         p_nn.set_defaults(func=_cmd_neural_stage)
 
-    p_pol = sub.add_parser("polish", help="Blackhole-accelerated Bayesian Polishing (RELION-5 compatible).")
+    p_pol = sub.add_parser("polish", help="Tenstorrent-accelerated Bayesian Polishing (RELION-5 compatible).")
     p_pol.add_argument("--i", dest="input", required=True, help="Input particles STAR file.")
     p_pol.add_argument("--o", dest="out", required=True, help="Output directory for shiny.star, .mrcs, and tracks.star.")
     p_pol.add_argument("--movies-dir", help="Directory containing raw movie stacks (default: input STAR directory).")
@@ -1519,7 +1519,7 @@ def build_parser() -> AXArgumentParser:
     p_pol.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p_pol.set_defaults(func=_cmd_polish)
 
-    p_ctf = sub.add_parser("ctf-refine", help="Blackhole-accelerated CTF Refinement (defocus, aberrations, aniso mag).")
+    p_ctf = sub.add_parser("ctf-refine", help="Tenstorrent-accelerated CTF Refinement (defocus, aberrations, aniso mag).")
     p_ctf.add_argument("--i", dest="input", required=True, help="Input particles STAR file.")
     p_ctf.add_argument("--o", dest="out", required=True, help="Output directory for particles_ctf_refine.star.")
     p_ctf.add_argument("--half1", help="Half-map 1 MRC for gold-standard reference projections.")

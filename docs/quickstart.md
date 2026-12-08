@@ -1,10 +1,10 @@
 # Quickstart
 
-Set up a Tenstorrent Blackhole cryo-EM workstation (QuietBox 2, 4x Blackhole) or 32-chip Blackhole Galaxy with `tt-cryo`.
+Set up a Tenstorrent cryo-EM workstation (QuietBox 2, 4x Blackhole) or 32-chip Blackhole Galaxy with `tt-cryo`.
 
 ## 1. Install `tt-cryo`
 
-Requires Python 3.10+ and an installed `ttnn` / `tt-metal` environment on your Blackhole host.
+Requires Python 3.10+ and an installed `ttnn` / `tt-metal` environment on your Tenstorrent host.
 
 ```bash
 git clone https://github.com/moritztng/tt-cryo.git
@@ -135,7 +135,7 @@ Preview, execute, or resume a multi-stage workflow with `tt-cryo run`, or inspec
 # Discover all commands, flags, exit codes, and I/O contracts (host-only, no card opened)
 tt-cryo schema --json
 
-# Dry-run the full Blackhole SPA pipeline
+# Dry-run the full Tenstorrent SPA pipeline
 tt-cryo run --i movies.star --o spa_run/ --preset workstation --blush --dry-run
 
 # Run or safely resume a subset of stages (skips stages with verified atomic receipts)

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tt-cryo"
 version = "0.2.3"
-description = "Fast, commercial-safe cryo-EM platform on Tenstorrent Blackhole hardware"
+description = "Fast, commercial-safe cryo-EM platform for Tenstorrent hardware"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [
