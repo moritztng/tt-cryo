@@ -26,6 +26,7 @@ from tt_cryo.io.star import StarBlock, read_star, write_star
 from tt_cryo.pick._fast_host import (
     batch_s2d_2x2_8ch_bf16_fast,
     batch_s2d_2x2_bf16_fast,
+    fp32_to_bf16_fast,
     topaz_prep_zero_padded_s2d_8ch_bf16_fast,
     topaz_prep_zero_padded_s2d_bf16_fast,
 )
@@ -266,6 +267,194 @@ def nms_2d(
     return np.array(kept_xy, dtype=np.float32), np.array(kept_scores, dtype=np.float32)
 
 
+
+_TOPAZ_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+_K_S2D_8CH_PAD = str(_TOPAZ_KERNELS_DIR / "s2d_8ch_pad" / "reader.cpp")
+_K_CROP_SPLIT_2X2 = str(_TOPAZ_KERNELS_DIR / "crop_split_2x2" / "reader.cpp")
+_K_CROP_TILE_TO_RM = str(_TOPAZ_KERNELS_DIR / "crop_tile_to_rm" / "reader.cpp")
+
+
+def _s2d_8ch_pad_op(img_dev: Any, x_dev: Any, h: int, w: int, hs: int, ws: int, y0: int, x0: int) -> Any:
+    import ttnn
+
+    dev = img_dev.device()
+    g = dev.compute_with_storage_grid_size()
+    nx, ny = int(g.x), int(g.y)
+    ncores = nx * ny
+    nhw = hs * ws
+    per_core_h = ((nhw + ncores - 1) // ncores + 31) // 32 * 32
+    half_r = (per_core_h + 1) // 2
+    half_w = per_core_h - half_r
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 1))})
+    rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for cy in range(ny):
+        for cx in range(nx):
+            cid = cy * nx + cx
+            r0 = cid * per_core_h
+            rt_r[cx][cy] = [r0, half_r, 0]
+            rt_w[cx][cy] = [r0 + half_r, half_w, half_r]
+    row_cb = ((w * 2 + 63) // 64) * 64
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=row_cb,
+            core_ranges=grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=row_cb)],
+        )
+        for i in range(4)
+    ]
+    acc = list(ttnn.TensorAccessorArgs(img_dev).get_compile_time_args())
+    cargs = [img_dev.buffer_address(), x_dev.buffer_address(), h, w, hs, ws, y0 & 0xFFFFFFFF, x0 & 0xFFFFFFFF]
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_S2D_8CH_PAD,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [0, 1],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_S2D_8CH_PAD,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [2, 3],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([img_dev, x_dev], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+    return x_dev
+
+
+def _crop_split_2x2_op(h3_i: Any, hh: int, hw: int, crop: int = 12) -> tuple[Any, Any, int, int]:
+    import ttnn
+
+    dev = h3_i.device()
+    ch = (hh - 2 * crop) // 2
+    cw = (hw - 2 * crop) // 2
+    c0 = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([2, ch, cw, 128]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG
+    )
+    c1 = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([2, ch, cw, 128]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    g = dev.compute_with_storage_grid_size()
+    nx, ny = int(g.x), int(g.y)
+    ncores = nx * ny
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 1))})
+    n_riscs = ncores * 2
+    total_u = 4 * ch * cw
+    base_n = total_u // n_riscs
+    rem_n = total_u % n_riscs
+    rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    cur = 0
+    for cy in range(ny):
+        for cx in range(nx):
+            cid = cy * nx + cx
+            nr = base_n + (1 if (2 * cid) < rem_n else 0)
+            nw = base_n + (1 if (2 * cid + 1) < rem_n else 0)
+            rt_r[cx][cy] = [cur, nr]
+            cur += nr
+            rt_w[cx][cy] = [cur, nw]
+            cur += nw
+
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=16 * 256,
+            core_ranges=grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=256)],
+        )
+        for i in (0, 1)
+    ]
+    acc = (
+        list(ttnn.TensorAccessorArgs(h3_i).get_compile_time_args())
+        + list(ttnn.TensorAccessorArgs(c0).get_compile_time_args())
+        + list(ttnn.TensorAccessorArgs(c1).get_compile_time_args())
+    )
+    cargs = [h3_i.buffer_address(), c0.buffer_address(), c1.buffer_address(), hw, crop, ch, cw]
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SPLIT_2X2,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [0],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SPLIT_2X2,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [1],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([h3_i, c0, c1], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+    return c0, c1, ch, cw
+
+def _crop_tile_to_rm_op(h3_i: Any, hh: int, hw: int, crop: int = 6, mem_cfg: Any = None) -> tuple[Any, int, int]:
+    import ttnn
+
+    dev = h3_i.device()
+    ch, cw = hh - 2 * crop, hw - 2 * crop
+    mc = ttnn.DRAM_MEMORY_CONFIG if mem_cfg is None else mem_cfg
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, ch, cw, 128]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, mc)
+    g = dev.compute_with_storage_grid_size()
+    nx, ny = int(g.x), int(g.y)
+    ncores = nx * ny
+    total = ch * cw
+    n_riscs = ncores * 2
+    base_n = total // n_riscs
+    rem_n = total % n_riscs
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 1))})
+    rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    cur = 0
+    for cy in range(ny):
+        for cx in range(nx):
+            cid = cy * nx + cx
+            nr = base_n + (1 if (2 * cid) < rem_n else 0)
+            nw = base_n + (1 if (2 * cid + 1) < rem_n else 0)
+            rt_r[cx][cy] = [cur, nr]
+            cur += nr
+            rt_w[cx][cy] = [cur, nw]
+            cur += nw
+
+    def _cb(idx: int, sz: int) -> Any:
+        fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=sz)
+        return ttnn.CBDescriptor(total_size=sz, core_ranges=grid, format_descriptors=[fmt])
+
+    cbs = [
+        _cb(0, 2048), _cb(1, 2048), _cb(2, 2048), _cb(3, 2048), _cb(4, 256),
+        _cb(5, 2048), _cb(6, 2048), _cb(7, 2048), _cb(8, 2048), _cb(9, 256),
+    ]
+    acc = (
+        list(ttnn.TensorAccessorArgs(h3_i).get_compile_time_args())
+        + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    )
+    cargs = [h3_i.buffer_address(), out.buffer_address(), hw, ch, cw, crop]
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_TILE_TO_RM,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [0, 1, 2, 3, 4],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_TILE_TO_RM,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [5, 6, 7, 8, 9],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([h3_i, out], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+    return out, ch, cw
+
+
 class TTNNTopazPicker:
     """Blackhole ttnn execution engine for Topaz ResNet8.
 
@@ -313,7 +502,7 @@ class TTNNTopazPicker:
         kw_l1 = dict(l1_full=True, shard_layout="height", act_block_h_override=128)
         kw_l1_bfp8 = dict(
             l1_full=True, shard_layout="height", act_block_h_override=128,
-            weights_dtype="bfloat8_b", enable_weights_double_buffer=True,
+            weights_dtype="bfloat8_b", enable_weights_double_buffer=True, enable_act_double_buffer=True,
         )
         kw_l1_auto_bfp8 = dict(
             l1_full=True, shard_layout="height", act_block_h_override=0,
@@ -321,7 +510,7 @@ class TTNNTopazPicker:
         )
         kw_l1_64_bfp8 = dict(
             l1_full=True, shard_layout="height", act_block_h_override=64,
-            weights_dtype="bfloat8_b", enable_weights_double_buffer=True,
+            weights_dtype="bfloat8_b", enable_weights_double_buffer=True, enable_act_double_buffer=True,
         )
         kw_l1_224_bfp8 = dict(
             l1_full=True, shard_layout="height", act_block_h_override=224,
@@ -337,7 +526,7 @@ class TTNNTopazPicker:
                 weights_dtype="bfloat8_b", l1_full=True, shard_layout="height",
                 reshard_if_not_optimal=False, reallocate_halo_output=False,
                 deallocate_activation=False, act_block_h_override=128,
-                enable_weights_double_buffer=True,
+                enable_weights_double_buffer=True, enable_act_double_buffer=True,
             ),
             "res1_conv0": TTNNConv2dOp.from_torch(
                 sd["features.features.1.conv0.weight"], sd["features.features.1.conv0.bias"],
@@ -380,6 +569,14 @@ class TTNNTopazPicker:
                 stride=1, padding=2, dilation=2, activation=None, deallocate_activation=True,
                 l1_full=True, shard_layout="height", act_block_h_override=64, reallocate_halo_output=True, weights_dtype="bfloat8_b",
                 enable_weights_double_buffer=True, enable_act_double_buffer=True,
+            ),
+            "res3_conv0_d2": TTNNConv2dOp.from_torch(
+                sd["features.features.3.conv0.weight"], sd["features.features.3.conv0.bias"],
+                stride=1, padding=2, dilation=2, activation="relu", deallocate_activation=False, **kw_l1_64_bfp8
+            ),
+            "res3_conv1_d4": TTNNConv2dOp.from_torch(
+                sd["features.features.3.conv1.weight"], sd["features.features.3.conv1.bias"],
+                stride=1, padding=4, dilation=4, activation=None, deallocate_activation=True, **kw_l1_64_bfp8
             ),
             "conv4_l1": TTNNConv2dOp.from_torch(
                 sd["features.features.4.conv.weight"], sd["features.features.4.conv.bias"],
@@ -456,11 +653,18 @@ class TTNNTopazPicker:
     def release_traces(self) -> None:
         import ttnn
 
-        for tid, *_ in self._traces.values():
+        for entry in self._traces.values():
+            tid = entry[0]
             try:
                 ttnn.release_trace(self.device, tid)
             except Exception:
                 pass
+            for item in entry[1:]:
+                if hasattr(item, "buffer_address"):
+                    try:
+                        ttnn.deallocate(item)
+                    except Exception:
+                        pass
         self._traces.clear()
 
     def _run_strided_graph_l1(self, x: Any, b: int, hs: int, ws: int) -> tuple[Any, int, int]:
@@ -568,6 +772,67 @@ class TTNNTopazPicker:
         r, rh, rw = ops["res2_conv1_s1"](r, self.device, cc, 1, rh, rw)
         p, _, _ = ops["res2_proj_s1"](h, self.device, cc, 1, hh, hw)
         l1_h2 = (hh * hw) <= 85_000
+        sh, sw = hh // 2, hw // 2
+        if (
+            l1_h2
+            and c2 == 128
+            and (hh % 2 == 0)
+            and (hw % 2 == 0)
+            and sh > 16
+            and sw > 16
+            and (2 * (sh - 12) * (sw - 12)) <= self._CONV4_L1_MAX_PIXELS
+        ):
+            # Native dilated res3 (d=2, d=4) directly on h2 + fused TILE->RM crop+2x2 split.
+            # Eliminates 5D h2_permute, h2_4_tile, and separate h3 RM/slice ops.
+            if r.memory_config() == p.memory_config():
+                h2_in = ttnn.add(r, p, activations=relu_act, memory_config=r.memory_config())
+                ttnn.deallocate(r)
+                ttnn.deallocate(p)
+            else:
+                r_i = ttnn.sharded_to_interleaved(r, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(r)
+                p_i = ttnn.sharded_to_interleaved(p, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(p)
+                h2_in = ttnn.add(r_i, p_i, activations=relu_act, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(r_i)
+                ttnn.deallocate(p_i)
+            r3, r3h, r3w = ops["res3_conv0_d2"](h2_in, self.device, cc4, 1, hh, hw)
+            r3 = ttnn.move(r3)
+            r3, r3h, r3w = ops["res3_conv1_d4"](r3, self.device, cc4, 1, r3h, r3w)
+            if h2_in.is_sharded() and r3.memory_config() == h2_in.memory_config():
+                h3_l1 = ttnn.add(r3, h2_in, activations=relu_act, memory_config=r3.memory_config())
+                ttnn.deallocate(r3)
+                ttnn.deallocate(h2_in)
+                h3_i = ttnn.sharded_to_interleaved(h3_l1, ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(h3_l1)
+            else:
+                r3_i = ttnn.sharded_to_interleaved(r3, ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(r3)
+                h2_i = ttnn.sharded_to_interleaved(h2_in, ttnn.L1_MEMORY_CONFIG) if h2_in.is_sharded() else h2_in
+                if h2_i is not h2_in:
+                    ttnn.deallocate(h2_in)
+                h3_i = ttnn.add(r3_i, h2_i, activations=relu_act, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(r3_i)
+                ttnn.deallocate(h2_i)
+            c0, c1, ch, cw = _crop_split_2x2_op(h3_i, hh, hw, crop=12)
+            ttnn.deallocate(h3_i)
+            outs = []
+            yh = yw = 0
+            for h3_chunk in (c0, c1):
+                h4_t, h4h, h4w = ops["conv4_l1"](h3_chunk, self.device, cc4, 2, ch, cw)
+                y, yh, yw = ops["classifier"](h4_t, self.device, cc, 2, h4h, h4w)
+                y_ep = ttnn.sharded_to_interleaved(y, ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(y)
+                outs.append(y_ep)
+            cat = ttnn.concat(outs, dim=2, memory_config=ttnn.L1_MEMORY_CONFIG)
+            for o in outs:
+                ttnn.deallocate(o)
+            cat_t = ttnn.transpose(cat, -2, -1, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(cat)
+            cat_rm = ttnn.to_layout(cat_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(cat_t)
+            return cat_rm, yh, yw
+
         h2_mc = ttnn.L1_MEMORY_CONFIG if l1_h2 else ttnn.DRAM_MEMORY_CONFIG
         if r.memory_config() == p.memory_config():
             h2_l1 = ttnn.add(r, p, activations=relu_act, memory_config=r.memory_config())
@@ -1183,6 +1448,238 @@ class TTNNTopazPicker:
             return [t_top, t_bot], exp_h, exp_w, 2
         return [x_pad[None, None, :, :]], exp_h, exp_w, 1
 
+
+    def _prep_raw_bf16_torch(self, arr: np.ndarray, key: tuple[int, int]) -> torch.Tensor:
+        arr_c = arr if (arr.dtype == np.float32 and arr.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(arr, dtype=np.float32)
+        cache = getattr(self, "_raw_bf16_cache", None)
+        if cache is None:
+            cache = {}
+            self._raw_bf16_cache = cache
+        entry = cache.get(key)
+        if entry is None:
+            buf_u16 = np.empty(key, dtype=np.uint16)
+            buf_t = torch.from_numpy(buf_u16).view(torch.bfloat16)
+            entry = (buf_u16, buf_t)
+            cache[key] = entry
+        buf_u16, buf_t = entry
+        if not fp32_to_bf16_fast(arr_c, buf_u16):
+            buf_u16[...] = self._fp32_to_bf16_u16(arr_c)
+        return buf_t
+
+    def _forward_strided_raw_pipelined(
+        self,
+        arrs: list[np.ndarray],
+        h: int,
+        w: int,
+        hs: int,
+        ws: int,
+        y_offs: tuple[int, ...],
+        exp_h: int,
+        exp_w: int,
+        tile_exp_h: int,
+        tile_exp_w: int,
+    ) -> list[np.ndarray]:
+        import ttnn
+
+        n_tiles = len(y_offs)
+        key = ("strided_raw", h, w, hs, ws, n_tiles)
+        entry = self._traces.get(key)
+        results: list[np.ndarray] = [None] * len(arrs)  # type: ignore[list-item]
+        start_idx = 0
+
+        def _run_strips(img_dev: Any, x_dev: Any) -> tuple[Any, int, int]:
+            strip_outs = []
+            yh = yw = 0
+            for yo in y_offs:
+                _s2d_8ch_pad_op(img_dev, x_dev, h, w, hs, ws, yo, -RESNET8_PAD)
+                y_rm, yh, yw = self._run_strided_graph_l1(x_dev, 1, hs, ws)
+                strip_outs.append(y_rm)
+            if len(strip_outs) == 1:
+                return strip_outs[0], yh, yw
+            all_out = ttnn.concat(strip_outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for o in strip_outs:
+                ttnn.deallocate(o)
+            return all_out, yh, yw
+
+        if entry is None:
+            if self._traces:
+                self.release_traces()
+            t0 = self._prep_raw_bf16_torch(arrs[0], (h, w))
+            xh0 = ttnn.Tensor(t0)
+            img_dev = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([h, w]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            x_dev = ttnn.allocate_tensor_on_device(
+                self._make_sharded_input_spec_8ch(ttnn.Shape([1, 1, hs * ws, 8]), 1, hs, ws), self.device
+            )
+            ttnn.copy_host_to_device_tensor(xh0, img_dev)
+            out0, yh, yw = _run_strips(img_dev, x_dev)
+            ttnn.synchronize_device(self.device)
+            arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_tiles, yh, yw)
+            ttnn.deallocate(out0)
+            if n_tiles == 1:
+                results[0] = arr_out0[0, :exp_h, :exp_w]
+            else:
+                results[0] = np.concatenate(
+                    [arr_out0[0, :tile_exp_h, :tile_exp_w], arr_out0[1, :tile_exp_h, :tile_exp_w]], axis=0
+                )[:exp_h, :exp_w]
+            start_idx = 1
+            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+            try:
+                out_t, yh_t, yw_t = _run_strips(img_dev, x_dev)
+            finally:
+                ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            ttnn.synchronize_device(self.device)
+            entry = (tid, img_dev, x_dev, out_t, yh_t, yw_t)
+            self._traces[key] = entry
+
+        if start_idx >= len(arrs):
+            return results
+
+        tid, img_dev, x_dev, out_t, yh, yw = entry
+        n_rem = len(arrs) - start_idx
+        out_shape_t = tuple(out_t.shape)
+        out_cache = getattr(self, "_out_host_cache", None)
+        if out_cache is None:
+            out_cache = {}
+            self._out_host_cache = out_cache
+        host_outs = out_cache.get(("st_raw", out_shape_t, n_rem))
+        if host_outs is None:
+            host_outs = [
+                ttnn.from_torch(torch.empty(out_shape_t, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                for _ in range(n_rem)
+            ]
+            out_cache[("st_raw", out_shape_t, n_rem)] = host_outs
+
+        kept_xhs = []
+        events = []
+        for slot_i, idx in enumerate(range(start_idx, len(arrs))):
+            ti = self._prep_raw_bf16_torch(arrs[idx], (h, w))
+            xh = ttnn.Tensor(ti)
+            kept_xhs.append(xh)
+            ttnn.copy_host_to_device_tensor(xh, img_dev)
+            ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
+            ttnn.copy_device_to_host_tensor(out_t, host_outs[slot_i], blocking=False)
+            events.append(ttnn.record_event(self.device, 0))
+        for slot_i, idx in enumerate(range(start_idx, len(arrs))):
+            ttnn.event_synchronize(events[slot_i])
+            kept_xhs[slot_i] = None
+            arr_out = bf16_torch_to_float32(ttnn.to_torch(host_outs[slot_i])).reshape(n_tiles, yh, yw)
+            if n_tiles == 1:
+                results[idx] = arr_out[0, :exp_h, :exp_w]
+            elif tile_exp_h == yh and tile_exp_w == yw:
+                results[idx] = arr_out.reshape(n_tiles * yh, yw)[:exp_h, :exp_w]
+            else:
+                results[idx] = np.concatenate(
+                    [arr_out[0, :tile_exp_h, :tile_exp_w], arr_out[1, :tile_exp_h, :tile_exp_w]], axis=0
+                )[:exp_h, :exp_w]
+        kept_xhs.clear()
+        return results
+
+    def _forward_dense_raw_pipelined(
+        self,
+        arrs: list[np.ndarray],
+        h: int,
+        w: int,
+        hs: int,
+        ws: int,
+        h4: int,
+        w4: int,
+    ) -> list[np.ndarray]:
+        import ttnn
+
+        outer_phases = ((0, 0), (0, 1), (1, 0), (1, 1))
+        sub_phases = ((0, 0), (0, 1), (1, 0), (1, 1))
+        key = ("dense_raw", h, w, hs, ws, h4, w4)
+        entry = self._traces.get(key)
+        results: list[np.ndarray] = [None] * len(arrs)  # type: ignore[list-item]
+        start_idx = 0
+
+        def _run_4outer(img_dev: Any, x_dev: Any) -> tuple[Any, int, int]:
+            outs = []
+            yh = yw = 0
+            for dy0, dx0 in outer_phases:
+                _s2d_8ch_pad_op(img_dev, x_dev, h, w, hs, ws, dy0 - RESNET8_PAD, dx0 - RESNET8_PAD)
+                y_cat, yh, yw = self._run_dense_hier_graph_l1(x_dev, hs, ws, h4, w4)
+                outs.append(y_cat)
+            all_out = ttnn.concat(outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for o in outs:
+                ttnn.deallocate(o)
+            return all_out, yh, yw
+
+        def _scatter(arr16: np.ndarray) -> np.ndarray:
+            qh, qw = h4 // 4, w4 // 4
+            cy_off = (arr16.shape[1] - qh) // 2
+            cx_off = (arr16.shape[2] - qw) // 2
+            out = np.empty((h4, w4), dtype=np.float32)
+            for o_i, (dy0, dx0) in enumerate(outer_phases):
+                base = o_i * 4
+                for s_i, (sy, sx) in enumerate(sub_phases):
+                    out[dy0 + 2 * sy :: 4, dx0 + 2 * sx :: 4] = arr16[
+                        base + s_i, cy_off : cy_off + qh, cx_off : cx_off + qw
+                    ]
+            return out[:h, :w]
+
+        if entry is None:
+            if self._traces:
+                self.release_traces()
+            t0 = self._prep_raw_bf16_torch(arrs[0], (h, w))
+            xh0 = ttnn.Tensor(t0)
+            img_dev = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([h, w]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            x_dev = ttnn.allocate_tensor_on_device(
+                self._make_sharded_input_spec_8ch(ttnn.Shape([1, 1, hs * ws, 8]), 1, hs, ws), self.device
+            )
+            ttnn.copy_host_to_device_tensor(xh0, img_dev)
+            out0, yh, yw = _run_4outer(img_dev, x_dev)
+            ttnn.synchronize_device(self.device)
+            arr16_0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(16, yh, yw)
+            ttnn.deallocate(out0)
+            results[0] = _scatter(arr16_0)
+            start_idx = 1
+            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+            try:
+                out_t, yh_t, yw_t = _run_4outer(img_dev, x_dev)
+            finally:
+                ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            ttnn.synchronize_device(self.device)
+            entry = (tid, img_dev, x_dev, out_t, yh_t, yw_t)
+            self._traces[key] = entry
+
+        if start_idx >= len(arrs):
+            return results
+
+        tid, img_dev, x_dev, out_t, yh, yw = entry
+        n_rem = len(arrs) - start_idx
+        out_shape_t = tuple(out_t.shape)
+        out_cache = getattr(self, "_out_host_cache", None)
+        if out_cache is None:
+            out_cache = {}
+            self._out_host_cache = out_cache
+        host_outs = out_cache.get(("dh_raw", out_shape_t, n_rem))
+        if host_outs is None:
+            host_outs = [
+                ttnn.from_torch(torch.empty(out_shape_t, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                for _ in range(n_rem)
+            ]
+            out_cache[("dh_raw", out_shape_t, n_rem)] = host_outs
+
+        kept_xhs = []
+        for slot_i, idx in enumerate(range(start_idx, len(arrs))):
+            ti = self._prep_raw_bf16_torch(arrs[idx], (h, w))
+            xh = ttnn.Tensor(ti)
+            kept_xhs.append(xh)
+            ttnn.copy_host_to_device_tensor(xh, img_dev)
+            ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
+            ttnn.copy_device_to_host_tensor(out_t, host_outs[slot_i], blocking=False)
+        ttnn.synchronize_device(self.device)
+        kept_xhs.clear()
+        for slot_i, idx in enumerate(range(start_idx, len(arrs))):
+            arr16 = bf16_torch_to_float32(ttnn.to_torch(host_outs[slot_i])).reshape(16, yh, yw)
+            results[idx] = _scatter(arr16)
+        return results
+
     def score_micrograph(
         self,
         image: np.ndarray,
@@ -1247,6 +1744,14 @@ class TTNNTopazPicker:
                     y_offs = (-RESNET8_PAD,)
                     n_tiles = 1
                 use_sh8_st = (hs * ws) <= self._L1_FULL_MAX_PIXELS
+                if use_sh8_st and self._trace_enabled and (w * 2) % 32 == 0 and h >= 64 and w >= 64:
+                    group_arrs = [arrs[idx] for idx in indices]
+                    group_outs = self._forward_strided_raw_pipelined(
+                        group_arrs, h, w, hs, ws, y_offs, exp_h, exp_w, tile_exp_h, tile_exp_w
+                    )
+                    for idx, out_i in zip(indices, group_outs):
+                        outputs[idx] = out_i
+                    continue
                 buf_cache = getattr(self, "_st_prep_buf_cache", None)
                 if buf_cache is None:
                     buf_cache = {}
@@ -1311,6 +1816,12 @@ class TTNNTopazPicker:
                 hs = (h4 + 69 + 1) // 2
                 ws = (w4 + 69 + 1) // 2
                 if (hs * ws) <= self._L1_FULL_MAX_PIXELS:
+                    if self._trace_enabled and (w * 2) % 32 == 0 and h >= 64 and w >= 64:
+                        group_arrs = [arrs[idx] for idx in indices]
+                        group_outs = self._forward_dense_raw_pipelined(group_arrs, h, w, hs, ws, h4, w4)
+                        for idx, out_i in zip(indices, group_outs):
+                            outputs[idx] = out_i
+                        continue
                     dh_cache = getattr(self, "_dh_prep_buf_cache", None)
                     if dh_cache is None:
                         dh_cache = {}
