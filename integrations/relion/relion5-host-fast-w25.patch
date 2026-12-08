@@ -1,0 +1,391 @@
+diff --git a/src/acc/cpu/cpu_kernels/diff2.h b/src/acc/cpu/cpu_kernels/diff2.h
+index 9b1c009..46dc0fb 100644
+--- a/src/acc/cpu/cpu_kernels/diff2.h
++++ b/src/acc/cpu/cpu_kernels/diff2.h
+@@ -54,6 +54,115 @@ inline void diff2_coarse(
+ 	const int pass_num_floor = image_size / block_sz;
+ 	const int pass_num = (image_size%block_sz == 0) ? pass_num_floor : pass_num_floor + 1;
+ 
++	static const bool tt_fast_coarse = []{
++		const char *e = std::getenv("TT_RELION_FAST_COARSE");
++		return !(e && e[0] == '0' && e[1] == '\0');
++	}();
++	if (!DATA3D && tt_fast_coarse && grid_size >= 1 && image_size <= 16384 && translation_num <= 256) {
++		thread_local std::vector<int> tl_cx;
++		thread_local std::vector<int> tl_cy;
++		thread_local std::vector<XFLOAT> tl_chc;
++		thread_local std::vector<XFLOAT> tl_cir;
++		thread_local std::vector<XFLOAT> tl_cii;
++		thread_local std::vector<XFLOAT> tl_csh_re;
++		thread_local std::vector<XFLOAT> tl_csh_im;
++		thread_local std::vector<XFLOAT> tl_cref_re;
++		thread_local std::vector<XFLOAT> tl_cref_im;
++		tl_cx.clear();
++		tl_cy.clear();
++		tl_chc.clear();
++		tl_cir.clear();
++		tl_cii.clear();
++		for (unsigned long pixel = 0; pixel < image_size; ++pixel) {
++			XFLOAT c = g_corr[pixel];
++			if (c == (XFLOAT)0.0) continue;
++			int px = (int)(pixel % (unsigned long)xSize);
++			int py = (int)(pixel / (unsigned long)xSize);
++			if (py > maxR) py -= ySize;
++			tl_cx.push_back(px);
++			tl_cy.push_back(py);
++			tl_chc.push_back(c * (XFLOAT)0.5);
++			tl_cir.push_back(g_real[pixel]);
++			tl_cii.push_back(g_imag[pixel]);
++		}
++		const int n_act = (int)tl_cx.size();
++		if (n_act == 0) return;
++		XFLOAT sin_x[translation_num][xSize], cos_x[translation_num][xSize];
++		XFLOAT sin_y[translation_num][ySize], cos_y[translation_num][ySize];
++		computeSincosLookupTable2D(translation_num, trans_x, trans_y,
++		                           xSize, ySize,
++		                           &sin_x[0][0], &cos_x[0][0],
++		                           &sin_y[0][0], &cos_y[0][0]);
++		tl_csh_re.resize((size_t)translation_num * (size_t)n_act);
++		tl_csh_im.resize((size_t)translation_num * (size_t)n_act);
++		tl_cref_re.resize((size_t)eulers_per_block * (size_t)n_act);
++		tl_cref_im.resize((size_t)eulers_per_block * (size_t)n_act);
++		const int *ax = tl_cx.data();
++		const int *ay = tl_cy.data();
++		const XFLOAT *hc = tl_chc.data();
++		const XFLOAT *ir = tl_cir.data();
++		const XFLOAT *ii = tl_cii.data();
++		for (unsigned long t = 0; t < translation_num; ++t) {
++			XFLOAT *sr = tl_csh_re.data() + (size_t)t * (size_t)n_act;
++			XFLOAT *si = tl_csh_im.data() + (size_t)t * (size_t)n_act;
++			const XFLOAT *cx_t = &cos_x[t][0];
++			const XFLOAT *sx_t = &sin_x[t][0];
++			const XFLOAT *cy_t = &cos_y[t][0];
++			const XFLOAT *sy_t = &sin_y[t][0];
++			for (int k = 0; k < n_act; ++k) {
++				int xi = ax[k];
++				int yi = ay[k];
++				XFLOAT cxv = cx_t[xi], sxv = sx_t[xi];
++				XFLOAT cyv = (yi < 0) ? cy_t[-yi] : cy_t[yi];
++				XFLOAT syv = (yi < 0) ? -sy_t[-yi] : sy_t[yi];
++				XFLOAT ss = sxv * cyv + cxv * syv;
++				XFLOAT cc = cxv * cyv - sxv * syv;
++				sr[k] = cc * ir[k] - ss * ii[k];
++				si[k] = cc * ii[k] + ss * ir[k];
++			}
++		}
++		for (unsigned long block = 0; block < grid_size; ++block) {
++			const XFLOAT *eb = g_eulers + (size_t)block * (size_t)eulers_per_block * (size_t)9;
++			for (int j = 0; j < eulers_per_block; ++j) {
++				XFLOAT e0 = eb[j * 9 + 0], e1 = eb[j * 9 + 1];
++				XFLOAT e3 = eb[j * 9 + 3], e4 = eb[j * 9 + 4];
++				XFLOAT e6 = eb[j * 9 + 6], e7 = eb[j * 9 + 7];
++				XFLOAT *rr = tl_cref_re.data() + (size_t)j * (size_t)n_act;
++				XFLOAT *ri = tl_cref_im.data() + (size_t)j * (size_t)n_act;
++#if _OPENMP >= 201307
++				#pragma omp simd simdlen(SIMD_LEN)
++#endif
++				for (int k = 0; k < n_act; ++k) {
++					if (REF3D)
++						projector.project3Dmodel(ax[k], ay[k], e0, e1, e3, e4, e6, e7, rr[k], ri[k]);
++					else
++						projector.project2Dmodel(ax[k], ay[k], e0, e1, e3, e4, rr[k], ri[k]);
++				}
++			}
++			XFLOAT *pData = g_diff2s + (size_t)block * (size_t)eulers_per_block * (size_t)translation_num;
++			for (int j = 0; j < eulers_per_block; ++j) {
++				const XFLOAT *rr = tl_cref_re.data() + (size_t)j * (size_t)n_act;
++				const XFLOAT *ri = tl_cref_im.data() + (size_t)j * (size_t)n_act;
++				XFLOAT *dst = pData + (size_t)j * (size_t)translation_num;
++				for (unsigned long t = 0; t < translation_num; ++t) {
++					const XFLOAT *sr = tl_csh_re.data() + (size_t)t * (size_t)n_act;
++					const XFLOAT *si = tl_csh_im.data() + (size_t)t * (size_t)n_act;
++					XFLOAT acc = (XFLOAT)0.0;
++#if _OPENMP >= 201307
++					#pragma omp simd reduction(+:acc) simdlen(SIMD_LEN)
++#endif
++					for (int k = 0; k < n_act; ++k) {
++						XFLOAT dr = rr[k] - sr[k];
++						XFLOAT di = ri[k] - si[k];
++						acc += (dr * dr + di * di) * hc[k];
++					}
++					dst[t] += acc;
++				}
++			}
++		}
++		return;
++	}
++
+ #ifdef USE_SINCOS_TABLE
+ 	// pre-compute sin and cos for x and y component
+ 	XFLOAT sin_x[translation_num][xSize], cos_x[translation_num][xSize];
+diff --git a/src/acc/cpu/cpu_kernels/helper.h b/src/acc/cpu/cpu_kernels/helper.h
+index 3d00d61..b1dc2e6 100644
+--- a/src/acc/cpu/cpu_kernels/helper.h
++++ b/src/acc/cpu/cpu_kernels/helper.h
+@@ -25,14 +25,35 @@ void weights_exponent_coarse(
+ 		unsigned long  nr_coarse_trans,
+ 		size_t max_idx)
+ {
+-	for (size_t idx = 0; idx < max_idx; idx++)
++	const T lowest_val = std::numeric_limits<T>::lowest();
++	const size_t n_orient = max_idx / nr_coarse_trans;
++	for (size_t iorient = 0; iorient < n_orient; iorient++)
+ 	{
+-		unsigned long  itrans = idx % nr_coarse_trans;
+-		unsigned long  iorient = (idx - itrans) / nr_coarse_trans;
+-
++		T * RESTRICT row = g_weights + iorient * nr_coarse_trans;
++		if (g_pdf_orientation_zeros[iorient])
++		{
++			for (unsigned long itrans = 0; itrans < nr_coarse_trans; itrans++)
++				row[itrans] = lowest_val;
++			continue;
++		}
++		const T p_ori = g_pdf_orientation[iorient];
++		#pragma omp simd
++		for (unsigned long itrans = 0; itrans < nr_coarse_trans; itrans++)
++		{
++			T diff2 = row[itrans];
++			if (diff2 < g_min_diff2 || g_pdf_offset_zeros[itrans])
++				row[itrans] = lowest_val;
++			else
++				row[itrans] = p_ori + g_pdf_offset[itrans] + g_min_diff2 - diff2;
++		}
++	}
++	for (size_t idx = n_orient * nr_coarse_trans; idx < max_idx; idx++)
++	{
++		unsigned long itrans = idx % nr_coarse_trans;
++		unsigned long iorient = (idx - itrans) / nr_coarse_trans;
+ 		T diff2 = g_weights[idx];
+-		if( diff2 < g_min_diff2 || g_pdf_orientation_zeros[iorient] || g_pdf_offset_zeros[itrans])
+-			g_weights[idx] = std::numeric_limits<T>::lowest();
++		if (diff2 < g_min_diff2 || g_pdf_orientation_zeros[iorient] || g_pdf_offset_zeros[itrans])
++			g_weights[idx] = lowest_val;
+ 		else
+ 			g_weights[idx] = g_pdf_orientation[iorient] + g_pdf_offset[itrans] + g_min_diff2 - diff2;
+ 	}
+@@ -619,6 +640,23 @@ inline void translatePixel(
+ // translation index. Since sin(a+B) = sin(A) * cos(B) + cos(A) * sin(B), and 
+ // cos(A+B) = cos(A) * cos(B) - sin(A) * sin(B), we can use lookup table to 
+ // compute sin(x*tx + y*ty) and cos(x*tx + y*ty). 
++// Which orientations and which translations have a sample at or above significant_weight. The weighted-sum
++// kernels add nothing for the rest, so they skip those orientations and build no phase table for those translations.
++inline void  markSignificant(const XFLOAT  *weights,
++                             unsigned long  orientation_num,
++                             unsigned long  trans_num,
++                             XFLOAT         significant_weight,
++                             std::vector<char> &orientation,
++                             std::vector<char> &translation)
++{
++	orientation.assign(orientation_num, 0);
++	translation.assign(trans_num, 0);
++	for (unsigned long o = 0; o < orientation_num; o++)
++		for (unsigned long t = 0; t < trans_num; t++)
++			if (weights[o * trans_num + t] >= significant_weight)
++				orientation[o] = translation[t] = 1;
++}
++
+ inline void  computeSincosLookupTable2D(unsigned long  trans_num,
+                                         XFLOAT  *trans_x,
+ 										XFLOAT  *trans_y,										
+diff --git a/src/acc/cpu/cpu_kernels/wavg.h b/src/acc/cpu/cpu_kernels/wavg.h
+index d833c56..e246718 100644
+--- a/src/acc/cpu/cpu_kernels/wavg.h
++++ b/src/acc/cpu/cpu_kernels/wavg.h
+@@ -62,17 +62,32 @@ void wavg_ref3D(
+ 	alignas(MEM_ALIGN) XFLOAT wdiff2s_XA   [xSize];
+ 	alignas(MEM_ALIGN) XFLOAT wdiff2s_AA   [xSize];
+ 	
++	(void)img_real; (void)img_imag; (void)ctfs; (void)wdiff2s_parts; (void)wdiff2s_XA; (void)wdiff2s_AA;
++	thread_local std::vector<unsigned long> tl_live_ts;
++	thread_local std::vector<XFLOAT> tl_live_ws;
++	XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
+ 	for(unsigned long bid=0; bid<orientation_num; bid++) {
+ 		if (!live_orientation[bid])
+ 			continue;
+ 
+-		// Copy the rotation matrix to local variables
++		tl_live_ts.clear();
++		tl_live_ws.clear();
++		const XFLOAT *bw = g_weights + bid * trans_num;
++		for (unsigned long itrans = 0; itrans < trans_num; itrans++) {
++			XFLOAT weight = bw[itrans];
++			if (weight >= significant_weight) {
++				tl_live_ts.push_back(itrans);
++				tl_live_ws.push_back(weight * weight_norm_inverse);
++			}
++		}
++		const size_t n_live = tl_live_ts.size();
++		if (n_live == 0) continue;
++
+ 		int offset = bid * 9;
+ 		XFLOAT e0 = g_eulers[offset  ], e1 = g_eulers[offset+1];
+ 		XFLOAT e3 = g_eulers[offset+3], e4 = g_eulers[offset+4];
+ 		XFLOAT e6 = g_eulers[offset+6], e7 = g_eulers[offset+7];
+ 
+-		XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
+ 		unsigned long pixel = 0;
+ 		for(int iy = 0; iy < ySize; iy++) {
+ 			int xstart = 0, xend = xSize;
+@@ -81,130 +96,65 @@ void wavg_ref3D(
+ 				if (iy >= ySize - projector.maxR)
+ 					y = iy - ySize;
+ 				else {
+-					// handle special case for one pixel
+ 					xstart = projector.maxR;
+ 					xend   = xstart + 1;
+ 				}
+ 			}
+-			
+-			for(int x = xstart; x < xend; x++) {
+-				img_real[x] = g_img_real[pixel + x];
+-			}
+-
+-			for(int x = xstart; x < xend; x++) {
+-				img_imag[x] = g_img_imag[pixel + x];
+-			}
+-
+-			if (REFCTF)     {
+-				for(int x = xstart; x < xend; x++)
+-						ctfs[x] = g_ctfs[pixel + x];
+-			}
+-
+-			for(int x = xstart; x < xend; x++) {
+-				wdiff2s_parts[x] = g_wdiff2s_parts[pixel + x];
+-			}
+-
+-			for(int x = xstart; x < xend; x++) {
+-				wdiff2s_XA[x] = g_wdiff2s_XA[pixel + x];
+-			}
+ 
+-			for(int x = xstart; x < xend; x++) {
+-				wdiff2s_AA[x] = g_wdiff2s_AA[pixel + x];
+-			}
++			const XFLOAT * RESTRICT p_ir = g_img_real + pixel;
++			const XFLOAT * RESTRICT p_ii = g_img_imag + pixel;
++			const XFLOAT * RESTRICT p_ctf = REFCTF ? (g_ctfs + pixel) : nullptr;
++			XFLOAT * RESTRICT p_parts = g_wdiff2s_parts + pixel;
++			XFLOAT * RESTRICT p_XA    = g_wdiff2s_XA + pixel;
++			XFLOAT * RESTRICT p_AA    = g_wdiff2s_AA + pixel;
+ 
+ 			if (REF3D)
+ 				projector.prefetch3Dmodel(xstart, xend, y, e0, e1, e3, e4, e6, e7);
+ 
+-#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++#if _OPENMP >= 201307
+ 			#pragma omp simd simdlen(SIMD_LEN)
+ #endif
+ #ifdef USE_INTEL_COMPILER
+ 			#pragma forceinline
+ #endif
+ 			for(int x = xstart; x < xend; x++) {
++				XFLOAT rr, ri;
+ 				if(REF3D)
+-					projector.project3Dmodel(x, y, e0, e1, e3, e4, e6, e7,
+-											ref_real[x], ref_imag[x]);
++					projector.project3Dmodel(x, y, e0, e1, e3, e4, e6, e7, rr, ri);
+ 				else
+-					projector.project2Dmodel(x, y, e0, e1, e3, e4,
+-											ref_real[x], ref_imag[x]);
+-				if (REFCTF)
+-				{
+-					ref_real[x] *= ctfs[x];
+-					ref_imag[x] *= ctfs[x];
+-				}
+-				else {
+-					ref_real[x] *= part_scale;
+-					ref_imag[x] *= part_scale;
+-				}
++					projector.project2Dmodel(x, y, e0, e1, e3, e4, rr, ri);
++				XFLOAT sc = REFCTF ? p_ctf[x] : part_scale;
++				ref_real[x] = rr * sc;
++				ref_imag[x] = ri * sc;
+ 			}
+ 
+-			for (unsigned long itrans = 0; itrans < trans_num; itrans++) {
+-				XFLOAT weight = g_weights[bid * trans_num + itrans];
+-				if (weight < significant_weight)
+-					continue;
+-
+-				weight *= weight_norm_inverse;
+-				XFLOAT trans_cos_y, trans_sin_y;
+-				if ( y < 0) {
+-					trans_cos_y =  cos_y[itrans][-y];
+-					trans_sin_y = -sin_y[itrans][-y];
+-				}
+-				else {
+-					trans_cos_y = cos_y[itrans][y];
+-					trans_sin_y = sin_y[itrans][y];
+-				}
+-
+-				XFLOAT *trans_cos_x = &cos_x[itrans][0];
+-				XFLOAT *trans_sin_x = &sin_x[itrans][0];
++			for (size_t li = 0; li < n_live; li++) {
++				unsigned long itrans = tl_live_ts[li];
++				XFLOAT weight = tl_live_ws[li];
++				XFLOAT trans_cos_y = (y < 0) ? cos_y[itrans][-y] : cos_y[itrans][y];
++				XFLOAT trans_sin_y = (y < 0) ? -sin_y[itrans][-y] : sin_y[itrans][y];
++				const XFLOAT * RESTRICT trans_cos_x = &cos_x[itrans][0];
++				const XFLOAT * RESTRICT trans_sin_x = &sin_x[itrans][0];
+ 
+-#if _OPENMP >= 201307	// For OpenMP 4.0 and later
++#if _OPENMP >= 201307
+ 				#pragma omp simd simdlen(SIMD_LEN)
+ #endif
+ 				for(int x = xstart; x < xend; x++) {
+-
+ 					XFLOAT ss = trans_sin_x[x] * trans_cos_y + trans_cos_x[x] * trans_sin_y;
+ 					XFLOAT cc = trans_cos_x[x] * trans_cos_y - trans_sin_x[x] * trans_sin_y;
+-
+-					XFLOAT trans_real = cc * img_real[x] - ss * img_imag[x];
+-					XFLOAT trans_imag = cc * img_imag[x] + ss * img_real[x];
+-					
+-					/*
+-					XFLOAT trans_real, trans_imag;
+-					translatePixel(x, y,  g_trans_x[itrans], g_trans_y[itrans],
+-								   img_real[x], img_imag[x], trans_real, trans_imag);
+-
+-					where translatePixel is:
+-							int x, int y, XFLOAT tx, XFLOAT ty, 
+-							XFLOAT &real, XFLOAT &imag, XFLOAT &tReal, XFLOAT &tImag
+-						sincosf( x * tx + y * ty , &s, &c );
+-						tReal = c * real - s * imag;
+-						tImag = c * imag + s * real;
+-					*/
+-					
+-					XFLOAT diff_real = ref_real[x] - trans_real;
+-					XFLOAT diff_imag = ref_imag[x] - trans_imag;
+-
+-					wdiff2s_parts[x] += weight * (diff_real    * diff_real   + diff_imag    * diff_imag);
+-					wdiff2s_XA   [x] += weight * (ref_real[x]  * trans_real  + ref_imag[x]  * trans_imag);
+-					wdiff2s_AA   [x] += weight * (ref_real[x]  * ref_real[x] + ref_imag[x]  * ref_imag[x] );
++					XFLOAT trans_real = cc * p_ir[x] - ss * p_ii[x];
++					XFLOAT trans_imag = cc * p_ii[x] + ss * p_ir[x];
++					XFLOAT rr = ref_real[x], ri = ref_imag[x];
++					XFLOAT diff_real = rr - trans_real;
++					XFLOAT diff_imag = ri - trans_imag;
++					p_parts[x] += weight * (diff_real * diff_real + diff_imag * diff_imag);
++					p_XA   [x] += weight * (rr * trans_real + ri * trans_imag);
++					p_AA   [x] += weight * (rr * rr + ri * ri);
+ 				}
+-			}  // for itrans
+-
+-			// Update the globals once
+-			for(int x = xstart; x < xend; x++) {
+-				g_wdiff2s_parts[pixel + x] = wdiff2s_parts[x];
+ 			}
+-			for(int x = xstart; x < xend; x++) {
+-				g_wdiff2s_XA   [pixel + x] = wdiff2s_XA[x];
+-			}
+-			for(int x = xstart; x < xend; x++) {
+-				g_wdiff2s_AA   [pixel + x] = wdiff2s_AA[x];
+-			}
+-			
+ 			pixel += (unsigned long)xSize;
+-		} // y direction
+-	} // bid
++		}
++	}
+ }
+ 
+ template<bool REFCTF>

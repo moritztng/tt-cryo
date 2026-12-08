@@ -932,3 +932,55 @@ def test_dense_ovf_persists_across_select_model():
     r.models["m1"] = dict(tab="tab", geom={"X": 8, "maxR2": 1.0}, pf=1.0, refs=[], bal=None, ref_key=None, nbytes=1024)
     assert r.activate_model("m1", 2.0) is True
     assert r._dense_ovf.get(("m1", 512)) == 2
+
+
+def test_shift_combine_kernel_paths_exist():
+    """On-disk FILE_PATH kernels for shift_combine exist and are non-empty."""
+    from pathlib import Path
+    from tt_cryo.refine import d2_assemble
+
+    for name in ("reader.cpp", "compute.cpp", "writer.cpp"):
+        kp = Path(d2_assemble.__file__).resolve().parent / "kernels" / "shift_combine" / name
+        assert kp.is_file() and kp.stat().st_size > 100
+
+
+def test_2cq_config_and_fallback(monkeypatch):
+    """default_num_command_queues, has_multi_cq, and open_device_2cq honor TT_CRYO_NUM_CQS=1 and auto-fallback."""
+    from tt_cryo.refine import resident as res_mod
+
+    monkeypatch.delenv("TT_CRYO_NUM_CQS", raising=False)
+    assert res_mod.default_num_command_queues() == 2
+
+    monkeypatch.setenv("TT_CRYO_NUM_CQS", "1")
+    assert res_mod.default_num_command_queues() == 1
+    assert res_mod.has_multi_cq(object()) is False
+
+    monkeypatch.setenv("TT_CRYO_NUM_CQS", "invalid")
+    assert res_mod.default_num_command_queues() == 2
+    assert res_mod.has_multi_cq(None) is False
+
+    calls = []
+
+    def fake_open_ok(device_id=0, **kw):
+        calls.append((device_id, kw))
+        return f"dev-{kw.get('num_command_queues', 1)}"
+
+    monkeypatch.setenv("TT_CRYO_NUM_CQS", "2")
+    monkeypatch.setattr(res_mod.ttnn, "open_device", fake_open_ok, raising=False)
+    d2 = res_mod.open_device_2cq(0)
+    assert d2 == "dev-2"
+    assert res_mod.has_multi_cq(d2) is True
+
+    calls.clear()
+
+    def fake_open_fallback(device_id=0, **kw):
+        calls.append((device_id, kw))
+        if kw.get("num_command_queues", 1) >= 2:
+            raise RuntimeError("2-CQ unavailable")
+        return "dev-1-fallback"
+
+    monkeypatch.setattr(res_mod.ttnn, "open_device", fake_open_fallback, raising=False)
+    d1 = res_mod.open_device_2cq(0)
+    assert d1 == "dev-1-fallback"
+    assert res_mod.has_multi_cq(d1) is False
+    assert len(calls) == 2 and calls[0][1] == {"num_command_queues": 2} and calls[1][1] == {}
