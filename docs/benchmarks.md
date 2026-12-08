@@ -18,7 +18,7 @@ Every performance number in `tt-cryo` follows two rules:
 
 ## Summary: Blackhole vs NVIDIA H100 SXM5
 
-Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing anchors (**4.70x to 22.69x/$** vs DGX H100, **2.50x to 12.10x/$** vs conservative H100 PCIe), and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC and real `.eer`), all 6 RELION workloads (`Class2D` EM and VDAM, `Class3D` 40 A and 15 A, `InitialModel` VDAM, and `Refine3D` MPI 64 px), all 4 Blush 3D U-Net sizes (`128^3` through `360^3`) plus the RELION hook, Topaz-Denoise (`unet` and `unet-small`), `ClassRanker v1.0` (`B=64`), and CPU-only Bayesian Polishing / CTF Refinement.
+Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing anchors (**4.70x to 22.69x/$** vs DGX H100, **2.50x to 12.10x/$** vs conservative H100 PCIe), and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC and real `.eer`), all 6 RELION workloads (`Class2D` EM and VDAM, `Class3D` 40 A and 15 A, `InitialModel` VDAM, and `Refine3D` MPI 64 px), all 4 Blush 3D U-Net sizes (`128^3` through `360^3`) plus the RELION hook, Topaz-Denoise (`unet` and `unet-small`), `ClassRanker v1.0` (`B=64` and `B=256`), and CPU-only Bayesian Polishing / CTF Refinement.
 
 | Workload | 1x Blackhole | 1x H100 Stock | 1x H100 Best Fair | Raw vs Fair | Per-$ (DGX / QuietBox 2) | Per-$ (PCIe / QuietBox 2) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -35,16 +35,16 @@ Every stage in `tt-cryo` beats 1x NVIDIA H100 SXM5 per dollar under both pricing
 | **Blush 3D U-Net `192^3`** (117 blk) | **0.557 s** | 4.097 s | 0.680 s (`B=16`) | **1.22x** (**7.36x** vs stock) | **15.26x** | **8.14x** |
 | **Blush 3D U-Net `256^3`** (287 blk) | **1.356 s** | 9.002 s | 2.375 s (`B=16`) | **1.75x** (**6.64x** vs stock) | **21.90x** | **11.68x** |
 | **Blush 3D U-Net `360^3`** (913 blk) | **4.291 s** | 32.588 s | 4.521 s (`B=16`) | **1.05x** (**7.59x** vs stock) | **13.17x** | **7.02x** |
-| **Topaz-Denoise `unet`** (`3838x3710`) | **0.290 s** (`1280+96` tiled) | 1.100 s | 0.302 s (full-frame `fp16`) | **1.04x** (**3.79x** vs stock) | **13.00x** | **6.93x** |
-| **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.282 s** (`1280+96` tiled) | 1.054 s | 0.292 s (full-frame `bf16`) | **1.03x** (**3.74x** vs stock) | **12.93x** | **6.89x** |
-| **Topaz `resnet8_u64` strided `s=4`** | 386.40 mic/s | 138.21 mic/s | **718.72 mic/s** (`bf16 B=16`) | 0.54x (**2.80x** vs stock) | **6.72x** | **3.58x** |
-| **Topaz `resnet8_u64` dense `s=8`** | 123.46 mic/s | 44.57 mic/s | **325.17 mic/s** (`bf16 B=8`) | 0.38x (**2.77x** vs stock) | **4.75x** | **2.53x** |
-| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **146,137** / 189,964 cls/s | 58,601 cls/s (`B=64`) | 133,686 (`B=64`) / **215,359** (`B=256`) | **1.09x** / 0.88x | **13.66x** / **11.03x** | **7.29x** / **5.88x** |
+| **Topaz-Denoise `unet`** (`3838x3710`) | **0.250 s** (`1280+96` tiled) | 1.100 s | 0.302 s (full-frame `fp16`) | **1.21x** (**4.40x** vs stock) | **15.10x** | **8.05x** |
+| **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.238 s** (`1280+96` tiled) | 1.054 s | 0.292 s (full-frame `bf16`) | **1.23x** (**4.43x** vs stock) | **15.34x** | **8.18x** |
+| **Topaz `resnet8_u64` strided `s=4`** | 422.45 mic/s | 138.21 mic/s | **718.72 mic/s** (`bf16 B=16`) | 0.59x (**3.06x** vs stock) | **7.35x** | **3.92x** |
+| **Topaz `resnet8_u64` dense `s=8`** | 179.84 mic/s | 44.57 mic/s | **325.17 mic/s** (`bf16 B=8`) | 0.55x (**4.04x** vs stock) | **6.91x** | **3.69x** |
+| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **237,092 / 260,841 cls/s** | 58,601 cls/s (`B=64`) | 133,686 (`B=64`) / 215,359 (`B=256`) | **1.77x / 1.21x** | **22.17x / 15.14x** | **11.82x / 8.07x** |
 | **2D FFT box=256 C2C** (on-device) | 794.0k img/s | 1,401.7k (fp32) | **2,113.4k img/s** (fp16) | 0.38x | **4.70x** | **2.50x** |
 | **Bayesian Polish `128x40`** (CPU-only in RELION) | **18,115 fr/s** | 761 fr/s (224-core Xeon) | 761 fr/s (CPU-only) | **23.8x** vs host CPU | n/a | n/a |
 | **CTF Refine `256`** defocus / all 4 (CPU-only) | **2,064 / 1,330 ptcl/s** | 113 / 64 ptcl/s (Xeon) | 113 / 64 ptcl/s (CPU-only) | **18.3x / 20.9x** vs host CPU | n/a | n/a |
 
-Where H100 SXM5 wins on raw latency: large-batch neural workloads (`Topaz`, `ClassRanker B=256`) and HBM3-bandwidth-bound Box-256 2D FFT (where Blackhole hits 99.9% of physical GDDR6 roofline at `794.0k img/s`), while Blackhole still leads by **4.70x to 11.03x/$** vs DGX H100.
+Where H100 SXM5 wins on raw latency: large-batch Topaz picking (`s=4`, `s=8`) and HBM3-bandwidth-bound Box-256 2D FFT (where Blackhole hits 99.9% of physical GDDR6 roofline at `794.0k img/s`), while Blackhole still leads by **4.70x to 7.35x/$** vs DGX H100.
 
 ## Summary: Blackhole vs NVIDIA A100 SXM4
 
@@ -62,11 +62,11 @@ Where H100 SXM5 wins on raw latency: large-batch neural workloads (`Topaz`, `Cla
 | **Blush 3D U-Net `192^3`** (117 blk) | **0.557 s** | 3.29 s | 0.82 s (`fp16 B=16`) | **1.47x** (**5.91x** vs stock) | **8.59x** | **3.93x** |
 | **Blush 3D U-Net `256^3`** (287 blk) | **1.356 s** | 8.74 s | 2.50 s (`fp16 B=16`) | **1.84x** (**6.45x** vs stock) | **10.76x** | **4.92x** |
 | **Blush 3D U-Net `360^3`** (913 blk) | **4.291 s** | 25.74 s | 6.53 s (`fp16 B=16`) | **1.52x** (**6.00x** vs stock) | **8.88x** | **4.06x** |
-| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **146,137 / 189,964 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | **2.15x** (`B=64`) / **1.37x** (`B=256`) | **12.54x** (`B=64`) / **7.96x** (`B=256`) | **5.73x** (`B=64`) / **3.64x** (`B=256`) |
-| **Topaz-Denoise `unet`** (`3838x3710`) | **0.290 s** (`1280+96` tiled) | 1.864 s (tiled) | 0.373 s (full-frame `fp16`) | **1.29x** (**6.43x** vs stock) | **7.50x** | **3.43x** |
-| **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.282 s** (`1280+96` tiled) | 1.814 s (tiled) | 0.359 s (full-frame `fp16`) | **1.27x** (**6.43x** vs stock) | **7.43x** | **3.39x** |
-| **Topaz `resnet8_u64` strided `s=4`** | **386.40 mic/s** (`B=8`, `B=1`: 336.73) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | **1.24x** (**5.52x** vs stock) | **7.21x** | **3.30x** |
-| **Topaz `resnet8_u64` dense `s=8`** | **123.46 mic/s** (8.10 ms) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.93x (**5.38x** vs stock) | **5.44x** | **2.49x** |
+| **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **237,092 / 260,841 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | **3.49x** (`B=64`) / **1.87x** (`B=256`) | **20.35x** (`B=64`) / **10.94x** (`B=256`) | **9.30x** (`B=64`) / **5.00x** (`B=256`) |
+| **Topaz-Denoise `unet`** (`3838x3710`) | **0.250 s** (`1280+96` tiled) | 1.864 s (tiled) | 0.373 s (full-frame `fp16`) | **1.49x** (**7.46x** vs stock) | **8.70x** | **3.98x** |
+| **Topaz-Denoise `unet-small`** (`3838x3710`) | **0.238 s** (`1280+96` tiled) | 1.814 s (tiled) | 0.359 s (full-frame `fp16`) | **1.51x** (**7.62x** vs stock) | **8.80x** | **4.02x** |
+| **Topaz `resnet8_u64` strided `s=4`** | **422.45 mic/s** (`B=8`, `B=1`: 357.65) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | **1.35x** (**6.03x** vs stock) | **7.89x** | **3.61x** |
+| **Topaz `resnet8_u64` dense `s=8`** | **179.84 mic/s** (`B=8`, `B=1`: 163.71) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | **1.36x** (**7.84x** vs stock) | **7.92x** | **3.62x** |
 | **2D FFT box=256 C2C** (on-device) | **794.0k img/s** | 628.9k (fp32) | 1,064.7k (fp16) | 0.75x (**1.26x** vs fp32) | **4.35x** | **1.99x** |
 
 ## 1. 3D Auto-Refinement: EMPIAR-10028 (80S Ribosome, 105,247 particles, box 360)
@@ -118,13 +118,13 @@ Measured on real RELION 5.0 tutorial micrographs (`3838x3710`) and 2D class aver
 
 | Model | Mode | Parity vs PyTorch fp32 | 1x Blackhole | 1x A100 Stock | 1x A100 Best Fair | CPU baseline | Active AICLK |
 |---|---|---|---:|---:|---:|---:|---|
-| Topaz `resnet8_u64` | Strided (`scale=4`) | PCC 0.999799, F1 0.9878 | **386.40 mic/s** (`B=8`, `B=1`: 336.73) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 2.27 mic/s | 1350 MHz |
-| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`) | PCC 0.999763, F1 1.0000 | **123.46 mic/s** (8.10 ms) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.77 mic/s | 1350 MHz |
-| Topaz-Denoise `unet` | `3838x3710` full micrograph | PCC 0.999970, 61.20 dB | **0.290 s** (`1280+96` tiled) | 1.864 s (`512+128` tiled) | 0.373 s (full-frame `fp16`) | 42.85 s (est) | 1343 to 1350 MHz |
-| Topaz-Denoise `unet-small` | `3838x3710` full micrograph | PCC 0.999973, 63.10 dB | **0.282 s** (`1280+96` tiled) | 1.814 s (`512+128` tiled) | 0.359 s (full-frame `fp16`) | 41.53 s (est) | 1331 to 1350 MHz |
-| RELION `ClassRanker v1.0` | `B=64` / `B=128` / `B=256` | PCC 0.999947, 100% match | **146,137 / 167,244 / 189,964 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 3,788.4 cls/s | 1343 to 1350 MHz |
+| Topaz `resnet8_u64` | Strided (`scale=4`) | PCC 0.999799, F1 0.9878 | **422.45 mic/s** (`B=8`, `B=1`: 357.65) | 70.04 mic/s (`B=1`) | 312.43 mic/s (`fp16 B=8`) | 2.20 mic/s | 1331 to 1350 MHz |
+| Topaz `resnet8_u64` | Dense `fill()` (`scale=8`) | PCC 0.999763, F1 1.0000 | **179.84 mic/s** (`B=8`, `B=1`: 163.71) | 22.93 mic/s (`B=1`) | 132.43 mic/s (`bf16 B=8`) | 0.79 mic/s | 1325 to 1350 MHz |
+| Topaz-Denoise `unet` | `3838x3710` full micrograph | PCC 0.999975, 61.10 dB | **0.250 s** (`1280+96` tiled) | 1.864 s (`512+128` tiled) | 0.373 s (full-frame `fp16`) | 41.99 s (est) | 1318 to 1350 MHz |
+| Topaz-Denoise `unet-small` | `3838x3710` full micrograph | PCC 0.999972, 62.91 dB | **0.238 s** (`1280+96` tiled) | 1.814 s (`512+128` tiled) | 0.359 s (full-frame `fp16`) | 41.69 s (est) | 1331 to 1350 MHz |
+| RELION `ClassRanker v1.0` | `B=64` / `B=128` / `B=256` | PCC 0.999947, 100% match | **237,092 / 231,903 / 260,841 cls/s** | 52,133 cls/s (`B=64`) | 67,955 (`B=64`) / 139,125 (`B=256`) | 3,292.3 cls/s | 1350 MHz |
 
-Every neural stage beats best-fair NVIDIA A100 per dollar under both pricing anchors (DGX / QuietBox 2 and PCIe / QuietBox 2), and four of the five neural configurations beat best-fair A100 raw. Topaz-Denoise beats full-frame `fp16` H100 raw (`1.04x` / `1.03x`) and A100 raw (**1.29x / 1.27x**, and **6.43x / 6.43x** vs stock tiled `topaz denoise`), delivering **7.50x / 7.43x/$** (DGX A100) and **13.00x / 12.93x/$** (DGX H100). `ClassRanker v1.0` beats H100 fair raw at `B=64` (`146.1k` vs `133.7k cls/s`, **1.09x raw**, **13.66x/$** DGX H100) and beats A100 fair raw at both `B=64` (**2.15x raw**, **12.54x/$** DGX A100) and `B=256` (`190.0k` vs `139.1k cls/s`, **1.37x raw**, **7.96x/$** DGX A100). Topaz strided `scale=4` (`386.40 mic/s`, **1.24x raw** vs `fp16 B=8` A100, **7.21x/$** DGX A100 / **6.72x/$** DGX H100) and Topaz dense `scale=8` (`123.46 mic/s`, **5.38x raw** vs A100 stock, **5.44x/$** DGX A100 / **4.75x/$** DGX H100) also lead on both pricing anchors.
+Every neural stage beats best-fair NVIDIA A100 both raw (**1.35x to 3.49x**) and per dollar under both pricing anchors (DGX / QuietBox 2 and PCIe / QuietBox 2). Topaz-Denoise beats full-frame `fp16`/`bf16` H100 raw (**1.21x / 1.23x**) and A100 raw (**1.49x / 1.51x**, and **7.46x / 7.62x** vs stock tiled `topaz denoise`), delivering **8.70x / 8.80x/$** (DGX A100) and **15.10x / 15.34x/$** (DGX H100). `ClassRanker v1.0` beats H100 fair raw at both `B=64` (`237.1k` vs `133.7k cls/s`, **1.77x raw**, **22.17x/$** DGX H100) and `B=256` (`260.8k` vs `215.4k cls/s`, **1.21x raw**, **15.14x/$** DGX H100), and beats A100 fair raw at both `B=64` (**3.49x raw**, **20.35x/$** DGX A100) and `B=256` (**1.87x raw**, **10.94x/$** DGX A100). Topaz strided `scale=4` (`422.45 mic/s`, **1.35x raw** vs `fp16 B=8` A100, **7.89x/$** DGX A100 / **7.35x/$** DGX H100) and Topaz dense `scale=8` (`179.84 mic/s`, **1.36x raw** vs `bf16 B=8` A100, **7.92x/$** DGX A100 / **6.91x/$** DGX H100) also beat A100 raw and lead H100 on both pricing anchors.
 
 ## 5. 2D FFT Primitive & Large FP32 cuFFT Reference
 
