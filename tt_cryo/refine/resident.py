@@ -1067,8 +1067,8 @@ class Resident:
             _free(ta, tb, px, py)
             return r
         if self.dev is not None and rows <= 2048:
-            tU0 = self._put(np.pad(U, ((0, nb - len(U)), (0, 0))), cq=1)
-            tV0 = self._put(np.pad(V, ((0, nb - len(V)), (0, 0))), cq=1)
+            tU0 = self._put(np.pad(U, ((0, nb - len(U)), (0, 0))))
+            tV0 = self._put(np.pad(V, ((0, nb - len(V)), (0, 0))))
             tkey = (self.pkey, rows, np.ascontiguousarray(dr, np.int32).tobytes(),
                     np.ascontiguousarray(tx, np.float32).tobytes(), np.ascontiguousarray(ty, np.float32).tobytes())
             cached = self._turn_cache.get(tkey)
@@ -1081,13 +1081,9 @@ class Resident:
                 while len(self._turn_cache) > 8:
                     _, (oc, os_) = self._turn_cache.popitem(last=False)
                     _free(oc, os_)
-            self._cq1_to_cq0()
             kp_out = self.Kp if (not hifi4_shift and self.Kp >= int(c.shape[1])) else int(c.shape[1])
             A = shift_combine(c, s, tU0, tV0, Kp=kp_out)
-            if getattr(self, "multi_cq", False):
-                self._cq1_hold.extend((tU0, tV0))
-            else:
-                _free(tU0, tV0)
+            _free(tU0, tV0)
             return A
         tU, tV = (_rep(self._put(np.pad(v, ((0, nb - len(v)), (0, 0)))), rows // nb) for v in (U, V))
         return self._turn_rows(tx, ty, lin, tU, tV)
@@ -1333,7 +1329,7 @@ class Resident:
             plo = np.where(np.isfinite(plo), plo, FARP)
             kept, rmin = [], []
         t0 = t1 = self._mark_host("host_s", t0) if (PIPE_FINE and not SUB) else self._mark("host_s", t0)
-        t_nxh, t_nxl = self._put(pad(nxh), cq=1), self._put(pad(nxl), cq=1)
+        t_nxh, t_nxl = self._put(pad(nxh)), self._put(pad(nxl))
 
         def tsum(a, b):     # TwoSum in true-fp32 eltwise ops: a + b = s + err exactly
             s_ = ttnn.add(a, b)
@@ -1388,9 +1384,9 @@ class Resident:
             if ops is None:
                 A = np.multiply(A0, s, out=A0 if last else None)
                 ea = None if hifi4 else _exp(_amax(A, 1))
-                tA = self._put(A, cq=1)
+                tA = self._put(A)
                 if not hifi4:
-                    tea = self._ti(ea, rows, cq=1)
+                    tea = self._ti(ea, rows)
             else:                               # a row's exponent from its particle's bound: cos^2 + sin^2 = 1 to 1e-6 there
                 if hifi4:
                     ea = None
@@ -1400,16 +1396,15 @@ class Resident:
                     ea = ea.reshape(-1)
                 tA = self._shift(U0 * s, V0 * s, tx, ty, dr, nb, rows, hifi4_shift=bool(hifi4))
                 if not hifi4:
-                    tea = self._ti(ea, rows, cq=1)
+                    tea = self._ti(ea, rows)
             if not hifi4 and self.dev is not None and self.Kp >= A2.shape[1]:
-                tA2 = self._put(np.pad(A2, ((0, nb - len(A2)), (0, self.Kp - A2.shape[1]))), cq=1)
+                tA2 = self._put(np.pad(A2, ((0, nb - len(A2)), (0, self.Kp - A2.shape[1]))))
             else:
-                tA2 = self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))), cq=1)
+                tA2 = self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))))
             if hifi4:
                 if hifi4 == 2:
                     ea2 = _exp(_amax(A2, 1))
-                    tea2 = self._ti(ea2, nb, cq=1)
-                self._cq1_to_cq0()
+                    tea2 = self._ti(ea2, nb)
                 pr_a = rows - int(tA.shape[0])
                 tAp = ttnn.pad(tA, [(0, pr_a), (0, 0)], 0.0) if pr_a else tA
                 if hifi4 == 1:
@@ -1421,8 +1416,7 @@ class Resident:
                     Ad = tA2p = None
             else:
                 ea2 = _exp(_amax(A2, 1))
-                tea2 = self._ti(ea2, nb, cq=1)
-                self._cq1_to_cq0()
+                tea2 = self._ti(ea2, nb)
                 Ad = self._digits(tA, ea, rows, n, tea=tea)
                 A2d = self._digits(tA2, ea2, nb, n2, tea=tea2)
                 tAp = tA2p = None
@@ -1594,7 +1588,6 @@ class Resident:
                     t0 = self._mark_host("prod_s", t0)
                 else:
                     t0 = self._mark("prod_s", t0, (rows, nb, self.Kp, True, bool(hifi4), bool(rmin_exact)), len(refs))
-            self._cq0_to_cq1()
             for t in (tAp if tAp is not tA else None, tA2p if tA2p is not tA2 else None, tA, tA2, Ad, A2d, tea, tea2):
                 if t is not None:
                     ttnn.deallocate(t)
@@ -1625,7 +1618,6 @@ class Resident:
                 self._mark_host("read_s", t0)
             else:
                 self._mark("read_s", t0)
-        self._cq0_to_cq1()
         for t in (t_nxh, t_nxl):
             ttnn.deallocate(t)
         c = self.c
