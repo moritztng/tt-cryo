@@ -583,3 +583,22 @@ def test_fast_host_kernels_bit_exact():
         ref_2d[np.ix_(ym, xm)] = x_pad[np.ix_(y_idx[ym], x_idx[xm])]
         ref_z = _pack_s2d_2x2_bf16(float32_to_bf16_torch(ref_2d[None]), 1, 2 * hs, 2 * ws).reshape(1, 1, hs * ws, 4)
         assert torch.equal(got_z.view(torch.uint16), ref_z.view(torch.uint16))
+
+    # 6. fp32_to_bf16_fast
+    from tt_cryo.pick._fast_host import batch_quantize_u8_lut_fast, fp32_to_bf16_fast
+
+    got_bf16 = torch.empty(arr.shape, dtype=torch.bfloat16)
+    assert fp32_to_bf16_fast(arr, got_bf16.view(torch.uint16).numpy()) is True
+    assert torch.equal(got_bf16.view(torch.uint16), float32_to_bf16_torch(arr).view(torch.uint16))
+
+    # 7. batch_quantize_u8_lut_fast (4x2 s2d + 8-bank bf16 LUT)
+    imgs_q = rng.normal(loc=0.5, scale=1.7, size=(16, 64, 64)).astype(np.float32)
+    buf_u8 = np.zeros((16 + 8, 4096), dtype=np.uint8)
+    assert batch_quantize_u8_lut_fast(imgs_q, buf_u8) is True
+    lo, hi = float(imgs_q.min()), float(imgs_q.max())
+    span = max(hi - lo, 1e-8)
+    q_ref = np.clip(np.rint((imgs_q - lo) * (255.0 / span)), 0, 255).astype(np.uint8)
+    q_ref_s2d = q_ref.reshape(16, 16, 4, 32, 2).transpose(0, 1, 3, 2, 4).reshape(16, 4096)
+    assert int(np.abs(buf_u8[:16].astype(np.int32) - q_ref_s2d.astype(np.int32)).max()) <= 1
+    for bank in range(1, 8):
+        assert np.array_equal(buf_u8[16 + bank, :512], buf_u8[16, :512])
