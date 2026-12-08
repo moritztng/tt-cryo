@@ -1,12 +1,5 @@
 // Fused TILE -> ROW_MAJOR border crop + 2x2 sub-phase split for Topaz dense s=8.
-// Reads h3 (bf16 TILE [1, 1, hh*hw, 128]) directly and writes:
-//   c0 (bf16 RM [2, ch, cw, 128]) for sy=0, sx in {0, 1}
-//   c1 (bf16 RM [2, ch, cw, 128]) for sy=1, sx in {0, 1}
-// Each work unit u in [0, 4 * ch * cw) is one output pixel:
-//   sub = u / (ch * cw) -> sy = sub >> 1, sx = sub & 1
-//   rem = u % (ch * cw) -> oy = rem / cw, ox = rem % cw
-//   iy = crop + 2 * oy + sy, ix = crop + 2 * ox + sx
-//   p  = iy * hw + ix -> tile_row = p >> 5, r = p & 31.
+// Division-free incremental coordinate stepping across all 4 sub-phases.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -33,21 +26,22 @@ void kernel_main() {
 
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t nu = get_arg_val<uint32_t>(1);
+    if (nu == 0) return;
 
     cb_reserve_back(cb_id, BATCH);
     const uint32_t l1_base = get_write_ptr(cb_id);
+
+    // One-time initial coordinate decomposition (zero divisions in inner loop)
+    uint32_t sub = u0 / sub_px;
+    uint32_t rem = u0 - sub * sub_px;
+    uint32_t oy = rem / cw;
+    uint32_t ox = rem - oy * cw;
 
     uint32_t u = u0;
     const uint32_t u_end = u0 + nu;
     while (u < u_end) {
         const uint32_t n = (u_end - u) < BATCH ? (u_end - u) : BATCH;
-        // Issue all reads for this micro-batch
         for (uint32_t k = 0; k < n; ++k) {
-            const uint32_t idx = u + k;
-            const uint32_t sub = idx / sub_px;
-            const uint32_t rem = idx - sub * sub_px;
-            const uint32_t oy = rem / cw;
-            const uint32_t ox = rem - oy * cw;
             const uint32_t sy = sub >> 1;
             const uint32_t sx = sub & 1u;
             const uint32_t iy = crop + (oy << 1) + sy;
@@ -57,15 +51,21 @@ void kernel_main() {
             const uint32_t r = p & 31u;
             const uint32_t face_off = ((r & 16u) ? 1024u : 0u) + ((r & 15u) << 5);
             const uint32_t dst = l1_base + k * ROW_BYTES;
-            const uint32_t t_base = tr << 2;  // 4 tiles wide (128 ch)
+            const uint32_t t_base = tr << 2;
             for (uint32_t ct = 0; ct < 4; ++ct) {
                 const uint32_t tid = t_base + ct;
                 noc_async_read(s_in.get_noc_addr(tid, face_off), dst + (ct << 6), 32);
                 noc_async_read(s_in.get_noc_addr(tid, face_off + 512u), dst + (ct << 6) + 32u, 32);
             }
+            if (++ox == cw) {
+                ox = 0;
+                if (++oy == ch) {
+                    oy = 0;
+                    ++sub;
+                }
+            }
         }
         noc_async_read_barrier();
-        // Issue all writes for this micro-batch
         for (uint32_t k = 0; k < n; ++k) {
             const uint32_t idx = u + k;
             const uint32_t src = l1_base + k * ROW_BYTES;
