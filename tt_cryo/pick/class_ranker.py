@@ -500,22 +500,65 @@ class TTNNClassRanker:
 
     def _build_convs(self, tier: str) -> list[TTNNConv2dOp]:
         sd = self._sd
-        abh_main = 0 if tier == "small" else (64 if tier == "mid" else 128)
-        abh_last = 0 if tier == "small" else 64
-        specs: list[tuple[torch.Tensor, torch.Tensor, Any, Any, str | None, bool, int, str]] = [
-            (self._w0p, self._b0p, (1, 1), (1, 1), "relu", False, abh_main, "bfloat8_b"),
-            (self._w1p, self._b1p, (1, 1), (1, 1), "relu", True, abh_main, "bfloat8_b"),
-            (self._w2p, self._b2p, (1, 2), (1, 1), None, True, abh_main, "bfloat8_b"),
-            (self._w3p, self._b3p, (1, 1), (1, 1), "relu", True, abh_main, "bfloat8_b"),
-            (self._w4p, self._b4p, (1, 1), (1, 1), "relu", True, abh_main, "bfloat8_b"),
-            (self._w5p, self._b5p, (1, 1), (1, 0, 1, 0), None, True, abh_main, "bfloat8_b"),
-            (sd["cnn_layers.14.weight"], sd["cnn_layers.14.bias"], (1, 1), (1, 1), "relu", True, abh_main, "bfloat8_b"),
-            (sd["cnn_layers.17.weight"], sd["cnn_layers.17.bias"], (1, 1), (1, 1), "relu", True, abh_main, "bfloat8_b"),
-            (sd["cnn_layers.19.weight"], sd["cnn_layers.19.bias"], (2, 2), (1, 1), None, True, abh_last, "bfloat16"),
+        # Exact per-core tile-divisor act_block_h_override avoids fallback to 1-2 tiles/block
+        # (prime/semi-prime per-core tile counts: B=128 -> 20/10/3 tiles, B=256 -> 38/19/5 tiles).
+        # Format per conv: (abh, wdb, adb)
+        if tier == "b64":
+            cfg = [
+                (320, True, False),
+                (320, True, False),
+                (160, True, False),
+                (160, True, False),
+                (160, True, False),
+                (160, True, False),
+                (160, True, False),
+                (160, True, False),
+                (64, True, True),
+            ]
+        elif tier == "b128":
+            cfg = [
+                (640, True, False),
+                (640, True, False),
+                (320, True, False),
+                (320, True, False),
+                (320, True, False),
+                (320, True, False),
+                (320, True, False),
+                (320, True, False),
+                (96, True, True),
+            ]
+        elif tier == "b256":
+            cfg = [
+                (608, True, False),
+                (128, True, True),
+                (128, True, True),
+                (608, False, False),
+                (608, False, False),
+                (608, False, False),
+                (608, False, False),
+                (608, False, False),
+                (160, True, True),
+            ]
+        else:
+            abh_main = 0 if tier == "small" else (64 if tier == "mid" else 128)
+            abh_last = 0 if tier == "small" else 64
+            cfg = [(abh_main, True, True)] * 8 + [(abh_last, True, True)]
+
+        specs: list[tuple[torch.Tensor, torch.Tensor, Any, Any, str | None, bool, str]] = [
+            (self._w0p, self._b0p, (1, 1), (1, 1), "relu", False, "bfloat8_b"),
+            (self._w1p, self._b1p, (1, 1), (1, 1), "relu", True, "bfloat8_b"),
+            (self._w2p, self._b2p, (1, 2), (1, 1), None, True, "bfloat8_b"),
+            (self._w3p, self._b3p, (1, 1), (1, 1), "relu", True, "bfloat8_b"),
+            (self._w4p, self._b4p, (1, 1), (1, 1), "relu", True, "bfloat8_b"),
+            (self._w5p, self._b5p, (1, 1), (1, 0, 1, 0), None, True, "bfloat8_b"),
+            (sd["cnn_layers.14.weight"], sd["cnn_layers.14.bias"], (1, 1), (1, 1), "relu", True, "bfloat8_b"),
+            (sd["cnn_layers.17.weight"], sd["cnn_layers.17.bias"], (1, 1), (1, 1), "relu", True, "bfloat8_b"),
+            (sd["cnn_layers.19.weight"], sd["cnn_layers.19.bias"], (2, 2), (1, 1), None, True, "bfloat16"),
         ]
         convs: list[TTNNConv2dOp] = []
-        for i, (w, b, st, pad, act, dealloc, abh, odt) in enumerate(specs):
+        for i, (w, b, st, pad, act, dealloc, odt) in enumerate(specs):
             is_last = i == len(specs) - 1
+            abh, wdb, adb = cfg[i]
             convs.append(
                 TTNNConv2dOp.from_torch(
                     w,
@@ -532,14 +575,21 @@ class TTNNClassRanker:
                     reallocate_halo_output=False,
                     deallocate_activation=dealloc,
                     act_block_h_override=abh,
-                    enable_weights_double_buffer=True,
-                    enable_act_double_buffer=True,
+                    enable_weights_double_buffer=wdb,
+                    enable_act_double_buffer=adb,
                 )
             )
         return convs
 
     def _get_convs(self, b_pad: int) -> list[TTNNConv2dOp]:
-        tier = "small" if b_pad <= 64 else ("mid" if b_pad <= 128 else "large")
+        if b_pad == 64:
+            tier = "b64"
+        elif b_pad == 128:
+            tier = "b128"
+        elif b_pad == 256:
+            tier = "b256"
+        else:
+            tier = "small" if b_pad <= 64 else ("mid" if b_pad <= 128 else "large")
         convs = self._convs_by_tier.get(tier)
         if convs is None:
             convs = self._build_convs(tier)
