@@ -113,14 +113,14 @@ def main() -> int:
         xy_tt_d8, _ = nms_2d(sm_tt_d8, radius=8, threshold=thr_d8)
         f1_d8, iou_d8 = _match_f1_iou(xy_pt_d8, xy_tt_d8, tol=2.0)
         m8_batch = [down8, np.flip(down8, 0).copy(), np.flip(down8, 1).copy(), np.flip(down8, (0, 1)).copy()] * 2
-        _ = top_tt.score_batch(m8_batch, mode="dense")
-        ttnn.synchronize_device(dev)
         with AiclkSampler(args.chip) as clk:
             t0 = time.perf_counter()
             for _ in range(5):
                 _ = top_tt.score_micrograph(down8, mode="dense", phase_batch=2)
             ttnn.synchronize_device(dev)
             tt_d8_s = (time.perf_counter() - t0) / 5
+            _ = top_tt.score_batch(m8_batch, mode="dense")
+            ttnn.synchronize_device(dev)
             t1 = time.perf_counter()
             for _ in range(3):
                 _ = top_tt.score_batch(m8_batch, mode="dense")
@@ -142,6 +142,8 @@ def main() -> int:
             ttnn.synchronize_device(dev)
             tt_s4_s = (time.perf_counter() - t0) / 10
             m4_batch = [down4, np.flip(down4, 0).copy(), np.flip(down4, 1).copy(), np.flip(down4, (0, 1)).copy()] * 2
+            _ = top_tt.score_batch(m4_batch, mode="strided")
+            ttnn.synchronize_device(dev)
             t1 = time.perf_counter()
             for _ in range(5):
                 _ = top_tt.score_batch(m4_batch, mode="strided")
@@ -205,9 +207,10 @@ def main() -> int:
             ttnn.synchronize_device(dev)
             with AiclkSampler(args.chip) as clk:
                 t0 = time.perf_counter()
-                _ = denoise_micrograph(img, eng_d, patch_size=1280, padding=96)
+                for _ in range(3):
+                    _ = denoise_micrograph(img, eng_d, patch_size=1280, padding=96)
                 ttnn.synchronize_device(dev)
-                tt_full_s = time.perf_counter() - t0
+                tt_full_s = (time.perf_counter() - t0) / 3
             clk_1024 = clk.summary
             _ = denoise_micrograph(img, eng_d, patch_size=512, padding=96)
             ttnn.synchronize_device(dev)
