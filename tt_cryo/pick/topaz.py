@@ -273,6 +273,7 @@ _TOPAZ_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
 _K_S2D_8CH_PAD = str(_TOPAZ_KERNELS_DIR / "s2d_8ch_pad" / "reader.cpp")
 _K_CROP_SPLIT_2X2 = str(_TOPAZ_KERNELS_DIR / "crop_split_2x2" / "reader.cpp")
 _K_CROP_TILE_TO_RM = str(_TOPAZ_KERNELS_DIR / "crop_tile_to_rm" / "reader.cpp")
+_K_CROP_SHARDED_TO_SHARDED = str(_TOPAZ_KERNELS_DIR / "crop_sharded_to_sharded" / "reader.cpp")
 
 
 def _s2d_8ch_pad_op(img_dev: Any, x_dev: Any, h: int, w: int, hs: int, ws: int, y0: int, x0: int) -> Any:
@@ -325,6 +326,78 @@ def _s2d_8ch_pad_op(img_dev: Any, x_dev: Any, h: int, w: int, hs: int, ws: int, 
     )
     ttnn.generic_op([img_dev, x_dev], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
     return x_dev
+
+
+def _crop_sharded_to_sharded_op(h3_sh: Any, hh: int, hw: int, crop: int = 6) -> tuple[Any, int, int]:
+    import ttnn
+
+    dev = h3_sh.device()
+    g = dev.compute_with_storage_grid_size()
+    gx, gy = int(g.x), int(g.y)
+    ncores = gx * gy
+    all_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+    noc_xys = []
+    for y in range(gy):
+        for x in range(gx):
+            wc = dev.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+            noc_xys.append((int(wc.x) << 16) | int(wc.y))
+    ch, cw = hh - 2 * crop, hw - 2 * crop
+    total_out = ch * cw
+    tr_in = int(h3_sh.memory_config().shard_spec.shape[0]) // 32
+    per_h = ((total_out + ncores - 1) // ncores + 31) // 32 * 32
+    sh_spec = ttnn.ShardSpec(all_cores, (per_h, 128), ttnn.ShardOrientation.ROW_MAJOR)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.TensorSpec(
+            ttnn.Shape([1, 1, total_out, 128]),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            shard_spec=sh_spec,
+            buffer_type=ttnn.BufferType.L1,
+        ),
+        dev,
+    )
+    rt_r, rt_w = [], []
+    for y in range(gy):
+        for x in range(gx):
+            cid = y * gx + x
+            p0 = min(cid * per_h, total_out)
+            p1 = min((cid + 1) * per_h, total_out)
+            cnt = p1 - p0
+            h0 = cnt // 2
+            h1 = cnt - h0
+            c = ttnn.CoreCoord(x, y)
+            rt_r.append((c, [p0, h0, 0]))
+            rt_w.append((c, [p0 + h0, h1, h0]))
+    cargs = [h3_sh.buffer_address(), out.buffer_address(), hh, hw, ch, cw, crop, 0, tr_in] + noc_xys
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=4 * 2048,
+            core_ranges=all_cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)],
+        )
+        for i in (0, 1)
+    ]
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SHARDED_TO_SHARDED,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=all_cores,
+        compile_time_args=[0],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SHARDED_TO_SHARDED,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=all_cores,
+        compile_time_args=[1],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([h3_sh, out], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+    return out, ch, cw
 
 
 def _crop_split_2x2_op(h3_i: Any, hh: int, hw: int, crop: int = 12) -> tuple[Any, Any, int, int]:
@@ -692,6 +765,34 @@ class TTNNTopazPicker:
         cc = self.compute_config
         relu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]
 
+        fast_vert = (b == 1 and int(x.shape[-1]) == 8 and (hs * ws) > 65_000 and ws <= 280 and 2 * u == 128)
+        if fast_vert:
+            for k in ("conv0_s2d_sh8", "res1_conv0", "res1_conv1", "res2_conv0"):
+                ops[k].act_block_h_override = 416
+                ops[k].enable_act_double_buffer = False
+            for k in ("res2_conv1", "res2_proj"):
+                ops[k].act_block_h_override = 128
+                ops[k].enable_act_double_buffer = True
+            for k in ("res3_conv0", "res3_conv1"):
+                ops[k].act_block_h_override = 320
+                ops[k].enable_act_double_buffer = False
+            ops["conv4_l1"].shard_layout = "height"
+            ops["conv4_l1"].act_block_h_override = 0
+            ops["conv4_l1"].reshard_if_not_optimal = False
+            ops["conv4_l1"].enable_act_double_buffer = False
+        else:
+            for k in ("conv0_s2d_sh8", "res1_conv0", "res1_conv1", "res2_conv0", "res2_conv1", "res2_proj"):
+                ops[k].act_block_h_override = 128
+                ops[k].enable_act_double_buffer = True
+            ops["res3_conv0"].act_block_h_override = 64
+            ops["res3_conv0"].enable_act_double_buffer = True
+            ops["res3_conv1"].act_block_h_override = 0
+            ops["res3_conv1"].enable_act_double_buffer = True
+            ops["conv4_l1"].shard_layout = None
+            ops["conv4_l1"].act_block_h_override = 0
+            ops["conv4_l1"].reshard_if_not_optimal = True
+            ops["conv4_l1"].enable_act_double_buffer = False
+
         # conv0 via space-to-depth (HEIGHT_SHARDED L1; 8-ch input skips reshape + I2S)
         c0_op = ops["conv0_s2d_sh8"] if int(x.shape[-1]) == 8 else ops["conv0_s2d"]
         h, hh, hw = c0_op(x, self.device, cc, b, hs, ws)
@@ -706,6 +807,10 @@ class TTNNTopazPicker:
         r, rh, rw = ops["res2_conv0"](h, self.device, cc, b, hh, hw)
         r, rh, rw = ops["res2_conv1"](r, self.device, cc, b, rh, rw)
         p, _, _ = ops["res2_proj"](h, self.device, cc, b, hh, hw)
+        if p.is_sharded() and r.is_sharded() and p.memory_config() != r.memory_config():
+            p2 = ttnn.reshard(p, r.memory_config())
+            ttnn.deallocate(p)
+            p = p2
         try:
             h = ttnn.add(r, p, activations=relu_act, memory_config=r.memory_config())
             ttnn.deallocate(r)
@@ -725,31 +830,49 @@ class TTNNTopazPicker:
         r, rh, rw = ops["res3_conv1"](r, self.device, cc, b, rh, rw)
         use_l1_crop = (b * hh * hw) <= 60_000
         crop_mc = ttnn.L1_MEMORY_CONFIG if use_l1_crop else ttnn.DRAM_MEMORY_CONFIG
-        if h.is_sharded() and r.memory_config() == h.memory_config():
+        use_fused_crop = (
+            b == 1
+            and 2 * u == 128
+            and h.is_sharded()
+            and r.is_sharded()
+            and r.memory_config() == h.memory_config()
+            and ((hh - 12) * (hw - 12)) <= self._CONV4_L1_MAX_PIXELS
+        )
+        if use_fused_crop:
             h_l1 = ttnn.add(r, h, activations=relu_act, memory_config=r.memory_config())
             ttnn.deallocate(r)
             ttnn.deallocate(h)
-            h = ttnn.sharded_to_interleaved(h_l1, crop_mc)
+            h_crop, hh, hw = _crop_sharded_to_sharded_op(h_l1, hh, hw, crop=6)
             ttnn.deallocate(h_l1)
-        else:
-            if h.is_sharded():
-                h_d = ttnn.sharded_to_interleaved(h, ttnn.DRAM_MEMORY_CONFIG)
-                ttnn.deallocate(h)
-                h = h_d
-            r_dram = ttnn.sharded_to_interleaved(r, ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(r)
-            h_next = ttnn.add(r_dram, h, activations=relu_act)
-            ttnn.deallocate(r_dram)
-            ttnn.deallocate(h)
-            h = h_next
-
-        # Single exact 6-px border crop right before conv4 so conv4 runs on the valid interior
-        h_crop, hh, hw = self._crop_border_nhwc(h, b, hh, hw, 2 * u, 6, to_tile=False, mem_cfg=crop_mc)
-        ttnn.deallocate(h)
-        if (b * hh * hw) <= self._CONV4_L1_MAX_PIXELS:
+            ops["conv4_l1"].shard_layout = "height"
+            ops["conv4_l1"].reshard_if_not_optimal = False
             h, hh, hw = ops["conv4_l1"](h_crop, self.device, self._conv4_compute_config, b, hh, hw)
         else:
-            h, hh, hw = ops["conv4_dram"](h_crop, self.device, self._conv4_compute_config, b, hh, hw)
+            if h.is_sharded() and r.memory_config() == h.memory_config():
+                h_l1 = ttnn.add(r, h, activations=relu_act, memory_config=r.memory_config())
+                ttnn.deallocate(r)
+                ttnn.deallocate(h)
+                h = ttnn.sharded_to_interleaved(h_l1, crop_mc)
+                ttnn.deallocate(h_l1)
+            else:
+                if h.is_sharded():
+                    h_d = ttnn.sharded_to_interleaved(h, ttnn.DRAM_MEMORY_CONFIG)
+                    ttnn.deallocate(h)
+                    h = h_d
+                r_dram = ttnn.sharded_to_interleaved(r, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(r)
+                h_next = ttnn.add(r_dram, h, activations=relu_act)
+                ttnn.deallocate(r_dram)
+                ttnn.deallocate(h)
+                h = h_next
+
+            # Single exact 6-px border crop right before conv4 so conv4 runs on the valid interior
+            h_crop, hh, hw = self._crop_border_nhwc(h, b, hh, hw, 2 * u, 6, to_tile=False, mem_cfg=crop_mc)
+            ttnn.deallocate(h)
+            if (b * hh * hw) <= self._CONV4_L1_MAX_PIXELS:
+                h, hh, hw = ops["conv4_l1"](h_crop, self.device, self._conv4_compute_config, b, hh, hw)
+            else:
+                h, hh, hw = ops["conv4_dram"](h_crop, self.device, self._conv4_compute_config, b, hh, hw)
         y, yh, yw = ops["classifier"](h, self.device, cc, b, hh, hw)
         y_l1 = ttnn.sharded_to_interleaved(y, ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(y)
@@ -777,6 +900,20 @@ class TTNNTopazPicker:
         cc4 = self._conv4_dense_compute_config
         relu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]
 
+        for k in ("conv0_s2d_sh8", "res1_conv0", "res1_conv1", "res2_conv0"):
+            ops[k].act_block_h_override = 128
+            ops[k].enable_act_double_buffer = True
+        for k in ("res2_conv1_s1", "res2_proj_s1"):
+            ops[k].act_block_h_override = 224
+            ops[k].enable_act_double_buffer = True
+        for k in ("res3_conv0_d2", "res3_conv1_d4"):
+            ops[k].act_block_h_override = 64
+            ops[k].enable_act_double_buffer = True
+        ops["conv4_l1"].shard_layout = "height"
+        ops["conv4_l1"].act_block_h_override = 0
+        ops["conv4_l1"].reshard_if_not_optimal = True
+        ops["conv4_l1"].enable_act_double_buffer = False
+
         # Stage 1 (b=1 outer phase): conv0 + in-L1 res1 + in-L1 res2 (stride=1)
         c0_op = ops["conv0_s2d_sh8"] if int(x.shape[-1]) == 8 else ops["conv0_s2d"]
         h, hh, hw = c0_op(x, self.device, cc, 1, hs, ws)
@@ -785,9 +922,9 @@ class TTNNTopazPicker:
         h = ttnn.add(r, h, activations=relu_act, memory_config=r.memory_config())
         ttnn.deallocate(r)
 
-        r, rh, rw = ops["res2_conv0"](h, self.device, cc, 1, hh, hw)
-        r, rh, rw = ops["res2_conv1_s1"](r, self.device, cc, 1, rh, rw)
-        p, _, _ = ops["res2_proj_s1"](h, self.device, cc, 1, hh, hw)
+        r, rh, rw = ops["res2_conv0"](h, self.device, cc4, 1, hh, hw)
+        r, rh, rw = ops["res2_conv1_s1"](r, self.device, cc4, 1, rh, rw)
+        p, _, _ = ops["res2_proj_s1"](h, self.device, cc4, 1, hh, hw)
         l1_h2 = (hh * hw) <= 85_000
         sh, sw = hh // 2, hw // 2
         if (
@@ -800,7 +937,11 @@ class TTNNTopazPicker:
             and (2 * (sh - 12) * (sw - 12)) <= self._CONV4_L1_MAX_PIXELS
         ):
             # Native dilated res3 (d=2, d=4) directly on h2 + fused TILE->RM crop+2x2 split.
-            # Eliminates 5D h2_permute, h2_4_tile, and separate h3 RM/slice ops.
+            # Reshard p->r when core grids differ (108 vs 110 cores) so h2_in stays 100% L1-sharded.
+            if p.is_sharded() and r.is_sharded() and p.memory_config() != r.memory_config():
+                p2 = ttnn.reshard(p, r.memory_config())
+                ttnn.deallocate(p)
+                p = p2
             try:
                 h2_in = ttnn.add(r, p, activations=relu_act, memory_config=r.memory_config())
                 ttnn.deallocate(r)
@@ -1487,20 +1628,33 @@ class TTNNTopazPicker:
         exp_w: int,
         tile_exp_h: int,
         tile_exp_w: int,
+        x_offs: tuple[int, ...] | None = None,
+        concat_axis: int = 0,
     ) -> list[np.ndarray]:
         import ttnn
 
+        if x_offs is None:
+            x_offs = tuple(-RESNET8_PAD for _ in y_offs)
         n_tiles = len(y_offs)
-        key = ("strided_raw", h, w, hs, ws, n_tiles)
+        key = ("strided_raw", h, w, hs, ws, n_tiles, concat_axis)
         entry = self._traces.get(key)
         results: list[np.ndarray] = [None] * len(arrs)  # type: ignore[list-item]
         start_idx = 0
 
+        def _stitch(arr_out: np.ndarray, yh_v: int, yw_v: int) -> np.ndarray:
+            if n_tiles == 1:
+                return arr_out[0, :exp_h, :exp_w]
+            if concat_axis == 0 and tile_exp_h == yh_v and tile_exp_w == yw_v:
+                return arr_out.reshape(n_tiles * yh_v, yw_v)[:exp_h, :exp_w]
+            return np.concatenate(
+                [arr_out[0, :tile_exp_h, :tile_exp_w], arr_out[1, :tile_exp_h, :tile_exp_w]], axis=concat_axis
+            )[:exp_h, :exp_w]
+
         def _run_strips(img_dev: Any, x_dev: Any) -> tuple[Any, int, int]:
             strip_outs = []
             yh = yw = 0
-            for yo in y_offs:
-                _s2d_8ch_pad_op(img_dev, x_dev, h, w, hs, ws, yo, -RESNET8_PAD)
+            for yo, xo in zip(y_offs, x_offs):
+                _s2d_8ch_pad_op(img_dev, x_dev, h, w, hs, ws, yo, xo)
                 y_rm, yh, yw = self._run_strided_graph_l1(x_dev, 1, hs, ws)
                 strip_outs.append(y_rm)
             if len(strip_outs) == 1:
@@ -1531,12 +1685,7 @@ class TTNNTopazPicker:
                 ttnn.synchronize_device(self.device)
                 arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_tiles, yh, yw)
                 ttnn.deallocate(out0)
-                if n_tiles == 1:
-                    results[0] = arr_out0[0, :exp_h, :exp_w]
-                else:
-                    results[0] = np.concatenate(
-                        [arr_out0[0, :tile_exp_h, :tile_exp_w], arr_out0[1, :tile_exp_h, :tile_exp_w]], axis=0
-                    )[:exp_h, :exp_w]
+                results[0] = _stitch(arr_out0, yh, yw)
                 start_idx = 1
 
                 ttnn.copy_host_to_device_tensor(xh0, img1)
@@ -1579,13 +1728,7 @@ class TTNNTopazPicker:
 
             def _unpack_st(ho: Any) -> np.ndarray:
                 arr_out = bf16_torch_to_float32(ttnn.to_torch(ho)).reshape(n_tiles, yh, yw)
-                if n_tiles == 1:
-                    return arr_out[0, :exp_h, :exp_w]
-                if tile_exp_h == yh and tile_exp_w == yw:
-                    return arr_out.reshape(n_tiles * yh, yw)[:exp_h, :exp_w]
-                return np.concatenate(
-                    [arr_out[0, :tile_exp_h, :tile_exp_w], arr_out[1, :tile_exp_h, :tile_exp_w]], axis=0
-                )[:exp_h, :exp_w]
+                return _stitch(arr_out, yh, yw)
 
             ev_d2h: list[Any] = [None, None]
             pending_idx: list[int | None] = [None, None]
@@ -1633,12 +1776,7 @@ class TTNNTopazPicker:
             ttnn.synchronize_device(self.device)
             arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_tiles, yh, yw)
             ttnn.deallocate(out0)
-            if n_tiles == 1:
-                results[0] = arr_out0[0, :exp_h, :exp_w]
-            else:
-                results[0] = np.concatenate(
-                    [arr_out0[0, :tile_exp_h, :tile_exp_w], arr_out0[1, :tile_exp_h, :tile_exp_w]], axis=0
-                )[:exp_h, :exp_w]
+            results[0] = _stitch(arr_out0, yh, yw)
             start_idx = 1
             tid = ttnn.begin_trace_capture(self.device, cq_id=0)
             try:
@@ -1681,14 +1819,7 @@ class TTNNTopazPicker:
             ttnn.event_synchronize(events[slot_i])
             kept_xhs[slot_i] = None
             arr_out = bf16_torch_to_float32(ttnn.to_torch(host_outs[slot_i])).reshape(n_tiles, yh, yw)
-            if n_tiles == 1:
-                results[idx] = arr_out[0, :exp_h, :exp_w]
-            elif tile_exp_h == yh and tile_exp_w == yw:
-                results[idx] = arr_out.reshape(n_tiles * yh, yw)[:exp_h, :exp_w]
-            else:
-                results[idx] = np.concatenate(
-                    [arr_out[0, :tile_exp_h, :tile_exp_w], arr_out[1, :tile_exp_h, :tile_exp_w]], axis=0
-                )[:exp_h, :exp_w]
+            results[idx] = _stitch(arr_out, yh, yw)
         kept_xhs.clear()
         return results
 
@@ -1944,7 +2075,26 @@ class TTNNTopazPicker:
                 exp_h = (h + 2 * RESNET8_PAD - RESNET8_RECEPTIVE_FIELD) // 4 + 1
                 exp_w = (w + 2 * RESNET8_PAD - RESNET8_RECEPTIVE_FIELD) // 4 + 1
                 two_tile = ((h + 2 * RESNET8_PAD) // 2) * ((w + 2 * RESNET8_PAD) // 2) > self._L1_FULL_MAX_PIXELS and h >= 512
-                if two_tile:
+                use_vert_split = (
+                    two_tile
+                    and self._trace_enabled
+                    and (w * 2) % 32 == 0
+                    and w >= 512
+                    and 2 * self.units == 128
+                )
+                if use_vert_split:
+                    w_mid = ((w + 1) // 2 + 3) // 4 * 4
+                    tile_h = h + 2 * RESNET8_PAD
+                    tile_w = w_mid + 2 * RESNET8_PAD
+                    hs = (tile_h + (tile_h % 2)) // 2
+                    ws = (tile_w + (tile_w % 2)) // 2
+                    tile_exp_h = (tile_h - RESNET8_RECEPTIVE_FIELD) // 4 + 1
+                    tile_exp_w = (tile_w - RESNET8_RECEPTIVE_FIELD) // 4 + 1
+                    y_offs = (-RESNET8_PAD, -RESNET8_PAD)
+                    x_offs = (-RESNET8_PAD, w_mid - RESNET8_PAD)
+                    concat_axis = 1
+                    n_tiles = 2
+                elif two_tile:
                     h_mid = ((h + 1) // 2 + 3) // 4 * 4
                     tile_h = h_mid + 2 * RESNET8_PAD
                     tile_w = w + 2 * RESNET8_PAD
@@ -1953,6 +2103,8 @@ class TTNNTopazPicker:
                     tile_exp_h = (tile_h - RESNET8_RECEPTIVE_FIELD) // 4 + 1
                     tile_exp_w = (tile_w - RESNET8_RECEPTIVE_FIELD) // 4 + 1
                     y_offs = (-RESNET8_PAD, h_mid - RESNET8_PAD)
+                    x_offs = (-RESNET8_PAD, -RESNET8_PAD)
+                    concat_axis = 0
                     n_tiles = 2
                 else:
                     tile_h = h + 2 * RESNET8_PAD
@@ -1962,12 +2114,25 @@ class TTNNTopazPicker:
                     tile_exp_h = exp_h
                     tile_exp_w = exp_w
                     y_offs = (-RESNET8_PAD,)
+                    x_offs = (-RESNET8_PAD,)
+                    concat_axis = 0
                     n_tiles = 1
                 use_sh8_st = (hs * ws) <= self._L1_FULL_MAX_PIXELS
                 if use_sh8_st and self._trace_enabled and (w * 2) % 32 == 0 and h >= 64 and w >= 64:
                     group_arrs = [arrs[idx] for idx in indices]
                     group_outs = self._forward_strided_raw_pipelined(
-                        group_arrs, h, w, hs, ws, y_offs, exp_h, exp_w, tile_exp_h, tile_exp_w
+                        group_arrs,
+                        h,
+                        w,
+                        hs,
+                        ws,
+                        y_offs,
+                        exp_h,
+                        exp_w,
+                        tile_exp_h,
+                        tile_exp_w,
+                        x_offs=x_offs,
+                        concat_axis=concat_axis,
                     )
                     for idx, out_i in zip(indices, group_outs):
                         outputs[idx] = out_i

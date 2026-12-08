@@ -1170,8 +1170,9 @@ class TTNNTopazDenoiser:
             and w % 32 == 0
             and h % 2 == 0
             and ((h // 2) * (w // 2)) % 32 == 0
+            and hasattr(ttnn, "TILE_LAYOUT")
             and getattr(x_rm, "layout", None) == ttnn.TILE_LAYOUT
-            and getattr(x_rm, "dtype", None) == ttnn.bfloat16
+            and getattr(x_rm, "dtype", None) == getattr(ttnn, "bfloat16", None)
             and _MAXPOOL2X2_TILE_KDIR.is_dir()
             and _ENC1_MAX4_CROP_KDIR.is_dir()
         ):
