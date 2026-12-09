@@ -259,6 +259,7 @@ def _prep_images_s2d_bf16_wide(imgs: np.ndarray, *, reuse_buf: bool = False) -> 
 
 
 _CR_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+_DRAM_BF16_TO_SHARDED_KDIR = _CR_KERNELS_DIR / "dram_bf16_to_sharded"
 _K_DEQUANT_S2D_4X2 = str(_CR_KERNELS_DIR / "dequant_s2d_4x2" / "reader.cpp")
 _K_SK16_TILIZE_SHARDED = str(_CR_KERNELS_DIR / "sk16_tilize_sharded" / "reader.cpp")
 _CR_PREP_U8_BUFS: dict[tuple[int, int], tuple[np.ndarray, torch.Tensor]] = {}
@@ -346,6 +347,60 @@ def _dequant_s2d_4x2_op(u8_dev: Any, x_dev: Any, b_pad: int) -> Any:
     )
     ttnn.generic_op([u8_dev, x_dev], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
     return x_dev
+
+def _dram_bf16_to_sharded_op(in_dram: Any, x_dev: Any, b_pad: int) -> Any:
+    """210/220-RISC pure-DMA copy from DRAM (B, 4096) bf16 to L1 HEIGHT_SHARDED (1, 1, B*512, 8) bf16."""
+    import ttnn
+
+    ss = x_dev.memory_config().shard_spec
+    per_core_h = int(ss.shape[0])
+    total_rows = b_pad * 512
+    row_major = ss.orientation == ttnn.ShardOrientation.ROW_MAJOR
+    coords = ttnn.corerange_to_cores(ss.grid, row_wise=row_major)
+
+    rt_r, rt_w = [], []
+    cur = 0
+    for c in coords:
+        cnt = min(per_core_h, max(0, total_rows - cur))
+        h1 = cnt // 2
+        h2 = cnt - h1
+        rt_r.append((c, [0, cur, h1]))
+        rt_w.append((c, [h1, cur + h1, h2]))
+        cur += cnt
+
+    ct_args = list(ttnn.TensorAccessorArgs(in_dram).get_compile_time_args())
+    cargs = [in_dram.buffer_address(), x_dev.buffer_address()]
+    ksrc = str(_DRAM_BF16_TO_SHARDED_KDIR / "reader.cpp")
+    k_r = ttnn.KernelDescriptor(
+        kernel_source=ksrc,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=ss.grid,
+        compile_time_args=ct_args,
+        common_runtime_args=cargs,
+        runtime_args=rt_r,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    k_w = ttnn.KernelDescriptor(
+        kernel_source=ksrc,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=ss.grid,
+        compile_time_args=ct_args,
+        common_runtime_args=cargs,
+        runtime_args=rt_w,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    return ttnn.generic_op([in_dram, x_dev], ttnn.ProgramDescriptor(kernels=[k_r, k_w], semaphores=[], cbs=[]))
+
+
+def _core_grid_for_batch(device: Any, b_pad: int) -> tuple[Any, int]:
+    """Return full-device (CoreRangeSet, ncores) for ClassRanker convs."""
+    import ttnn
+
+    grid = device.compute_with_storage_grid_size()
+    nx, ny = int(grid.x), int(grid.y)
+    crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 1))})
+    return crs, nx * ny
+
 
 def _sk16_tilize_sharded_op(x_sh: Any, b_pad: int) -> Any:
     import ttnn
@@ -577,6 +632,8 @@ class TTNNClassRanker:
                     act_block_h_override=abh,
                     enable_weights_double_buffer=wdb,
                     enable_act_double_buffer=adb,
+                    force_split_reader=(tier in ("b64", "b128", "b256")),
+                    core_grid=None,
                 )
             )
         return convs
@@ -683,13 +740,9 @@ class TTNNClassRanker:
     def _make_sharded_input_spec(self, shape: Any, b_pad: int) -> Any:
         import ttnn
 
-        grid = self.device.compute_with_storage_grid_size()
-        ncores = int(grid.x) * int(grid.y)
+        core_grid, ncores = _core_grid_for_batch(self.device, b_pad)
         nhw = b_pad * (IMG_SIZE // 4) * (IMG_SIZE // 2)
         per_core_h = ((nhw + ncores - 1) // ncores + 31) // 32 * 32
-        core_grid = ttnn.CoreRangeSet(
-            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(grid.x) - 1, int(grid.y) - 1))}
-        )
         sh_spec = ttnn.ShardSpec(core_grid, (per_core_h, 8), ttnn.ShardOrientation.ROW_MAJOR)
         return ttnn.TensorSpec(
             shape,
@@ -822,20 +875,20 @@ class TTNNClassRanker:
         if self._traces or self._traces_2cq:
             self.release_traces()
 
-        use_u8 = step >= 128
-        if use_u8:
-            t_u8 = _prep_images_u8_lut(imgs0, reuse_buf=True, slot=0)
-            xh = ttnn.from_torch(t_u8, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT)
+        use_dram_bf16 = step >= 128 and _DRAM_BF16_TO_SHARDED_KDIR.is_dir()
+        if use_dram_bf16:
+            t_bf16 = _prep_images_s2d_4x2_bf16(imgs0, reuse_buf=True, slot=0).view(step, IMG_SIZE * IMG_SIZE)
+            xh = ttnn.Tensor(t_bf16)
             in0 = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([step + 8, IMG_SIZE * IMG_SIZE]),
-                ttnn.uint8,
+                ttnn.Shape([step, IMG_SIZE * IMG_SIZE]),
+                ttnn.bfloat16,
                 ttnn.ROW_MAJOR_LAYOUT,
                 self.device,
                 ttnn.DRAM_MEMORY_CONFIG,
             )
             in1 = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([step + 8, IMG_SIZE * IMG_SIZE]),
-                ttnn.uint8,
+                ttnn.Shape([step, IMG_SIZE * IMG_SIZE]),
+                ttnn.bfloat16,
                 ttnn.ROW_MAJOR_LAYOUT,
                 self.device,
                 ttnn.DRAM_MEMORY_CONFIG,
@@ -843,16 +896,15 @@ class TTNNClassRanker:
             x_spec = self._make_sharded_input_spec(ttnn.Shape([1, 1, step * 512, 8]), step)
             x_dev = ttnn.allocate_tensor_on_device(x_spec, self.device)
             ttnn.copy_host_to_device_tensor(xh, in0)
-            _dequant_s2d_4x2_op(in0, x_dev, step)
+            _dram_bf16_to_sharded_op(in0, x_dev, step)
             out0 = self._run_graph(x_dev, step)
             ttnn.synchronize_device(self.device)
             h_img = bf16_torch_to_float32(ttnn.to_torch(out0))[:, :FEAT_EXT_W2]
             ttnn.deallocate(out0)
             scores0 = self._finish_head(h_img, feats0)
 
-            # Warm up slot 1 before trace capture so program cache entries for in1 are populated
             ttnn.copy_host_to_device_tensor(xh, in1)
-            _dequant_s2d_4x2_op(in1, x_dev, step)
+            _dram_bf16_to_sharded_op(in1, x_dev, step)
             out1_w = self._run_graph(x_dev, step)
             ttnn.synchronize_device(self.device)
             ttnn.deallocate(out1_w)
@@ -860,17 +912,17 @@ class TTNNClassRanker:
             tid0 = tid1 = None
             try:
                 tid0 = ttnn.begin_trace_capture(self.device, cq_id=0)
-                _dequant_s2d_4x2_op(in0, x_dev, step)
+                _dram_bf16_to_sharded_op(in0, x_dev, step)
                 out_dev0 = self._run_graph(x_dev, step)
                 ttnn.end_trace_capture(self.device, tid0, cq_id=0)
                 ttnn.synchronize_device(self.device)
 
                 tid1 = ttnn.begin_trace_capture(self.device, cq_id=0)
-                _dequant_s2d_4x2_op(in1, x_dev, step)
+                _dram_bf16_to_sharded_op(in1, x_dev, step)
                 out_dev1 = self._run_graph(x_dev, step)
                 ttnn.end_trace_capture(self.device, tid1, cq_id=0)
                 ttnn.synchronize_device(self.device)
-                self._traces_2cq[step] = ((tid0, tid1), (in0, in1), (out_dev0, out_dev1), True, x_dev)
+                self._traces_2cq[step] = ((tid0, tid1), (in0, in1), (out_dev0, out_dev1), "dram_bf16", x_dev)
             except RuntimeError:
                 for tid in (tid0, tid1):
                     if tid is not None:
@@ -987,6 +1039,9 @@ class TTNNClassRanker:
 
                 def _prep_2cq(ci: int, slot: int) -> Any:
                     im_c = imgs_full[ci * step : (ci + 1) * step]
+                    if is_u8 == "dram_bf16":
+                        t_in = _prep_images_s2d_4x2_bf16(im_c, reuse_buf=True, slot=slot).view(step, IMG_SIZE * IMG_SIZE)
+                        return ttnn.Tensor(t_in)
                     if is_u8:
                         t_in = _prep_images_u8_lut(im_c, reuse_buf=True, slot=slot)
                         return ttnn.from_torch(t_in, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT)

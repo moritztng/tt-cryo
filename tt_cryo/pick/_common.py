@@ -325,6 +325,8 @@ class TTNNConv2dOp:
     enable_act_double_buffer: bool = False
     dram_min_slices: int = 0
     dram_slice_pixels: int = 0
+    force_split_reader: bool = False
+    core_grid: Any = None
 
     def __post_init__(self) -> None:
         self._prepared: dict[tuple[int, int, int], tuple[Any, Any]] = {}
@@ -353,6 +355,8 @@ class TTNNConv2dOp:
         enable_act_double_buffer: bool = False,
         dram_min_slices: int = 0,
         dram_slice_pixels: int = 0,
+        force_split_reader: bool = False,
+        core_grid: Any = None,
     ) -> "TTNNConv2dOp":
         import ttnn
 
@@ -393,6 +397,8 @@ class TTNNConv2dOp:
             enable_act_double_buffer=enable_act_double_buffer,
             dram_min_slices=dram_min_slices,
             dram_slice_pixels=dram_slice_pixels,
+            force_split_reader=force_split_reader,
+            core_grid=core_grid,
         )
 
     def __call__(
@@ -441,6 +447,11 @@ class TTNNConv2dOp:
             cfg_kw["enable_weights_double_buffer"] = True
         if self.enable_act_double_buffer:
             cfg_kw["enable_act_double_buffer"] = True
+        if self.force_split_reader:
+            cfg_kw["force_split_reader"] = True
+        if self.core_grid is not None:
+            cfg_kw["override_sharding_config"] = True
+            cfg_kw["core_grid"] = self.core_grid
         conv_cfg = ttnn.Conv2dConfig(**cfg_kw)
         extra_kw: dict[str, Any] = {}
         if self.l1_full:
