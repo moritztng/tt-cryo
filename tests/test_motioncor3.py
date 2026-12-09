@@ -208,7 +208,12 @@ def test_device_motioncor3_2cq_default(chip) -> None:
         cpu_res = cpu_eng.correct(movie)
     try:
         with MotionCor3Engine(bh_cfg) as bh_eng:
-            assert bh_eng._multi_cq, "Expected 2-CQ enabled by default when MotionCor3Engine owns device"
+            from tt_cryo.preprocess.motioncorr import default_num_command_queues
+
+            expected_2cq = default_num_command_queues() >= 2
+            assert bh_eng._multi_cq is expected_2cq, (
+                f"Expected _multi_cq={expected_2cq} for TT_CRYO_NUM_CQS={default_num_command_queues()}"
+            )
             bh_res = bh_eng.correct(movie)
     except Exception as exc:
         pytest.skip(f"no Tenstorrent 2-CQ device: {exc}")
@@ -220,3 +225,99 @@ def test_device_motioncor3_2cq_default(chip) -> None:
     assert _pcc(bh_res.sum_unweighted, cpu_res.sum_unweighted) >= 0.999
     assert cpu_res.sum_dose_weighted is not None
     assert _pcc(bh_res.sum_dose_weighted, cpu_res.sum_dose_weighted) >= 0.999
+
+
+def test_device_warp_frame_poly_parity(chip) -> None:
+    ttnn = pytest.importorskip("ttnn")
+    torch = pytest.importorskip("torch")
+    from tt_cryo.preprocess.motioncorr import factor_length
+    from tt_cryo.preprocess._motioncorr_fast import warp_frame_poly_fast
+
+    h = w = 1024
+    w1, w2 = factor_length(w)
+    rng = np.random.default_rng(7)
+    frame = rng.standard_normal((h, w)).astype(np.float32)
+    coeffs = np.array(
+        [[0.3, 0.05, -0.04, 0.01, -0.005, 0.008], [-0.4, -0.03, 0.06, -0.01, 0.007, -0.005]],
+        dtype=np.float64,
+    )
+    gx, gy = 3.25, -2.75
+    ref = warp_frame_poly_fast(frame, coeffs, gx, gy)
+    assert ref is not None
+
+    cfg = MotionCorrConfig(patch_x=5, patch_y=5, backend="blackhole", device_id=chip)
+    try:
+        with MotionCor3Engine(cfg) as eng:
+            raw_tt = ttnn.from_torch(
+                torch.from_numpy(frame).to(torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=eng.device,
+            )
+            out_tt = ttnn.allocate_tensor_on_device(
+                (h, w1, w2), ttnn.bfloat16, ttnn.TILE_LAYOUT, eng.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            try:
+                eng._warp_frame_poly_device(raw_tt, out_tt, h, w, w1, w2, coeffs, gx, gy)
+                got = eng.fft._from_tt(out_tt).reshape(h, w)
+            finally:
+                ttnn.deallocate(raw_tt)
+                ttnn.deallocate(out_tt)
+    except Exception as exc:
+        pytest.skip(f"no Tenstorrent device: {exc}")
+
+    assert np.isfinite(got).all()
+    assert _pcc(got, ref) >= 0.9999
+
+
+def test_device_box_downsample_parity(chip) -> None:
+    ttnn = pytest.importorskip("ttnn")
+    torch = pytest.importorskip("torch")
+    from tt_cryo.preprocess.motioncorr import factor_length
+    from tt_cryo.preprocess._motioncorr_fast import box_downsample_fast
+
+    h = w = 4096
+    rng = np.random.default_rng(11)
+    frame = rng.standard_normal((h, w)).astype(np.float32)
+    ref2 = box_downsample_fast(frame[None], 2)[0]
+    ref4 = box_downsample_fast(frame[None], 4)[0]
+
+    cfg = MotionCorrConfig(patch_x=1, patch_y=1, backend="blackhole", device_id=chip)
+    try:
+        eng = MotionCor3Engine(cfg)
+    except Exception as exc:
+        pytest.skip(f"no Tenstorrent device: {exc}")
+
+    with eng:
+        raw_tt = ttnn.from_torch(
+            torch.from_numpy(frame).to(torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=eng.device,
+        )
+        w1_2, w2_2 = factor_length(w // 2)
+        w1_4, w2_4 = factor_length(w // 4)
+        out2_tt = ttnn.allocate_tensor_on_device(
+            (h // 2, w1_2, w2_2), ttnn.bfloat16, ttnn.TILE_LAYOUT, eng.device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        out4_tl_tt = ttnn.allocate_tensor_on_device(
+            (h // 4, w1_4, w2_4), ttnn.bfloat16, ttnn.TILE_LAYOUT, eng.device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        out4_rm_tt = ttnn.allocate_tensor_on_device(
+            (h // 4, w // 4), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, eng.device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        try:
+            eng._box_downsample_2x_device(raw_tt, out2_tt, h, w, w1_2, w2_2)
+            eng._box_downsample_4x_device(raw_tt, out4_tl_tt, out4_rm_tt, h, w, w1_4, w2_4)
+            got2 = eng.fft._from_tt(out2_tt).reshape(h // 2, w // 2)
+            got4_tl = eng.fft._from_tt(out4_tl_tt).reshape(h // 4, w // 4)
+            got4_rm = ttnn.to_torch(out4_rm_tt).to(torch.float32).numpy().reshape(h // 4, w // 4)
+        finally:
+            ttnn.deallocate(raw_tt)
+            ttnn.deallocate(out2_tt)
+            ttnn.deallocate(out4_tl_tt)
+            ttnn.deallocate(out4_rm_tt)
+
+    assert np.isfinite(got2).all() and _pcc(got2, ref2) >= 0.9999
+    assert np.isfinite(got4_tl).all() and _pcc(got4_tl, ref4) >= 0.9999
+    assert np.isfinite(got4_rm).all() and _pcc(got4_rm, ref4) >= 0.9999

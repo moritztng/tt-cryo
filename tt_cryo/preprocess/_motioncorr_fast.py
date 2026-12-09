@@ -253,6 +253,87 @@ void box_downsample_c(
     }
 }
 
+
+void box_ds2_bf16_and_ds4_f32_c(
+    const float * __restrict__ src,
+    uint16_t * __restrict__ ds2_bf16,
+    float * __restrict__ ds4_f32,
+    int h,
+    int w
+) {
+    const int h2 = h >> 1;
+    const int w2 = w >> 1;
+    const int h4 = h >> 2;
+    const int w4 = w >> 2;
+    (void)h2;
+    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
+    for (int y4 = 0; y4 < h4; y4++) {
+        const float *r0 = src + (size_t)(4 * y4) * (size_t)w;
+        const float *r1 = r0 + w;
+        const float *r2 = r1 + w;
+        const float *r3 = r2 + w;
+        uint16_t *d2_0 = ds2_bf16 + (size_t)(2 * y4) * (size_t)w2;
+        uint16_t *d2_1 = d2_0 + w2;
+        float *d4 = ds4_f32 + (size_t)y4 * (size_t)w4;
+        for (int x4 = 0; x4 < w4; x4++) {
+            const int x = 4 * x4;
+            const float a00 = 0.25f * (r0[x]     + r0[x + 1] + r1[x]     + r1[x + 1]);
+            const float a01 = 0.25f * (r0[x + 2] + r0[x + 3] + r1[x + 2] + r1[x + 3]);
+            const float a10 = 0.25f * (r2[x]     + r2[x + 1] + r3[x]     + r3[x + 1]);
+            const float a11 = 0.25f * (r2[x + 2] + r2[x + 3] + r3[x + 2] + r3[x + 3]);
+            d2_0[2 * x4]     = f32_to_bf16_rne(a00);
+            d2_0[2 * x4 + 1] = f32_to_bf16_rne(a01);
+            d2_1[2 * x4]     = f32_to_bf16_rne(a10);
+            d2_1[2 * x4 + 1] = f32_to_bf16_rne(a11);
+            d4[x4] = 0.25f * (a00 + a01 + a10 + a11);
+        }
+    }
+}
+
+
+void crop_patches_bf16_c(
+    const float * __restrict__ ds4,
+    uint16_t * __restrict__ out_u16,
+    int n_frames,
+    int h4,
+    int w4,
+    int n_patches,
+    const int * __restrict__ p_y0,
+    const int * __restrict__ p_x0,
+    const int * __restrict__ dy_int,
+    const int * __restrict__ dx_int,
+    int pxh,
+    int pxw
+) {
+    const size_t frame_stride = (size_t)h4 * (size_t)w4;
+    const size_t patch_stride = (size_t)pxh * (size_t)pxw;
+    const int total = n_patches * n_frames;
+    const int max_y = h4 - pxh;
+    const int max_x = w4 - pxw;
+
+    #pragma omp parallel for schedule(static) num_threads(mc_nthreads(16))
+    for (int pt = 0; pt < total; pt++) {
+        const int p = pt / n_frames;
+        const int t = pt - p * n_frames;
+        int sy = p_y0[p] - dy_int[t];
+        int sx = p_x0[p] - dx_int[t];
+        if (sy < 0) sy = 0;
+        else if (sy > max_y) sy = max_y;
+        if (sx < 0) sx = 0;
+        else if (sx > max_x) sx = max_x;
+
+        const float *fsrc = ds4 + (size_t)t * frame_stride + (size_t)sy * (size_t)w4 + (size_t)sx;
+        uint16_t *dst = out_u16 + (size_t)pt * patch_stride;
+        for (int r = 0; r < pxh; r++) {
+            const float *srow = fsrc + (size_t)r * (size_t)w4;
+            uint16_t *drow = dst + (size_t)r * (size_t)pxw;
+            for (int c = 0; c < pxw; c++) {
+                drow[c] = f32_to_bf16_rne(srow[c]);
+            }
+        }
+    }
+}
+
 void dose_weight_2d_or_4d_c(
     float * __restrict__ step_out,
     float * __restrict__ inv_norm_out,
@@ -422,6 +503,26 @@ def _load_lib() -> ctypes.CDLL | None:
             f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
         ]
         lib.box_downsample_c.restype = None
+        lib.box_ds2_bf16_and_ds4_f32_c.argtypes = [
+            f32p,
+            ctypes.POINTER(ctypes.c_uint16),
+            f32p,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.box_ds2_bf16_and_ds4_f32_c.restype = None
+        i32p = ctypes.POINTER(ctypes.c_int)
+        lib.crop_patches_bf16_c.argtypes = [
+            f32p,
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int,
+            i32p, i32p, i32p, i32p,
+            ctypes.c_int, ctypes.c_int,
+        ]
+        lib.crop_patches_bf16_c.restype = None
+
+
 
         lib.dose_weight_2d_or_4d_c.argtypes = [
             f32p, f32p,
@@ -576,3 +677,59 @@ def warp_frame_poly_bf16_fast(
         float(gy0),
     )
     return out
+
+
+def box_ds2_bf16_and_ds4_f32_fast(
+    frame: np.ndarray,
+    out_ds2_u16: np.ndarray,
+    out_ds4_f32: np.ndarray,
+) -> bool:
+    """Single-pass OpenMP 2x2 bf16 + 4x4 f32 box downsample of one (H, W) float32 frame."""
+    lib = _load_lib()
+    if lib is None:
+        return False
+    src = np.ascontiguousarray(frame, dtype=np.float32)
+    h, w = int(src.shape[0]), int(src.shape[1])
+    lib.box_ds2_bf16_and_ds4_f32_c(
+        src.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        out_ds2_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        out_ds4_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        h,
+        w,
+    )
+    return True
+
+
+def crop_patches_bf16_fast(
+    ds4: np.ndarray,
+    p_y0: np.ndarray,
+    p_x0: np.ndarray,
+    dy_int: np.ndarray,
+    dx_int: np.ndarray,
+    pxh: int,
+    pxw: int,
+    out_u16: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Fused OpenMP crop + float32->bf16 conversion of (P, T, pxh, pxw) patches from (T, h4, w4) ds4."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    src = np.ascontiguousarray(ds4, dtype=np.float32)
+    n_frames, h4, w4 = int(src.shape[0]), int(src.shape[1]), int(src.shape[2])
+    py0 = np.ascontiguousarray(p_y0, dtype=np.int32)
+    px0 = np.ascontiguousarray(p_x0, dtype=np.int32)
+    dyi = np.ascontiguousarray(dy_int, dtype=np.int32)
+    dxi = np.ascontiguousarray(dx_int, dtype=np.int32)
+    n_patches = int(py0.size)
+    if out_u16 is None or out_u16.shape != (n_patches, n_frames, pxh, pxw) or out_u16.dtype != np.uint16:
+        out_u16 = np.empty((n_patches, n_frames, pxh, pxw), dtype=np.uint16)
+    i32p = ctypes.POINTER(ctypes.c_int)
+    lib.crop_patches_bf16_c(
+        src.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        out_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        n_frames, h4, w4, n_patches,
+        py0.ctypes.data_as(i32p), px0.ctypes.data_as(i32p),
+        dyi.ctypes.data_as(i32p), dxi.ctypes.data_as(i32p),
+        int(pxh), int(pxw),
+    )
+    return out_u16

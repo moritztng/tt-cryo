@@ -1,6 +1,6 @@
 {
   "host": "Tenstorrent Blackhole QuietBox 2 (1x p300c)",
-  "chip": 1,
+  "chip": 2,
   "fft2d_fp32": [
     {
       "shape": [
@@ -8,9 +8,9 @@
         512
       ],
       "precision": "fp32",
-      "rfft2_device_ms_median": 4.734,
-      "rfft2_device_ms_min": 4.628,
-      "effective_gb_s": 0.44,
+      "rfft2_device_ms_median": 4.59,
+      "rfft2_device_ms_min": 4.565,
+      "effective_gb_s": 0.46,
       "rel_l2_rfft2": 1.7943284547072835e-05,
       "rel_l2_irfft2": 3.306422149762511e-05,
       "shift_err_px": 0.016131887083987727,
@@ -23,9 +23,9 @@
         1024
       ],
       "precision": "fp32",
-      "rfft2_device_ms_median": 8.241,
-      "rfft2_device_ms_min": 8.12,
-      "effective_gb_s": 1.02,
+      "rfft2_device_ms_median": 8.273,
+      "rfft2_device_ms_min": 8.131,
+      "effective_gb_s": 1.01,
       "rel_l2_rfft2": 1.7755945009412244e-05,
       "rel_l2_irfft2": 3.132854544674046e-05,
       "shift_err_px": 0.013487573300955739,
@@ -38,14 +38,14 @@
         2048
       ],
       "precision": "fp32",
-      "rfft2_device_ms_median": 29.266,
-      "rfft2_device_ms_min": 29.102,
-      "effective_gb_s": 1.15,
+      "rfft2_device_ms_median": 29.007,
+      "rfft2_device_ms_min": 28.832,
+      "effective_gb_s": 1.16,
       "rel_l2_rfft2": 1.6993375538731925e-05,
       "rel_l2_irfft2": 2.862439760065172e-05,
       "shift_err_px": 0.014308176335698653,
       "aiclk_mhz_median": 1350.0,
-      "aiclk_mhz_min": 1331.0
+      "aiclk_mhz_min": 1350.0
     },
     {
       "shape": [
@@ -53,14 +53,14 @@
         4096
       ],
       "precision": "fp32",
-      "rfft2_device_ms_median": 112.769,
-      "rfft2_device_ms_min": 112.154,
+      "rfft2_device_ms_median": 112.858,
+      "rfft2_device_ms_min": 112.293,
       "effective_gb_s": 1.19,
       "rel_l2_rfft2": 1.6500218407600187e-05,
       "rel_l2_irfft2": 2.5243920390494168e-05,
       "shift_err_px": null,
       "aiclk_mhz_median": 1350.0,
-      "aiclk_mhz_min": 1281.0
+      "aiclk_mhz_min": 1343.0
     },
     {
       "shape": [
@@ -68,14 +68,14 @@
         5760
       ],
       "precision": "fp32",
-      "rfft2_device_ms_median": 193.875,
-      "rfft2_device_ms_min": 192.989,
-      "effective_gb_s": 0.97,
+      "rfft2_device_ms_median": 193.087,
+      "rfft2_device_ms_min": 192.525,
+      "effective_gb_s": 0.98,
       "rel_l2_rfft2": 1.3585213309852406e-05,
       "rel_l2_irfft2": 1.8704608010011725e-05,
       "shift_err_px": null,
       "aiclk_mhz_median": 1350.0,
-      "aiclk_mhz_min": 1293.0
+      "aiclk_mhz_min": 1343.0
     }
   ],
   "fft2d_fast": [
@@ -85,9 +85,9 @@
         512
       ],
       "precision": "fast",
-      "rfft2_device_ms_median": 1.33,
-      "rfft2_device_ms_min": 1.321,
-      "effective_gb_s": 1.58,
+      "rfft2_device_ms_median": 1.339,
+      "rfft2_device_ms_min": 1.332,
+      "effective_gb_s": 1.57,
       "rel_l2_rfft2": 0.0023317390587180853,
       "rel_l2_irfft2": 0.0041483682580292225,
       "shift_err_px": 0.016002484096379974,
@@ -100,7 +100,7 @@
         1024
       ],
       "precision": "fast",
-      "rfft2_device_ms_median": 2.305,
+      "rfft2_device_ms_median": 2.304,
       "rfft2_device_ms_min": 2.295,
       "effective_gb_s": 3.64,
       "rel_l2_rfft2": 0.00261030369438231,
@@ -115,9 +115,9 @@
         2048
       ],
       "precision": "fast",
-      "rfft2_device_ms_median": 6.738,
-      "rfft2_device_ms_min": 6.708,
-      "effective_gb_s": 4.98,
+      "rfft2_device_ms_median": 6.715,
+      "rfft2_device_ms_min": 6.691,
+      "effective_gb_s": 5.0,
       "rel_l2_rfft2": 0.002902301261201501,
       "rel_l2_irfft2": 0.004647841211408377,
       "shift_err_px": 0.01285648693066427,
@@ -130,14 +130,14 @@
         4096
       ],
       "precision": "fast",
-      "rfft2_device_ms_median": 24.768,
-      "rfft2_device_ms_min": 24.698,
-      "effective_gb_s": 5.42,
+      "rfft2_device_ms_median": 24.733,
+      "rfft2_device_ms_min": 24.53,
+      "effective_gb_s": 5.43,
       "rel_l2_rfft2": 0.004436608869582415,
       "rel_l2_irfft2": 0.00485311821103096,
       "shift_err_px": null,
       "aiclk_mhz_median": 1350.0,
-      "aiclk_mhz_min": 1350.0
+      "aiclk_mhz_min": 1343.0
     },
     {
       "shape": [
@@ -145,14 +145,14 @@
         5760
       ],
       "precision": "fast",
-      "rfft2_device_ms_median": 33.302,
-      "rfft2_device_ms_min": 33.218,
-      "effective_gb_s": 5.66,
+      "rfft2_device_ms_median": 33.058,
+      "rfft2_device_ms_min": 33.016,
+      "effective_gb_s": 5.7,
       "rel_l2_rfft2": 0.004865091759711504,
       "rel_l2_irfft2": 0.006912881042808294,
       "shift_err_px": null,
       "aiclk_mhz_median": 1350.0,
-      "aiclk_mhz_min": 1343.0
+      "aiclk_mhz_min": 1337.0
     }
   ],
   "motioncor3": [
@@ -163,11 +163,11 @@
         4096
       ],
       "patch": "1x1",
-      "elapsed_s": 1.398,
-      "movies_per_hour_1chip": 2575.3,
-      "movies_per_hour_4chip_qb2": 10301.1,
-      "cpu_elapsed_s": 14.264,
-      "shift_rms_vs_cpu_px": 0.00088,
+      "elapsed_s": 1.193,
+      "movies_per_hour_1chip": 3017.9,
+      "movies_per_hour_4chip_qb2": 12071.5,
+      "cpu_elapsed_s": 12.151,
+      "shift_rms_vs_cpu_px": 0.00074,
       "pcc_unweighted": 0.999998,
       "pcc_dose_weighted": 0.999998,
       "aiclk_mhz_median": 1350.0,
@@ -180,15 +180,15 @@
         4096
       ],
       "patch": "5x5",
-      "elapsed_s": 1.811,
-      "movies_per_hour_1chip": 1987.8,
-      "movies_per_hour_4chip_qb2": 7951.1,
-      "cpu_elapsed_s": 19.484,
-      "shift_rms_vs_cpu_px": 0.00085,
-      "pcc_unweighted": 0.999997,
-      "pcc_dose_weighted": 0.999997,
+      "elapsed_s": 1.441,
+      "movies_per_hour_1chip": 2498.3,
+      "movies_per_hour_4chip_qb2": 9993.3,
+      "cpu_elapsed_s": 18.017,
+      "shift_rms_vs_cpu_px": 0.00135,
+      "pcc_unweighted": 0.999959,
+      "pcc_dose_weighted": 0.999975,
       "aiclk_mhz_median": 1350.0,
-      "aiclk_mhz_min": 1318.0
+      "aiclk_mhz_min": 1343.0
     }
   ]
 }

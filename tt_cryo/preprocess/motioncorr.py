@@ -580,7 +580,7 @@ def _warp_frames_poly(
 
 
 
-_MC3_KERNELS_VERSION = "v1"
+_MC3_KERNELS_VERSION = "v4_dw_only"
 
 _BAND_EXTRACT_READER_SRC = r"""
 #include <cstdint>
@@ -651,8 +651,9 @@ void kernel_main() {
 
     constexpr uint32_t HAS_SHIFT = get_compile_time_arg_val(0);
     constexpr uint32_t N_TC = get_compile_time_arg_val(1);
+    constexpr uint32_t DW_ONLY = get_compile_time_arg_val(2);
 
-    constexpr auto a0 = TensorAccessorArgs<2>();
+    constexpr auto a0 = TensorAccessorArgs<3>();
     constexpr auto a1 = TensorAccessorArgs<a0.next_compile_time_args_offset()>();
     constexpr auto a2 = TensorAccessorArgs<a1.next_compile_time_args_offset()>();
     constexpr auto a3 = TensorAccessorArgs<a2.next_compile_time_args_offset()>();
@@ -717,6 +718,25 @@ void kernel_main() {
             cb_push_back(8, 1); cb_push_back(9, 1);
             cb_push_back(10, 1); cb_push_back(11, 1);
         }
+    } else if constexpr (DW_ONLY != 0) {
+        for (uint32_t k = 0; k < num_t; ++k) {
+            const uint32_t idx = start_t + k;
+            cb_reserve_back(0, 1); cb_reserve_back(1, 1);
+            cb_reserve_back(4, 1); cb_reserve_back(5, 1);
+            cb_reserve_back(6, 1); cb_reserve_back(7, 1);
+
+            noc_async_read_tile(idx, s_sr, get_write_ptr(0));
+            noc_async_read_tile(idx, s_si, get_write_ptr(1));
+            noc_async_read_tile(idx, s_wt, get_write_ptr(4));
+            noc_async_read_tile(idx, s_step, get_write_ptr(5));
+            noc_async_read_tile(idx, s_dwr, get_write_ptr(6));
+            noc_async_read_tile(idx, s_dwi, get_write_ptr(7));
+            noc_async_read_barrier();
+
+            cb_push_back(0, 1); cb_push_back(1, 1);
+            cb_push_back(4, 1); cb_push_back(5, 1);
+            cb_push_back(6, 1); cb_push_back(7, 1);
+        }
     } else {
         for (uint32_t k = 0; k < num_t; ++k) {
             const uint32_t idx = start_t + k;
@@ -754,12 +774,15 @@ _ACCUM_DW_COMPUTE_SRC = r"""
 void kernel_main() {
     const uint32_t num_t = get_arg_val<uint32_t>(1);
     constexpr uint32_t HAS_SHIFT = get_compile_time_arg_val(0);
+    constexpr uint32_t DW_ONLY = get_compile_time_arg_val(1);
 
-    init_sfpu(0, 16);
+    init_sfpu(0, 18);
 
     for (uint32_t k = 0; k < num_t; ++k) {
         cb_wait_front(0, 1); cb_wait_front(1, 1);
-        cb_wait_front(2, 1); cb_wait_front(3, 1);
+        if constexpr (DW_ONLY == 0) {
+            cb_wait_front(2, 1); cb_wait_front(3, 1);
+        }
         cb_wait_front(4, 1); cb_wait_front(5, 1);
         cb_wait_front(6, 1); cb_wait_front(7, 1);
 
@@ -840,27 +863,29 @@ void kernel_main() {
         }
 
         // Phase A: sum_r += zr, sum_i += zi
-        cb_reserve_back(16, 1); cb_reserve_back(17, 1);
-        tile_regs_acquire();
-        copy_tile_to_dst_init_short(2);
-        copy_tile(2, 0, 0);
-        copy_tile_to_dst_init_short(zr_cb);
-        copy_tile(zr_cb, 0, 1);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
+        if constexpr (DW_ONLY == 0) {
+            cb_reserve_back(16, 1); cb_reserve_back(17, 1);
+            tile_regs_acquire();
+            copy_tile_to_dst_init_short(2);
+            copy_tile(2, 0, 0);
+            copy_tile_to_dst_init_short(zr_cb);
+            copy_tile(zr_cb, 0, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
 
-        copy_tile_to_dst_init_short(3);
-        copy_tile(3, 0, 2);
-        copy_tile_to_dst_init_short(zi_cb);
-        copy_tile(zi_cb, 0, 3);
-        add_binary_tile_init();
-        add_binary_tile(2, 3, 2);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, 16);
-        pack_tile(2, 17);
-        tile_regs_release();
-        cb_push_back(16, 1); cb_push_back(17, 1);
+            copy_tile_to_dst_init_short(3);
+            copy_tile(3, 0, 2);
+            copy_tile_to_dst_init_short(zi_cb);
+            copy_tile(zi_cb, 0, 3);
+            add_binary_tile_init();
+            add_binary_tile(2, 3, 2);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, 16);
+            pack_tile(2, 17);
+            tile_regs_release();
+            cb_push_back(16, 1); cb_push_back(17, 1);
+        }
 
         // Phase B: wt *= step; dw_r += zr*wt; dw_i += zi*wt
         cb_reserve_back(18, 1); cb_reserve_back(19, 1); cb_reserve_back(20, 1);
@@ -902,7 +927,9 @@ void kernel_main() {
             cb_pop_front(12, 1); cb_pop_front(13, 1);
         }
         cb_pop_front(0, 1); cb_pop_front(1, 1);
-        cb_pop_front(2, 1); cb_pop_front(3, 1);
+        if constexpr (DW_ONLY == 0) {
+            cb_pop_front(2, 1); cb_pop_front(3, 1);
+        }
         cb_pop_front(4, 1); cb_pop_front(5, 1);
         cb_pop_front(6, 1); cb_pop_front(7, 1);
     }
@@ -923,7 +950,8 @@ void kernel_main() {
     const uint32_t start_t = get_arg_val<uint32_t>(0);
     const uint32_t num_t = get_arg_val<uint32_t>(1);
 
-    constexpr auto a0 = TensorAccessorArgs<0>();
+    constexpr uint32_t DW_ONLY = get_compile_time_arg_val(0);
+    constexpr auto a0 = TensorAccessorArgs<1>();
     constexpr auto a1 = TensorAccessorArgs<a0.next_compile_time_args_offset()>();
     constexpr auto a2 = TensorAccessorArgs<a1.next_compile_time_args_offset()>();
     constexpr auto a3 = TensorAccessorArgs<a2.next_compile_time_args_offset()>();
@@ -936,17 +964,23 @@ void kernel_main() {
 
     for (uint32_t k = 0; k < num_t; ++k) {
         const uint32_t idx = start_t + k;
-        cb_wait_front(16, 1); cb_wait_front(17, 1);
+        if constexpr (DW_ONLY == 0) {
+            cb_wait_front(16, 1); cb_wait_front(17, 1);
+        }
         cb_wait_front(18, 1); cb_wait_front(19, 1); cb_wait_front(20, 1);
 
-        noc_async_write_tile(idx, s_sumr, get_read_ptr(16));
-        noc_async_write_tile(idx, s_sumi, get_read_ptr(17));
+        if constexpr (DW_ONLY == 0) {
+            noc_async_write_tile(idx, s_sumr, get_read_ptr(16));
+            noc_async_write_tile(idx, s_sumi, get_read_ptr(17));
+        }
         noc_async_write_tile(idx, s_wt, get_read_ptr(18));
         noc_async_write_tile(idx, s_dwr, get_read_ptr(19));
         noc_async_write_tile(idx, s_dwi, get_read_ptr(20));
         noc_async_writes_flushed();
 
-        cb_pop_front(16, 1); cb_pop_front(17, 1);
+        if constexpr (DW_ONLY == 0) {
+            cb_pop_front(16, 1); cb_pop_front(17, 1);
+        }
         cb_pop_front(18, 1); cb_pop_front(19, 1); cb_pop_front(20, 1);
     }
     noc_async_write_barrier();
@@ -1267,6 +1301,7 @@ class MotionCor3Engine:
         cy: Any | None = None,
         sy: Any | None = None,
         n_tc: int = 1,
+        dw_only: bool = False,
     ) -> None:
         """Fused FP32 in-place `(optional phase shift) + sum += z; wt *= step; dw += z * wt`."""
         ttnn = self.fft._ttnn
@@ -1320,13 +1355,14 @@ class MotionCor3Engine:
             in_tensors += [cx, sx, cy, sy]
         acc_tensors = in_tensors if has_shift else (in_tensors + [sr, sr, sr, sr])
 
-        ct_r = [has_shift, n_tc]
+        dw_flag = 1 if dw_only else 0
+        ct_r = [has_shift, n_tc, dw_flag]
         for ten in acc_tensors:
             ct_r += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
         common_r = [ten.buffer_address() for ten in acc_tensors]
 
         out_tensors = [sum_r, sum_i, wt, dw_r, dw_i]
-        ct_w: list[int] = []
+        ct_w: list[int] = [dw_flag]
         for ten in out_tensors:
             ct_w += list(ttnn.TensorAccessorArgs(ten).get_compile_time_args())
         common_w = [ten.buffer_address() for ten in out_tensors]
@@ -1344,7 +1380,7 @@ class MotionCor3Engine:
             kernel_source=c_path,
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=grid,
-            compile_time_args=[has_shift],
+            compile_time_args=[has_shift, dw_flag],
             common_runtime_args=[],
             runtime_args=rt_c,
             config=c_cfg,
@@ -1847,7 +1883,7 @@ class MotionCor3Engine:
         """
         ttnn = self.fft._ttnn
         torch_mod = self.fft._torch
-        from tt_cryo.preprocess._motioncorr_fast import box_downsample_fast, f32_to_bf16_fast
+        from tt_cryo.preprocess._motioncorr_fast import box_downsample_fast, box_ds2_bf16_and_ds4_f32_fast, f32_to_bf16_fast
 
         n_frames, h, w = frames.shape
         h2, w2_img = h // 2, w // 2
@@ -1874,6 +1910,7 @@ class MotionCor3Engine:
         band_r_tt: Any = None
         band_i_tt: Any = None
         warped_tl: Any = None
+        unw_tl: Any = None
         sum_r: Any = None
         sum_i: Any = None
         dw_r: Any = None
@@ -1881,43 +1918,42 @@ class MotionCor3Engine:
         wt_tt: Any = None
 
         try:
-            # Stage 1: Overlapped CPU ds2+ds4 -> 2-CQ 2048^2 rfft2 -> k_band=384 extraction
+            # Stage 1: Overlapped CPU ds2+ds4 -> 2-CQ 2048^2 rfft2 -> k_band=256 extraction
             band_r_tt = ttnn.allocate_tensor_on_device(
                 (n_frames, k_band, 2 * k_band), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
             )
             band_i_tt = ttnn.allocate_tensor_on_device(
                 (n_frames, k_band, 2 * k_band), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
             )
-            ds4_np = np.empty((n_frames, h4, w4_img), dtype=np.float32)
+            ds4_buf = getattr(self, "_ds4_host_buf", None)
+            if ds4_buf is None or ds4_buf.shape != (n_frames, h4, w4_img):
+                ds4_buf = np.empty((n_frames, h4, w4_img), dtype=np.float32)
+                self._ds4_host_buf = ds4_buf
+            ds4_np = ds4_buf
+
+            ds2_ring = getattr(self, "_ds2_u16_ring", None)
+            if ds2_ring is None or ds2_ring[0].shape != (h2, w2_img):
+                ds2_ring = [np.empty((h2, w2_img), dtype=np.uint16) for _ in range(6)]
+                self._ds2_u16_ring = ds2_ring
 
             def _iter_ds2_host_tensors() -> Iterable[Any]:
-                ring = [np.empty((h2, w2_img), dtype=np.uint16) for _ in range(4)]
                 slot = 0
-                bs = 4
-                for i0 in range(0, n_frames, bs):
-                    i1 = min(i0 + bs, n_frames)
-                    sub = frames[i0:i1]
-                    if sub.dtype == np.uint16:
-                        sub = (sub.astype(np.uint32) << 16).view(np.float32)
-                    ds2_b = box_downsample_fast(sub, 2)
-                    if ds2_b is None:
-                        ds2_b = sub.reshape(i1 - i0, h2, 2, w2_img, 2).mean(axis=(2, 4), dtype=np.float32)
-                    ds4_b = box_downsample_fast(ds2_b, 2)
-                    if ds4_b is None:
-                        ds4_b = ds2_b.reshape(i1 - i0, h4, 2, w4_img, 2).mean(axis=(2, 4), dtype=np.float32)
-                    ds4_np[i0:i1] = ds4_b
-                    for k in range(i1 - i0):
-                        buf = ring[slot]
-                        slot = (slot + 1) % len(ring)
-                        u16 = f32_to_bf16_fast(ds2_b[k], out=buf)
-                        if u16 is not None:
-                            t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h2, w2_img)
-                        else:
-                            t_bf = torch_mod.from_numpy(np.ascontiguousarray(ds2_b[k], dtype=np.float32)).to(torch_mod.bfloat16)
-                        yield ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+                for ti in range(n_frames):
+                    buf = ds2_ring[slot]
+                    slot = (slot + 1) % len(ds2_ring)
+                    fr = frames[ti]
+                    if fr.dtype == np.uint16:
+                        fr = (fr.astype(np.uint32) << 16).view(np.float32)
+                    if box_ds2_bf16_and_ds4_f32_fast(fr, buf, ds4_np[ti]):
+                        t_bf = torch_mod.from_numpy(buf).view(torch_mod.bfloat16).reshape(h2, w2_img)
+                    else:
+                        ds2_f = fr.reshape(h2, 2, w2_img, 2).mean(axis=(1, 3), dtype=np.float32)
+                        ds4_np[ti] = ds2_f.reshape(h4, 2, w4_img, 2).mean(axis=(1, 3), dtype=np.float32)
+                        t_bf = torch_mod.from_numpy(np.ascontiguousarray(ds2_f, dtype=np.float32)).to(torch_mod.bfloat16)
+                    yield ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
             for t, tl_bf in enumerate(
-                self._iter_tilized_frames_device(_prefetch_iter(_iter_ds2_host_tensors(), maxsize=3), h2, w1_ds2, w2_ds2)
+                self._iter_tilized_frames_device(_prefetch_iter(_iter_ds2_host_tensors(), maxsize=4), h2, w1_ds2, w2_ds2)
             ):
                 yr, yi = self.fft.rfft2_device_4d(tl_bf, h2, w2_img)
                 ttnn.deallocate(tl_bf)
@@ -1927,7 +1963,7 @@ class MotionCor3Engine:
                 ttnn.deallocate(r2d)
                 ttnn.deallocate(i2d)
 
-            # Stage 2a: Global iterative alignment on (T, 384, 768) band spectra (exact 0.1875 cyc/px cutoff)
+            # Stage 2a: Global iterative alignment on (T, 256, 512) band spectra (exact 0.125 cyc/px cutoff)
             global_shifts = self._align_band_direct_corner_device(
                 band_r_tt,
                 band_i_tt,
@@ -1952,24 +1988,40 @@ class MotionCor3Engine:
             int_gx = np.rint(global_shifts[:, 0] / float(p_bin)).astype(int)
             int_gy = np.rint(global_shifts[:, 1] / float(p_bin)).astype(int)
             n_p = py * px
-            all_patches = np.empty((n_p, n_frames, pxh, pxw), dtype=np.float32)
-            all_res_gx = np.empty((n_p, n_frames), dtype=np.float32)
-            all_res_gy = np.empty((n_p, n_frames), dtype=np.float32)
-            centers = np.zeros((n_p, 2), dtype=np.float64)
-            idx = 0
-            for y0 in ys:
-                dy0 = int(y0 // p_bin)
-                for x0 in xs:
-                    dx0 = int(x0 // p_bin)
-                    centers[idx, 0] = x0 + 0.5 * patch_w
-                    centers[idx, 1] = y0 + 0.5 * patch_h
-                    for t in range(n_frames):
-                        sy0 = int(np.clip(dy0 - int_gy[t], 0, h4 - pxh))
-                        sx0 = int(np.clip(dx0 - int_gx[t], 0, w4_img - pxw))
-                        all_patches[idx, t] = ds4_np[t, sy0 : sy0 + pxh, sx0 : sx0 + pxw]
-                        all_res_gx[idx, t] = float(global_shifts[t, 0] / float(p_bin) - (dx0 - sx0))
-                        all_res_gy[idx, t] = float(global_shifts[t, 1] / float(p_bin) - (dy0 - sy0))
-                    idx += 1
+            from tt_cryo.preprocess._motioncorr_fast import crop_patches_bf16_fast
+
+            p_y0_arr = np.repeat(ys // p_bin, px).astype(np.int32)
+            p_x0_arr = np.tile(xs // p_bin, py).astype(np.int32)
+            centers = np.empty((n_p, 2), dtype=np.float64)
+            centers[:, 0] = np.tile(xs, py) + 0.5 * patch_w
+            centers[:, 1] = np.repeat(ys, px) + 0.5 * patch_h
+
+            gx_p = global_shifts[:, 0] / float(p_bin)
+            gy_p = global_shifts[:, 1] / float(p_bin)
+            dx_int = int_gx.astype(np.int32)
+            dy_int = int_gy.astype(np.int32)
+
+            p_buf_u16 = getattr(self, "_patch_host_buf_u16", None)
+            if p_buf_u16 is None or p_buf_u16.shape != (n_p, n_frames, pxh, pxw):
+                p_buf_u16 = np.empty((n_p, n_frames, pxh, pxw), dtype=np.uint16)
+                self._patch_host_buf_u16 = p_buf_u16
+            all_patches = crop_patches_bf16_fast(ds4_np, p_y0_arr, p_x0_arr, dy_int, dx_int, pxh, pxw, out_u16=p_buf_u16)
+            if all_patches is None:
+                p_buf = getattr(self, "_patch_host_buf", None)
+                if p_buf is None or p_buf.shape != (n_p, n_frames, pxh, pxw):
+                    p_buf = np.empty((n_p, n_frames, pxh, pxw), dtype=np.float32)
+                    self._patch_host_buf = p_buf
+                all_patches = p_buf
+                for p_idx in range(n_p):
+                    for t_idx in range(n_frames):
+                        sy0 = int(np.clip(int(p_y0_arr[p_idx]) - int(dy_int[t_idx]), 0, h4 - pxh))
+                        sx0 = int(np.clip(int(p_x0_arr[p_idx]) - int(dx_int[t_idx]), 0, w4_img - pxw))
+                        all_patches[p_idx, t_idx] = ds4_np[t_idx, sy0 : sy0 + pxh, sx0 : sx0 + pxw]
+
+            sy_cl = np.clip(p_y0_arr[:, None] - dy_int[None, :], 0, h4 - pxh)
+            sx_cl = np.clip(p_x0_arr[:, None] - dx_int[None, :], 0, w4_img - pxw)
+            all_res_gx = (gx_p[None, :] - (p_x0_arr[:, None] - sx_cl)).astype(np.float32)
+            all_res_gy = (gy_p[None, :] - (p_y0_arr[:, None] - sy_cl)).astype(np.float32)
 
             batched_sh = self._align_patches_batched_on_device(
                 all_patches,
@@ -2114,26 +2166,27 @@ class MotionCor3Engine:
                         ttnn.copy_host_to_device_tensor(nxt_host, raw_bufs[nxt], cq_id=1)
                         ev_h2d[nxt] = ttnn.record_event(self.device, 1)
 
-                    yr, yi = self.fft.rfft2_device_4d(warped_tl, h, w)
-                    if sum_r is None:
-                        sum_r, sum_i = yr, yi
-                        if use_dw:
+                    if unw_tl is None:
+                        unw_tl = ttnn.typecast(warped_tl, ttnn.float32)
+                    else:
+                        ttnn.add(unw_tl, warped_tl, output_tensor=unw_tl)
+                    if use_dw:
+                        yr, yi = self.fft.rfft2_device_4d(warped_tl, h, w)
+                        if dw_r is None:
                             wt_tt = ttnn.clone(step_w_tt)
                             dw_r = ttnn.mul(yr, wt_tt)
                             dw_i = ttnn.mul(yi, wt_tt)
-                    else:
-                        if use_dw:
+                            ttnn.deallocate(yr)
+                            ttnn.deallocate(yi)
+                        else:
                             if uniform_dw:
                                 cur_step_tt = step_w_tt
                             else:
                                 assert eff_doses is not None
                                 cur_step_tt = step_w_cache[round(float(eff_doses[t]), 9)]
-                            self._accum_dw_fused(yr, yi, sum_r, sum_i, wt_tt, cur_step_tt, dw_r, dw_i)
-                        else:
-                            ttnn.add_(sum_r, yr)
-                            ttnn.add_(sum_i, yi)
-                        ttnn.deallocate(yr)
-                        ttnn.deallocate(yi)
+                            self._accum_dw_fused(yr, yi, yr, yi, wt_tt, cur_step_tt, dw_r, dw_i, dw_only=True)
+                            ttnn.deallocate(yr)
+                            ttnn.deallocate(yi)
                     cur = nxt
             else:
                 raw_bufs = [
@@ -2154,26 +2207,27 @@ class MotionCor3Engine:
                         float(global_shifts[t, 0]),
                         float(global_shifts[t, 1]),
                     )
-                    yr, yi = self.fft.rfft2_device_4d(warped_tl, h, w)
-                    if sum_r is None:
-                        sum_r, sum_i = yr, yi
-                        if use_dw:
+                    if unw_tl is None:
+                        unw_tl = ttnn.typecast(warped_tl, ttnn.float32)
+                    else:
+                        ttnn.add(unw_tl, warped_tl, output_tensor=unw_tl)
+                    if use_dw:
+                        yr, yi = self.fft.rfft2_device_4d(warped_tl, h, w)
+                        if dw_r is None:
                             wt_tt = ttnn.clone(step_w_tt)
                             dw_r = ttnn.mul(yr, wt_tt)
                             dw_i = ttnn.mul(yi, wt_tt)
-                    else:
-                        if use_dw:
+                            ttnn.deallocate(yr)
+                            ttnn.deallocate(yi)
+                        else:
                             if uniform_dw:
                                 cur_step_tt = step_w_tt
                             else:
                                 assert eff_doses is not None
                                 cur_step_tt = step_w_cache[round(float(eff_doses[t]), 9)]
-                            self._accum_dw_fused(yr, yi, sum_r, sum_i, wt_tt, cur_step_tt, dw_r, dw_i)
-                        else:
-                            ttnn.add_(sum_r, yr)
-                            ttnn.add_(sum_i, yi)
-                        ttnn.deallocate(yr)
-                        ttnn.deallocate(yi)
+                            self._accum_dw_fused(yr, yi, yr, yi, wt_tt, cur_step_tt, dw_r, dw_i, dw_only=True)
+                            ttnn.deallocate(yr)
+                            ttnn.deallocate(yi)
 
             for rb in raw_bufs:
                 ttnn.deallocate(rb)
@@ -2184,12 +2238,13 @@ class MotionCor3Engine:
                 ttnn.deallocate(wt_tt)
                 wt_tt = None
 
-            unw_tt = self.fft.irfft2_device_4d(sum_r, sum_i, h, w)
-            ttnn.deallocate(sum_r)
-            ttnn.deallocate(sum_i)
-            sum_r = sum_i = None
-            sum_unweighted = self.fft._from_tt(unw_tt).astype(np.float32, copy=False)
-            ttnn.deallocate(unw_tt)
+            if sum_r is not None:
+                ttnn.deallocate(sum_r)
+                ttnn.deallocate(sum_i)
+                sum_r = sum_i = None
+            sum_unweighted = self.fft._from_tt(unw_tl).reshape(h, w).astype(np.float32, copy=False)
+            ttnn.deallocate(unw_tl)
+            unw_tl = None
 
             sum_dw: np.ndarray | None = None
             if use_dw and dw_r is not None and dw_i is not None:
@@ -2207,7 +2262,7 @@ class MotionCor3Engine:
             for t_d in raw_bufs:
                 if t_d is not None:
                     ttnn.deallocate(t_d)
-            for t_d in (band_r_tt, band_i_tt, warped_tl, sum_r, sum_i, dw_r, dw_i, wt_tt):
+            for t_d in (band_r_tt, band_i_tt, warped_tl, unw_tl, sum_r, sum_i, dw_r, dw_i, wt_tt):
                 if t_d is not None:
                     ttnn.deallocate(t_d)
 
@@ -3097,18 +3152,22 @@ class MotionCor3Engine:
 
         total_frames = n_patches * n_frames
         flat_frames = all_patches.reshape(total_frames, h, w)
-        max_chunk = max(1, (16 * 1024 * 1024) // (h * w))
+        max_chunk = max(1, (68 * 1024 * 1024) // (h * w))
 
         sr_parts: list[Any] = []
         si_parts: list[Any] = []
         for i0 in range(0, total_frames, max_chunk):
             i1 = min(i0 + max_chunk, total_frames)
             cb = i1 - i0
-            u16 = f32_to_bf16_fast(flat_frames[i0:i1])
-            if u16 is not None:
-                t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16)
+            sub_f = flat_frames[i0:i1]
+            if sub_f.dtype == np.uint16:
+                t_bf = torch_mod.from_numpy(np.ascontiguousarray(sub_f)).view(torch_mod.bfloat16)
             else:
-                t_bf = torch_mod.from_numpy(np.ascontiguousarray(flat_frames[i0:i1], dtype=np.float32)).to(torch_mod.bfloat16)
+                u16 = f32_to_bf16_fast(sub_f)
+                if u16 is not None:
+                    t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16)
+                else:
+                    t_bf = torch_mod.from_numpy(np.ascontiguousarray(sub_f, dtype=np.float32)).to(torch_mod.bfloat16)
             rm_bf = ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
             xr_tt = ttnn.tilize(rm_bf)
             ttnn.deallocate(rm_bf)
