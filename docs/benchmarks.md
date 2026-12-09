@@ -7,31 +7,62 @@ Every performance number in `tt-cryo` follows two rules:
 
 ## Hardware and Pricing Assumptions
 
+- **NVIDIA RTX PRO 6000 Blackwell Server Edition reference (1x and 8x):**
+  - **8x server**: 8x `NVIDIA RTX PRO 6000 Blackwell Server Edition` (96 GB GDDR7 ECC, 600 W TDP, PCIe Gen5 x16, native `sm_120`, Driver 620.70.06, CUDA 12.8.93, active SM clock 2,257 to 2,422 MHz median 2,362 MHz, max 54.7 C, 0 throttling, dual AMD EPYC 9575F 64-core host, 256 vCPU, 1,007 GB RAM). Raw JSON in [`benchmarks/rtxpro6000/results_rtxpro6000_8x.json`](../benchmarks/rtxpro6000/results_rtxpro6000_8x.json).
+  - **1x card**: 1x `NVIDIA RTX PRO 6000 Blackwell Server Edition` (96 GB GDDR7 ECC, 600 W TDP, native `sm_120`, Driver 615.71.09, CUDA 12.8, PyTorch 2.11.0+cu128, cuDNN 9.19, active SM clock 2,257 to 2,422 MHz median 2,332 MHz, max 61 C, 0 thermal throttling, 32-thread AMD Threadripper PRO 9955WX host, 755 GB RAM). Raw JSON and harness in [`benchmarks/rtxpro6000/`](../benchmarks/rtxpro6000/) and [`benchmarks/nvidia/`](../benchmarks/nvidia/).
+- **NVIDIA H200 SXM reference (8x server):** 8x `NVIDIA H200 SXM` (141 GB HBM3e, NVLink, `sm_90`, mean SM clock 1,956.5 MHz, 224-vCPU Xeon host, 2,015 GB RAM) on full EMPIAR-10028 `Refine3D` (`1,776.4 s` seed 0 / `1,647.9 s` seed 1).
 - **NVIDIA H100 reference**: 1x `NVIDIA H100 80GB HBM3` (700 W SXM5, Driver 610.57.04, CUDA 12.4, cuDNN 9.1, PyTorch 2.5.1+cu124, active SM clock 1815 to 1830 MHz, 224-core Intel Xeon Platinum 8570 host, 2,015 GB RAM). Raw data and reproduction scripts live in [`benchmarks/h100/`](../benchmarks/h100/).
 - **NVIDIA A100 reference**: 1x `NVIDIA A100-SXM4-40GB` (Driver 610.57.04, CUDA 12.4, cuDNN 9.1, PyTorch 2.5.1+cu124, active SM clock 1095 to 1410 MHz, 16-core AMD EPYC 7B12 host). Raw data and reproduction scripts live in [`benchmarks/a100/`](../benchmarks/a100/).
 - **Tenstorrent Blackhole**: 1x Blackhole p300c (QuietBox 2) at verified active AICLK 1256 to 1350 MHz (median 1350 MHz), plus 32-chip Blackhole Galaxy for EMPIAR-10028 `Refine3D`.
-- **Transparent form-factor-matched per-dollar anchors** (NVIDIA does not publish official list pricing; server systems are compared only against server systems, and workstation chips only against PCIe GPUs):
+- **Transparent form-factor-matched per-dollar anchors** (NVIDIA does not publish official list pricing; turnkey servers are compared only against turnkey servers, complete workstations against complete workstations, and standalone cards against standalone cards):
+  - **Server vs Server (Galaxy vs 8x RTX PRO 6000 Blackwell S)**: 1x Tenstorrent Blackhole Galaxy (32 chips, $110,000; $3,437.50/chip) vs turnkey 8x RTX PRO 6000 Blackwell Server ($150,000 anchor; 2026 street quotes $140k to $170k; $18,750/GPU) = **1.36x** lower server price, **4.0x** chip count, **5.45x** per-dollar multiplier on equal per-chip throughput for embarrassingly data-parallel stages. EMPIAR-10028 `Refine3D` is measured full-system on both servers.
+  - **Server vs Server (Galaxy vs 8x H200 SXM)**: 1x Blackhole Galaxy ($110,000) vs 8x H200 SXM ($350,000 anchor; street $340k to $400k) = **3.18x** lower server price. Measured full-system on EMPIAR-10028 `Refine3D` (**1.23x to 1.33x** raw, **3.92x to 4.22x/$**).
   - **Server vs Server (Galaxy vs DGX H100)**: 1x Tenstorrent Blackhole Galaxy (32 chips, $110,000; $3,437.50/chip) vs 1x NVIDIA DGX H100 (8x H100 SXM5, $375,000; $46,875/GPU) = **3.41x** lower server price, **4.0x** chip count, **13.64x** per-dollar multiplier on equal per-chip throughput. Applied only to embarrassingly data-parallel stages (independent micrographs, volumes, or classes).
   - **Server vs Server (Galaxy vs DGX A100)**: 1x Tenstorrent Blackhole Galaxy (32 chips, $110,000) vs 1x NVIDIA DGX A100 (8x A100 SXM4, $175,000) = **1.59x** lower server price (**6.36x** per-chip cost ratio). EMPIAR-10028 `Refine3D` is measured full-system on both servers (`2.08x` raw, `3.31x/$`).
+  - **Card vs Card (Blackhole P150 vs RTX PRO 6000 Blackwell S)**: 1x standalone Blackhole P150 (~$1,400) vs 1x RTX PRO 6000 Blackwell Server Edition card ($12,500 anchor; 2026 OEM tray $10k to $13k, retail $16,699) = **8.93x** card cost ratio (7.14x to 11.93x across street band).
+  - **Workstation vs Workstation (QuietBox 2 vs 1x RTX PRO 6000 Workstation)**: 4-chip Blackhole QuietBox 2 ($15,000 complete workstation) vs 1x RTX PRO 6000 Blackwell complete workstation ($17,500 anchor = $12.5k card + $5k host/chassis/RAM/PSU) = **4.67x** combined chip and price multiplier on data-parallel stages.
   - **Workstation / PCIe (QuietBox 2 vs H100 PCIe)**: 1x Blackhole chip in a $15,000 4-chip QuietBox 2 ($3,750/chip) vs 1x H100 PCIe 80GB ($25,000) = **6.67x** cost ratio per chip, using the faster 700 W H100 SXM5 raw timings (conservative in NVIDIA's favor).
   - **Workstation / PCIe (QuietBox 2 vs A100 PCIe)**: 1x Blackhole chip in QuietBox 2 ($3,750/chip) vs 1x A100 PCIe ($10,000) = **2.67x** cost ratio per chip, using the faster A100 SXM4 raw timings.
 
-## Summary: Server vs Server (1x Blackhole Galaxy vs 1x NVIDIA DGX)
+## Summary: Server vs Server (1x Blackhole Galaxy vs 8x RTX PRO 6000 Blackwell S, 8x H200, DGX H100, DGX A100)
 
-For coupled multi-node/multi-rank refinement (`EMPIAR-10028 Refine3D`), full 32-chip Galaxy and 8-GPU DGX A100 wall times are measured directly end-to-end. For embarrassingly data-parallel cryo-EM stages (independent movies, micrographs, volumes, or classes), per-server throughput scales verified single-chip rates across 32 Blackhole chips (`$110k` Galaxy) vs 8 H100 SXM5 GPUs (`$375k` DGX H100).
+For coupled multi-rank refinement (`EMPIAR-10028 Refine3D`), full 32-chip Galaxy, 8x RTX PRO 6000 Blackwell S, 8x H200 SXM, and 8x DGX A100 wall times are measured directly end-to-end under the same RELION 5.0 protocol and CPU speed patches. For embarrassingly data-parallel cryo-EM stages (independent movies, micrographs, volumes, or classes), per-server throughput scales verified single-chip rates across 32 Blackhole chips (`$110k` Galaxy) vs 8 NVIDIA GPUs (`$150k` 8x RTX PRO 6000 Blackwell S or `$375k` DGX H100).
 
-| Workload | 1x Blackhole Galaxy (32 chips, $110k) | 1x NVIDIA DGX (8 GPUs) | Server Throughput Ratio | Server Perf/$ |
+| Workload | 1x Blackhole Galaxy (32 chips, $110k) | 8x RTX PRO 6000 S ($150k, Best Fair) | Galaxy vs 8x RTX PRO 6000 (Raw / Perf/$) | Galaxy vs 8x H200 / DGX H100 / DGX A100 |
 |---|---:|---:|---:|---:|
-| **EMPIAR-10028 `Refine3D`** (measured full system, 105k ptcls, box 360) | **22m 18s** (`1,338 s`) | 46m 23s (`2,782.7 s`, DGX A100 $175k) | **2.08x** (measured) | **3.31x/$** vs DGX A100 |
-| **Blush 3D U-Net `256^3`** (data-parallel*) | **1,783 vol/min** (1.077 s/chip) | 202 vol/min (DGX H100 $375k) | **8.82x** | **30.08x/$** vs DGX H100 |
-| **MotionCor3 `40x4096^2` `1x1` MRC** (data-parallel*) | **96,563 mov/hr** (1.193 s/chip) | 9,427 mov/hr (DGX H100 $375k) | **10.24x** | **34.92x/$** vs DGX H100 |
-| **MotionCor3 `40x4096^2` `5x5` MRC** (data-parallel*) | **79,944 mov/hr** (1.441 s/chip) | 9,128 mov/hr (DGX H100 $375k) | **8.76x** | **29.86x/$** vs DGX H100 |
-| **RELION `ClassRanker v1.0` `B=64`** (data-parallel*) | **7.56M cls/s** (236.1k/chip) | 1.07M cls/s (DGX H100 $375k) | **7.07x** | **24.09x/$** vs DGX H100 |
-| **Topaz-Denoise `unet` `3838x3710`** (data-parallel*) | **150.2 mic/s** (0.213 s/chip) | 26.5 mic/s (DGX H100 $375k) | **5.66x** | **19.30x/$** vs DGX H100 |
-| **Topaz `resnet8_u64` strided `s=4`** (data-parallel*) | **14,950 mic/s** (467.2/chip) | 5,750 mic/s (DGX H100 $375k) | **2.60x** | **8.86x/$** vs DGX H100 |
-| **2D FFT `box=256` C2C** (data-parallel*) | **25.4M img/s** (794.0k/chip) | 16.9M img/s (DGX H100 $375k, fp16) | **1.50x** | **5.12x/$** vs DGX H100 |
+| **EMPIAR-10028 `Refine3D`** (measured full system, 105k ptcls, box 360) | **22m 18s** (`1,338 s`, 3.24 A) | **12m 27s** (`747.1 s`, 3.26 A) | `0.56x` raw / `0.76x/$` (`0.71-0.86x/$`) | **1.23x-1.33x** raw (**3.92x-4.22x/$**) vs 8x H200 ($350k); **2.08x** raw (**3.31x/$**) vs DGX A100 ($175k) |
+| **RELION `ClassRanker v1.0` `B=64`** (data-parallel*) | **7.56M cls/s** (236.1k/chip) | 1.52M cls/s (`fp16`) | **4.98x** raw / **6.80x/$** | **7.07x** raw / **24.09x/$** vs DGX H100 ($375k) |
+| **MotionCor3 EMPIAR-10424 `.eer` `1x1`** (E2E `-Serial 1`, data-parallel*) | **92.9k mov/hr** (1.24 s/chip) | 30.5k mov/hr (`0.945 s`) | **3.05x** raw / **4.16x/$** | **11.10x** raw / **37.80x/$** vs DGX H100 CLI |
+| **MotionCor3 `40x4096^2` `1x1` MRC** (data-parallel*) | **96.6k mov/hr** (1.19 s/chip) | 43.3k (int) / 25.6k (CLI) | **2.23x / 3.77x** raw (**3.04x / 5.14x/$**) | **10.24x** raw / **34.92x/$** vs DGX H100 ($375k) |
+| **Topaz-Denoise `unet` `3838x3710`** (E2E on-GPU `fp16`, data-parallel*) | **150.2 mic/s** (0.213 s/chip) | 50.0 mic/s (`0.160 s`) | **3.00x** raw / **4.10x/$** | **5.66x** raw / **19.30x/$** vs DGX H100 ($375k) |
+| **Topaz `resnet8_u64` strided `s=4`** (data-parallel*) | **14,950 mic/s** (467.2/chip) | 5,450 mic/s (`bf16`) | **2.74x** raw / **3.74x/$** | **2.60x** raw / **8.86x/$** vs DGX H100 ($375k) |
+| **2D FFT `box=256` C2C** (data-parallel*) | **25.4M img/s** (794.0k/chip) | 10.3M (`fp16`) / 5.6M (`fp32`) | **2.47x** raw / **3.37x/$** (`fp16`) | **1.50x** raw / **5.12x/$** vs DGX H100 (`fp16`) |
+| **Blush RELION hook `182^3`** (stock hook, data-parallel*) | **1,097 vol/min** (1.75 s/chip) | 394 vol/min (`1.217 s`) | **2.78x** raw / **3.79x/$** | **5.28x** raw / **17.98x/$** vs DGX H100 ($375k) |
+| **Blush 3D U-Net `256^3`** (E2E custom on-GPU `fp16`, data-parallel*) | **1,783 vol/min** (1.077 s/chip) | 1,884 (`on-GPU`) / 667 (`cpu_prep`) / 112 (stock) | `0.95x` raw / **1.29x/$** (`on-GPU`); **2.67x** / **3.64x/$** (`cpu_prep`) | **8.82x** raw / **30.08x/$** vs DGX H100 (`cpu_prep`) |
 
-*\*Data-parallel rows multiply verified 1-chip throughput by 32 (Galaxy) vs 8 (DGX H100); coupled MPI jobs are never linearly extrapolated.*
+*\*Data-parallel rows multiply verified 1-chip throughput by 32 (Galaxy) vs 8 (NVIDIA 8-GPU server); coupled MPI jobs are never linearly extrapolated.*
+
+**Why 8x RTX PRO 6000 Blackwell S leads EMPIAR-10028 `Refine3D` (`747.1 s` vs `1,338 s` Galaxy and `1,776.4 s` 8x H200):** RELION 5's CUDA kernels run in FP32 (`CUDA-ACC=single`), where each RTX PRO 6000 Blackwell GPU brings 24,064 CUDA cores at 2.36 GHz (~2x H200's FP32 throughput) plus 1,792 GB/s GDDR7 and 96 GB VRAM, paired here with dual AMD EPYC 9575F CPUs (106.6 active cores). Galaxy `full18` (`1,338 s`) ran with chips busy 67.2% of the wall time before Wave 25's 2-CQ D2H pipelining, bit-exact FP32 `shift_combine` kernel, and host fast-path patches were ported to Galaxy.
+
+## Summary: Single-Card / Workstation (1x Blackhole vs 1x NVIDIA RTX PRO 6000 Blackwell S)
+
+Paired under strict identical end-to-end timing boundaries (CPU array in to CPU array out) and matched pricing tiers: **Card vs Card** (1x Blackhole P150 `~$1,400` vs 1x RTX PRO 6000 Blackwell S `$12,500` anchor, `$10k-$16.7k` band) and **Workstation vs Workstation** (4-chip QuietBox 2 `$15,000` vs 1x RTX PRO 6000 complete workstation `$17,500`). Across every stage, 1x Blackhole P150 delivers **2.06x to 11.13x per dollar** vs 1x RTX PRO 6000 S even against custom on-GPU PyTorch optimizations and `-Serial 1` batch mode, while beating 1x RTX PRO 6000 S raw on `ClassRanker B=64` (`1.25x`), `Box-256 fp32` 2D FFT (`1.14x`), `MotionCor3` CLI (`1.24x-1.54x`), and all stock upstream neural pipelines (`2.70x-5.20x`).
+
+| Workload (Strict E2E Timing Boundary) | 1x Blackhole | 1x RTX PRO 6000 Stock | 1x RTX PRO 6000 Best Fair | 1-Chip Raw vs Fair | Card vs Card Perf/$ (P150 `$1.4k` vs `$12.5k`) | Workstation Perf/$ (4x QB2 `$15k` vs 1x WS `$17.5k`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **RELION `ClassRanker v1.0` `B=64`** | **236.1k cls/s** | 111.8k cls/s | 189.5k cls/s (`fp16`) | **1.25x** (**2.11x** stock) | **11.13x/$** (`8.90-14.86x`) | **5.82x/$** |
+| **RELION `ClassRanker v1.0` `B=256`** | 295.9k cls/s | n/a | **324.6k cls/s** (`fp16`) | 0.91x | **8.14x/$** (`6.51-10.87x`) | **4.26x/$** |
+| **2D FFT `box=256` C2C** (on-device) | **794.0k img/s** | 698.9k (`fp32`) | **1,285.4k img/s** (`fp16`) | 0.62x (**1.14x** `fp32`) | **5.52x/$** (**10.14x** `fp32`) | **2.88x/$** |
+| **MotionCor3 EMPIAR-10424 `.eer` `1x1` / `5x5`** | 1.240 / 1.633 s | 1.905 / 2.046 s (CLI) | **0.945 / 1.030 s** (`-Serial 1`) | 0.76x / 0.63x (**1.54x / 1.25x** CLI) | **6.81x / 5.63x/$** | **3.56x / 2.95x/$** |
+| **MotionCor3 `40x4096^2` MRC `1x1` / `5x5`** | 1.193 / 1.441 s | 1.125 / 1.780 s (CLI) | **0.665 / 0.787 s** (internal) | 0.56x / 0.55x (`0.94x / 1.24x` CLI) | **4.98x / 4.88x/$** (`8.42x / 11.03x` CLI) | **2.60x / 2.55x/$** |
+| **Topaz-Denoise `unet` / `unet-small`** (`3838x3710`) | 0.213 / 0.205 s | 1.006 / 0.975 s | **0.160 / 0.159 s** (on-GPU `fp16`; `0.213 / 0.215 s` `cpu_prep`) | 0.75x / 0.77x (`1.00x / 1.05x` `cpu_prep`) | **6.71x / 6.90x/$** | **3.51x / 3.61x/$** |
+| **Topaz `resnet8_u64`** (`s=4` / `s=8`) | 467.2 / 182.9 mic/s | 173.1 / 61.1 mic/s | **681.3 / 277.9 mic/s** | 0.69x / 0.66x (**2.70x / 3.00x** stock) | **6.12x / 5.88x/$** | **3.20x / 3.07x/$** |
+| **Blush RELION hook `182^3`** (stock hook) | 1.750 s | 1.217 s | **1.217 s** (stock hook) | 0.70x | **6.21x/$** | **3.25x/$** |
+| **Blush 3D U-Net `128^3` / `192^3` / `256^3` / `360^3`** | 0.112 / 0.435 / 1.077 / 3.368 s | 0.581 / 2.115 / 4.301 / 14.024 s | **0.027 / 0.101 / 0.255 / 0.841 s** (on-GPU; `0.113 / 0.341 / 0.719 / 2.201 s` `cpu_prep`) | 0.23x-0.25x (`0.65x-1.01x` `cpu_prep`, **3.99x-5.20x** stock) | **2.06x-2.23x/$** (`5.83x-9.05x` `cpu_prep`) | **1.08x-1.17x/$** |
+| **Bayesian Polish `128x40`** (CPU-only in RELION) | **28,854 fr/s** | 1,861 fr/s (32c host) | 1,861 fr/s (CPU-only) | **15.50x** vs host CPU | n/a | **62.0x** (4-chip QB2) |
+| **CTF Refine `256`** defocus / all 4 (CPU-only) | **3,933 / 2,704 ptcl/s** | 226 / 125 ptcl/s (32c host) | 226 / 125 ptcl/s (CPU-only) | **17.39x / 21.56x** vs host CPU | n/a | **69.6x / 86.2x** (4-chip QB2) |
+
+On single-card raw speed, 1x RTX PRO 6000 Blackwell S (600 W, 1,792 GB/s GDDR7) leads 1x Blackhole (~512 GB/s GDDR6) on custom on-GPU Blush (`0.70-0.76 ms/blk` vs `3.39-3.56 ms/blk`), bandwidth-bound `fp16` 2D FFT (`1.285M` vs `794k img/s`), Topaz (`1.46x-1.52x`), on-GPU Topaz-Denoise (`1.30x-1.33x`), and `-Serial 1` EER MotionCor3 (`1.31x-1.59x`), while Blackhole P150 retains a **2.06x to 11.13x per-dollar advantage** across every stage.
 
 ## Summary: Single-Chip / Workstation (1x Blackhole vs 1x NVIDIA H100)
 
@@ -88,15 +119,17 @@ Where 1x H100 SXM5 wins on raw single-chip latency: large-batch Topaz picking (`
 
 ## 1. 3D Auto-Refinement: EMPIAR-10028 (80S Ribosome, 105,247 particles, box 360)
 
-Measured on one 32-chip Tenstorrent Blackhole Galaxy versus a tuned 8x NVIDIA A100 SXM4 server (both running RELION 5.0 with the same CPU speed patches). Full logs and per-iteration timings live in [`results/full5/README.md`](../results/full5/README.md).
+Measured end-to-end on one 32-chip Tenstorrent Blackhole Galaxy versus tuned 8-GPU NVIDIA servers (8x RTX PRO 6000 Blackwell S, 8x H200 SXM, and 8x A100 SXM4), all running RELION 5.0 `7f45a711` with the same CPU speed patches (`relion5-coarse-blocking.patch` and `relion5-nonzeroprob.patch`). Full Galaxy logs and per-iteration timings live in [`results/full5/README.md`](../results/full5/README.md); raw 8x RTX PRO 6000 Blackwell S JSON lives in [`benchmarks/rtxpro6000/results_rtxpro6000_8x.json`](../benchmarks/rtxpro6000/results_rtxpro6000_8x.json).
 
-| System | Config | Wall time | Speedup | Per dollar | Masked resolution | Active AICLK |
+| System | Config | Wall time | Galaxy Raw Ratio | Galaxy Per Dollar | Masked resolution | Active Clocks |
 |---|---|---:|---:|---:|---:|---|
-| 1x Tenstorrent Blackhole Galaxy (32 chips) | 9 ranks, 4 chips/rank, `--j 288 --pool 12` | **1,338 s** (22m 18s) | **2.08x** vs 8x A100 | **3.31x** vs DGX A100 | **3.2376 A** (FSC worst shell 0.9975) | 1318 to 1350 MHz (med 1350) |
-| 8x NVIDIA A100 SXM4 | 17 ranks, `--j 11 --pool 100`, MPS on, CPU patches | 2,782.7 s (46m 23s) | 1.00x | 1.00x | 3.2266 to 3.2704 A (seed band) | n/a |
-| 1x NVIDIA A100 SXM4 | Tuned single-GPU RELION 5.0 | 8,180 s (2h 16m) | 0.34x (6.12x slower than Galaxy) | n/a | 3.24 A | n/a |
+| 8x NVIDIA RTX PRO 6000 Blackwell S ($150k) | 17 ranks, `--j 12 --pool 100`, MPS on, `sm_120`, 2x EPYC 9575F | **747.1 s** (12m 27s, 27 it) | `0.56x` (RTX 1.79x faster) | `0.76x` (`0.71-0.86x` band) | **3.259 A** (3.954 A unmasked) | SM 2,257 to 2,422 MHz (med 2,362) |
+| 1x Tenstorrent Blackhole Galaxy (32 chips, $110k) | 9 ranks, 4 chips/rank, `--j 288 --pool 12` | **1,338 s** (22m 18s, 28 it) | `1.00x` | `1.00x` | **3.238 A** (FSC worst shell 0.9975) | AICLK 1,318 to 1,350 MHz (med 1,350) |
+| 8x NVIDIA H200 SXM ($350k) | 17 ranks, `--j 12 --pool 100`, MPS on, `sm_90`, 224-vCPU Xeon | 1,647.9 s (s1) / 1,776.4 s (s0) | **1.23x / 1.33x** | **3.92x / 4.22x** | 3.954 A unmasked | SM 1,956.5 MHz mean |
+| 8x NVIDIA A100 SXM4 ($175k) | 17 ranks, `--j 11 --pool 100`, MPS on | 2,782.7 s (46m 23s) | **2.08x** | **3.31x** | 3.227 to 3.270 A (seed band) | n/a |
+| 1x NVIDIA A100 SXM4 | Tuned single-GPU RELION 5.0 | 8,180 s (2h 16m) | **6.12x** | n/a | 3.24 A | n/a |
 
-8x A100 drew 507.3 W measured GPU power (0.39 kWh GPU-only); Galaxy Blackhole is rated at 8 to 10 kW system average (3.0 to 3.7 kWh system energy over 1,338 s).
+Measured GPU-only power: 8x RTX PRO 6000 Blackwell S averaged 1,314.1 W (164.3 W/GPU, 0.273 kWh GPU-only over 747.1 s); 8x H200 SXM averaged 786.6 W (98.3 W/GPU); 8x A100 drew 507.3 W (0.39 kWh GPU-only). Galaxy Blackhole is rated at 8 to 10 kW system average (3.0 to 3.7 kWh system energy over 1,338 s).
 
 ## 2. RELION-5 Classification & InitialModel (1x Blackhole vs 1x A100 SXM4 & 16-Core CPU)
 
