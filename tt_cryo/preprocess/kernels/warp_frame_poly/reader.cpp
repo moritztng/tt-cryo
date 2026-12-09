@@ -1,5 +1,5 @@
 // Polynomial 2D bilinear frame warp reader (bf16 ROW_MAJOR (H,W) -> 6 bf16 TILE CBs for FPU/SFPU blend).
-// Pure 32-bit fixed-point Q15.16 coordinates + 16-row L1 row cache + bit-exact unit-stride fast path.
+// Pure 32-bit fixed-point Q15.16 coordinates + 16-row L1 row cache + batched y0/y1 NOC read + unit-stride bulk load.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -82,15 +82,40 @@ void kernel_main() {
     int32_t cache_tag[CACHE_SLOTS];
     for (uint32_t i = 0u; i < CACHE_SLOTS; ++i) cache_tag[i] = -1;
 
-    auto get_row = [&](uint32_t y_src) -> const uint16_t* {
-        const uint32_t slot = y_src & CACHE_MASK;
-        const uint32_t addr = cache_base + slot * ROW_BYTES;
-        if (cache_tag[slot] != (int32_t)y_src) {
-            noc_async_read_page(y_src, s_in, addr);
-            noc_async_read_barrier();
-            cache_tag[slot] = (int32_t)y_src;
+    int32_t last_y0 = -1;
+    const uint16_t* last_r0 = nullptr;
+    const uint16_t* last_r1 = nullptr;
+
+    auto get_row_pair = [&](uint32_t y0, const uint16_t*& out_r0, const uint16_t*& out_r1) {
+        if ((int32_t)y0 == last_y0) {
+            out_r0 = last_r0;
+            out_r1 = last_r1;
+            return;
         }
-        return reinterpret_cast<const uint16_t*>(addr);
+        const uint32_t y1 = (y0 + 1u < H) ? (y0 + 1u) : (H - 1u);
+        const uint32_t s0 = y0 & CACHE_MASK;
+        const uint32_t s1 = y1 & CACHE_MASK;
+        const uint32_t a0 = cache_base + s0 * ROW_BYTES;
+        const uint32_t a1 = cache_base + s1 * ROW_BYTES;
+        bool issued = false;
+        if (cache_tag[s0] != (int32_t)y0) {
+            noc_async_read_page(y0, s_in, a0);
+            cache_tag[s0] = (int32_t)y0;
+            issued = true;
+        }
+        if (y1 != y0 && cache_tag[s1] != (int32_t)y1) {
+            noc_async_read_page(y1, s_in, a1);
+            cache_tag[s1] = (int32_t)y1;
+            issued = true;
+        }
+        if (issued) {
+            noc_async_read_barrier();
+        }
+        last_y0 = (int32_t)y0;
+        last_r0 = reinterpret_cast<const uint16_t*>(a0);
+        last_r1 = (y1 == y0) ? last_r0 : reinterpret_cast<const uint16_t*>(a1);
+        out_r0 = last_r0;
+        out_r1 = last_r1;
     };
 
     for (uint32_t ry = 0u; ry < n_rows; ++ry) {
@@ -151,17 +176,17 @@ void kernel_main() {
 
                         if (y_in && x_in && ((sy >> 16) == (sy_end >> 16))) {
                             const uint32_t y0 = (uint32_t)(sy >> 16);
-                            const uint32_t y1 = (y0 + 1u < H) ? (y0 + 1u) : (H - 1u);
-                            const uint16_t* const r0 = get_row(y0);
-                            const uint16_t* const r1 = (y1 == y0) ? r0 : get_row(y1);
+                            const uint16_t* r0;
+                            const uint16_t* r1;
+                            get_row_pair(y0, r0, r1);
 
                             const uint32_t x0_start = (uint32_t)(sx >> 16);
                             if (x0_start + 15u == (uint32_t)(sx_end >> 16)) {
                                 load_pair_16(r0 + x0_start, p00, p01);
                                 load_pair_16(r1 + x0_start, p10, p11);
 
-                                const uint32_t fxa0 = (uint32_t)lut[(sx >> 6) & 1023u];
-                                if (((sx >> 6) & 1023u) == ((sx_end >> 6) & 1023u)) {
+                                if (((sx >> 9) & 127u) == ((sx_end >> 9) & 127u)) {
+                                    const uint32_t fxa0 = (uint32_t)lut[((sx + 8 * step_sx) >> 6) & 1023u];
                                     const uint32_t fp = fxa0 | (fxa0 << 16);
                                     for (uint32_t k = 0u; k < 8u; ++k) pfx[k] = fp;
                                 } else {
@@ -174,8 +199,8 @@ void kernel_main() {
                                         pfx[k] = fa | (fb << 16);
                                     }
                                 }
-                                const uint32_t fya0 = (uint32_t)lut[(sy >> 6) & 1023u];
-                                if (((sy >> 6) & 1023u) == ((sy_end >> 6) & 1023u)) {
+                                if (((sy >> 9) & 127u) == ((sy_end >> 9) & 127u)) {
+                                    const uint32_t fya0 = (uint32_t)lut[((sy + 8 * step_sy) >> 6) & 1023u];
                                     const uint32_t fp = fya0 | (fya0 << 16);
                                     for (uint32_t k = 0u; k < 8u; ++k) pfy[k] = fp;
                                 } else {
@@ -227,9 +252,9 @@ void kernel_main() {
                                 const uint32_t x0 = (uint32_t)(csx >> 16);
                                 const uint32_t y0 = (uint32_t)(csy >> 16);
                                 const uint32_t x1 = (x0 + 1u < W) ? (x0 + 1u) : (W - 1u);
-                                const uint32_t y1 = (y0 + 1u < H) ? (y0 + 1u) : (H - 1u);
-                                const uint16_t* const r0 = get_row(y0);
-                                const uint16_t* const r1 = (y1 == y0) ? r0 : get_row(y1);
+                                const uint16_t* r0;
+                                const uint16_t* r1;
+                                get_row_pair(y0, r0, r1);
                                 q00[k] = r0[x0];
                                 q01[k] = r0[x1];
                                 q10[k] = r1[x0];
