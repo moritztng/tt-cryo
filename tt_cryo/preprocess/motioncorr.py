@@ -972,9 +972,76 @@ def _ensure_mc3_kernels() -> tuple[str, str, str, str]:
     return paths[0], paths[1], paths[2], paths[3]
 
 
+_MALLOC_TUNED = False
+_PREPROCESS_KERNELS_SRC = Path(__file__).resolve().parent / "kernels"
+
+
+def _configure_host_malloc() -> None:
+    """Keep large host frame staging buffers in glibc heap to avoid per-frame mmap/page-fault stalls."""
+    global _MALLOC_TUNED
+    if _MALLOC_TUNED:
+        return
+    _MALLOC_TUNED = True
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.mallopt.restype = ctypes.c_int
+        libc.mallopt(-3, 128 * 1024 * 1024)  # M_MMAP_THRESHOLD = 128 MB
+        libc.mallopt(-1, -1)                 # M_TRIM_THRESHOLD = disabled
+    except Exception:
+        pass
+
+
+def _preprocess_kernel_dir(name: str) -> Path:
+    """Return a stable content-hashed cache path for `tt_cryo/preprocess/kernels/<name>`."""
+    import hashlib
+    import shutil
+    import tempfile
+
+    src_dir = _PREPROCESS_KERNELS_SRC / name
+    root_env = os.environ.get("TT_CRYO_KERNEL_CACHE")
+    if root_env is None:
+        root_env = os.environ.get("TT_RELION_KERNEL_CACHE", "1")
+    if root_env in ("", "0"):
+        return src_dir
+    root = Path("~/.cache/tt-cryo/kernels" if root_env == "1" else root_env).expanduser()
+    files = sorted(fp for fp in src_dir.iterdir() if fp.is_file())
+    h = hashlib.sha256()
+    for fp in files:
+        h.update(fp.name.encode() + b"\0" + fp.read_bytes() + b"\0")
+    dst = root / h.hexdigest()[:20] / name
+    if dst.is_dir():
+        return dst
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".new-"))
+        for fp in files:
+            shutil.copyfile(fp, tmp / fp.name)
+        os.chmod(tmp, 0o755)
+        try:
+            os.rename(tmp, dst)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)
+    except OSError:
+        pass
+    return dst if dst.is_dir() else src_dir
+
+
+def default_num_command_queues() -> int:
+    """Return configured command queue count (TT_CRYO_NUM_CQS, default 2; 1 forces 1-CQ fallback)."""
+    raw = os.environ.get("TT_CRYO_NUM_CQS", "2").strip()
+    try:
+        v = int(raw)
+        return 1 if v <= 1 else 2
+    except ValueError:
+        return 2
+
+
 def has_multi_cq(device: Any) -> bool:
-    """Return True if `device` was opened with >= 2 command queues."""
-    if device is None:
+    """Return True if `device` was opened with >= 2 command queues and TT_CRYO_NUM_CQS != 1."""
+    if device is None or default_num_command_queues() < 2:
         return False
     fn = getattr(device, "num_hw_cqs", None)
     if callable(fn):
@@ -992,24 +1059,57 @@ def has_multi_cq(device: Any) -> bool:
         return False
 
 
-def open_device_2cq(chip: int = 0) -> Any:
-    """Open one Blackhole chip with 2 command queues (graceful 1-CQ fallback)."""
+def open_device_2cq(chip: int = 0, *, num_command_queues: int | None = None) -> Any:
+    """Open one Blackhole chip with 2 command queues by default (graceful 1-CQ fallback)."""
     from tt_cryo.primitives.device import guard_concat, pin
 
+    _configure_host_malloc()
     pin(chip)
     import ttnn
 
     guard_concat(ttnn)
-    try:
-        return ttnn.open_device(device_id=0, num_command_queues=2)
-    except Exception:
-        return ttnn.open_device(device_id=0)
+    req_cqs = default_num_command_queues() if num_command_queues is None else int(num_command_queues)
+    if req_cqs >= 2:
+        try:
+            return ttnn.open_device(device_id=0, num_command_queues=2)
+        except Exception:
+            pass
+    return ttnn.open_device(device_id=0)
+
+
+def _iter_bf16_host_tensors(
+    frames: Iterable[np.ndarray],
+    h: int,
+    w: int,
+    torch_mod: Any,
+    ttnn: Any,
+    *,
+    n_ring: int = 4,
+) -> Iterable[Any]:
+    """Convert float32/u16-bf16 frames into ROW_MAJOR bf16 host tensors using a reusable ring buffer."""
+    from tt_cryo.preprocess._motioncorr_fast import f32_to_bf16_fast
+
+    ring: list[np.ndarray] = [np.empty((h, w), dtype=np.uint16) for _ in range(max(2, n_ring))]
+    slot = 0
+    for f in frames:
+        if isinstance(f, np.ndarray) and f.dtype == np.uint16 and f.flags.c_contiguous:
+            t_bf = torch_mod.from_numpy(f).view(torch_mod.bfloat16).reshape(h, w)
+        else:
+            buf = ring[slot]
+            slot = (slot + 1) % len(ring)
+            u16 = f32_to_bf16_fast(f, out=buf)
+            if u16 is not None:
+                t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w)
+            else:
+                t_bf = torch_mod.from_numpy(np.ascontiguousarray(f, dtype=np.float32)).reshape(h, w).to(torch_mod.bfloat16)
+        yield ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
 
 class MotionCor3Engine:
     """Reusable, persistent-device movie motion correction engine."""
 
     def __init__(self, config: MotionCorrConfig | None = None, *, device: Any = None) -> None:
+        _configure_host_malloc()
         self.config = config or MotionCorrConfig()
         self._owns_device = False
         self.device = device
@@ -1033,6 +1133,7 @@ class MotionCor3Engine:
         self._sp_dw_cache: dict[tuple[Any, ...], tuple[Any, dict[float, Any]]] = {}
         self._acc_freq_cache: dict[tuple[Any, ...], tuple[Any, Any]] = {}
         self._acc_dw_cache: dict[tuple[Any, ...], tuple[Any, Any, dict[float, Any]]] = {}
+        self._prog_meta_cache: dict[tuple[Any, ...], Any] = {}
 
     def close(self) -> None:
         if self.device is not None:
@@ -1100,22 +1201,27 @@ class MotionCor3Engine:
         kt = k_band // 32
         n_tiles = kt * (2 * kt)
         frame_tile_off = t * n_tiles
-        grid_sz = self.device.compute_with_storage_grid_size()
-        _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(grid_sz, n_tiles, 0)
-
-        cb0 = ttnn.CBDescriptor(
-            total_size=4 * 4096,
-            core_ranges=grid,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=4096)],
-        )
-        rt = ttnn.RuntimeArgs()
-        first = 0
-        for group, per in ((cg1, w1), (cg2, w2)):
-            for cr in group.ranges():
-                for cx in range(cr.start.x, cr.end.x + 1):
-                    for cy in range(cr.start.y, cr.end.y + 1):
-                        rt[cx][cy] = [first, per]
-                        first += per
+        mkey = ("extract_band", n_tiles)
+        meta = self._prog_meta_cache.get(mkey)
+        if meta is None:
+            grid_sz = self.device.compute_with_storage_grid_size()
+            _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(grid_sz, n_tiles, 0)
+            cb0 = ttnn.CBDescriptor(
+                total_size=4 * 4096,
+                core_ranges=grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=4096)],
+            )
+            rt = ttnn.RuntimeArgs()
+            first = 0
+            for group, per in ((cg1, w1), (cg2, w2)):
+                for cr in group.ranges():
+                    for cx in range(cr.start.x, cr.end.x + 1):
+                        for cy in range(cr.start.y, cr.end.y + 1):
+                            rt[cx][cy] = [first, per]
+                            first += per
+            meta = (grid, cb0, rt)
+            self._prog_meta_cache[mkey] = meta
+        grid, cb0, rt = meta
         ct = (
             [ht, kt]
             + list(ttnn.TensorAccessorArgs(r2d).get_compile_time_args())
@@ -1301,23 +1407,750 @@ class MotionCor3Engine:
                 ttnn.wait_for_event(0, ev_h2d[cur])
                 tl_bf = ttnn.tilize(ttnn.reshape(bufs[cur], (h, w1, w2)))
                 ev_tilize[cur] = ttnn.record_event(self.device, 0)
-                yield tl_bf
 
                 nxt = 1 - cur
+                has_nxt = True
                 try:
                     nxt_host = next(it)
                 except StopIteration:
-                    break
+                    has_nxt = False
 
-                if ev_tilize[nxt] is not None:
-                    ttnn.event_synchronize(ev_tilize[nxt])
-                ttnn.copy_host_to_device_tensor(nxt_host, bufs[nxt], cq_id=1)
-                ev_h2d[nxt] = ttnn.record_event(self.device, 1)
+                if has_nxt:
+                    if ev_tilize[nxt] is not None:
+                        ttnn.wait_for_event(1, ev_tilize[nxt])
+                    ttnn.copy_host_to_device_tensor(nxt_host, bufs[nxt], cq_id=1)
+                    ev_h2d[nxt] = ttnn.record_event(self.device, 1)
+
+                yield tl_bf
+                if not has_nxt:
+                    break
                 cur = nxt
         finally:
             ttnn.synchronize_device(self.device)
             for b in bufs:
                 ttnn.deallocate(b)
+
+    def _box_downsample_2x_device(
+        self,
+        src_rm: Any,
+        dst_tl: Any,
+        h: int,
+        w: int,
+        w1_ds2: int,
+        w2_ds2: int,
+    ) -> None:
+        """2x2 box downsample `src_rm (H, W)` bf16 ROW_MAJOR -> `dst_tl (H/2, w1_ds2, w2_ds2)` bf16 TILE."""
+        ttnn = self.fft._ttnn
+        from tt_cryo.primitives import core_split
+
+        kdir = _preprocess_kernel_dir("box_downsample_2x")
+        h2 = h // 2
+        tpr = (w1_ds2 // 32) * (w2_ds2 // 32)
+        grid_sz = self.device.compute_with_storage_grid_size()
+        _, grid, cg1, cg2, r1, r2 = core_split.split_work_to_cores(grid_sz, h2, 0)
+
+        cbs = [
+            ttnn.CBDescriptor(
+                total_size=2 * 2048,
+                core_ranges=grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)],
+            )
+            for i in (0, 1, 2, 3, 16)
+        ]
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=2 * (w * 2),
+                core_ranges=grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=4, data_format=ttnn.bfloat16, page_size=w * 2)],
+            )
+        )
+        rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        y_off = 0
+        for grp, per in ((cg1, r1), (cg2, r2)):
+            for cr in grp.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        rt_r[cx][cy] = [y_off, per]
+                        rt_c[cx][cy] = [y_off * tpr, per * tpr]
+                        rt_w[cx][cy] = [y_off * tpr, per * tpr]
+                        y_off += per
+
+        ct_r = [h, w, w1_ds2, w2_ds2] + list(ttnn.TensorAccessorArgs(src_rm).get_compile_time_args())
+        ct_w = list(ttnn.TensorAccessorArgs(dst_tl).get_compile_time_args())
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=ct_r,
+                    common_runtime_args=[src_rm.buffer_address()],
+                    runtime_args=rt_r,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=[],
+                    common_runtime_args=[],
+                    runtime_args=rt_c,
+                    config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=ct_w,
+                    common_runtime_args=[dst_tl.buffer_address()],
+                    runtime_args=rt_w,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        ttnn.generic_op([src_rm, dst_tl], prog)
+
+    def _box_downsample_tl_to_rm_device(
+        self,
+        ds2_tl: Any,
+        dst_rm: Any,
+        h4: int,
+        w4: int,
+        w1_ds2: int,
+        w2_ds2: int,
+    ) -> None:
+        """2x2 box downsample `ds2_tl (2*h4, w1_ds2, w2_ds2)` bf16 TILE -> `dst_rm (h4, w4)` bf16 ROW_MAJOR."""
+        ttnn = self.fft._ttnn
+        from tt_cryo.primitives import core_split
+
+        kdir = _preprocess_kernel_dir("box_downsample_tl_to_rm")
+        tpr2 = (w1_ds2 // 32) * (w2_ds2 // 32)
+        otpr = w4 // 1024
+        grid_sz = self.device.compute_with_storage_grid_size()
+        _, grid, cg1, cg2, r1, r2 = core_split.split_work_to_cores(grid_sz, h4, 0)
+
+        cbs = [
+            ttnn.CBDescriptor(
+                total_size=2 * 2048,
+                core_ranges=grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)],
+            )
+            for i in (0, 1, 2, 3, 16)
+        ]
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=2 * tpr2 * 2048,
+                core_ranges=grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=4, data_format=ttnn.bfloat16, page_size=2048)],
+            )
+        )
+        if otpr > 1:
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=w4 * 2,
+                    core_ranges=grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=17, data_format=ttnn.bfloat16, page_size=w4 * 2)],
+                )
+            )
+        rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        y_off = 0
+        for grp, per in ((cg1, r1), (cg2, r2)):
+            for cr in grp.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        rt_r[cx][cy] = [y_off, per]
+                        rt_c[cx][cy] = [y_off * otpr, per * otpr]
+                        rt_w[cx][cy] = [y_off, per]
+                        y_off += per
+
+        ct_r = [w1_ds2, w2_ds2] + list(ttnn.TensorAccessorArgs(ds2_tl).get_compile_time_args())
+        ct_w = [w4] + list(ttnn.TensorAccessorArgs(dst_rm).get_compile_time_args())
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=ct_r,
+                    common_runtime_args=[ds2_tl.buffer_address()],
+                    runtime_args=rt_r,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=[],
+                    common_runtime_args=[],
+                    runtime_args=rt_c,
+                    config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=ct_w,
+                    common_runtime_args=[dst_rm.buffer_address()],
+                    runtime_args=rt_w,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        ttnn.generic_op([ds2_tl, dst_rm], prog)
+
+    def _box_downsample_4x_device(
+        self,
+        src_rm: Any,
+        dst_tl: Any,
+        dst_rm: Any,
+        h: int,
+        w: int,
+        w1_ds4: int,
+        w2_ds4: int,
+    ) -> None:
+        """Fused 4x4 box downsample `(H, W)` bf16 RM -> `(H/4, w1_ds4, w2_ds4)` bf16 TILE + `(H/4, W/4)` bf16 RM."""
+        ttnn = self.fft._ttnn
+        from tt_cryo.primitives import core_split
+
+        h4, w4 = h // 4, w // 4
+        mkey = ("box_downsample_4x", h, w, w1_ds4, w2_ds4)
+        meta = self._prog_meta_cache.get(mkey)
+        if meta is None:
+            kdir = _preprocess_kernel_dir("box_downsample_4x")
+            tpr = (w1_ds4 // 32) * (w2_ds4 // 32)
+            grid_sz = self.device.compute_with_storage_grid_size()
+            _, grid, cg1, cg2, r1, r2 = core_split.split_work_to_cores(grid_sz, h4, 0)
+            cbs = [
+                ttnn.CBDescriptor(
+                    total_size=2 * 2048,
+                    core_ranges=grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)],
+                )
+                for i in (0, 1, 2, 3, 16)
+            ]
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=4 * (w * 2),
+                    core_ranges=grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=4, data_format=ttnn.bfloat16, page_size=w * 2)],
+                )
+            )
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=w4 * 2,
+                    core_ranges=grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=17, data_format=ttnn.bfloat16, page_size=w4 * 2)],
+                )
+            )
+            rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            y_off = 0
+            for grp, per in ((cg1, r1), (cg2, r2)):
+                for cr in grp.ranges():
+                    for cx in range(cr.start.x, cr.end.x + 1):
+                        for cy in range(cr.start.y, cr.end.y + 1):
+                            rt_r[cx][cy] = [y_off, per]
+                            rt_c[cx][cy] = [y_off * tpr, per * tpr]
+                            rt_w[cx][cy] = [y_off, per]
+                            y_off += per
+            meta = (kdir, grid, cbs, rt_r, rt_c, rt_w)
+            self._prog_meta_cache[mkey] = meta
+        kdir, grid, cbs, rt_r, rt_c, rt_w = meta
+
+        ct_r = [h, w, w1_ds4, w2_ds4] + list(ttnn.TensorAccessorArgs(src_rm).get_compile_time_args())
+        ct_w = (
+            [w4, w1_ds4, w2_ds4]
+            + list(ttnn.TensorAccessorArgs(dst_tl).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(dst_rm).get_compile_time_args())
+        )
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=ct_r,
+                    common_runtime_args=[src_rm.buffer_address()],
+                    runtime_args=rt_r,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=[],
+                    common_runtime_args=[],
+                    runtime_args=rt_c,
+                    config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=ct_w,
+                    common_runtime_args=[dst_tl.buffer_address(), dst_rm.buffer_address()],
+                    runtime_args=rt_w,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        ttnn.generic_op([src_rm, dst_tl, dst_rm], prog)
+
+    def _warp_frame_poly_device(
+        self,
+        src_rm: Any,
+        dst_tl: Any,
+        h: int,
+        w: int,
+        w1: int,
+        w2: int,
+        coeffs: np.ndarray,
+        gx0: float,
+        gy0: float,
+    ) -> None:
+        """On-device 2D quadratic polynomial bilinear frame warp: `(H, W)` bf16 RM -> `(H, w1, w2)` bf16 TILE."""
+        ttnn = self.fft._ttnn
+        from tt_cryo.primitives import core_split
+
+        mkey = ("warp_frame_poly", h, w, w1, w2)
+        meta = self._prog_meta_cache.get(mkey)
+        if meta is None:
+            kdir = _preprocess_kernel_dir("warp_frame_poly")
+            tpr = (w1 // 32) * (w2 // 32)
+            grid_sz = self.device.compute_with_storage_grid_size()
+            _, grid, cg1, cg2, r1, r2 = core_split.split_work_to_cores(grid_sz, h, 0)
+            cbs = [
+                ttnn.CBDescriptor(
+                    total_size=2 * 2048,
+                    core_ranges=grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)],
+                )
+                for i in (0, 1, 2, 3, 4, 5, 16)
+            ]
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=2048,
+                    core_ranges=grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=6, data_format=ttnn.bfloat16, page_size=2048)],
+                )
+            )
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=16 * (w * 2),
+                    core_ranges=grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=7, data_format=ttnn.bfloat16, page_size=w * 2)],
+                )
+            )
+            rt_r, rt_c, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            y_off = 0
+            for grp, per in ((cg1, r1), (cg2, r2)):
+                for cr in grp.ranges():
+                    for cx in range(cr.start.x, cr.end.x + 1):
+                        for cy in range(cr.start.y, cr.end.y + 1):
+                            rt_r[cx][cy] = [y_off, per]
+                            rt_c[cx][cy] = [y_off * tpr, per * tpr]
+                            rt_w[cx][cy] = [y_off * tpr, per * tpr]
+                            y_off += per
+            meta = (kdir, grid, cbs, rt_r, rt_c, rt_w)
+            self._prog_meta_cache[mkey] = meta
+        kdir, grid, cbs, rt_r, rt_c, rt_w = meta
+
+        def _i32_u32(val: float) -> int:
+            return int(round(val)) & 0xFFFFFFFF
+
+        half_h = max(0.5 * float(h), 1.0)
+        half_w = max(0.5 * float(w), 1.0)
+        inv_hh = 1.0 / half_h
+        inv_hw = 1.0 / half_w
+        c0 = coeffs[0]
+        c1 = coeffs[1]
+        a_args = [
+            _i32_u32(float(c0[0] + gx0) * (1 << 16)),
+            _i32_u32(float(c0[1]) * inv_hw * (1 << 20)),
+            _i32_u32(float(c0[2]) * inv_hh * (1 << 20)),
+            _i32_u32(float(c0[3]) * inv_hw * inv_hw * (1 << 30)),
+            _i32_u32(float(c0[4]) * inv_hw * inv_hh * (1 << 30)),
+            _i32_u32(float(c0[5]) * inv_hh * inv_hh * (1 << 30)),
+            _i32_u32(float(c1[0] + gy0) * (1 << 16)),
+            _i32_u32(float(c1[1]) * inv_hw * (1 << 20)),
+            _i32_u32(float(c1[2]) * inv_hh * (1 << 20)),
+            _i32_u32(float(c1[3]) * inv_hw * inv_hw * (1 << 30)),
+            _i32_u32(float(c1[4]) * inv_hw * inv_hh * (1 << 30)),
+            _i32_u32(float(c1[5]) * inv_hh * inv_hh * (1 << 30)),
+        ]
+
+
+
+        ct_r = [h, w, w1, w2] + list(ttnn.TensorAccessorArgs(src_rm).get_compile_time_args())
+        ct_w = list(ttnn.TensorAccessorArgs(dst_tl).get_compile_time_args())
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=ct_r,
+                    common_runtime_args=[src_rm.buffer_address()] + a_args,
+                    runtime_args=rt_r,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=[],
+                    common_runtime_args=[],
+                    runtime_args=rt_c,
+                    config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(kdir / "writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=grid,
+                    compile_time_args=ct_w,
+                    common_runtime_args=[dst_tl.buffer_address()],
+                    runtime_args=rt_w,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        ttnn.generic_op([src_rm, dst_tl], prog)
+
+    def _correct_patch_on_device(
+        self,
+        frames: np.ndarray,
+        cfg: MotionCorrConfig,
+        eff_doses: np.ndarray | None,
+        anchor_ref: int | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Full on-device 5x5 patch alignment and warp pipeline (single H2D, on-device ds2/ds4 and warp)."""
+        ttnn = self.fft._ttnn
+        torch_mod = self.fft._torch
+
+        n_frames, h, w = frames.shape
+        h4, w4_img = h // 4, w // 4
+        w1_full, w2_full = factor_length(w)
+        h1_full, h2_full = factor_length(h)
+        w1_ds4, w2_ds4 = factor_length(w4_img)
+        w_half_ds4 = w4_img // 2 + 1
+        w2_keep_ds4 = min(w2_ds4, (w_half_ds4 + w1_ds4 - 1) // w1_ds4)
+        w_keep_ds4 = w2_keep_ds4 * w1_ds4
+        k_band = min(512, (h4 // 2) & ~31, (w4_img // 2) & ~31)
+
+        py, px = int(cfg.patch_y), int(cfg.patch_x)
+        patch_h = 1024
+        patch_w = 1024
+        p_bin = 4
+        pxh, pxw = patch_h // p_bin, patch_w // p_bin
+        ys = np.linspace(0, h - patch_h, py).round().astype(int)
+        xs = np.linspace(0, w - patch_w, px).round().astype(int)
+        local_sw = max(4, min(cfg.search_window, max(4, 16 // p_bin), pxh // 4, pxw // 4))
+        patch_ref = anchor_ref if anchor_ref is not None else (n_frames // 2)
+
+        raw_dev: list[Any] = []
+        ds4_dev: list[Any] = []
+        ds2_tl: Any = None
+        band_r_tt: Any = None
+        band_i_tt: Any = None
+        warped_tl: Any = None
+        sum_r: Any = None
+        sum_i: Any = None
+        dw_r: Any = None
+        dw_i: Any = None
+        wt_tt: Any = None
+
+        try:
+            band_r_tt = ttnn.allocate_tensor_on_device(
+                (n_frames, k_band, 2 * k_band), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            band_i_tt = ttnn.allocate_tensor_on_device(
+                (n_frames, k_band, 2 * k_band), ttnn.float32, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            ds2_tl = ttnn.allocate_tensor_on_device(
+                (h4, w1_ds4, w2_ds4), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            for _ in range(n_frames):
+                raw_dev.append(
+                    ttnn.allocate_tensor_on_device(
+                        (h, w), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+                    )
+                )
+                ds4_dev.append(
+                    ttnn.allocate_tensor_on_device(
+                        (h4, w4_img), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+                    )
+                )
+
+            # Stage 1: Single H2D of all raw (H, W) bf16 frames overlapped with CQ0 ds2/ds4 + 2048^2 rfft2
+            host_iter = iter(_prefetch_iter(_iter_bf16_host_tensors(frames, h, w, torch_mod, ttnn, n_ring=4), maxsize=2))
+            if self._multi_cq:
+                first_host = next(host_iter)
+                ttnn.copy_host_to_device_tensor(first_host, raw_dev[0], cq_id=1)
+                ev_cur = ttnn.record_event(self.device, 1)
+                for t in range(n_frames):
+                    ttnn.wait_for_event(0, ev_cur)
+                    if t + 1 < n_frames:
+                        nxt_host = next(host_iter)
+                        ttnn.copy_host_to_device_tensor(nxt_host, raw_dev[t + 1], cq_id=1)
+                        ev_nxt = ttnn.record_event(self.device, 1)
+                    else:
+                        ev_nxt = None
+
+                    self._box_downsample_4x_device(raw_dev[t], ds2_tl, ds4_dev[t], h, w, w1_ds4, w2_ds4)
+                    yr, yi = self.fft.rfft2_device_4d(ds2_tl, h4, w4_img)
+                    r2d = ttnn.reshape(yr, (w_keep_ds4, h4))
+                    i2d = ttnn.reshape(yi, (w_keep_ds4, h4))
+                    self._extract_band_into_slot(r2d, i2d, band_r_tt, band_i_tt, t, h4, k_band)
+                    ttnn.deallocate(r2d)
+                    ttnn.deallocate(i2d)
+                    ev_cur = ev_nxt
+            else:
+                for t, h_ten in enumerate(host_iter):
+                    ttnn.copy_host_to_device_tensor(h_ten, raw_dev[t])
+                    self._box_downsample_4x_device(raw_dev[t], ds2_tl, ds4_dev[t], h, w, w1_ds4, w2_ds4)
+                    yr, yi = self.fft.rfft2_device_4d(ds2_tl, h4, w4_img)
+                    r2d = ttnn.reshape(yr, (w_keep_ds4, h4))
+                    i2d = ttnn.reshape(yi, (w_keep_ds4, h4))
+                    self._extract_band_into_slot(r2d, i2d, band_r_tt, band_i_tt, t, h4, k_band)
+                    ttnn.deallocate(r2d)
+                    ttnn.deallocate(i2d)
+
+            ttnn.deallocate(ds2_tl)
+            ds2_tl = None
+
+            # Stage 2a: Global iterative alignment on (T, K, 2*K) band spectra
+            global_shifts = self._align_band_direct_corner_device(
+                band_r_tt,
+                band_i_tt,
+                full_h=h,
+                full_w=w,
+                n_grid_y=h4,
+                n_grid_x=w4_img,
+                k_band=k_band,
+                bfactor=cfg.bfactor,
+                max_iter=cfg.max_iter,
+                tol_px=cfg.tol_px,
+                search_window=cfg.search_window,
+                smooth=cfg.smooth_trajectory,
+                anchor_ref=anchor_ref,
+            )
+            ttnn.deallocate(band_r_tt)
+            ttnn.deallocate(band_i_tt)
+            band_r_tt = None
+            band_i_tt = None
+
+            # Stage 2b: D2H compact ds4 (80 MB bf16) -> crop patches -> batched patch alignment on device
+            ds4_np = np.empty((n_frames, h4, w4_img), dtype=np.float32)
+            for t in range(n_frames):
+                ds4_np[t] = ttnn.to_torch(ds4_dev[t]).to(torch_mod.float32).numpy().reshape(h4, w4_img)
+                ttnn.deallocate(ds4_dev[t])
+                ds4_dev[t] = None
+            ds4_dev.clear()
+
+            int_gx = np.rint(global_shifts[:, 0] / float(p_bin)).astype(int)
+            int_gy = np.rint(global_shifts[:, 1] / float(p_bin)).astype(int)
+            n_p = py * px
+            all_patches = np.empty((n_p, n_frames, pxh, pxw), dtype=np.float32)
+            all_res_gx = np.empty((n_p, n_frames), dtype=np.float32)
+            all_res_gy = np.empty((n_p, n_frames), dtype=np.float32)
+            centers = np.zeros((n_p, 2), dtype=np.float64)
+            idx = 0
+            for y0 in ys:
+                dy0 = int(y0 // p_bin)
+                for x0 in xs:
+                    dx0 = int(x0 // p_bin)
+                    centers[idx, 0] = x0 + 0.5 * patch_w
+                    centers[idx, 1] = y0 + 0.5 * patch_h
+                    for t in range(n_frames):
+                        sy0 = int(np.clip(dy0 - int_gy[t], 0, h4 - pxh))
+                        sx0 = int(np.clip(dx0 - int_gx[t], 0, w4_img - pxw))
+                        all_patches[idx, t] = ds4_np[t, sy0 : sy0 + pxh, sx0 : sx0 + pxw]
+                        all_res_gx[idx, t] = float(global_shifts[t, 0] / float(p_bin) - (dx0 - sx0))
+                        all_res_gy[idx, t] = float(global_shifts[t, 1] / float(p_bin) - (dy0 - sy0))
+                    idx += 1
+
+            batched_sh = self._align_patches_batched_on_device(
+                all_patches,
+                all_res_gx,
+                all_res_gy,
+                bfactor=cfg.bfactor,
+                max_iter=max(5, cfg.max_iter - 5),
+                tol_px=cfg.tol_px / float(p_bin),
+                search_window=local_sw,
+                full_h=patch_h,
+                full_w=patch_w,
+                smooth=cfg.smooth_trajectory,
+                anchor_ref=patch_ref,
+            )
+            patch_shifts = (batched_sh * float(p_bin)).reshape(py, px, n_frames, 2)
+            patch_coeffs = fit_patch_polynomial_3d(
+                centers,
+                patch_shifts.reshape(n_p, n_frames, 2),
+                h,
+                w,
+                ref_frame=patch_ref,
+            )
+
+            # Stage 3: On-device warp_frame_poly + 4096^2 rfft2_device_4d + fused DW accumulation
+            use_dw = eff_doses is not None
+            w_half_full = w // 2 + 1
+            w2_keep_full = min(w2_full, (w_half_full + w1_full - 1) // w1_full)
+            w_work_full = w2_keep_full * w1_full
+            step_w_tt: Any = None
+            inv_norm_tt: Any = None
+            step_w_cache: dict[float, Any] = {}
+            uniform_dw = True
+            if use_dw:
+                assert eff_doses is not None
+                doses_key = tuple(round(float(d), 9) for d in eff_doses)
+                uniform_dw = len(set(doses_key)) == 1
+                adw_key = (
+                    h,
+                    w,
+                    w_work_full,
+                    n_frames,
+                    round(float(cfg.pixel_size_angstrom), 6),
+                    round(float(cfg.voltage_kv), 3),
+                    True,
+                    doses_key,
+                )
+                adw_entry = self._acc_dw_cache.get(adw_key)
+                if adw_entry is None:
+                    if uniform_dw:
+                        from tt_cryo.preprocess._motioncorr_fast import dose_weight_step_invnorm_fast
+
+                        fast_dw = dose_weight_step_invnorm_fast(
+                            h,
+                            w,
+                            n_frames,
+                            float(eff_doses[0]),
+                            cfg.pixel_size_angstrom,
+                            cfg.voltage_kv,
+                            w_work_full,
+                            use_4d=True,
+                            h1=h1_full,
+                            h2=h2_full,
+                            w1=w1_full,
+                            w2_keep=w2_keep_full,
+                        )
+                        if fast_dw is not None:
+                            step_arr, inv_arr = fast_dw
+                            step_w_tt = self.fft._to_tt(step_arr, tile=True)
+                            inv_norm_tt = self.fft._to_tt(inv_arr, tile=True)
+                            step_w_cache = {doses_key[0]: step_w_tt}
+                    if step_w_tt is None:
+                        fy_dw = np.fft.fftfreq(h, d=cfg.pixel_size_angstrom).astype(np.float32)[:, None]
+                        fx_dw = np.fft.rfftfreq(w, d=cfg.pixel_size_angstrom).astype(np.float32)[None, :]
+                        freq_dw = np.sqrt(fx_dw * fx_dw + fy_dw * fy_dw)
+                        ne_dw = critical_dose_curve(freq_dw, voltage_kv=cfg.voltage_kv)
+                        neg_inv_2ne = (-1.0 / (2.0 * ne_dw)).astype(np.float64)
+                        neg_inv_2ne[0, 0] = 0.0
+                        cum_doses = np.cumsum(eff_doses)
+                        sum_w2 = np.zeros_like(neg_inv_2ne)
+                        for ti in range(n_frames):
+                            sum_w2 += np.exp(2.0 * float(cum_doses[ti]) * neg_inv_2ne)
+                        inv_norm_np = (1.0 / np.sqrt(np.maximum(sum_w2, 1e-12))).astype(np.float32)
+                        inv_pad = np.zeros((h, w_work_full), dtype=np.float32)
+                        inv_pad[:, :w_half_full] = inv_norm_np
+                        inv_arr = np.ascontiguousarray(
+                            inv_pad.reshape(h2_full, h1_full, w2_keep_full, w1_full).transpose(2, 3, 0, 1)
+                        )
+                        inv_norm_tt = self.fft._to_tt(inv_arr, tile=True)
+                        step_w_cache = {}
+                        for dk in set(doses_key):
+                            sw_t = np.exp(float(dk) * neg_inv_2ne).astype(np.float32)
+                            sw_pad = np.zeros((h, w_work_full), dtype=np.float32)
+                            sw_pad[:, :w_half_full] = sw_t
+                            sw_arr = np.ascontiguousarray(
+                                sw_pad.reshape(h2_full, h1_full, w2_keep_full, w1_full).transpose(2, 3, 0, 1)
+                            )
+                            step_w_cache[dk] = self.fft._to_tt(sw_arr, tile=True)
+                        step_w_tt = step_w_cache[doses_key[0]]
+                    self._acc_dw_cache[adw_key] = (step_w_tt, inv_norm_tt, step_w_cache)
+                else:
+                    step_w_tt, inv_norm_tt, step_w_cache = adw_entry
+
+            warped_tl = ttnn.allocate_tensor_on_device(
+                (h, w1_full, w2_full), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            for t in range(n_frames):
+                self._warp_frame_poly_device(
+                    raw_dev[t],
+                    warped_tl,
+                    h,
+                    w,
+                    w1_full,
+                    w2_full,
+                    patch_coeffs[t],
+                    float(global_shifts[t, 0]),
+                    float(global_shifts[t, 1]),
+                )
+                ttnn.deallocate(raw_dev[t])
+                raw_dev[t] = None
+
+                yr, yi = self.fft.rfft2_device_4d(warped_tl, h, w)
+                if sum_r is None:
+                    sum_r, sum_i = yr, yi
+                    if use_dw:
+                        wt_tt = ttnn.clone(step_w_tt)
+                        dw_r = ttnn.mul(yr, wt_tt)
+                        dw_i = ttnn.mul(yi, wt_tt)
+                else:
+                    if use_dw:
+                        if uniform_dw:
+                            cur_step_tt = step_w_tt
+                        else:
+                            assert eff_doses is not None
+                            cur_step_tt = step_w_cache[round(float(eff_doses[t]), 9)]
+                        self._accum_dw_fused(yr, yi, sum_r, sum_i, wt_tt, cur_step_tt, dw_r, dw_i)
+                    else:
+                        ttnn.add_(sum_r, yr)
+                        ttnn.add_(sum_i, yi)
+                    ttnn.deallocate(yr)
+                    ttnn.deallocate(yi)
+
+            ttnn.deallocate(warped_tl)
+            warped_tl = None
+            if wt_tt is not None:
+                ttnn.deallocate(wt_tt)
+                wt_tt = None
+
+            unw_tt = self.fft.irfft2_device_4d(sum_r, sum_i, h, w)
+            ttnn.deallocate(sum_r)
+            ttnn.deallocate(sum_i)
+            sum_r = sum_i = None
+            sum_unweighted = self.fft._from_tt(unw_tt).astype(np.float32, copy=False)
+            ttnn.deallocate(unw_tt)
+
+            sum_dw: np.ndarray | None = None
+            if use_dw and dw_r is not None and dw_i is not None:
+                ttnn.multiply_(dw_r, inv_norm_tt)
+                ttnn.multiply_(dw_i, inv_norm_tt)
+                dw_tt = self.fft.irfft2_device_4d(dw_r, dw_i, h, w)
+                ttnn.deallocate(dw_r)
+                ttnn.deallocate(dw_i)
+                dw_r = dw_i = None
+                sum_dw = self.fft._from_tt(dw_tt).astype(np.float32, copy=False)
+                ttnn.deallocate(dw_tt)
+
+            return global_shifts, patch_shifts, patch_coeffs, sum_unweighted, sum_dw
+        finally:
+            for t_d in raw_dev:
+                if t_d is not None:
+                    ttnn.deallocate(t_d)
+            for t_d in ds4_dev:
+                if t_d is not None:
+                    ttnn.deallocate(t_d)
+            for t_d in (ds2_tl, band_r_tt, band_i_tt, warped_tl, sum_r, sum_i, dw_r, dw_i, wt_tt):
+                if t_d is not None:
+                    ttnn.deallocate(t_d)
 
     def _get_corner_dft_slices(
         self,
@@ -1660,17 +2493,7 @@ class MotionCor3Engine:
         k_band = min(768, (n_grid_y // 2) & ~31, (n_grid_x // 2) & ~31)
 
         def _iter_bf16_frames() -> Iterable[Any]:
-            for t in range(n_frames):
-                f = frames[t]
-                if isinstance(f, np.ndarray) and f.dtype == np.uint16 and f.flags.c_contiguous:
-                    t_bf = torch_mod.from_numpy(f).view(torch_mod.bfloat16).reshape(h, w)
-                else:
-                    u16 = f32_to_bf16_fast(f)
-                    if u16 is not None:
-                        t_bf = torch_mod.from_numpy(u16).view(torch_mod.bfloat16).reshape(h, w)
-                    else:
-                        t_bf = torch_mod.from_numpy(np.ascontiguousarray(f, dtype=np.float32)).reshape(h, w).to(torch_mod.bfloat16)
-                yield ttnn.from_torch(t_bf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            return _iter_bf16_host_tensors(frames, h, w, torch_mod, ttnn, n_ring=4)
 
         specs_r: list[Any] = []
         specs_i: list[Any] = []
@@ -2265,8 +3088,6 @@ class MotionCor3Engine:
         spec_i_bf = ttnn.typecast(spec_i_flat, ttnn.bfloat16)
         ttnn.deallocate(spec_r_flat)
         ttnn.deallocate(spec_i_flat)
-        spec_r = ttnn.reshape(spec_r_bf, (n_patches, n_frames, h, w_pad))
-        spec_i = ttnn.reshape(spec_i_bf, (n_patches, n_frames, h, w_pad))
 
         shifts = np.zeros((n_patches, n_frames, 2), dtype=np.float64)
         active = np.ones((n_patches,), dtype=bool)
@@ -2277,23 +3098,56 @@ class MotionCor3Engine:
         sw_pad = ((sw + 31) // 32) * 32
         crop_corners = (2 * sw_pad < h) and (2 * sw_pad < w)
 
+        # Band-limit patch spectra in direct-corner mode: B-factor >= 100 attenuates k > 64 strongly
+        if use_direct_corner and h >= 256 and w >= 256 and bfactor >= 100.0:
+            kp = 64
+            rp = ttnn.slice(spec_r_bf, [0, 0, 0], [total_frames, kp, kp])
+            rn = ttnn.slice(spec_r_bf, [0, h - kp, 0], [total_frames, h, kp])
+            ip = ttnn.slice(spec_i_bf, [0, 0, 0], [total_frames, kp, kp])
+            in_ = ttnn.slice(spec_i_bf, [0, h - kp, 0], [total_frames, h, kp])
+            ttnn.deallocate(spec_r_bf)
+            ttnn.deallocate(spec_i_bf)
+            spec_r_bf = ttnn.concat([rp, rn], dim=1)
+            spec_i_bf = ttnn.concat([ip, in_], dim=1)
+            ttnn.deallocate(rp)
+            ttnn.deallocate(rn)
+            ttnn.deallocate(ip)
+            ttnn.deallocate(in_)
+            h_eff = 2 * kp
+            w_eff = kp
+            w_half_eff = kp
+            fx_pad = fx[:kp].copy()
+            fy = np.concatenate([fy[:kp], fy[h - kp : h]])
+            r2_full = (fx_pad[None, :] * (float(w) / float(full_w))) ** 2 + (
+                fy[:, None] * (float(h) / float(full_h))
+            ) ** 2
+            kx_arr = np.arange(kp, dtype=np.float64)[:, None]
+            ky_arr = np.concatenate([np.arange(0, kp), np.arange(h - kp, h)]).astype(np.float64)[:, None]
+        else:
+            h_eff = h
+            w_eff = w_pad
+            w_half_eff = w_half
+            kx_arr = np.arange(w_half, dtype=np.float64)[:, None]
+            ky_arr = np.arange(h, dtype=np.float64)[:, None]
+
+        spec_r = ttnn.reshape(spec_r_bf, (n_patches, n_frames, h_eff, w_eff))
+        spec_i = ttnn.reshape(spec_i_bf, (n_patches, n_frames, h_eff, w_eff))
+
         if use_direct_corner:
-            c_key = ("patch_corner", h, w, w_pad, sw_c)
+            c_key = ("patch_corner", h, w, h_eff, w_eff, sw_c)
             c_entry = self._corner_dft_cache.get(c_key)
             if c_entry is None:
                 x_idx = np.concatenate([np.arange(0, sw_c), np.arange(w - sw_c, w)]).astype(np.float64)
                 y_idx = np.concatenate([np.arange(0, sw_c), np.arange(h - sw_c, h)]).astype(np.float64)
-                kx = np.arange(w_half, dtype=np.float64)[:, None]
-                ky = np.arange(h, dtype=np.float64)[:, None]
-                alpha = np.full((w_half, 1), 2.0, dtype=np.float64)
+                alpha = np.full((w_half_eff, 1), 2.0, dtype=np.float64)
                 alpha[0, 0] = 1.0
-                if w % 2 == 0:
-                    alpha[w_half - 1, 0] = 1.0
-                ang_x = (2.0 * np.pi / float(w)) * (kx * x_idx[None, :])
-                ex_cs = np.zeros((w_pad, 4 * sw_c), dtype=np.float32)
-                ex_cs[:w_half, : 2 * sw_c] = (alpha * np.cos(ang_x)).astype(np.float32)
-                ex_cs[:w_half, 2 * sw_c :] = (alpha * np.sin(ang_x)).astype(np.float32)
-                ang_y = (2.0 * np.pi / float(h)) * (ky * y_idx[None, :])
+                if w % 2 == 0 and w_half_eff == w_half:
+                    alpha[w_half_eff - 1, 0] = 1.0
+                ang_x = (2.0 * np.pi / float(w)) * (kx_arr * x_idx[None, :])
+                ex_cs = np.zeros((w_eff, 4 * sw_c), dtype=np.float32)
+                ex_cs[:w_half_eff, : 2 * sw_c] = (alpha * np.cos(ang_x)).astype(np.float32)
+                ex_cs[:w_half_eff, 2 * sw_c :] = (alpha * np.sin(ang_x)).astype(np.float32)
+                ang_y = (2.0 * np.pi / float(h)) * (ky_arr * y_idx[None, :])
                 scale = 1.0 / float(h * w)
                 ey_c = (scale * np.cos(ang_y)).astype(np.float32)
                 ey_s = (scale * np.sin(ang_y)).astype(np.float32)
@@ -2309,8 +3163,8 @@ class MotionCor3Engine:
                 if not np.any(active):
                     break
                 cur_b = max(20.0, float(bfactor) - 2.0 * float(it))
-                lp_np = np.zeros((1, 1, h, w_pad), dtype=np.float32)
-                lp_np[0, 0, :, :w_half] = np.exp(-2.0 * cur_b * r2_full).astype(np.float32)
+                lp_np = np.zeros((1, 1, h_eff, w_eff), dtype=np.float32)
+                lp_np[0, 0, :, :w_half_eff] = np.exp(-2.0 * cur_b * r2_full).astype(np.float32)
                 lp_np[0, 0, 0, 0] = 0.0
                 lp_tt = self.fft._to_tt(lp_np, tile=True, dtype=ttnn.bfloat16)
 
@@ -2322,10 +3176,10 @@ class MotionCor3Engine:
                     sy_cur = shifts[:, :, 1].reshape(total_frames).astype(np.float32)
                     px = (-2.0 * np.pi) * (sx_cur[:, None] * fx_pad[None, :])
                     py = (-2.0 * np.pi) * (sy_cur[:, None] * fy[None, :])
-                    cx = self.fft._to_tt(np.cos(px).reshape(n_patches, n_frames, 1, w_pad), tile=True, dtype=ttnn.bfloat16)
-                    sx = self.fft._to_tt(np.sin(px).reshape(n_patches, n_frames, 1, w_pad), tile=True, dtype=ttnn.bfloat16)
-                    cy = self.fft._to_tt(np.cos(py).reshape(n_patches, n_frames, h, 1), tile=True, dtype=ttnn.bfloat16)
-                    sy = self.fft._to_tt(np.sin(py).reshape(n_patches, n_frames, h, 1), tile=True, dtype=ttnn.bfloat16)
+                    cx = self.fft._to_tt(np.cos(px).reshape(n_patches, n_frames, 1, w_eff), tile=True, dtype=ttnn.bfloat16)
+                    sx = self.fft._to_tt(np.sin(px).reshape(n_patches, n_frames, 1, w_eff), tile=True, dtype=ttnn.bfloat16)
+                    cy = self.fft._to_tt(np.cos(py).reshape(n_patches, n_frames, h_eff, 1), tile=True, dtype=ttnn.bfloat16)
+                    sy = self.fft._to_tt(np.sin(py).reshape(n_patches, n_frames, h_eff, 1), tile=True, dtype=ttnn.bfloat16)
                     tr = ttnn.mul(spec_r, cx)
                     m1 = ttnn.mul(spec_i, sx)
                     ttnn.sub_(tr, m1)
@@ -2374,19 +3228,19 @@ class MotionCor3Engine:
                     ttnn.deallocate(sh_r)
                     ttnn.deallocate(sh_i)
 
-                xc_r_flat = ttnn.reshape(xc_r, (total_frames, h, w_pad))
-                xc_i_flat = ttnn.reshape(xc_i, (total_frames, h, w_pad))
+                xc_r_flat = ttnn.reshape(xc_r, (total_frames, h_eff, w_eff))
+                xc_i_flat = ttnn.reshape(xc_i, (total_frames, h_eff, w_eff))
                 if use_direct_corner:
                     sw2 = 2 * sw_c
                     u_cs = self.fft._mm_fast(xc_r_flat, ex_cs_tt)
                     v_cs = self.fft._mm_fast(xc_i_flat, ex_cs_tt)
                     ttnn.deallocate(xc_r)
                     ttnn.deallocate(xc_i)
-                    u_c = ttnn.slice(u_cs, [0, 0, 0], [total_frames, h, sw2])
-                    u_s = ttnn.slice(u_cs, [0, 0, sw2], [total_frames, h, 2 * sw2])
+                    u_c = ttnn.slice(u_cs, [0, 0, 0], [total_frames, h_eff, sw2])
+                    u_s = ttnn.slice(u_cs, [0, 0, sw2], [total_frames, h_eff, 2 * sw2])
                     ttnn.deallocate(u_cs)
-                    v_c = ttnn.slice(v_cs, [0, 0, 0], [total_frames, h, sw2])
-                    v_s = ttnn.slice(v_cs, [0, 0, sw2], [total_frames, h, 2 * sw2])
+                    v_c = ttnn.slice(v_cs, [0, 0, 0], [total_frames, h_eff, sw2])
+                    v_s = ttnn.slice(v_cs, [0, 0, sw2], [total_frames, h_eff, 2 * sw2])
                     ttnn.deallocate(v_cs)
                     ttnn.sub_(u_c, v_s)
                     ttnn.add_(u_s, v_c)
@@ -3040,8 +3894,31 @@ class MotionCor3Engine:
             and (n_frames * w_keep_est * h * 8 <= 6_500_000_000)
         )
 
-        if is_bf16_u16 and (not can_single_pass_bh or gain_ref is not None):
-            # Materialize float32 from BF16 uint16 if patch mode or gain multiplication is needed
+        xcf_bin_eff = max(1, int(cfg.xcf_bin))
+        can_patch_on_device_bh = (
+            use_patches
+            and self.device is not None
+            and self.fft.precision == "fast"
+            and n_frames > 1
+            and out_h == h
+            and out_w == w
+            and h >= 2048
+            and w >= 2048
+            and (h % 64 == 0)
+            and (w % 64 == 0)
+            and ((h // 2) % 64 == 0)
+            and ((w // 2) % 64 == 0)
+            and ((w // 4) % 1024 == 0)
+            and xcf_bin_eff >= 2
+            and (h // int(cfg.patch_y)) >= 512
+            and (w // int(cfg.patch_x)) >= 512
+            and self.fft._is_4d_tile_aligned(h, w)
+            and self.fft._is_4d_tile_aligned(h // 4, w // 4)
+            and (n_frames * h * w * 2 <= 4_500_000_000)
+        )
+
+        if is_bf16_u16 and (not (can_single_pass_bh or can_patch_on_device_bh) or gain_ref is not None):
+            # Materialize float32 from BF16 uint16 if fallback patch mode or gain multiplication is needed
             frames = (movie.astype(np.uint32) << 16).view(np.float32)
         elif is_bf16_u16:
             frames = movie
@@ -3056,6 +3933,13 @@ class MotionCor3Engine:
 
         if can_single_pass_bh:
             global_shifts, sum_unweighted, sum_dw = self._correct_global_single_pass_device(
+                frames,
+                cfg,
+                eff_doses,
+                anchor_ref,
+            )
+        elif can_patch_on_device_bh:
+            global_shifts, patch_shifts, patch_coeffs, sum_unweighted, sum_dw = self._correct_patch_on_device(
                 frames,
                 cfg,
                 eff_doses,
