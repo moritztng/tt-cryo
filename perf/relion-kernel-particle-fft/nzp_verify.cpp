@@ -1,4 +1,4 @@
-// nzp_verify — prove that the fast direction loop about to be landed in
+// nzp_verify - prove that the fast direction loop about to be landed in
 // HealpixSampling::selectOrientationsWithNonZeroPriorProbability is bit-identical to RELION's
 // own, by linking RELION's UNPATCHED librelion_lib.a and comparing the two element by element.
 //

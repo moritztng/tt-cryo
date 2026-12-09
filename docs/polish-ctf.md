@@ -86,7 +86,7 @@ All parity runs produced 0 NaNs.
 
 Measured on QuietBox 2 (single Blackhole chip at `AICLK 1350 MHz`, min sampled `>= 1312 MHz`, vs 16-core host CPU):
 
-| Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles (1x BH / 4x QB2 / 32x Galaxy) |
+| Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles (1x Blackhole / 4x QuietBox 2 / 32x Galaxy) |
 |---|---:|---:|---:|---:|
 | Polish box 128, 40 frames (256 ptcl, 10,240 frames) | **0.35 s** (28,854 fr/s) | 11.77 s (870 fr/s) | **33.17x** | 2.3 / 0.6 / 0.07 min |
 | Polish box 256, 40 frames (128 ptcl, 5,120 frames) | **0.37 s** (13,729 fr/s) | 18.67 s (274 fr/s) | **50.05x** | 4.9 / 1.2 / 0.15 min |

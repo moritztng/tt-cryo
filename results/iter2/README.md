@@ -116,7 +116,7 @@ under 1200, 0 fallback, load1 18.7-58.0):
 
 | pair | Rot / Tilt / Psi / origin rows changed | half maps, relative L2 |
 |---|---|---|
-| CPU it001 (`q1` vs `r0`) | 0 (0 in all 8 columns) | — |
+| CPU it001 (`q1` vs `r0`) | 0 (0 in all 8 columns) | - |
 | chips it026 (`n1` vs `r1`, `r1` vs `r2`) | 0 / 0 (0 in all 8 columns) | 1.98e-7, 1 - corr <= 1.9e-12 |
 | chips it027 (`n1` vs `r1`, `r1` vs `r2`) | 0 / 0 (0 in Rot/Tilt/Psi/Origin/LogLik/Sig) | 5.72e-7 / 6.22e-7, 1 - corr <= 2.0e-13 |
 | final (`e1` vs `e2`) | 1 of 13,156 (Rot 0.41, Tilt 0.19, Psi 0.47 deg) | 2.65e-5 / 2.66e-5, 1 - corr <= 3.6e-10 (matches on-on `f1-f1b`) |

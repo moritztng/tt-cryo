@@ -1,4 +1,4 @@
-// nzp_screen — price RELION's own selectOrientationsWithNonZeroPriorProbability against a
+// nzp_screen - price RELION's own selectOrientationsWithNonZeroPriorProbability against a
 // hoisted rewrite that produces the identical index list and priors.
 //
 // Why: the whole-refinement CTIC/CTOC profile says this call is 968.0 of the 1074.0 cumulative
