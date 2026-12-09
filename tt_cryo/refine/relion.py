@@ -258,7 +258,7 @@ class _Server:
                                     alive = False
                             if not alive:
                                 pin = ["taskset", "-c", _SERVER_CPUS] if _SERVER_CPUS else []
-                                idle_s = os.environ.get("TT_RELION_SHARED_IDLE_S", "2.0")
+                                idle_s = os.environ.get("TT_RELION_SHARED_IDLE_S", "0.15")
                                 sp = subprocess.Popen(
                                     pin + [_PYTHON, "-m", "tt_cryo.refine.device_server", _FIDELITY,
                                            "--listen", sock_path, "--idle-exit", idle_s],

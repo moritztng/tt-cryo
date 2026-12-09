@@ -1996,6 +1996,7 @@ class Resident:
         rows_filled = False
         direct_d2 = (out_d2 is not None and (shells is not None or OWN_FOLD))
         direct_rows = (shells is not None and out_rows is not None)
+        caller_direct_rows = direct_rows
         d2_off = np.concatenate([[0], np.cumsum(nt * on)]) if direct_d2 else None
         row_off = np.concatenate([[0], np.cumsum(on * ni * shells[2])]) if direct_rows else None
         c = self.c
@@ -2015,7 +2016,12 @@ class Resident:
             if not direct_d2 and out is None:
                 out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
             if shells is not None and not direct_rows and rows is None:
-                rows = [np.empty((on[i], ni[i], shells[2])) for i in range(N)]
+                _row_off_loc = np.concatenate([[0], np.cumsum(on * ni * shells[2])])
+                _rows_flat = np.empty(int(_row_off_loc[-1]), np.float64)
+                rows = [_rows_flat[_row_off_loc[i]:_row_off_loc[i + 1]].reshape(on[i], ni[i], shells[2]) for i in range(N)]
+                out_rows = _rows_flat
+                row_off = _row_off_loc
+                direct_rows = True
             for p0 in range(0, len(sel), qmax):
                 ids = sel[p0:p0 + qmax]
                 oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
@@ -2139,7 +2145,7 @@ class Resident:
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
         res_out = None if d2_filled else out
-        return (res_out, None if rows_filled else rows) if shells else res_out
+        return (res_out, None if (rows_filled and caller_direct_rows) else rows) if shells else res_out
 
     @staticmethod
     def wavg_rows(rows, w, half_minv, x2):
