@@ -543,6 +543,69 @@ def _blush_denoise_ondevice_gpu(
     }
 
 
+def _blush_denoise_cpuprep_batched(
+    model: torch.nn.Module,
+    volume: np.ndarray,
+    *,
+    input_mask: np.ndarray | None = None,
+    strides: int = 32,
+    batch_size: int = 16,
+    amp_dtype: torch.dtype | None = torch.float16,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Batched GPU Blush with stock CPU pre/post (direct apples-to-apples to prior H100 batched mode)."""
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+
+    vol_cpu = torch.from_numpy(volume.astype(np.float32, copy=False))
+    mask_cpu = torch.from_numpy(np.asarray(input_mask, dtype=np.float32)) if input_mask is not None else None
+    vol_pad, mask_pad, pad_offset, work_shape = pad_volume_for_blocks(vol_cpu, 64, strides, input_mask=mask_cpu)
+    if mask_pad is None:
+        mask_pad = get_radial_mask(vol_pad.shape[0], vol_pad.shape[0] / 2.0 + 1.0)
+
+    in_std = get_local_std(vol_pad, size=10)
+    mean_v = float(torch.mean(vol_pad))
+    std_v = float(torch.std(vol_pad))
+    vol_norm = ((vol_pad - mean_v) / (std_v + 1e-8)) * mask_pad
+    in_std = in_std * mask_pad
+
+    weight_block = torch.from_numpy(make_weight_box(64, margin=10))
+    infer_grid = torch.zeros_like(vol_norm)
+    count_grid = torch.zeros_like(vol_norm)
+    coords = scanning_block_coords(tuple(int(s) for s in vol_pad.shape), 64, strides)
+    active = [(z, y, x) for (z, y, x) in coords if float(torch.mean(mask_pad[z : z + 64, y : y + 64, x : x + 64])) >= 0.3]
+
+    torch.cuda.synchronize()
+    t_m0 = time.perf_counter()
+    with torch.no_grad():
+        for i in range(0, len(active), batch_size):
+            chunk = active[i : i + batch_size]
+            g_b = torch.stack([vol_norm[z : z + 64, y : y + 64, x : x + 64] for z, y, x in chunk], dim=0).cuda(non_blocking=True)
+            s_b = torch.stack([in_std[z : z + 64, y : y + 64, x : x + 64] for z, y, x in chunk], dim=0).cuda(non_blocking=True)
+            if amp_dtype is not None:
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    out_b, _ = model(g_b, s_b)
+            else:
+                out_b, _ = model(g_b, s_b)
+            out_cpu = out_b.float().cpu()
+            for j, (z, y, x) in enumerate(chunk):
+                infer_grid[z : z + 64, y : y + 64, x : x + 64].add_(out_cpu[j] * weight_block)
+                count_grid[z : z + 64, y : y + 64, x : x + 64].add_(weight_block)
+    torch.cuda.synchronize()
+    t_model = time.perf_counter() - t_m0
+
+    nonzero = count_grid > 0
+    infer_grid[nonzero] /= count_grid[nonzero]
+    infer_grid[count_grid < 1e-1] = 0.0
+    infer_grid = (infer_grid * mask_pad) * (std_v + 1e-8) + mean_v
+    out_np = slice_volume_from_pad(infer_grid, pad_offset, work_shape).numpy().astype(np.float32)
+    t_total = time.perf_counter() - t0
+    return out_np, {
+        "blocks_run": len(active),
+        "model_s": t_model,
+        "total_s": t_total,
+    }
+
+
 def _write_synthetic_relion_star(work_dir: Path, vol: np.ndarray, voxel_size: float) -> Path:
     box = vol.shape[0]
     ft = fft3(vol)
@@ -657,6 +720,18 @@ def bench_blush(half1_path: Path, n_runs: int = 3) -> dict[str, Any]:
                     blocks_run = st["blocks_run"]
 
             _set_fp32_strict(False)
+            cpu_b_out, _ = _blush_denoise_cpuprep_batched(
+                model, vol, input_mask=mask, strides=32, batch_size=best_cfg[0], amp_dtype=best_cfg[1]
+            )
+            pcc_cpu_b = compute_pcc(cpu_b_out, ref_out)
+            cpu_b_tot, cpu_b_mod = [], []
+            for _ in range(n_runs):
+                _, st = _blush_denoise_cpuprep_batched(
+                    model, vol, input_mask=mask, strides=32, batch_size=best_cfg[0], amp_dtype=best_cfg[1]
+                )
+                cpu_b_tot.append(st["total_s"])
+                cpu_b_mod.append(st["model_s"])
+
             fair_out, _ = _blush_denoise_ondevice_gpu(
                 model, vol, input_mask=mask, strides=32, batch_size=best_cfg[0], amp_dtype=best_cfg[1]
             )
@@ -680,6 +755,15 @@ def bench_blush(half1_path: Path, n_runs: int = 3) -> dict[str, Any]:
                     "ms_per_block_med": round(1000.0 * statistics.median(stock_mod) / max(1, blocks_run), 3),
                     "smi": smi_stock.summary,
                 },
+                "batched_cpu_prep": {
+                    "mode": "cpu_prep_batched",
+                    "batch_size": best_cfg[0],
+                    "dtype": str(best_cfg[1]),
+                    "pcc_vs_fp32": round(pcc_cpu_b, 6),
+                    "total_s": _stats(cpu_b_tot),
+                    "model_s": _stats(cpu_b_mod),
+                    "ms_per_block_med": round(1000.0 * statistics.median(cpu_b_mod) / max(1, blocks_run), 3),
+                },
                 "best_fair_gpu": {
                     "mode": "on_gpu_pre_post_batched",
                     "batch_size": best_cfg[0],
@@ -694,6 +778,7 @@ def bench_blush(half1_path: Path, n_runs: int = 3) -> dict[str, Any]:
             }
             print(
                 f"[Blush {label}] blk={blocks_run} stock={statistics.median(stock_tot):.3f}s "
+                f"cpu_prep_batched={statistics.median(cpu_b_tot):.3f}s "
                 f"fair_on_gpu={statistics.median(fair_tot):.3f}s "
                 f"(mod={statistics.median(fair_mod):.3f}s, {1000*statistics.median(fair_mod)/blocks_run:.2f} ms/blk, "
                 f"pcc={pcc_fair:.6f})",
@@ -842,6 +927,33 @@ def _denoise_tiled_gpu(
     return (out_norm[:h, :w] * std + mean).astype(np.float32)
 
 
+def _denoise_fullframe_gpu_cpuprep(
+    image: np.ndarray,
+    model: torch.nn.Module,
+    *,
+    amp_dtype: torch.dtype | None = None,
+) -> np.ndarray:
+    """CPU-prep full-frame denoise (matches prior H100 full-frame mode)."""
+    arr = np.asarray(image, dtype=np.float32)
+    h, w = arr.shape
+    mean = float(np.mean(arr, dtype=np.float64))
+    std = float(np.std(arr, dtype=np.float64))
+    norm = ((arr - mean) / (std + 1e-8)).astype(np.float32)
+    ph = ((h + 31) // 32) * 32 - h
+    pw = ((w + 31) // 32) * 32 - w
+    if ph > 0 or pw > 0:
+        norm = np.pad(norm, ((0, ph), (0, pw)), mode="reflect")
+    with torch.no_grad():
+        xt = torch.from_numpy(norm)[None, None].cuda(non_blocking=True)
+        if amp_dtype is not None:
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
+                yt = model(xt)
+        else:
+            yt = model(xt)
+        out = yt[0, 0, :h, :w].float().cpu().numpy() * std + mean
+        return out.astype(np.float32)
+
+
 def _denoise_fullframe_gpu_ondevice(
     image: np.ndarray,
     model: torch.nn.Module,
@@ -917,6 +1029,32 @@ def bench_topaz_denoise(micrograph_path: Path, n_runs: int = 5) -> dict[str, Any
                 except torch.cuda.OutOfMemoryError:
                     torch.cuda.empty_cache()
                     candidates[key] = {"error": "OOM"}
+
+            key = f"fullframe_cpuprep_{dt_name}"
+            try:
+                out = _denoise_fullframe_gpu_cpuprep(img, model, amp_dtype=dt)
+                torch.cuda.synchronize()
+                pcc = compute_pcc(out, ref)
+                psnr, _ = compute_psnr_ssim(ref, out)
+                ts = []
+                for _ in range(n_runs):
+                    t0 = time.perf_counter()
+                    _ = _denoise_fullframe_gpu_cpuprep(img, model, amp_dtype=dt)
+                    torch.cuda.synchronize()
+                    ts.append(time.perf_counter() - t0)
+                med = statistics.median(ts)
+                candidates[key] = {
+                    "sec_per_mic": _stats(ts),
+                    "mic_per_sec": round(1.0 / med, 3),
+                    "pcc": round(pcc, 6),
+                    "psnr_db": round(psnr, 2),
+                }
+                if pcc >= 0.999 and med < best_s:
+                    best_s = med
+                    best_key = key
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                candidates[key] = {"error": "OOM"}
 
             key = f"fullframe_ongpu_{dt_name}"
             try:
@@ -1194,6 +1332,37 @@ def _make_synthetic_movie_mrc(
     write_mrc(dst, frames, voxel_size=voxel_size)
 
 
+def _extract_mc3_shifts(stdout: str) -> list[tuple[float, float]]:
+    """Parse UCSF MotionCor3 full-frame shift lines (e.g. '...... Frame (  1) shift:   0.00   0.00')."""
+    out: list[tuple[float, float]] = []
+    for m in re.finditer(
+        r"Frame\s*\(\s*\d+\s*\)\s*shift:\s*([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)",
+        stdout,
+    ):
+        try:
+            out.append((float(m.group(1)), float(m.group(2))))
+        except ValueError:
+            pass
+    return out
+
+
+def _compute_shift_rms(est: list[tuple[float, float]], gt: list[tuple[float, float]]) -> float | None:
+    if len(est) != len(gt) or not est:
+        return None
+    e = np.asarray(est, dtype=np.float64)
+    g = np.asarray(gt, dtype=np.float64)
+    # MotionCor3 defines shifts relative to its chosen reference frame and opposite sign convention;
+    # test both signs after removing per-axis mean offset and take the consistent orientation.
+    best = float("inf")
+    for sgn in (1.0, -1.0):
+        diff = (sgn * e) - g
+        diff -= diff.mean(axis=0, keepdims=True)
+        rms = float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
+        if rms < best:
+            best = rms
+    return round(best, 5)
+
+
 def _extract_mc3_internal_times(stdout: str) -> list[float]:
     """Extract UCSF MotionCor3's internal per-movie 'Computation time: X.XX sec' or 'Total time: X.XX sec'."""
     vals: list[float] = []
@@ -1227,12 +1396,16 @@ def bench_motioncor3(
     for label, nf, ny, nx, pix, dose, kv, ftbin in cases:
         in_mrc = mc_dir / f"{label}.mrc"
         _make_synthetic_movie_mrc(in_mrc, n_frames=nf, ny=ny, nx=nx, voxel_size=pix, seed=42)
+        t_gt = np.linspace(0.0, 1.0, nf, dtype=np.float64)
+        gt_shifts = [(float(4.5 * np.sqrt(ti) + 1.2 * ti), float(-3.0 * np.sqrt(ti) + 0.8 * ti * ti)) for ti in t_gt]
         case_res: dict[str, Any] = {"frames": nf, "shape": [ny, nx], "pix_size_a": pix, "fm_dose": dose, "kv": kv}
         for mode_name, patch_args in [("global_only", []), ("patch_5x5", ["-Patch", "5", "5"])]:
             times: list[float] = []
             internal_s: list[float] = []
             last_tail = ""
             err = None
+            shift_rms_px: float | None = None
+            nan_count: int | None = None
             with NvidiaSmiSampler(0.5) as smi:
                 for idx in range(n_runs + 1):
                     out_mrc = mc_dir / f"{label}_{mode_name}_{idx}.mrc"
@@ -1255,6 +1428,16 @@ def bench_motioncor3(
                     if p.returncode != 0:
                         err = f"rc={p.returncode}"
                         break
+                    if idx == 0:
+                        est_s = _extract_mc3_shifts(p.stdout)
+                        if len(est_s) >= nf:
+                            shift_rms_px = _compute_shift_rms(est_s[:nf], gt_shifts)
+                        if out_mrc.is_file():
+                            try:
+                                oimg, _ = read_mrc(out_mrc)
+                                nan_count = int(np.isnan(oimg).sum())
+                            except Exception:
+                                pass
                     if idx > 0:
                         times.append(dt)
                         internal_s.extend(_extract_mc3_internal_times(p.stdout))
@@ -1270,17 +1453,21 @@ def bench_motioncor3(
                 st["movies_per_hour"] = round(3600.0 / st["median"], 1)
                 if internal_s:
                     st["internal_time_med_s"] = round(statistics.median(internal_s), 4)
+                if shift_rms_px is not None:
+                    st["shift_rms_px"] = shift_rms_px
+                if nan_count is not None:
+                    st["nan_count"] = nan_count
                 st["smi"] = smi.summary
                 case_res[mode_name] = st
                 print(
                     f"[MotionCor3 CLI {label} {mode_name}] med={st['median']:.3f}s "
-                    f"({st['movies_per_hour']:.1f} mov/hr)",
+                    f"({st['movies_per_hour']:.1f} mov/hr, shift_rms={shift_rms_px}, nans={nan_count})",
                     flush=True,
                 )
 
         # B. Production -Serial 1 batch mode on /dev/shm RAM disk for 40x4096^2 (true steady-state GPU throughput!)
         if label == "f4k_4096x4096_40f":
-            shm_ok = Path("/dev/shm").is_dir() and shutil.disk_usage("/dev/shm").free > 18 * 1024**3
+            shm_ok = Path("/dev/shm").is_dir() and shutil.disk_usage("/dev/shm").free > 5 * 1024**3
             batch_root = Path("/dev/shm/mc3_serial") if shm_ok else (mc_dir / "mc3_serial")
             in_dir = batch_root / "in"
             out_dir = batch_root / "out"
@@ -1556,7 +1743,7 @@ def bench_polish_ctf_cpu() -> dict[str, Any]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fair single-GPU NVIDIA benchmark suite for tt-cryo.")
     ap.add_argument("--data-dir", required=True, help="Root containing empiar_11807/ and relion50_tutorial/Tutorial5.0/")
-    ap.add_argument("--relion-fair-bin", required=True, help="CUDA-built fair-patched relion_refine & relion_refine_mpi")
+    ap.add_argument("--relion-fair-bin", default="", help="Optional CUDA-built fair-patched relion_refine & relion_refine_mpi")
     ap.add_argument("--relion-stock-bin", default="", help="Optional stock upstream CUDA relion bin dir")
     ap.add_argument("--motioncor3-bin", default="", help="Path to native sm_XX CUDA-built MotionCor3 binary")
     ap.add_argument("--eer-dir", default="", help="Directory containing EMPIAR-10424 Movies/*.eer + gain ref")
@@ -1606,10 +1793,11 @@ def main() -> int:
     payload["motioncor3_cuda"] = bench_motioncor3(mc3_bin, work_dir, eer_dir=eer_dir, n_runs=args.n_runs)
     _save()
 
-    payload["relion5_cuda_fair"] = _bench_relion_suite(
-        Path(args.relion_fair_bin), tutorial_dir, work_dir, "fair", n_runs=args.n_runs
-    )
-    _save()
+    if args.relion_fair_bin and Path(args.relion_fair_bin).is_dir():
+        payload["relion5_cuda_fair"] = _bench_relion_suite(
+            Path(args.relion_fair_bin), tutorial_dir, work_dir, "fair", n_runs=args.n_runs
+        )
+        _save()
 
     if args.relion_stock_bin and Path(args.relion_stock_bin).is_dir():
         payload["relion5_cuda_stock"] = _bench_relion_suite(
