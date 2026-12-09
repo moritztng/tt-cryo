@@ -1,0 +1,142 @@
+#!/bin/bash
+# Fair 8-GPU EMPIAR-10028 (105,247 particles, box 360) Refine3D benchmark runner.
+# Protocol matches Blackhole Galaxy full18 (1,338 s), 8x A100 (2,782.7 s), and 8x H200 (1,776.4 s):
+#   - Pinned RELION 5.0 (7f45a711) + relion5-coarse-blocking.patch + relion5-nonzeroprob.patch
+#   - Also builds & benchmarks stock upstream RELION 5.0 (7f45a711)
+#   - Auto-detects sm_XX (sm_89 for L40S, sm_120 for RTX PRO 6000 Blackwell, etc.)
+#   - Enables NVIDIA MPS for 17 ranks (2 ranks/GPU) and optionally compares vs 9 ranks (1 rank/GPU)
+#   - Verifies masked gold-standard FSC resolution (~3.24 A) via relion_mask_create + relion_postprocess
+#
+# Usage: bash /work/run_8gpu_empiar10028_on_box.sh <label> [run_n9: 1|0] [run_stock: 1|0]
+set -uo pipefail
+
+LABEL=${1:-gpu8x}
+RUN_N9=${2:-1}
+RUN_STOCK=${3:-1}
+W=/work
+cd "$W"
+rm -f DONE FAILED
+exec > >(tee -a "$W/box.log") 2>&1
+
+st() { echo "$(date -u +%FT%TZ) $*"; }
+fail() { st "FAIL $*"; touch "$W/FAILED"; exit 1; }
+
+NCPUS=$(nproc)
+st "start $LABEL EMPIAR-10028 8-GPU benchmark (ncpus=$NCPUS, RUN_N9=$RUN_N9, RUN_STOCK=$RUN_STOCK)"
+free -g | head -2
+nvidia-smi --query-gpu=index,name,memory.total,driver_version,power.limit,clocks.max.sm,compute_cap --format=csv
+nvidia-smi topo -m || true
+
+CC=$(nvidia-smi -i 0 --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d ' .')
+[ -n "$CC" ] || fail "could not detect compute_cap"
+st "detected CUDA compute capability sm_${CC}"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+  git cmake ninja-build build-essential libopenmpi-dev openmpi-bin \
+  libfftw3-dev libtiff-dev libpng-dev curl aria2 time python3 ca-certificates >/dev/null || fail "apt"
+
+[ -s shiny_2sets.star ] || curl -sf https://ftp.ebi.ac.uk/empiar/world_availability/10028/data/Particles/shiny_2sets.star -o shiny_2sets.star || fail "star"
+python3 subset.py shiny_2sets.star full.star --n 0 > full.txt || fail "subset"
+
+# Build fair + stock RELION 5.0 (refine_mpi + mask_create + postprocess) in parallel with EMPIAR-10028 staging
+build_relion() {
+  local SHA=7f45a711105bc6c15976c2e47d087233d643f568
+  [ -d src ] || { git clone -q https://github.com/3dem/relion src && git -C src checkout -q "$SHA"; } || return 1
+  for mode in fair stock; do
+    rm -rf "b-$mode"
+    cp -a src "b-$mode"
+    if [ "$mode" = "fair" ]; then
+      for p in relion5-coarse-blocking.patch relion5-nonzeroprob.patch; do
+        git -C "b-$mode" apply "$W/$p" || return 1
+      done
+    fi
+    mkdir -p "b-$mode/build"
+    cmake -S "b-$mode" -B "b-$mode/build" -GNinja -DCUDA=ON -DCUDA_ARCH="$CC" \
+      -DGUI=OFF -DFETCH_WEIGHTS=OFF -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX="/opt/relion-$mode" > "$W/cmake-$mode.log" 2>&1 || return 1
+    ninja -C "b-$mode/build" -j"$(nproc)" refine_mpi mask_create postprocess > "$W/make-$mode.log" 2>&1 || return 1
+    mkdir -p "/opt/relion-$mode/bin" "/opt/relion-$mode/lib"
+    cp -a "b-$mode/build/bin/relion_refine_mpi" "b-$mode/build/bin/relion_mask_create" "b-$mode/build/bin/relion_postprocess" "/opt/relion-$mode/bin/"
+    cp -a "b-$mode/build/lib/"* "/opt/relion-$mode/lib/" 2>/dev/null || true
+    echo "built $mode sm_${CC} $(cuobjdump --list-elf /opt/relion-$mode/bin/relion_refine_mpi 2>/dev/null | grep -o 'sm_[0-9]*' | sort -u | tr '\n' ' ')"
+  done
+}
+
+build_relion > "$W/build.log" 2>&1 &
+BP=$!
+bash stage.sh data full.txt || fail "stage"
+cp full.star data/
+wait "$BP" || { tail -30 "$W/build.log"; tail -30 "$W/make-fair.log" 2>/dev/null; fail "build"; }
+cat "$W/build.log"
+st "built fair & stock sm_${CC}"
+
+nvidia-cuda-mps-control -d && st "MPS on" || st "MPS unavailable"
+
+smi_start() {
+  nvidia-smi --query-gpu=timestamp,index,clocks.sm,power.draw,temperature.gpu,utilization.gpu,memory.used \
+    --format=csv -l 1 > "smi-$1.csv" 2>&1 &
+  echo $!
+}
+wall_sec() {
+  awk -F': ' '/Elapsed/{split($2,a,":"); if(length(a)==3) print a[1]*3600+a[2]*60+a[3]; else print a[1]*60+a[2]}' "$1/time-v.txt"
+}
+
+run_case() {
+  local name=$1 relion=$2 n=$3 j=$4 p=$5 s=$6 pid rc
+  rm -rf "$name"
+  pid=$(smi_start "$name")
+  st "run $name start ($n ranks --j $j --pool $p seed $s)"
+  bash refine_cmd.sh "$relion" data full.star "$name" "$n" "$j" "$p" "$s" "" "" > "$name.out" 2>&1
+  rc=$?
+  kill "$pid" 2>/dev/null || true
+  st "run $name rc=$rc wall=$(awk -F': ' '/Elapsed/{print $2}' "$name/time-v.txt") $(grep -h 'Auto-refine: Refinement has converged\|Final resolution' "$name.out" | tail -1)"
+  return $rc
+}
+
+J17=$(( (NCPUS - 4) / 16 )); [ "$J17" -lt 6 ] && J17=6; [ "$J17" -gt 12 ] && J17=12
+J9=$(( (NCPUS - 4) / 8 )); [ "$J9" -lt 12 ] && J9=12; [ "$J9" -gt 20 ] && J9=20
+st "tuned configs: A=(17 ranks --j $J17 --pool 100) B=(9 ranks --j $J9 --pool 100)"
+
+run_case full-n17-s0 /opt/relion-fair 17 "$J17" 100 0 || fail "full-n17-s0"
+W17=$(wall_sec full-n17-s0)
+WIN_N=17; WIN_J=$J17; WIN_NAME=full-n17-s0
+
+if [ "$RUN_N9" = "1" ]; then
+  run_case full-n9-s0 /opt/relion-fair 9 "$J9" 100 0 || st "WARN full-n9-s0 failed"
+  if [ -s full-n9-s0/time-v.txt ]; then
+    W9=$(wall_sec full-n9-s0)
+    if awk "BEGIN{exit !($W9 < $W17)}"; then
+      WIN_N=9; WIN_J=$J9; WIN_NAME=full-n9-s0
+    fi
+    st "WINNER: $WIN_NAME ($WIN_N ranks --j $WIN_J --pool 100) W17=${W17}s W9=${W9}s"
+  fi
+fi
+echo "$WIN_N $WIN_J 100 $WIN_NAME" > "$W/winner.txt"
+
+# Verify masked gold-standard FSC resolution (~3.24 A) on the winning fair run
+st "running relion_mask_create + relion_postprocess on $WIN_NAME"
+export LD_LIBRARY_PATH="/opt/relion-fair/lib:${LD_LIBRARY_PATH:-}"
+if [ -s "$WIN_NAME/run_half1_class001_unfil.mrc" ] && [ -s "$WIN_NAME/run_half2_class001_unfil.mrc" ]; then
+  /opt/relion-fair/bin/relion_mask_create \
+    --i "$WIN_NAME/run_class001.mrc" --o "$WIN_NAME/mask.mrc" \
+    --lowpass 15 --ini_threshold 0.008 --extend_inimask 3 --width_soft_edge 6 \
+    --j 16 > "$W/mask_create.log" 2>&1 && \
+  /opt/relion-fair/bin/relion_postprocess \
+    --i "$WIN_NAME/run_half1_class001_unfil.mrc" \
+    --i2 "$WIN_NAME/run_half2_class001_unfil.mrc" \
+    --mask "$WIN_NAME/mask.mrc" \
+    --angpix 1.34 --auto_bfac --o "$WIN_NAME/postprocess" \
+    > "$W/postprocess.log" 2>&1 || st "WARN postprocess failed"
+  grep -E "FINAL RESOLUTION|apply b-factor" "$W/postprocess.log" || true
+fi
+
+if [ "$RUN_STOCK" = "1" ]; then
+  run_case full-win-stock /opt/relion-stock "$WIN_N" "$WIN_J" 100 0 || st "WARN full-win-stock failed"
+fi
+
+# Clean huge MRC volumes (keep star files, time-v.txt, logs, postprocess.star)
+rm -f full-*/run_*class001*.mrc full-*/mask.mrc full-*/postprocess*.mrc 2>/dev/null || true
+
+touch "$W/DONE"
+st "done"
