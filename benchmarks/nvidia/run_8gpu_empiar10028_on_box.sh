@@ -53,11 +53,42 @@ st "prepared full.star ($(wc -l < full.txt) unique stacks)"
 # Harden stage.sh's emd_2660.map.gz curl against transient EBI connection resets
 sed -i 's/curl -sf --retry 5 -o map.gz/curl -4 -fsSL --retry 10 --retry-all-errors --retry-delay 3 -o map.gz/' "$W/stage.sh" || true
 
-# Build fair + stock RELION 5.0 (refine_mpi + mask_create + postprocess) in parallel with EMPIAR-10028 staging
+# Fix refine_cmd.sh --preread_images RAM guard: RELION BASE=double allocates ~2x float32 disk size
+# (104.7 GB RSS per follower = 1,676 GB for 16 followers, which OOM-killed on 1,511 GiB RAM).
+sed -i 's/need = (n - 1) \* rows \* per/need = 2.0 * (n - 1) * rows * per/' "$W/refine_cmd.sh" || true
+
+# Upgrade stage.sh to dual-mirror (EBI UK + PDBj Japan) with bounded connections so EBI does not 429-throttle
+PROBE_STACK="Particles/MRC_1901/001_particles_shiny_nb50_new.mrcs"
+PDBJ_OK=0
+if curl -4 -sI --connect-timeout 8 --max-time 12 "https://ftp.empiar.pdbj.org/archive5/10028/data/$PROBE_STACK" | grep -q "200 OK"; then
+  PDBJ_OK=1
+  st "EMPIAR dual-mirror enabled: EBI UK + PDBj Japan"
+else
+  st "EMPIAR single-mirror mode: EBI UK (PDBj probe unavailable from this host)"
+fi
+python3 - "$W/stage.sh" "$PDBJ_OK" <<'PY'
+import sys
+path, pdbj_ok = sys.argv[1], sys.argv[2] == "1"
+s = open(path).read()
+old = '''    echo "$m" | awk -v u=$U '{print u"/"$1"\\n  out="$1}' > aria.txt
+    aria2c -q -c -j 48 -x 8 --max-tries=20 --retry-wait=5 -i aria.txt --auto-file-renaming=false'''
+if pdbj_ok:
+    new = '''    echo "$m" | awk -v u=$U -v p="https://ftp.empiar.pdbj.org/archive5/10028/data" '{print u"/"$1"\\t"p"/"$1"\\n  out="$1}' > aria.txt
+    aria2c -q -c -j 32 -s 2 -x 2 --max-connection-per-server=2 --uri-selector=feedback --connect-timeout=10 --timeout=25 --max-tries=10 --retry-wait=2 -i aria.txt --auto-file-renaming=false'''
+else:
+    new = '''    echo "$m" | awk -v u=$U '{print u"/"$1"\\n  out="$1}' > aria.txt
+    aria2c -q -c -j 24 -s 2 -x 2 --max-connection-per-server=2 --connect-timeout=10 --timeout=25 --max-tries=10 --retry-wait=2 -i aria.txt --auto-file-renaming=false'''
+assert old in s, "stage.sh aria2 block mismatch"
+open(path, "w").write(s.replace(old, new, 1))
+PY
+
+# Build fair (+ stock if RUN_STOCK=1) RELION 5.0 in parallel with EMPIAR-10028 staging
 build_relion() {
   local SHA=7f45a711105bc6c15976c2e47d087233d643f568
+  local MODES="fair"
+  [ "$RUN_STOCK" = "1" ] && MODES="fair stock"
   [ -d src ] || { git clone -q https://github.com/3dem/relion src && git -C src checkout -q "$SHA"; } || return 1
-  for mode in fair stock; do
+  for mode in $MODES; do
     rm -rf "b-$mode"
     cp -a src "b-$mode"
     if [ "$mode" = "fair" ]; then
