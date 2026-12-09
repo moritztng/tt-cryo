@@ -23,10 +23,10 @@ import torch
 import ttnn
 
 from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
-                       dense_window_cut_fast, nx_f64_fast, shift_operands_kchip_fast, slot_to_dst_flat, slot_to_dst_rm,
+                       dense_window_cut_fast, nx_f64_fast, shift_operands_kchip_fast, shift_operands_reim_fast, slot_to_dst_flat, slot_to_dst_rm,
                        unpack_fold_fast, unpack_shells_fast, window_cut_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
-from .d2_assemble import d2_assemble, shift_combine, shift_turn_combine
+from .d2_assemble import d2_assemble, shift_combine, shift_turn_combine, shift_turn_combine_reim
 
 _DEVICE_MULTI_CQ: dict[int, bool] = {}
 _MALLOPT_DONE = False
@@ -636,6 +636,9 @@ class Resident:
             for v in r.values():
                 if isinstance(v, ttnn.Tensor):
                     ttnn.deallocate(v)
+        if getattr(self, "_bal_ts", None) is not None:
+            ttnn.deallocate(self._bal_ts)
+            self._bal_ts = None
         self.refs, self.bal, self.ref_key = [], None, None
         if self.model_key is not None and self.model_key in self.models:
             e = self.models[self.model_key]
@@ -670,8 +673,8 @@ class Resident:
             r[:, 4:6] = 0.0
         return r
 
-    def _project(self, eul, pad_och=False, och=None):
-        """Euler matrices [O, 9] -> per chunk the projections B [O, K] and B^2, fp32 on the chip."""
+    def _project(self, eul, pad_och=False, och=None, half_b2=False):
+        """Euler matrices [O, 9] -> per chunk the projections B [O, K] and B^2 ([O, K/2] when half_b2), fp32 on chip."""
         och = OCH if och is None else int(och)
         out = []
         for o0 in range(0, len(eul), och):
@@ -682,9 +685,28 @@ class Resident:
             rot[len(e):] = rot[0]               # pad with a real orientation, so the maxima are the set's own
             t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
             pr = proj_rot(self.tab, self.pix, t_rot, self.geom)
-            B = self._kref(pr, Op)
             ttnn.deallocate(t_rot)
-            out.append(dict(O=len(e), B=B, B2=ttnn.multiply(B, B)))
+            if half_b2 and self.dev is not None:
+                if self.W < 1024:
+                    pr_w = ttnn.slice(pr, [0, 0], [2 * Op * self.NC, self.W])
+                    ttnn.deallocate(pr)
+                else:
+                    pr_w = pr
+                B = ttnn.to_layout(ttnn.reshape(pr_w, (Op, self.K)), ttnn.TILE_LAYOUT)
+                pr_3d = ttnn.reshape(pr_w, (Op * self.NC, 2, self.W))
+                re_sl = ttnn.slice(pr_3d, [0, 0, 0], [Op * self.NC, 1, self.W])
+                im_sl = ttnn.slice(pr_3d, [0, 1, 0], [Op * self.NC, 2, self.W])
+                re_t = ttnn.to_layout(ttnn.reshape(re_sl, (Op, self.K // 2)), ttnn.TILE_LAYOUT)
+                im_t = ttnn.to_layout(ttnn.reshape(im_sl, (Op, self.K // 2)), ttnn.TILE_LAYOUT)
+                _free(pr_w, pr_3d, re_sl, im_sl)
+                re2, im2 = ttnn.multiply(re_t, re_t), ttnn.multiply(im_t, im_t)
+                _free(re_t, im_t)
+                B2 = ttnn.add(re2, im2)
+                _free(re2, im2)
+            else:
+                B = self._kref(pr, Op)
+                B2 = ttnn.multiply(B, B)
+            out.append(dict(O=len(e), B=B, B2=B2))
         return out
 
     def _digits(self, X, e, rows, n=None, tea=None):
@@ -1075,8 +1097,10 @@ class Resident:
                 xk = self._kchip(x[None], x[None])
                 yk = self._kchip(y[None], y[None])
                 if self.dev is not None and SHIFT_FUSED:
-                    t_xb = self._put_tile_fast(np.broadcast_to(xk, (32, xk.shape[1])).copy())
-                    t_yb = self._put_tile_fast(np.broadcast_to(yk, (32, yk.shape[1])).copy())
+                    xh = np.zeros(self.NC * self.W, np.float32); xh[:self.P] = x
+                    yh = np.zeros(self.NC * self.W, np.float32); yh[:self.P] = y
+                    t_xb = self._put_tile_fast(np.broadcast_to(xh[None, :], (32, self.NC * self.W)).copy())
+                    t_yb = self._put_tile_fast(np.broadcast_to(yh[None, :], (32, self.NC * self.W)).copy())
                 else:
                     t_xb = t_yb = None
                 self.phase[self.pkey] = (self._put(xk), self._put(yk),
@@ -1085,7 +1109,7 @@ class Resident:
                 self.phase[self.pkey] = None
         return self.phase[self.pkey] is not None
 
-    def _shift(self, U, V, tx, ty, dr, nb, rows, hifi4_shift=False):
+    def _shift(self, U, V, tx, ty, dr, nb, rows, hifi4_shift=False, t_s=None):
         """A [rows, K] = cos(th) U + sin(th) V on the chip, th = x tx + y ty: the rows of _operands without the
         upload. U, V [norm rows, K]; device row slot * nb + norm row (_layout), so the images are copied by whole tiles.
 
@@ -1099,9 +1123,7 @@ class Resident:
 
         if self.dev is not None and SHIFT_FUSED and t_xb is not None and t_yb is not None:
             U_pad = U if len(U) == nb else np.pad(U, ((0, nb - len(U)), (0, 0)))
-            V_pad = V if len(V) == nb else np.pad(V, ((0, nb - len(V)), (0, 0)))
             tU0 = self._put_tile_fast(U_pad)
-            tV0 = self._put_tile_fast(V_pad)
             tp = 2.0 * np.pi
             tx64, ty64 = tx.astype(np.float64), ty.astype(np.float64)
             q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(tx64).max() * xm + np.abs(ty64).max() * ym) / tp + 1.0))))
@@ -1118,8 +1140,8 @@ class Resident:
             params_rm = params.reshape(4, RT, 32).transpose(1, 0, 2).reshape(RT, 128)
             t_par = self._put(params_rm, ttnn.ROW_MAJOR_LAYOUT)
             kp_out = self.Kp if (not hifi4_shift and self.Kp >= self.K) else self.K
-            A = shift_turn_combine(t_xb, t_yb, tU0, tV0, t_par, rows, Kp=kp_out)
-            _free(tU0, tV0, t_par)
+            A = shift_turn_combine_reim(t_xb, t_yb, tU0, t_par, rows, self.W, t_s=t_s, Kp=kp_out)
+            _free(tU0, t_par)
             return A
 
         def lin(ca, cb):                        # ca x + cb y, [rows, K]
@@ -1334,13 +1356,27 @@ class Resident:
         A, A2) and the norms as float32 hi + lo halves."""
         dr, sel, nb, rows = self._layout(pn, len(xr), hifi4=hifi4, tight_rows=tight_rows)
         # the chip makes the rows itself where its two images per norm row are a small upload beside the rows
+        use_reim = (self.dev is not None and SHIFT_FUSED and SHIFT and 4 * nb <= rows and self._turns_ok(x, y))
+        half_a2 = bool(hifi4 == 1 and self.dev is not None)
+        if use_reim:
+            s2_opt = bal[1] if (bal is not None and len(bal[1]) == (self.K // 2 if half_a2 else self.K)) else None
+            reim = shift_operands_reim_fast(xr, xi, w, sel, self.NC, self.W, nb, need_m=need_m,
+                                            s2=s2_opt, half_a2=half_a2)
+            if reim is not None:
+                U, M, A20, nx = reim
+                nxh = (nx / 2).astype(np.float32)
+                return dr, sel, nb, rows, [U, None, M, A20, (None, s2_opt)], None, A20, nxh, (nx / 2 - nxh).astype(np.float32)
         ops = self._shift_operands(xr, xi, w, x, y, sel, need_m=need_m, nb=nb, bal=bal) if SHIFT and 4 * nb <= rows else None
         A0 = None
         if ops is None:
             up = min(-(-(int(dr.max()) + 1) // RUP) * RUP, rows)
             A0, A20, nx = self._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, up)
+            if half_a2:
+                A20 = A20.reshape(len(A20), self.NC, 2, self.W)[:, :, 0, :].reshape(len(A20), self.K // 2).copy()
         else:
             *ops, A20, nx = ops
+            if half_a2 and A20.shape[1] == self.K:
+                A20 = A20.reshape(len(A20), self.NC, 2, self.W)[:, :, 0, :].reshape(len(A20), self.K // 2).copy()
         nxh = (nx / 2).astype(np.float32)
         return dr, sel, nb, rows, ops and ops + [A20, bal], A0, A20, nxh, (nx / 2 - nxh).astype(np.float32)
 
@@ -1387,7 +1423,8 @@ class Resident:
         n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
         hifi4 = self.ref_key[3] if (isinstance(self.ref_key, tuple) and len(self.ref_key) >= 4 and self.ref_key[0] == ref_key) else COARSE_HIFI4
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
-        ref_bytes_pre = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
+        half_b2 = bool(hifi4 == 1 and self.dev is not None)
+        ref_bytes_pre = ((6 if half_b2 else 8) * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
         omax_pre = max(OBLK, self.free // 3 // ref_bytes_pre // OBLK * OBLK) if self.free else len(eul)
         held_pre = bool(ref_key is not None and len(eul) <= omax_pre and self.ref_key == (ref_key, n, n2, hifi4) and self.bal is not None)
         need_m = not (hifi4 and held_pre)
@@ -1418,13 +1455,18 @@ class Resident:
         # table left. At full image size that is about 1,000 orientations and a call brings more: it is then
         # projected, scored and dropped a piece at a time, each piece with its own balance, and never held.
         rkey = (ref_key, n, n2, hifi4) if ref_key is not None else None
-        ref_bytes = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
+        ref_bytes = ((6 if half_b2 else 8) * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
         omax = max(OBLK, self.free // 3 // ref_bytes // OBLK * OBLK)
         if len(eul) > omax:
             rkey = None
         held = rkey is not None and rkey == self.ref_key
         if ops is not None and M0 is None and (not held or not hifi4):
-            M0 = np.hypot(U0[:len(sel)], V0[:len(sel)])
+            if V0 is not None:
+                M0 = np.hypot(U0[:len(sel)], V0[:len(sel)])
+            else:
+                u3 = U0[:len(sel)].reshape(len(sel), self.NC, 2, self.W)
+                mh = np.hypot(u3[:, :, 0, :], u3[:, :, 1, :])
+                M0 = np.stack([mh, mh], axis=2).reshape(len(sel), self.K)
         ma, ma2 = (None, None) if held else (_amax(A0 if ops is None else M0, 0), _amax(A20, 0))
         t_rmin = None
         rmin_items = []
@@ -1448,7 +1490,7 @@ class Resident:
                 refs, (s, s2) = self.refs, self.bal
             else:
                 ne = len(eul[o0:o0 + omax])
-                refs = self._project(eul[o0:o0 + omax], pad_och=bool(hifi4), och=(OCH_HIFI4 if hifi4 == 1 else OCH))
+                refs = self._project(eul[o0:o0 + omax], pad_och=bool(hifi4), och=(OCH_HIFI4 if hifi4 == 1 else OCH), half_b2=half_b2)
                 nblk = -(-ne // OBLK)
                 t0 = self._mark("proj_s", t0, (self.NC,), nblk)
                 s, s2 = self._balance(refs, ma, ma2, n, n2, hifi4=hifi4)
@@ -1457,8 +1499,9 @@ class Resident:
                     self._drop_refs()
                     self.refs, self.bal, self.ref_key = refs, (s, s2), rkey
             last = o0 + omax >= len(eul)
-            already_scaled = (ops is not None and pre_bal is not None and pre_bal[0] is s and pre_bal[1] is s2)
-            A2 = A20 if already_scaled else (A20 * s2)          # powers of two: exact in fp32
+            s2_scaled = (ops is not None and pre_bal is not None and pre_bal[1] is s2)
+            s_scaled = (ops is not None and pre_bal is not None and pre_bal[0] is s)
+            A2 = A20 if s2_scaled else (A20 * s2)               # powers of two: exact in fp32
             tea = tea2 = None
             if ops is None:
                 A = np.multiply(A0, s, out=A0 if last else None)
@@ -1473,9 +1516,24 @@ class Resident:
                     ea = np.zeros((rows // nb, nb), np.int32)
                     ea[:, :len(M0)] = _exp((M0 * s).max(1) * (1 + 1e-5))
                     ea = ea.reshape(-1)
-                U_in = U0 if already_scaled else (U0 * s)
-                V_in = V0 if already_scaled else (V0 * s)
-                tA = self._shift(U_in, V_in, tx, ty, dr, nb, rows, hifi4_shift=bool(hifi4))
+                if self.dev is not None and SHIFT_FUSED and V0 is None:
+                    # Unscaled U0 goes directly to shift_turn_combine_reim with cached on-chip t_s!
+                    if rkey is not None and self.bal is not None and self.bal[0] is s:
+                        t_s = getattr(self, "_bal_ts", None)
+                        if t_s is None:
+                            t_s = self._put(s.reshape(self.K // 32, 32), ttnn.ROW_MAJOR_LAYOUT)
+                            self._bal_ts = t_s
+                        free_ts = False
+                    else:
+                        t_s = self._put(s.reshape(self.K // 32, 32), ttnn.ROW_MAJOR_LAYOUT)
+                        free_ts = True
+                    tA = self._shift(U0, None, tx, ty, dr, nb, rows, hifi4_shift=bool(hifi4), t_s=t_s)
+                    if free_ts:
+                        ttnn.deallocate(t_s)
+                else:
+                    U_in = U0 if s_scaled else (U0 * s)
+                    V_in = V0 if s_scaled else (V0 * s)
+                    tA = self._shift(U_in, V_in, tx, ty, dr, nb, rows, hifi4_shift=bool(hifi4))
                 if not hifi4:
                     tea = self._ti(ea, rows)
             if not hifi4 and self.dev is not None and self.Kp >= A2.shape[1]:

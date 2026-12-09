@@ -849,6 +849,90 @@ void nx_f64_c(const float *xr, const float *xi, const float *w, double *nx_out, 
     }
 }
 
+void shift_operands_reim_c(const float *xr, const float *xi, const float *w,
+                           const int64_t *sel, int n_sel, int P, int NC, int W, int nb,
+                           const float *s2_half_opt, int half_a2,
+                           float *U_out, float *A2_out, float *M_out, double *nx_out) {
+    const size_t KH = (size_t)NC * (size_t)W;
+    const size_t K  = 2 * KH;
+    const size_t A2_STRIDE = half_a2 ? KH : K;
+    #pragma omp parallel for schedule(static) if(n_sel >= 2 && (size_t)n_sel * (size_t)P >= 16384)
+    for (int r = 0; r < n_sel; r++) {
+        const int64_t im = sel[r];
+        const float *rx = xr + (size_t)im * (size_t)P;
+        const float *ix = xi + (size_t)im * (size_t)P;
+        const float *wx = w  + (size_t)im * (size_t)P;
+        float *u_row  = U_out  + (size_t)r * K;
+        float *a2_row = A2_out + (size_t)r * A2_STRIDE;
+        float *m_row  = M_out ? (M_out + (size_t)r * K) : NULL;
+        double nx = 0.0;
+        for (int c = 0; c < NC; c++) {
+            const int p0 = c * W;
+            int cnt = P - p0;
+            if (cnt > W) cnt = W;
+            if (cnt < 0) cnt = 0;
+            const size_t ch  = (size_t)c * (size_t)W;
+            const size_t cre = (size_t)c * (size_t)(2 * W);
+            const size_t cim = cre + (size_t)W;
+            if (half_a2 && s2_half_opt != NULL && m_row == NULL) {
+                const float *s2c = s2_half_opt + ch;
+                for (int l = 0; l < cnt; l++) {
+                    const double wd = (double)wx[p0 + l];
+                    const double xr_d = (double)rx[p0 + l];
+                    const double xi_d = (double)ix[p0 + l];
+                    nx += wd * (xr_d * xr_d + xi_d * xi_d);
+                    u_row[cre + l] = (float)(wd * xr_d);
+                    u_row[cim + l] = (float)(wd * xi_d);
+                    a2_row[ch + l] = wx[p0 + l] * s2c[l];
+                }
+            } else {
+                for (int l = 0; l < cnt; l++) {
+                    const double wd = (double)wx[p0 + l];
+                    const double xr_d = (double)rx[p0 + l];
+                    const double xi_d = (double)ix[p0 + l];
+                    nx += wd * (xr_d * xr_d + xi_d * xi_d);
+                    const float wr = (float)(wd * xr_d);
+                    const float wi = (float)(wd * xi_d);
+                    const float wv = wx[p0 + l];
+                    u_row[cre + l] = wr;
+                    u_row[cim + l] = wi;
+                    if (half_a2) {
+                        a2_row[ch + l] = s2_half_opt ? (wv * s2_half_opt[ch + l]) : wv;
+                    } else {
+                        a2_row[cre + l] = s2_half_opt ? (wv * s2_half_opt[cre + l]) : wv;
+                        a2_row[cim + l] = s2_half_opt ? (wv * s2_half_opt[cim + l]) : wv;
+                    }
+                    if (m_row != NULL) {
+                        const float mv = hypotf(wr, wi);
+                        m_row[cre + l] = mv;
+                        m_row[cim + l] = mv;
+                    }
+                }
+            }
+            if (cnt < W) {
+                const size_t z = (size_t)(W - cnt) * sizeof(float);
+                memset(u_row + cre + cnt, 0, z);
+                memset(u_row + cim + cnt, 0, z);
+                if (half_a2) {
+                    memset(a2_row + ch + cnt, 0, z);
+                } else {
+                    memset(a2_row + cre + cnt, 0, z);
+                    memset(a2_row + cim + cnt, 0, z);
+                }
+                if (m_row != NULL) {
+                    memset(m_row + cre + cnt, 0, z);
+                    memset(m_row + cim + cnt, 0, z);
+                }
+            }
+        }
+        nx_out[r] = nx;
+    }
+    if (nb > n_sel) {
+        memset(U_out  + (size_t)n_sel * K, 0, (size_t)(nb - n_sel) * K * sizeof(float));
+        memset(A2_out + (size_t)n_sel * A2_STRIDE, 0, (size_t)(nb - n_sel) * A2_STRIDE * sizeof(float));
+    }
+}
+
 """
 
 _LIB = None
@@ -965,6 +1049,13 @@ def _load_lib():
         lib.shift_operands_kchip_c.restype = None
         lib.nx_f64_c.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         lib.nx_f64_c.restype = None
+        lib.shift_operands_reim_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.shift_operands_reim_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -1307,3 +1398,34 @@ def nx_f64_fast(xr, xi, w):
     out = np.empty(N, dtype=np.float64)
     lib.nx_f64_c(xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data, out.ctypes.data, N, P)
     return out
+
+
+def shift_operands_reim_fast(xr, xi, w, sel, NC: int, W: int, nb: int, need_m: bool = False,
+                             s2=None, half_a2: bool = True):
+    """Build ONLY unscaled U [nb, K] and (optionally half-K, pre-scaled) A2 [nb, K/2 or K] + nx in 1 OpenMP pass."""
+    lib = _load_lib()
+    if lib is None:
+        return None
+    xr_c = np.ascontiguousarray(xr, dtype=np.float32)
+    xi_c = np.ascontiguousarray(xi, dtype=np.float32)
+    w_c = np.ascontiguousarray(w, dtype=np.float32)
+    sel_c = np.ascontiguousarray(sel, dtype=np.int64)
+    n_sel = int(sel_c.shape[0])
+    P = int(xr_c.shape[1])
+    KH = int(NC) * int(W)
+    K = 2 * KH
+    U_out = np.empty((int(nb), K), dtype=np.float32)
+    A2_out = np.empty((int(nb), KH if half_a2 else K), dtype=np.float32)
+    M_out = np.empty((n_sel, K), dtype=np.float32) if need_m else None
+    nx_out = np.empty(n_sel, dtype=np.float64)
+    s2_c = np.ascontiguousarray(s2, dtype=np.float32) if s2 is not None else None
+    lib.shift_operands_reim_c(
+        xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
+        sel_c.ctypes.data, n_sel, P, int(NC), int(W), int(nb),
+        s2_c.ctypes.data if s2_c is not None else 0,
+        1 if half_a2 else 0,
+        U_out.ctypes.data, A2_out.ctypes.data,
+        M_out.ctypes.data if M_out is not None else 0,
+        nx_out.ctypes.data,
+    )
+    return U_out, M_out, A2_out, nx_out
