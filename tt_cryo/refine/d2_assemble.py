@@ -18,9 +18,11 @@ from tt_cryo.primitives import core_split
 
 KDIR = Path(__file__).resolve().parent / "kernels" / "d2_assemble"
 SCDIR = Path(__file__).resolve().parent / "kernels" / "shift_combine"
+STCDIR = Path(__file__).resolve().parent / "kernels" / "shift_turn_combine"
 
 _D2_PLAN_CACHE: dict[tuple, tuple] = {}
 _SC_PLAN_CACHE: dict[tuple, tuple] = {}
+_STC_PLAN_CACHE: dict[tuple, tuple] = {}
 _FPATH = getattr(getattr(getattr(ttnn, 'KernelDescriptor', None), 'SourceType', None), 'FILE_PATH', None)
 _READER_CFG = (ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None)
 _WRITER_CFG = (ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None)
@@ -190,4 +192,82 @@ def shift_combine(c, s, tU, tV, Kp=None):
     )
 
     ttnn.generic_op([c, s, tU, tV, A], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
+    return A
+
+
+def shift_turn_combine(t_x_bcast, t_y_bcast, tU, tV, t_params, rows: int, Kp: int | None = None):
+    """Fused exact-in-turns phase shift + combine into zero-padded [rows, Kp] fp32 TILE tensor.
+
+    Replaces the 14 ttnn ops of Resident._turn() + shift_combine() with a single generic_op:
+      t_x_bcast, t_y_bcast: [32, K] fp32 TILE (all 32 rows equal to x[k], y[k])
+      tU, tV:               [nb, K] fp32 TILE
+      t_params:             [RT, 128] fp32 ROW_MAJOR (per row-tile rt: a[32], b[32], da[32], db[32])
+    """
+    dev = tU.device()
+    nb, K = int(tU.shape[0]), int(tU.shape[1])
+    Kp = K if Kp is None else int(Kp)
+    assert rows % nb == 0 and nb % 32 == 0 and K % 32 == 0 and Kp % 32 == 0 and Kp >= K
+    RT, KT, KPT, NBT = rows // 32, K // 32, Kp // 32, nb // 32
+    assert int(t_params.shape[0]) == RT and int(t_params.shape[1]) == 128
+
+    g = dev.compute_with_storage_grid_size()
+    ncores = int(g.x) * int(g.y)
+    # Pick largest rt_blk <= 16 (<= 256 KB cb_par) that keeps all cores saturated across (rg, kt) units.
+    rt_blk = min(16, RT)
+    while rt_blk > 1 and ((-(-RT // rt_blk)) * KPT < ncores * 2):
+        rt_blk = (rt_blk + 1) // 2
+    nrg = -(-RT // rt_blk)
+    units = nrg * KPT
+
+    A = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([rows, Kp]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    pkey = (int(g.x), int(g.y), units, rt_blk)
+    plan = _STC_PLAN_CACHE.get(pkey)
+    if plan is None:
+        grid, rt = _build_grid_rt(g, units)
+        cbs = [
+            _make_cb(grid, 0, ttnn.float32, 4096, 4),
+            _make_cb(grid, 1, ttnn.float32, 4096, 4),
+            _make_cb(grid, 2, ttnn.float32, 4096, 4 * rt_blk),
+            _make_cb(grid, 3, ttnn.float32, 512, rt_blk),
+            _make_cb(grid, 16, ttnn.float32, 4096, 4),
+        ]
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+        r_ct = acc(t_x_bcast) + acc(t_y_bcast) + acc(tU) + acc(tV) + acc(t_params)
+        w_ct = acc(A)
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (0, 1, 2):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        plan = (grid, rt, cbs, r_ct, w_ct, cfg, str(STCDIR / "reader.cpp"), str(STCDIR / "writer.cpp"), str(STCDIR / "compute.cpp"))
+        _STC_PLAN_CACHE[pkey] = plan
+    grid, rt, cbs, r_ct, w_ct, cfg, r_src, w_src, c_src = plan
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=r_src, source_type=_FPATH, core_ranges=grid,
+        compile_time_args=r_ct, runtime_args=rt,
+        common_runtime_args=[
+            t_x_bcast.buffer_address(), t_y_bcast.buffer_address(),
+            tU.buffer_address(), tV.buffer_address(), t_params.buffer_address(),
+            RT, KT, KPT, NBT, rt_blk,
+        ],
+        config=_READER_CFG,
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=w_src, source_type=_FPATH, core_ranges=grid,
+        compile_time_args=w_ct, runtime_args=rt,
+        common_runtime_args=[A.buffer_address(), RT, KPT, rt_blk],
+        config=_WRITER_CFG,
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=c_src, source_type=_FPATH, core_ranges=grid,
+        compile_time_args=[], runtime_args=rt,
+        common_runtime_args=[RT, KT, KPT, NBT, rt_blk],
+        config=cfg,
+    )
+
+    ttnn.generic_op([t_x_bcast, t_y_bcast, tU, tV, t_params, A], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
     return A

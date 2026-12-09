@@ -294,6 +294,8 @@ KCDIR = kernel_dir("cand")
 
 
 CAND_CAP_INIT = int(os.environ.get("TT_RELION_CAND_CAP_INIT", "512"))
+_CAND_PLAN_CACHE: dict[tuple, tuple] = {}
+_RMIN_PLAN_CACHE: dict[tuple, tuple] = {}
 
 
 def _cand_enqueue(D, thr, rows, cols, cap):
@@ -305,41 +307,44 @@ def _cand_enqueue(D, thr, rows, cols, cap):
     RT, OT = R // 32, O // 32
     units = RT * OT
     g = dev.compute_with_storage_grid_size()
-    ncores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
-    nslots = 2 * ncores
+    pkey = (int(g.x), int(g.y), units)
+    plan = _CAND_PLAN_CACHE.get(pkey)
+    if plan is None:
+        ncores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
+        nslots = 2 * ncores
+        cbs = [_make_cb(grid, 0, ttnn.float32, 4096, 2), _make_cb(grid, 1, ttnn.float32, 128, 1),
+               _make_cb(grid, 2, ttnn.uint32, 2048, 1), _make_cb(grid, 3, ttnn.uint32, 64, 1),
+               _make_cb(grid, 4, ttnn.float32, 4096, 2), _make_cb(grid, 5, ttnn.float32, 128, 1),
+               _make_cb(grid, 6, ttnn.uint32, 2048, 1), _make_cb(grid, 7, ttnn.uint32, 64, 1)]
+        rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        first = core = 0
+        for group, per in ((cg1, w1), (cg2, w2)):
+            for cr in group.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        nu_r = (per + 1) // 2
+                        nu_w = per - nu_r
+                        rt_r[cx][cy] = [first, nu_r, 2 * core]
+                        rt_w[cx][cy] = [first + nu_r, nu_w, 2 * core + 1]
+                        first += per
+                        core += 1
+        assert first == units and core == ncores
+        plan = (nslots, grid, cbs, rt_r, rt_w, str(KCDIR / "reader.cpp"))
+        _CAND_PLAN_CACHE[pkey] = plan
+    nslots, grid, cbs, rt_r, rt_w, src = plan
     OUT = ttnn.allocate_tensor_on_device(ttnn.Shape([nslots, 2 * cap_half]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
     CNT = ttnn.allocate_tensor_on_device(ttnn.Shape([nslots, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
-
-    def cb(i, dt, page, depth=1):
-        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
-        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
-
-    cbs = [cb(0, ttnn.float32, 4096, 2), cb(1, ttnn.float32, 128), cb(2, ttnn.uint32, 2048), cb(3, ttnn.uint32, 64),
-           cb(4, ttnn.float32, 4096, 2), cb(5, ttnn.float32, 128), cb(6, ttnn.uint32, 2048), cb(7, ttnn.uint32, 64)]
-    rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    first = core = 0
-    for group, per in ((cg1, w1), (cg2, w2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    nu_r = (per + 1) // 2
-                    nu_w = per - nu_r
-                    rt_r[cx][cy] = [first, nu_r, 2 * core]
-                    rt_w[cx][cy] = [first + nu_r, nu_w, 2 * core + 1]
-                    first += per
-                    core += 1
-    assert first == units and core == ncores
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     ct_base = acc(D) + acc(thr) + acc(OUT) + acc(CNT)
     cargs = [D.buffer_address(), thr.buffer_address(), OUT.buffer_address(), CNT.buffer_address(), OT, cap_half, cols, rows]
-    kr = ttnn.KernelDescriptor(kernel_source=str(KCDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                               core_ranges=grid, compile_time_args=ct_base + [0], runtime_args=rt_r,
-                               common_runtime_args=cargs, config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
-    kw = ttnn.KernelDescriptor(kernel_source=str(KCDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                               core_ranges=grid, compile_time_args=ct_base + [4], runtime_args=rt_w,
-                               common_runtime_args=cargs, config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None))
+    kr = ttnn.KernelDescriptor(kernel_source=src, source_type=_FPATH, core_ranges=grid,
+                               compile_time_args=ct_base + [0], runtime_args=rt_r,
+                               common_runtime_args=cargs, config=_READER_CFG)
+    kw = ttnn.KernelDescriptor(kernel_source=src, source_type=_FPATH, core_ranges=grid,
+                               compile_time_args=ct_base + [4], runtime_args=rt_w,
+                               common_runtime_args=cargs, config=_WRITER_CFG)
     ttnn.generic_op([D, thr, OUT, CNT], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
     return OUT, CNT, nslots, cap_half
 
@@ -359,6 +364,8 @@ def _cand_unpack_host(o, cnt):
 
 def _cand_slice_out(OUT, nslots, cap_half, m):
     """Return a power-of-2 bucketed slice of OUT [nslots, 2*cap_half] uint32 when m is well below cap_half."""
+    if nslots * 2 * cap_half * 4 <= 524288:
+        return OUT
     raw = 2 * m
     if raw >= cap_half:
         return OUT
@@ -388,37 +395,38 @@ def row_min_enqueue(D, cols, nb_max=None):
         nb_max = max(8, (2 * int(g.x) * int(g.y)) // max(RT, 1))
     NB = min(OT, nb_max)
     units = RT * NB
-    _ncores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
+    pkey = (int(g.x), int(g.y), units)
+    plan = _RMIN_PLAN_CACHE.get(pkey)
+    if plan is None:
+        _ncores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, units, 0)
+        cbs = [_make_cb(grid, 0, ttnn.float32, 4096, 2), _make_cb(grid, 1, ttnn.float32, 128, 1),
+               _make_cb(grid, 2, ttnn.float32, 4096, 2), _make_cb(grid, 3, ttnn.float32, 128, 1)]
+        rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        first = 0
+        for group, per in ((cg1, w1), (cg2, w2)):
+            for cr in group.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        nu_r = (per + 1) // 2
+                        nu_w = per - nu_r
+                        rt_r[cx][cy] = [first, nu_r]
+                        rt_w[cx][cy] = [first + nu_r, nu_w]
+                        first += per
+        assert first == units
+        plan = (grid, cbs, rt_r, rt_w, str(KMDIR / "reader.cpp"))
+        _RMIN_PLAN_CACHE[pkey] = plan
+    grid, cbs, rt_r, rt_w, src = plan
     OUT = ttnn.allocate_tensor_on_device(ttnn.Shape([units, 32]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
-
-    def cb(i, dt, page, depth=1):
-        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
-        return ttnn.CBDescriptor(total_size=depth * page, core_ranges=grid, format_descriptors=[fmt])
-
-    cbs = [cb(0, ttnn.float32, 4096, 2), cb(1, ttnn.float32, 128),
-           cb(2, ttnn.float32, 4096, 2), cb(3, ttnn.float32, 128)]
-    rt_r, rt_w = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    first = 0
-    for group, per in ((cg1, w1), (cg2, w2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    nu_r = (per + 1) // 2
-                    nu_w = per - nu_r
-                    rt_r[cx][cy] = [first, nu_r]
-                    rt_w[cx][cy] = [first + nu_r, nu_w]
-                    first += per
-    assert first == units
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     ct_base = acc(D) + acc(OUT)
     cargs = [D.buffer_address(), OUT.buffer_address(), OT, cols, NB]
-    kr = ttnn.KernelDescriptor(kernel_source=str(KMDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                               core_ranges=grid, compile_time_args=ct_base + [0], runtime_args=rt_r,
-                               common_runtime_args=cargs, config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
-    kw = ttnn.KernelDescriptor(kernel_source=str(KMDIR / "reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                               core_ranges=grid, compile_time_args=ct_base + [2], runtime_args=rt_w,
-                               common_runtime_args=cargs, config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None))
+    kr = ttnn.KernelDescriptor(kernel_source=src, source_type=_FPATH, core_ranges=grid,
+                               compile_time_args=ct_base + [0], runtime_args=rt_r,
+                               common_runtime_args=cargs, config=_READER_CFG)
+    kw = ttnn.KernelDescriptor(kernel_source=src, source_type=_FPATH, core_ranges=grid,
+                               compile_time_args=ct_base + [2], runtime_args=rt_w,
+                               common_runtime_args=cargs, config=_WRITER_CFG)
     ttnn.generic_op([D, OUT], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
     return OUT, RT, NB
 
