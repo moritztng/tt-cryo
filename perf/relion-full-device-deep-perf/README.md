@@ -1,4 +1,4 @@
-# The coarse-blocking fix — screen, arms, parity
+# The coarse-blocking fix - screen, arms, parity
 
 RELION's blocked coarse `diff2` kernel never runs on an auto-refine job with fewer coarse
 orientations than `D2C_BLOCK_SIZE_REF3D` (256). `acc/acc_helper_functions_impl.h` computes
@@ -14,7 +14,7 @@ puts `__sincosf_fma` second in the whole program at 19.94% of cycles.
 
 The fix is `integrations/relion/relion5-coarse-blocking.patch`, one line.
 
-## Result — three full auto-refines, one binary, `TT_COARSE_E` the only variable
+## Result - three full auto-refines, one binary, `TT_COARSE_E` the only variable
 
 | arm | `TT_COARSE_E` | wall, s | coarse kernel, thread-s | ns/pair | user CPU, s | postprocess |
 |---|---|---|---|---|---|---|
@@ -38,7 +38,7 @@ backend pays too, so it compresses every column and moves no relative standing.
 ## Parity
 
 `relion_postprocess` unmasked at `--angpix 1.244835` gives **4.033896 Å on all four arms**, the
-standing gate value. The it013 `_data.star` — the first E-step after the change — is **byte-identical
+standing gate value. The it013 `_data.star` - the first E-step after the change - is **byte-identical
 across all three E-arms**, and the replay harness has `diff2s` bit-exact at every E.
 
 From it014 the star files differ between arms **and equally between e1 and e1b**, so the divergence
@@ -47,7 +47,7 @@ which makes the reconstruction non-reproducible run to run. An auto-refine's lat
 are therefore not usable as a parity oracle for anything. The first E-step and the final resolution
 are.
 
-## Screen — the replay harness
+## Screen - the replay harness
 
 `coarse_replay.cpp` links the same `librelion_lib.a` the profiled refinement ran and replays a live
 dumped call. Single thread, ns per (orientation, pixel) pair, best of 3 after a warm rep:
@@ -79,13 +79,13 @@ costs bit-exactness. `-march=native` is worth a further 1.38x at 1-2 ulp; RELION
 
 The same line is compiled by `cuda_helper_functions.cu` and `hip_helper_functions.hip.cpp`, where
 `D2C_BLOCK_SIZE_REF3D` is 128. At this job's 174-204 orientations that leaves ~29% of orientations on
-the unblocked path rather than 100%. Their cost profile differs — a GPU's `sincosf` is a hardware
-instruction — and **the GPU impact was not measured here and is not claimed.**
+the unblocked path rather than 100%. Their cost profile differs - a GPU's `sincosf` is a hardware
+instruction - and **the GPU impact was not measured here and is not claimed.**
 
 ## Files
 
-- `integrations/relion/relion5-coarse-blocking.patch` — the fix, `git apply --check` clean on pristine
-- `coarse_replay.cpp`, `build_replay.sh`, `coarse_dump2bin.py` — the screen
-- `tt_coarse_tune.h`, `apply_tune_patch.py` — the instrumented build (`TT_COARSE_TUNE`, `TT_COARSE_E`)
-- `w1_profile.sh`, `w1/` — the perf attribution
-- `w2_arms.sh`, `w2_parity.sh`, `w2/` — the three arms and the gate
+- `integrations/relion/relion5-coarse-blocking.patch` - the fix, `git apply --check` clean on pristine
+- `coarse_replay.cpp`, `build_replay.sh`, `coarse_dump2bin.py` - the screen
+- `tt_coarse_tune.h`, `apply_tune_patch.py` - the instrumented build (`TT_COARSE_TUNE`, `TT_COARSE_E`)
+- `w1_profile.sh`, `w1/` - the perf attribution
+- `w2_arms.sh`, `w2_parity.sh`, `w2/` - the three arms and the gate

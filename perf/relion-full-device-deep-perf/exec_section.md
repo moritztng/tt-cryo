@@ -1,14 +1,14 @@
 
 ---
 
-# EXEC PASS 1 — 2026-08-15, bh-host, opus5
+# EXEC PASS 1 - 2026-08-15, bh-host, opus5
 
 What ran: W1 in full, W2 steps 0-3 as a screen on a replay harness, and the instrumented RELION
 build the paired refinements need. **W1 changes the plan's own diagnosis, and W2's screen returns
 2-3x more than P2 predicted.** No Tenstorrent device was used and no lease was held; every number
 below is host CPU.
 
-## E1. W1 — the roof is named, and it is not the one the plan expected
+## E1. W1 - the roof is named, and it is not the one the plan expected
 
 `perf/relion-full-device-deep-perf/w1_profile.sh`. `perf_event_paranoid` is 4 on bh-host, which blocks
 unprivileged perf entirely; the script lowers it for the profile and restores it. One worker rank of
@@ -33,7 +33,7 @@ at 499 Hz after a 200 s warm-in, then 20 s of `perf stat` on the same pid.
 
 1. **The region is the kernel.** The plan carried a 273.5 ns/pair figure for
    `getAllSquaredDifferencesCoarse` and flagged that nobody had measured what binds it. There is no
-   large non-kernel term hiding inside the region — no plan build, no euler generation, no
+   large non-kernel term hiding inside the region - no plan build, no euler generation, no
    bookkeeping worth naming. Whatever the kernel wins, the region wins.
 2. **A fifth of RELION's entire refinement is libm `sincos`.** `__sincosf_fma` at 19.94% self is the
    second-largest symbol in the whole program, and it is one call: `TRANSLATE_PIXEL_2D` in
@@ -61,13 +61,13 @@ same wall and the 2.72x is real") is refuted by the 1.39% miss rate.
 
 **P1's literal prediction is not gradeable as stated and that is a prediction error worth recording.**
 P1 asked for instructions/pair for `diff2_coarse` against `wavg_ref3D` in one profile. `wavg` is
-1.91% of cycles against the coarse pass's 80.45% — a 42:1 ratio — so a per-pair instruction
+1.91% of cycles against the coarse pass's 80.45% - a 42:1 ratio - so a per-pair instruction
 comparison between them would rest on two pair censuses of very different quality, and the profile
 answered the underlying question (what binds the coarse kernel) directly instead. The 4.3x ns/pair
 gap between the two kernels that motivated P1 is now explained without needing the comparison: `wavg`
 does not call `sincos` per pixel-translation, and the coarse kernel does.
 
-## E2. W2 screen — the replay harness, and the win is 3.12x not 1.15-1.6x
+## E2. W2 screen - the replay harness, and the win is 3.12x not 1.15-1.6x
 
 `perf/relion-full-device-deep-perf/coarse_replay.cpp` links the same
 `build-e2e/lib/librelion_lib.a` the profiled refinement ran and replays a live dumped call
@@ -82,7 +82,7 @@ its dumped arguments, so a replay answers "what does eulers-per-block cost" in s
 refinement's rate: every arm is graded as a ratio, the ratio is then re-measured at the refinement's
 exact thread topology, and the winner still has to clear a paired refinement.
 
-### E2.1 Step 0 — the runtime confirmation
+### E2.1 Step 0 - the runtime confirmation
 
 `orientation_num` read out of all 16 live `p8/call.*.npz` dumps is 174-204, every value below the
 256 that `rest = orientation_num % blocks3D` divides by, so `even_orientation_num` is 0 on every
@@ -152,13 +152,13 @@ is why `perf` puts `__sincosf_fma` second on the whole program.
 
 ### E2.6 What died in this screen
 
-- **`-DUSE_SINCOS_TABLE` — DEAD.** It is a 1.61x lever at E=1 and a **1.06x** lever at E=16 (30.81 ->
+- **`-DUSE_SINCOS_TABLE` - DEAD.** It is a 1.61x lever at E=1 and a **1.06x** lever at E=16 (30.81 ->
   29.20), because fixing E already amortises the sincos 16-fold. Combined with `-march=native` it is
   **negative** (21.22 -> 23.99). It also costs bit-exactness. Once E is fixed there is nothing left
   for it to win, so it is not worth a parity argument.
-- **Sweeping `D2C_BLOCK_SIZE_REF3D` — still dead**, §9 item 4, and E2.5 gives the reason
+- **Sweeping `D2C_BLOCK_SIZE_REF3D` - still dead**, §9 item 4, and E2.5 gives the reason
   independently: the pixel block size does not appear in the `F/E` term at all.
-- **The 467 kB table-re-read mechanism — dead as a mechanism**, E2.5. The lever survives, the
+- **The 467 kB table-re-read mechanism - dead as a mechanism**, E2.5. The lever survives, the
   explanation for it does not.
 
 ### E2.7 What survives
@@ -177,7 +177,7 @@ and E1 established that the region is the kernel, so the region scales with the 
 | scenario | coarse term, s | reference refinement, s | device coarse (250.8 s) vs it |
 |---|---|---|---|
 | RELION today | 681.3 | 922.19 | **2.72x** |
-| + the bit-exact `rest % E` fix at E=16 | 218.4 | **459.3** | **0.87x — the device loses** |
+| + the bit-exact `rest % E` fix at E=16 | 218.4 | **459.3** | **0.87x - the device loses** |
 | + `-march=native` as well | 158.4 | **399.3** | **0.63x** |
 
 **This is §5.3's bottom row arriving, and it arrives from a one-line bit-exact change.** The device
@@ -189,7 +189,7 @@ switched off by a modulus against the wrong variable. Fix that and one p150's co
 **Held as predicted, not concluded:** the table above is arithmetic on a screen, not a refinement.
 The paired arms in E4 are what settle it, and the verdict line does not get written until they run.
 
-**W5 stays held and its kill line did not fire.** §7 said W5 runs "only if W2's kill line fires — i.e.
+**W5 stays held and its kill line did not fire.** §7 said W5 runs "only if W2's kill line fires - i.e.
 only if RELION's coarse kernel turns out to be as expensive as it looks". It does not. Not starting
 the multi-day device build is the single most valuable thing this pass did, and it is exactly what
 `perf-method-floor-screen-predict-then-build` exists to produce.
@@ -205,7 +205,7 @@ is a git checkout, so it is one `git checkout` from pristine.
 It adds three things: the one-shot `announce` (step 0's runtime confirmation), an exact atomically
 accumulated timer around `runDiff2KernelCoarse` printed at exit (so the paired arms report kernel
 thread-seconds directly, no sampling), and `TT_COARSE_E` to force eulers-per-block so **one binary
-runs both arms** — which removes the compiler and the link from the comparison entirely.
+runs both arms** - which removes the compiler and the link from the comparison entirely.
 
 **P4, pre-registered before the arms run.** Paired full it13-17 refinements under `benchlock`,
 `TT_COARSE_E=1` (control, byte-identical dispatch to RELION today) against `TT_COARSE_E=16`:

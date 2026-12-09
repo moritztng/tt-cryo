@@ -741,7 +741,7 @@ def test_prep_own_shells_while_coarse_pixel_set_is_current(monkeypatch):
                           rs.slot_to_dst_rm(slot) if rs.PAGE_KERN else rs.slot_to_dst_flat(slot), NC)
     r.set_pixels(("lanes", "fine"), lx, ly)
     r.phase[("lanes", "fine")] = (None, None, 40.0, 40.0)
-    # Switch active pixel set to coarse (NOT in r.phase) — previously crashed in _turns_ok with broadcast error.
+    # Switch active pixel set to coarse (NOT in r.phase) - previously crashed in _turns_ok with broadcast error.
     r.set_pixels("coarse", xc, yc)
     assert "coarse" not in r.phase
     rng = np.random.default_rng(7)

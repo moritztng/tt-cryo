@@ -22,7 +22,7 @@ running.** Six independent runs across three architectures now converge to `3.79
 | `relion-acc-backend` §4.5 | RELION runs one iteration with its coarse compare in our code, 4452/4452 orientations bit-identical | **holds, and §3 now extends it to a whole trajectory.** |
 | `relion-acc-backend` §3.3 | "the whole-program ceiling from accelerating the E-step alone is ~41x" | **SUPERSEDED.** It substituted a coarse-only device figure for the entire E-step particle loop. Measured, coarse-only on one card is **3.20x on a whole refinement**. §5. |
 | `relion-acc-backend` §4.6 | exact-trilinear-on-device is dead, citing a scatter/gather figure from another workload | **REFUTED by measurement.** §10: the gather clears its pre-registered bar at 1.60x. |
-| `relion-acc-backend` §4.12 | the shear interpolant misses RELION's reference by 6.0% median at `--pad 1` | **holds, and it no longer blocks anything** — §10 removed the need for the shear. |
+| `relion-acc-backend` §4.12 | the shear interpolant misses RELION's reference by 6.0% median at `--pad 1` | **holds, and it no longer blocks anything** - §10 removed the need for the shear. |
 | `relion-projection-optimize` P8 | lever B is 1.25x at 51.20% of the measured floor | **holds, and it is now off the critical path** for the same reason. |
 | `relion-intercard-scaling` §15.3 | 32 chips give 12.38x on this job, 38.7% of linear, crossover ~7,060 particles | **holds, and it is the row that decides §7.** This job has 4,452 particles, below the crossover. |
 | `relion-intercard-scaling` §8 | per dollar cannot be sourced defensibly | **RETIRED.** Both sides have public list prices. §7. |
@@ -37,7 +37,7 @@ the gather and it is alive, so the accuracy fork that dominated this lineage's r
 **The comparison arm went from unfundable to measured mid-pass, and both versions are kept.** E6 was
 blocked on a $0 vast.ai balance; after funding, a 2x H200 box ran three arms for $3.33 (§7).
 Independently, `Tutorial5.0/Refine3D/job019` turned out to be RELION's own 4-GPU run of this exact
-job with its file mtimes intact — a same-span, same-MPI-configuration, RELION-authored GPU reference
+job with its file mtimes intact - a same-span, same-MPI-configuration, RELION-authored GPU reference
 that was on disk the whole time. **Both are in §7 and they agree**: one H200 does this job in 129.89 s
 and RELION's own four 2023-era GPUs did it in 119 s, which says the job saturates at roughly 100-130 s
 whatever GPU you point at it.
@@ -61,7 +61,7 @@ Both logs are line-for-line identical in structure: the same five `Expectation i
 same `Auto-refine: Estimated accuracy angles=` at every iteration (0.546, 0.53, 0.523, 0.52, 0.52),
 the same `Refinement has converged, entering last iteration where two halves will be combined`, the
 same `Refinement has converged, stopping now`. **The bridge does not perturb the trajectory's shape at
-all — it reproduces RELION's control flow decision for decision.**
+all - it reproduces RELION's control flow decision for decision.**
 
 **It takes five iterations where job019 needed four from the same point.** Auto-refine's convergence
 counter reset at iteration 15 because the angular change went *up* (0.115668° at it14 → 0.17011° at
@@ -71,16 +71,16 @@ refinement" has to say five iterations.
 
 **The bridge arm is 4.325x SLOWER than RELION's own CPU kernel, and that is the expected and correct
 result for what it is.** `tt_relion/relion.py`'s torch backend is a host-side transcription whose
-purpose is to prove the plumbing and the numerics, not to be fast — its docstring says so. It is the
+purpose is to prove the plumbing and the numerics, not to be fast - its docstring says so. It is the
 arm that makes "RELION's answer computed by our code" a measurable fact. **It is not the port's
 performance claim and it must never be quoted as one.** The performance claim is §5's device floor.
 
 ### 2.1. The A/A, so the deltas below are interpretable
 
-There are two, at two scales, and **they do not give the same answer — which is the point**.
+There are two, at two scales, and **they do not give the same answer - which is the point**.
 
 - **Per iteration: 1.1%.** The same iteration ran twice under `benchlock.sh` at **142.50 s** and
-  **140.98 s**, both acquiring the lock at loadavg 0.17-0.52 — against the **2.01x** that
+  **140.98 s**, both acquiring the lock at loadavg 0.17-0.52 - against the **2.01x** that
   `relion-acc-backend` §4.8 measured for the same arm *unlocked* on this host.
 - **Per whole refinement: 11.2%.** `ref` and `ref2` are the same binary, same backend, same input,
   both under the lock: **922.19 s** and **1025.91 s** (21184.71 + 34.81 CPU-s, `rc=0`, same
@@ -106,7 +106,7 @@ The `-DTIMING` + CTIC/CTOC instrument is separately nearly free: this run's `exp
 |---|---|---|---|---|---|
 | ref, RELION's own kernels | converged | **3.9942 Å** | **4.033896 Å** | `8b742aba54ab9233` | `df8605b9b55caaf8` |
 | tt, coarse in our code | converged | **3.9941 Å** | **4.033896 Å** | `26454fbd8788d05c` | `6f5f54f5583feff7` |
-| RELION's own 4-GPU job019 | converged | **3.9804 Å** | — | `712d2c0e57656222` | `989f70473b79a896` |
+| RELION's own 4-GPU job019 | converged | **3.9804 Å** | - | `712d2c0e57656222` | `989f70473b79a896` |
 
 - **Resolution delta at FSC 0.143: −0.0001 Å**, against the program's standing bar of 0.1 Å. RELION's
   own GPU backend sits **+0.0139 Å** from our CPU reference on the same data, 139x further away.
@@ -154,8 +154,8 @@ the RELION-against-RELION row and not in ours.
 
 | iteration | it012 | it013 | it014 | it015 | it016 |
 |---|---|---|---|---|---|
-| **tt vs ref** — the bridge against RELION's kernels | 0/4452 | 0/4452 | 6/4452 | 13/4452 | **18/4452 = 0.404%** |
-| **ref2 vs ref** — RELION's kernels against *themselves*, rerun | 0/4452 | 0/4452 | 1/4452 | 7/4452 | **13/4452 = 0.292%** |
+| **tt vs ref** - the bridge against RELION's kernels | 0/4452 | 0/4452 | 6/4452 | 13/4452 | **18/4452 = 0.404%** |
+| **ref2 vs ref** - RELION's kernels against *themselves*, rerun | 0/4452 | 0/4452 | 1/4452 | 7/4452 | **13/4452 = 0.292%** |
 
 Read on its own the first row is "the bridge changes RELION's answer and it compounds", and it would
 be the wrong reading. **The second row is the control that settles it, and it is the pre-registered
@@ -176,7 +176,7 @@ sampling-step boundary, which is what the mechanism below predicts.
 
 **What grows is the count of particles whose values are no longer bit-identical. What does not grow is
 the size of any disagreement**: at the end of the trajectory the median is still exactly zero, the p99
-is still exactly zero, and the largest single move is 0.47° — smaller than the 0.79° p99 that RELION's
+is still exactly zero, and the largest single move is 0.47° - smaller than the 0.79° p99 that RELION's
 own two *backends* already differ by at every particle. `relion_postprocess` prints the same six
 digits for both arms, and `ref2` reaches RELION's own `3.79378 Å` as well.
 
@@ -200,16 +200,16 @@ same `ref` arm, `_rlnAngleRot`, angles modulo 360:
 
 | what it is | bit-identical | median \|Δ\| | p99 \|Δ\| | max \|Δ\| |
 |---|---|---|---|---|
-| `ref2` — RELION's CPU path against **itself**, rerun | 4428/4452 | 0.000000° | **0.000000°** | 0.402° |
-| **`tt` — OUR BRIDGE** | **4427/4452** | **0.000000°** | **0.000000°** | **0.402°** |
-| `xeoncpu` — stock RELION CPU path, **different box, different build** | 4439/4452 | 0.000000° | **0.000000°** | 0.497° |
-| `h200x1` — RELION's **own CUDA path** on an H200, stock build | 4064/4452 | 0.000000° | 0.370508° | 179.2° |
-| `h200x2` — the same on 2 GPUs | 4044/4452 | 0.000000° | 0.374485° | 2.33° |
-| `job019` — RELION's own CUDA path, 2023 silicon | 0/4452 | 0.086043° | 0.785993° | 179.9° |
+| `ref2` - RELION's CPU path against **itself**, rerun | 4428/4452 | 0.000000° | **0.000000°** | 0.402° |
+| **`tt` - OUR BRIDGE** | **4427/4452** | **0.000000°** | **0.000000°** | **0.402°** |
+| `xeoncpu` - stock RELION CPU path, **different box, different build** | 4439/4452 | 0.000000° | **0.000000°** | 0.497° |
+| `h200x1` - RELION's **own CUDA path** on an H200, stock build | 4064/4452 | 0.000000° | 0.370508° | 179.2° |
+| `h200x2` - the same on 2 GPUs | 4044/4452 | 0.000000° | 0.374485° | 2.33° |
+| `job019` - RELION's own CUDA path, 2023 silicon | 0/4452 | 0.086043° | 0.785993° | 179.9° |
 
 **The ladder separates cleanly into two bands, and our bridge is in the tight one.** Every CPU-path
-RELION — ours, RELION's rerun against itself, and a stock build on entirely different silicon with a
-different compiler — sits at **p99 exactly zero** and ~4430/4452 bit-identical. Every CUDA-path RELION
+RELION - ours, RELION's rerun against itself, and a stock build on entirely different silicon with a
+different compiler - sits at **p99 exactly zero** and ~4430/4452 bit-identical. Every CUDA-path RELION
 sits at p99 0.37-0.79° and 0-4064/4452. **Our bridge disagrees with RELION's reference on 25 particles
 of 4,452; RELION's own GPU backend disagrees on 388 on modern silicon and on all 4,452 on 2023
 silicon.** The bridge is 15x tighter than the accelerator RELION itself ships, and it is
@@ -273,7 +273,7 @@ and touches nothing else; if it had perturbed anything global, the M-step would 
 **Residual accounting, and there is no material gap.** `expectation_6` over the whole trajectory is
 605.211 measured for it13-16 plus ~264 for it17 scaled from its own `expectation` share = **871.2 s,
 94.5% of the 922.19 s wall**. The remaining **51.0 s** is `expectation_1/2`, the M-step, the solvent
-flatten, `writeOutput`, process startup and the optimiser read — all named, none unattributed.
+flatten, `writeOutput`, process startup and the optimiser read - all named, none unattributed.
 
 ---
 
@@ -301,8 +301,8 @@ sweep showed the blend and the compare hide under the gather with 14.6x of headr
 
 | what is on the device | host work left, s | refinement wall, s | speedup | status |
 |---|---|---|---|---|
-| nothing — RELION's own CPU kernels | — | **922.19** | **1.00x** | **MEASURED** |
-| the coarse pass, one p150 — *the kernel already hooked* | 240.9 | **287.8** | **3.20x** | device term MEASURED, composition EXTRAPOLATED |
+| nothing - RELION's own CPU kernels | - | **922.19** | **1.00x** | **MEASURED** |
+| the coarse pass, one p150 - *the kernel already hooked* | 240.9 | **287.8** | **3.20x** | device term MEASURED, composition EXTRAPOLATED |
 | the coarse pass, 32-chip Galaxy at the measured 12.38x fanout | 240.9 | **244.7** | **3.77x** | EXTRAPOLATED |
 | coarse + fine + `storeWeightedSums`, one p150 | 98.0 | **154.7** | **5.96x** | EXTRAPOLATED |
 | coarse + fine + `storeWeightedSums`, Galaxy | 98.0 | **102.6** | **8.99x** | EXTRAPOLATED |
@@ -312,15 +312,15 @@ sweep showed the blend and the compare hide under the gather with 14.6x of headr
 The three EXTRAPOLATED middle rows carry one named assumption: that the fine pass and
 `storeWeightedSums` reach the same device-to-CPU ratio the coarse pass measured (0.0688). For the fine
 pass that is defensible, it is the same kernel on a subset. **For `storeWeightedSums` it is
-optimistic** — it is a scatter, and `relion-backprojection-kernel-result` measured our backprojection
+optimistic** - it is a scatter, and `relion-backprojection-kernel-result` measured our backprojection
 kernel at 16-17% of its own floor. Those rows are an upper bound on the speedup, and they are labelled.
 
-**Attack the largest named cost — and note where that puts the residual.** The largest cost is the
+**Attack the largest named cost - and note where that puts the residual.** The largest cost is the
 coarse pass at 681.3 s, and putting it on the device at its measured floor removes 634.5 s of the
 922.19 s wall. **What is left is 287.8 s of which 240.9 s is host code, so after the single biggest
 optimization this pipeline is 84% host-bound.** That is the residual and its mechanism is named: the
 per-particle FFT and the M-step and the setup, none of which any RELION backend accelerates. The
-scaling row makes the same point more sharply — spreading the device term across 32 chips at the
+scaling row makes the same point more sharply - spreading the device term across 32 chips at the
 measured 12.38x fanout moves the refinement from 3.20x to 3.77x. **A 32x increase in silicon buys 18%,
 because the thing being scaled is already only 16% of the wall.**
 
@@ -328,7 +328,7 @@ because the thing being scaled is already only 16% of the wall.**
 490 MB (231 MB of model gather for 186 × 19,404 × 8 corners at 8 B, 260 MB of difference temporaries,
 1.4 MB of shift stack) and the host bridge does it in 151.2 ms = **3.24 GB/s**, two orders below this
 EPYC's socket DRAM roof and physically consistent with the ~108%-of-600% single-core utilisation
-measured at the time — that is a sanity check that says the bridge is latency-bound on its own Python
+measured at the time - that is a sanity check that says the bridge is latency-bound on its own Python
 and torch dispatch, not on memory. Backward: the device side is checked against the **measured**
 404.9 GB/s DRAM roof and 42.48 GB/s composed ring bandwidth from `relion-intercard-scaling` §13.1/§15.2,
 not against a datasheet. **This lineage published 668 GB/s on a ~400 GB/s card once**; every roof
@@ -344,7 +344,7 @@ candidate: torch sizes its intra-op pool per process from the core count, so fou
 `TT_RELION_TORCH_THREADS` is the one-line arm; the screen is one iteration against the same binary's
 measured it013 of 636.334 s. **Pre-registered before the run: below 424 s (1.5x) confirms
 oversubscription; above 1.1x refutes it, and a refutation is a result.** Queued behind the same
-benchlock hold as `ref2` at the end of this pass. **It cannot change any headline** — the bridge's
+benchlock hold as `ref2` at the end of this pass. **It cannot change any headline** - the bridge's
 wall is not the port's performance claim, §2.
 
 ---
@@ -372,14 +372,14 @@ a Galaxy is the right shape of machine, and no kernel work changes that.
 it was destroyed. **Total spend $3.33 of the $40 cap; final settled balance $46.0292 and
 `vastai show instances` returns 0 instances.** The balance read $46.5885 immediately after the
 destroy call and settled to $46.0292 a few minutes later, so the number quoted is the settled one:
-a balance read the instant an instance dies is not the bill. The `vastai` CLI is not packaged on pc or bh-host — it
+a balance read the instant an instance dies is not the bill. The `vastai` CLI is not packaged on pc or bh-host - it
 installs into a venv with `pip install vastai`, which is what this pass did rather than reporting the
 missing binary as a blocker a second time.
 
 ### 7.1. The rented arms
 
 Stock RELION at **`e4a4aad06f079dda646bff870713ae97f3c829a6`**, the same commit bh-host runs, cloned from
-github and built on the rented box — not our patched tree, because a GPU reference a customer could
+github and built on the rented box - not our patched tree, because a GPU reference a customer could
 reproduce must not carry our bridge or our instrument. Same span (`--continue` from RELION's own
 `run_it012_optimiser.star` to convergence), same `-n 5 --j 6 --pool 6 --dont_combine_weights_via_disc
 --preread_images`. Box: 2x NVIDIA H200, Intel Xeon Platinum 8480+, cgroup quota 53.76 cores, so the
@@ -392,7 +392,7 @@ reproduce must not carry our bridge or our instrument. Same span (`--continue` f
 | **c** | **Xeon 8480+, 5x6, ALTCPU** | **527.12** | 11628.73 + 52.76 | 0 | **3.79378 Å** |
 | ref (bh-host) | EPYC 32-core, 5x6, ALTCPU | 922.19 | 20771.53 + 32.91 | 0 | **3.79378 Å** |
 | tt (bh-host) | the bridge | 3988.48 | 80855.73 + 3300.38 | 0 | **3.79378 Å** |
-| job019 | RELION's own 4 GPUs, Oct 2023 | 119 | — | — | **3.79378 Å** |
+| job019 | RELION's own 4 GPUs, Oct 2023 | 119 | - | - | **3.79378 Å** |
 
 **Six independent runs, three architectures, two CPU vendors, three RELION build configurations, and
 every one converges to `3.79378 Å`.** That is a stronger statement about RELION than about any of the
@@ -406,7 +406,7 @@ hardware, and it is the backdrop the rest of this section is read against.
   worth 1.75x, and it was inflating our own reported GPU gap.
 - **The GPU is now a known part.** A single H200 does this job in **129.89 s** against RELION's own
   four 2023-era GPUs at **119 s**. The two independent estimates agree that this job saturates at
-  roughly 100-130 s *regardless of how many GPUs or which generation* — which is the host bound
+  roughly 100-130 s *regardless of how many GPUs or which generation* - which is the host bound
   asserting itself, not a GPU result.
 
 **The GPU scaling slope is measured, not assumed: 1 -> 2 H200 is 1.321x, 66% of linear.** Carried one
@@ -419,32 +419,32 @@ GPU column was extrapolated from someone else's rounded prose.
 | | Tenstorrent Galaxy Blackhole | H200 |
 |---|---|---|
 | **list price** | **$110,000** per 6U node, 32 chips | **$320k-420k** for an 8-GPU DGX/HGX, ~$370k typical OEM |
-| source | Tenstorrent launch pricing, April 2026: [The Register, 2026-04-28](https://www.theregister.com/2026/04/28/tenstorrent_galaxy_blackhole_ai_servers_ga/); [Dealroom](https://app.dealroom.co/news/feed/tenstorrent-launches-110k-galaxy-blackhole-ai-server-with-32-accelerators-and-23-petaflops) | Mercatus OEM survey; ITCT quote. The same Register piece prices an eight-way DGX at "three to five times" the Galaxy, i.e. $330k-550k — one author comparing the two boxes is a better source for the *ratio* than two independent absolutes |
-| rental, measured this pass | — | **$7.87/hr for 2x H200** (vast.ai, verified offer, actually billed) |
+| source | Tenstorrent launch pricing, April 2026: [The Register, 2026-04-28](https://www.theregister.com/2026/04/28/tenstorrent_galaxy_blackhole_ai_servers_ga/); [Dealroom](https://app.dealroom.co/news/feed/tenstorrent-launches-110k-galaxy-blackhole-ai-server-with-32-accelerators-and-23-petaflops) | Mercatus OEM survey; ITCT quote. The same Register piece prices an eight-way DGX at "three to five times" the Galaxy, i.e. $330k-550k - one author comparing the two boxes is a better source for the *ratio* than two independent absolutes |
+| rental, measured this pass | - | **$7.87/hr for 2x H200** (vast.ai, verified offer, actually billed) |
 | **accelerator power on THIS job** | **135 W p50 measured sustained** per chip | **132.0 W measured mean at 72% util**, sampled every 5 s over the g1 arm |
-| idle draw, measured | — | 77-79 W per card |
-| datasheet TDP | — | 700 W |
+| idle draw, measured | - | 77-79 W per card |
+| datasheet TDP | - | 700 W |
 
 **The single most important correction in this section: an H200 running this refinement draws 132 W,
 19% of its 700 W datasheet TDP.** The previous pass's per-watt row used 700 W x 8 and made a DGX look
 far worse than it is. **A datasheet TDP is a roof, and this program's standing rule is that a roof
-must be measured on the silicon it is quoted for** — that rule was applied to Tenstorrent's numbers
+must be measured on the silicon it is quoted for** - that rule was applied to Tenstorrent's numbers
 throughout this lineage and not, until now, to NVIDIA's. The reason the H200 idles at 19% of TDP is
 the same reason everything else in this document is what it is: the job cannot fill it.
 
 ### 7.3. The comparison, host-corrected onto one CPU class, stated plainly
 
 Our device rows were composed against bh-host's host. Putting them on the Xeon-class host the H200 arms
-actually ran on — dividing every host term by the measured 1.749x — is the only way to compare walls
+actually ran on - dividing every host term by the measured 1.749x - is the only way to compare walls
 rather than compare hosts:
 
 | what runs the refinement | wall, s | vs 1x H200 (129.89 s) | vs 2x H200 (98.34 s) | energy at the accelerator |
 |---|---|---|---|---|
 | **1x H200** | **129.89** MEASURED | 1.00x | 0.76x | **0.0048 kWh** MEASURED |
 | **2x H200** | **98.34** MEASURED | 1.32x | 1.00x | **0.0070 kWh** MEASURED |
-| 4x H200 | ~74.5 EXTRAPOLATED from the measured slope | 1.74x | 1.32x | — |
-| 8x H200 (a DGX) | ~56.4 EXTRAPOLATED | 2.30x | 1.74x | — |
-| 1x p150, coarse only — *the kernel already hooked* | 184.5 EXTRAPOLATED | **0.70x** | 0.53x | 0.0069 kWh |
+| 4x H200 | ~74.5 EXTRAPOLATED from the measured slope | 1.74x | 1.32x | - |
+| 8x H200 (a DGX) | ~56.4 EXTRAPOLATED | 2.30x | 1.74x | - |
+| 1x p150, coarse only - *the kernel already hooked* | 184.5 EXTRAPOLATED | **0.70x** | 0.53x | 0.0069 kWh |
 | Galaxy 32 chips, coarse only | 141.5 EXTRAPOLATED | **0.92x** | 0.70x | **0.1698 kWh** |
 | Galaxy, three E-step kernels | 60.6 EXTRAPOLATED | **2.14x** | **1.62x** | 0.0727 kWh |
 | Galaxy, at the pipeline floor | 29.2 EXTRAPOLATED | 4.46x | 3.37x | 0.0349 kWh |
@@ -455,7 +455,7 @@ shape of it, and the first row is the one that is true today.
 
 **On energy the Galaxy loses badly and the mechanism is idle silicon.** One H200 finishes this job on
 0.0048 kWh. One p150 needs 0.0069 kWh, in the same class. **A 32-chip Galaxy needs 0.0727-0.1698 kWh,
-15-36x the H200**, because it holds 4.32 kW for a job whose fanout is 38.7% of linear — 31 of its 32
+15-36x the H200**, because it holds 4.32 kW for a job whose fanout is 38.7% of linear - 31 of its 32
 chips are mostly waiting. Per-watt on this job is not close, and no kernel fixes it; only a bigger job
 does.
 
@@ -486,7 +486,7 @@ number that says more about the dataset than the hardware, which is the same cla
 - Every device-accelerated refinement wall in §5 and §6. The device term is measured; composing it
   with the measured host terms into a wall is arithmetic on separate measurements, and no such row is
   quoted as achieved.
-- The fine pass and `storeWeightedSums` reaching the coarse pass's device efficiency (§5) —
+- The fine pass and `storeWeightedSums` reaching the coarse pass's device efficiency (§5)  - 
   optimistic for the scatter.
 - Every Galaxy and p150 row in §7.3, including its host correction onto the Xeon class. The device
   term is measured, the host terms are measured, composing them into a wall is arithmetic.
@@ -520,7 +520,7 @@ claim than any accelerator vendor in this field publishes**, it is checkable by 
 tutorial data, and it is the thing a pharma or academic user is actually afraid of.
 
 **What is not worth shipping yet is a speed claim, and E6 sharpened rather than softened that.** After
-the single largest optimization this pipeline has — the coarse pass at its measured device floor — the
+the single largest optimization this pipeline has - the coarse pass at its measured device floor - the
 refinement is **84% host-bound**, and 32x more silicon buys 18%. The rented arms show the same wall
 from the other side: **a single H200 gets 4.06x over its own box's CPU and a second H200 only takes
 that to 5.36x, 66% of linear**, and an H200 running this job draws 132 W of a 700 W TDP. Every
@@ -533,7 +533,7 @@ accelerator pointed at this dataset, ours and NVIDIA's, is mostly waiting on REL
   1.62x, but those kernels do not exist.
 - **On energy we lose badly, 15-36x**, and it is not close. One H200 finishes on 0.0048 kWh; a Galaxy
   needs 0.0727-0.1698 kWh because it holds 4.32 kW at 38.7%-of-linear fanout. No kernel fixes that.
-- **On price we lead 3.4x**, $110,000 against ~$370k, and that is the only column we win — but it
+- **On price we lead 3.4x**, $110,000 against ~$370k, and that is the only column we win - but it
   cannot be converted into a per-dollar claim on a job that fills neither box.
 
 **That is a loss on this dataset, stated with its mechanism.** It is not a kernel deficiency and it is
@@ -562,12 +562,12 @@ route is dead if one core cannot reach that within 2x.**
 | arm | ns/read | corner-gathers/s/core | chip | vs the bar | coarse E-step, 1 p150 |
 |---|---|---|---|---|---|
 | 32 × 8 B, one corner per read | 36.70 | 27.3 M | 3.54 G/s | 0.414x | 36.27 s |
-| **32 × 16 B, a corner pair — THE HONEST ARM** | **36.85** | **54.3 M** | **7.06 G/s** | **0.824x** | **18.21 s** |
+| **32 × 16 B, a corner pair - THE HONEST ARM** | **36.85** | **54.3 M** | **7.06 G/s** | **0.824x** | **18.21 s** |
 | 32 × 32 B, two pairs | 36.90 | 108.4 M | 14.09 G/s | 1.645x | 9.12 s |
 | 32 × 64 B, four pairs | 36.74 | 217.8 M | 28.31 G/s | 3.305x | 4.54 s |
 
 **16 B is the honest arm and it is not the fastest row.** A trilinear cube's 8 corners are adjacent in
-x only — `(x,y,z)` and `(x+1,y,z)` share a 16 B line, but the y and z neighbours are `mdlX` and
+x only - `(x,y,z)` and `(x+1,y,z)` share a 16 B line, but the y and z neighbours are `mdlX` and
 `mdlX*mdlY` voxels away. The 32 B and 64 B rows are what a *relaid-out* model would get.
 
 **E4b: the second dataflow RISC is free, and that is what clears the bar.** The same loop in the writer
@@ -577,7 +577,7 @@ falls to **9.37 s**. **The route is ALIVE and `relion-acc-backend` §4.6's dismi
 measurement rather than by argument.**
 
 **The mechanism, named: per-transaction issue cost on the dataflow RISC, not bytes.** Flat at
-36.7-36.9 ns from 8 B to 64 B — an eightfold change in bytes moves it 0.5%. A read-count sweep at fixed
+36.7-36.9 ns from 8 B to 64 B - an eightfold change in bytes moves it 0.5%. A read-count sweep at fixed
 16 B fits a marginal **34.83 ns per read** on a 64.15 ns loop intercept, so the per-read number is the
 read and not the loop around it. 34.83 ns at 1.35 GHz is **~47 cycles to issue one NoC read**.
 Independently consistent with `s1e_bytes.json`'s 42.4 ns per 64 B read at a fixed page.
@@ -604,7 +604,7 @@ at all.** The same harness with integer address units added to the reader's per-
 | vs zero | 1.000 | **1.126x** | 1.219 | 1.742 | 2.321 | 3.489 |
 
 **One unit costs 4.76 ns per read, 6.4 cycles at 1.35 GHz.** The load-bearing number is the 4.76 ns,
-not an instructions-per-cycle figure — what it establishes is that read issue and address arithmetic
+not an instructions-per-cycle figure - what it establishes is that read issue and address arithmetic
 **add rather than overlap** on that RISC. **The math unit's 14.6x of headroom says nothing about the
 reader, and it would be easy to read E4c as if it did.**
 
@@ -613,7 +613,7 @@ reader, and it would be easy to read E4c as if it did.**
 `maxR2_padded` is per pixel, i.e. per four gathers, and the Friedel conjugate flip belongs in the blend
 rather than the reader. **A reader that recomputes the address from the Euler matrix per gather would
 pay several-fold, and this table is the reason to say so before anyone writes one.** Still not
-measured: the shift stack, and the packing — a 16 B read lands its two corners *adjacent*, so the
+measured: the shift stack, and the packing - a 16 B read lands its two corners *adjacent*, so the
 blend's tile layout needs a strided weight tile or a pair reduction.
 
 ---
