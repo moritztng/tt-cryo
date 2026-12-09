@@ -43,32 +43,45 @@ from tt_cryo.primitives.device import aiclk, guard_concat, open_device, pin
 _DEVICE_MULTI_CQ: dict[int, bool] = {}
 
 
+def default_num_command_queues() -> int:
+    """Return configured command queue count (TT_CRYO_NUM_CQS, default 2; 1 forces 1-CQ fallback)."""
+    raw = os.environ.get("TT_CRYO_NUM_CQS", "2").strip()
+    try:
+        val = int(raw)
+        return 1 if val <= 1 else 2
+    except ValueError:
+        return 2
+
+
 def open_device_2cq(
     chip: int = 0,
     *,
     l1_small_size: int = 65536,
     trace_region_size: int = 128_000_000,
-    num_command_queues: int = 2,
+    num_command_queues: int | None = None,
 ) -> Any:
-    """Open a single Blackhole chip configured for Blush (2-CQ by default)."""
+    """Open a single Blackhole chip configured for Blush (2-CQ by default; honors TT_CRYO_NUM_CQS=1)."""
     pin(chip)
     import ttnn
 
     guard_concat(ttnn)
+    ncq = default_num_command_queues() if num_command_queues is None else int(num_command_queues)
     kw: dict[str, Any] = {}
     if l1_small_size > 0:
         kw["l1_small_size"] = int(l1_small_size)
     if trace_region_size > 0:
         kw["trace_region_size"] = int(trace_region_size)
-    if num_command_queues > 0:
-        kw["num_command_queues"] = int(num_command_queues)
+    if ncq > 0:
+        kw["num_command_queues"] = ncq
     dev = ttnn.open_device(device_id=0, **kw)
-    _DEVICE_MULTI_CQ[id(dev)] = int(num_command_queues) >= 2
+    _DEVICE_MULTI_CQ[id(dev)] = ncq >= 2
     return dev
 
 
 def has_multi_cq(device: Any) -> bool:
-    """Return True if `device` was opened with >= 2 hardware command queues."""
+    """Return True if `device` has >= 2 hardware command queues and TT_CRYO_NUM_CQS != 1."""
+    if default_num_command_queues() < 2:
+        return False
     key = id(device)
     cached = _DEVICE_MULTI_CQ.get(key)
     if cached is not None:
@@ -4171,12 +4184,26 @@ def slice_volume_from_pad(
     return tensor[z0 : z0 + dz, y0 : y0 + dy, x0 : x0 + dx]
 
 
+try:
+    from scipy import fft as _sp_fft
+except ImportError:
+    _sp_fft = None
+
+_FFT_WORKERS = min(8, max(1, os.cpu_count() or 1))
+
+
 def fft3(grid: np.ndarray) -> np.ndarray:
-    return np.fft.rfftn(np.fft.fftshift(grid)).astype(np.complex64)
+    arr = np.asarray(grid, dtype=np.float32)
+    if _sp_fft is not None:
+        return _sp_fft.rfftn(np.fft.fftshift(arr), workers=_FFT_WORKERS).astype(np.complex64, copy=False)
+    return np.fft.rfftn(np.fft.fftshift(arr)).astype(np.complex64)
 
 
 def ifft3(grid_ft: np.ndarray) -> np.ndarray:
-    return np.fft.ifftshift(np.fft.irfftn(grid_ft)).astype(np.float32)
+    arr = np.asarray(grid_ft, dtype=np.complex64)
+    if _sp_fft is not None:
+        return np.fft.ifftshift(_sp_fft.irfftn(arr, workers=_FFT_WORKERS)).astype(np.float32, copy=False)
+    return np.fft.ifftshift(np.fft.irfftn(arr)).astype(np.float32)
 
 
 def get_fourier_shells(shape: tuple[int, int, int]) -> np.ndarray:
@@ -4361,7 +4388,7 @@ class BlushDenoiser:
             self._model: Any = torch_model.to(self.torch_device)
         else:
             if self.device is None:
-                self.device = open_device_2cq(self.chip, l1_small_size=65536, trace_region_size=128_000_000, num_command_queues=2)
+                self.device = open_device_2cq(self.chip, l1_small_size=65536, trace_region_size=128_000_000)
                 self._owns_device = True
             self._model = BlushUNetTTNN(
                 state_dict=torch_model.state_dict(),
@@ -4688,10 +4715,11 @@ class BlushDenoiser:
                 if use_2cq_pipe:
                     ttnn_m = self._model.ttnn
                     dev_m = self._model.device
-                    # Proven Wave-21 2-CQ ping-pong: CQ1 = H2D, CQ0 = wait(H2D) + EXEC + non-blocking D2H
+                    # Full 2-CQ ping-pong: CQ0 runs pure back-to-back EXEC; CQ1 runs H2D(cur) then wait(exec_prev)+D2H(prev)
                     slot_ev_d2h: list[Any] = [None, None]
                     slot_meta: list[Any] = [None, None]
                     slot_kept_xh: list[Any] = [None, None]
+                    pending_prev_exec: Any = None
 
                     def _drain_slot(s_idx: int) -> None:
                         ev = slot_ev_d2h[s_idx]
@@ -4703,26 +4731,46 @@ class BlushDenoiser:
                             slot_kept_xh[s_idx] = None
                             _accumulate_raw(p_chunk, ttnn_m.to_torch(p_htt), p_gs, p_mean, p_std, p_isc)
 
+                    def _flush_all() -> None:
+                        nonlocal pending_prev_exec
+                        if pending_prev_exec is not None:
+                            ps, p_ev_exec, p_out_dev, p_h_tt = pending_prev_exec
+                            pending_prev_exec = None
+                            ttnn_m.wait_for_event(1, p_ev_exec)
+                            ttnn_m.copy_device_to_host_tensor(p_out_dev, p_h_tt, blocking=False, cq_id=1)
+                            slot_ev_d2h[ps] = ttnn_m.record_event(dev_m, 1)
+                        _drain_slot(0)
+                        _drain_slot(1)
+
                     t_m0 = time.perf_counter()
                     for idx_b, chunk in enumerate(batches):
                         s = idx_b & 1
                         inp_b, gs_b, mean_b, std_b, is_c, eff_b = next_prep
                         if eff_b not in self._model._traces_2cq:
+                            _flush_all()
                             self._model._ensure_trace_2cq(inp_b, b=eff_b)
                         tids, in_devs, out_devs = self._model._traces_2cq[eff_b]
                         _, h_tt = self._model._out_hosts_2cq[eff_b][s]
 
-                        # Enqueue H2D on CQ1 (overlaps with previous EXEC/D2H on CQ0)
+                        # 1. Enqueue H2D(cur) on CQ1 (overlaps with previous EXEC on CQ0)
                         slot_kept_xh[s] = inp_b
                         ttnn_m.copy_host_to_device_tensor(inp_b, in_devs[s], cq_id=1)
                         ev_h2d = ttnn_m.record_event(dev_m, 1)
 
-                        # Enqueue EXEC + async D2H on CQ0
+                        # 2. Enqueue EXEC(cur) on CQ0 immediately after H2D(cur)
                         ttnn_m.wait_for_event(0, ev_h2d)
                         ttnn_m.execute_trace(dev_m, tids[s], cq_id=0, blocking=False)
-                        ttnn_m.copy_device_to_host_tensor(out_devs[s], h_tt, blocking=False, cq_id=0)
-                        slot_ev_d2h[s] = ttnn_m.record_event(dev_m, 0)
+                        ev_exec = ttnn_m.record_event(dev_m, 0)
+
+                        # 3. Enqueue D2H(prev) on CQ1 (runs in parallel with EXEC(cur) on CQ0)
+                        if pending_prev_exec is not None:
+                            ps, p_ev_exec, p_out_dev, p_h_tt = pending_prev_exec
+                            ttnn_m.wait_for_event(1, p_ev_exec)
+                            ttnn_m.copy_device_to_host_tensor(p_out_dev, p_h_tt, blocking=False, cq_id=1)
+                            slot_ev_d2h[ps] = ttnn_m.record_event(dev_m, 1)
+
                         slot_meta[s] = (chunk, h_tt, gs_b, mean_b, std_b, is_c)
+                        pending_prev_exec = (s, ev_exec, out_devs[s], h_tt)
 
                         if sample_aiclk and (idx_b % 4 == 0 or idx_b == len(batches) - 1):
                             try:
@@ -4730,12 +4778,18 @@ class BlushDenoiser:
                             except OSError:
                                 pass
 
-                        # Drain other slot (already finished or finishing) and prep next batch into it
+                        # Drain other slot (already finished during EXEC(cur)) and prep next batch into it
                         if idx_b + 1 < len(batches):
                             ns = (idx_b + 1) & 1
                             _drain_slot(ns)
                             next_prep = _prep_batch(batches[idx_b + 1], ns)
 
+                    # Enqueue D2H for the final batch on CQ1, then drain both slots
+                    if pending_prev_exec is not None:
+                        ps, p_ev_exec, p_out_dev, p_h_tt = pending_prev_exec
+                        ttnn_m.wait_for_event(1, p_ev_exec)
+                        ttnn_m.copy_device_to_host_tensor(p_out_dev, p_h_tt, blocking=False, cq_id=1)
+                        slot_ev_d2h[ps] = ttnn_m.record_event(dev_m, 1)
                     last_s = (len(batches) - 1) & 1
                     _drain_slot(1 - last_s)
                     _drain_slot(last_s)
@@ -4894,9 +4948,8 @@ class BlushDenoiser:
             reg_grid = np.zeros_like(kernel, dtype=np.float32)
 
         scale = (kernel.shape[0] / padding) ** 2
-        recons_unweight = (real.astype(np.float32) + 1j * imag.astype(np.float32)) * spec_mask * scale
-        recons_df_unfil = (recons_unweight / (kernel + weight_margin + 1e-30)).astype(np.complex64)
-        recons_df = (recons_unweight / (kernel + reg_grid + 1e-30)).astype(np.complex64)
+        scale_f32 = np.float32(scale)
+        recons_unweight = (real.astype(np.float32, copy=False) + np.complex64(1j) * imag.astype(np.float32, copy=False)) * (spec_mask * scale_f32)
 
         def _pad_ifft(grid_ft: np.ndarray) -> np.ndarray:
             g = ifft3(grid_ft)
@@ -4909,23 +4962,37 @@ class BlushDenoiser:
                 g = g[lo:hi, lo:hi, lo:hi]
             return _gridding_correct(g, padding, orig_size)
 
-        recons_unfil = _pad_ifft(recons_df_unfil)
-        recons = _pad_ifft(recons_df)
-
         doing_half = ("half1" in star_path.name) or ("half2" in star_path.name)
         has_fsc = bool(np.any(fsc_spec != 0))
         mode = "refine" if doing_half else ("refine_final" if has_fsc else "classification")
+
+        _recons_cache: list[np.ndarray | None] = [None]
+
+        def _get_recons() -> np.ndarray:
+            if _recons_cache[0] is None:
+                recons_df = (recons_unweight / (kernel + reg_grid + np.float32(1e-30))).astype(np.complex64, copy=False)
+                _recons_cache[0] = _pad_ifft(recons_df)
+            return _recons_cache[0]
 
         def _radial(vs: float, sz: int) -> np.ndarray:
             ew = 20.0 * vs
             rad = min(particle_diameter * vs + ew / 2.0, (sz - ew) / 2.0)
             return get_radial_mask(sz, rad, edge_width=ew).numpy()
 
-        src_vol = recons_unfil if mode in ("refine", "refine_final") else recons
-        src_ft = fft3(src_vol)
-        src_ft_nv, _ = normalize_voxel_size_fourier(src_ft, pixel_size, self.voxel_size)
-        src_ft_nv *= (src_ft_nv.shape[0] / src_ft.shape[0]) ** 3
-        denoise_in = ifft3(src_ft_nv)
+        if mode in ("refine", "refine_final"):
+            recons_df_unfil = (recons_unweight / (kernel + weight_margin + np.float32(1e-30))).astype(np.complex64, copy=False)
+            src_vol = _pad_ifft(recons_df_unfil)
+        else:
+            src_vol = _get_recons()
+
+        target_nv_sz, _ = rescaled_boxsize_from_voxelsize(src_vol.shape[0], pixel_size, self.voxel_size)
+        if target_nv_sz == src_vol.shape[0]:
+            denoise_in = src_vol
+        else:
+            src_ft = fft3(src_vol)
+            src_ft_nv = rescale_fourier(src_ft, target_nv_sz)
+            src_ft_nv *= np.float32((src_ft_nv.shape[0] / src_ft.shape[0]) ** 3)
+            denoise_in = ifft3(src_ft_nv)
 
         rad_nv = _radial(self.voxel_size, denoise_in.shape[0])
         denoised_nv, _, stats = self.denoise_volume(
@@ -4936,16 +5003,19 @@ class BlushDenoiser:
         )
         denoised_nv = denoised_nv * rad_nv
         denoised_ft_nv = fft3(denoised_nv)
-        denoised_ft = rescale_fourier(denoised_ft_nv, orig_size)
-        denoised_ft *= (denoised_ft.shape[0] / denoised_ft_nv.shape[0]) ** 3
+        if orig_size == denoised_ft_nv.shape[0]:
+            denoised_ft = denoised_ft_nv
+        else:
+            denoised_ft = rescale_fourier(denoised_ft_nv, orig_size)
+            denoised_ft *= np.float32((denoised_ft.shape[0] / denoised_ft_nv.shape[0]) ** 3)
 
-        rad_orig = _radial(pixel_size, orig_size)
         if mode in ("refine", "refine_final") and has_fsc:
             below = np.where(fsc_spec < (1.0 / 7.0))[0]
             max_idx = (int(below[0]) - 2) if len(below) > 0 else (len(fsc_spec) - 2)
             if max_idx > denoised_ft_nv.shape[-1] - 3:
+                rad_orig = rad_nv if (orig_size == denoise_in.shape[0] and abs(pixel_size - self.voxel_size) < 1e-6) else _radial(pixel_size, orig_size)
                 cg = _get_crossover_grid(denoised_ft_nv.shape[-1] - 3, orig_size, filter_edge_width=3)
-                out_ft = denoised_ft * cg + fft3(recons * rad_orig) * (1.0 - cg)
+                out_ft = denoised_ft * cg + fft3(_get_recons() * rad_orig) * (1.0 - cg)
             elif skip_spectral_trailing:
                 out_ft = denoised_ft
             else:
@@ -4953,11 +5023,11 @@ class BlushDenoiser:
                 out_ft = denoised_ft * cg
         else:
             cg = _get_crossover_grid(denoised_ft_nv.shape[-1] - 2, orig_size, filter_edge_width=3)
-            out_ft = denoised_ft * cg + fft3(recons) * (1.0 - cg)
+            out_ft = denoised_ft * cg + fft3(_get_recons()) * (1.0 - cg)
 
         out = ifft3(out_ft)
         if mode == "refine_final":
-            write_mrc(output_path, recons, voxel_size=pixel_size)
+            write_mrc(output_path, _get_recons(), voxel_size=pixel_size)
             denoised_path = output_path.with_name(output_path.stem + "_denoised.mrc")
             write_mrc(denoised_path, out, voxel_size=pixel_size)
         else:
