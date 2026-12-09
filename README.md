@@ -16,8 +16,8 @@ RELION STAR-native CLI.
 Open-source cryo-EM software and public benchmarks developed in collaboration with researchers at
 NIH/NCI.
 
-- **Server-to-server (1x Blackhole Galaxy, 32 chips, $110k vs 1x NVIDIA DGX, 8 GPUs):** full 80S ribosome 3D refinement in **22m 18s** vs **46m 23s** on 1x DGX A100 ($175k) (EMPIAR-10028, 105k particles, 3.24 Å masked: **2.08x faster raw**, **3.31x per dollar**); on data-parallel stages (MotionCor3, Blush, Topaz-Denoise, ClassRanker), **5.7x to 8.8x server throughput** and **19.3x to 30.1x per dollar** vs 1x DGX H100 ($375k) scaled from verified 1-chip rates.
-- **Workstation / single-chip (1x Blackhole in a $15k QuietBox 2, $3,750/chip vs 1x NVIDIA PCIe GPU):** beats `1x H100 SXM5` raw on MotionCor3 (`1.74x-2.19x` MRC and `1.48x-2.43x` real `.eer`), all 6 RELION `Class2D`/`Class3D`/`InitialModel`/`Refine3D` jobs (`1.13x-1.76x`), all 4 Blush sizes & hook (`1.32x-2.21x`), Topaz-Denoise (`1.42x`), and ClassRanker `B=64`/`B=256` (`1.77x`/`1.37x`), delivering **2.50x to 14.71x per dollar vs 1x H100 PCIe ($25k)** and **1.38x to 3.89x faster raw vs 1x A100 SXM4**.
+- **Server-to-server (1x Blackhole Galaxy, 32 chips, $110k vs 1x NVIDIA DGX, 8 GPUs):** full 80S ribosome 3D refinement in **22m 18s** vs **46m 23s** on 1x DGX A100 ($175k) (EMPIAR-10028, 105k particles, 3.24 Å masked: **2.08x faster raw**, **3.31x per dollar**); on data-parallel stages (MotionCor3, Blush, Topaz-Denoise, ClassRanker), **5.7x to 10.2x server throughput** and **19.3x to 34.9x per dollar** vs 1x DGX H100 ($375k) scaled from verified 1-chip rates.
+- **Workstation / single-chip (1x Blackhole in a $15k QuietBox 2, $3,750/chip vs 1x NVIDIA PCIe GPU):** beats `1x H100 SXM5` raw on MotionCor3 (`2.19x-2.56x` MRC and `2.09x-2.77x` real `.eer`), all 6 RELION `Class2D`/`Class3D`/`InitialModel`/`Refine3D` jobs (`1.13x-1.76x`), all 4 Blush sizes & hook (`1.32x-2.21x`), Topaz-Denoise (`1.42x`), and ClassRanker `B=64`/`B=256` (`1.77x`/`1.37x`), delivering **2.50x to 17.07x per dollar vs 1x H100 PCIe ($25k)** and **1.38x to 3.89x faster raw vs 1x A100 SXM4**.
 - **Commercial-safe defaults** with standard RELION STAR, MRC2014, native Falcon 4 `.eer`, and TIFF support (no academic-only tools such as crYOLO or MotionCor2).
 
 ## Quick start
@@ -93,7 +93,7 @@ baselines, raw JSON (`benchmarks/h100/`, `benchmarks/a100/`), and reproduction s
 |---|---|---|---|---|
 | **EMPIAR-10028 `Refine3D`** (measured full system, 105k ptcls, box 360) | **22m 18s** (`1,338 s`) | 46m 23s (`2,782.7 s`, DGX A100 $175k) | **2.08x** raw, **3.31x/$** vs DGX A100 | 3.24 Å masked (within GPU seed band) |
 | **Blush 3D U-Net (`256^3`)** (data-parallel server throughput*) | **1,783 vol/min** (1.08 s/chip) | 202 vol/min (DGX H100 $375k) | **8.8x** server, **30.1x/$** vs DGX H100 | PCC 0.9996, FSC 0.9998, 0 NaNs |
-| **MotionCor3 `1x1` / `5x5`** (`40x4096^2`, data-parallel*) | **82.4k / 63.6k mov/hr** (1.40 / 1.81 s/chip) | 9.4k / 9.1k mov/hr (DGX H100 $375k) | **8.7x / 7.0x** server, **29.8x / 23.8x/$** | Shift RMS 0.0009 px, PCC 0.999998 |
+| **MotionCor3 `1x1` / `5x5`** (`40x4096^2`, data-parallel*) | **96.6k / 79.9k mov/hr** (1.19 / 1.44 s/chip) | 9.4k / 9.1k mov/hr (DGX H100 $375k) | **10.2x / 8.8x** server, **34.9x / 29.9x/$** | Shift RMS 0.0007 / 0.0014 px, PCC >= 0.99997 |
 | **RELION `ClassRanker v1.0`** (`B=64`, data-parallel*) | **7.56M cls/s** (236k/chip) | 1.07M cls/s (DGX H100 $375k) | **7.1x** server, **24.1x/$** vs DGX H100 | PCC 0.999947, 100% selection match |
 | **Topaz-Denoise `unet`** (`3838x3710`, data-parallel*) | **150.2 mic/s** (0.213 s/chip) | 26.5 mic/s (DGX H100 $375k) | **5.7x** server, **19.3x/$** vs DGX H100 | PCC 0.999975, PSNR 61.10 dB |
 | **Topaz `resnet8_u64` picking** (`s=4`, data-parallel*) | **14,950 mic/s** (467.2/chip) | 5,750 mic/s (DGX H100 $375k) | **2.6x** server, **8.9x/$** vs DGX H100 | PCC 0.99980, F1 0.988 |
@@ -104,7 +104,7 @@ baselines, raw JSON (`benchmarks/h100/`, `benchmarks/a100/`), and reproduction s
 
 | Workload | 1x Blackhole ($3,750/chip, QuietBox 2) | Best Fair 1x H100 SXM5 | Best Fair 1x A100 SXM4 | Raw vs SXM & Perf/$ vs PCIe ($25k / $10k) | Parity |
 |---|---|---|---|---|---|
-| **MotionCor3** (`40x4096^2`, `1x1` / `5x5`) | **1.40 s / 1.81 s** | 3.06 s / 3.16 s (CUDA) | n/a | **2.19x / 1.74x** raw (**14.6x / 11.6x/$** vs H100 PCIe) | Shift RMS **0.0009 / 0.0009 px**, PCC 0.999998 |
+| **MotionCor3** (`40x4096^2`, `1x1` / `5x5`) | **1.19 s / 1.44 s** | 3.06 s / 3.16 s (CUDA) | n/a | **2.56x / 2.19x** raw (**17.1x / 14.6x/$** vs H100 PCIe) | Shift RMS **0.0007 / 0.0014 px**, PCC >= 0.99997 |
 | **RELION `Class2D` EM** (`K=50`, 256 px, 1k ptcls) | **6.71 s** | 9.35 s | 18.84 s | **1.39x** raw (**9.3x/$**) vs H100; **2.81x** raw (**7.5x/$**) vs A100 | Agreement 1.0000, corr 1.0000 |
 | **RELION `Class2D` VDAM** (`K=50`, 256 px, 1k ptcls) | **14.70 s** | 21.10 s | 47.11 s | **1.44x** raw (**9.6x/$**) vs H100; **3.20x** raw (**8.5x/$**) vs A100 | Agreement 1.0000, corr 0.999999 |
 | **RELION `Class3D`** (`K=3`, 256 px, 40 Å / 15 Å) | **9.66 s / 13.55 s** | 11.57 s / 16.88 s | 22.87 s / 32.07 s | **1.20x / 1.25x** raw (**8.0x / 8.3x/$**) vs H100; **2.37x** raw vs A100 | Agreement 1.0000, Pearson 1.0000 |
