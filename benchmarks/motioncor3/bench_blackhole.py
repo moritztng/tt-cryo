@@ -19,7 +19,8 @@ from typing import Any
 
 import numpy as np
 
-from tt_cryo.primitives.device import aiclk, open_device
+from tt_cryo.primitives.device import aiclk
+from tt_cryo.preprocess.motioncorr import open_device_2cq as open_device
 from tt_cryo.primitives.fft2d_fp32 import FFT2DFP32, phase_correlation_shift
 from tt_cryo.preprocess.motioncorr import (
     MotionCor3Engine,

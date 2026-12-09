@@ -1,5 +1,5 @@
 // Polynomial 2D bilinear frame warp reader (bf16 ROW_MAJOR (H,W) -> 6 bf16 TILE CBs for FPU/SFPU blend).
-// Pure 32-bit fixed-point Q15.16 coordinates + 16-row L1 row cache + batched y0/y1 NOC read + unit-stride bulk load.
+// Pure 32-bit fixed-point Q15.16 coordinates + 16-row L1 row cache + row-hoisted fast path + unrolled 32-bit loads.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -14,26 +14,38 @@ static FORCE_INLINE void build_q10_bf16_lut(uint16_t* lut) {
     }
 }
 
-static FORCE_INLINE void load_pair_16(const uint16_t* src, uint32_t* dst0, uint32_t* dst1) {
+static FORCE_INLINE void load_pair_16(const uint16_t* __restrict__ src, uint32_t* __restrict__ dst0, uint32_t* __restrict__ dst1) {
     if ((reinterpret_cast<uintptr_t>(src) & 2u) == 0u) {
-        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
-        uint32_t cur = s32[0];
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t nxt = s32[k + 1u];
-            dst0[k] = cur;
-            dst1[k] = (cur >> 16) | (nxt << 16);
-            cur = nxt;
-        }
+        const uint32_t* __restrict__ s32 = reinterpret_cast<const uint32_t*>(src);
+        uint32_t c0 = s32[0], c1 = s32[1], c2 = s32[2], c3 = s32[3];
+        uint32_t c4 = s32[4], c5 = s32[5], c6 = s32[6], c7 = s32[7], c8 = s32[8];
+        dst0[0] = c0; dst1[0] = (c0 >> 16) | (c1 << 16);
+        dst0[1] = c1; dst1[1] = (c1 >> 16) | (c2 << 16);
+        dst0[2] = c2; dst1[2] = (c2 >> 16) | (c3 << 16);
+        dst0[3] = c3; dst1[3] = (c3 >> 16) | (c4 << 16);
+        dst0[4] = c4; dst1[4] = (c4 >> 16) | (c5 << 16);
+        dst0[5] = c5; dst1[5] = (c5 >> 16) | (c6 << 16);
+        dst0[6] = c6; dst1[6] = (c6 >> 16) | (c7 << 16);
+        dst0[7] = c7; dst1[7] = (c7 >> 16) | (c8 << 16);
     } else {
-        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src + 1u);
+        const uint32_t* __restrict__ s32 = reinterpret_cast<const uint32_t*>(src + 1u);
         uint32_t prev = (uint32_t)src[0];
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t cur = s32[k];
-            dst0[k] = prev | (cur << 16);
-            dst1[k] = cur;
-            prev = cur >> 16;
-        }
+        uint32_t c0 = s32[0], c1 = s32[1], c2 = s32[2], c3 = s32[3];
+        uint32_t c4 = s32[4], c5 = s32[5], c6 = s32[6], c7 = s32[7];
+        dst0[0] = prev | (c0 << 16);        dst1[0] = c0;
+        dst0[1] = (c0 >> 16) | (c1 << 16);  dst1[1] = c1;
+        dst0[2] = (c1 >> 16) | (c2 << 16);  dst1[2] = c2;
+        dst0[3] = (c2 >> 16) | (c3 << 16);  dst1[3] = c3;
+        dst0[4] = (c3 >> 16) | (c4 << 16);  dst1[4] = c4;
+        dst0[5] = (c4 >> 16) | (c5 << 16);  dst1[5] = c5;
+        dst0[6] = (c5 >> 16) | (c6 << 16);  dst1[6] = c6;
+        dst0[7] = (c6 >> 16) | (c7 << 16);  dst1[7] = c7;
     }
+}
+
+static FORCE_INLINE void fill_8(uint32_t* __restrict__ dst, uint32_t val) {
+    dst[0] = val; dst[1] = val; dst[2] = val; dst[3] = val;
+    dst[4] = val; dst[5] = val; dst[6] = val; dst[7] = val;
 }
 
 void kernel_main() {
@@ -127,6 +139,24 @@ void kernel_main() {
         const int32_t row_ay_q16 = b0_q16 + ((b2_q20 * v) >> 4) + ((b5_q30 * vv_s8) >> 6);
         const int32_t row_by_q20 = b1_q20 + ((b4_q30 * v) >> 10);
 
+        // Pre-check row-level constant y0 and linear slope bounds for ultra-fast inner loop
+        const int32_t u_l = -HALF_W;
+        const int32_t u_r = (int32_t)(W - 1u) - HALF_W;
+        const int32_t sy_l = ((int32_t)y << 16) - (row_ay_q16 + ((row_by_q20 * u_l) >> 4) + ((b3_q30 * ((u_l * u_l) >> 8)) >> 6));
+        const int32_t sy_m = ((int32_t)y << 16) - row_ay_q16;
+        const int32_t sy_r = ((int32_t)y << 16) - (row_ay_q16 + ((row_by_q20 * u_r) >> 4) + ((b3_q30 * ((u_r * u_r) >> 8)) >> 6));
+        const bool row_const_y0 = (sy_l >= 0 && sy_l <= MAX_Y_Q16 && sy_m >= 0 && sy_m <= MAX_Y_Q16 && sy_r >= 0 && sy_r <= MAX_Y_Q16 &&
+                                   ((sy_l >> 16) == (sy_m >> 16)) && ((sy_l >> 16) == (sy_r >> 16)));
+        const uint16_t* row_r0 = nullptr;
+        const uint16_t* row_r1 = nullptr;
+        if (row_const_y0) {
+            get_row_pair((uint32_t)(sy_l >> 16), row_r0, row_r1);
+        }
+
+        // Precompute constant step for 16-px segment when quadratic terms are tiny
+        const int32_t step_sx_mid = (1 << 16) - (row_bx_q20 >> 4);
+        const int32_t step_sy_mid = -(row_by_q20 >> 4);
+
         for (uint32_t tr = 0u; tr < WT1; ++tr) {
             for (uint32_t tc = 0u; tc < WT2; ++tc) {
                 cb_reserve_back(0, 1);
@@ -150,16 +180,16 @@ void kernel_main() {
                     const uint32_t c_base = (tc << 5) + (f_c << 4);
                     const uint32_t f_off32 = face << 7;
 
-                    for (uint32_t rf = 0u; rf < 16u; ++rf) {
-                        const uint32_t x_base = (r_base + rf) * W2 + c_base;
+                    uint32_t x_base = r_base * W2 + c_base;
+                    for (uint32_t rf = 0u; rf < 16u; ++rf, x_base += W2) {
                         const int32_t u0 = (int32_t)x_base - HALF_W;
                         const int32_t uu_s8 = (u0 * u0) >> 8;
                         const int32_t dx0_q16 = row_ax_q16 + ((row_bx_q20 * u0) >> 4) + ((a3_q30 * uu_s8) >> 6);
                         const int32_t dy0_q16 = row_ay_q16 + ((row_by_q20 * u0) >> 4) + ((b3_q30 * uu_s8) >> 6);
                         int32_t sx = ((int32_t)x_base << 16) - dx0_q16;
                         int32_t sy = ((int32_t)y << 16) - dy0_q16;
-                        const int32_t step_sx = (1 << 16) - ((row_bx_q20 + ((a3_q30 * (2 * u0 + 15)) >> 10)) >> 4);
-                        const int32_t step_sy = -((row_by_q20 + ((b3_q30 * (2 * u0 + 15)) >> 10)) >> 4);
+                        const int32_t step_sx = step_sx_mid - ((a3_q30 * (2 * u0 + 15)) >> 14);
+                        const int32_t step_sy = step_sy_mid - ((b3_q30 * (2 * u0 + 15)) >> 14);
 
                         const uint32_t out_off32 = f_off32 + (rf << 3);
                         uint32_t* const p00 = t00 + out_off32;
@@ -171,24 +201,17 @@ void kernel_main() {
 
                         const int32_t sx_end = sx + 15 * step_sx;
                         const int32_t sy_end = sy + 15 * step_sy;
-                        const bool y_in = (sy >= 0 && sy <= MAX_Y_Q16 && sy_end >= 0 && sy_end <= MAX_Y_Q16);
                         const bool x_in = (sx >= 0 && sx < MAX_X_Q16 && sx_end >= 0 && sx_end < MAX_X_Q16);
 
-                        if (y_in && x_in && ((sy >> 16) == (sy_end >> 16))) {
-                            const uint32_t y0 = (uint32_t)(sy >> 16);
-                            const uint16_t* r0;
-                            const uint16_t* r1;
-                            get_row_pair(y0, r0, r1);
-
+                        if (row_const_y0 && x_in) {
                             const uint32_t x0_start = (uint32_t)(sx >> 16);
                             if (x0_start + 15u == (uint32_t)(sx_end >> 16)) {
-                                load_pair_16(r0 + x0_start, p00, p01);
-                                load_pair_16(r1 + x0_start, p10, p11);
+                                load_pair_16(row_r0 + x0_start, p00, p01);
+                                load_pair_16(row_r1 + x0_start, p10, p11);
 
                                 if (((sx >> 9) & 127u) == ((sx_end >> 9) & 127u)) {
                                     const uint32_t fxa0 = (uint32_t)lut[((sx + 8 * step_sx) >> 6) & 1023u];
-                                    const uint32_t fp = fxa0 | (fxa0 << 16);
-                                    for (uint32_t k = 0u; k < 8u; ++k) pfx[k] = fp;
+                                    fill_8(pfx, fxa0 | (fxa0 << 16));
                                 } else {
                                     int32_t tx = sx;
                                     for (uint32_t k = 0u; k < 8u; ++k) {
@@ -201,8 +224,63 @@ void kernel_main() {
                                 }
                                 if (((sy >> 9) & 127u) == ((sy_end >> 9) & 127u)) {
                                     const uint32_t fya0 = (uint32_t)lut[((sy + 8 * step_sy) >> 6) & 1023u];
-                                    const uint32_t fp = fya0 | (fya0 << 16);
-                                    for (uint32_t k = 0u; k < 8u; ++k) pfy[k] = fp;
+                                    fill_8(pfy, fya0 | (fya0 << 16));
+                                } else {
+                                    int32_t ty = sy;
+                                    for (uint32_t k = 0u; k < 8u; ++k) {
+                                        const uint32_t fa = lut[(ty >> 6) & 1023u];
+                                        ty += step_sy;
+                                        const uint32_t fb = lut[(ty >> 6) & 1023u];
+                                        ty += step_sy;
+                                        pfy[k] = fa | (fb << 16);
+                                    }
+                                }
+                            } else {
+                                for (uint32_t k = 0u; k < 8u; ++k) {
+                                    const uint32_t xa = (uint32_t)(sx >> 16);
+                                    const uint32_t fxa = lut[(sx >> 6) & 1023u];
+                                    const uint32_t fya = lut[(sy >> 6) & 1023u];
+                                    sx += step_sx;
+                                    sy += step_sy;
+                                    const uint32_t xb = (uint32_t)(sx >> 16);
+                                    const uint32_t fxb = lut[(sx >> 6) & 1023u];
+                                    const uint32_t fyb = lut[(sy >> 6) & 1023u];
+                                    sx += step_sx;
+                                    sy += step_sy;
+
+                                    p00[k] = (uint32_t)row_r0[xa] | ((uint32_t)row_r0[xb] << 16);
+                                    p01[k] = (uint32_t)row_r0[xa + 1u] | ((uint32_t)row_r0[xb + 1u] << 16);
+                                    p10[k] = (uint32_t)row_r1[xa] | ((uint32_t)row_r1[xb] << 16);
+                                    p11[k] = (uint32_t)row_r1[xa + 1u] | ((uint32_t)row_r1[xb + 1u] << 16);
+                                    pfx[k] = fxa | (fxb << 16);
+                                    pfy[k] = fya | (fyb << 16);
+                                }
+                            }
+                        } else if (x_in && sy >= 0 && sy <= MAX_Y_Q16 && sy_end >= 0 && sy_end <= MAX_Y_Q16 && ((sy >> 16) == (sy_end >> 16))) {
+                            const uint32_t y0 = (uint32_t)(sy >> 16);
+                            const uint16_t* r0;
+                            const uint16_t* r1;
+                            get_row_pair(y0, r0, r1);
+                            const uint32_t x0_start = (uint32_t)(sx >> 16);
+                            if (x0_start + 15u == (uint32_t)(sx_end >> 16)) {
+                                load_pair_16(r0 + x0_start, p00, p01);
+                                load_pair_16(r1 + x0_start, p10, p11);
+                                if (((sx >> 9) & 127u) == ((sx_end >> 9) & 127u)) {
+                                    const uint32_t fxa0 = (uint32_t)lut[((sx + 8 * step_sx) >> 6) & 1023u];
+                                    fill_8(pfx, fxa0 | (fxa0 << 16));
+                                } else {
+                                    int32_t tx = sx;
+                                    for (uint32_t k = 0u; k < 8u; ++k) {
+                                        const uint32_t fa = lut[(tx >> 6) & 1023u];
+                                        tx += step_sx;
+                                        const uint32_t fb = lut[(tx >> 6) & 1023u];
+                                        tx += step_sx;
+                                        pfx[k] = fa | (fb << 16);
+                                    }
+                                }
+                                if (((sy >> 9) & 127u) == ((sy_end >> 9) & 127u)) {
+                                    const uint32_t fya0 = (uint32_t)lut[((sy + 8 * step_sy) >> 6) & 1023u];
+                                    fill_8(pfy, fya0 | (fya0 << 16));
                                 } else {
                                     int32_t ty = sy;
                                     for (uint32_t k = 0u; k < 8u; ++k) {
