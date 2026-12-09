@@ -23,9 +23,10 @@ import torch
 import ttnn
 
 from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
-                       dense_window_cut_fast, slot_to_dst_flat, slot_to_dst_rm, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
+                       dense_window_cut_fast, nx_f64_fast, shift_operands_kchip_fast, slot_to_dst_flat, slot_to_dst_rm,
+                       unpack_fold_fast, unpack_shells_fast, window_cut_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
-from .d2_assemble import d2_assemble, shift_combine
+from .d2_assemble import d2_assemble, shift_combine, shift_turn_combine
 
 _DEVICE_MULTI_CQ: dict[int, bool] = {}
 _MALLOPT_DONE = False
@@ -110,7 +111,9 @@ MULTI2D_HIFI4 = int(os.environ.get("TT_RELION_MULTI2D_HIFI4", "1"))
 HIFI4_LAYOUT = os.environ.get("TT_RELION_HIFI4_LAYOUT", "1") not in ("", "0")
 RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
-OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)     # orientations per product. Each chunk is
+OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)
+OCH_HIFI4 = max(OBLK, int(os.environ.get("TT_RELION_OCH_HIFI4", "12288")) // OBLK * OBLK)
+SHIFT_FUSED = os.environ.get("TT_RELION_SHIFT_FUSED", "1") not in ("", "0")     # orientations per product. Each chunk is
                 # its own run of programs, so a small batch (one 512-row tile) may be cheaper on fewer, wider chunks
 RUP = 64        # uploaded rows come in whole steps of this: a fine pass has a new row count on every call, and
                 # each new shape costs seconds of program builds
@@ -308,7 +311,8 @@ class Resident:
         self._dst_plain = {}    # (P, NC) -> int32 flat index in [NC, 32, 96]
         self._lane_xy = {}      # key -> (lx_far, ly_far, lx, ly, pix_i32, dst_flat)
         self._bal_xy = {}       # key -> (bx_far, by_far, bx, by, pix_i32, dst_flat, NC)
-        self.model_key = self.ref_key = None
+        self.model_key = self.ref_key = self.pkey = None
+        self._cand_cap_hint = {}
         self._rmin_ovf = 0
         self._dense_ovf = {}
         self._rmap_cache = {}
@@ -429,6 +433,16 @@ class Resident:
         if cq == 1 and getattr(self, "multi_cq", False):
             return ttnn.from_torch(t, dtype=ttnn.float32, layout=layout, device=self.dev, queue_id=1)
         return ttnn.from_torch(t, dtype=ttnn.float32, layout=layout, device=self.dev)
+
+    def _put_tile_fast(self, x, cq=0):
+        """Upload a 32x32-aligned fp32 matrix as ROW_MAJOR and tilize on-chip for large inputs (>=256 KB)."""
+        if (self.dev is not None and x.ndim == 2 and x.size >= 65536
+                and x.shape[0] % 32 == 0 and x.shape[1] % 32 == 0 and cq == 0):
+            t_rm = self._put(x, ttnn.ROW_MAJOR_LAYOUT, cq=0)
+            t = ttnn.to_layout(t_rm, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(t_rm)
+            return t
+        return self._put(x) if cq == 0 else self._put(x, ttnn.TILE_LAYOUT, cq=cq)
 
     def _ti(self, e, m, cq=0):
         e = np.pad(np.asarray(e, np.int32), (0, m - len(e))).reshape(-1, 32)
@@ -656,12 +670,13 @@ class Resident:
             r[:, 4:6] = 0.0
         return r
 
-    def _project(self, eul, pad_och=False):
+    def _project(self, eul, pad_och=False, och=None):
         """Euler matrices [O, 9] -> per chunk the projections B [O, K] and B^2, fp32 on the chip."""
+        och = OCH if och is None else int(och)
         out = []
-        for o0 in range(0, len(eul), OCH):
-            e = eul[o0:o0 + OCH]
-            Op = OCH if (pad_och and len(eul) > OCH and len(e) >= OCH // 2) else (-(-len(e) // OBLK) * OBLK)
+        for o0 in range(0, len(eul), och):
+            e = eul[o0:o0 + och]
+            Op = och if (pad_och and len(eul) > och and len(e) >= och // 2) else (-(-len(e) // OBLK) * OBLK)
             rot = np.zeros((Op, 8), np.float32)
             rot[:len(e), :6] = self._rot6(e)
             rot[len(e):] = rot[0]               # pad with a real orientation, so the maxima are the set's own
@@ -813,7 +828,7 @@ class Resident:
             t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
                                     dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
             ts = self._sub("rd_thr_s", ts)
-            if cand_compact is _OZ_CAND_COMPACT and len(compact_chunks) > 1:
+            if cand_compact is _OZ_CAND_COMPACT and len(compact_chunks) >= 1:
                 wait_cb = (lambda t_s: self._sleep_sync(t_s, ("cand_scan", rows, bool(rmin_exact)),
                            len(compact_chunks))) if (COARSE_PIPE and not SUB and self.dev is not None) else None
                 results = cand_compact_many(compact_chunks, t_thr, rows, sub=self._sub, wait=wait_cb)
@@ -846,7 +861,7 @@ class Resident:
                                        dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
             ts = self._sub("rd_thr_s", ts)
             still = []
-            if cand_compact is _OZ_CAND_COMPACT and len(overflowed) > 1:
+            if cand_compact is _OZ_CAND_COMPACT and len(overflowed) >= 1:
                 results = cand_compact_many(overflowed, t_thr_ex, rows, sub=self._sub)
                 ts = time.time()
                 for D, o0, O, res in results:
@@ -1018,34 +1033,56 @@ class Resident:
         R = len(pn)
         cuts = list(range(0, R, 32)) + [R]
         list(_pool().map(rows, cuts[:-1], cuts[1:])) if OPT > 1 and len(cuts) > 2 else [rows(a, b) for a, b in zip(cuts[:-1], cuts[1:])]
-        nx = (w * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
+        nx = nx_f64_fast(xr, xi, w)
+        if nx is None:
+            nx = (w * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
         return A.reshape(n, self.K), self._kchip(w, w)[sel], nx[sel]
 
-    def _shift_operands(self, xr, xi, w, x, y, sel, need_m=True):
+    def _shift_operands(self, xr, xi, w, x, y, sel, need_m=True, nb=None, bal=None):
         """The particle side when the chip makes the rows, one row per norm row in sel: (U, V, M) float32 in the
         chip's K order with w S_t X = cos(th) U + sin(th) V, th = x tx + y ty, and M = |w X| on both parts, which
         bounds every row the chip will make of that particle; then A2 and nx as _operands. None when the pixel
         coordinates are not integers (the exact phase of _shift needs them)."""
         if not self._turns_ok(x, y):
             return None
+        n_out = len(sel) if nb is None else int(nb)
+        s_opt, s2_opt = (bal[0], bal[1]) if bal is not None else (None, None)
+        fast = shift_operands_kchip_fast(xr, xi, w, sel, self.NC, self.W, n_out, need_m=need_m, s=s_opt, s2=s2_opt)
+        if fast is not None:
+            return fast
         w64 = w.astype(np.float64)
         wr, wi = (w64 * xr).astype(np.float32), (w64 * xi).astype(np.float32)
         nx = (w64 * (xr.astype(np.float64) ** 2 + xi.astype(np.float64) ** 2)).sum(1)
         k = lambda a, b: self._kchip(a[sel], b[sel])  # noqa: E731
-        if need_m:
-            m = np.hypot(wr, wi)
-            km = k(m, m)
-        else:
-            km = None
-        return k(wr, wi), k(-wi, wr), km, k(w, w), nx[sel]
+        U, V, A2 = k(wr, wi), k(-wi, wr), k(w, w)
+        km = k(np.hypot(wr, wi), np.hypot(wr, wi)) if need_m else None
+        if s_opt is not None:
+            U = U * s_opt; V = V * s_opt
+        if s2_opt is not None:
+            A2 = A2 * s2_opt
+        if n_out > len(sel):
+            U = np.pad(U, ((0, n_out - len(sel)), (0, 0)))
+            V = np.pad(V, ((0, n_out - len(sel)), (0, 0)))
+            A2 = np.pad(A2, ((0, n_out - len(sel)), (0, 0)))
+        return U, V, km, A2, nx[sel]
 
     def _turns_ok(self, x, y):
         """True when the chip can make this pixel set's translated rows (integer coordinates); its x, y in the
         chip's K order and their bounds are then in self.phase."""
         if self.pkey not in self.phase:
             ok = bool((np.rint(x) == x).all() and (np.rint(y) == y).all())
-            self.phase[self.pkey] = (self._put(self._kchip(x[None], x[None])), self._put(self._kchip(y[None], y[None])),
-                                     float(np.abs(x).max()), float(np.abs(y).max())) if ok else None
+            if ok:
+                xk = self._kchip(x[None], x[None])
+                yk = self._kchip(y[None], y[None])
+                if self.dev is not None and SHIFT_FUSED:
+                    t_xb = self._put_tile_fast(np.broadcast_to(xk, (32, xk.shape[1])).copy())
+                    t_yb = self._put_tile_fast(np.broadcast_to(yk, (32, yk.shape[1])).copy())
+                else:
+                    t_xb = t_yb = None
+                self.phase[self.pkey] = (self._put(xk), self._put(yk),
+                                         float(np.abs(x).max()), float(np.abs(y).max()), t_xb, t_yb)
+            else:
+                self.phase[self.pkey] = None
         return self.phase[self.pkey] is not None
 
     def _shift(self, U, V, tx, ty, dr, nb, rows, hifi4_shift=False):
@@ -1056,7 +1093,34 @@ class Resident:
         a + da with a on a grid coarse enough that u = a x + b y is exact in fp32 (x, y are integers), u - round(u)
         is exact too, and th = 2 pi (u - round(u)) + (da x + db y) is rounded at |th| <= pi. Measured against
         float64 on [1024, 26880]: rms 9e-8 of the row (rounding the float64 row once: 3e-8), 17.5 ms."""
-        t_x, t_y = self.phase[self.pkey][:2]
+        ph = self.phase[self.pkey]
+        t_x, t_y, xm, ym = ph[0], ph[1], ph[2], ph[3]
+        t_xb, t_yb = (ph[4], ph[5]) if len(ph) >= 6 else (None, None)
+
+        if self.dev is not None and SHIFT_FUSED and t_xb is not None and t_yb is not None:
+            U_pad = U if len(U) == nb else np.pad(U, ((0, nb - len(U)), (0, 0)))
+            V_pad = V if len(V) == nb else np.pad(V, ((0, nb - len(V)), (0, 0)))
+            tU0 = self._put_tile_fast(U_pad)
+            tV0 = self._put_tile_fast(V_pad)
+            tp = 2.0 * np.pi
+            tx64, ty64 = tx.astype(np.float64), ty.astype(np.float64)
+            q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(tx64).max() * xm + np.abs(ty64).max() * ym) / tp + 1.0))))
+            a = np.rint(tx64 / tp * q) / q
+            b = np.rint(ty64 / tp * q) / q
+            da = (tx64 - tp * a).astype(np.float32)
+            db = (ty64 - tp * b).astype(np.float32)
+            RT = rows // 32
+            params = np.zeros((4, rows), np.float32)
+            params[0, dr] = a.astype(np.float32)
+            params[1, dr] = b.astype(np.float32)
+            params[2, dr] = da
+            params[3, dr] = db
+            params_rm = params.reshape(4, RT, 32).transpose(1, 0, 2).reshape(RT, 128)
+            t_par = self._put(params_rm, ttnn.ROW_MAJOR_LAYOUT)
+            kp_out = self.Kp if (not hifi4_shift and self.Kp >= self.K) else self.K
+            A = shift_turn_combine(t_xb, t_yb, tU0, tV0, t_par, rows, Kp=kp_out)
+            _free(tU0, tV0, t_par)
+            return A
 
         def lin(ca, cb):                        # ca x + cb y, [rows, K]
             cols = np.zeros((2, rows, 1), np.float32)
@@ -1067,8 +1131,10 @@ class Resident:
             _free(ta, tb, px, py)
             return r
         if self.dev is not None and rows <= 2048:
-            tU0 = self._put(np.pad(U, ((0, nb - len(U)), (0, 0))))
-            tV0 = self._put(np.pad(V, ((0, nb - len(V)), (0, 0))))
+            U_pad = U if len(U) == nb else np.pad(U, ((0, nb - len(U)), (0, 0)))
+            V_pad = V if len(V) == nb else np.pad(V, ((0, nb - len(V)), (0, 0)))
+            tU0 = self._put_tile_fast(U_pad)
+            tV0 = self._put_tile_fast(V_pad)
             tkey = (self.pkey, rows, np.ascontiguousarray(dr, np.int32).tobytes(),
                     np.ascontiguousarray(tx, np.float32).tobytes(), np.ascontiguousarray(ty, np.float32).tobytes())
             cached = self._turn_cache.get(tkey)
@@ -1085,7 +1151,9 @@ class Resident:
             A = shift_combine(c, s, tU0, tV0, Kp=kp_out)
             _free(tU0, tV0)
             return A
-        tU, tV = (_rep(self._put(np.pad(v, ((0, nb - len(v)), (0, 0)))), rows // nb) for v in (U, V))
+        U_pad = U if len(U) == nb else np.pad(U, ((0, nb - len(U)), (0, 0)))
+        V_pad = V if len(V) == nb else np.pad(V, ((0, nb - len(V)), (0, 0)))
+        tU, tV = (_rep(self._put_tile_fast(v), rows // nb) for v in (U_pad, V_pad))
         return self._turn_rows(tx, ty, lin, tU, tV)
 
     def _turn_rows(self, tx, ty, lin, tU, tV):
@@ -1099,7 +1167,7 @@ class Resident:
 
     def _turn(self, tx, ty, lin):
         """cos(th), sin(th) with th = x tx + y ty exact in turns (_shift); lin(ca, cb) = ca x + cb y."""
-        xm, ym = self.phase[self.pkey][2:]
+        xm, ym = self.phase[self.pkey][2:4]
         tp, tx, ty = 2 * np.pi, tx.astype(np.float64), ty.astype(np.float64)
         q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(tx).max() * xm + np.abs(ty).max() * ym) / tp + 1))))
         a, b = np.rint(tx / tp * q) / q, np.rint(ty / tp * q) / q
@@ -1162,7 +1230,7 @@ class Resident:
                     G_src[:len(ids), :, k] = G[ids][..., 32 * k:32 * k + 32].reshape(len(ids), NC, 1024)[..., _INV_FACE]
                 tG = ttnn.from_torch(torch.from_numpy(G_src.reshape(3 * n * NC, 1024)),
                                      dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-            xm, ym = self.phase[self.pkey][2:]
+            xm, ym = self.phase[self.pkey][2:4]
             tp = 2 * np.pi
             q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(cx).max() * xm + np.abs(cy).max() * ym) / tp + 1))))
             a = np.rint(cx / tp * q) / q
@@ -1261,12 +1329,12 @@ class Resident:
             _free(old, t_m)
         return A
 
-    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0, tight_rows=True):
+    def _d2_operands(self, xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=0, tight_rows=True, bal=None):
         """d2's host part: the row layout, then the particle side (U, V, M, A2 when the chip makes the rows, else
         A, A2) and the norms as float32 hi + lo halves."""
         dr, sel, nb, rows = self._layout(pn, len(xr), hifi4=hifi4, tight_rows=tight_rows)
         # the chip makes the rows itself where its two images per norm row are a small upload beside the rows
-        ops = self._shift_operands(xr, xi, w, x, y, sel, need_m=need_m) if SHIFT and 4 * nb <= rows else None
+        ops = self._shift_operands(xr, xi, w, x, y, sel, need_m=need_m, nb=nb, bal=bal) if SHIFT and 4 * nb <= rows else None
         A0 = None
         if ops is None:
             up = min(-(-(int(dr.max()) + 1) // RUP) * RUP, rows)
@@ -1274,7 +1342,7 @@ class Resident:
         else:
             *ops, A20, nx = ops
         nxh = (nx / 2).astype(np.float32)
-        return dr, sel, nb, rows, ops and ops + [A20], A0, A20, nxh, (nx / 2 - nxh).astype(np.float32)
+        return dr, sel, nb, rows, ops and ops + [A20, bal], A0, A20, nxh, (nx / 2 - nxh).astype(np.float32)
 
     @contextlib.contextmanager
     def _on(self, pkey):
@@ -1295,9 +1363,11 @@ class Resident:
         if pkey not in self.pixsets or (SHIFT and pkey not in self.phase) or self.pixsets[pkey][1] != len(x):
             return None
         hifi4 = COARSE_HIFI4 if has_prior else 0
-        need_m = not (hifi4 and ref_key is not None and self.ref_key == (ref_key, self.nc, self.nc2, hifi4))
+        held_ok = bool(hifi4 and ref_key is not None and self.ref_key == (ref_key, self.nc, self.nc2, hifi4) and self.bal is not None)
+        need_m = not held_ok
+        bal_hint = self.bal if (held_ok and hifi4 == 1) else None
         with self._on(pkey):
-            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4, tight_rows=True)
+            return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4, tight_rows=True, bal=bal_hint)
 
     def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None, tight_rows=True):
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
@@ -1316,12 +1386,20 @@ class Resident:
         t0 = time.time()
         n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
         hifi4 = self.ref_key[3] if (isinstance(self.ref_key, tuple) and len(self.ref_key) >= 4 and self.ref_key[0] == ref_key) else COARSE_HIFI4
-        need_m = not (hifi4 and ref_key is not None and self.ref_key == (ref_key, n, n2, hifi4))
-        dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4, tight_rows=tight_rows) if pre is None else pre
-        if ops is not None:
-            U0, V0, M0, A20 = ops
-        pad = lambda v: np.pad(v, (0, nb - len(v)))[:, None]    # noqa: E731
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
+        ref_bytes_pre = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
+        omax_pre = max(OBLK, self.free // 3 // ref_bytes_pre // OBLK * OBLK) if self.free else len(eul)
+        held_pre = bool(ref_key is not None and len(eul) <= omax_pre and self.ref_key == (ref_key, n, n2, hifi4) and self.bal is not None)
+        need_m = not (hifi4 and held_pre)
+        bal_hint = self.bal if (hifi4 == 1 and held_pre) else None
+        dr, sel, nb, rows, ops, A0, A20, nxh, nxl = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4, tight_rows=tight_rows, bal=bal_hint) if pre is None else pre
+        pre_bal = None
+        if ops is not None:
+            if len(ops) == 5:
+                U0, V0, M0, A20, pre_bal = ops
+            else:
+                U0, V0, M0, A20 = ops
+        pad = lambda v: np.pad(v, (0, nb - len(v)))[:, None]    # noqa: E731
         if prior is None:
             out = np.empty((R, len(eul)), np.float32) if out is None else out
         else:
@@ -1346,7 +1424,7 @@ class Resident:
             rkey = None
         held = rkey is not None and rkey == self.ref_key
         if ops is not None and M0 is None and (not held or not hifi4):
-            M0 = np.hypot(U0, V0)
+            M0 = np.hypot(U0[:len(sel)], V0[:len(sel)])
         ma, ma2 = (None, None) if held else (_amax(A0 if ops is None else M0, 0), _amax(A20, 0))
         t_rmin = None
         rmin_items = []
@@ -1361,7 +1439,7 @@ class Resident:
         if prior is not None:
             if self._dense_ovf.get((self.model_key, len(eul)), 0) >= 1:
                 skip_rmin = True
-            elif max_cores_d2 > 0 and len(eul) <= OCH:
+            elif max_cores_d2 > 0 and len(eul) <= (OCH_HIFI4 if hifi4 == 1 else OCH):
                 nc_s = min(max_cores_d2, (rows // 32) * (-(-len(eul) // 32)))
                 if nc_s > 0 and rows * len(eul) <= 2 * nc_s * 4096:
                     skip_rmin = True
@@ -1370,7 +1448,7 @@ class Resident:
                 refs, (s, s2) = self.refs, self.bal
             else:
                 ne = len(eul[o0:o0 + omax])
-                refs = self._project(eul[o0:o0 + omax], pad_och=bool(hifi4))
+                refs = self._project(eul[o0:o0 + omax], pad_och=bool(hifi4), och=(OCH_HIFI4 if hifi4 == 1 else OCH))
                 nblk = -(-ne // OBLK)
                 t0 = self._mark("proj_s", t0, (self.NC,), nblk)
                 s, s2 = self._balance(refs, ma, ma2, n, n2, hifi4=hifi4)
@@ -1379,12 +1457,13 @@ class Resident:
                     self._drop_refs()
                     self.refs, self.bal, self.ref_key = refs, (s, s2), rkey
             last = o0 + omax >= len(eul)
-            A2 = A20 * s2                       # powers of two: exact in fp32
+            already_scaled = (ops is not None and pre_bal is not None and pre_bal[0] is s and pre_bal[1] is s2)
+            A2 = A20 if already_scaled else (A20 * s2)          # powers of two: exact in fp32
             tea = tea2 = None
             if ops is None:
                 A = np.multiply(A0, s, out=A0 if last else None)
                 ea = None if hifi4 else _exp(_amax(A, 1))
-                tA = self._put(A)
+                tA = self._put_tile_fast(A)
                 if not hifi4:
                     tea = self._ti(ea, rows)
             else:                               # a row's exponent from its particle's bound: cos^2 + sin^2 = 1 to 1e-6 there
@@ -1394,13 +1473,18 @@ class Resident:
                     ea = np.zeros((rows // nb, nb), np.int32)
                     ea[:, :len(M0)] = _exp((M0 * s).max(1) * (1 + 1e-5))
                     ea = ea.reshape(-1)
-                tA = self._shift(U0 * s, V0 * s, tx, ty, dr, nb, rows, hifi4_shift=bool(hifi4))
+                U_in = U0 if already_scaled else (U0 * s)
+                V_in = V0 if already_scaled else (V0 * s)
+                tA = self._shift(U_in, V_in, tx, ty, dr, nb, rows, hifi4_shift=bool(hifi4))
                 if not hifi4:
                     tea = self._ti(ea, rows)
             if not hifi4 and self.dev is not None and self.Kp >= A2.shape[1]:
-                tA2 = self._put(np.pad(A2, ((0, nb - len(A2)), (0, self.Kp - A2.shape[1]))))
+                a2_pad = A2 if (len(A2) == nb and A2.shape[1] == self.Kp) else np.pad(A2, ((0, nb - len(A2)), (0, self.Kp - A2.shape[1])))
+                tA2 = self._put_tile_fast(a2_pad)
             else:
-                tA2 = self._put(np.pad(A2, ((0, min(-len(A2) % RUP, nb - len(A2))), (0, 0))))
+                pad_r = min(-len(A2) % RUP, nb - len(A2))
+                a2_pad = A2 if pad_r == 0 else np.pad(A2, ((0, pad_r), (0, 0)))
+                tA2 = self._put_tile_fast(a2_pad)
             if hifi4:
                 if hifi4 == 2:
                     ea2 = _exp(_amax(A2, 1))

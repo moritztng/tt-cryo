@@ -670,6 +670,9 @@ void kernel_main() {
 """
 
 
+_FOLD_PLAN_CACHE: dict[tuple, tuple] = {}
+
+
 def fold_lanes_fp32(D):
     """Exact IEEE float32 reduction of D [M, 1024] (ROW_MAJOR, DRAM) to [n_blks, 32] float32 via 2-stage SFPU add.
 
@@ -693,41 +696,50 @@ def fold_lanes_fp32(D):
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src_t = ttnn.KernelDescriptor.SourceType.SOURCE_CODE
 
+    _rcfg = ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None
+    _wcfg = ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None
+
     def _run_stage(tin, tout, n_blks, r_src, c_src, w_src, n_in, cbs_spec):
-        _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, n_blks, 0)
-        cbs = [
-            ttnn.CBDescriptor(
-                total_size=d * pg, core_ranges=grid,
-                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.float32, page_size=pg)],
+        pkey = (int(g.x), int(g.y), n_blks, tuple(cbs_spec), id(c_src))
+        plan = _FOLD_PLAN_CACHE.get(pkey)
+        if plan is None:
+            _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, n_blks, 0)
+            cbs = [
+                ttnn.CBDescriptor(
+                    total_size=d * pg, core_ranges=grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.float32, page_size=pg)],
+                )
+                for i, pg, d in cbs_spec
+            ]
+            rt = ttnn.RuntimeArgs()
+            first = 0
+            for group, per in ((cg1, w1), (cg2, w2)):
+                for cr in group.ranges():
+                    for cx in range(cr.start.x, cr.end.x + 1):
+                        for cy in range(cr.start.y, cr.end.y + 1):
+                            rt[cx][cy] = [first, per]
+                            first += per
+            assert first == n_blks
+            cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            modes[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            cfg.unpack_to_dest_mode = modes
+            compute = ttnn.KernelDescriptor(
+                kernel_source=c_src, source_type=src_t, core_ranges=grid,
+                compile_time_args=[], runtime_args=rt, config=cfg,
             )
-            for i, pg, d in cbs_spec
-        ]
-        rt = ttnn.RuntimeArgs()
-        first = 0
-        for group, per in ((cg1, w1), (cg2, w2)):
-            for cr in group.ranges():
-                for cx in range(cr.start.x, cr.end.x + 1):
-                    for cy in range(cr.start.y, cr.end.y + 1):
-                        rt[cx][cy] = [first, per]
-                        first += per
-        assert first == n_blks
+            plan = (grid, cbs, rt, compute)
+            _FOLD_PLAN_CACHE[pkey] = plan
+        grid, cbs, rt, compute = plan
         reader = ttnn.KernelDescriptor(
             kernel_source=r_src, source_type=src_t, core_ranges=grid,
             compile_time_args=acc(tin), runtime_args=rt,
-            common_runtime_args=[tin.buffer_address(), n_in], config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None),
+            common_runtime_args=[tin.buffer_address(), n_in], config=_rcfg,
         )
         writer = ttnn.KernelDescriptor(
             kernel_source=w_src, source_type=src_t, core_ranges=grid,
             compile_time_args=acc(tout), runtime_args=rt,
-            common_runtime_args=[tout.buffer_address()], config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None),
-        )
-        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        modes[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        cfg.unpack_to_dest_mode = modes
-        compute = ttnn.KernelDescriptor(
-            kernel_source=c_src, source_type=src_t, core_ranges=grid,
-            compile_time_args=[], runtime_args=rt, config=cfg,
+            common_runtime_args=[tout.buffer_address()], config=_wcfg,
         )
         ttnn.generic_op([tin, tout], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))
 
