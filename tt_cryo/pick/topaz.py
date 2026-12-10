@@ -966,7 +966,7 @@ def _conv3x3_sharded_op(
 
     in_tiles = 9 * kt
     w_tiles = 9 * kt * nt
-    m_blk = (2 if nt == 2 else 1) if fp32_acc else (4 if nt == 2 else 2)
+    m_blk = (1 if (not out_tile) else (2 if nt == 2 else 1)) if fp32_acc else (4 if nt == 2 else 2)
     in_bufs = 1 if kt >= 4 else 2
     cbs = [
         ttnn.CBDescriptor(
@@ -1628,7 +1628,7 @@ class TTNNTopazPicker:
             r, rh, rw = ops["res1_conv0_rm"](h, self.device, cc, b, hh, hw)
             h_next = _conv3x3_sharded_op(
                 r, self._c3_res1_c1[0], self._c3_res1_c1[1], rh, rw, u, u, 2, 1,
-                res=h, fused_relu=True, out_tile=True, lofi=False, fp32_acc=True,
+                res=h, fused_relu=True, out_tile=False, lofi=False, fp32_acc=True,
             )
             ttnn.deallocate(r)
             ttnn.deallocate(h)
@@ -1644,7 +1644,7 @@ class TTNNTopazPicker:
         r, rh, rw = ops["res2_conv0"](h, self.device, cc, b, hh, hw)
         r, rh, rw = ops["res2_conv1"](r, self.device, cc_lo, b, rh, rw)
         if fast_vert and u == 64 and h.is_sharded() and r.is_sharded() and r.layout == ttnn.TILE_LAYOUT:
-            h_next, _, _ = _proj1x1_s2_add_relu_op(h, r, self._w_proj_dev, hh, hw, u, 2 * u, fp32_acc=True)
+            h_next, _, _ = _proj1x1_s2_add_relu_op(h, r, self._w_proj_dev, hh, hw, u, 2 * u, fp32_acc=False)
             ttnn.deallocate(r)
             ttnn.deallocate(h)
             h = h_next
