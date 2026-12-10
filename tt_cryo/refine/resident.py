@@ -1520,9 +1520,12 @@ class Resident:
                     # Unscaled U0 goes directly to shift_turn_combine_reim with cached on-chip t_s!
                     if rkey is not None and self.bal is not None and self.bal[0] is s:
                         t_s = getattr(self, "_bal_ts", None)
-                        if t_s is None:
+                        if t_s is None or getattr(self, "_bal_ts_src", None) is not s:
+                            if t_s is not None:
+                                ttnn.deallocate(t_s)
                             t_s = self._put(s.reshape(self.K // 32, 32), ttnn.ROW_MAJOR_LAYOUT)
                             self._bal_ts = t_s
+                            self._bal_ts_src = s
                         free_ts = False
                     else:
                         t_s = self._put(s.reshape(self.K // 32, 32), ttnn.ROW_MAJOR_LAYOUT)
