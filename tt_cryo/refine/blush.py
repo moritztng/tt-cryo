@@ -2286,7 +2286,7 @@ class BlushUNetTTNN:
             c2_cfg = ttnn.Conv2dConfig(
                 weights_dtype=ttnn.bfloat8_b,
                 shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                act_block_h_override=256 if (spatial == 64 or (spatial == 32 and c2_in_ch < 64)) else (32 if (spatial == 8 or (spatial == 32 and c2_in_ch >= 64)) else 64),
+                act_block_h_override=256 if (spatial == 64 or (spatial == 32 and c2_in_ch < 64)) else (128 if (spatial == 32 and c2_in_ch >= 64) else (32 if spatial == 8 else 64)),
                 deallocate_activation=True,
                 reallocate_halo_output=False,
                 enable_act_double_buffer=True,
@@ -4658,7 +4658,7 @@ class BlushUNetTTNN:
         use_stage4_s64 = (self._s64_sh_info is not None and use_fast_unpack)
         if use_stage4_s64:
             pooled = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([b, 1, 32768, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, dram if b > 4 else l1
+                ttnn.Shape([b, 1, 32768, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, dram if b > 8 else l1
             )
             skip0_chunks: list[Any] = []
             for k in range(b):
@@ -4719,10 +4719,11 @@ class BlushUNetTTNN:
             skip0_32 = None
         cur_ch = self.down[0][1].out_ch
         for i in range(1, self.depth):
-            skip_d = skip0_32 if (i == 1 and skip0_32 is not None) else ttnn.to_memory_config(h, dram)
+            skip_d = skip0_32 if (i == 1 and skip0_32 is not None) else (h if (i >= 2 and b <= 8) else ttnn.to_memory_config(h, dram))
             skips_low.append((skip_d, cur_ch, align_channels(cur_ch)))
             pooled_i = self._max_pool3d_2(h, b, cur_s, align_channels(cur_ch))
-            ttnn.deallocate(h)
+            if skip_d is not h:
+                ttnn.deallocate(h)
             cur_s //= 2
             h = self._run_double_conv(pooled_i, self.down[i], b, dealloc_in=True)
             cur_ch = self.down[i][1].out_ch
@@ -4766,7 +4767,7 @@ class BlushUNetTTNN:
                 dram,
             )
             if use_stage4_s64:
-                h_src = ttnn.to_memory_config(h, dram) if b > 4 else h
+                h_src = ttnn.to_memory_config(h, dram) if b > 8 else h
                 if h_src is not h:
                     ttnn.deallocate(h)
                 up_last = self.up[self.depth - 1]
@@ -5486,7 +5487,9 @@ class BlushDenoiser:
             prepare_batch_bf16_fast,
         )
         from tt_cryo.refine.blush_host import (
+            filter_active_coords_sphere_opt,
             finalize_volume_opt,
+            local_std_and_prep_opt,
             overlap_add_bf16_st,
             prep_volume_opt,
             prepare_batch_bf16_st,
@@ -5506,65 +5509,87 @@ class BlushDenoiser:
             self._host_vol_bufs[shape_3d] = vol_bufs
         in_std_buf, vol_norm_buf, count_buf = vol_bufs
 
-        ls_res = local_std_3d_fast(
-            vol_t.numpy(), size=10, out=in_std_buf, return_scale=True, return_vol_stats=True
-        )
-        if ls_res is not None:
-            in_std_np, in_std_scale, vmean_f, vstd_f = ls_res
-            in_std = torch.from_numpy(in_std_np)
-            precomputed_stats: tuple[float, float] | None = (vmean_f, vstd_f)
-        else:
-            in_std = get_local_std(vol_t, size=10)
-            in_std_scale = 1.0
-            precomputed_stats = None
-
         is_cubic_default_mask = mask_t is None and (shape_3d[0] == shape_3d[1] == shape_3d[2])
         if mask_t is None and not is_cubic_default_mask:
             mask_t = torch.ones_like(vol_t)
 
-        cached_rmask = self._radial_mask_cache.get(shape_3d) if is_cubic_default_mask else None
-        need_build_rmask = is_cubic_default_mask and (cached_rmask is None)
-        if need_build_rmask:
-            if len(self._radial_mask_cache) >= 2:
-                self._radial_mask_cache.clear()
-            cached_rmask = np.empty(shape_3d, dtype=np.float32)
-
-        fast_prep = prep_volume_opt(
+        in_std_deferred_scale = 1.0
+        use_implicit_sphere_mask = False
+        fused_res = local_std_and_prep_opt(
             vol_t.numpy(),
-            in_std.numpy(),
-            cached_rmask if is_cubic_default_mask else mask_t.numpy(),
-            vol_norm=vol_norm_buf,
-            mask_out=cached_rmask if need_build_rmask else None,
-            build_radial_mask=need_build_rmask,
-            in_std_scale=in_std_scale,
-            precomputed_stats=precomputed_stats,
+            in_std_buf,
+            vol_norm_buf,
+            mask_in=None if is_cubic_default_mask else mask_t.numpy(),
+            size=10,
+            use_cubic_sphere=is_cubic_default_mask,
         )
-        if fast_prep is None:
-            fast_prep = prep_volume_fast(
+        if fused_res is not None:
+            in_std_deferred_scale, mean_f, std_f = fused_res
+            in_std = torch.from_numpy(in_std_buf)
+            vol_norm = torch.from_numpy(vol_norm_buf)
+            mean = torch.tensor(mean_f, dtype=torch.float32)
+            std = torch.tensor(std_f, dtype=torch.float32)
+            use_implicit_sphere_mask = is_cubic_default_mask
+            if self.backend == "torch" or self.block_size != 64:
+                if in_std_deferred_scale != 1.0:
+                    in_std.mul_(in_std_deferred_scale)
+                    in_std_deferred_scale = 1.0
+        else:
+            ls_res = local_std_3d_fast(
+                vol_t.numpy(), size=10, out=in_std_buf, return_scale=True, return_vol_stats=True
+            )
+            if ls_res is not None:
+                in_std_np, in_std_scale, vmean_f, vstd_f = ls_res
+                in_std = torch.from_numpy(in_std_np)
+                precomputed_stats: tuple[float, float] | None = (vmean_f, vstd_f)
+            else:
+                in_std = get_local_std(vol_t, size=10)
+                in_std_scale = 1.0
+                precomputed_stats = None
+
+            cached_rmask = self._radial_mask_cache.get(shape_3d) if is_cubic_default_mask else None
+            need_build_rmask = is_cubic_default_mask and (cached_rmask is None)
+            if need_build_rmask:
+                if len(self._radial_mask_cache) >= 2:
+                    self._radial_mask_cache.clear()
+                cached_rmask = np.empty(shape_3d, dtype=np.float32)
+
+            fast_prep = prep_volume_opt(
                 vol_t.numpy(),
                 in_std.numpy(),
-                None if is_cubic_default_mask else mask_t.numpy(),
-                build_radial_mask=is_cubic_default_mask,
+                cached_rmask if is_cubic_default_mask else mask_t.numpy(),
+                vol_norm=vol_norm_buf,
+                mask_out=cached_rmask if need_build_rmask else None,
+                build_radial_mask=need_build_rmask,
                 in_std_scale=in_std_scale,
                 precomputed_stats=precomputed_stats,
             )
-        if fast_prep is not None:
-            vol_norm_np, mask_np, mean_f, std_f = fast_prep
-            if need_build_rmask:
-                self._radial_mask_cache[shape_3d] = mask_np
-            vol_norm = torch.from_numpy(vol_norm_np)
-            mask_t = torch.from_numpy(mask_np)
-            mean = torch.tensor(mean_f, dtype=torch.float32)
-            std = torch.tensor(std_f, dtype=torch.float32)
-        else:
-            if in_std_scale != 1.0:
-                in_std.mul_(in_std_scale)
-            if is_cubic_default_mask:
-                mask_t = get_radial_mask(vol_t.shape[0], vol_t.shape[0] / 2.0 + 1.0)
-            mean = torch.mean(vol_t)
-            std = torch.std(vol_t)
-            vol_norm = ((vol_t - mean) / (std + 1e-8)) * mask_t
-            in_std.mul_(mask_t)
+            if fast_prep is None:
+                fast_prep = prep_volume_fast(
+                    vol_t.numpy(),
+                    in_std.numpy(),
+                    None if is_cubic_default_mask else mask_t.numpy(),
+                    build_radial_mask=is_cubic_default_mask,
+                    in_std_scale=in_std_scale,
+                    precomputed_stats=precomputed_stats,
+                )
+            if fast_prep is not None:
+                vol_norm_np, mask_np, mean_f, std_f = fast_prep
+                if need_build_rmask:
+                    self._radial_mask_cache[shape_3d] = mask_np
+                vol_norm = torch.from_numpy(vol_norm_np)
+                mask_t = torch.from_numpy(mask_np)
+                mean = torch.tensor(mean_f, dtype=torch.float32)
+                std = torch.tensor(std_f, dtype=torch.float32)
+            else:
+                if in_std_scale != 1.0:
+                    in_std.mul_(in_std_scale)
+                if is_cubic_default_mask:
+                    mask_t = get_radial_mask(vol_t.shape[0], vol_t.shape[0] / 2.0 + 1.0)
+                mean = torch.mean(vol_t)
+                std = torch.std(vol_t)
+                vol_norm = ((vol_t - mean) / (std + 1e-8)) * mask_t
+                in_std.mul_(mask_t)
 
         w_cached = self._weight_cache.get(self.block_size)
         if w_cached is None:
@@ -5580,13 +5605,21 @@ class BlushDenoiser:
             active_coords, blocks_skipped = cached_ac
         else:
             coords = scanning_block_coords(shape_3d, bs, eff_strides)
-            fast_active = filter_active_coords_fast(
-                mask_t.numpy(),
-                coords,
-                bs,
-                thresh=0.3,
-                is_radial_sphere=is_cubic_default_mask,
+            fast_active = (
+                filter_active_coords_sphere_opt(shape_3d[0], coords, bs, thresh=0.3)
+                if is_cubic_default_mask
+                else None
             )
+            if fast_active is None:
+                if mask_t is None and is_cubic_default_mask:
+                    mask_t = get_radial_mask(shape_3d[0], shape_3d[0] / 2.0 + 1.0)
+                fast_active = filter_active_coords_fast(
+                    mask_t.numpy(),
+                    coords,
+                    bs,
+                    thresh=0.3,
+                    is_radial_sphere=is_cubic_default_mask,
+                )
             if fast_active is not None:
                 active_coords = fast_active
                 blocks_skipped = len(coords) - len(active_coords)
@@ -5697,6 +5730,7 @@ class BlushDenoiser:
                         gs_bufs[slot][:eff_b],
                         mean_bufs[slot][:eff_b],
                         std_bufs[slot][:eff_b],
+                        in_std_scale=in_std_deferred_scale,
                     ):
                         inp_h = self._model.ttnn.from_torch(
                             inp_bufs[slot][:eff_b],
@@ -5915,27 +5949,28 @@ class BlushDenoiser:
         else:
             _ensure_grids_zeroed()
 
-        if not (
-            finalize_volume_opt(
-                infer_np_c,
-                mask_np_c,
-                count_np_c,
-                mask_t.numpy(),
-                float(mean),
-                float(std),
-            )
-            or finalize_volume_fast(
-                infer_np_c,
-                mask_np_c,
-                count_np_c,
-                mask_t.numpy(),
-                float(mean),
-                float(std),
-            )
+        if not finalize_volume_opt(
+            infer_np_c,
+            mask_np_c,
+            count_np_c,
+            None if use_implicit_sphere_mask else mask_t.numpy(),
+            float(mean),
+            float(std),
+            use_cubic_sphere=use_implicit_sphere_mask,
         ):
-            inv_count = torch.where(count_grid >= 1e-1, 1.0 / count_grid.clamp_min(1e-1), 0.0)
-            infer_grid.mul_(inv_count).mul_(mask_t).mul_(std + 1e-8).add_(mean)
-            mask_grid.mul_(inv_count).mul_(mask_t)
+            if mask_t is None and is_cubic_default_mask:
+                mask_t = get_radial_mask(shape_3d[0], shape_3d[0] / 2.0 + 1.0)
+            if not finalize_volume_fast(
+                infer_np_c,
+                mask_np_c,
+                count_np_c,
+                mask_t.numpy(),
+                float(mean),
+                float(std),
+            ):
+                inv_count = torch.where(count_grid >= 1e-1, 1.0 / count_grid.clamp_min(1e-1), 0.0)
+                infer_grid.mul_(inv_count).mul_(mask_t).mul_(std + 1e-8).add_(mean)
+                mask_grid.mul_(inv_count).mul_(mask_t)
 
         infer_grid = slice_volume_from_pad(infer_grid, pad_offset, work_shape)
         mask_grid = slice_volume_from_pad(mask_grid, pad_offset, work_shape)
