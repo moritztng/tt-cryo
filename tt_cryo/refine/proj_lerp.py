@@ -843,7 +843,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     cb_a_depth = NG * NA
     if T and part_counts is not None and not AHEAD and (not shells or PROJ_OB_SHELLS) and PROJ_OB > 1 and NG <= 3 and w1 >= PROJ_OB_MIN_W1:
         if NG == 1:
-            ob_cap = 2 if shells is not None else (12 if T <= 10 else PROJ_OB_T11)
+            ob_cap = 4 if shells is not None else (12 if T <= 10 else PROJ_OB_T11)
         elif NG == 2:
             ob_cap = PROJ_OB_G2 if w1 >= 4 else min(PROJ_OB_G2, 3)
         else:
@@ -906,7 +906,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     CB_SC = 2
     CB_QF = 12
     if OB > 1:
-        cbs = [cb(CB_V, u32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
+        cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
                cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 4),
                cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
                cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2), cb(CB_ROT, f32, 64, 1),
@@ -918,7 +918,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         cbs += [cb(CB_FOLD, u32, 4 * SP, T + 2), cb(CB_MAP, u32, _PAGE, 1)] if fold == 3 else []
         cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
     else:
-        cbs = [cb(CB_V, u32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
+        cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
                cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4),
                cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2),
                cb(CB_ROT, f32, 64, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_QF, f32, _PAGE, 2)]
