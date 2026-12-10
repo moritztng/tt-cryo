@@ -235,6 +235,7 @@ def shift_turn_combine(t_x_bcast, t_y_bcast, tU, tV, t_params, rows: int, Kp: in
             _make_cb(grid, 2, ttnn.float32, 4096, 4 * rt_blk),
             _make_cb(grid, 3, ttnn.float32, 512, rt_blk),
             _make_cb(grid, 16, ttnn.float32, 4096, 4),
+            _make_cb(grid, 17, ttnn.float32, 4096, 1),
         ]
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
         r_ct = acc(t_x_bcast) + acc(t_y_bcast) + acc(tU) + acc(tV) + acc(t_params)
@@ -261,7 +262,7 @@ def shift_turn_combine(t_x_bcast, t_y_bcast, tU, tV, t_params, rows: int, Kp: in
     writer = ttnn.KernelDescriptor(
         kernel_source=w_src, source_type=_FPATH, core_ranges=grid,
         compile_time_args=w_ct, runtime_args=rt,
-        common_runtime_args=[A.buffer_address(), RT, KPT, rt_blk],
+        common_runtime_args=[A.buffer_address(), RT, KPT, rt_blk, KT],
         config=_WRITER_CFG,
     )
     compute = ttnn.KernelDescriptor(
@@ -317,6 +318,7 @@ def shift_turn_combine_reim(t_x_half, t_y_half, tU, t_params, rows: int, W: int,
             _make_cb(grid, 4, ttnn.float32, 4096, 4),
             _make_cb(grid, 5, ttnn.float32, 256, 1),
             _make_cb(grid, 16, ttnn.float32, 4096, 4),
+            _make_cb(grid, 17, ttnn.float32, 4096, 1),
             _make_cb(grid, 24, ttnn.float32, 4096, 2),
         ]
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
