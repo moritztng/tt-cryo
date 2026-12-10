@@ -848,7 +848,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
             ob_cap = PROJ_OB_G2 if w1 >= 4 else min(PROJ_OB_G2, 3)
         else:
             ob_cap = PROJ_OB_G3
-        OB = min(PROJ_OB, ob_cap)
+        OB = min(PROJ_OB, ob_cap, max(1, w1))
         fold_b = (9 * _PAGE + 64 * NG) if fold == 4 else (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
         out_tiles = 8 if fold == 4 else 2 * T
         fixed_b = (58 + out_tiles + NG * NA + T) * _PAGE + fold_b + 64
