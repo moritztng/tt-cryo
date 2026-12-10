@@ -771,7 +771,7 @@ class TTNNTopazPicker:
                 ops[k].act_block_h_override = 416
                 ops[k].enable_act_double_buffer = False
             for k in ("res2_conv1", "res2_proj"):
-                ops[k].act_block_h_override = 128
+                ops[k].act_block_h_override = 160
                 ops[k].enable_act_double_buffer = True
             for k in ("res3_conv0", "res3_conv1"):
                 ops[k].act_block_h_override = 320
@@ -901,14 +901,16 @@ class TTNNTopazPicker:
         relu_act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]
 
         for k in ("conv0_s2d_sh8", "res1_conv0", "res1_conv1", "res2_conv0"):
-            ops[k].act_block_h_override = 128
-            ops[k].enable_act_double_buffer = True
+            ops[k].act_block_h_override = 224
+            ops[k].enable_act_double_buffer = False
         for k in ("res2_conv1_s1", "res2_proj_s1"):
             ops[k].act_block_h_override = 224
             ops[k].enable_act_double_buffer = True
-        for k in ("res3_conv0_d2", "res3_conv1_d4"):
-            ops[k].act_block_h_override = 64
-            ops[k].enable_act_double_buffer = True
+        ops["res3_conv0_d2"].act_block_h_override = 96
+        ops["res3_conv0_d2"].enable_act_double_buffer = False
+        ops["res3_conv0_d2"].enable_weights_double_buffer = False
+        ops["res3_conv1_d4"].act_block_h_override = 64
+        ops["res3_conv1_d4"].enable_act_double_buffer = True
         ops["conv4_l1"].shard_layout = "height"
         ops["conv4_l1"].act_block_h_override = 0
         ops["conv4_l1"].reshard_if_not_optimal = True
@@ -924,7 +926,8 @@ class TTNNTopazPicker:
 
         r, rh, rw = ops["res2_conv0"](h, self.device, cc4, 1, hh, hw)
         r, rh, rw = ops["res2_conv1_s1"](r, self.device, cc4, 1, rh, rw)
-        p, _, _ = ops["res2_proj_s1"](h, self.device, cc4, 1, hh, hw)
+        p = ttnn.matmul(h, self._w_proj_dev, memory_config=r.memory_config(), compute_kernel_config=cc4)
+        ttnn.deallocate(h)
         l1_h2 = (hh * hw) <= 85_000
         sh, sw = hh // 2, hw // 2
         if (
