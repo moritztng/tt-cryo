@@ -132,6 +132,9 @@ def serve(vol, req, mem, make):
     if req["op"] == "splat":
         O, K, n, r, pf, cap, icap = req["dims"]
         if vol is None or (vol.r, vol.pf) != (r, pf):
+            if vol is not None and hasattr(vol, "close"):
+                vol.close()
+                vol = None
             vol = make(r, pf, cap, icap)
         vol.batch(*views(mem, O, K, n, r))
     else:
@@ -204,6 +207,16 @@ class Chip:
         self.head, self.norm = self._put(np.zeros((2 * planes, HW), np.uint32)), self._put(np.zeros((1, planes * 3), np.uint32))
         self.src = str(kernel_dir("splat_cube") / "reader.cpp")
         self.t = (0.0, 0.0)                                 # the last batch's upload and run seconds
+
+    def close(self):
+        for name in ("tab", "vol", "out", "head", "norm"):
+            t = getattr(self, name, None)
+            if t is not None:
+                try:
+                    self.ttnn.deallocate(t)
+                except Exception:
+                    pass
+                setattr(self, name, None)
 
     def _put(self, a):
         import torch

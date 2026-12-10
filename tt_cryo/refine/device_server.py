@@ -412,7 +412,26 @@ def main():
         shm = segs[name]
         if req.get("op") in ("splat", "splat_read"):
             from tt_cryo.refine import splat
-            spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
+            try:
+                spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
+            except RuntimeError as e:
+                if "Out of Memory" not in str(e):
+                    raise
+                if spl is not None and hasattr(spl, "close"):
+                    spl.close()
+                    spl = None
+                if res is not None and hasattr(res, "evict_all"):
+                    res.evict_all()
+                try:
+                    spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
+                except RuntimeError as e2:
+                    if "Out of Memory" not in str(e2):
+                        raise
+                    if spl is not None and hasattr(spl, "close"):
+                        spl.close()
+                        spl = None
+                    say("no\n")
+                    continue
             spl_n, spl_s = spl_n + 1, spl_s + time.time() - t0
             mm += time.time() - t0        # the chip is busy with it: counted in busy_s
             if batchlog:
