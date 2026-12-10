@@ -25,7 +25,7 @@ void direct_operands_c(const float *xr, const float *xi, const float *w,
                        float *out, int N, int P, int n_pix, int stride) {
     memset(out, 0, (size_t)N * (size_t)stride * sizeof(float));
     if (pix == NULL) {
-        #pragma omp parallel for schedule(static) num_threads(8) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
+        #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
         for (int i = 0; i < N; i++) {
             const float *rx = xr + (size_t)i * P;
             const float *ix = xi + (size_t)i * P;
@@ -40,7 +40,7 @@ void direct_operands_c(const float *xr, const float *xi, const float *w,
             }
         }
     } else {
-        #pragma omp parallel for schedule(static) num_threads(8) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
+        #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
         for (int i = 0; i < N; i++) {
             const float *rx = xr + (size_t)i * P;
             const float *ix = xi + (size_t)i * P;
@@ -63,7 +63,7 @@ void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
                           float *out, int N, int N_pad, int P, int n_pix, int NC) {
     const size_t pstride = (size_t)NC * 3072;
     if (pix == NULL) {
-        #pragma omp parallel for schedule(static) num_threads(8) if(N >= 4 && (size_t)N * (size_t)P >= 32768)
+        #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)P >= 32768)
         for (int i = 0; i < N; i++) {
             const float *rx = xr + (size_t)i * P;
             const float *ix = xi + (size_t)i * P;
@@ -95,7 +95,7 @@ void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
         }
     } else {
         memset(out, 0, (size_t)N_pad * pstride * sizeof(float));
-        #pragma omp parallel for schedule(static) num_threads(8) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
+        #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
         for (int i = 0; i < N; i++) {
             const float *rx = xr + (size_t)i * P;
             const float *ix = xi + (size_t)i * P;
@@ -176,7 +176,7 @@ int unpack_shells_f32_c(const uint32_t *u32, int n_part, const int64_t *on, cons
         size_t acc = 0;
         for (int i = 0; i < n_part; i++) { o_base[i] = acc; acc += (size_t)on[i]; }
         int err = 0;
-        #pragma omp parallel for schedule(static) num_threads(4) reduction(|:err) if(n_part >= 4 && acc * (size_t)n_img * (size_t)S >= 262144)
+        #pragma omp parallel for schedule(static) reduction(|:err) if(n_part >= 4 && acc * (size_t)n_img * (size_t)S >= 262144)
         for (int i = 0; i < n_part; i++) {
             const int64_t oi = on[i];
             const int64_t nii = ni[i];
@@ -420,7 +420,7 @@ int64_t dense_window_cut_count_c(int n_chunks,
     int use_omp = (R >= 16 && R * total_O >= 65536);
     double *rmin = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
     if (!rmin) return -1;
-    #pragma omp parallel for schedule(static) num_threads(8) if(use_omp)
+    #pragma omp parallel for schedule(static) if(use_omp)
     for (int64_t r = 0; r < R; r++) {
         int64_t dr_r = dr[r];
         float mn = INFINITY;
@@ -444,7 +444,7 @@ int64_t dense_window_cut_count_c(int n_chunks,
         if (!isfinite(best[p])) return -2;
     }
     int64_t total = 0;
-    #pragma omp parallel for schedule(static) reduction(+:total) num_threads(8) if(use_omp)
+    #pragma omp parallel for schedule(static) reduction(+:total) if(use_omp)
     for (int64_t r = 0; r < R; r++) {
         int64_t dr_r = dr[r];
         double plt_r = plt[r];
@@ -494,7 +494,7 @@ int dense_window_cut_scatter_c(int n_chunks,
     for (int64_t r = 0; r < R; r++) off[r + 1] = off[r] + row_cnt[r];
     int64_t total_out = off[R];
     int use_omp = (R >= 16 && total_out >= 32768);
-    #pragma omp parallel for schedule(static) num_threads(8) if(use_omp)
+    #pragma omp parallel for schedule(static) if(use_omp)
     for (int64_t r = 0; r < R; r++) {
         if (row_cnt[r] == 0) continue;
         int64_t dr_r = dr[r];
@@ -783,7 +783,7 @@ void shift_operands_kchip_c(const float *xr, const float *xi, const float *w,
                             float *U_out, float *V_out, float *A2_out, float *M_out,
                             double *nx_out) {
     const size_t K = (size_t)NC * (size_t)(2 * W);
-    #pragma omp parallel for schedule(static) num_threads(8) if(n_sel >= 2 && (size_t)n_sel * (size_t)P >= 32768)
+    #pragma omp parallel for schedule(static) if(n_sel >= 2 && (size_t)n_sel * (size_t)P >= 32768)
     for (int r = 0; r < n_sel; r++) {
         const int64_t im = sel[r];
         const float *rx = xr + (size_t)im * (size_t)P;
@@ -880,7 +880,7 @@ void shift_operands_kchip_c(const float *xr, const float *xi, const float *w,
 }
 
 void nx_f64_c(const float *xr, const float *xi, const float *w, double *nx_out, int N, int P) {
-    #pragma omp parallel for schedule(static) num_threads(8) if(N >= 2 && (size_t)N * (size_t)P >= 32768)
+    #pragma omp parallel for schedule(static) if(N >= 2 && (size_t)N * (size_t)P >= 32768)
     for (int i = 0; i < N; i++) {
         const float *rx = xr + (size_t)i * (size_t)P;
         const float *ix = xi + (size_t)i * (size_t)P;
@@ -903,7 +903,7 @@ void shift_operands_reim_c(const float *xr, const float *xi, const float *w,
     const size_t KH = (size_t)NC * (size_t)W;
     const size_t K  = 2 * KH;
     const size_t A2_STRIDE = half_a2 ? KH : K;
-    #pragma omp parallel for schedule(static) num_threads(8) if(n_sel >= 2 && (size_t)n_sel * (size_t)P >= 32768)
+    #pragma omp parallel for schedule(static) if(n_sel >= 2 && (size_t)n_sel * (size_t)P >= 32768)
     for (int r = 0; r < n_sel; r++) {
         const int64_t im = sel[r];
         const float *rx = xr + (size_t)im * (size_t)P;
