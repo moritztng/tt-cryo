@@ -1383,16 +1383,15 @@ class Resident:
     @contextlib.contextmanager
     def _on(self, pkey):
         """The pixel set pkey (already on the chip) as the current one for host work, then back."""
-        was = self.pix, self.P, self.NC, self.pkey, self.W, self.K, self.Kp
+        was = self.pix, self.P, self.NC, self.pkey, self.K, self.Kp
         self.pix, self.P, self.NC = self.pixsets[pkey]
         self.pkey = pkey
-        self.W = -(-self.P // 32) * 32 if K_PACK and self.NC == 1 else 1024
-        self.K = self.NC * 2 * self.W
+        self.K = self.NC * 2 * (-(-self.P // 32) * 32 if K_PACK and self.NC == 1 else 1024)
         self.Kp = k_pad(self.K)
         try:
             yield
         finally:
-            self.pix, self.P, self.NC, self.pkey, self.W, self.K, self.Kp = was
+            self.pix, self.P, self.NC, self.pkey, self.K, self.Kp = was
 
     def prep_d2(self, pkey, xr, xi, w, tx, ty, pn, x, y, ref_key=None, has_prior=True):
         """d2's host operands for a later call on pixel set pkey, made now (OVERLAP); None where that call makes
