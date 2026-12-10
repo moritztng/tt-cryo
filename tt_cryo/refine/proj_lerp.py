@@ -851,7 +851,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         OB = min(PROJ_OB, ob_cap, max(1, w1))
         fold_b = (9 * _PAGE + 64 * NG) if fold == 4 else (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
         out_tiles = 8 if fold == 4 else 2 * T
-        fixed_b = (58 + out_tiles + NG * NA + T) * _PAGE + fold_b + 64
+        fixed_b = (106 + out_tiles + NG * NA + T) * _PAGE + fold_b + 64
         while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
             OB -= 1
         if OB > 3 and fixed_b + (6 + NG * T) * OB * _PAGE + NG * NA * _PAGE > 1420 * 1024:
@@ -907,7 +907,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     CB_QF = 12
     if OB > 1:
         cbs = [cb(CB_V, u32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
-               cb(CB_STAGE, u32, 64 * 1024, 1), cb(CB_Y, f32, _PAGE, 4),
+               cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 4),
                cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
                cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2), cb(CB_ROT, f32, 64, 1),
                cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_QF, f32, _PAGE, 2),
@@ -919,7 +919,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
     else:
         cbs = [cb(CB_V, u32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
-               cb(CB_STAGE, u32, 64 * 1024, 1), cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4),
+               cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4),
                cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2),
                cb(CB_ROT, f32, 64, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_QF, f32, _PAGE, 2)]
         if T:
