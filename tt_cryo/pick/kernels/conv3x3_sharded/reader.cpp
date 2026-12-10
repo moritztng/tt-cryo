@@ -166,13 +166,14 @@ void kernel_main() {
         res_tmp_addr = get_write_ptr(cb_res_tmp);
     }
 
-    uint32_t p = p_start + (RISC_ID * 32);
+    constexpr uint32_t BLK_START = 1u - RISC_ID; // NCRISC (1) starts at blk 0 immediately; BRISC (0) starts at blk 1 after weight mcast
+    uint32_t p = p_start + (BLK_START * 32);
     uint32_t oy_cur = p / W_out;
     uint32_t ox_cur = p - oy_cur * W_out;
     const int32_t dW = static_cast<int32_t>(DIL * W);
     const int32_t dI = static_cast<int32_t>(DIL);
 
-    for (uint32_t blk = RISC_ID; blk < n_blk; blk += 2) {
+    for (uint32_t blk = BLK_START; blk < n_blk; blk += 2) {
         const bool fast_s1 = (STRIDE == 1)
             && (p + 32 <= total_out)
             && (ox_cur + 32 <= W_out)
