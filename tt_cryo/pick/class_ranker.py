@@ -885,7 +885,7 @@ class TTNNClassRanker:
 
         if step in self._traces_2cq:
             return None
-        if self._traces or len(self._traces_2cq) >= 2:
+        if self._traces or len(self._traces_2cq) >= 3:
             self.release_traces()
 
         use_dram_bf16 = False
@@ -1032,6 +1032,7 @@ class TTNNClassRanker:
             and step == 220
             and n_full >= 2
             and 0 < rem <= 64
+            and 64 in self._traces_2cq
         )
         n_chunks = n_full if use_tail64 else (n + step - 1) // step
         if rem != 0 and not use_tail64:
@@ -1146,53 +1147,38 @@ class TTNNClassRanker:
                         self._tail_bufs_64 = (t_imgs64, t_feats64, rem)
                     t_imgs64[:rem] = imgs[n_full * step : n]
                     t_feats64[:rem] = feats[n_full * step : n]
-                    if tstep not in self._traces_2cq:
-                        if prev_tr_slot is not None:
-                            ps = prev_tr_slot
-                            ttnn.wait_for_event(1, ev_tr[ps])
-                            ttnn.copy_device_to_host_tensor(out_devs[ps], host_outs[ps], blocking=False, cq_id=1)
-                            ev_d2h[ps] = ttnn.record_event(self.device, 1)
-                            pending_d2h_ci[ps] = prev_tr_ci
-                            prev_tr_slot = None
-                        for s in (0, 1):
-                            if ev_d2h[s] is not None:
-                                ttnn.event_synchronize(ev_d2h[s])
-                                done_ci = pending_d2h_ci[s]
-                                h_img = bf16_torch_to_float32(ttnn.to_torch(host_outs[s]))[:, :FEAT_EXT_W2]
-                                out_parts[done_ci] = self._finish_head(h_img, _chunk_feats(done_ci))
-                                ev_d2h[s] = None
-                        tail_part = self._ensure_2cq_traces(tstep, t_imgs64, t_feats64)
-                    else:
-                        t_tids, t_ins, t_outs, _ = self._traces_2cq[tstep][:4]
-                        t_host_out = self._get_host_out(tstep, 0)
-                        t_in64 = _prep_images_s2d_4x2_bf16(t_imgs64, reuse_buf=True, slot=0)
-                        xh64 = ttnn.Tensor(t_in64)
-                        kept_xh.append(xh64)
-                        if prev_tr_slot is not None:
-                            ps = prev_tr_slot
-                            ttnn.wait_for_event(1, ev_tr[ps])
-                            ttnn.copy_device_to_host_tensor(out_devs[ps], host_outs[ps], blocking=False, cq_id=1)
-                            ev_d2h[ps] = ttnn.record_event(self.device, 1)
-                            pending_d2h_ci[ps] = prev_tr_ci
-                            prev_tr_slot = None
-                        ttnn.copy_host_to_device_tensor(xh64, t_ins[0], cq_id=1)
-                        ev_h2d64 = ttnn.record_event(self.device, 1)
-                        ttnn.wait_for_event(0, ev_h2d64)
-                        ttnn.execute_trace(self.device, t_tids[0], cq_id=0, blocking=False)
-                        ev_tr64 = ttnn.record_event(self.device, 0)
-                        ttnn.wait_for_event(1, ev_tr64)
-                        ttnn.copy_device_to_host_tensor(t_outs[0], t_host_out, blocking=False, cq_id=1)
-                        ev_d2h64 = ttnn.record_event(self.device, 1)
-                        for s in (0, 1):
-                            if ev_d2h[s] is not None:
-                                ttnn.event_synchronize(ev_d2h[s])
-                                done_ci = pending_d2h_ci[s]
-                                h_img = bf16_torch_to_float32(ttnn.to_torch(host_outs[s]))[:, :FEAT_EXT_W2]
-                                out_parts[done_ci] = self._finish_head(h_img, _chunk_feats(done_ci))
-                                ev_d2h[s] = None
-                        ttnn.event_synchronize(ev_d2h64)
-                        h_img64 = bf16_torch_to_float32(ttnn.to_torch(t_host_out))[:, :FEAT_EXT_W2]
-                        tail_part = self._finish_head(h_img64, t_feats64)
+                    t_tids, t_ins, t_outs, _ = self._traces_2cq[tstep][:4]
+                    t_host_out = self._get_host_out(tstep, 0)
+                    t_in64 = _prep_images_s2d_4x2_bf16(t_imgs64, reuse_buf=True, slot=0)
+                    xh64 = ttnn.Tensor(t_in64)
+                    kept_xh.append(xh64)
+                    # Launch H2D(tail64) + trace(tail64) BEFORE waiting on prev_tr_slot D2H
+                    # so CQ0 stays busy with zero bubble between the last full chunk and tail64.
+                    ttnn.copy_host_to_device_tensor(xh64, t_ins[0], cq_id=1)
+                    ev_h2d64 = ttnn.record_event(self.device, 1)
+                    ttnn.wait_for_event(0, ev_h2d64)
+                    ttnn.execute_trace(self.device, t_tids[0], cq_id=0, blocking=False)
+                    ev_tr64 = ttnn.record_event(self.device, 0)
+                    if prev_tr_slot is not None:
+                        ps = prev_tr_slot
+                        ttnn.wait_for_event(1, ev_tr[ps])
+                        ttnn.copy_device_to_host_tensor(out_devs[ps], host_outs[ps], blocking=False, cq_id=1)
+                        ev_d2h[ps] = ttnn.record_event(self.device, 1)
+                        pending_d2h_ci[ps] = prev_tr_ci
+                        prev_tr_slot = None
+                    ttnn.wait_for_event(1, ev_tr64)
+                    ttnn.copy_device_to_host_tensor(t_outs[0], t_host_out, blocking=False, cq_id=1)
+                    ev_d2h64 = ttnn.record_event(self.device, 1)
+                    for s in (0, 1):
+                        if ev_d2h[s] is not None:
+                            ttnn.event_synchronize(ev_d2h[s])
+                            done_ci = pending_d2h_ci[s]
+                            h_img = bf16_torch_to_float32(ttnn.to_torch(host_outs[s]))[:, :FEAT_EXT_W2]
+                            out_parts[done_ci] = self._finish_head(h_img, _chunk_feats(done_ci))
+                            ev_d2h[s] = None
+                    ttnn.event_synchronize(ev_d2h64)
+                    h_img64 = bf16_torch_to_float32(ttnn.to_torch(t_host_out))[:, :FEAT_EXT_W2]
+                    tail_part = self._finish_head(h_img64, t_feats64)
 
                 if prev_tr_slot is not None:
                     ps = prev_tr_slot

@@ -1080,7 +1080,7 @@ def _conv3x3_sharded_op(
     in_tiles = 9 * kt
     w_tiles = 9 * kt * nt
     m_blk = (2 if nt == 2 else 1) if fp32_acc else (4 if nt == 2 else 2)
-    k_sub = 4 if (kt == 2 and tot_out <= 150_000) else (4 if (kt == 4 and tot_out <= 40_000) else 1)
+    k_sub = 4 if (kt == 2 and tot_out <= 150_000) else (2 if (kt == 4 and tot_out <= 40_000) else 1)
     t_blk = m_blk * k_sub
     in_bufs = 2 if (kt < 4 or tot_out <= 65_000) else 1
     cbs = [
@@ -1717,15 +1717,16 @@ class TTNNTopazPicker:
             abh_half = _best_abh(oh2 * ow2, 12)
             for k in ("conv0_s2d_sh8", "res1_conv0", "res1_conv0_rm", "res1_conv1", "res2_conv0"):
                 ops[k].act_block_h_override = abh_full
-                ops[k].enable_act_double_buffer = True
+                ops[k].enable_act_double_buffer = (k != "res1_conv0_rm")
                 ops[k].force_split_reader = (k == "res1_conv0_rm")
             for k in ("res2_conv1", "res2_proj"):
                 ops[k].act_block_h_override = abh_half
                 ops[k].enable_act_double_buffer = True
                 ops[k].force_split_reader = False
+            abh_r3 = _best_abh(oh2 * ow2, 5)
             for k in ("res3_conv0", "res3_conv0_rm", "res3_conv1"):
-                ops[k].act_block_h_override = abh_half
-                ops[k].enable_act_double_buffer = False
+                ops[k].act_block_h_override = (abh_r3 if k == "res3_conv0_rm" else abh_half)
+                ops[k].enable_act_double_buffer = (k == "res3_conv0_rm")
                 ops[k].force_split_reader = (k == "res3_conv0_rm")
             ops["conv4_l1"].shard_layout = "height"
             ops["conv4_l1"].act_block_h_override = 0

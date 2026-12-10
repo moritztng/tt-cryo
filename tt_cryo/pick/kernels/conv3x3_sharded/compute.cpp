@@ -44,9 +44,6 @@ void kernel_main() {
 
     mm_init(cb_in_tile, cb_w, cb_in_tile);
 
-    cb_wait_front(cb_w, W_TILES);
-    cb_wait_front(cb_b, Nt);
-
     uint32_t blk = 0;
     while (blk < n_blk) {
         const uint32_t t_cur = (n_blk - blk) < T_BLK ? (n_blk - blk) : T_BLK;
@@ -55,7 +52,7 @@ void kernel_main() {
         reconfig_data_format_srca(cb_in_rm0);
         fast_tilize_init(cb_in_rm0, Kt, cb_in_tile);
         for (uint32_t m = 0; m < t_cur; ++m) {
-            const uint32_t cb_src = ((blk + m) & 1u) ? cb_in_rm1 : cb_in_rm0;
+            const uint32_t cb_src = ((blk + m) & 1u) ? cb_in_rm0 : cb_in_rm1;
             cb_wait_front(cb_src, IN_TILES);
             cb_reserve_back(cb_in_tile, IN_TILES);
             for (uint32_t tap = 0; tap < 9; ++tap) {
@@ -79,13 +76,18 @@ void kernel_main() {
             fast_tilize_init(cb_res_rm0, Nt, cb_res_tile);
             cb_reserve_back(cb_res_tile, t_cur * Nt);
             for (uint32_t m = 0; m < t_cur; ++m) {
-                const uint32_t cb_rsrc = ((blk + m) & 1u) ? cb_res_rm1 : cb_res_rm0;
+                const uint32_t cb_rsrc = ((blk + m) & 1u) ? cb_res_rm0 : cb_res_rm1;
                 cb_wait_front(cb_rsrc, Nt);
                 fast_tilize_block(cb_rsrc, Nt, cb_res_tile);
                 cb_pop_front(cb_rsrc, Nt);
                 cb_push_back(cb_res_tile, Nt);
             }
             fast_tilize_uninit(cb_res_rm0, cb_res_tile);
+        }
+
+        if (blk == 0) {
+            cb_wait_front(cb_w, W_TILES);
+            cb_wait_front(cb_b, Nt);
         }
 
         // 2. Run overlapped matmul + pack across all t_cur blocks in steps of M_BLK
