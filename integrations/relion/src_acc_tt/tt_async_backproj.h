@@ -22,6 +22,7 @@ public:
 	}
 
 	bool enabled() const { return enabled_; }
+	std::mutex &bp_mutex() { return bp_mu_; }
 
 	void submit(std::function<void()> fn) {
 		ensure_started();
@@ -98,6 +99,7 @@ private:
 	bool stop_ = false;
 	size_t in_flight_ = 0;
 	std::mutex mu_;
+	std::mutex bp_mu_;
 	std::condition_variable cv_work_;
 	std::condition_variable cv_space_;
 	std::condition_variable cv_done_;
@@ -129,6 +131,7 @@ inline bool submit_backproject(
 	Pool &pool = Pool::instance();
 	if (!pool.enabled() || orientation_num == 0 || translation_num == 0) return false;
 	const size_t n_img = (size_t)imgX * (size_t)imgY * (size_t)(data_is_3D ? imgZ : 1);
+	if (n_img < 8192) return false;
 	const size_t n_w = (size_t)orientation_num * (size_t)translation_num;
 	struct Payload {
 		BPType *bp;
@@ -162,7 +165,8 @@ inline bool submit_backproject(
 	j->data_is_3D = data_is_3D;
 	j->do_grad = do_grad;
 	j->ctf_premultiplied = ctf_premultiplied;
-	pool.submit([j]() {
+	pool.submit([j, &pool]() {
+		std::lock_guard<std::mutex> blk(pool.bp_mutex());
 		runBackProjectKernel(
 			*j->bp,
 			j->projector,

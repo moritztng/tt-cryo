@@ -843,7 +843,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     cb_a_depth = NG * NA
     if T and part_counts is not None and not AHEAD and (not shells or PROJ_OB_SHELLS) and PROJ_OB > 1 and NG <= 3 and w1 >= PROJ_OB_MIN_W1:
         if NG == 1:
-            ob_cap = 12 if T <= 10 else PROJ_OB_T11
+            ob_cap = 2 if shells is not None else (12 if T <= 10 else PROJ_OB_T11)
         elif NG == 2:
             ob_cap = PROJ_OB_G2 if w1 >= 4 else min(PROJ_OB_G2, 3)
         else:
