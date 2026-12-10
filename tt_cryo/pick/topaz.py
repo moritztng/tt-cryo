@@ -2578,21 +2578,19 @@ class TTNNTopazPicker:
         ckey = (key[0], key[1], slot)
         entry = cache.get(ckey)
         if entry is None:
-            import ttnn
-
             buf_u16 = np.empty(key, dtype=np.uint16)
             buf_t = torch.from_numpy(buf_u16).view(torch.bfloat16)
-            buf_xh = ttnn.Tensor(buf_t)
-            entry = (buf_u16, buf_t, buf_xh)
+            entry = (buf_u16, buf_t)
             cache[ckey] = entry
-        buf_u16, buf_t, _buf_xh = entry
+        buf_u16, buf_t = entry
         if not fp32_to_bf16_fast(arr_c, buf_u16):
             buf_u16[...] = self._fp32_to_bf16_u16(arr_c)
         return buf_t
 
     def _prep_raw_bf16_ttnn(self, arr: np.ndarray, key: tuple[int, int], *, slot: int = 0) -> Any:
-        self._prep_raw_bf16_torch(arr, key, slot=slot)
-        return self._raw_bf16_cache[(key[0], key[1], slot)][2]
+        import ttnn
+
+        return ttnn.Tensor(self._prep_raw_bf16_torch(arr, key, slot=slot))
 
     def _forward_strided_raw_pipelined(
         self,
@@ -2632,13 +2630,17 @@ class TTNNTopazPicker:
         est_yw = (ws - 3 + 1) // 2 - 16
         n_tiles_per_strip = (est_yh * est_yw + 31) // 32
 
-        def _run_strips(img_dev: Any, x_dev: Any) -> tuple[Any, int, int]:
-            out_dram = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([n_tiles * n_tiles_per_strip, 32]),
-                ttnn.bfloat16,
-                ttnn.ROW_MAJOR_LAYOUT,
-                self.device,
-                ttnn.DRAM_MEMORY_CONFIG,
+        def _run_strips(img_dev: Any, x_dev: Any, out_dst: Any = None) -> tuple[Any, int, int]:
+            out_dram = (
+                out_dst
+                if out_dst is not None
+                else ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([n_tiles * n_tiles_per_strip, 32]),
+                    ttnn.bfloat16,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                    self.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
             )
             yh = yw = 0
             for si, (yo, xo) in enumerate(zip(y_offs, x_offs)):
@@ -2672,21 +2674,34 @@ class TTNNTopazPicker:
                 results[0] = _stitch(arr_out0, yh, yw)
                 start_idx = 1
 
+                out_t0 = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([n_tiles * n_tiles_per_strip, 32]),
+                    ttnn.bfloat16,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                    self.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+                out_t1 = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([n_tiles * n_tiles_per_strip, 32]),
+                    ttnn.bfloat16,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                    self.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
                 ttnn.copy_host_to_device_tensor(xh0, img1)
-                out1_w, _, _ = _run_strips(img1, x_dev)
+                _run_strips(img1, x_dev, out_dst=out_t1)
                 ttnn.synchronize_device(self.device)
-                ttnn.deallocate(out1_w)
 
                 tid0 = ttnn.begin_trace_capture(self.device, cq_id=0)
                 try:
-                    out_t0, yh_t, yw_t = _run_strips(img0, x_dev)
+                    _, yh_t, yw_t = _run_strips(img0, x_dev, out_dst=out_t0)
                 finally:
                     ttnn.end_trace_capture(self.device, tid0, cq_id=0)
                 ttnn.synchronize_device(self.device)
 
                 tid1 = ttnn.begin_trace_capture(self.device, cq_id=0)
                 try:
-                    out_t1, _, _ = _run_strips(img1, x_dev)
+                    _run_strips(img1, x_dev, out_dst=out_t1)
                 finally:
                     ttnn.end_trace_capture(self.device, tid1, cq_id=0)
                 ttnn.synchronize_device(self.device)
