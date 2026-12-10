@@ -109,30 +109,27 @@ void kernel_main() {
 
     if (n_blk == 0) return;
 
-    const uint32_t my_p0 = my_cid * per_h_in;
-    const uint32_t my_p1 = my_p0 + per_h_in;
+    uint32_t hint_c = my_cid;
+    if constexpr (STRIDE != 1 || CROP != 0) {
+        uint32_t init_oy = p_start / W_out;
+        uint32_t init_ox = p_start - init_oy * W_out;
+        uint32_t init_p = (STRIDE == 1) ? ((init_oy + CROP) * W + (init_ox + CROP)) : ((init_oy << 1) * W + (init_ox << 1));
+        hint_c = init_p / per_h_in;
+        if (hint_c >= n_src_cores) hint_c = n_src_cores - 1;
+    }
+    uint32_t hint_p0 = hint_c * per_h_in;
 
     auto read_contig = [&](uint32_t src_p, uint32_t count, uint32_t dst_l1) {
-        uint32_t c, off;
-        if constexpr (STRIDE == 1 && CROP == 0) {
-            if (src_p >= my_p0 && src_p < my_p1) {
-                c = my_cid;
-                off = src_p - my_p0;
-            } else if (src_p < my_p0) {
-                c = my_cid - 1;
-                uint32_t cp0 = my_p0 - per_h_in;
-                while (src_p < cp0) { --c; cp0 -= per_h_in; }
-                off = src_p - cp0;
-            } else {
-                c = my_cid + 1;
-                uint32_t cp0 = my_p1;
-                while (src_p >= cp0 + per_h_in) { ++c; cp0 += per_h_in; }
-                off = src_p - cp0;
-            }
+        uint32_t c = hint_c;
+        uint32_t cp0 = hint_p0;
+        if (src_p < cp0) {
+            do { --c; cp0 -= per_h_in; } while (src_p < cp0);
         } else {
-            c = src_p / per_h_in;
-            off = src_p - c * per_h_in;
+            while (src_p >= cp0 + per_h_in) { ++c; cp0 += per_h_in; }
         }
+        hint_c = c;
+        hint_p0 = cp0;
+        uint32_t off = src_p - cp0;
         uint32_t avail = per_h_in - off;
         if (count <= avail) {
             uint32_t xy = get_common_arg_val<uint32_t>(11u + c);
@@ -180,6 +177,11 @@ void kernel_main() {
             && (p + 32 <= total_out)
             && (ox_cur + 32 <= W_out)
             && ((CROP >= DIL) || (ox_cur >= DIL && ox_cur + 32 + DIL <= W && oy_cur >= DIL && oy_cur + DIL < H));
+        const bool fast_s2_d2 = (STRIDE == 2 && DIL == 2)
+            && (p + 32 <= total_out)
+            && (ox_cur + 32 <= W_out)
+            && (ox_cur >= 1) && ((ox_cur + 31) * 2 + 2 < W)
+            && (oy_cur >= 1) && (oy_cur * 2 + 2 < H);
 
         cb_reserve_back(cb_in_rm, IN_TILES);
         uint32_t blk_base = get_write_ptr(cb_in_rm);
@@ -191,6 +193,30 @@ void kernel_main() {
                 read_contig(static_cast<uint32_t>(row_p - dI), 32, dst); dst += TAP_BYTES;
                 read_contig(static_cast<uint32_t>(row_p),      32, dst); dst += TAP_BYTES;
                 read_contig(static_cast<uint32_t>(row_p + dI), 32, dst); dst += TAP_BYTES;
+            }
+        } else if (fast_s2_d2) {
+            // For stride=2, dil=2, taps kx=-1,0,+1 shift by 2 input pixels = 1 output step.
+            // Read only 34 unique even pixels per row (102 reads instead of 288), then local-NOC copy overlaps.
+            const uint32_t base_p = (oy_cur << 1) * W + (ox_cur << 1);
+            for (int32_t ky = -1; ky <= 1; ++ky) {
+                const uint32_t row_p = static_cast<uint32_t>(static_cast<int32_t>(base_p) + ky * dW);
+                const uint32_t t_m1 = blk_base + static_cast<uint32_t>((ky + 1) * 3) * TAP_BYTES;
+                const uint32_t t_0  = t_m1 + TAP_BYTES;
+                const uint32_t t_p1 = t_0  + TAP_BYTES;
+                for (uint32_t i = 0; i < 32; ++i) {
+                    read_contig(row_p - 2u + (i << 1), 1, t_m1 + i * ROW_BYTES);
+                }
+                read_contig(row_p + 62u, 1, t_0  + 31u * ROW_BYTES);
+                read_contig(row_p + 64u, 1, t_p1 + 31u * ROW_BYTES);
+            }
+            noc_async_read_barrier();
+            for (int32_t ky = -1; ky <= 1; ++ky) {
+                const uint32_t t_m1 = blk_base + static_cast<uint32_t>((ky + 1) * 3) * TAP_BYTES;
+                const uint32_t t_0  = t_m1 + TAP_BYTES;
+                const uint32_t t_p1 = t_0  + TAP_BYTES;
+                noc_async_read(get_noc_addr(t_m1 + ROW_BYTES),      t_0,                   31u * ROW_BYTES);
+                noc_async_read(get_noc_addr(t_m1 + 2u * ROW_BYTES), t_p1,                  30u * ROW_BYTES);
+                noc_async_read(get_noc_addr(t_0  + 31u * ROW_BYTES), t_p1 + 30u * ROW_BYTES, ROW_BYTES);
             }
         } else {
             uint32_t tap_i = 0;
