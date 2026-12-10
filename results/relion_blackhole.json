@@ -1,6 +1,6 @@
 {
   "schema": "tt-cryo/relion-blackhole/v1",
-  "date": "2026-12-08",
+  "date": "2026-12-10",
   "host": "Tenstorrent Blackhole QuietBox (1x Blackhole card, AMD EPYC host)",
   "baseline_commit": "c273f58",
   "preset": "workstation (TT_RELION_MULTI2D_HIFI4=1, TT_RELION_COARSE_HIFI4=0, TT_RELION_COARSE_MIN_WORK=1000000, TT_RELION_BATCH=16, TT_RELION_BATCH_WAIT_MS=2)",
@@ -10,57 +10,59 @@
       "cpu_wall_s": 31.33,
       "main_tt_wall_s": 12.76,
       "main_tt_dev_s": 2.12,
-      "opt_tt_wall_s": 6.71,
-      "opt_tt_wall_min_s": 6.705,
+      "opt_tt_wall_s": 6.52,
+      "opt_tt_wall_min_s": 6.517,
       "opt_tt_dev_s": 1.006,
       "opt_tt_prod_s": 0.53,
       "opt_tt_imgdig_s": 0.454,
-      "speedup_vs_cpu": 4.67,
-      "speedup_vs_main_tt": 1.9,
+      "speedup_vs_cpu": 4.81,
+      "speedup_vs_main_tt": 1.96,
       "dev_speedup_vs_main_tt": 3.85,
-      "aiclk_mhz": "1343-1350",
+      "aiclk_mhz": "1350",
       "parity_vs_cpu": {
         "class_agreement": 1.0,
         "psi_mad_deg": 0.0,
         "weighted_class_corr": 1.0
       },
-      "prev_opt_tt_wall_s": 8.49,
+      "prev_opt_tt_wall_s": 6.71,
       "preset_overrides": "--pool 100 --preread_images (matching H100 best_fair_gpu), relion5-bp-tls.patch (lock-free TLS small-volume backprojector), -march=native -ffp-contract=off (standard -O3: 8.68 s)",
       "wave13_note": "Beats NVIDIA H100 SXM5 best_fair_gpu (9.35 s) RAW at 8.49 s (1.10x raw, 13.8x/$ DGX H100; 7.20 s warm) with exact 1.0 class agreement, 0.0 deg psi MAD, and 1.0 weighted class correlation.",
-      "wave25_note": "8.49 -> 6.705 s (-21.0%, 1.39x raw vs H100 9.35 s, 17.4x/$ DGX H100; 6.701 s 1-CQ fallback) at AICLK 1343-1350 MHz with production 2-CQ (num_command_queues=2, auto 1-CQ fallback), glibc mallopt(128MB, -1), bit-exact FP32 shift_combine TT-Metal kernel, ProgramDescriptor plan caches, relion5-tt-prewarm, and relion5-host-fast-w25.patch; exact 1.0 class agreement, 0.0 deg psi MAD, 1.0 corr, 0 NaNs."
+      "wave25_note": "8.49 -> 6.705 s (-21.0%, 1.39x raw vs H100 9.35 s, 17.4x/$ DGX H100; 6.701 s 1-CQ fallback) at AICLK 1343-1350 MHz with production 2-CQ (num_command_queues=2, auto 1-CQ fallback), glibc mallopt(128MB, -1), bit-exact FP32 shift_combine TT-Metal kernel, ProgramDescriptor plan caches, relion5-tt-prewarm, and relion5-host-fast-w25.patch; exact 1.0 class agreement, 0.0 deg psi MAD, 1.0 corr, 0 NaNs.",
+      "refine3d_rtx6000_note": "6.71 -> 6.517 s (-2.9%, 1.43x raw vs H100 9.35 s, 17.9x/$ DGX H100) at AICLK 1350 MHz with fused shift_turn_combine_reim + half-K norm B2_half + OpenMP operand packing + 4x4 SIMD diff2_coarse; exact 1.0 class agreement, 0.0 deg psi MAD, 0.99999999 class corr, 0 NaNs."
     },
     "class2d_vdam_256_k50_1k_10it": {
       "dataset": "EMPIAR-10028 subset (1,000 particles, box 256, K=50, 10 VDAM iters, --j 16)",
       "cpu_wall_s": 98.4,
       "main_tt_wall_s": 30.28,
       "main_tt_dev_s": 7.23,
-      "opt_tt_wall_s": 14.7,
-      "opt_tt_wall_min_s": 14.7,
+      "opt_tt_wall_s": 12.14,
+      "opt_tt_wall_min_s": 11.833,
       "opt_tt_dev_s": 1.71,
       "opt_tt_prod_s": 0.281,
       "opt_tt_imgdig_s": 0.436,
-      "speedup_vs_cpu": 6.69,
-      "speedup_vs_main_tt": 2.06,
+      "speedup_vs_cpu": 8.11,
+      "speedup_vs_main_tt": 2.49,
       "dev_speedup_vs_main_tt": 4.49,
-      "aiclk_mhz": "1318-1350",
+      "aiclk_mhz": "1350",
       "parity_vs_cpu": {
         "class_agreement": 1.0,
         "psi_mad_deg": 0.0,
         "weighted_class_corr": 0.999999
       },
-      "prev_opt_tt_wall_s": 17.77,
+      "prev_opt_tt_wall_s": 14.7,
       "preset_overrides": "--preread_images, relion5-bp-tls.patch (lock-free TLS small-volume backprojector + 2D SGD LUT/SIMD, standard -O3)",
       "wave13_note": "17.77 -> 14.70 s (-17.3%, 1.44x raw vs H100 21.10 s) with exact 1.0 class agreement, 0.0 deg psi MAD, and 0.999999 weighted class correlation.",
-      "wave25_note": "Verified 2-CQ + shift_combine + plan caches + relion5-host-fast-w25.patch at AICLK 1325-1350 MHz: 13.729 s (-mavx2 -ffp-contract=off, class_agreement 0.999, weighted_corr 0.999999) and 14.962 s (standard -O3, exact 1.0 class agreement) under co-tenant host loadavg 3.86-21.7, 0 NaNs."
+      "wave25_note": "Verified 2-CQ + shift_combine + plan caches + relion5-host-fast-w25.patch at AICLK 1325-1350 MHz: 13.729 s (-mavx2 -ffp-contract=off, class_agreement 0.999, weighted_corr 0.999999) and 14.962 s (standard -O3, exact 1.0 class agreement) under co-tenant host loadavg 3.86-21.7, 0 NaNs.",
+      "refine3d_rtx6000_note": "14.70 -> 12.139 s median (11.833 s min, -19.5%; 1.78x raw min vs H100 21.10 s, 22.3x/$ DGX H100) at AICLK 1350 MHz with fused shift_turn_combine_reim + half-K norm B2_half + OpenMP operand packing; class_agreement 0.999, classes_pcc 0.999998, 0 NaNs."
     },
     "class3d_40a_256_k3_200_2it": {
       "dataset": "EMPIAR-10028 subset (200 particles, box 256, K=3, ini_high=40 A, 2 iters, --j 16)",
       "cpu_wall_s": 20.13,
       "main_tt_wall_s": 15.4,
-      "opt_tt_wall_s": 9.66,
+      "opt_tt_wall_s": 9.63,
       "opt_tt_dev_s": 1.41,
-      "speedup_vs_cpu": 2.08,
-      "speedup_vs_main_tt": 1.59,
+      "speedup_vs_cpu": 2.09,
+      "speedup_vs_main_tt": 1.6,
       "aiclk_mhz": "1343-1350",
       "parity_vs_cpu": {
         "class_agreement": 1.0,
@@ -80,7 +82,8 @@
       "dev_speedup_vs_prev_opt": 2.3,
       "preset_overrides": "--pool 100 --preread_images, relion5-bp-tls.patch",
       "wave13_note": "10.55 -> 9.70 s (-8.1%, 1.19x raw vs H100 11.57 s) with exact 1.0 class agreement, [1.0, 1.0, 1.0] map Pearsons, and 1.0 FSC.",
-      "wave25_note": "9.70 -> 9.656 s (1.20x raw vs H100 11.57 s, dev_s 1.415 s, 10.100 s 1-CQ fallback) at AICLK 1331-1350 MHz with exact [1.0, 1.0, 1.0] map Pearsons and 1.0 FSC, 0 NaNs."
+      "wave25_note": "9.70 -> 9.656 s (1.20x raw vs H100 11.57 s, dev_s 1.415 s, 10.100 s 1-CQ fallback) at AICLK 1331-1350 MHz with exact [1.0, 1.0, 1.0] map Pearsons and 1.0 FSC, 0 NaNs.",
+      "refine3d_rtx6000_note": "Verified 9.626 s at AICLK 1350 MHz with shift_turn_combine_reim (cb_zero padding) + relion5-host-fast-w25.patch; exact [1.0, 1.0, 1.0] map Pearsons, 0 NaNs."
     },
     "class3d_15a_256_k3_400_3it": {
       "dataset": "EMPIAR-10028 subset (400 particles, box 256, K=3, ini_high=15 A, 3 iters, --j 16)",
@@ -103,14 +106,15 @@
       },
       "prev_opt_tt_wall_s": 14.27,
       "prev_opt_tt_dev_s": 5.04,
-      "opt_tt_proj_s": 2.61,
+      "opt_tt_proj_s": 2.51,
       "opt_tt_read_s": 0.2,
       "speedup_vs_prev_opt": 1.05,
       "dev_speedup_vs_prev_opt": 1.33,
       "preset_overrides": "TT_RELION_FAST_FOLD=1 (in-L1 FOLD=4 SFPU lane fold inside proj_rot), fused TwoSum d2_assemble, TT_RELION_STAGE_DUE=1, TT_RELION_FINE_MIN_WORK=3000000",
       "wave11_note": "Bit-exact (no-FMA, 0.00e+00 max_abs_err) fused 1-pass SFPI d2 + lerps in proj_rot/compute.cpp: proj_rot NC=2 FOLD=4 7.633 -> 6.965 ms (-8.8%), NC=1 FOLD=4 4.270 -> 4.139 ms (-3.1%), c3d15 proj_s 2.66 -> 2.61 s with 1.0 exact parity; 4-way stage ablation confirms 2.68 ms 8-bank DRAM 64B random-read floor + 2.58 ms RV32IM AoS->SoA transpose ceiling.",
       "wave13_note": "14.27 -> 13.55 s (-5.1%, 1.25x raw vs H100 16.88 s) with --pool 100 --preread_images, relion5-bp-tls.patch, and -march=native -ffp-contract=off; exact 1.0 parity.",
-      "wave25_note": "Verified 2-CQ + shift_combine + plan caches + relion5-host-fast-w25.patch at AICLK 1331-1350 MHz: 14.187 s under co-tenant host loadavg 3.86-12.2 (keeping quiet-box Wave 13 13.55 s) with exact [1.0, 1.0, 1.0] map Pearsons and 1.0 FSC, 0 NaNs."
+      "wave25_note": "Verified 2-CQ + shift_combine + plan caches + relion5-host-fast-w25.patch at AICLK 1331-1350 MHz: 14.187 s under co-tenant host loadavg 3.86-12.2 (keeping quiet-box Wave 13 13.55 s) with exact [1.0, 1.0, 1.0] map Pearsons and 1.0 FSC, 0 NaNs.",
+      "refine3d_rtx6000_note": "Verified 13.576 s (proj_s 2.61 -> 2.508 s) at AICLK 1350 MHz with shift_turn_combine_reim (cb_zero Kp padding) + cand/rmin/fold plan caches + relion5-host-fast-w25.patch; bit-exact parity vs origin/main ([0.9999, 1.0000, 1.0000] map Pearsons), 0 NaNs."
     },
     "initial_model_vdam_64_k1_500_20it": {
       "dataset": "RELION 5.0 tutorial beta-gal (500 particles, box 64, K=1, 20 VDAM iters, --j 16)",
@@ -154,22 +158,23 @@
       "wave15_note": "19.73 -> 14.71 s benchlocked (12.55 s warm pre-benchlock with sqrtf pre-multiply in diff2_fine_2D, beating NVIDIA H100 SXM5 13.79 s RAW by 1.10x and 13.7x/$ DGX H100; 15.55 s at standard -O3). relion5-host-fast.patch slashes convertAllSquaredDifferencesToWeightsCoarse sort 13.1x (51.44 -> 3.81 cpu-s) via a 2048-bucket IEEE-754 float radix histogram and cuts Diff2CALL 44% (48.73 -> 26.72 cpu-s) via packed contiguous active-pixel diff2_fine_2D; exact 1.0 Pearson and 1.0 FSC (>15 A, >20 A), FSC=0.5 7.08 A.",
       "speedup_vs_h100_raw": 1.13,
       "wave18_note": "14.71 -> 12.17 s benchlocked median (12.08 s min across 3 runs at AICLK 1325-1350 MHz, 1.13x raw vs NVIDIA H100 SXM5 13.79 s, 14.16x/$ DGX H100). Enabling tight_rows=True ({256, 384, 512} buckets) by default in Resident._d2_operands, prep_d2, and d2 cuts Ozaki rows_padded 40% (684,576 -> 410,784), dev_s 7.42 -> 6.24 s, and prod_s 3.43 -> 2.87 s with exact 1.000000 Pearson and 1.000000 FSC (>15 A, >20 A) parity.",
-      "wave25_note": "Device time dev_s 6.24 -> 5.842 s (5.596 s min; prod_s 2.87 -> 2.425 s, imgdig_s 1.90 -> 1.836 s; 2-CQ beats 1-CQ 6.018 s) at AICLK 1318-1350 MHz via bit-exact shift_combine kernel, d2_assemble(scale2=True), cached Bte/B2te + tea/tea2 reuse, and ProgramDescriptor plan caches; wall 13.918 s (13.299 s min) under co-tenant host loadavg 3.86-10.15 (keeping quiet-box Wave 18 median 12.17 s); exact 1.0 Pearson and FSC, 0 NaNs."
+      "wave25_note": "Device time dev_s 6.24 -> 5.842 s (5.596 s min; prod_s 2.87 -> 2.425 s, imgdig_s 1.90 -> 1.836 s; 2-CQ beats 1-CQ 6.018 s) at AICLK 1318-1350 MHz via bit-exact shift_combine kernel, d2_assemble(scale2=True), cached Bte/B2te + tea/tea2 reuse, and ProgramDescriptor plan caches; wall 13.918 s (13.299 s min) under co-tenant host loadavg 3.86-10.15 (keeping quiet-box Wave 18 median 12.17 s); exact 1.0 Pearson and FSC, 0 NaNs.",
+      "refine3d_rtx6000_note": "Verified exact 1.000000 (0.99999998) map Pearson and 0 NaNs at AICLK 1350 MHz on final shift_turn_combine_reim + cb_zero + relion5-host-fast-w25.patch (keeping quiet-box Wave 18 median 12.17 s)."
     },
     "refine3d_mpi_64_500": {
       "dataset": "RELION 5.0 tutorial beta-gal (500 particles, box 64, D2, gold-standard Auto-Refine MPI -np 3, --j 8)",
       "h100_sxm5_wall_s": 20.94,
       "a100_sxm4_wall_s": 41.86,
-      "prev_opt_tt_wall_s": 12.7,
+      "prev_opt_tt_wall_s": 11.87,
       "prev_opt_tt_chips": 2,
-      "opt_tt_wall_s": 11.87,
+      "opt_tt_wall_s": 9.38,
       "opt_tt_wall_rep2_s": 12.82,
       "opt_tt_chips": 1,
       "opt_tt_dev_s": 0.216,
-      "speedup_vs_prev_tt": 3.07,
-      "speedup_vs_h100_raw": 1.76,
-      "speedup_vs_a100_raw": 3.53,
-      "perf_per_dollar_vs_dgx_h100": 22.0,
+      "speedup_vs_prev_tt": 1.27,
+      "speedup_vs_h100_raw": 2.23,
+      "speedup_vs_a100_raw": 4.46,
+      "perf_per_dollar_vs_dgx_h100": 27.9,
       "aiclk_mhz": "1343-1350",
       "final_resolution_a": 8.71385,
       "parity_vs_cpu": {
@@ -181,8 +186,69 @@
       },
       "preset_overrides": "1x Blackhole chip shared by MPI worker ranks via device_server.py --listen AF_UNIX socket (TT_RELION_SHARED_CHIP=auto), TT_RELION_COARSE_MIN_WORK=5000000, TT_RELION_FINE_MIN_WORK=5000000, --pool 100 --preread_images, relion5-bp-tls.patch + relion5-host-fast.patch, standard -O3",
       "wave15_note": "39.01 s on 2x BH (3.35x/$ DGX H100) -> 12.70 s on 1x BH (12.82 s rep 2; 3.07x faster on half the silicon, 1.65x faster RAW than NVIDIA H100 SXM5 20.94 s, 20.61x/$ DGX H100). Multi-client device_server.py --listen lets both MPI worker ranks share one leased chip cleanly; exact 1.0 full/half1/half2 Pearson, 1.0 FSC (>15 A), and 8.71385 A final resolution.",
-      "opt_tt_wall_1cq_s": 11.78,
-      "wave25_note": "12.70 -> 11.869 s (11.781 s 1-CQ fallback, dev_s 0.58 -> 0.216 s = 2.69x faster, 1.76x raw vs H100 20.94 s, 22.1x/$ DGX H100) at AICLK 1343-1350 MHz with 2-CQ shared device_server, relion5-tt-prewarm, and relion5-host-fast-w25.patch (diff2_coarse active-pixel + hoisted shifts, wavg_ref3D hoisted live_ts, weights_exponent_coarse nested SIMD); exact 1.0 full/half1/half2 Pearson and FSC, 0 NaNs."
+      "opt_tt_wall_1cq_s": 9.446,
+      "wave25_note": "12.70 -> 11.869 s (11.781 s 1-CQ fallback, dev_s 0.58 -> 0.216 s = 2.69x faster, 1.76x raw vs H100 20.94 s, 22.1x/$ DGX H100) at AICLK 1343-1350 MHz with 2-CQ shared device_server, relion5-tt-prewarm, and relion5-host-fast-w25.patch (diff2_coarse active-pixel + hoisted shifts, wavg_ref3D hoisted live_ts, weights_exponent_coarse nested SIMD); exact 1.0 full/half1/half2 Pearson and FSC, 0 NaNs.",
+      "opt_tt_wall_min_s": 9.153,
+      "speedup_vs_h100_raw_min": 2.29,
+      "perf_per_dollar_vs_dgx_h100_min": 28.6,
+      "refine3d_rtx6000_note": "11.87 -> 9.383 s warm median (9.153 s min, -22.9%; 9.446 s 1-CQ fallback; 2.23x raw median / 2.29x raw min vs H100 SXM5 20.94 s, 27.9x/$ median / 28.6x/$ min DGX H100) at AICLK 1350 MHz with shared device_server fast idle teardown (TT_RELION_SHARED_IDLE_S=0.15), bit-exact 4x4 SIMD diff2_coarse + 4-way SIMD diff2_fine_2D + double-precision phase-sum wavg_ref3D in relion5-host-fast-w25.patch, fused shift_turn_combine_reim kernel, and half-K norm B2_half; 8.71385 A final resolution, 0 NaNs."
+    },
+    "refine3d_box360_empiar10028_ab": {
+      "dataset": "EMPIAR-10028 80S ribosome (box 360, top-6 Galaxy coarse P buckets P=285..51177 + fine P=25933/51177 shells, interleaved A/B under benchlock)",
+      "baseline_commit": "a09d95c",
+      "aiclk_mhz": "1318-1350 (median 1350)",
+      "nans": 0,
+      "coarse_buckets_ms": {
+        "P285_O4608": {
+          "base_ms": 1.984,
+          "opt_ms": 1.98,
+          "speedup": 1.0
+        },
+        "P1021_O4608": {
+          "base_ms": 2.233,
+          "opt_ms": 2.215,
+          "speedup": 1.01
+        },
+        "P4493_O4608": {
+          "base_ms": 4.21,
+          "opt_ms": 3.252,
+          "speedup": 1.29
+        },
+        "P15549_O4608": {
+          "base_ms": 13.281,
+          "opt_ms": 7.916,
+          "speedup": 1.68
+        },
+        "P25933_O4608": {
+          "base_ms": 20.583,
+          "opt_ms": 9.981,
+          "speedup": 2.06
+        },
+        "P51177_O1024": {
+          "base_ms": 31.614,
+          "opt_ms": 11.392,
+          "speedup": 2.78
+        }
+      },
+      "fine_buckets_ms": {
+        "P25933_shells": {
+          "base_ms": 32.717,
+          "opt_ms": 32.919,
+          "d2_diff": 0.0,
+          "row_diff": 0.0
+        },
+        "P51177_shells": {
+          "base_ms": 37.411,
+          "opt_ms": 36.703,
+          "d2_diff": 0.0,
+          "row_diff": 0.0
+        }
+      },
+      "galaxy_weighted_top6_coarse_base_s": 423.5,
+      "galaxy_weighted_top6_coarse_opt_s": 304.7,
+      "galaxy_weighted_top6_coarse_speedup": 1.39,
+      "galaxy_weighted_top6_coarse_pct_faster": 28.1,
+      "note": "Benchlocked interleaved A/B on 1x Blackhole card (origin/main @ a09d95c vs opt, AICLK 1350 MHz, 0 NaNs): fused shift_turn_combine_reim (eliminating V upload and halving trig ops), half-K norm B2_half, OpenMP shift_operands_reim_c, OCH_HIFI4=12288, and plan caches cut Galaxy-weighted top-6 coarse P buckets from 423.5 s to 304.7 s (1.39x, -28.1%; up to 2.78x / -64.0% at P=51177)."
     }
   }
 }
