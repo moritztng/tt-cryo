@@ -9,7 +9,6 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
-#include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_unary/rounding.h"
 #include "api/compute/eltwise_unary/trigonometry.h"
 #include "api/compute/tile_move_copy.h"
@@ -46,20 +45,7 @@ void kernel_main() {
             cur_rlen = rlen;
         }
 
-        if (kt >= KT) {
-            for (uint32_t r = 0; r < rlen; ++r) {
-                tile_regs_acquire();
-                fill_tile_init();
-                fill_tile(0, 0.0f);
-                tile_regs_commit();
-                tile_regs_wait();
-                cb_reserve_back(cb_out, 1);
-                pack_tile(0, cb_out);
-                tile_regs_release();
-                cb_push_back(cb_out, 1);
-            }
-            continue;
-        }
+        if (kt >= KT) continue;
 
         cb_wait_front(cb_xy, 2);
         if (NBT == 1) cb_wait_front(cb_uv, 2);

@@ -19,7 +19,12 @@ void kernel_main() {
     const uint32_t Q_TOT = KT_HALF + (KPT - KT);
 
     const auto out_gen = TensorAccessor(out_args, out_addr, 4096);
-    constexpr uint32_t cb_out = 16;
+    constexpr uint32_t cb_out = 16, cb_zero = 17;
+    const uint32_t zero_l1 = get_write_ptr(cb_zero);
+    if (KPT > KT) {
+        volatile uint32_t* zp = reinterpret_cast<volatile uint32_t*>(zero_l1);
+        for (uint32_t i = 0; i < 1024; ++i) zp[i] = 0u;
+    }
 
     for (uint32_t u = first; u < first + count; ++u) {
         const uint32_t rg = u / Q_TOT;
@@ -29,10 +34,7 @@ void kernel_main() {
         if (q >= KT_HALF) {
             const uint32_t kt = KT + (q - KT_HALF);
             for (uint32_t r = 0; r < rlen; ++r) {
-                cb_wait_front(cb_out, 1);
-                noc_async_write_tile((rt0 + r) * KPT + kt, out_gen, get_read_ptr(cb_out));
-                noc_async_writes_flushed();
-                cb_pop_front(cb_out, 1);
+                noc_async_write_tile((rt0 + r) * KPT + kt, out_gen, zero_l1);
             }
         } else {
             const uint32_t c = q / WT;
