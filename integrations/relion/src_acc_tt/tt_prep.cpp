@@ -377,6 +377,7 @@ bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float no
 	if (it == sh.map.end()) return false;
 	const auto &e = it->second;
 	if (e.dx != dx || e.dy != dy || e.cur != cur || e.n != n) return false;
+	if (!fnomask_out || !fimg_out) return true;
 	const size_t nf = e.fnomask.size();
 	const double nc = (double)normcorr;
 	const float *fn = e.fnomask.data(), *fi = e.fimg.data();
