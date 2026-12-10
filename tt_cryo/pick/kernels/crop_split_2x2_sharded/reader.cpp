@@ -1,19 +1,21 @@
 // SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
 // SPDX-License-Identifier: Apache-2.0
 //
-// Single-pass dual-row-cached HEIGHT_SHARDED TILE -> (c0: L1 RM, c1: DRAM 4KB-page RM)
+// Single-pass HEIGHT_SHARDED (TILE or ROW_MAJOR) -> (c0: L1 RM, c1: DRAM 4KB-page RM)
 // border-crop + 2x2 sub-phase split for 128-ch bf16 Topaz dense s=8.
-// Uses double-buffered 4 KB staging (16 rows/page -> 16x fewer DRAM writes) when PAGE_4KB==1.
+// When SRC_IS_RM==1, issues pipelined 256B NoC reads directly into c0 and double-buffered
+// 4 KB staging with zero CPU copies and zero tile-face unpacking.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
     constexpr auto c1_args = TensorAccessorArgs<0>();
-    constexpr uint32_t base     = c1_args.next_compile_time_args_offset();
-    constexpr uint32_t cb_trow  = get_compile_time_arg_val(base + 0);
-    constexpr uint32_t cb_stg   = get_compile_time_arg_val(base + 1);
-    constexpr uint32_t PAGE_4KB = get_compile_time_arg_val(base + 2);
+    constexpr uint32_t base      = c1_args.next_compile_time_args_offset();
+    constexpr uint32_t cb_trow   = get_compile_time_arg_val(base + 0);
+    constexpr uint32_t cb_stg    = get_compile_time_arg_val(base + 1);
+    constexpr uint32_t PAGE_4KB  = get_compile_time_arg_val(base + 2);
+    constexpr uint32_t SRC_IS_RM = get_compile_time_arg_val(base + 3);
 
     const uint32_t p_start       = get_arg_val<uint32_t>(0);
     const uint32_t p_count       = get_arg_val<uint32_t>(1);
@@ -34,12 +36,83 @@ void kernel_main() {
     constexpr uint32_t STG_BATCH  = 16;    // 4096 B
 
     const auto s_c1 = TensorAccessor(c1_args, c1_addr, PAGE_4KB ? 4096u : ROW_BYTES);
-    const uint32_t trow0_l1 = get_write_ptr(cb_trow);
-    const uint32_t trow1_l1 = trow0_l1 + TROW_BYTES;
     const uint32_t stg0_l1  = get_write_ptr(cb_stg);
     const uint32_t stg1_l1  = stg0_l1 + STG_BATCH * ROW_BYTES;
     const uint32_t sub_px   = ch * cw;
 
+    uint32_t sub = p_start / sub_px;
+    uint32_t rem = p_start - sub * sub_px;
+    uint32_t oy  = rem / cw;
+    uint32_t ox  = rem - oy * cw;
+    const uint32_t c0_base = c0_addr + local_row_off * ROW_BYTES;
+
+    if constexpr (SRC_IS_RM == 1) {
+        const uint32_t per_h_in = tr_per_core << 5;
+        uint32_t pix0 = (crop + (oy << 1)) * hw + (crop + (ox << 1) + sub);
+        uint32_t sc0  = pix0 / per_h_in;
+        uint32_t r0   = pix0 - sc0 * per_h_in;
+        uint32_t pix1 = pix0 + hw;
+        uint32_t sc1  = pix1 / per_h_in;
+        uint32_t r1   = pix1 - sc1 * per_h_in;
+
+        uint32_t done = 0;
+        uint32_t buf_idx = 0;
+        bool inflight = false;
+        while (done < p_count) {
+            const uint32_t n = (p_count - done) < STG_BATCH ? (p_count - done) : STG_BATCH;
+            const uint32_t cur_stg = (buf_idx & 1u) ? stg1_l1 : stg0_l1;
+            for (uint32_t k = 0; k < n; ++k) {
+                const uint32_t xy0 = get_common_arg_val<uint32_t>(8 + sc0);
+                const uint32_t xy1 = get_common_arg_val<uint32_t>(8 + sc1);
+                noc_async_read(
+                    get_noc_addr(xy0 >> 16, xy0 & 0xFFFFu, src_addr + r0 * ROW_BYTES),
+                    c0_base + (done + k) * ROW_BYTES,
+                    ROW_BYTES
+                );
+                noc_async_read(
+                    get_noc_addr(xy1 >> 16, xy1 & 0xFFFFu, src_addr + r1 * ROW_BYTES),
+                    cur_stg + k * ROW_BYTES,
+                    ROW_BYTES
+                );
+                if (++ox == cw) {
+                    ox = 0;
+                    if (++oy == ch) {
+                        oy = 0;
+                        ++sub;
+                    }
+                    pix0 = (crop + (oy << 1)) * hw + (crop + sub);
+                    sc0  = pix0 / per_h_in;
+                    r0   = pix0 - sc0 * per_h_in;
+                    pix1 = pix0 + hw;
+                    sc1  = pix1 / per_h_in;
+                    r1   = pix1 - sc1 * per_h_in;
+                } else {
+                    r0 += 2;
+                    if (r0 >= per_h_in) { r0 -= per_h_in; ++sc0; }
+                    r1 += 2;
+                    if (r1 >= per_h_in) { r1 -= per_h_in; ++sc1; }
+                }
+            }
+            noc_async_read_barrier();
+            if constexpr (PAGE_4KB == 1) {
+                if (inflight) noc_async_write_barrier();
+                noc_async_write_page((p_start + done) >> 4, s_c1, cur_stg);
+                inflight = true;
+                ++buf_idx;
+            } else {
+                for (uint32_t k = 0; k < n; ++k) {
+                    noc_async_write_page(p_start + done + k, s_c1, cur_stg + k * ROW_BYTES);
+                }
+                noc_async_write_barrier();
+            }
+            done += n;
+        }
+        if (inflight) noc_async_write_barrier();
+        return;
+    }
+
+    const uint32_t trow0_l1 = get_write_ptr(cb_trow);
+    const uint32_t trow1_l1 = trow0_l1 + TROW_BYTES;
     uint32_t last_tr0 = 0xFFFFFFFFu;
     uint32_t last_tr1 = 0xFFFFFFFFu;
 
@@ -66,12 +139,6 @@ void kernel_main() {
             dst64 += 8;
         }
     };
-
-    uint32_t sub = p_start / sub_px;
-    uint32_t rem = p_start - sub * sub_px;
-    uint32_t oy  = rem / cw;
-    uint32_t ox  = rem - oy * cw;
-    const uint32_t c0_base = c0_addr + local_row_off * ROW_BYTES;
 
     uint32_t done = 0;
     uint32_t buf_idx = 0;

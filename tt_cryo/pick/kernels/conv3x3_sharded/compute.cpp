@@ -141,12 +141,13 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(cb_out, m_cur * Nt);
         } else {
+            pack_reconfig_data_format(cb_out);
             pack_untilize_dest_init<Nt, Nt>(cb_out);
-            cb_reserve_back(cb_out, m_cur * Nt);
+            cb_reserve_back(cb_out, m_cur * 32);
             tile_regs_wait();
             pack_untilize_dest<Nt, Nt>(cb_out, m_cur);
             tile_regs_release();
-            cb_push_back(cb_out, m_cur * Nt);
+            cb_push_back(cb_out, m_cur * 32);
             pack_untilize_uninit(cb_in_tile);
         }
 
