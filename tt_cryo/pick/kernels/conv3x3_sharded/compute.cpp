@@ -68,7 +68,7 @@ void kernel_main() {
             cb_reserve_back(cb_res_tile, t_cur * Nt);
             for (uint32_t m = 0; m < t_cur; ++m) {
                 fast_tilize_block(cb_res_in, Nt, cb_res_tile);
-                cb_pop_front(cb_res_in, Nt);
+                cb_pop_front(cb_res_in, 32);
                 cb_push_back(cb_res_tile, Nt);
             }
             fast_tilize_uninit(cb_res_in, cb_res_tile);
