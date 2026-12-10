@@ -150,6 +150,19 @@ public:
 	void put(const char *name, const char *dtype, const void *data, size_t item, long ydim, long xdim);
 };
 
+// TT_RELION_PREP_CACHE=1: per-rank in-RAM cache of unscaled (normcorr=1) Fnomask, Fimg, power_img,
+// highres_Xi2_img, and Fctf keyed by (part_id, dx, dy, cur, n). Bounded by TT_RELION_PREP_CACHE_MB
+// (default 20480 MB per rank) so it cannot OOM.
+bool cache_enabled();
+bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float normcorr,
+                          double *fnomask_out, double *fimg_out,
+                          double *power_out, double &highres_xi2_out);
+void cache_store_img_f64(long part_id, int dx, int dy, int cur, int n,
+                         const double *fnomask_base, const double *fimg_base,
+                         const double *power_base, double highres_xi2_base);
+bool cache_lookup_ctf(long part_id, int ydim, int xdim, double *ctf_out);
+void cache_store_ctf(long part_id, int ydim, int xdim, const double *ctf_in);
+
 }
 
 #endif

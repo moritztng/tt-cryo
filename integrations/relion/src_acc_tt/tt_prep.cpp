@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -317,6 +318,157 @@ void Record::put(const char *name, const char *dtype, const void *data, size_t i
 {
 	fprintf(f, "%s %s %ld %ld\n", name, dtype, ydim, xdim);
 	fwrite(data, item, (size_t)ydim * xdim, f);
+}
+
+bool cache_enabled()
+{
+	static const bool on = [] { const char *e = getenv("TT_RELION_PREP_CACHE"); return e && e[0] != '0' && e[0] != '\0'; }();
+	return on;
+}
+
+namespace
+{
+struct ImgCacheEntry
+{
+	int dx = 0, dy = 0, cur = 0, n = 0;
+	std::vector<float> fnomask;
+	std::vector<float> fimg;
+	std::vector<double> power;
+	double highres_xi2 = 0.0;
+	size_t bytes() const
+	{
+		return fnomask.size() * sizeof(float) + fimg.size() * sizeof(float) + power.size() * sizeof(double) + sizeof(*this);
+	}
+};
+
+struct CtfCacheEntry
+{
+	int ydim = 0, xdim = 0;
+	std::vector<float> ctf;
+	size_t bytes() const { return ctf.size() * sizeof(float) + sizeof(*this); }
+};
+
+constexpr size_t CACHE_SHARDS = 256;
+struct ImgShard { std::mutex m; std::unordered_map<long, ImgCacheEntry> map; };
+struct CtfShard { std::mutex m; std::unordered_map<long, CtfCacheEntry> map; };
+
+ImgShard g_img_shards[CACHE_SHARDS];
+CtfShard g_ctf_shards[CACHE_SHARDS];
+std::atomic<size_t> g_cache_bytes{0};
+
+size_t cache_limit_bytes()
+{
+	static const size_t lim = [] {
+		const char *e = getenv("TT_RELION_PREP_CACHE_MB");
+		size_t mb = e ? (size_t)strtoull(e, nullptr, 10) : 20480UL;
+		return mb * 1024UL * 1024UL;
+	}();
+	return lim;
+}
+}
+
+bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float normcorr,
+                          double *fnomask_out, double *fimg_out,
+                          double *power_out, double &highres_xi2_out)
+{
+	auto &sh = g_img_shards[(size_t)part_id & (CACHE_SHARDS - 1)];
+	std::lock_guard<std::mutex> lk(sh.m);
+	auto it = sh.map.find(part_id);
+	if (it == sh.map.end()) return false;
+	const auto &e = it->second;
+	if (e.dx != dx || e.dy != dy || e.cur != cur || e.n != n) return false;
+	const size_t nf = e.fnomask.size();
+	const double nc = (double)normcorr;
+	const float *fn = e.fnomask.data(), *fi = e.fimg.data();
+	#pragma omp simd
+	for (size_t i = 0; i < nf; i++) fnomask_out[i] = (double)fn[i] * nc;
+	#pragma omp simd
+	for (size_t i = 0; i < nf; i++) fimg_out[i] = (double)fi[i] * nc;
+	if (cur < n && power_out)
+	{
+		const double nc2 = nc * nc;
+		const size_t np = e.power.size();
+		const double *pw = e.power.data();
+		#pragma omp simd
+		for (size_t i = 0; i < np; i++) power_out[i] = pw[i] * nc2;
+		highres_xi2_out = e.highres_xi2 * nc2;
+	}
+	else
+	{
+		highres_xi2_out = 0.0;
+	}
+	return true;
+}
+
+void cache_store_img_f64(long part_id, int dx, int dy, int cur, int n,
+                         const double *fnomask_base, const double *fimg_base,
+                         const double *power_base, double highres_xi2_base)
+{
+	const size_t nf = 2UL * (size_t)cur * (size_t)(cur / 2 + 1);
+	const size_t np = (cur < n && power_base) ? (size_t)(n / 2 + 1) : 0UL;
+	const size_t need = 2UL * nf * sizeof(float) + np * sizeof(double) + sizeof(ImgCacheEntry);
+	auto &sh = g_img_shards[(size_t)part_id & (CACHE_SHARDS - 1)];
+	std::lock_guard<std::mutex> lk(sh.m);
+	auto it = sh.map.find(part_id);
+	const size_t old_b = (it != sh.map.end()) ? it->second.bytes() : 0UL;
+	if (need > old_b && g_cache_bytes.load(std::memory_order_relaxed) + (need - old_b) > cache_limit_bytes())
+		return;
+	auto &e = sh.map[part_id];
+	e.dx = dx; e.dy = dy; e.cur = cur; e.n = n;
+	e.fnomask.resize(nf);
+	e.fimg.resize(nf);
+	float *fn = e.fnomask.data(), *fi = e.fimg.data();
+	#pragma omp simd
+	for (size_t i = 0; i < nf; i++) fn[i] = (float)fnomask_base[i];
+	#pragma omp simd
+	for (size_t i = 0; i < nf; i++) fi[i] = (float)fimg_base[i];
+	if (np > 0)
+	{
+		e.power.assign(power_base, power_base + np);
+		e.highres_xi2 = highres_xi2_base;
+	}
+	else
+	{
+		e.power.clear();
+		e.highres_xi2 = 0.0;
+	}
+	if (need >= old_b) g_cache_bytes.fetch_add(need - old_b, std::memory_order_relaxed);
+	else g_cache_bytes.fetch_sub(old_b - need, std::memory_order_relaxed);
+}
+
+bool cache_lookup_ctf(long part_id, int ydim, int xdim, double *ctf_out)
+{
+	auto &sh = g_ctf_shards[(size_t)part_id & (CACHE_SHARDS - 1)];
+	std::lock_guard<std::mutex> lk(sh.m);
+	auto it = sh.map.find(part_id);
+	if (it == sh.map.end()) return false;
+	const auto &e = it->second;
+	if (e.ydim != ydim || e.xdim != xdim) return false;
+	const size_t n = e.ctf.size();
+	const float *src = e.ctf.data();
+	#pragma omp simd
+	for (size_t i = 0; i < n; i++) ctf_out[i] = (double)src[i];
+	return true;
+}
+
+void cache_store_ctf(long part_id, int ydim, int xdim, const double *ctf_in)
+{
+	const size_t n = (size_t)ydim * (size_t)xdim;
+	const size_t need = n * sizeof(float) + sizeof(CtfCacheEntry);
+	auto &sh = g_ctf_shards[(size_t)part_id & (CACHE_SHARDS - 1)];
+	std::lock_guard<std::mutex> lk(sh.m);
+	auto it = sh.map.find(part_id);
+	const size_t old_b = (it != sh.map.end()) ? it->second.bytes() : 0UL;
+	if (need > old_b && g_cache_bytes.load(std::memory_order_relaxed) + (need - old_b) > cache_limit_bytes())
+		return;
+	auto &e = sh.map[part_id];
+	e.ydim = ydim; e.xdim = xdim;
+	e.ctf.resize(n);
+	float *dst = e.ctf.data();
+	#pragma omp simd
+	for (size_t i = 0; i < n; i++) dst[i] = (float)ctf_in[i];
+	if (need >= old_b) g_cache_bytes.fetch_add(need - old_b, std::memory_order_relaxed);
+	else g_cache_bytes.fetch_sub(old_b - need, std::memory_order_relaxed);
 }
 
 }
