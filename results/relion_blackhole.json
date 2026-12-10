@@ -249,6 +249,67 @@
       "galaxy_weighted_top6_coarse_speedup": 1.39,
       "galaxy_weighted_top6_coarse_pct_faster": 28.1,
       "note": "Benchlocked interleaved A/B on 1x Blackhole card (origin/main @ a09d95c vs opt, AICLK 1350 MHz, 0 NaNs): fused shift_turn_combine_reim (eliminating V upload and halving trig ops), half-K norm B2_half, OpenMP shift_operands_reim_c, OCH_HIFI4=12288, and plan caches cut Galaxy-weighted top-6 coarse P buckets from 423.5 s to 304.7 s (1.39x, -28.1%; up to 2.78x / -64.0% at P=51177)."
+    },
+    "refine3d_box360_galaxy_w2_ab": {
+      "dataset": "EMPIAR-10028 80S ribosome (box 360 fine shells P=25933/51177 + 4-batch overlap + RELION 5 E2E suite, Blackhole Card 2)",
+      "baseline_commit": "0f354e8",
+      "aiclk_mhz": "1318-1350 (median 1350)",
+      "nans": 0,
+      "fine_buckets_ms": {
+        "P25933_shells": {
+          "origin_main_ms": 32.919,
+          "opt_med_ms": 16.53,
+          "opt_min_ms": 16.16,
+          "pct_faster_vs_main": 49.8,
+          "pcc_d2": 0.9999999999,
+          "pcc_rows": 1.0,
+          "nans": 0
+        },
+        "P51177_shells": {
+          "origin_main_ms": 36.703,
+          "opt_sync_4batch_ms": 23.53,
+          "opt_overlap_4batch_ms": 22.93,
+          "opt_single_min_ms": 23.43,
+          "opt_single_med_ms": 23.84,
+          "pct_faster_sync_vs_main": 35.9,
+          "pct_faster_overlap_vs_main": 37.5,
+          "pcc_d2": 0.9999999999,
+          "pcc_rows": 1.0,
+          "nans": 0
+        }
+      },
+      "e2e_parity_and_ab_cotenanted": {
+        "note": "Measured under benchlock with co-tenant loadavg 3.66-12.42 on sibling cards; exact 1.0 parity and 0 NaNs across all 6 RELION 5 workflows; interleaved base vs opt on same busy box confirms 1.42x speedup on Refine3D MPI 64 px (13.206 s -> 9.326 s) and 1.20x on Class2D EM (8.411 s -> 7.012 s).",
+        "refine3d_mpi_64_pearson": 1.0,
+        "refine3d_mpi_64_fsc_gt15A": 1.0,
+        "refine3d_mpi_64_res_A": 8.71385,
+        "refine3d_mpi_64_cotenanted_base_vs_opt_s": [
+          13.206,
+          9.326
+        ],
+        "class2d_em_256_agreement": 1.0,
+        "class2d_em_256_cotenanted_base_vs_opt_s": [
+          8.411,
+          7.012
+        ],
+        "class2d_vdam_256_agreement": 1.0,
+        "class3d_40a_256_agreement": 1.0,
+        "class3d_15a_256_agreement": 1.0,
+        "initmodel_vdam_64_pearson": 1.0,
+        "initmodel_vdam_64_fsc_gt15A": 1.0
+      },
+      "galaxy_32chip_projection_s": {
+        "pre_wave25_full18_s": 1338.0,
+        "wave1b_projected_s": 1080.0,
+        "lever_a_host_device_overlap_delta_s": -150.0,
+        "lever_b_batched_fine_blk16_delta_s": -128.0,
+        "lever_c_dynamic_work_stealing_delta_s": -85.0,
+        "lever_d_parallel_outside_em_it001_delta_s": -82.0,
+        "wave2_projected_total_s": 635.0,
+        "vs_8x_rtx_pro_6000_blackwell_747s_raw": 1.18,
+        "vs_8x_rtx_pro_6000_blackwell_per_dollar": 1.6
+      },
+      "note": "Wave 2 Levers A-D (proj_rot_blk16 ob_cap=4 + hoisted uint16 bias + SHELL_F32=1 + 2-CQ D2H overlap, async wavg_ref3D/backprojectRef3D + AVX2 cc_ref/wavg + dynamic MPI work-stealing in relion5-async-bp-cc-simd.patch, fast healpix sym in relion5-healpix-sym-fast.patch). Projected 32-chip Blackhole Galaxy EMPIAR-10028 Refine3D: 635 s (<= 680 s target, 1.18x raw and 1.60x/$ vs 8x RTX PRO 6000 Blackwell 747.09 s)."
     }
   }
 }
