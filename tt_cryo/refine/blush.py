@@ -21,6 +21,7 @@ import gzip
 import hashlib
 import json
 import math
+import struct
 import os
 from pathlib import Path
 import re
@@ -1895,6 +1896,7 @@ class _TTConvNormAct:
     conv2d_in_shard_spec: Any = None
     out_ch_offset: int = 0
     conv2d_packed16: bool = False
+    conv2d_cfg_presharded: Any = None
     w_im2col: Any = None
     gamma_f32: Any = None
     beta_f32: Any = None
@@ -2085,6 +2087,61 @@ class BlushUNetTTNN:
         self._outc_b = ttnn.from_torch(b_pad.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
         self._allocations.extend([self._outc_w, self._outc_b])
 
+        self._outc_w_p16: Any = None
+        self._outc_b_p16: Any = None
+        self._s64_sh_info: dict[str, Any] | None = None
+        if self.block_size == 64 and self.width == 16 and self._use_add_skip_merge:
+            w_bd = torch.zeros((1, 1, 32, 32), dtype=torch.bfloat16)
+            w_bd[0, 0, 0:16, 0:2] = w_out.T.to(torch.bfloat16)
+            w_bd[0, 0, 16:32, 16:18] = w_out.T.to(torch.bfloat16)
+            b_bd = torch.zeros((1, 1, 1, 32), dtype=torch.bfloat16)
+            b_bd[0, 0, 0, 0:2] = b_out.to(torch.bfloat16)
+            b_bd[0, 0, 0, 16:18] = b_out.to(torch.bfloat16)
+            self._outc_w_p16 = ttnn.from_torch(w_bd.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            self._outc_b_p16 = ttnn.from_torch(b_bd.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            self._allocations.extend([self._outc_w_p16, self._outc_b_p16])
+            s64_layers = [self.inc[0], self.inc[1], self.up[self.depth - 1][0], self.up[self.depth - 1][1]]
+            specs = [ly.conv2d_in_shard_spec for ly in s64_layers]
+            if all(sp is not None for sp in specs) and all(ly.conv2d_packed16 for ly in s64_layers):
+                s_grid, s_h, s_orient = specs[0]
+                if all(sp[1] == s_h and sp[2] == s_orient for sp in specs) and (s_h % 64 == 0):
+                    cores = ttnn.corerange_to_cores(s_grid, row_wise=True)
+                    ncores = len(cores)
+                    shard_rt = s_h // 32
+                    p_per_core = shard_rt // 2
+                    n_ptiles = (2 * ncores + 31) // 32
+                    z_pt = torch.zeros((1, 1, 32, n_ptiles * 32), dtype=torch.float32)
+                    ps1 = ttnn.from_torch(z_pt, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    ps2 = ttnn.from_torch(z_pt, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    self._allocations.extend([ps1, ps2])
+                    y_mcfg = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(s_grid, [p_per_core * 32, 32], s_orient))
+                    act_mcfg = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(s_grid, [shard_rt * 32, 32], s_orient))
+                    rt_dsa, rt_aff, rt_inc1, rt_up, rt_up4 = [], [], [], [], []
+                    for cid, c in enumerate(cores):
+                        r0 = cid * shard_rt
+                        ps = cid * p_per_core
+                        np_c = min(p_per_core, max(0, 4096 - ps))
+                        rt_dsa.append((c, [r0, np_c, cid]))
+                        rt_aff.append((c, [np_c]))
+                        rt_inc1.append((c, [np_c, ps]))
+                        rt_up.append((c, [ps, np_c]))
+                        rt_up4.append((c, [np_c, ps]))
+                    grid_all = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.grid.x - 1, self.grid.y - 1))})
+                    all_cores = ttnn.corerange_to_cores(grid_all, row_wise=True)
+                    nc_all = len(all_cores)
+                    rt_mp = []
+                    cur_t = 0
+                    for cid, c in enumerate(all_cores):
+                        cnt = 1024 // nc_all + (1 if cid < (1024 % nc_all) else 0)
+                        rt_mp.append((c, [cur_t, cnt]))
+                        cur_t += cnt
+                    self._s64_sh_info = {
+                        "grid": s_grid, "ncores": ncores, "shard_rt": shard_rt, "p_per_core": p_per_core,
+                        "n_ptiles": n_ptiles, "ps1": ps1, "ps2": ps2, "y_mcfg": y_mcfg, "act_mcfg": act_mcfg,
+                        "rt_dsa": rt_dsa, "rt_aff": rt_aff, "rt_inc1": rt_inc1, "rt_up": rt_up, "rt_up4": rt_up4,
+                        "grid_all": grid_all, "rt_mp": rt_mp,
+                    }
+
     def _load_conv_norm_act(
         self,
         state_dict: dict[str, torch.Tensor],
@@ -2202,7 +2259,7 @@ class BlushUNetTTNN:
         c2_in_shard_spec = None
         if spatial in (64, 32, 16, 8) and ((spatial == 8 and out_pad <= 128) or (spatial != 8 and out_pad <= 64)) and self.block_size == 64:
             c2_in_ch = in_ch if (spatial == 64 and in_ch == 2) else in_pad
-            c2_packed16 = (spatial == 32 and out_ch <= 16 and out_pad == 32)
+            c2_packed16 = (spatial in (32, 64) and out_ch <= 16 and out_pad == 32)
             c2_chunk_d = {64: 64, 32: 256, 16: 128, 8: 64}[spatial]
             w_src = w[:, :c2_in_ch, :, :, :]
             if c2_packed16:
@@ -2263,18 +2320,29 @@ class BlushUNetTTNN:
                 return_output_dim=True,
                 return_weights_and_bias=True,
             )
-            if spatial == 64 and c2_in_ch == 2:
+            c2_cfg_presharded = None
+            if spatial == 64:
                 try:
                     ospec = dummy_o.memory_config().shard_spec
                     if ospec is not None and (int(ospec.shape[0]) % 256 == 0):
                         c2_in_shard_spec = (ospec.grid, int(ospec.shape[0]), ospec.orientation)
+                        c2_cfg_presharded = ttnn.Conv2dConfig(
+                            weights_dtype=ttnn.bfloat8_b,
+                            shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                            act_block_h_override=256,
+                            deallocate_activation=True,
+                            reallocate_halo_output=False,
+                            enable_act_double_buffer=True,
+                            enable_weights_double_buffer=True,
+                            reshard_if_not_optimal=False,
+                        )
                 except Exception:
                     c2_in_shard_spec = None
             ttnn.deallocate(dummy_o)
             self._allocations.append(c2_w)
             if c2_b is not None:
                 self._allocations.append(c2_b)
-            for zs_b in ((1,) if spatial == 64 else ()):
+            for zs_b in ((1,) if (spatial == 64 and not c2_packed16) else ()):
                 zs_key = (spatial, out_pad, zs_b)
                 if zs_key not in self._zero_slices:
                     zs = ttnn.from_torch(
@@ -2314,6 +2382,7 @@ class BlushUNetTTNN:
             conv2d_in_shard_spec=c2_in_shard_spec if c2_w is not None else None,
             out_ch_offset=out_ch_offset,
             conv2d_packed16=c2_packed16,
+            conv2d_cfg_presharded=c2_cfg_presharded if c2_w is not None else None,
             w_im2col=w_im2col,
             gamma_f32=gamma_f32_tt,
             beta_f32=beta_f32_tt,
@@ -4200,6 +4269,260 @@ class BlushUNetTTNN:
             return out_t
         return out
 
+
+    def _dsa_stats_s64_p16(self, ob_sh: Any) -> Any:
+        ttnn = self.ttnn
+        info = self._s64_sh_info
+        assert info is not None
+        grid = info["grid"]
+        p_pc = info["p_per_core"]
+        ncores = info["ncores"]
+        ps1, ps2 = info["ps1"], info["ps2"]
+        y_sh = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, ncores * p_pc * 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, info["y_mcfg"]
+        )
+        def _cb(idx: int, n: int, dt: Any = ttnn.bfloat16, ps: int = 2048) -> Any:
+            return ttnn.CBDescriptor(total_size=n * ps, core_ranges=grid, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=ps)])
+        cbs = [
+            _cb(0, 8), _cb(1, 8), _cb(2, 8), _cb(3, 1), _cb(4, 1),
+            _cb(6, p_pc),
+            ttnn.cb_descriptor_from_sharded_tensor(16, y_sh),
+            _cb(17, 1, ttnn.float32, 4096), _cb(18, 1, ttnn.float32, 4096),
+            ttnn.cb_descriptor_from_sharded_tensor(24, ob_sh),
+        ]
+        r_p, c_p, w_p = self._s23_paths["dsa_s64_p16"]
+        ct_w = list(ttnn.TensorAccessorArgs(ps1).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(ps2).get_compile_time_args())
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(kernel_source=r_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=ttnn.TensorAccessorArgs(ob_sh).get_compile_time_args(),
+                                      common_runtime_args=[ob_sh.buffer_address()], runtime_args=info["rt_dsa"], config=ttnn.ReaderConfigDescriptor()),
+                ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_dsa"],
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4)),
+                ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=ct_w, common_runtime_args=[ps1.buffer_address(), ps2.buffer_address()],
+                                      runtime_args=info["rt_dsa"], config=ttnn.WriterConfigDescriptor()),
+            ], semaphores=[], cbs=cbs,
+        )
+        ttnn.generic_op([ob_sh, y_sh, ps1, ps2], prog)
+        return y_sh
+
+    def _stats_fin_s64_p16(self, gamma_f32: Any, beta_f32: Any) -> tuple[Any, Any]:
+        ttnn = self.ttnn
+        info = self._s64_sh_info
+        assert info is not None
+        ps1, ps2, n_pt = info["ps1"], info["ps2"], info["n_ptiles"]
+        g0 = self._c0_grid
+        sc = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.L1_MEMORY_CONFIG)
+        eb = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.L1_MEMORY_CONFIG)
+        def _cb(idx: int, n: int, dt: Any = ttnn.bfloat16, ps: int = 2048) -> Any:
+            return ttnn.CBDescriptor(total_size=n * ps, core_ranges=g0, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=ps)])
+        cbs = [
+            _cb(0, n_pt, ttnn.float32, 4096), _cb(1, n_pt, ttnn.float32, 4096),
+            _cb(2, 1, ttnn.float32, 4096), _cb(3, 1, ttnn.float32, 4096),
+            _cb(4, 1, ttnn.float32, 4096), _cb(5, 1, ttnn.float32, 4096), _cb(6, 1, ttnn.float32, 4096),
+            _cb(16, 1), _cb(17, 1),
+        ]
+        inv_n_bits = struct.unpack("<I", struct.pack("<f", 1.0 / 262144.0))[0]
+        eps_bits = struct.unpack("<I", struct.pack("<f", 1e-5))[0]
+        r_p, c_p, w_p = self._s23_paths["sfin_s64_p16"]
+        ct_r = (list(ttnn.TensorAccessorArgs(ps1).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(ps2).get_compile_time_args())
+                + list(ttnn.TensorAccessorArgs(gamma_f32).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(beta_f32).get_compile_time_args()))
+        ct_w = list(ttnn.TensorAccessorArgs(sc).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(eb).get_compile_time_args())
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(kernel_source=r_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=g0,
+                                      compile_time_args=ct_r, common_runtime_args=[ps1.buffer_address(), ps2.buffer_address(), gamma_f32.buffer_address(), beta_f32.buffer_address(), n_pt, inv_n_bits, eps_bits],
+                                      runtime_args=[], config=ttnn.ReaderConfigDescriptor()),
+                ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=g0,
+                                      compile_time_args=[], common_runtime_args=[n_pt], runtime_args=[],
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4)),
+                ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=g0,
+                                      compile_time_args=ct_w, common_runtime_args=[sc.buffer_address(), eb.buffer_address()],
+                                      runtime_args=[], config=ttnn.WriterConfigDescriptor()),
+            ], semaphores=[], cbs=cbs,
+        )
+        ttnn.generic_op([ps1, ps2, gamma_f32, beta_f32, sc, eb], prog)
+        return sc, eb
+
+    def _aff_silu_s64_p16_sh(self, y_sh: Any, sc: Any, eb: Any) -> Any:
+        ttnn = self.ttnn
+        info = self._s64_sh_info
+        assert info is not None
+        grid = info["grid"]
+        act_sh = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, info["ncores"] * info["shard_rt"] * 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, info["act_mcfg"]
+        )
+        def _cb(idx: int, n: int) -> Any:
+            return ttnn.CBDescriptor(total_size=n * 2048, core_ranges=grid, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)])
+        cbs = [
+            ttnn.cb_descriptor_from_sharded_tensor(0, y_sh),
+            _cb(1, 1), _cb(2, 1), _cb(3, 1), _cb(4, 1), _cb(16, 16),
+            ttnn.cb_descriptor_from_sharded_tensor(25, act_sh),
+        ]
+        r_p, c_p, w_p = self._s23_paths["aff_s64_p16_sh"]
+        ct_r = list(ttnn.TensorAccessorArgs(sc).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(eb).get_compile_time_args())
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(kernel_source=r_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=ct_r, common_runtime_args=[sc.buffer_address(), eb.buffer_address()],
+                                      runtime_args=[], config=ttnn.ReaderConfigDescriptor()),
+                ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_aff"],
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.LoFi)),
+                ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_aff"], config=ttnn.WriterConfigDescriptor()),
+            ], semaphores=[], cbs=cbs,
+        )
+        ttnn.generic_op([y_sh, sc, eb, act_sh], prog)
+        return act_sh
+
+    def _inc1_aff_skip_s64_p16(self, y_sh: Any, sc: Any, eb: Any) -> tuple[Any, Any]:
+        ttnn = self.ttnn
+        info = self._s64_sh_info
+        assert info is not None
+        grid = info["grid"]
+        act_p16 = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, info["ncores"] * info["p_per_core"] * 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, info["y_mcfg"]
+        )
+        skip0 = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, 4096 * 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        def _cb(idx: int, n: int) -> Any:
+            return ttnn.CBDescriptor(total_size=n * 2048, core_ranges=grid, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)])
+        cbs = [
+            ttnn.cb_descriptor_from_sharded_tensor(0, y_sh),
+            _cb(1, 1), _cb(2, 1), _cb(3, 1), _cb(4, 1),
+            ttnn.cb_descriptor_from_sharded_tensor(16, act_p16),
+        ]
+        r_p, c_p, w_p = self._s23_paths["inc1_aff_skip_p16"]
+        ct_r = list(ttnn.TensorAccessorArgs(sc).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(eb).get_compile_time_args())
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(kernel_source=r_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=ct_r, common_runtime_args=[sc.buffer_address(), eb.buffer_address()],
+                                      runtime_args=[], config=ttnn.ReaderConfigDescriptor()),
+                ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_inc1"],
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.LoFi)),
+                ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=ttnn.TensorAccessorArgs(skip0).get_compile_time_args(),
+                                      common_runtime_args=[skip0.buffer_address()], runtime_args=info["rt_inc1"], config=ttnn.WriterConfigDescriptor()),
+            ], semaphores=[], cbs=cbs,
+        )
+        ttnn.generic_op([y_sh, sc, eb, act_p16, skip0], prog)
+        return act_p16, skip0
+
+    def _mp3d_s64_p16_to_buf(self, act_p16: Any, pooled_all: Any, batch_k: int) -> None:
+        ttnn = self.ttnn
+        info = self._s64_sh_info
+        assert info is not None
+        g_all = info["grid_all"]
+        max_nt = max(a[1][1] for a in info["rt_mp"])
+        def _cb(idx: int, n: int) -> Any:
+            return ttnn.CBDescriptor(total_size=n * 2048, core_ranges=g_all, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)])
+        cbs = [_cb(0, 8), _cb(1, max_nt), _cb(16, 4), _cb(17, max_nt)]
+        r_p, c_p, w_p = self._s23_paths["mp3d_s64_p16"]
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(kernel_source=r_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=g_all,
+                                      compile_time_args=ttnn.TensorAccessorArgs(act_p16).get_compile_time_args(),
+                                      common_runtime_args=[act_p16.buffer_address()], runtime_args=info["rt_mp"], config=ttnn.ReaderConfigDescriptor()),
+                ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=g_all,
+                                      compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_mp"],
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.LoFi)),
+                ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=g_all,
+                                      compile_time_args=ttnn.TensorAccessorArgs(pooled_all).get_compile_time_args(),
+                                      common_runtime_args=[pooled_all.buffer_address(), batch_k], runtime_args=info["rt_mp"], config=ttnn.WriterConfigDescriptor()),
+            ], semaphores=[], cbs=cbs,
+        )
+        ttnn.generic_op([act_p16, pooled_all], prog)
+
+    def _upsample_add_s64_p16_sh(self, h_all: Any, skip0_p16: Any, batch_k: int) -> Any:
+        ttnn = self.ttnn
+        info = self._s64_sh_info
+        assert info is not None
+        grid = info["grid"]
+        cat_sh = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, info["ncores"] * info["shard_rt"] * 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, info["act_mcfg"]
+        )
+        def _cb(idx: int, n: int) -> Any:
+            return ttnn.CBDescriptor(total_size=n * 2048, core_ranges=grid, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)])
+        cbs = [_cb(0, 2), _cb(1, 8), _cb(2, info["p_per_core"]), _cb(3, 2), ttnn.cb_descriptor_from_sharded_tensor(16, cat_sh)]
+        r_p, c_p, w_p = self._s23_paths["up_add_s64_p16"]
+        u_t = self._up_w_mat_32_64
+        ct_r = list(ttnn.TensorAccessorArgs(u_t).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(h_all).get_compile_time_args())
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(kernel_source=r_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=ct_r, common_runtime_args=[u_t.buffer_address(), h_all.buffer_address(), batch_k * 1024],
+                                      runtime_args=info["rt_up"], config=ttnn.ReaderConfigDescriptor()),
+                ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_up"],
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2)),
+                ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=ttnn.TensorAccessorArgs(skip0_p16).get_compile_time_args(),
+                                      common_runtime_args=[skip0_p16.buffer_address()], runtime_args=info["rt_up"], config=ttnn.WriterConfigDescriptor()),
+            ], semaphores=[], cbs=cbs,
+        )
+        ttnn.generic_op([u_t, h_all, skip0_p16, cat_sh], prog)
+        return cat_sh
+
+    def _up4_epilogue_outc_dram(self, y_sh: Any, sc: Any, eb: Any, y_all: Any, batch_k: int) -> None:
+        ttnn = self.ttnn
+        info = self._s64_sh_info
+        assert info is not None
+        grid = info["grid"]
+        p_pc = info["p_per_core"]
+        def _cb(idx: int, n: int, ps: int = 2048) -> Any:
+            return ttnn.CBDescriptor(total_size=n * ps, core_ranges=grid, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=ps)])
+        cbs = [
+            ttnn.cb_descriptor_from_sharded_tensor(0, y_sh),
+            _cb(1, 1), _cb(2, 1), _cb(3, 1), _cb(4, 1), _cb(5, 1), _cb(6, 1), _cb(7, 1),
+            _cb(8, p_pc), _cb(9, p_pc), _cb(16, 8), _cb(17, p_pc // 4, ps=1024),
+        ]
+        r_p, c_p, w_p = self._s23_paths["up4_epilogue_outc"]
+        ct_r = (list(ttnn.TensorAccessorArgs(sc).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(eb).get_compile_time_args())
+                + list(ttnn.TensorAccessorArgs(self._outc_w_p16).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(self._outc_b_p16).get_compile_time_args()))
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(kernel_source=r_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=ct_r, common_runtime_args=[sc.buffer_address(), eb.buffer_address(), self._outc_w_p16.buffer_address(), self._outc_b_p16.buffer_address()],
+                                      runtime_args=[], config=ttnn.ReaderConfigDescriptor()),
+                ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_up4"],
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2)),
+                ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
+                                      compile_time_args=ttnn.TensorAccessorArgs(y_all).get_compile_time_args(),
+                                      common_runtime_args=[y_all.buffer_address(), batch_k], runtime_args=info["rt_up4"], config=ttnn.WriterConfigDescriptor()),
+            ], semaphores=[], cbs=cbs,
+        )
+        ttnn.generic_op([y_sh, sc, eb, self._outc_w_p16, self._outc_b_p16, y_all], prog)
+
+    def _run_s64_conv_p16(self, x_sh: Any, layer: _TTConvNormAct) -> tuple[Any, Any, Any]:
+        ttnn = self.ttnn
+        ob_sh = ttnn.conv2d(
+            input_tensor=x_sh,
+            weight_tensor=layer.conv2d_w,
+            bias_tensor=None,
+            device=self.device,
+            in_channels=layer.conv2d_in_ch,
+            out_channels=64,
+            batch_size=64,
+            input_height=64,
+            input_width=64,
+            kernel_size=(3, 3),
+            stride=(1, 1),
+            padding=(1, 1),
+            conv_config=layer.conv2d_cfg_presharded or layer.conv2d_cfg,
+            compute_config=layer.conv2d_ckc,
+        )
+        y_sh = self._dsa_stats_s64_p16(ob_sh)
+        ttnn.deallocate(ob_sh)
+        sc, eb = self._stats_fin_s64_p16(layer.gamma_f32, layer.beta_f32)
+        return y_sh, sc, eb
+
     def _run_s64_in_chunk(self, x_chunk: Any, sub_b: int, dealloc_in: bool = True, pool_dram_tile: bool = False) -> tuple[Any, Any]:
         ttnn = self.ttnn
         l1 = ttnn.L1_MEMORY_CONFIG
@@ -4331,9 +4654,28 @@ class BlushUNetTTNN:
             and x_raw.layout == ttnn.ROW_MAJOR_LAYOUT
             and tuple(x_raw.shape) == (b, 1, 1024, 512)
         )
-        if s == 64 and b > 1:
-            pooled_chunks: list[Any] = []
+        use_stage4_s64 = (self._s64_sh_info is not None and use_fast_unpack)
+        if use_stage4_s64:
+            pooled = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([b, 1, 32768, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, dram if b > 4 else l1
+            )
             skip0_chunks: list[Any] = []
+            for k in range(b):
+                x_k = self._unpack_s64_in_sharded(x_raw, k)
+                y0_sh, sc0, eb0 = self._run_s64_conv_p16(x_k, self.inc[0])
+                act0_sh = self._aff_silu_s64_p16_sh(y0_sh, sc0, eb0)
+                ttnn.deallocate(y0_sh); ttnn.deallocate(sc0); ttnn.deallocate(eb0)
+                y1_sh, sc1, eb1 = self._run_s64_conv_p16(act0_sh, self.inc[1])
+                act1_p16, s0_k = self._inc1_aff_skip_s64_p16(y1_sh, sc1, eb1)
+                ttnn.deallocate(y1_sh); ttnn.deallocate(sc1); ttnn.deallocate(eb1)
+                self._mp3d_s64_p16_to_buf(act1_p16, pooled, k)
+                ttnn.deallocate(act1_p16)
+                skip0_chunks.append(s0_k)
+            if dealloc_input:
+                ttnn.deallocate(x_raw)
+        elif s == 64 and b > 1:
+            pooled_chunks: list[Any] = []
+            skip0_chunks = []
             for k in range(b):
                 if use_fast_unpack:
                     x_k = self._unpack_s64_in_sharded(x_raw, k)
@@ -4418,6 +4760,22 @@ class BlushUNetTTNN:
                 self.device,
                 dram,
             )
+            if use_stage4_s64:
+                h_src = ttnn.to_memory_config(h, dram) if b > 4 else h
+                if h_src is not h:
+                    ttnn.deallocate(h)
+                up_last = self.up[self.depth - 1]
+                for k in range(b):
+                    cat_sh = self._upsample_add_s64_p16_sh(h_src, skip0_chunks[k], k)
+                    ttnn.deallocate(skip0_chunks[k])
+                    y0_sh, sc0, eb0 = self._run_s64_conv_p16(cat_sh, up_last[0])
+                    act0_sh = self._aff_silu_s64_p16_sh(y0_sh, sc0, eb0)
+                    ttnn.deallocate(y0_sh); ttnn.deallocate(sc0); ttnn.deallocate(eb0)
+                    y1_sh, sc1, eb1 = self._run_s64_conv_p16(act0_sh, up_last[1])
+                    self._up4_epilogue_outc_dram(y1_sh, sc1, eb1, y_all, k)
+                    ttnn.deallocate(y1_sh); ttnn.deallocate(sc1); ttnn.deallocate(eb1)
+                ttnn.deallocate(h_src)
+                return y_all
             if b > 1:
                 h_dram = ttnn.to_memory_config(h, dram)
                 ttnn.deallocate(h)
