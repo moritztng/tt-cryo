@@ -198,9 +198,10 @@ def test_blush_ttnn_device_2cq_default_and_1cq_fallback():
     with BlushDenoiser(backend="torch", state_dict=sd, strides=32) as pt_den:
         ref = pt_den.denoise_volume(vol, strides=32, sample_aiclk=False)[0]
 
-    # Default 2-CQ path (owns device)
+    # Default 2-CQ path (owns device; respects explicit TT_CRYO_NUM_CQS=1 override)
+    expect_multi_cq = int(os.environ.get("TT_CRYO_NUM_CQS", "2")) >= 2
     with BlushDenoiser(backend="ttnn", state_dict=sd, chip=chip, strides=32) as tt_den:
-        assert tt_den._model is not None and tt_den._model._multi_cq
+        assert tt_den._model is not None and tt_den._model._multi_cq == expect_multi_cq
         out_2cq = tt_den.denoise_volume(vol, strides=32, sample_aiclk=False)[0]
     assert np.isfinite(out_2cq).all()
     pcc_2cq = float(np.corrcoef(ref.ravel(), out_2cq.ravel())[0, 1])
