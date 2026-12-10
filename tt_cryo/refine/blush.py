@@ -2278,7 +2278,7 @@ class BlushUNetTTNN:
                 b_h = ttnn.from_torch(b_2d, dtype=ttnn.bfloat16)
             c2_ckc = ttnn.init_device_compute_kernel_config(
                 self.device.arch(),
-                math_fidelity=ttnn.MathFidelity.LoFi,
+                math_fidelity=ttnn.MathFidelity.HiFi2,
                 math_approx_mode=False,
                 fp32_dest_acc_en=False,
                 packer_l1_acc=True,
@@ -3233,7 +3233,7 @@ class BlushUNetTTNN:
                     compile_time_args=[],
                     common_runtime_args=[ct_cnt],
                     runtime_args=rt_c,
-                    config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.LoFi),
+                    config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2),
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=w_path,
@@ -3618,7 +3618,7 @@ class BlushUNetTTNN:
                     compile_time_args=[],
                     common_runtime_args=[],
                     runtime_args=rt,
-                    config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.LoFi),
+                    config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2),
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=w_path,
@@ -3737,7 +3737,7 @@ class BlushUNetTTNN:
                 x_col,
                 layer.w_im2col,
                 memory_config=l1,
-                compute_kernel_config=self.ckc_lofi,
+                compute_kernel_config=self.ckc_hifi2_bf16,
                 core_grid=self._cg,
             )
             ttnn.deallocate(x_col)
@@ -3884,7 +3884,7 @@ class BlushUNetTTNN:
                 ttnn.reshape(self._eye32, (CHANNEL_ALIGN, CHANNEL_ALIGN)),
                 bias=ttnn.reshape(neg_mean, (1, CHANNEL_ALIGN)),
                 memory_config=l1,
-                compute_kernel_config=self.ckc_lofi,
+                compute_kernel_config=self.ckc_hifi2_bf16,
                 core_grid=self._cg,
             )
             ttnn.deallocate(y_tile)
@@ -3905,7 +3905,7 @@ class BlushUNetTTNN:
                 ttnn.reshape(diag_w, (CHANNEL_ALIGN, CHANNEL_ALIGN)),
                 bias=ttnn.reshape(layer.beta, (1, CHANNEL_ALIGN)),
                 memory_config=l1,
-                compute_kernel_config=self.ckc_lofi,
+                compute_kernel_config=self.ckc_hifi2_bf16,
                 core_grid=self._cg,
             )
             ttnn.deallocate(xc)
@@ -4371,7 +4371,7 @@ class BlushUNetTTNN:
                                       runtime_args=[], config=ttnn.ReaderConfigDescriptor()),
                 ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
                                       compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_aff"],
-                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.LoFi)),
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2)),
                 ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
                                       compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_aff"], config=ttnn.WriterConfigDescriptor()),
             ], semaphores=[], cbs=cbs,
@@ -4406,7 +4406,7 @@ class BlushUNetTTNN:
                                       runtime_args=[], config=ttnn.ReaderConfigDescriptor()),
                 ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
                                       compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_inc1"],
-                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.LoFi)),
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2)),
                 ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
                                       compile_time_args=ttnn.TensorAccessorArgs(skip0).get_compile_time_args(),
                                       common_runtime_args=[skip0.buffer_address()], runtime_args=info["rt_inc1"], config=ttnn.WriterConfigDescriptor()),
@@ -4432,7 +4432,7 @@ class BlushUNetTTNN:
                                       common_runtime_args=[act_p16.buffer_address()], runtime_args=info["rt_mp"], config=ttnn.ReaderConfigDescriptor()),
                 ttnn.KernelDescriptor(kernel_source=c_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=g_all,
                                       compile_time_args=[], common_runtime_args=[], runtime_args=info["rt_mp"],
-                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.LoFi)),
+                                      config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2)),
                 ttnn.KernelDescriptor(kernel_source=w_p, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=g_all,
                                       compile_time_args=ttnn.TensorAccessorArgs(pooled_all).get_compile_time_args(),
                                       common_runtime_args=[pooled_all.buffer_address(), batch_k], runtime_args=info["rt_mp"], config=ttnn.WriterConfigDescriptor()),
