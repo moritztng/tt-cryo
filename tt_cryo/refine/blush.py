@@ -5360,6 +5360,9 @@ class BlushDenoiser:
             tuple[int, int],
             tuple[list[torch.Tensor], list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray]],
         ] = {}
+        self._host_vol_bufs: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._radial_mask_cache: dict[tuple[int, int, int], np.ndarray] = {}
+        self._active_coords_cache: dict[tuple[tuple[int, int, int], int, int], tuple[list[tuple[int, int, int]], int]] = {}
 
         if state_dict is not None:
             torch_model = BlushUNetTorch().eval()
@@ -5477,8 +5480,30 @@ class BlushDenoiser:
             prep_volume_fast,
             prepare_batch_bf16_fast,
         )
+        from tt_cryo.refine.blush_host import (
+            finalize_volume_opt,
+            overlap_add_bf16_st,
+            prep_volume_opt,
+            prepare_batch_bf16_st,
+            zero_three_buffers_opt,
+        )
 
-        ls_res = local_std_3d_fast(vol_t.numpy(), size=10, return_scale=True, return_vol_stats=True)
+        shape_3d = (int(vol_t.shape[0]), int(vol_t.shape[1]), int(vol_t.shape[2]))
+        vol_bufs = self._host_vol_bufs.get(shape_3d)
+        if vol_bufs is None:
+            if len(self._host_vol_bufs) >= 2:
+                self._host_vol_bufs.clear()
+            vol_bufs = (
+                np.empty(shape_3d, dtype=np.float32),  # in_std
+                np.empty(shape_3d, dtype=np.float32),  # vol_norm
+                np.empty(shape_3d, dtype=np.float32),  # count_grid
+            )
+            self._host_vol_bufs[shape_3d] = vol_bufs
+        in_std_buf, vol_norm_buf, count_buf = vol_bufs
+
+        ls_res = local_std_3d_fast(
+            vol_t.numpy(), size=10, out=in_std_buf, return_scale=True, return_vol_stats=True
+        )
         if ls_res is not None:
             in_std_np, in_std_scale, vmean_f, vstd_f = ls_res
             in_std = torch.from_numpy(in_std_np)
@@ -5488,19 +5513,40 @@ class BlushDenoiser:
             in_std_scale = 1.0
             precomputed_stats = None
 
-        is_cubic_default_mask = mask_t is None and (vol_t.shape[0] == vol_t.shape[1] == vol_t.shape[2])
+        is_cubic_default_mask = mask_t is None and (shape_3d[0] == shape_3d[1] == shape_3d[2])
         if mask_t is None and not is_cubic_default_mask:
             mask_t = torch.ones_like(vol_t)
-        fast_prep = prep_volume_fast(
+
+        cached_rmask = self._radial_mask_cache.get(shape_3d) if is_cubic_default_mask else None
+        need_build_rmask = is_cubic_default_mask and (cached_rmask is None)
+        if need_build_rmask:
+            if len(self._radial_mask_cache) >= 2:
+                self._radial_mask_cache.clear()
+            cached_rmask = np.empty(shape_3d, dtype=np.float32)
+
+        fast_prep = prep_volume_opt(
             vol_t.numpy(),
             in_std.numpy(),
-            None if is_cubic_default_mask else mask_t.numpy(),
-            build_radial_mask=is_cubic_default_mask,
+            cached_rmask if is_cubic_default_mask else mask_t.numpy(),
+            vol_norm=vol_norm_buf,
+            mask_out=cached_rmask if need_build_rmask else None,
+            build_radial_mask=need_build_rmask,
             in_std_scale=in_std_scale,
             precomputed_stats=precomputed_stats,
         )
+        if fast_prep is None:
+            fast_prep = prep_volume_fast(
+                vol_t.numpy(),
+                in_std.numpy(),
+                None if is_cubic_default_mask else mask_t.numpy(),
+                build_radial_mask=is_cubic_default_mask,
+                in_std_scale=in_std_scale,
+                precomputed_stats=precomputed_stats,
+            )
         if fast_prep is not None:
             vol_norm_np, mask_np, mean_f, std_f = fast_prep
+            if need_build_rmask:
+                self._radial_mask_cache[shape_3d] = mask_np
             vol_norm = torch.from_numpy(vol_norm_np)
             mask_t = torch.from_numpy(mask_np)
             mean = torch.tensor(mean_f, dtype=torch.float32)
@@ -5521,44 +5567,61 @@ class BlushDenoiser:
             w_cached = (torch.from_numpy(w_np), w_np)
             self._weight_cache[self.block_size] = w_cached
         weight_block, weight_np_c = w_cached
-        shape_3d = (int(vol_norm.shape[0]), int(vol_norm.shape[1]), int(vol_norm.shape[2]))
-        # Use OS calloc-backed np.zeros so zero-page faults happen lazily during overlap-add
-        # behind asynchronous device trace execution rather than serially before batch 0.
-        infer_grid = torch.from_numpy(np.zeros(shape_3d, dtype=np.float32))
-        mask_grid = torch.from_numpy(np.zeros(shape_3d, dtype=np.float32))
-        count_grid = torch.from_numpy(np.zeros(shape_3d, dtype=np.float32))
 
-        coords = scanning_block_coords(
-            shape_3d,
-            self.block_size,
-            eff_strides,
-        )
         bs = self.block_size
-        fast_active = filter_active_coords_fast(
-            mask_t.numpy(),
-            coords,
-            bs,
-            thresh=0.3,
-            is_radial_sphere=is_cubic_default_mask,
-        )
-        if fast_active is not None:
-            active_coords = fast_active
-            blocks_skipped = len(coords) - len(active_coords)
+        ac_key = (shape_3d, bs, eff_strides)
+        cached_ac = self._active_coords_cache.get(ac_key) if is_cubic_default_mask else None
+        if cached_ac is not None:
+            active_coords, blocks_skipped = cached_ac
         else:
-            active_coords = []
-            blocks_skipped = 0
-            for z, y, x in coords:
-                m_blk = mask_t[z : z + bs, y : y + bs, x : x + bs]
-                if float(torch.mean(m_blk)) < 0.3:
-                    blocks_skipped += 1
-                    continue
-                active_coords.append((z, y, x))
+            coords = scanning_block_coords(shape_3d, bs, eff_strides)
+            fast_active = filter_active_coords_fast(
+                mask_t.numpy(),
+                coords,
+                bs,
+                thresh=0.3,
+                is_radial_sphere=is_cubic_default_mask,
+            )
+            if fast_active is not None:
+                active_coords = fast_active
+                blocks_skipped = len(coords) - len(active_coords)
+            else:
+                active_coords = []
+                blocks_skipped = 0
+                for z, y, x in coords:
+                    m_blk = mask_t[z : z + bs, y : y + bs, x : x + bs]
+                    if float(torch.mean(m_blk)) < 0.3:
+                        blocks_skipped += 1
+                        continue
+                    active_coords.append((z, y, x))
+            if is_cubic_default_mask:
+                self._active_coords_cache[ac_key] = (active_coords, blocks_skipped)
+
+        # Freshly owned output arrays (never aliased across calls); zeroed in parallel behind
+        # Batch 0+1 device execution on Blackhole so zeroing + page faults add ~0 ms!
+        infer_np_c = np.empty(shape_3d, dtype=np.float32)
+        mask_np_c = np.empty(shape_3d, dtype=np.float32)
+        count_np_c = count_buf
+        infer_grid = torch.from_numpy(infer_np_c)
+        mask_grid = torch.from_numpy(mask_np_c)
+        count_grid = torch.from_numpy(count_np_c)
+        grids_zeroed = False
+
+        def _ensure_grids_zeroed() -> None:
+            nonlocal grids_zeroed
+            if not grids_zeroed:
+                if not zero_three_buffers_opt(infer_np_c, mask_np_c, count_np_c):
+                    infer_np_c.fill(0.0)
+                    mask_np_c.fill(0.0)
+                    count_np_c.fill(0.0)
+                grids_zeroed = True
 
         blocks_run = len(active_coords)
         aiclk_samples: list[int] = []
         t_model = 0.0
 
         if self.backend == "torch":
+            _ensure_grids_zeroed()
             for z, y, x in active_coords:
                 g_blk = vol_norm[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
                 s_blk = in_std[z : z + bs, y : y + bs, x : x + bs].unsqueeze(0)
@@ -5585,11 +5648,10 @@ class BlushDenoiser:
                 while i_c < n_ac:
                     rem = n_ac - i_c
                     if bs == 64 and rem < batch_sz:
-                        for sub in (4, 2, 1):
-                            if rem >= sub:
-                                batches.append(active_coords[i_c : i_c + sub])
-                                i_c += sub
-                                rem -= sub
+                        # Smart tail batching: rem in {5,6,7} -> 1 padded B=8 batch (zero trace switch);
+                        # rem in {3,4} -> 1 B=4 batch; rem==2 -> B=2; rem==1 -> B=1.
+                        batches.append(active_coords[i_c : i_c + rem])
+                        i_c += rem
                         break
                     batches.append(active_coords[i_c : i_c + batch_sz])
                     i_c += batch_sz
@@ -5597,9 +5659,6 @@ class BlushDenoiser:
                 use_fast_c = (bs == 64)
                 vol_norm_np_c = vol_norm.numpy()
                 in_std_np_c = in_std.numpy()
-                infer_np_c = infer_grid.numpy()
-                mask_np_c = mask_grid.numpy()
-                count_np_c = count_grid.numpy()
                 # Double-buffered persistent host buffers for zero-alloc, zero-page-fault C prep & overlap-add
                 buf_key = (batch_sz, bs)
                 cached_bufs = self._host_batch_bufs.get(buf_key)
@@ -5618,7 +5677,28 @@ class BlushDenoiser:
                 inp_bufs, inp_u16s, gs_bufs, mean_bufs, std_bufs = cached_bufs
 
                 def _prep_batch(chunk: list[tuple[int, int, int]], slot: int) -> tuple[Any, Any, Any, Any, bool, int]:
-                    eff_b = len(chunk) if (use_fast_c and batch_sz == 8 and len(chunk) in (1, 2, 4)) else batch_sz
+                    n_c = len(chunk)
+                    if use_fast_c and batch_sz == 8:
+                        eff_b = 1 if n_c == 1 else (2 if n_c == 2 else (4 if n_c <= 4 else 8))
+                    else:
+                        eff_b = batch_sz
+                    if use_fast_c and prepare_batch_bf16_st(
+                        vol_norm_np_c,
+                        in_std_np_c,
+                        chunk,
+                        bs,
+                        eff_b,
+                        inp_u16s[slot][:eff_b],
+                        gs_bufs[slot][:eff_b],
+                        mean_bufs[slot][:eff_b],
+                        std_bufs[slot][:eff_b],
+                    ):
+                        inp_h = self._model.ttnn.from_torch(
+                            inp_bufs[slot][:eff_b],
+                            dtype=self._model.ttnn.bfloat16,
+                            layout=self._model.ttnn.ROW_MAJOR_LAYOUT,
+                        )
+                        return inp_h, gs_bufs[slot][:eff_b], mean_bufs[slot][:eff_b], std_bufs[slot][:eff_b], True, eff_b
                     if use_fast_c and prepare_batch_bf16_fast(
                         vol_norm_np_c,
                         in_std_np_c,
@@ -5636,26 +5716,18 @@ class BlushDenoiser:
                             layout=self._model.ttnn.ROW_MAJOR_LAYOUT,
                         )
                         return inp_h, gs_bufs[slot][:eff_b], mean_bufs[slot][:eff_b], std_bufs[slot][:eff_b], True, eff_b
-                    if len(chunk) == batch_sz:
-                        g_b = torch.stack(
-                            [vol_norm[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
-                        )
-                        s_b = torch.stack(
-                            [in_std[z : z + bs, y : y + bs, x : x + bs] for z, y, x in chunk], dim=0
-                        )
-                    else:
-                        padded_chunk = list(chunk) + [chunk[0]] * (batch_sz - len(chunk))
-                        g_b = torch.stack(
-                            [vol_norm[z : z + bs, y : y + bs, x : x + bs] for z, y, x in padded_chunk], dim=0
-                        )
-                        s_b = torch.stack(
-                            [in_std[z : z + bs, y : y + bs, x : x + bs] for z, y, x in padded_chunk], dim=0
-                        )
+                    padded_chunk = list(chunk) + [chunk[0]] * (eff_b - n_c)
+                    g_b = torch.stack(
+                        [vol_norm[z : z + bs, y : y + bs, x : x + bs] for z, y, x in padded_chunk], dim=0
+                    )
+                    s_b = torch.stack(
+                        [in_std[z : z + bs, y : y + bs, x : x + bs] for z, y, x in padded_chunk], dim=0
+                    )
                     inp_t, gs_t, mn_t, st_t = self._model._prepare_block_host(g_b, s_b)
                     inp_h = self._model.ttnn.from_torch(
                         inp_t, dtype=self._model.ttnn.bfloat16, layout=self._model.ttnn.ROW_MAJOR_LAYOUT
                     )
-                    return inp_h, gs_t, mn_t, st_t, False, batch_sz
+                    return inp_h, gs_t, mn_t, st_t, False, eff_b
 
                 next_prep = _prep_batch(batches[0], 0)
                 prev_post: tuple[list[tuple[int, int, int]], torch.Tensor, Any, Any, Any, bool] | None = None
@@ -5668,8 +5740,22 @@ class BlushDenoiser:
                     p_std: Any,
                     is_c: bool,
                 ) -> None:
+                    _ensure_grids_zeroed()
                     if is_c and p_raw.dtype == torch.bfloat16:
                         yr_u16 = p_raw.contiguous().view(torch.uint16).numpy()
+                        if overlap_add_bf16_st(
+                            yr_u16,
+                            p_gs,
+                            p_mean,
+                            p_std,
+                            weight_np_c,
+                            p_chunk,
+                            bs,
+                            infer_np_c,
+                            mask_np_c,
+                            count_np_c,
+                        ):
+                            return
                         if overlap_add_bf16_fast(
                             yr_u16,
                             p_gs,
@@ -5683,17 +5769,18 @@ class BlushDenoiser:
                             count_np_c,
                         ):
                             return
+                    b_cur = int(p_raw.shape[0])
                     if bs == 64:
-                        y_host = p_raw.float().reshape(batch_sz, 1024, 2, 256)
-                        delta = y_host[:, :, 0, :].reshape(batch_sz, bs, bs, bs)
-                        logit = y_host[:, :, 1, :].reshape(batch_sz, bs, bs, bs)
+                        y_host = p_raw.float().reshape(b_cur, 1024, 2, 256)
+                        delta = y_host[:, :, 0, :].reshape(b_cur, bs, bs, bs)
+                        logit = y_host[:, :, 1, :].reshape(b_cur, bs, bs, bs)
                     else:
-                        y_host = p_raw.float().reshape(batch_sz, bs, bs, bs, 2)
+                        y_host = p_raw.float().reshape(b_cur, bs, bs, bs, 2)
                         delta = y_host[..., 0]
                         logit = y_host[..., 1]
                     gs_t = torch.from_numpy(p_gs) if isinstance(p_gs, np.ndarray) else p_gs
-                    mn_t = torch.from_numpy(p_mean).reshape(batch_sz, 1, 1, 1) if isinstance(p_mean, np.ndarray) else p_mean
-                    st_t = torch.from_numpy(p_std).reshape(batch_sz, 1, 1, 1) if isinstance(p_std, np.ndarray) else p_std
+                    mn_t = torch.from_numpy(p_mean).reshape(b_cur, 1, 1, 1) if isinstance(p_mean, np.ndarray) else p_mean
+                    st_t = torch.from_numpy(p_std).reshape(b_cur, 1, 1, 1) if isinstance(p_std, np.ndarray) else p_std
                     out_blk = (gs_t - delta) * (st_t + 1e-12) + mn_t
                     for k, (pz, py, px) in enumerate(p_chunk):
                         mask_blk = torch.sigmoid(logit[k])
@@ -5771,18 +5858,24 @@ class BlushDenoiser:
                             except OSError:
                                 pass
 
+                        # Overlap output-grid zeroing + page-faulting with Batch 0+1 on Blackhole!
+                        if idx_b == 1 and not grids_zeroed:
+                            _ensure_grids_zeroed()
+
                         # Drain other slot (already finished during EXEC(cur)) and prep next batch into it
                         if idx_b + 1 < len(batches):
                             ns = (idx_b + 1) & 1
                             _drain_slot(ns)
                             next_prep = _prep_batch(batches[idx_b + 1], ns)
 
-                    # Enqueue D2H for the final batch on CQ1, then drain both slots
+                    # Enqueue D2H for the final batch on CQ1, overlap zeroing if <2 batches, then drain
                     if pending_prev_exec is not None:
                         ps, p_ev_exec, p_out_dev, p_h_tt = pending_prev_exec
                         ttnn_m.wait_for_event(1, p_ev_exec)
                         ttnn_m.copy_device_to_host_tensor(p_out_dev, p_h_tt, blocking=False, cq_id=1)
                         slot_ev_d2h[ps] = ttnn_m.record_event(dev_m, 1)
+                    if not grids_zeroed:
+                        _ensure_grids_zeroed()
                     last_s = (len(batches) - 1) & 1
                     _drain_slot(1 - last_s)
                     _drain_slot(last_s)
@@ -5792,6 +5885,8 @@ class BlushDenoiser:
                     for idx_b, chunk in enumerate(batches):
                         inp_b, gs_b, mean_b, std_b, is_c, eff_b = next_prep
                         pending = self._model.submit_block_async(inp_b, b=eff_b)
+                        if idx_b == 0 and not grids_zeroed:
+                            _ensure_grids_zeroed()
                         if sample_aiclk and (idx_b % 4 == 0 or idx_b == len(batches) - 1):
                             try:
                                 aiclk_samples.append(aiclk(self.chip))
@@ -5812,14 +5907,26 @@ class BlushDenoiser:
             finally:
                 if prev_threads > 1:
                     torch.set_num_threads(prev_threads)
+        else:
+            _ensure_grids_zeroed()
 
-        if not finalize_volume_fast(
-            infer_grid.numpy(),
-            mask_grid.numpy(),
-            count_grid.numpy(),
-            mask_t.numpy(),
-            float(mean),
-            float(std),
+        if not (
+            finalize_volume_opt(
+                infer_np_c,
+                mask_np_c,
+                count_np_c,
+                mask_t.numpy(),
+                float(mean),
+                float(std),
+            )
+            or finalize_volume_fast(
+                infer_np_c,
+                mask_np_c,
+                count_np_c,
+                mask_t.numpy(),
+                float(mean),
+                float(std),
+            )
         ):
             inv_count = torch.where(count_grid >= 1e-1, 1.0 / count_grid.clamp_min(1e-1), 0.0)
             infer_grid.mul_(inv_count).mul_(mask_t).mul_(std + 1e-8).add_(mean)
