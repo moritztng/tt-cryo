@@ -1670,10 +1670,8 @@ _AFF_S64_P16_UNPACK_WRITER_SRC = r"""
 
 void kernel_main() {
     const uint32_t num_pairs = get_arg_val<uint32_t>(0);
-    constexpr uint32_t cb_zero = 3, cb_act = 16, cb_out = 25;
+    constexpr uint32_t cb_act = 16, cb_out = 25;
     constexpr uint32_t FACE = 512, TILE = 2048;
-    cb_wait_front(cb_zero, 1);
-    const uint64_t z_noc = get_noc_addr(get_read_ptr(cb_zero));
     uint32_t out_ptr = get_write_ptr(cb_out);
 
     uint32_t rem = num_pairs;
@@ -1683,17 +1681,11 @@ void kernel_main() {
         const uint32_t rd = get_read_ptr(cb_act);
         for (uint32_t i = 0; i < blk; ++i) {
             const uint64_t src = get_noc_addr(rd + i * TILE);
-            const uint32_t t0 = out_ptr;
-            const uint32_t t1 = out_ptr + TILE;
-            noc_async_read(src,            t0,            FACE);
-            noc_async_read(z_noc,          t0 + FACE,     FACE);
-            noc_async_read(src + 2 * FACE, t0 + 2 * FACE, FACE);
-            noc_async_read(z_noc,          t0 + 3 * FACE, FACE);
-            noc_async_read(src + FACE,     t1,            FACE);
-            noc_async_read(z_noc,          t1 + FACE,     FACE);
-            noc_async_read(src + 3 * FACE, t1 + 2 * FACE, FACE);
-            noc_async_read(z_noc,          t1 + 3 * FACE, FACE);
-            out_ptr += 2 * TILE;
+            noc_async_read(src,            out_ptr,            FACE);
+            noc_async_read(src + 2 * FACE, out_ptr + FACE,     FACE);
+            noc_async_read(src + FACE,     out_ptr + 2 * FACE, FACE);
+            noc_async_read(src + 3 * FACE, out_ptr + 3 * FACE, FACE);
+            out_ptr += TILE;
         }
         noc_async_read_barrier();
         cb_pop_front(cb_act, blk);
@@ -1815,11 +1807,12 @@ _MP3D_S64_P16_COMPUTE_SRC = r"""
 
 void kernel_main() {
     const uint32_t n_tiles = get_arg_val<uint32_t>(1);
-    constexpr uint32_t cb_in = 0, cb_m = 1;
+    constexpr uint32_t cb_in = 0, cb_m = 1, cb_e = 2, cb_o = 3, cb_out = 17;
     compute_kernel_hw_startup(cb_in, cb_m);
     copy_tile_to_dst_init_short(cb_in);
     binary_max_tile_init();
 
+    // Phase 1: max over (d, y) 2x2 -> cb_m (capacity >= n_tiles, writer starts splitting immediately)
     uint32_t i = 0;
     while (i < n_tiles) {
         const uint32_t blk = (n_tiles - i) >= 2 ? 2 : 1;
@@ -1848,34 +1841,46 @@ void kernel_main() {
         cb_push_back(cb_m, blk);
         i += blk;
     }
+
+    // Phase 2: SFPU max over x (even vs odd rows) in 4-tile batches -> cb_out
+    i = 0;
+    while (i < n_tiles) {
+        const uint32_t blk = (n_tiles - i) >= 4 ? 4 : (n_tiles - i);
+        cb_wait_front(cb_e, blk);
+        cb_wait_front(cb_o, blk);
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short(cb_e);
+        for (uint32_t k = 0; k < blk; ++k) copy_tile(cb_e, k, k);
+        copy_tile_to_dst_init_short(cb_o);
+        for (uint32_t k = 0; k < blk; ++k) copy_tile(cb_o, k, k + 4);
+        binary_max_tile_init();
+        for (uint32_t k = 0; k < blk; ++k) binary_max_tile(k, k + 4, k);
+        tile_regs_commit();
+        cb_pop_front(cb_e, blk);
+        cb_pop_front(cb_o, blk);
+        cb_reserve_back(cb_out, blk);
+        tile_regs_wait();
+        for (uint32_t k = 0; k < blk; ++k) pack_tile(k, cb_out);
+        tile_regs_release();
+        cb_push_back(cb_out, blk);
+        i += blk;
+    }
 }
 """
 
 _MP3D_S64_P16_WRITER_SRC = r"""
 #include "api/dataflow/dataflow_api.h"
 
-static FORCE_INLINE uint16_t bf16_max(uint16_t a, uint16_t b) {
-    int32_t sa = (int16_t)a;
-    int32_t sb = (int16_t)b;
-    sa ^= (sa >> 15) & 0x7FFF;
-    sb ^= (sb >> 15) & 0x7FFF;
-    return (sa >= sb) ? a : b;
-}
-
-static FORCE_INLINE void reduce_face(const uint16_t* f, uint16_t* o) {
-    const uint32_t* f32 = reinterpret_cast<const uint32_t*>(f);
-    uint32_t* o32 = reinterpret_cast<uint32_t*>(o);
+static FORCE_INLINE void split_face(const uint32_t* f32, uint32_t* e32, uint32_t* o32) {
     for (uint32_t k = 0; k < 8; ++k) {
         const uint32_t* r0 = f32 + (k << 4);
         const uint32_t* r1 = r0 + 8;
+        uint32_t* ed = e32 + (k << 3);
         uint32_t* od = o32 + (k << 3);
-        for (uint32_t j = 0; j < 8; ++j) {
-            const uint32_t a = r0[j];
-            const uint32_t b = r1[j];
-            const uint16_t m0 = bf16_max((uint16_t)a, (uint16_t)b);
-            const uint16_t m1 = bf16_max((uint16_t)(a >> 16), (uint16_t)(b >> 16));
-            od[j] = (uint32_t)m0 | ((uint32_t)m1 << 16);
-        }
+        ed[0] = r0[0]; ed[1] = r0[1]; ed[2] = r0[2]; ed[3] = r0[3];
+        ed[4] = r0[4]; ed[5] = r0[5]; ed[6] = r0[6]; ed[7] = r0[7];
+        od[0] = r1[0]; od[1] = r1[1]; od[2] = r1[2]; od[3] = r1[3];
+        od[4] = r1[4]; od[5] = r1[5]; od[6] = r1[6]; od[7] = r1[7];
     }
 }
 
@@ -1885,26 +1890,36 @@ void kernel_main() {
     const uint32_t batch_k  = get_common_arg_val<uint32_t>(1);
     const uint32_t t_start  = get_arg_val<uint32_t>(0);
     const uint32_t n_tiles  = get_arg_val<uint32_t>(1);
-    constexpr uint32_t cb_m = 1, cb_out = 17;
+    constexpr uint32_t cb_m = 1, cb_e = 2, cb_o = 3, cb_out = 17;
     const auto s_out = TensorAccessor(out_args, out_addr, 2048);
     const uint32_t base_ot = batch_k * 1024u + t_start;
-    const uint32_t out_base = get_write_ptr(cb_out);
 
+    // Phase 1: split even/odd x rows from cb_m -> cb_e, cb_o (zero Face 1 & 3)
     for (uint32_t i = 0; i < n_tiles; ++i) {
         cb_wait_front(cb_m, 1);
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(get_read_ptr(cb_m));
-        uint16_t* dst = reinterpret_cast<uint16_t*>(out_base + i * 2048);
-        uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
-        for (uint32_t k = 128; k < 256; ++k) d32[k] = 0u;
-        for (uint32_t k = 384; k < 512; ++k) d32[k] = 0u;
-        reduce_face(src,       dst);
-        reduce_face(src + 512, dst + 128);
-        reduce_face(src + 256, dst + 512);
-        reduce_face(src + 768, dst + 640);
-        noc_async_write_tile(base_ot + i, s_out, reinterpret_cast<uint32_t>(dst));
+        cb_reserve_back(cb_e, 1);
+        cb_reserve_back(cb_o, 1);
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_m));
+        uint32_t* e32 = reinterpret_cast<uint32_t*>(get_write_ptr(cb_e));
+        uint32_t* o32 = reinterpret_cast<uint32_t*>(get_write_ptr(cb_o));
+        split_face(src,       e32,       o32);
+        split_face(src + 256, e32 + 64,  o32 + 64);
+        split_face(src + 128, e32 + 256, o32 + 256);
+        split_face(src + 384, e32 + 320, o32 + 320);
+        for (uint32_t k = 128; k < 256; ++k) { e32[k] = 0u; o32[k] = 0u; }
+        for (uint32_t k = 384; k < 512; ++k) { e32[k] = 0u; o32[k] = 0u; }
         cb_pop_front(cb_m, 1);
+        cb_push_back(cb_e, 1);
+        cb_push_back(cb_o, 1);
     }
-    noc_async_write_barrier();
+
+    // Phase 2: stream SFPU-reduced tiles from cb_out to DRAM
+    for (uint32_t i = 0; i < n_tiles; ++i) {
+        cb_wait_front(cb_out, 1);
+        noc_async_write_tile(base_ot + i, s_out, get_read_ptr(cb_out));
+        noc_async_write_barrier();
+        cb_pop_front(cb_out, 1);
+    }
 }
 """
 

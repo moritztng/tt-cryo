@@ -2116,6 +2116,7 @@ class BlushUNetTTNN:
                     self._allocations.extend([ps1, ps2])
                     y_mcfg = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(s_grid, [p_per_core * 32, 32], s_orient))
                     act_mcfg = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(s_grid, [shard_rt * 32, 32], s_orient))
+                    act16_mcfg = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(s_grid, [shard_rt * 32, 16], s_orient))
                     rt_dsa, rt_aff, rt_inc1, rt_up, rt_up4 = [], [], [], [], []
                     for cid, c in enumerate(cores):
                         r0 = cid * shard_rt
@@ -2137,7 +2138,7 @@ class BlushUNetTTNN:
                         cur_t += cnt
                     self._s64_sh_info = {
                         "grid": s_grid, "ncores": ncores, "shard_rt": shard_rt, "p_per_core": p_per_core,
-                        "n_ptiles": n_ptiles, "ps1": ps1, "ps2": ps2, "y_mcfg": y_mcfg, "act_mcfg": act_mcfg,
+                        "n_ptiles": n_ptiles, "ps1": ps1, "ps2": ps2, "y_mcfg": y_mcfg, "act_mcfg": act_mcfg, "act16_mcfg": act16_mcfg,
                         "rt_dsa": rt_dsa, "rt_aff": rt_aff, "rt_inc1": rt_inc1, "rt_up": rt_up, "rt_up4": rt_up4,
                         "grid_all": grid_all, "rt_mp": rt_mp,
                     }
@@ -2258,7 +2259,7 @@ class BlushUNetTTNN:
         c2_packed16 = False
         c2_in_shard_spec = None
         if spatial in (64, 32, 16, 8) and ((spatial == 8 and out_pad <= 128) or (spatial != 8 and out_pad <= 64)) and self.block_size == 64:
-            c2_in_ch = in_ch if (spatial == 64 and in_ch == 2) else in_pad
+            c2_in_ch = in_ch if (spatial == 64 and in_ch in (2, 16)) else in_pad
             c2_packed16 = (spatial in (32, 64) and out_ch <= 16 and out_pad == 32)
             c2_chunk_d = {64: 64, 32: 256, 16: 128, 8: 64}[spatial]
             w_src = w[:, :c2_in_ch, :, :, :]
@@ -2285,14 +2286,14 @@ class BlushUNetTTNN:
             c2_cfg = ttnn.Conv2dConfig(
                 weights_dtype=ttnn.bfloat8_b,
                 shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                act_block_h_override=256 if spatial == 64 else (32 if (spatial == 8 or (spatial == 32 and c2_in_ch >= 64)) else 64),
+                act_block_h_override=256 if (spatial == 64 or (spatial == 32 and c2_in_ch < 64)) else (32 if (spatial == 8 or (spatial == 32 and c2_in_ch >= 64)) else 64),
                 deallocate_activation=True,
                 reallocate_halo_output=False,
                 enable_act_double_buffer=True,
                 enable_weights_double_buffer=not (spatial == 32 and c2_in_ch >= 64),
                 reshard_if_not_optimal=True,
             )
-            in_lay = ttnn.ROW_MAJOR_LAYOUT if (spatial == 64 and c2_in_ch == 2) else ttnn.TILE_LAYOUT
+            in_lay = ttnn.ROW_MAJOR_LAYOUT if (spatial == 64 and c2_in_ch in (2, 16)) else ttnn.TILE_LAYOUT
             dummy_mem = ttnn.L1_MEMORY_CONFIG
             dummy_x = ttnn.from_torch(
                 torch.zeros((1, 1, c2_chunk_d * spatial * spatial, c2_in_ch), dtype=torch.bfloat16),
@@ -4352,7 +4353,7 @@ class BlushUNetTTNN:
         assert info is not None
         grid = info["grid"]
         act_sh = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, info["ncores"] * info["shard_rt"] * 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, info["act_mcfg"]
+            ttnn.Shape([1, 1, info["ncores"] * info["shard_rt"] * 32, 16]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, info["act16_mcfg"]
         )
         def _cb(idx: int, n: int) -> Any:
             return ttnn.CBDescriptor(total_size=n * 2048, core_ranges=grid, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)])
@@ -4422,7 +4423,7 @@ class BlushUNetTTNN:
         max_nt = max(a[1][1] for a in info["rt_mp"])
         def _cb(idx: int, n: int) -> Any:
             return ttnn.CBDescriptor(total_size=n * 2048, core_ranges=g_all, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)])
-        cbs = [_cb(0, 16), _cb(1, 4), _cb(17, max_nt)]
+        cbs = [_cb(0, 16), _cb(1, max_nt), _cb(2, max_nt), _cb(3, max_nt), _cb(17, max_nt)]
         r_p, c_p, w_p = self._s23_paths["mp3d_s64_p16"]
         prog = ttnn.ProgramDescriptor(
             kernels=[
