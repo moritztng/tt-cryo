@@ -4422,7 +4422,7 @@ class BlushUNetTTNN:
         max_nt = max(a[1][1] for a in info["rt_mp"])
         def _cb(idx: int, n: int) -> Any:
             return ttnn.CBDescriptor(total_size=n * 2048, core_ranges=g_all, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)])
-        cbs = [_cb(0, 8), _cb(1, max_nt), _cb(16, 4), _cb(17, max_nt)]
+        cbs = [_cb(0, 16), _cb(1, 4), _cb(17, max_nt)]
         r_p, c_p, w_p = self._s23_paths["mp3d_s64_p16"]
         prog = ttnn.ProgramDescriptor(
             kernels=[
@@ -4449,7 +4449,7 @@ class BlushUNetTTNN:
         )
         def _cb(idx: int, n: int) -> Any:
             return ttnn.CBDescriptor(total_size=n * 2048, core_ranges=grid, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)])
-        cbs = [_cb(0, 2), _cb(1, 8), _cb(2, info["p_per_core"]), _cb(3, 2), ttnn.cb_descriptor_from_sharded_tensor(16, cat_sh)]
+        cbs = [_cb(0, 2), _cb(1, 16), _cb(2, info["p_per_core"]), _cb(3, info["p_per_core"]), ttnn.cb_descriptor_from_sharded_tensor(16, cat_sh)]
         r_p, c_p, w_p = self._s23_paths["up_add_s64_p16"]
         u_t = self._up_w_mat_32_64
         ct_r = list(ttnn.TensorAccessorArgs(u_t).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(h_all).get_compile_time_args())
@@ -4480,7 +4480,7 @@ class BlushUNetTTNN:
         cbs = [
             ttnn.cb_descriptor_from_sharded_tensor(0, y_sh),
             _cb(1, 1), _cb(2, 1), _cb(3, 1), _cb(4, 1), _cb(5, 1), _cb(6, 1), _cb(7, 1),
-            _cb(8, p_pc), _cb(9, p_pc), _cb(16, 8), _cb(17, p_pc // 4, ps=1024),
+            _cb(8, 8), _cb(16, 16), _cb(17, p_pc // 4, ps=1024),
         ]
         r_p, c_p, w_p = self._s23_paths["up4_epilogue_outc"]
         ct_r = (list(ttnn.TensorAccessorArgs(sc).get_compile_time_args()) + list(ttnn.TensorAccessorArgs(eb).get_compile_time_args())
@@ -4673,6 +4673,10 @@ class BlushUNetTTNN:
                 skip0_chunks.append(s0_k)
             if dealloc_input:
                 ttnn.deallocate(x_raw)
+            if pooled.memory_config() != l1:
+                pooled_l1 = ttnn.to_memory_config(pooled, l1)
+                ttnn.deallocate(pooled)
+                pooled = pooled_l1
         elif s == 64 and b > 1:
             pooled_chunks: list[Any] = []
             skip0_chunks = []
