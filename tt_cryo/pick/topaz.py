@@ -274,6 +274,8 @@ _K_S2D_8CH_PAD = str(_TOPAZ_KERNELS_DIR / "s2d_8ch_pad" / "reader.cpp")
 _K_CROP_SPLIT_2X2 = str(_TOPAZ_KERNELS_DIR / "crop_split_2x2" / "reader.cpp")
 _K_CROP_TILE_TO_RM = str(_TOPAZ_KERNELS_DIR / "crop_tile_to_rm" / "reader.cpp")
 _K_CROP_SHARDED_TO_SHARDED = str(_TOPAZ_KERNELS_DIR / "crop_sharded_to_sharded" / "reader.cpp")
+_K_CLS_EXTRACT = str(_TOPAZ_KERNELS_DIR / "cls_extract" / "reader.cpp")
+_K_CROP_SPLIT_2X2_SHARDED = str(_TOPAZ_KERNELS_DIR / "crop_split_2x2_sharded" / "reader.cpp")
 
 
 def _s2d_8ch_pad_op(img_dev: Any, x_dev: Any, h: int, w: int, hs: int, ws: int, y0: int, x0: int) -> Any:
@@ -466,6 +468,440 @@ def _crop_split_2x2_op(h3_i: Any, hh: int, hw: int, crop: int = 12) -> tuple[Any
     )
     ttnn.generic_op([h3_i, c0, c1], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
     return c0, c1, ch, cw
+
+
+def _cls_extract_op(y_sh: Any, out_dram: Any, dst_tile_off: int, n_tiles: int) -> None:
+    import ttnn
+
+    dev = y_sh.device()
+    ss = y_sh.memory_config().shard_spec
+    grid = ss.grid
+    tr_per_core = int(ss.shape[0]) // 32
+    cores = ttnn.corerange_to_cores(grid, row_wise=True)
+    rt_r, rt_w = [], []
+    for cid, c in enumerate(cores):
+        t0 = min(cid * tr_per_core, n_tiles)
+        t1 = min((cid + 1) * tr_per_core, n_tiles)
+        cnt = t1 - t0
+        h0 = cnt // 2
+        h1 = cnt - h0
+        rt_r.append((c, [t0, h0, 0]))
+        rt_w.append((c, [t0 + h0, h1, h0]))
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=16 * 64,
+            core_ranges=grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=64)],
+        )
+        for i in (0, 1)
+    ]
+    acc = list(ttnn.TensorAccessorArgs(out_dram).get_compile_time_args())
+    cargs = [y_sh.buffer_address(), out_dram.buffer_address(), dst_tile_off]
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CLS_EXTRACT,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [0],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CLS_EXTRACT,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [1],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([y_sh, out_dram], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+
+
+def _crop_split_2x2_sharded_op(h3_sh: Any, hh: int, hw: int, crop: int = 12) -> tuple[Any, Any, int, int]:
+    """Fused HEIGHT_SHARDED TILE -> (c0: HEIGHT_SHARDED L1 RM, c1: DRAM RM) border-crop + 2x2 split."""
+    import ttnn
+
+    dev = h3_sh.device()
+    g = dev.compute_with_storage_grid_size()
+    gx, gy = int(g.x), int(g.y)
+    ncores = gx * gy
+    all_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+
+    src_ss = h3_sh.memory_config().shard_spec
+    tr_in = int(src_ss.shape[0]) // 32
+    src_cores = ttnn.corerange_to_cores(src_ss.grid, row_wise=True)
+    noc_xys = []
+    for c in src_cores:
+        wc = dev.worker_core_from_logical_core(c)
+        noc_xys.append((int(wc.x) << 16) | int(wc.y))
+
+    ch = (hh - 2 * crop) // 2
+    cw = (hw - 2 * crop) // 2
+    half_px = 2 * ch * cw
+    per_h = ((half_px + ncores - 1) // ncores + 31) // 32 * 32
+    sh_spec = ttnn.ShardSpec(all_cores, (per_h, 128), ttnn.ShardOrientation.ROW_MAJOR)
+    c0 = ttnn.allocate_tensor_on_device(
+        ttnn.TensorSpec(
+            ttnn.Shape([1, 1, half_px, 128]),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            shard_spec=sh_spec,
+            buffer_type=ttnn.BufferType.L1,
+        ),
+        dev,
+    )
+    c1 = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([2, ch, cw, 128]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    rt_r, rt_w = [], []
+    for y in range(gy):
+        for x in range(gx):
+            cid = y * gx + x
+            p0 = min(cid * per_h, half_px)
+            p1 = min((cid + 1) * per_h, half_px)
+            cnt = p1 - p0
+            h0 = cnt // 2
+            h1 = cnt - h0
+            c = ttnn.CoreCoord(x, y)
+            rt_r.append((c, [p0, h0, 0]))
+            rt_w.append((c, [p0 + h0, h1, h0]))
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=4 * 2048,
+            core_ranges=all_cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)],
+        )
+        for i in (0, 1)
+    ] + [
+        ttnn.CBDescriptor(
+            total_size=16 * 256,
+            core_ranges=all_cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=256)],
+        )
+        for i in (2, 3)
+    ]
+    acc = list(ttnn.TensorAccessorArgs(c1).get_compile_time_args())
+    cargs = [h3_sh.buffer_address(), c0.buffer_address(), c1.buffer_address(), hw, crop, ch, cw, tr_in] + noc_xys
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SPLIT_2X2_SHARDED,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=all_cores,
+        compile_time_args=acc + [0, 2],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SPLIT_2X2_SHARDED,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=all_cores,
+        compile_time_args=acc + [1, 3],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([h3_sh, c0, c1], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+    return c0, c1, ch, cw
+
+
+def _cls_extract_op(y_sh: Any, out_dram: Any, dst_tile_off: int, n_tiles: int) -> None:
+    import ttnn
+
+    dev = y_sh.device()
+    ss = y_sh.memory_config().shard_spec
+    grid = ss.grid
+    tr_per_core = int(ss.shape[0]) // 32
+    cores = ttnn.corerange_to_cores(grid, row_wise=True)
+    rt_r, rt_w = [], []
+    for cid, c in enumerate(cores):
+        t0 = min(cid * tr_per_core, n_tiles)
+        t1 = min((cid + 1) * tr_per_core, n_tiles)
+        cnt = t1 - t0
+        h0 = cnt // 2
+        h1 = cnt - h0
+        rt_r.append((c, [t0, h0, 0]))
+        rt_w.append((c, [t0 + h0, h1, h0]))
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=16 * 64,
+            core_ranges=grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=64)],
+        )
+        for i in (0, 1)
+    ]
+    acc = list(ttnn.TensorAccessorArgs(out_dram).get_compile_time_args())
+    cargs = [y_sh.buffer_address(), out_dram.buffer_address(), dst_tile_off]
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CLS_EXTRACT,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [0],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CLS_EXTRACT,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [1],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([y_sh, out_dram], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+
+
+def _crop_split_2x2_sharded_op(h3_sh: Any, hh: int, hw: int, crop: int = 12) -> tuple[Any, Any, int, int]:
+    """Fused HEIGHT_SHARDED TILE -> (c0, c1) HEIGHT_SHARDED L1 RM border-crop + 2x2 sub-phase split."""
+    import ttnn
+
+    dev = h3_sh.device()
+    g = dev.compute_with_storage_grid_size()
+    gx, gy = int(g.x), int(g.y)
+    ncores = gx * gy
+    all_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+
+    src_ss = h3_sh.memory_config().shard_spec
+    tr_in = int(src_ss.shape[0]) // 32
+    src_cores = ttnn.corerange_to_cores(src_ss.grid, row_wise=True)
+    noc_xys = []
+    for c in src_cores:
+        wc = dev.worker_core_from_logical_core(c)
+        noc_xys.append((int(wc.x) << 16) | int(wc.y))
+
+    ch = (hh - 2 * crop) // 2
+    cw = (hw - 2 * crop) // 2
+    half_px = 2 * ch * cw
+    per_h = ((half_px + ncores - 1) // ncores + 31) // 32 * 32
+    sh_spec = ttnn.ShardSpec(all_cores, (per_h, 128), ttnn.ShardOrientation.ROW_MAJOR)
+    spec = ttnn.TensorSpec(
+        ttnn.Shape([1, 1, half_px, 128]),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        shard_spec=sh_spec,
+        buffer_type=ttnn.BufferType.L1,
+    )
+    c0 = ttnn.allocate_tensor_on_device(spec, dev)
+    c1 = ttnn.allocate_tensor_on_device(spec, dev)
+    rt_r, rt_w = [], []
+    for y in range(gy):
+        for x in range(gx):
+            cid = y * gx + x
+            p0 = min(cid * per_h, half_px)
+            p1 = min((cid + 1) * per_h, half_px)
+            cnt = p1 - p0
+            h0 = cnt // 2
+            h1 = cnt - h0
+            c = ttnn.CoreCoord(x, y)
+            rt_r.append((c, [p0, h0, 0]))
+            rt_w.append((c, [p0 + h0, h1, h0]))
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=4 * 2048,
+            core_ranges=all_cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)],
+        )
+        for i in (0, 1)
+    ]
+    cargs = [h3_sh.buffer_address(), c0.buffer_address(), c1.buffer_address(), hw, crop, ch, cw, tr_in] + noc_xys
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SPLIT_2X2_SHARDED,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=all_cores,
+        compile_time_args=[0],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SPLIT_2X2_SHARDED,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=all_cores,
+        compile_time_args=[1],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([h3_sh, c0, c1], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+    return c0, c1, ch, cw
+
+
+def _cls_extract_op(y_sh: Any, out_dram: Any, dst_tile_off: int, n_tiles: int) -> None:
+    import ttnn
+
+    dev = y_sh.device()
+    ss = y_sh.memory_config().shard_spec
+    grid = ss.grid
+    tr_per_core = int(ss.shape[0]) // 32
+    cores = ttnn.corerange_to_cores(grid, row_wise=True)
+    rt_r, rt_w = [], []
+    for cid, c in enumerate(cores):
+        t0 = min(cid * tr_per_core, n_tiles)
+        t1 = min((cid + 1) * tr_per_core, n_tiles)
+        cnt = t1 - t0
+        h0 = cnt // 2
+        h1 = cnt - h0
+        rt_r.append((c, [t0, h0, 0]))
+        rt_w.append((c, [t0 + h0, h1, h0]))
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=16 * 64,
+            core_ranges=grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=64)],
+        )
+        for i in (0, 1)
+    ]
+    acc = list(ttnn.TensorAccessorArgs(out_dram).get_compile_time_args())
+    cargs = [y_sh.buffer_address(), out_dram.buffer_address(), dst_tile_off]
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CLS_EXTRACT,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [0],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CLS_EXTRACT,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [1],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([y_sh, out_dram], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+
+
+def _crop_split_2x2_sharded_op(h3_sh: Any, hh: int, hw: int, crop: int = 12) -> tuple[Any, int, int]:
+    """Fused HEIGHT_SHARDED TILE -> HEIGHT_SHARDED L1 RM (B=4) border-crop + 2x2 sub-phase split."""
+    import ttnn
+
+    dev = h3_sh.device()
+    g = dev.compute_with_storage_grid_size()
+    gx, gy = int(g.x), int(g.y)
+    ncores = gx * gy
+    all_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+
+    src_ss = h3_sh.memory_config().shard_spec
+    tr_in = int(src_ss.shape[0]) // 32
+    src_cores = ttnn.corerange_to_cores(src_ss.grid, row_wise=True)
+    noc_xys = []
+    for c in src_cores:
+        wc = dev.worker_core_from_logical_core(c)
+        noc_xys.append((int(wc.x) << 16) | int(wc.y))
+
+    ch = (hh - 2 * crop) // 2
+    cw = (hw - 2 * crop) // 2
+    tot_px = 4 * ch * cw
+    per_h = ((tot_px + ncores - 1) // ncores + 31) // 32 * 32
+    sh_spec = ttnn.ShardSpec(all_cores, (per_h, 128), ttnn.ShardOrientation.ROW_MAJOR)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.TensorSpec(
+            ttnn.Shape([1, 1, tot_px, 128]),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            shard_spec=sh_spec,
+            buffer_type=ttnn.BufferType.L1,
+        ),
+        dev,
+    )
+    rt_r, rt_w = [], []
+    for y in range(gy):
+        for x in range(gx):
+            cid = y * gx + x
+            p0 = min(cid * per_h, tot_px)
+            p1 = min((cid + 1) * per_h, tot_px)
+            cnt = p1 - p0
+            h0 = cnt // 2
+            h1 = cnt - h0
+            c = ttnn.CoreCoord(x, y)
+            rt_r.append((c, [p0, h0, 0]))
+            rt_w.append((c, [p0 + h0, h1, h0]))
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=4 * 2048,
+            core_ranges=all_cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)],
+        )
+        for i in (0, 1)
+    ]
+    cargs = [h3_sh.buffer_address(), out.buffer_address(), hw, crop, ch, cw, tr_in] + noc_xys
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SPLIT_2X2_SHARDED,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=all_cores,
+        compile_time_args=[0],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CROP_SPLIT_2X2_SHARDED,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=all_cores,
+        compile_time_args=[1],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([h3_sh, out], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+    return out, ch, cw
+
+
+def _cls_extract_op(y_sh: Any, out_dram: Any, dst_tile_off: int, n_tiles: int) -> None:
+    import ttnn
+
+    dev = y_sh.device()
+    ss = y_sh.memory_config().shard_spec
+    grid = ss.grid
+    tr_per_core = int(ss.shape[0]) // 32
+    cores = ttnn.corerange_to_cores(grid, row_wise=True)
+    rt_r, rt_w = [], []
+    for cid, c in enumerate(cores):
+        t0 = min(cid * tr_per_core, n_tiles)
+        t1 = min((cid + 1) * tr_per_core, n_tiles)
+        cnt = t1 - t0
+        h0 = cnt // 2
+        h1 = cnt - h0
+        rt_r.append((c, [t0, h0, 0]))
+        rt_w.append((c, [t0 + h0, h1, h0]))
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=16 * 64,
+            core_ranges=grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=64)],
+        )
+        for i in (0, 1)
+    ]
+    acc = list(ttnn.TensorAccessorArgs(out_dram).get_compile_time_args())
+    cargs = [y_sh.buffer_address(), out_dram.buffer_address(), dst_tile_off]
+    kr = ttnn.KernelDescriptor(
+        kernel_source=_K_CLS_EXTRACT,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [0],
+        runtime_args=rt_r,
+        common_runtime_args=cargs,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kw = ttnn.KernelDescriptor(
+        kernel_source=_K_CLS_EXTRACT,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=acc + [1],
+        runtime_args=rt_w,
+        common_runtime_args=cargs,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([y_sh, out_dram], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
+
 
 def _crop_tile_to_rm_op(h3_i: Any, hh: int, hw: int, crop: int = 6, mem_cfg: Any = None) -> tuple[Any, int, int]:
     import ttnn
@@ -757,7 +1193,7 @@ class TTNNTopazPicker:
                         pass
         self._traces_2cq.clear()
 
-    def _run_strided_graph_l1(self, x: Any, b: int, hs: int, ws: int) -> tuple[Any, int, int]:
+    def _run_strided_graph_l1(self, x: Any, b: int, hs: int, ws: int, *, cls_out_buf: Any = None, cls_tile_off: int = 0) -> tuple[Any, int, int]:
         import ttnn
 
         ops = self._l1_ops
@@ -874,6 +1310,11 @@ class TTNNTopazPicker:
             else:
                 h, hh, hw = ops["conv4_dram"](h_crop, self.device, self._conv4_compute_config, b, hh, hw)
         y, yh, yw = ops["classifier"](h, self.device, cc, b, hh, hw)
+        if cls_out_buf is not None and y.is_sharded():
+            n_tiles = (b * yh * yw + 31) // 32
+            _cls_extract_op(y, cls_out_buf, cls_tile_off, n_tiles)
+            ttnn.deallocate(y)
+            return cls_out_buf, yh, yw
         y_l1 = ttnn.sharded_to_interleaved(y, ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(y)
         y_t = ttnn.transpose(y_l1, -2, -1)
@@ -883,7 +1324,8 @@ class TTNNTopazPicker:
         return y_rm, yh, yw
 
     def _run_dense_hier_graph_l1(
-        self, x: Any, hs: int, ws: int, h4: int, w4: int, *, return_tile_outs: bool = False
+        self, x: Any, hs: int, ws: int, h4: int, w4: int, *, return_tile_outs: bool = False,
+        cls_out_buf: Any = None, cls_tile_base: int = 0,
     ) -> tuple[Any, int, int]:
         """Hierarchical 2x2->2x2 polyphase ResNet8 graph for one outer phase (b=1 -> 4 sub-phases).
 
@@ -926,7 +1368,7 @@ class TTNNTopazPicker:
 
         r, rh, rw = ops["res2_conv0"](h, self.device, cc4, 1, hh, hw)
         r, rh, rw = ops["res2_conv1_s1"](r, self.device, cc4, 1, rh, rw)
-        p = ttnn.matmul(h, self._w_proj_dev, memory_config=r.memory_config(), compute_kernel_config=cc4)
+        p = ttnn.matmul(h, self._w_proj_dev, memory_config=r.memory_config(), compute_kernel_config=cc)
         ttnn.deallocate(h)
         l1_h2 = (hh * hw) <= 85_000
         sh, sw = hh // 2, hw // 2
@@ -960,20 +1402,37 @@ class TTNNTopazPicker:
             r3, r3h, r3w = ops["res3_conv0_d2"](h2_in, self.device, cc4, 1, hh, hw)
             r3 = ttnn.move(r3)
             r3, r3h, r3w = ops["res3_conv1_d4"](r3, self.device, cc4, 1, r3h, r3w)
-            h3_i = ttnn.add(r3, h2_in, activations=relu_act, memory_config=ttnn.L1_MEMORY_CONFIG)
-            ttnn.deallocate(r3)
-            ttnn.deallocate(h2_in)
-            c0, c1, ch, cw = _crop_split_2x2_op(h3_i, hh, hw, crop=12)
-            ttnn.deallocate(h3_i)
+            if r3.is_sharded() and h2_in.is_sharded() and r3.memory_config() == h2_in.memory_config():
+                h3_sh = ttnn.add(r3, h2_in, activations=relu_act, memory_config=r3.memory_config())
+                ttnn.deallocate(r3)
+                ttnn.deallocate(h2_in)
+                c0, c1, ch, cw = _crop_split_2x2_sharded_op(h3_sh, hh, hw, crop=12)
+                ttnn.deallocate(h3_sh)
+                both_sharded = True
+            else:
+                h3_i = ttnn.add(r3, h2_in, activations=relu_act, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(r3)
+                ttnn.deallocate(h2_in)
+                c0, c1, ch, cw = _crop_split_2x2_op(h3_i, hh, hw, crop=12)
+                ttnn.deallocate(h3_i)
+                both_sharded = False
             outs = []
             yh = yw = 0
             ep_mc = ttnn.DRAM_MEMORY_CONFIG if return_tile_outs else ttnn.L1_MEMORY_CONFIG
-            for h3_chunk in (c0, c1):
+            for ci, h3_chunk in enumerate((c0, c1)):
+                ops["conv4_l1"].reshard_if_not_optimal = not (ci == 0 and both_sharded)
                 h4_t, h4h, h4w = ops["conv4_l1"](h3_chunk, self.device, cc4, 2, ch, cw)
                 y, yh, yw = ops["classifier"](h4_t, self.device, cc, 2, h4h, h4w)
-                y_ep = ttnn.sharded_to_interleaved(y, ep_mc)
-                ttnn.deallocate(y)
-                outs.append(y_ep)
+                if cls_out_buf is not None and y.is_sharded():
+                    n_tiles = (2 * yh * yw + 31) // 32
+                    _cls_extract_op(y, cls_out_buf, cls_tile_base + ci * n_tiles, n_tiles)
+                    ttnn.deallocate(y)
+                else:
+                    y_ep = ttnn.sharded_to_interleaved(y, ep_mc)
+                    ttnn.deallocate(y)
+                    outs.append(y_ep)
+            if cls_out_buf is not None:
+                return cls_out_buf, yh, yw
             if return_tile_outs:
                 return outs, yh, yw
             cat = ttnn.concat(outs, dim=2, memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -1653,19 +2112,25 @@ class TTNNTopazPicker:
                 [arr_out[0, :tile_exp_h, :tile_exp_w], arr_out[1, :tile_exp_h, :tile_exp_w]], axis=concat_axis
             )[:exp_h, :exp_w]
 
+        est_yh = (hs - 3 + 1) // 2 - 16
+        est_yw = (ws - 3 + 1) // 2 - 16
+        n_tiles_per_strip = (est_yh * est_yw + 31) // 32
+
         def _run_strips(img_dev: Any, x_dev: Any) -> tuple[Any, int, int]:
-            strip_outs = []
+            out_dram = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([n_tiles * n_tiles_per_strip, 32]),
+                ttnn.bfloat16,
+                ttnn.ROW_MAJOR_LAYOUT,
+                self.device,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
             yh = yw = 0
-            for yo, xo in zip(y_offs, x_offs):
+            for si, (yo, xo) in enumerate(zip(y_offs, x_offs)):
                 _s2d_8ch_pad_op(img_dev, x_dev, h, w, hs, ws, yo, xo)
-                y_rm, yh, yw = self._run_strided_graph_l1(x_dev, 1, hs, ws)
-                strip_outs.append(y_rm)
-            if len(strip_outs) == 1:
-                return strip_outs[0], yh, yw
-            all_out = ttnn.concat(strip_outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            for o in strip_outs:
-                ttnn.deallocate(o)
-            return all_out, yh, yw
+                _, yh, yw = self._run_strided_graph_l1(
+                    x_dev, 1, hs, ws, cls_out_buf=out_dram, cls_tile_off=si * n_tiles_per_strip
+                )
+            return out_dram, yh, yw
 
         if self._multi_cq and len(arrs) >= 2:
             entry2 = self._traces_2cq.get(key)
@@ -1686,7 +2151,7 @@ class TTNNTopazPicker:
                 ttnn.copy_host_to_device_tensor(xh0, img0)
                 out0, yh, yw = _run_strips(img0, x_dev)
                 ttnn.synchronize_device(self.device)
-                arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_tiles, yh, yw)
+                arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
                 ttnn.deallocate(out0)
                 results[0] = _stitch(arr_out0, yh, yw)
                 start_idx = 1
@@ -1730,7 +2195,7 @@ class TTNNTopazPicker:
                 out_cache[("st_raw_2cq", out_shape_t)] = host_outs
 
             def _unpack_st(ho: Any) -> np.ndarray:
-                arr_out = bf16_torch_to_float32(ttnn.to_torch(ho)).reshape(n_tiles, yh, yw)
+                arr_out = bf16_torch_to_float32(ttnn.to_torch(ho)).reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
                 return _stitch(arr_out, yh, yw)
 
             ev_d2h: list[Any] = [None, None]
@@ -1777,7 +2242,7 @@ class TTNNTopazPicker:
             ttnn.copy_host_to_device_tensor(xh0, img_dev)
             out0, yh, yw = _run_strips(img_dev, x_dev)
             ttnn.synchronize_device(self.device)
-            arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_tiles, yh, yw)
+            arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
             ttnn.deallocate(out0)
             results[0] = _stitch(arr_out0, yh, yw)
             start_idx = 1
@@ -1821,7 +2286,7 @@ class TTNNTopazPicker:
         for slot_i, idx in enumerate(range(start_idx, len(arrs))):
             ttnn.event_synchronize(events[slot_i])
             kept_xhs[slot_i] = None
-            arr_out = bf16_torch_to_float32(ttnn.to_torch(host_outs[slot_i])).reshape(n_tiles, yh, yw)
+            arr_out = bf16_torch_to_float32(ttnn.to_torch(host_outs[slot_i])).reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
             results[idx] = _stitch(arr_out, yh, yw)
         kept_xhs.clear()
         return results
@@ -1845,7 +2310,41 @@ class TTNNTopazPicker:
         results: list[np.ndarray] = [None] * len(arrs)  # type: ignore[list-item]
         start_idx = 0
 
+        est_hh, est_hw = hs - 3, ws - 3
+        est_sh, est_sw = est_hh // 2, est_hw // 2
+        use_cls_ext_dense = (
+            (est_hh * est_hw) <= 85_000
+            and 2 * self.units == 128
+            and (est_hh % 2 == 0)
+            and (est_hw % 2 == 0)
+            and est_sh > 16
+            and est_sw > 16
+            and (2 * (est_sh - 12) * (est_sw - 12)) <= self._CONV4_L1_MAX_PIXELS
+        )
+        est_dyh, est_dyw = est_sh - 16, est_sw - 16
+        use_b4_cls_ext = False
+        n_chunks_per_outer = 1 if use_b4_cls_ext else 2
+        b_per_chunk = 4 if use_b4_cls_ext else 2
+        n_tiles_per_chunk = (b_per_chunk * est_dyh * est_dyw + 31) // 32
+        n_total_chunks = 4 * n_chunks_per_outer
+
         def _run_4outer(img_dev: Any, x_dev: Any) -> tuple[Any, int, int]:
+            if use_cls_ext_dense:
+                out_dram = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([n_total_chunks * n_tiles_per_chunk, 32]),
+                    ttnn.bfloat16,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                    self.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+                yh = yw = 0
+                for o_i, (dy0, dx0) in enumerate(outer_phases):
+                    _s2d_8ch_pad_op(img_dev, x_dev, h, w, hs, ws, dy0 - RESNET8_PAD, dx0 - RESNET8_PAD)
+                    _, yh, yw = self._run_dense_hier_graph_l1(
+                        x_dev, hs, ws, h4, w4, return_tile_outs=True,
+                        cls_out_buf=out_dram, cls_tile_base=o_i * n_chunks_per_outer * n_tiles_per_chunk,
+                    )
+                return out_dram, yh, yw
             outs = []
             yh = yw = 0
             all_tile = True
@@ -1899,7 +2398,7 @@ class TTNNTopazPicker:
                 ttnn.copy_host_to_device_tensor(xh0, img0)
                 out0, yh, yw = _run_4outer(img0, x_dev)
                 ttnn.synchronize_device(self.device)
-                arr16_0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(16, yh, yw)
+                arr16_0 = (bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_total_chunks, n_tiles_per_chunk * 32)[:, : b_per_chunk * yh * yw].reshape(16, yh, yw) if use_cls_ext_dense else bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(16, yh, yw))
                 ttnn.deallocate(out0)
                 results[0] = _scatter(arr16_0)
                 start_idx = 1
@@ -1950,7 +2449,7 @@ class TTNNTopazPicker:
                 s = step_i & 1
                 if ev_d2h[s] is not None:
                     ttnn.event_synchronize(ev_d2h[s])
-                    arr16 = bf16_torch_to_float32(ttnn.to_torch(host_outs[s])).reshape(16, yh, yw)
+                    arr16 = (bf16_torch_to_float32(ttnn.to_torch(host_outs[s])).reshape(n_total_chunks, n_tiles_per_chunk * 32)[:, : b_per_chunk * yh * yw].reshape(16, yh, yw) if use_cls_ext_dense else bf16_torch_to_float32(ttnn.to_torch(host_outs[s])).reshape(16, yh, yw))
                     results[pending_idx[s]] = _scatter(arr16)
                     ev_d2h[s] = None
                     pending_idx[s] = None
@@ -1969,7 +2468,7 @@ class TTNNTopazPicker:
             for s in (0, 1):
                 if ev_d2h[s] is not None:
                     ttnn.event_synchronize(ev_d2h[s])
-                    arr16 = bf16_torch_to_float32(ttnn.to_torch(host_outs[s])).reshape(16, yh, yw)
+                    arr16 = (bf16_torch_to_float32(ttnn.to_torch(host_outs[s])).reshape(n_total_chunks, n_tiles_per_chunk * 32)[:, : b_per_chunk * yh * yw].reshape(16, yh, yw) if use_cls_ext_dense else bf16_torch_to_float32(ttnn.to_torch(host_outs[s])).reshape(16, yh, yw))
                     results[pending_idx[s]] = _scatter(arr16)
             kept_xh.clear()
             return results
@@ -1988,7 +2487,7 @@ class TTNNTopazPicker:
             ttnn.copy_host_to_device_tensor(xh0, img_dev)
             out0, yh, yw = _run_4outer(img_dev, x_dev)
             ttnn.synchronize_device(self.device)
-            arr16_0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(16, yh, yw)
+            arr16_0 = (bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_total_chunks, n_tiles_per_chunk * 32)[:, : b_per_chunk * yh * yw].reshape(16, yh, yw) if use_cls_ext_dense else bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(16, yh, yw))
             ttnn.deallocate(out0)
             results[0] = _scatter(arr16_0)
             start_idx = 1
@@ -2030,7 +2529,7 @@ class TTNNTopazPicker:
         ttnn.synchronize_device(self.device)
         kept_xhs.clear()
         for slot_i, idx in enumerate(range(start_idx, len(arrs))):
-            arr16 = bf16_torch_to_float32(ttnn.to_torch(host_outs[slot_i])).reshape(16, yh, yw)
+            arr16 = (bf16_torch_to_float32(ttnn.to_torch(host_outs[slot_i])).reshape(n_total_chunks, n_tiles_per_chunk * 32)[:, : b_per_chunk * yh * yw].reshape(16, yh, yw) if use_cls_ext_dense else bf16_torch_to_float32(ttnn.to_torch(host_outs[slot_i])).reshape(16, yh, yw))
             results[idx] = _scatter(arr16)
         return results
 
