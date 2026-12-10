@@ -348,7 +348,7 @@ class Resident:
                 hook()
                 self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
                 d = due - time.time()
-            if d > 0.003:
+            if d > 0.0003:
                 d = min(d, 0.5)
                 time.sleep(d)
                 slept = d
@@ -385,7 +385,7 @@ class Resident:
                 hook()
                 self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
                 d = due - time.time()
-            if d > 0.003:
+            if d > 0.0003:
                 d = min(d, 0.5)
                 time.sleep(d)
                 slept = d

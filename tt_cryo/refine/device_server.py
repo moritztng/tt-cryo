@@ -35,6 +35,9 @@ import os
 import sys
 import time
 
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("GOMP_SPINCOUNT", "0")
+
 
 def guest_paths(chip):
     """The socket guests connect to and the state file they read (and flock while they use the chip): float64
