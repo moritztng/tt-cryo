@@ -1369,7 +1369,7 @@ class TTNNTopazPicker:
             ),
             "conv0_s2d_sh8": TTNNConv2dOp.from_torch(
                 w0_folded_8ch, sd["features.features.0.conv.bias"], stride=1, padding=0, activation="relu",
-                weights_dtype="bfloat8_b", l1_full=True, shard_layout="height",
+                weights_dtype="bfloat16", l1_full=True, shard_layout="height",
                 reshard_if_not_optimal=False, reallocate_halo_output=False,
                 deallocate_activation=False, act_block_h_override=128,
                 enable_weights_double_buffer=True, enable_act_double_buffer=True,
@@ -1381,7 +1381,7 @@ class TTNNTopazPicker:
             "res1_conv0_rm": TTNNConv2dOp.from_torch(
                 sd["features.features.1.conv0.weight"], sd["features.features.1.conv0.bias"],
                 stride=1, padding=1, dilation=1, activation="relu", output_layout="row_major",
-                deallocate_activation=False, **kw_l1_bfp8
+                deallocate_activation=False, **{**kw_l1_bfp8, "weights_dtype": "bfloat16"}
             ),
             "res1_conv1": TTNNConv2dOp.from_torch(
                 sd["features.features.1.conv1.weight"], sd["features.features.1.conv1.bias"],
@@ -1389,7 +1389,8 @@ class TTNNTopazPicker:
             ),
             "res2_conv0": TTNNConv2dOp.from_torch(
                 sd["features.features.2.conv0.weight"], sd["features.features.2.conv0.bias"],
-                stride=1, padding=1, dilation=1, activation="relu", deallocate_activation=False, **kw_l1_bfp8
+                stride=1, padding=1, dilation=1, activation="relu", deallocate_activation=False,
+                **{**kw_l1_bfp8, "weights_dtype": "bfloat16"}
             ),
             "res2_conv0_rm": TTNNConv2dOp.from_torch(
                 sd["features.features.2.conv0.weight"], sd["features.features.2.conv0.bias"],
@@ -1419,7 +1420,7 @@ class TTNNTopazPicker:
             "res3_conv0_rm": TTNNConv2dOp.from_torch(
                 sd["features.features.3.conv0.weight"], sd["features.features.3.conv0.bias"],
                 stride=1, padding=1, dilation=1, activation="relu", output_layout="row_major",
-                deallocate_activation=False, **kw_l1_64_bfp8
+                deallocate_activation=False, **{**kw_l1_64_bfp8, "weights_dtype": "bfloat16"}
             ),
             "res3_conv1": TTNNConv2dOp.from_torch(
                 sd["features.features.3.conv1.weight"], sd["features.features.3.conv1.bias"],
@@ -1575,15 +1576,32 @@ class TTNNTopazPicker:
 
         fast_vert = (b == 1 and int(x.shape[-1]) == 8 and (hs * ws) > 65_000 and ws <= 280 and 2 * u == 128)
         if fast_vert:
+            grid = self.device.compute_with_storage_grid_size()
+            ncores = int(grid.x * grid.y)
+
+            def _best_abh(n_px: int, max_tiles: int) -> int:
+                nt = ((n_px + ncores - 1) // ncores + 31) // 32
+                for d in range(min(nt, max_tiles), 0, -1):
+                    if nt % d == 0:
+                        return d * 32
+                return 32
+
+            oh0, ow0 = hs - 3, ws - 3
+            oh2, ow2 = (oh0 + 1) // 2, (ow0 + 1) // 2
+            abh_full = _best_abh(oh0 * ow0, 18)
+            abh_half = _best_abh(oh2 * ow2, 12)
             for k in ("conv0_s2d_sh8", "res1_conv0", "res1_conv0_rm", "res1_conv1", "res2_conv0"):
-                ops[k].act_block_h_override = 416
-                ops[k].enable_act_double_buffer = False
-            for k in ("res2_conv1", "res2_proj"):
-                ops[k].act_block_h_override = 160
+                ops[k].act_block_h_override = abh_full
                 ops[k].enable_act_double_buffer = True
+                ops[k].force_split_reader = (k == "res1_conv0_rm")
+            for k in ("res2_conv1", "res2_proj"):
+                ops[k].act_block_h_override = abh_half
+                ops[k].enable_act_double_buffer = True
+                ops[k].force_split_reader = False
             for k in ("res3_conv0", "res3_conv0_rm", "res3_conv1"):
-                ops[k].act_block_h_override = 320
+                ops[k].act_block_h_override = abh_half
                 ops[k].enable_act_double_buffer = False
+                ops[k].force_split_reader = (k == "res3_conv0_rm")
             ops["conv4_l1"].shard_layout = "height"
             ops["conv4_l1"].act_block_h_override = 0
             ops["conv4_l1"].reshard_if_not_optimal = False
@@ -2573,8 +2591,8 @@ class TTNNTopazPicker:
         return buf_t
 
     def _prep_raw_bf16_ttnn(self, arr: np.ndarray, key: tuple[int, int], *, slot: int = 0) -> Any:
-        import ttnn
-        return ttnn.Tensor(self._prep_raw_bf16_torch(arr, key, slot=slot))
+        self._prep_raw_bf16_torch(arr, key, slot=slot)
+        return self._raw_bf16_cache[(key[0], key[1], slot)][2]
 
     def _forward_strided_raw_pipelined(
         self,
