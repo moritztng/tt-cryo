@@ -259,7 +259,7 @@ inline void coords(uint32_t c0, bool own_xy) {
     cb_wait_front(cb_p, 3);
     cb_reserve_back(cb_q, 1);
     cb_reserve_back(cb_qf, 1);
-    cb_reserve_back(cb_y, 3);
+    cb_reserve_back(cb_y, 4);
     cb_reserve_back(cb_f, 3);
     cb_reserve_back(cb_i, 1);
     tile_regs_acquire();
@@ -310,8 +310,8 @@ inline void coords(uint32_t c0, bool own_xy) {
         pack_tile(3, cb_y);
         tile_regs_release();
     }
-    cb_push_back(cb_y, 3);
-    cb_wait_front(cb_y, 3);
+    cb_push_back(cb_y, 4);
+    cb_wait_front(cb_y, 4);
 
     // Compute r2 = xp^2 + yp^2 + zp^2 into dst[3], copy floor(qx,qy,qz) into dst[0..2], pack uint32 coords to cb_i.
     tile_regs_acquire();
@@ -344,7 +344,7 @@ inline void coords(uint32_t c0, bool own_xy) {
     pack_reconfig_data_format(cb_f);
     tile_regs_release();
 
-    cb_pop_front(cb_y, 3);
+    cb_pop_front(cb_y, 4);
     cb_pop_front(cb_p, 3);
     cb_pop_front(cb_q, 1);
     cb_push_back(cb_qf, 1);
