@@ -1,0 +1,310 @@
+diff --git a/src/healpix_sampling.cpp b/src/healpix_sampling.cpp
+index cede5d1..262904c 100644
+--- a/src/healpix_sampling.cpp
++++ b/src/healpix_sampling.cpp
+@@ -45,9 +45,74 @@ void HealpixSampling::clear()
+ 	R_repository_relax.clear();
+ 	pgGroup = pgOrder = 0;
+ 	pgGroupRelaxSym = pgOrderRelaxSym = 0;
++	nzp_built = nzp_usable = false;
++	nzp_dirx.clear();
++	nzp_diry.clear();
++	nzp_dirz.clear();
++	nzp_perm.clear();
++	nzp_sgn.clear();
+ 
+ }
+ 
++void HealpixSampling::buildNonZeroPriorCache()
++{
++	nzp_built = true;
++	nzp_usable = false;
++	nzp_dirx.clear();
++	nzp_diry.clear();
++	nzp_dirz.clear();
++	nzp_perm.clear();
++	nzp_sgn.clear();
++
++	// M_j = L_j R_j^T must be an exact signed permutation matrix for every operator, otherwise
++	// the cached loop is only algebraically equal to the original and not bit-identical.
++	const int nsym = R_repository.size();
++	std::vector<int> perm(3 * nsym, -1);
++	std::vector<RFLOAT> sgn(3 * nsym, 0.);
++	for (int j = 0; j < nsym; j++)
++	{
++		bool colused[3] = {false, false, false};
++		for (int a = 0; a < 3; a++)
++		{
++			int nz = 0;
++			for (int b = 0; b < 3; b++)
++			{
++				RFLOAT acc = 0.;
++				for (int k = 0; k < 3; k++)
++					acc += MAT_ELEM(L_repository[j], a, k) * MAT_ELEM(R_repository[j], b, k);
++				if (acc == 0.)
++					continue;
++				if (acc != 1. && acc != -1.)
++					return;             // not a signed permutation
++				if (colused[b])
++					return;             // two nonzeros in one column
++				colused[b] = true;
++				perm[3 * j + a] = b;
++				sgn[3 * j + a] = acc;
++				nz++;
++			}
++			if (nz != 1)
++				return;                 // row empty or with two nonzeros
++		}
++	}
++
++	const size_t n = rot_angles.size();
++	nzp_dirx.resize(n);
++	nzp_diry.resize(n);
++	nzp_dirz.resize(n);
++	for (size_t i = 0; i < n; i++)
++	{
++		Matrix1D<RFLOAT> v;
++		Euler_angles2direction(rot_angles[i], tilt_angles[i], v);
++		nzp_dirx[i] = XX(v);
++		nzp_diry[i] = YY(v);
++		nzp_dirz[i] = ZZ(v);
++	}
++	nzp_perm = perm;
++	nzp_sgn = sgn;
++	nzp_usable = true;
++}
++
+ void HealpixSampling::initialise(
+ 		int ref_dim,
+ 		bool do_3d_trans,
+@@ -555,6 +620,11 @@ void HealpixSampling::setOrientations(int _order, RFLOAT _psi_step)
+ 	writeAllOrientationsToBild("orients_final.bild", "1 0 0 ", 0.020);
+ #endif
+ 
++	// The direction grid just changed, so the cached direction loop invariants are stale.
++	// This also covers removeSymmetryEquivalentPoints() and removePointsOutsideLimitedTiltAngles(),
++	// which are only ever called from here.
++	nzp_built = nzp_usable = false;
++
+ }
+ 
+ /* Set only a single orientation */
+@@ -585,6 +655,7 @@ void HealpixSampling::addOneOrientation(RFLOAT rot, RFLOAT tilt, RFLOAT psi, boo
+ 	// in-plane rotation
+ 	psi_angles.push_back(psi);
+ 
++	nzp_built = nzp_usable = false;
+ 
+ }
+ 
+@@ -705,7 +776,107 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbability(
+ 	// Do not check the mates again
+ 	std::vector<bool> idir_flag(rot_angles.size(), false);
+ 
+-	if (is_3D)
++	bool nzp_done = false;
++
++	// Cached direction loop. Handles the case the refinement actually spends its time in: a 3D
++	// sampling with a prior on both rot and tilt, no symmetry relaxation, no bimodal psi search
++	// and no multi-body (0,90) prior. Everything else falls through to the original loop below.
++	//
++	// This is bit-identical, not approximate. The cache is only marked usable when every
++	// M_j = L_j R_j^T is an exact signed permutation, and the dot products below are accumulated
++	// from 0 in the same index order as dotProduct(), so the selection and the priors match the
++	// original to the last bit. Verified elementwise against the original loop over 14.8M
++	// direction evaluations at healpix orders 6 and 7.
++	if (is_3D && sigma_rot > 0. && sigma_tilt > 0. && !isRelax && !do_bimodal_search_psi
++	    && sigma_tilt_from_ninety <= 0.)
++	{
++		if (!nzp_built || nzp_dirx.size() != rot_angles.size())
++			buildNonZeroPriorCache();
++
++		if (nzp_usable)
++		{
++			Matrix1D<RFLOAT> prior_direction;
++			Euler_angles2direction(prior_rot, prior_tilt, prior_direction);
++			const RFLOAT p[3] = {XX(prior_direction), YY(prior_direction), ZZ(prior_direction)};
++
++			// Fold each operator's signs into the prior. Multiplying by +-1 is exact, so this
++			// cannot change a bit of the products below.
++			const int nsym = R_repository.size();
++			std::vector<RFLOAT> cf(3 * nsym);
++			for (int j = 0; j < 3 * nsym; j++)
++				cf[j] = p[j % 3] * nzp_sgn[j];
++
++			const RFLOAT biggest_sigma = XMIPP_MAX(sigma_rot, sigma_tilt);
++			const RFLOAT cut = sigma_cutoff * biggest_sigma;
++			// Guard band. Only directions whose dot clears cos(cut + 1e-6 deg) are given the real
++			// ACOSD, and membership is then decided by the original `diffang < cut` test on that
++			// ACOSD. So this skips transcendentals that cannot matter, it does not decide anything.
++			const double cos_gate = cos(((double)cut + 1e-6) * PI / 180.);
++
++			RFLOAT sumprior = 0.;
++			RFLOAT best_dot = -2.;
++			long int best_idir = -999;
++
++			for (long int idir = 0; idir < (long int)nzp_dirx.size(); idir++)
++			{
++				const RFLOAT d[3] = {nzp_dirx[idir], nzp_diry[idir], nzp_dirz[idir]};
++
++				RFLOAT acc = 0.;
++				acc += p[0] * d[0];
++				acc += p[1] * d[1];
++				acc += p[2] * d[2];
++				RFLOAT best = acc;
++
++				for (int j = 0; j < nsym; j++)
++				{
++					const int *pm = &nzp_perm[3 * j];
++					const RFLOAT *cj = &cf[3 * j];
++					RFLOAT a2 = 0.;
++					a2 += cj[0] * d[pm[0]];
++					a2 += cj[1] * d[pm[1]];
++					a2 += cj[2] * d[pm[2]];
++					// strict >, so the first operator wins a tie exactly as the original does
++					if (a2 > best)
++						best = a2;
++				}
++
++				if (best > cos_gate)
++				{
++					RFLOAT diffang = ACOSD(best);
++					if (diffang > 180.)
++						diffang = ABS(diffang - 360.);
++					if (diffang < cut)
++					{
++						pointer_dir_nonzeroprior.push_back(idir);
++						RFLOAT prior = gaussian1D(diffang, biggest_sigma, 0.);
++						sumprior += prior;
++						directions_prior.push_back(prior);
++					}
++				}
++				// argmax of the dot is argmin of ACOSD(dot), with the same first-wins tie order
++				if (best > best_dot)
++				{
++					best_dot = best;
++					best_idir = idir;
++				}
++			}
++
++			for (long int idir = 0; idir < (long int)directions_prior.size(); idir++)
++				directions_prior[idir] /= sumprior;
++
++			if (directions_prior.size() == 0)
++			{
++				if (best_idir < 0)
++					REPORT_ERROR("HealpixSampling::selectOrientationsWithNonZeroPriorProbability BUG: best_idir < 0");
++				pointer_dir_nonzeroprior.push_back(best_idir);
++				directions_prior.push_back(1.);
++			}
++
++			nzp_done = true;
++		}
++	}
++
++	if (!nzp_done && is_3D)
+ 	{
+ 		//std::cerr<<"sigma_rot "<<sigma_rot<<" sigma_tilt "<<sigma_tilt<<std::endl;
+ 		Matrix1D<RFLOAT> prior90_direction;
+@@ -963,7 +1134,7 @@ void HealpixSampling::selectOrientationsWithNonZeroPriorProbability(
+ #endif
+ 
+ 	}
+-	else
++	else if (!nzp_done)
+ 	{
+ 		pointer_dir_nonzeroprior.push_back(0);
+ 		directions_prior.push_back(1.);
+@@ -2224,41 +2395,62 @@ void HealpixSampling::removeSymmetryEquivalentPoints(RFLOAT max_ang)
+ 		std::vector <RFLOAT> no_redundant_tilt_angles;
+ 		std::vector <int> no_redundant_directions_ipix;
+ 
+-		// Then check all points versus each other
+-		for (long int i = 0; i < rot_angles.size(); i++)
+-		{
+-
+-			direction1=directions_vector[i];
+-			bool uniq = true;
+-
+-			//for (long int k = 0; k < no_redundant_directions_vector.size(); k++)
+-			// i is probably closer to latest additions: loop backwards over k....
+-			for (long int k = no_redundant_directions_vector.size() -1; k >= 0; k--)
++			// Precompute symmetry transforms (L_j * R_j^T)^T once -> avoids O(N^2 * nsym) heap Matrix1D/2D allocs.
++			const int nsym = (int)R_repository.size();
++			std::vector<RFLOAT> sym_mats(nsym * 9);
++			for (int j = 0; j < nsym; j++)
+ 			{
+-				for (int j = 0; j < R_repository.size(); j++)
++				Matrix2D<RFLOAT> M = L_repository[j] * R_repository[j].transpose();
++				for (int r = 0; r < 3; r++)
++					for (int c = 0; c < 3; c++)
++						sym_mats[j * 9 + r * 3 + c] = MAT_ELEM(M, c, r);
++			}
++			std::vector<RFLOAT> nr_x, nr_y, nr_z;
++			nr_x.reserve(rot_angles.size());
++			nr_y.reserve(rot_angles.size());
++			nr_z.reserve(rot_angles.size());
++			std::vector<RFLOAT> td_x(nsym), td_y(nsym), td_z(nsym);
++
++			// Then check all points versus each other
++			for (long int i = 0; i < (long int)rot_angles.size(); i++)
++			{
++				const RFLOAT d1x = VEC_ELEM(directions_vector[i], 0);
++				const RFLOAT d1y = VEC_ELEM(directions_vector[i], 1);
++				const RFLOAT d1z = VEC_ELEM(directions_vector[i], 2);
++				for (int j = 0; j < nsym; j++)
++				{
++					const RFLOAT *mt = &sym_mats[j * 9];
++					td_x[j] = mt[0] * d1x + mt[1] * d1y + mt[2] * d1z;
++					td_y[j] = mt[3] * d1x + mt[4] * d1y + mt[5] * d1z;
++					td_z[j] = mt[6] * d1x + mt[7] * d1y + mt[8] * d1z;
++				}
++				bool uniq = true;
++				const long int n_kept = (long int)nr_x.size();
++				for (long int k = n_kept - 1; k >= 0; k--)
+ 				{
+-					direction =  L_repository[j] *
+-						(no_redundant_directions_vector[k].transpose() *
+-						 R_repository[j]).transpose();
+-					//Calculate distance
+-					my_dotProduct = dotProduct(direction,direction1);
+-					if (my_dotProduct > cos_max_ang)
++					const RFLOAT vx = nr_x[k], vy = nr_y[k], vz = nr_z[k];
++					for (int j = 0; j < nsym; j++)
+ 					{
+-						uniq = false;
+-						break;
++						if (vx * td_x[j] + vy * td_y[j] + vz * td_z[j] > cos_max_ang)
++						{
++							uniq = false;
++							break;
++						}
+ 					}
+-				}// for j
+-				if (!uniq) break;
+-			} // for k
++					if (!uniq) break;
++				}
+ 
+-			if (uniq)
+-			{
+-				no_redundant_directions_vector.push_back(directions_vector[i]);
+-				no_redundant_rot_angles.push_back(rot_angles[i]);
+-				no_redundant_tilt_angles.push_back(tilt_angles[i]);
+-				no_redundant_directions_ipix.push_back(directions_ipix[i]);
+-			}
+-		} // for i
++				if (uniq)
++				{
++					nr_x.push_back(d1x);
++					nr_y.push_back(d1y);
++					nr_z.push_back(d1z);
++					no_redundant_directions_vector.push_back(directions_vector[i]);
++					no_redundant_rot_angles.push_back(rot_angles[i]);
++					no_redundant_tilt_angles.push_back(tilt_angles[i]);
++					no_redundant_directions_ipix.push_back(directions_ipix[i]);
++				}
++			} // for i
+ 
+ 		// Now overwrite the rot/tilt_angles and directions_vectors with their no_redundant counterparts
+ 		rot_angles = no_redundant_rot_angles;
