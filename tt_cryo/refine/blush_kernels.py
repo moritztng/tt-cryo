@@ -1780,19 +1780,26 @@ void kernel_main() {
     constexpr uint32_t cb_in = 0;
     const auto s_in = TensorAccessor(in_args, in_addr, 2048);
 
-    for (uint32_t i = 0; i < n_tiles; ++i) {
-        const uint32_t ot = t_start + i;
-        const uint32_t od = ot >> 5;
-        const uint32_t oy = ot & 31;
-        const uint32_t p00 = ((od << 1) << 6) + (oy << 1);
-        cb_reserve_back(cb_in, 4);
-        const uint32_t dst = get_write_ptr(cb_in);
-        noc_async_read_tile(p00,      s_in, dst);
-        noc_async_read_tile(p00 + 1,  s_in, dst + 2048);
-        noc_async_read_tile(p00 + 64, s_in, dst + 4096);
-        noc_async_read_tile(p00 + 65, s_in, dst + 6144);
+    uint32_t i = 0;
+    while (i < n_tiles) {
+        const uint32_t blk = (n_tiles - i) >= 2 ? 2 : 1;
+        const uint32_t n_in = blk << 2;
+        cb_reserve_back(cb_in, n_in);
+        uint32_t dst = get_write_ptr(cb_in);
+        for (uint32_t k = 0; k < blk; ++k) {
+            const uint32_t ot = t_start + i + k;
+            const uint32_t od = ot >> 5;
+            const uint32_t oy = ot & 31;
+            const uint32_t p00 = ((od << 1) << 6) + (oy << 1);
+            noc_async_read_tile(p00,      s_in, dst);
+            noc_async_read_tile(p00 + 1,  s_in, dst + 2048);
+            noc_async_read_tile(p00 + 64, s_in, dst + 4096);
+            noc_async_read_tile(p00 + 65, s_in, dst + 6144);
+            dst += 8192;
+        }
         noc_async_read_barrier();
-        cb_push_back(cb_in, 4);
+        cb_push_back(cb_in, n_in);
+        i += blk;
     }
 }
 """
@@ -1805,40 +1812,42 @@ _MP3D_S64_P16_COMPUTE_SRC = r"""
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/binary_max_min.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/untilize.h"
 
 void kernel_main() {
     const uint32_t n_tiles = get_arg_val<uint32_t>(1);
-    constexpr uint32_t cb_in = 0, cb_m = 1, cb_rm = 16;
+    constexpr uint32_t cb_in = 0, cb_m = 1;
     compute_kernel_hw_startup(cb_in, cb_m);
+    copy_tile_to_dst_init_short(cb_in);
+    binary_max_tile_init();
 
-    cb_reserve_back(cb_m, n_tiles);
-    for (uint32_t i = 0; i < n_tiles; ++i) {
-        cb_wait_front(cb_in, 4);
+    uint32_t i = 0;
+    while (i < n_tiles) {
+        const uint32_t blk = (n_tiles - i) >= 2 ? 2 : 1;
+        const uint32_t n_in = blk << 2;
+        cb_wait_front(cb_in, n_in);
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(cb_in);
-        copy_tile(cb_in, 0, 0); copy_tile(cb_in, 1, 1);
-        copy_tile(cb_in, 2, 2); copy_tile(cb_in, 3, 3);
-        binary_max_tile_init();
-        binary_max_tile(0, 1, 0);
-        binary_max_tile(2, 3, 2);
-        binary_max_tile(0, 2, 0);
-        tile_regs_commit(); tile_regs_wait();
-        pack_tile(0, cb_m);
+        for (uint32_t k = 0; k < blk; ++k) {
+            const uint32_t s = k << 2;
+            const uint32_t d = k << 2;
+            copy_tile(cb_in, s + 0, d + 0);
+            copy_tile(cb_in, s + 1, d + 1);
+            copy_tile(cb_in, s + 2, d + 2);
+            copy_tile(cb_in, s + 3, d + 3);
+            binary_max_tile(d + 0, d + 1, d + 0);
+            binary_max_tile(d + 2, d + 3, d + 2);
+            binary_max_tile(d + 0, d + 2, d + 0);
+        }
+        tile_regs_commit();
+        cb_pop_front(cb_in, n_in);
+        cb_reserve_back(cb_m, blk);
+        tile_regs_wait();
+        for (uint32_t k = 0; k < blk; ++k) {
+            pack_tile(k << 2, cb_m);
+        }
         tile_regs_release();
-        cb_pop_front(cb_in, 4);
+        cb_push_back(cb_m, blk);
+        i += blk;
     }
-    cb_push_back(cb_m, n_tiles);
-
-    cb_wait_front(cb_m, n_tiles);
-    untilize_init(cb_m);
-    for (uint32_t i = 0; i < n_tiles; ++i) {
-        cb_reserve_back(cb_rm, 1);
-        untilize_block(cb_m, 1, cb_rm);
-        cb_pop_front(cb_m, 1);
-        cb_push_back(cb_rm, 1);
-    }
-    untilize_uninit(cb_m);
 }
 """
 
@@ -1846,9 +1855,28 @@ _MP3D_S64_P16_WRITER_SRC = r"""
 #include "api/dataflow/dataflow_api.h"
 
 static FORCE_INLINE uint16_t bf16_max(uint16_t a, uint16_t b) {
-    int16_t sa = (a & 0x8000u) ? (int16_t)(0x8000u - a) : (int16_t)a;
-    int16_t sb = (b & 0x8000u) ? (int16_t)(0x8000u - b) : (int16_t)b;
+    int32_t sa = (int16_t)a;
+    int32_t sb = (int16_t)b;
+    sa ^= (sa >> 15) & 0x7FFF;
+    sb ^= (sb >> 15) & 0x7FFF;
     return (sa >= sb) ? a : b;
+}
+
+static FORCE_INLINE void reduce_face(const uint16_t* f, uint16_t* o) {
+    const uint32_t* f32 = reinterpret_cast<const uint32_t*>(f);
+    uint32_t* o32 = reinterpret_cast<uint32_t*>(o);
+    for (uint32_t k = 0; k < 8; ++k) {
+        const uint32_t* r0 = f32 + (k << 4);
+        const uint32_t* r1 = r0 + 8;
+        uint32_t* od = o32 + (k << 3);
+        for (uint32_t j = 0; j < 8; ++j) {
+            const uint32_t a = r0[j];
+            const uint32_t b = r1[j];
+            const uint16_t m0 = bf16_max((uint16_t)a, (uint16_t)b);
+            const uint16_t m1 = bf16_max((uint16_t)(a >> 16), (uint16_t)(b >> 16));
+            od[j] = (uint32_t)m0 | ((uint32_t)m1 << 16);
+        }
+    }
 }
 
 void kernel_main() {
@@ -1857,32 +1885,24 @@ void kernel_main() {
     const uint32_t batch_k  = get_common_arg_val<uint32_t>(1);
     const uint32_t t_start  = get_arg_val<uint32_t>(0);
     const uint32_t n_tiles  = get_arg_val<uint32_t>(1);
-    constexpr uint32_t cb_rm = 16, cb_out = 17;
+    constexpr uint32_t cb_m = 1, cb_out = 17;
     const auto s_out = TensorAccessor(out_args, out_addr, 2048);
     const uint32_t base_ot = batch_k * 1024u + t_start;
     const uint32_t out_base = get_write_ptr(cb_out);
 
     for (uint32_t i = 0; i < n_tiles; ++i) {
-        cb_wait_front(cb_rm, 1);
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(get_read_ptr(cb_rm));
+        cb_wait_front(cb_m, 1);
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(get_read_ptr(cb_m));
         uint16_t* dst = reinterpret_cast<uint16_t*>(out_base + i * 2048);
         uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
         for (uint32_t k = 128; k < 256; ++k) d32[k] = 0u;
         for (uint32_t k = 384; k < 512; ++k) d32[k] = 0u;
-        for (uint32_t ox = 0; ox < 16; ++ox) {
-            const uint16_t* r0 = src + ((ox << 1) << 5);
-            const uint16_t* r1 = r0 + 32;
-            uint16_t* o = dst + (ox << 4);
-            for (uint32_t c = 0; c < 16; ++c) o[c] = bf16_max(r0[c], r1[c]);
-        }
-        for (uint32_t ox = 0; ox < 16; ++ox) {
-            const uint16_t* r0 = src + ((ox << 1) << 5) + 16;
-            const uint16_t* r1 = r0 + 32;
-            uint16_t* o = dst + 512 + (ox << 4);
-            for (uint32_t c = 0; c < 16; ++c) o[c] = bf16_max(r0[c], r1[c]);
-        }
+        reduce_face(src,       dst);
+        reduce_face(src + 512, dst + 128);
+        reduce_face(src + 256, dst + 512);
+        reduce_face(src + 768, dst + 640);
         noc_async_write_tile(base_ot + i, s_out, reinterpret_cast<uint32_t>(dst));
-        cb_pop_front(cb_rm, 1);
+        cb_pop_front(cb_m, 1);
     }
     noc_async_write_barrier();
 }
@@ -1914,6 +1934,7 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(0, 2);
 
+    uint32_t prev_key = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < num_p; ++i) {
         const uint32_t p   = start_p + i;
         const uint32_t od  = p >> 6;
@@ -1922,6 +1943,9 @@ void kernel_main() {
         const uint32_t id1 = IDX1[od];
         const uint32_t ih0 = IDX0[oh];
         const uint32_t ih1 = IDX1[oh];
+        const uint32_t key = (id0 << 16) | (id1 << 10) | (ih0 << 5) | ih1;
+        if (key == prev_key) continue;
+        prev_key = key;
 
         cb_reserve_back(1, 4);
         const uint32_t in_l1 = get_write_ptr(1);
@@ -1944,8 +1968,25 @@ _UP_ADD_S64_P16_COMPUTE_SRC = r"""
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 
+static constexpr uint8_t IDX0[64] = {0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30, 30, 31};
+static constexpr uint8_t IDX1[64] = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30, 30, 31, 31, 31};
 static constexpr uint32_t W0_BITS[64] = {0x3f800000u, 0x3f020821u, 0x3c820821u, 0x3f061862u, 0x3d020821u, 0x3f0a28a3u, 0x3d430c31u, 0x3f0e38e4u, 0x3d820821u, 0x3f124925u, 0x3da28a29u, 0x3f165966u, 0x3dc30c31u, 0x3f1a69a7u, 0x3de38e39u, 0x3f1e79e8u, 0x3e020821u, 0x3f228a29u, 0x3e124925u, 0x3f269a6au, 0x3e228a29u, 0x3f2aaaabu, 0x3e32cb2du, 0x3f2ebaecu, 0x3e430c31u, 0x3f32cb2du, 0x3e534d35u, 0x3f36db6eu, 0x3e638e39u, 0x3f3aebafu, 0x3e73cf3du, 0x3f3efbf0u, 0x3e820821u, 0x3f430c31u, 0x3e8a28a3u, 0x3f471c72u, 0x3e924925u, 0x3f4b2cb3u, 0x3e9a69a7u, 0x3f4f3cf4u, 0x3ea28a29u, 0x3f534d35u, 0x3eaaaaabu, 0x3f575d76u, 0x3eb2cb2du, 0x3f5b6db7u, 0x3ebaebafu, 0x3f5f7df8u, 0x3ec30c31u, 0x3f638e39u, 0x3ecb2cb3u, 0x3f679e7au, 0x3ed34d35u, 0x3f6baebbu, 0x3edb6db7u, 0x3f6fbefcu, 0x3ee38e39u, 0x3f73cf3du, 0x3eebaebbu, 0x3f77df7eu, 0x3ef3cf3du, 0x3f7befbfu, 0x3efbefbfu, 0x3f800000u};
 static constexpr uint32_t W1_BITS[64] = {0x00000000u, 0x3efbefbfu, 0x3f7befbfu, 0x3ef3cf3du, 0x3f77df7eu, 0x3eebaebbu, 0x3f73cf3du, 0x3ee38e39u, 0x3f6fbefcu, 0x3edb6db7u, 0x3f6baebbu, 0x3ed34d35u, 0x3f679e7au, 0x3ecb2cb3u, 0x3f638e39u, 0x3ec30c31u, 0x3f5f7df8u, 0x3ebaebafu, 0x3f5b6db7u, 0x3eb2cb2du, 0x3f575d76u, 0x3eaaaaabu, 0x3f534d35u, 0x3ea28a29u, 0x3f4f3cf4u, 0x3e9a69a7u, 0x3f4b2cb3u, 0x3e924925u, 0x3f471c72u, 0x3e8a28a3u, 0x3f430c31u, 0x3e820821u, 0x3f3efbf0u, 0x3e73cf3du, 0x3f3aebafu, 0x3e638e39u, 0x3f36db6eu, 0x3e534d35u, 0x3f32cb2du, 0x3e430c31u, 0x3f2ebaecu, 0x3e32cb2du, 0x3f2aaaabu, 0x3e228a29u, 0x3f269a6au, 0x3e124925u, 0x3f228a29u, 0x3e020821u, 0x3f1e79e8u, 0x3de38e39u, 0x3f1a69a7u, 0x3dc30c31u, 0x3f165966u, 0x3da28a29u, 0x3f124925u, 0x3d820821u, 0x3f0e38e4u, 0x3d430c31u, 0x3f0a28a3u, 0x3d020821u, 0x3f061862u, 0x3c820821u, 0x3f020821u, 0x00000000u};
+
+static FORCE_INLINE uint32_t fmul_bits(uint32_t a, uint32_t b) {
+    if (a == 0u || b == 0u) return 0u;
+    if (a == 0x3f800000u) return b;
+    if (b == 0x3f800000u) return a;
+    union { uint32_t u; float f; } ua, ub, uc;
+    ua.u = a; ub.u = b;
+    uc.f = ua.f * ub.f;
+    return uc.u;
+}
+
+static FORCE_INLINE uint32_t p_key(uint32_t p) {
+    const uint32_t od = p >> 6, oh = p & 63u;
+    return ((uint32_t)IDX0[od] << 16) | ((uint32_t)IDX1[od] << 10) | ((uint32_t)IDX0[oh] << 5) | (uint32_t)IDX1[oh];
+}
 
 void kernel_main() {
     const uint32_t start_p = get_arg_val<uint32_t>(0);
@@ -1954,53 +1995,77 @@ void kernel_main() {
     mm_init(0, 3, 16);
     cb_wait_front(0, 2);
 
-    cb_reserve_back(16, num_p << 1);
-    for (uint32_t i = 0; i < num_p; ++i) {
-        const uint32_t p   = start_p + i;
-        const uint32_t od  = p >> 6;
-        const uint32_t oh  = p & 63u;
-        const uint32_t wh0 = W0_BITS[oh];
-        const uint32_t wh1 = W1_BITS[oh];
-        const uint32_t wd0 = W0_BITS[od];
-        const uint32_t wd1 = W1_BITS[od];
+    // Pass 1: 2D bilinear interpolation (d, h) into cb_3 with deduplicated cb_1 reads
+    copy_tile_to_dst_init_short(1);
+    binop_with_scalar_tile_init();
+    add_binary_tile_init();
+
+    cb_reserve_back(3, num_p);
+    uint32_t i = 0;
+    while (i < num_p) {
+        const uint32_t p0 = start_p + i;
+        const uint32_t k0 = p_key(p0);
+        const uint32_t grp = (i + 1 < num_p && p_key(p0 + 1) == k0) ? 2 : 1;
 
         cb_wait_front(1, 4);
-        copy_tile_to_dst_init_short(1);
-        binop_with_scalar_tile_init();
-        add_binary_tile_init();
         tile_regs_acquire();
-        copy_tile(1, 0, 0); mul_unary_tile(0, wh0);
-        copy_tile(1, 1, 1); mul_unary_tile(1, wh1);
-        add_binary_tile(0, 1, 0); mul_unary_tile(0, wd0);
-
-        copy_tile(1, 2, 1); mul_unary_tile(1, wh0);
-        copy_tile(1, 3, 2); mul_unary_tile(2, wh1);
-        add_binary_tile(1, 2, 1); mul_unary_tile(1, wd1);
-
-        add_binary_tile(0, 1, 0);
+        for (uint32_t g = 0; g < grp; ++g) {
+            const uint32_t p   = p0 + g;
+            const uint32_t od  = p >> 6;
+            const uint32_t oh  = p & 63u;
+            const uint32_t wd0 = W0_BITS[od], wd1 = W1_BITS[od];
+            const uint32_t wh0 = W0_BITS[oh], wh1 = W1_BITS[oh];
+            const uint32_t w00 = fmul_bits(wd0, wh0);
+            const uint32_t w01 = fmul_bits(wd0, wh1);
+            const uint32_t w10 = fmul_bits(wd1, wh0);
+            const uint32_t w11 = fmul_bits(wd1, wh1);
+            const uint32_t acc = g;
+            const uint32_t tmp = 2;
+            copy_tile(1, 0, acc);
+            if (w00 != 0x3f800000u) mul_unary_tile(acc, w00);
+            if (w01 != 0u) {
+                copy_tile(1, 1, tmp);
+                if (w01 != 0x3f800000u) mul_unary_tile(tmp, w01);
+                add_binary_tile(acc, tmp, acc);
+            }
+            if (w10 != 0u) {
+                copy_tile(1, 2, tmp);
+                if (w10 != 0x3f800000u) mul_unary_tile(tmp, w10);
+                add_binary_tile(acc, tmp, acc);
+            }
+            if (w11 != 0u) {
+                copy_tile(1, 3, tmp);
+                if (w11 != 0x3f800000u) mul_unary_tile(tmp, w11);
+                add_binary_tile(acc, tmp, acc);
+            }
+        }
         tile_regs_commit();
         cb_pop_front(1, 4);
-
-        cb_reserve_back(3, 1);
         tile_regs_wait();
-        pack_tile(0, 3);
+        for (uint32_t g = 0; g < grp; ++g) pack_tile(g, 3);
         tile_regs_release();
-        cb_push_back(3, 1);
-
-        cb_wait_front(3, 1);
-        mm_init_short(0, 3);
-        tile_regs_acquire();
-        matmul_tiles(0, 3, 0, 0, 0);
-        matmul_tiles(0, 3, 1, 0, 1);
-        tile_regs_commit();
-        cb_pop_front(3, 1);
-
-        tile_regs_wait();
-        pack_tile(0, 16);
-        pack_tile(1, 16);
-        tile_regs_release();
-        cb_push_back(16, 2);
+        cb_push_back(3, grp);
+        i += grp;
     }
+
+    // Pass 2: 1D x-upsample matmul (32 -> 64) in 4-tile -> 8-tile batches
+    cb_wait_front(3, num_p);
+    cb_reserve_back(16, num_p << 1);
+    mm_init_short(0, 3);
+    for (uint32_t base = 0; base < num_p; base += 4) {
+        const uint32_t blk = (num_p - base) < 4 ? (num_p - base) : 4;
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < blk; ++k) {
+            matmul_tiles(0, 3, 0, base + k, k << 1);
+            matmul_tiles(0, 3, 1, base + k, (k << 1) + 1);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t k = 0; k < (blk << 1); ++k) pack_tile(k, 16);
+        tile_regs_release();
+        cb_push_back(16, blk << 1);
+    }
+    cb_pop_front(3, num_p);
     cb_pop_front(0, 2);
 }
 """
@@ -2024,15 +2089,19 @@ void kernel_main() {
     noc_async_read_barrier();
 
     const uint32_t cat_base = get_read_ptr(cb_cat);
-    for (uint32_t i = 0; i < num_p; ++i) {
-        cb_wait_front(cb_cat, (i + 1) << 1);
-        const uint64_t src = get_noc_addr(sk_base + i * TILE);
-        const uint32_t t0 = cat_base + (i << 1) * TILE;
-        const uint32_t t1 = t0 + TILE;
-        noc_async_read(src,            t0,            FACE);
-        noc_async_read(src + 2 * FACE, t0 + 2 * FACE, FACE);
-        noc_async_read(src + FACE,     t1,            FACE);
-        noc_async_read(src + 3 * FACE, t1 + 2 * FACE, FACE);
+    for (uint32_t base = 0; base < num_p; base += 4) {
+        const uint32_t blk = (num_p - base) < 4 ? (num_p - base) : 4;
+        cb_wait_front(cb_cat, (base + blk) << 1);
+        for (uint32_t k = 0; k < blk; ++k) {
+            const uint32_t i = base + k;
+            const uint64_t src = get_noc_addr(sk_base + i * TILE);
+            const uint32_t t0 = cat_base + (i << 1) * TILE;
+            const uint32_t t1 = t0 + TILE;
+            noc_async_read(src,            t0,            FACE);
+            noc_async_read(src + 2 * FACE, t0 + 2 * FACE, FACE);
+            noc_async_read(src + FACE,     t1,            FACE);
+            noc_async_read(src + 3 * FACE, t1 + 2 * FACE, FACE);
+        }
     }
     noc_async_read_barrier();
 }
@@ -2075,12 +2144,11 @@ _UP4_EPILOGUE_COMPUTE_SRC = r"""
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/bcast.h"
 #include "api/compute/matmul.h"
-#include "api/compute/untilize.h"
 
 void kernel_main() {
     const uint32_t num_pairs = get_arg_val<uint32_t>(0);
     constexpr uint32_t cb_y = 0, cb_s = 1, cb_b = 2, cb_zero = 3, cb_bf = 4, cb_w = 5, cb_ob = 6, cb_obf = 7;
-    constexpr uint32_t cb_act = 8, cb_lin = 9, cb_rm = 16;
+    constexpr uint32_t cb_act = 8, cb_lin = 16;
 
     binary_op_init_common(cb_y, cb_s, cb_act);
     cb_wait_front(cb_zero, 1); cb_wait_front(cb_s, 1); cb_wait_front(cb_b, 1);
@@ -2098,10 +2166,12 @@ void kernel_main() {
     cb_push_back(cb_bf, 1); cb_push_back(cb_obf, 1);
     cb_wait_front(cb_bf, 1); cb_wait_front(cb_obf, 1);
 
-    cb_reserve_back(cb_act, num_pairs);
+    // Pipelined 8-tile blocks: silu -> matmul -> push directly to cb_lin (TILE layout, zero untilize!)
     uint32_t done = 0;
     while (done < num_pairs) {
         const uint32_t blk = (num_pairs - done) < 8 ? (num_pairs - done) : 8;
+
+        cb_reserve_back(cb_act, blk);
         tile_regs_acquire();
         mul_bcast_rows_init_short(cb_y, cb_s);
         for (uint32_t i = 0; i < blk; ++i) mul_tiles_bcast_rows(cb_y, cb_s, done + i, 0, i);
@@ -2112,40 +2182,24 @@ void kernel_main() {
         tile_regs_commit(); tile_regs_wait();
         for (uint32_t i = 0; i < blk; ++i) pack_tile(i, cb_act);
         tile_regs_release();
-        done += blk;
-    }
-    cb_push_back(cb_act, num_pairs);
-    cb_wait_front(cb_act, num_pairs);
+        cb_push_back(cb_act, blk);
 
-    cb_reserve_back(cb_lin, num_pairs);
-    done = 0;
-    while (done < num_pairs) {
-        const uint32_t blk = (num_pairs - done) < 8 ? (num_pairs - done) : 8;
+        cb_wait_front(cb_act, blk);
+        cb_reserve_back(cb_lin, blk);
         tile_regs_acquire();
         mm_init_short(cb_act, cb_w, 0);
-        for (uint32_t i = 0; i < blk; ++i) matmul_tiles(cb_act, cb_w, done + i, 0, i);
+        for (uint32_t i = 0; i < blk; ++i) matmul_tiles(cb_act, cb_w, i, 0, i);
         add_tiles_init(cb_zero, cb_obf, true);
         for (uint32_t i = 0; i < blk; ++i) add_tiles(cb_zero, cb_obf, 0, 0, i);
-        tile_regs_commit(); tile_regs_wait();
+        tile_regs_commit();
+        cb_pop_front(cb_act, blk);
+        tile_regs_wait();
         for (uint32_t i = 0; i < blk; ++i) pack_tile(i, cb_lin);
         tile_regs_release();
+        cb_push_back(cb_lin, blk);
+
         done += blk;
     }
-    cb_pop_front(cb_act, num_pairs);
-    cb_push_back(cb_lin, num_pairs);
-    cb_wait_front(cb_lin, num_pairs);
-
-    untilize_init(cb_lin);
-    for (uint32_t t = 0; t < num_pairs; t += 4) {
-        const uint32_t blk = (num_pairs - t) < 4 ? (num_pairs - t) : 4;
-        cb_reserve_back(cb_rm, blk);
-        for (uint32_t i = 0; i < blk; ++i) {
-            untilize_block(cb_lin, 1, cb_rm);
-            cb_pop_front(cb_lin, 1);
-        }
-        cb_push_back(cb_rm, blk);
-    }
-    untilize_uninit(cb_lin);
 
     cb_pop_front(cb_bf, 1); cb_pop_front(cb_obf, 1);
     cb_pop_front(cb_s, 1); cb_pop_front(cb_b, 1); cb_pop_front(cb_w, 1); cb_pop_front(cb_ob, 1); cb_pop_front(cb_zero, 1);
@@ -2161,38 +2215,49 @@ void kernel_main() {
     const uint32_t batch_k   = get_common_arg_val<uint32_t>(1);
     const uint32_t num_pairs = get_arg_val<uint32_t>(0);
     const uint32_t p_start   = get_arg_val<uint32_t>(1);
-    constexpr uint32_t cb_rm = 16, cb_pack = 17;
+    constexpr uint32_t cb_lin = 16, cb_pack = 17;
     const auto s_out = TensorAccessor(out_args, out_addr, 512);
     const uint32_t base_grp = batch_k * 1024u + (p_start >> 2);
     const uint32_t pack_base = get_write_ptr(cb_pack);
 
     const uint32_t n_grp = num_pairs >> 2;
     for (uint32_t g = 0; g < n_grp; ++g) {
-        cb_wait_front(cb_rm, 4);
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(get_read_ptr(cb_rm));
+        cb_wait_front(cb_lin, 4);
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(get_read_ptr(cb_lin));
         uint16_t* c0 = reinterpret_cast<uint16_t*>(pack_base + g * 1024);
         uint16_t* c1 = c0 + 256;
         for (uint32_t t = 0; t < 4; ++t) {
-            const uint16_t* tp = src + t * 1024;
+            const uint16_t* tp = src + (t << 10);
             const uint32_t base0 = (t << 6);
             const uint32_t base1 = base0 + 32;
-            for (uint32_t r = 0; r < 32; ++r) {
-                const uint16_t* row = tp + (r << 5);
-                c0[base0 + r] = row[0];
-                c1[base0 + r] = row[1];
-                c0[base1 + r] = row[16];
-                c1[base1 + r] = row[17];
+            const uint32_t* f0 = reinterpret_cast<const uint32_t*>(tp);
+            const uint32_t* f1 = reinterpret_cast<const uint32_t*>(tp + 256);
+            const uint32_t* f2 = reinterpret_cast<const uint32_t*>(tp + 512);
+            const uint32_t* f3 = reinterpret_cast<const uint32_t*>(tp + 768);
+            for (uint32_t r = 0; r < 16; ++r) {
+                const uint32_t idx = r << 3;
+                const uint32_t v0 = f0[idx];
+                const uint32_t v2 = f2[idx];
+                const uint32_t v1 = f1[idx];
+                const uint32_t v3 = f3[idx];
+                c0[base0 + r]      = (uint16_t)v0;
+                c1[base0 + r]      = (uint16_t)(v0 >> 16);
+                c0[base0 + 16 + r] = (uint16_t)v2;
+                c1[base0 + 16 + r] = (uint16_t)(v2 >> 16);
+                c0[base1 + r]      = (uint16_t)v1;
+                c1[base1 + r]      = (uint16_t)(v1 >> 16);
+                c0[base1 + 16 + r] = (uint16_t)v3;
+                c1[base1 + 16 + r] = (uint16_t)(v3 >> 16);
             }
         }
         const uint32_t grp = base_grp + g;
         noc_async_write_page(grp * 2,     s_out, reinterpret_cast<uint32_t>(c0));
         noc_async_write_page(grp * 2 + 1, s_out, reinterpret_cast<uint32_t>(c1));
-        cb_pop_front(cb_rm, 4);
+        cb_pop_front(cb_lin, 4);
     }
     noc_async_write_barrier();
 }
 """
-
 
 def ensure_stage23_kernels() -> dict[str, tuple[str, ...]]:
     """Materialize Stage 2/3 TT-Metal kernel sources on disk and return their paths."""
