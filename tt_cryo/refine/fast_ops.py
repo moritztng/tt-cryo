@@ -94,13 +94,13 @@ void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
             memset(out + (size_t)N * pstride, 0, (size_t)(N_pad - N) * pstride * sizeof(float));
         }
     } else {
-        memset(out, 0, (size_t)N_pad * pstride * sizeof(float));
         #pragma omp parallel for schedule(static) num_threads(8) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
         for (int i = 0; i < N; i++) {
             const float *rx = xr + (size_t)i * P;
             const float *ix = xi + (size_t)i * P;
             const float *wx = w  + (size_t)i * P;
             float *o = out + (size_t)i * pstride;
+            memset(o, 0, (size_t)pstride * sizeof(float));
             for (int j = 0; j < n_pix; j++) {
                 int p = pix[j];
                 double g = sqrt((double)wx[p]);
@@ -109,6 +109,9 @@ void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
                 o[d + 1024] = (float)(g * (double)rx[p]);
                 o[d + 2048] = (float)(g * (double)ix[p]);
             }
+        }
+        if (N_pad > N) {
+            memset(out + (size_t)N * pstride, 0, (size_t)(N_pad - N) * pstride * sizeof(float));
         }
     }
 }
@@ -119,6 +122,57 @@ int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const in
                     double *rows_out, const int64_t *row_off) {
     const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
     const size_t sp2 = (size_t)sp * 2;
+    if (n_part >= 4 && (!d2_out || d2_off != NULL) && (!rows_out || row_off != NULL)) {
+        size_t o_base_stack[1024];
+        size_t *o_base = (n_part <= 1024) ? o_base_stack : (size_t *)malloc((size_t)n_part * sizeof(size_t));
+        size_t acc = 0;
+        for (int i = 0; i < n_part; i++) {
+            o_base[i] = acc;
+            acc += (size_t)on[i];
+        }
+        int err = 0;
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(8) reduction(|:err)
+        for (int i = 0; i < n_part; i++) {
+            const int64_t oi = on[i];
+            const int64_t nii = ni[i];
+            const int64_t nti = nt ? nt[i] : 0;
+            int64_t k_row = nii - s0;
+            if (k_row > n_img) k_row = n_img;
+            if (k_row < 0) k_row = 0;
+            int64_t k_d2 = nti - s0;
+            if (k_d2 > n_img) k_d2 = n_img;
+            if (k_d2 < 0) k_d2 = 0;
+            float *dp = d2_out ? d2_out + d2_off[i] : NULL;
+            double *rp_part = rows_out ? rows_out + row_off[i] : NULL;
+            size_t og = o_base[i];
+            for (int64_t o = 0; o < oi; o++, og++) {
+                double *rp = rp_part ? rp_part + (o * nii + s0) * S : NULL;
+                int64_t k_lim = k_row > k_d2 ? k_row : k_d2;
+                if (v_out != NULL) k_lim = n_img;
+                for (int t = 0; t < k_lim; t++) {
+                    const uint32_t *p32 = u32 + (og * (size_t)n_img + (size_t)t) * sp2;
+                    if (p32[sp2 - 1] != 0) { err = 1; continue; }
+                    const int need_val = (v_out != NULL) || (dp != NULL && t < k_d2);
+                    const int need_row = (rp != NULL && t < k_row);
+                    if (!need_val && !need_row) continue;
+                    const uint64_t *p64 = (const uint64_t *)p32;
+                    if (need_val) {
+                        uint64_t tot = 0;
+                        for (int s = 0; s < sp; s++) tot += p64[s];
+                        double val = (double)tot * scale;
+                        if (v_out != NULL) v_out[og * (size_t)n_img + (size_t)t] = val;
+                        if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
+                    }
+                    if (need_row) {
+                        for (int s = 0; s < S; s++) rp[s] = (double)p64[s] * scale;
+                        rp += S;
+                    }
+                }
+            }
+        }
+        if (o_base != o_base_stack) free(o_base);
+        return err ? -1 : 0;
+    }
     size_t o_global = 0;
     double *rp_seq = rows_out;
     float *dp_seq = d2_out;

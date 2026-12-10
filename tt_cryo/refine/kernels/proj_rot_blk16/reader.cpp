@@ -53,10 +53,10 @@ void kernel_main() {
     const bool fast_bank =
         (s_tab.get_noc_addr(8) == bank_base[0] + BLK_BYTES) && (s_tab.get_noc_addr(15) == bank_base[7] + BLK_BYTES);
 
-    uint32_t tag[64];
-    for (uint32_t i = 0; i < 64; ++i) tag[i] = 0xffffffffu;
-    uint16_t pend_k[64];
-    uint16_t pend_loc[64];
+    uint32_t tag[256];
+    for (uint32_t i = 0; i < 256; ++i) tag[i] = 0xffffffffu;
+    uint16_t pend_k[128];
+    uint16_t pend_loc[128];
 
     const auto images_dual_at = [&](uint32_t g, uint32_t a0, uint32_t ap, uint32_t tg) {
         const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(6 + g), PAGE);
@@ -163,7 +163,7 @@ void kernel_main() {
                     uint32_t* sc0 = reinterpret_cast<uint32_t*>(wr_sc);
 
                     uint32_t n_pend = 0;
-                    uint32_t dirty_lo = 0, dirty_hi = 0;
+                    uint32_t dirty[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                     const auto flush_pend = [&]() {
                         if (!n_pend) return;
                         noc_async_read_barrier();
@@ -183,8 +183,7 @@ void kernel_main() {
                             sc0[kk] = blk[125];
                         }
                         n_pend = 0;
-                        dirty_lo = 0;
-                        dirty_hi = 0;
+                        for (uint32_t d = 0; d < 8; ++d) dirty[d] = 0;
                     };
 
                     for (uint32_t k = 0; k < 512; ++k) {
@@ -200,10 +199,10 @@ void kernel_main() {
                         const uint32_t by = yi >> 2;
                         const uint32_t bz = zi >> 2;
                         const uint32_t key = (bz << 20) | (by << 10) | bx;
-                        const uint32_t slot = (bx ^ (by << 2) ^ (bz << 4)) & 63u;
+                        const uint32_t slot = (bx ^ (by << 3) ^ (bz << 6)) & 255u;
                         const uint32_t of = ((zi & 3u) * 5u + (yi & 3u)) * 5u + (xi & 3u);
-                        if (n_pend == 64u) flush_pend();
-                        const bool is_dirty = (slot < 32u) ? ((dirty_lo >> slot) & 1u) : ((dirty_hi >> (slot - 32u)) & 1u);
+                        if (n_pend == 128u) flush_pend();
+                        const bool is_dirty = (dirty[slot >> 5] >> (slot & 31u)) & 1u;
                         if (tag[slot] == key) {
                             if (!is_dirty) {
                                 const uint32_t* blk = stg_p + (slot << 7);
@@ -227,8 +226,7 @@ void kernel_main() {
                                 ? (bank_base[blk_page & 7u] + ((uint64_t)(blk_page >> 3) << 9))
                                 : s_tab.get_noc_addr(blk_page);
                             noc_async_read_one_packet(addr, stg_base + (slot << 9), BLK_BYTES);
-                            if (slot < 32u) dirty_lo |= (1u << slot);
-                            else dirty_hi |= (1u << (slot - 32u));
+                            dirty[slot >> 5] |= (1u << (slot & 31u));
                             pend_k[n_pend] = uint16_t(k);
                             pend_loc[n_pend] = uint16_t((slot << 7) | of);
                             ++n_pend;
