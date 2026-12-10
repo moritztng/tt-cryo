@@ -4,6 +4,7 @@
 // Split-reader (BRISC NoC0 + NCRISC NoC1) height-sharded 3x3 conv2d reader for Blackhole.
 // Uses 1D row-multicast for weights+bias (10 row leaders read DRAM in parallel and multicast
 // along each row -> 11x less DRAM traffic, zero bank contention).
+// Supports optional compile-time border crop (CROP > 0) and cropped TILE residual reading (READ_RES_TILE == 1).
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -12,22 +13,28 @@ void kernel_main() {
     constexpr auto w_args = TensorAccessorArgs<0>();
     constexpr auto b_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr uint32_t base = b_args.next_compile_time_args_offset();
-    constexpr uint32_t Kt      = get_compile_time_arg_val(base + 0);
-    constexpr uint32_t Nt      = get_compile_time_arg_val(base + 1);
-    constexpr uint32_t DIL     = get_compile_time_arg_val(base + 2);
-    constexpr uint32_t STRIDE  = get_compile_time_arg_val(base + 3);
-    constexpr uint32_t RISC_ID = get_compile_time_arg_val(base + 4); // 0=BRISC (even), 1=NCRISC (odd)
+    constexpr uint32_t Kt            = get_compile_time_arg_val(base + 0);
+    constexpr uint32_t Nt            = get_compile_time_arg_val(base + 1);
+    constexpr uint32_t DIL           = get_compile_time_arg_val(base + 2);
+    constexpr uint32_t STRIDE        = get_compile_time_arg_val(base + 3);
+    constexpr uint32_t RISC_ID       = get_compile_time_arg_val(base + 4); // 0=BRISC (even), 1=NCRISC (odd)
+    constexpr uint32_t CROP          = get_compile_time_arg_val(base + 5); // 0 or border crop (e.g. 6)
+    constexpr uint32_t READ_RES_TILE = get_compile_time_arg_val(base + 6); // 0 or 1 (cropped TILE residual -> cb7/cb8)
 
-    constexpr uint32_t cb_in_rm = (RISC_ID == 0) ? 0 : 4;
-    constexpr uint32_t cb_w     = 2;
-    constexpr uint32_t cb_b     = 3;
+    constexpr uint32_t cb_in_rm   = (RISC_ID == 0) ? 0 : 4;
+    constexpr uint32_t cb_w       = 2;
+    constexpr uint32_t cb_b       = 3;
+    constexpr uint32_t cb_res_rm  = (RISC_ID == 0) ? 7 : 8;
+    constexpr uint32_t cb_res_tmp = (RISC_ID == 0) ? 9 : 10;
 
-    constexpr uint32_t ROW_BYTES = Kt * 64;
-    constexpr uint32_t TAP_BYTES = 32 * ROW_BYTES;
-    constexpr uint32_t IN_TILES  = 9 * Kt;
-    constexpr uint32_t W_TILES   = 9 * Kt * Nt;
-    constexpr uint32_t W_BYTES   = 1088;
-    constexpr uint32_t B_BYTES   = 2048;
+    constexpr uint32_t ROW_BYTES     = Kt * 64;
+    constexpr uint32_t TAP_BYTES     = 32 * ROW_BYTES;
+    constexpr uint32_t IN_TILES      = 9 * Kt;
+    constexpr uint32_t W_TILES       = 9 * Kt * Nt;
+    constexpr uint32_t W_BYTES       = 1088;
+    constexpr uint32_t B_BYTES       = 2048;
+    constexpr uint32_t RES_ROW_BYTES = Nt * 64;
+    constexpr uint32_t RES_TROW_B    = Nt * 2048;
 
     const uint32_t p_start      = get_arg_val<uint32_t>(0);
     const uint32_t n_blk        = get_arg_val<uint32_t>(1);
@@ -38,15 +45,19 @@ void kernel_main() {
     const uint32_t num_dests    = get_arg_val<uint32_t>(6); // receivers in this row
     const uint32_t sender_xy    = get_arg_val<uint32_t>(7); // (x << 16) | y of row leader
 
-    const uint32_t x_addr    = get_common_arg_val<uint32_t>(0);
-    const uint32_t w_addr    = get_common_arg_val<uint32_t>(1);
-    const uint32_t b_addr    = get_common_arg_val<uint32_t>(2);
-    const uint32_t H         = get_common_arg_val<uint32_t>(3);
-    const uint32_t W         = get_common_arg_val<uint32_t>(4);
-    const uint32_t H_out     = get_common_arg_val<uint32_t>(5);
-    const uint32_t W_out     = get_common_arg_val<uint32_t>(6);
-    const uint32_t per_h_in  = get_common_arg_val<uint32_t>(7);
-    const uint32_t total_out = H_out * W_out;
+    const uint32_t x_addr      = get_common_arg_val<uint32_t>(0);
+    const uint32_t w_addr      = get_common_arg_val<uint32_t>(1);
+    const uint32_t b_addr      = get_common_arg_val<uint32_t>(2);
+    const uint32_t H           = get_common_arg_val<uint32_t>(3);
+    const uint32_t W           = get_common_arg_val<uint32_t>(4);
+    const uint32_t H_out       = get_common_arg_val<uint32_t>(5);
+    const uint32_t W_out       = get_common_arg_val<uint32_t>(6);
+    const uint32_t per_h_in    = get_common_arg_val<uint32_t>(7);
+    const uint32_t res_addr    = get_common_arg_val<uint32_t>(8);
+    const uint32_t per_h_res   = get_common_arg_val<uint32_t>(9);
+    const uint32_t n_src_cores = get_common_arg_val<uint32_t>(10);
+    const uint32_t res_xy_off  = 11u + n_src_cores;
+    const uint32_t total_out   = H_out * W_out;
 
     // 1. Row-multicast weights & bias on BRISC (ALL cores in row participate even if n_blk==0!)
     if constexpr (RISC_ID == 0) {
@@ -103,7 +114,7 @@ void kernel_main() {
 
     auto read_contig = [&](uint32_t src_p, uint32_t count, uint32_t dst_l1) {
         uint32_t c, off;
-        if constexpr (STRIDE == 1) {
+        if constexpr (STRIDE == 1 && CROP == 0) {
             if (src_p >= my_p0 && src_p < my_p1) {
                 c = my_cid;
                 off = src_p - my_p0;
@@ -124,14 +135,14 @@ void kernel_main() {
         }
         uint32_t avail = per_h_in - off;
         if (count <= avail) {
-            uint32_t xy = get_common_arg_val<uint32_t>(8 + c);
+            uint32_t xy = get_common_arg_val<uint32_t>(11u + c);
             noc_async_read(get_noc_addr(xy >> 16, xy & 0xFFFFu, x_addr + off * ROW_BYTES), dst_l1, count * ROW_BYTES);
             return;
         }
         uint32_t rem = count;
         while (rem > 0) {
             uint32_t take = rem < avail ? rem : avail;
-            uint32_t xy = get_common_arg_val<uint32_t>(8 + c);
+            uint32_t xy = get_common_arg_val<uint32_t>(11u + c);
             noc_async_read(get_noc_addr(xy >> 16, xy & 0xFFFFu, x_addr + off * ROW_BYTES), dst_l1, take * ROW_BYTES);
             dst_l1 += take * ROW_BYTES;
             rem -= take;
@@ -141,11 +152,22 @@ void kernel_main() {
         }
     };
 
+    const uint64_t zeros_noc_addr = get_noc_addr(MEM_ZEROS_BASE);
     auto zero_rows = [&](uint32_t dst_l1, uint32_t count) {
-        uint64_t* z = reinterpret_cast<uint64_t*>(dst_l1);
-        const uint32_t n64 = (count * ROW_BYTES) >> 3;
-        for (uint32_t i = 0; i < n64; ++i) z[i] = 0;
+        uint32_t rem = count * ROW_BYTES;
+        while (rem > 0) {
+            const uint32_t take = rem < MEM_ZEROS_SIZE ? rem : MEM_ZEROS_SIZE;
+            noc_async_read(zeros_noc_addr, dst_l1, take);
+            dst_l1 += take;
+            rem -= take;
+        }
     };
+
+    uint32_t res_tmp_addr = 0;
+    uint32_t cur_rc = 0xFFFFFFFFu, cur_rtr = 0xFFFFFFFFu;
+    if constexpr (READ_RES_TILE == 1) {
+        res_tmp_addr = get_write_ptr(cb_res_tmp);
+    }
 
     uint32_t p = p_start + (RISC_ID * 32);
     uint32_t oy_cur = p / W_out;
@@ -157,15 +179,12 @@ void kernel_main() {
         const bool fast_s1 = (STRIDE == 1)
             && (p + 32 <= total_out)
             && (ox_cur + 32 <= W_out)
-            && (ox_cur >= DIL)
-            && (ox_cur + 32 + DIL <= W)
-            && (oy_cur >= DIL)
-            && (oy_cur + DIL < H);
+            && ((CROP >= DIL) || (ox_cur >= DIL && ox_cur + 32 + DIL <= W && oy_cur >= DIL && oy_cur + DIL < H));
 
         cb_reserve_back(cb_in_rm, IN_TILES);
         uint32_t blk_base = get_write_ptr(cb_in_rm);
         if (fast_s1) {
-            const int32_t p_i = static_cast<int32_t>(p);
+            const int32_t p_i = static_cast<int32_t>((oy_cur + CROP) * W + (ox_cur + CROP));
             uint32_t dst = blk_base;
             for (int32_t ky = -1; ky <= 1; ++ky) {
                 const int32_t row_p = p_i + ky * dW;
@@ -190,11 +209,11 @@ void kernel_main() {
                         if constexpr (STRIDE == 1) {
                             const uint32_t row_rem = W_out - ox;
                             const uint32_t seg = (32 - i) < row_rem ? (32 - i) : row_rem;
-                            const int32_t iy = static_cast<int32_t>(oy) + ky * dI;
+                            const int32_t iy = static_cast<int32_t>(oy + CROP) + ky * dI;
                             if (iy < 0 || iy >= static_cast<int32_t>(H)) {
                                 zero_rows(dst_base + i * ROW_BYTES, seg);
                             } else {
-                                const int32_t ix0 = static_cast<int32_t>(ox) + kx * dI;
+                                const int32_t ix0 = static_cast<int32_t>(ox + CROP) + kx * dI;
                                 const int32_t ix1 = ix0 + static_cast<int32_t>(seg);
                                 const int32_t v0 = ix0 < 0 ? 0 : ix0;
                                 const int32_t v1 = ix1 > static_cast<int32_t>(W) ? static_cast<int32_t>(W) : ix1;
@@ -229,6 +248,46 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(cb_in_rm, IN_TILES);
+
+        if constexpr (READ_RES_TILE == 1) {
+            cb_reserve_back(cb_res_rm, Nt);
+            const uint32_t res_dst_base = get_write_ptr(cb_res_rm);
+            uint32_t oy = oy_cur;
+            uint32_t ox = ox_cur;
+            for (uint32_t i = 0; i < 32; ++i) {
+                uint64_t* dst = reinterpret_cast<uint64_t*>(res_dst_base + i * RES_ROW_BYTES);
+                if (p + i >= total_out) {
+                    const uint32_t n64 = RES_ROW_BYTES >> 3;
+                    for (uint32_t j = 0; j < n64; ++j) dst[j] = 0;
+                    continue;
+                }
+                const uint32_t pin = (oy + CROP) * W + (ox + CROP);
+                const uint32_t sc = pin / per_h_res;
+                const uint32_t sl = pin - sc * per_h_res;
+                const uint32_t tr = sl >> 5;
+                const uint32_t rt = sl & 31u;
+                if (sc != cur_rc || tr != cur_rtr) {
+                    const uint32_t xy = get_common_arg_val<uint32_t>(res_xy_off + sc);
+                    noc_async_read(get_noc_addr(xy >> 16, xy & 0xFFFFu, res_addr + tr * RES_TROW_B), res_tmp_addr, RES_TROW_B);
+                    noc_async_read_barrier();
+                    cur_rc = sc;
+                    cur_rtr = tr;
+                }
+                const uint32_t fr = rt >> 4;
+                const uint32_t rf = rt & 15u;
+                for (uint32_t ct = 0; ct < Nt; ++ct) {
+                    const uint32_t tb = res_tmp_addr + ct * 2048u;
+                    const uint64_t* f0 = reinterpret_cast<const uint64_t*>(tb + (fr * 2u)      * 512u + rf * 32u);
+                    const uint64_t* f1 = reinterpret_cast<const uint64_t*>(tb + (fr * 2u + 1u) * 512u + rf * 32u);
+                    dst[0] = f0[0]; dst[1] = f0[1]; dst[2] = f0[2]; dst[3] = f0[3];
+                    dst[4] = f1[0]; dst[5] = f1[1]; dst[6] = f1[2]; dst[7] = f1[3];
+                    dst += 8;
+                }
+                if (++ox == W_out) { ox = 0; ++oy; }
+            }
+            cb_push_back(cb_res_rm, Nt);
+        }
+
         p += 64;
         ox_cur += 64;
         while (ox_cur >= W_out) {

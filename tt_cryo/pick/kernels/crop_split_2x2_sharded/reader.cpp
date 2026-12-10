@@ -1,20 +1,19 @@
 // SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
 // SPDX-License-Identifier: Apache-2.0
 //
-// Fused HEIGHT_SHARDED TILE -> (c0: HEIGHT_SHARDED L1 RM, c1: DRAM RM)
+// Single-pass dual-row-cached HEIGHT_SHARDED TILE -> (c0: L1 RM, c1: DRAM 4KB-page RM)
 // border-crop + 2x2 sub-phase split for 128-ch bf16 Topaz dense s=8.
-// Reads 8 KB tile-rows (32x128 bf16) from source cores with 16x reuse per read,
-// writes sub-phases (0,1) directly to local L1 shard c0 (zero I2S for conv4_l1),
-// and writes sub-phases (2,3) to DRAM c1. Both BRISC and NCRISC participate.
+// Uses double-buffered 4 KB staging (16 rows/page -> 16x fewer DRAM writes) when PAGE_4KB==1.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
     constexpr auto c1_args = TensorAccessorArgs<0>();
-    constexpr uint32_t base = c1_args.next_compile_time_args_offset();
-    constexpr uint32_t cb_trow = get_compile_time_arg_val(base + 0);
-    constexpr uint32_t cb_stg  = get_compile_time_arg_val(base + 1);
+    constexpr uint32_t base     = c1_args.next_compile_time_args_offset();
+    constexpr uint32_t cb_trow  = get_compile_time_arg_val(base + 0);
+    constexpr uint32_t cb_stg   = get_compile_time_arg_val(base + 1);
+    constexpr uint32_t PAGE_4KB = get_compile_time_arg_val(base + 2);
 
     const uint32_t p_start       = get_arg_val<uint32_t>(0);
     const uint32_t p_count       = get_arg_val<uint32_t>(1);
@@ -32,27 +31,27 @@ void kernel_main() {
 
     constexpr uint32_t ROW_BYTES  = 256;   // 128 bf16
     constexpr uint32_t TROW_BYTES = 8192;  // 4 tiles * 2048 B
-    constexpr uint32_t STG_BATCH  = 16;
+    constexpr uint32_t STG_BATCH  = 16;    // 4096 B
 
-    const auto s_c1 = TensorAccessor(c1_args, c1_addr, ROW_BYTES);
-    const uint32_t trow_l1 = get_write_ptr(cb_trow);
-    const uint32_t stg_l1  = get_write_ptr(cb_stg);
-    const uint32_t sub_px  = ch * cw;
+    const auto s_c1 = TensorAccessor(c1_args, c1_addr, PAGE_4KB ? 4096u : ROW_BYTES);
+    const uint32_t trow0_l1 = get_write_ptr(cb_trow);
+    const uint32_t trow1_l1 = trow0_l1 + TROW_BYTES;
+    const uint32_t stg0_l1  = get_write_ptr(cb_stg);
+    const uint32_t stg1_l1  = stg0_l1 + STG_BATCH * ROW_BYTES;
+    const uint32_t sub_px   = ch * cw;
 
-    uint32_t last_tr = 0xFFFFFFFFu;
+    uint32_t last_tr0 = 0xFFFFFFFFu;
+    uint32_t last_tr1 = 0xFFFFFFFFu;
 
-    auto unpack_pixel = [&](uint32_t src_pix, uint32_t dst_addr) {
-        const uint32_t tr = src_pix >> 5;
-        const uint32_t r_in_t = src_pix & 31u;
-        if (tr != last_tr) {
-            const uint32_t src_core = tr / tr_per_core;
-            const uint32_t local_tr = tr - src_core * tr_per_core;
-            const uint32_t xy = get_common_arg_val<uint32_t>(8 + src_core);
-            const uint64_t noc_src = get_noc_addr(xy >> 16, xy & 0xFFFFu, src_addr + (local_tr << 13));
-            noc_async_read(noc_src, trow_l1, TROW_BYTES);
-            noc_async_read_barrier();
-            last_tr = tr;
-        }
+    auto issue_tr = [&](uint32_t tr, uint32_t dst_l1) {
+        const uint32_t src_core = tr / tr_per_core;
+        const uint32_t local_tr = tr - src_core * tr_per_core;
+        const uint32_t xy = get_common_arg_val<uint32_t>(8 + src_core);
+        const uint64_t noc_src = get_noc_addr(xy >> 16, xy & 0xFFFFu, src_addr + (local_tr << 13));
+        noc_async_read(noc_src, dst_l1, TROW_BYTES);
+    };
+
+    auto unpack_from = [&](uint32_t trow_l1, uint32_t r_in_t, uint32_t dst_addr) {
         const uint32_t face_y = r_in_t >> 4;
         const uint32_t fy = r_in_t & 15u;
         const uint32_t f0_off = (face_y << 10) + (fy << 5);
@@ -68,17 +67,38 @@ void kernel_main() {
         }
     };
 
-    // Pass 1: sub-phases 0 & 1 -> local L1 shard c0
-    {
-        uint32_t sub = p_start / sub_px;
-        uint32_t rem = p_start - sub * sub_px;
-        uint32_t oy  = rem / cw;
-        uint32_t ox  = rem - oy * cw;
-        const uint32_t out_base = c0_addr + local_row_off * ROW_BYTES;
-        for (uint32_t i = 0; i < p_count; ++i) {
-            const uint32_t iy = crop + (oy << 1);
-            const uint32_t ix = crop + (ox << 1) + sub;
-            unpack_pixel(iy * hw + ix, out_base + i * ROW_BYTES);
+    uint32_t sub = p_start / sub_px;
+    uint32_t rem = p_start - sub * sub_px;
+    uint32_t oy  = rem / cw;
+    uint32_t ox  = rem - oy * cw;
+    const uint32_t c0_base = c0_addr + local_row_off * ROW_BYTES;
+
+    uint32_t done = 0;
+    uint32_t buf_idx = 0;
+    bool inflight = false;
+    while (done < p_count) {
+        const uint32_t n = (p_count - done) < STG_BATCH ? (p_count - done) : STG_BATCH;
+        const uint32_t cur_stg = (buf_idx & 1u) ? stg1_l1 : stg0_l1;
+        for (uint32_t k = 0; k < n; ++k) {
+            const uint32_t iy0 = crop + (oy << 1);
+            const uint32_t ix  = crop + (ox << 1) + sub;
+            const uint32_t pix0 = iy0 * hw + ix;
+            const uint32_t pix1 = pix0 + hw;
+            const uint32_t tr0 = pix0 >> 5;
+            const uint32_t tr1 = pix1 >> 5;
+            const bool need0 = (tr0 != last_tr0);
+            const bool need1 = (tr1 != last_tr1);
+            if (need0) { issue_tr(tr0, trow0_l1); last_tr0 = tr0; }
+            if (need1) { issue_tr(tr1, trow1_l1); last_tr1 = tr1; }
+            if (need0 || need1) noc_async_read_barrier();
+
+            unpack_from(trow0_l1, pix0 & 31u, c0_base + (done + k) * ROW_BYTES);
+            const uint32_t dst1 = cur_stg + k * ROW_BYTES;
+            unpack_from(trow1_l1, pix1 & 31u, dst1);
+            if constexpr (PAGE_4KB == 0) {
+                noc_async_write_page(p_start + done + k, s_c1, dst1);
+            }
+
             if (++ox == cw) {
                 ox = 0;
                 if (++oy == ch) {
@@ -87,33 +107,15 @@ void kernel_main() {
                 }
             }
         }
-    }
-
-    // Pass 2: sub-phases 2 & 3 -> DRAM c1 (batched staging writes)
-    {
-        uint32_t sub = p_start / sub_px;
-        uint32_t rem = p_start - sub * sub_px;
-        uint32_t oy  = rem / cw;
-        uint32_t ox  = rem - oy * cw;
-        uint32_t done = 0;
-        while (done < p_count) {
-            const uint32_t n = (p_count - done) < STG_BATCH ? (p_count - done) : STG_BATCH;
-            for (uint32_t k = 0; k < n; ++k) {
-                const uint32_t iy = crop + (oy << 1) + 1u;
-                const uint32_t ix = crop + (ox << 1) + sub;
-                const uint32_t dst = stg_l1 + k * ROW_BYTES;
-                unpack_pixel(iy * hw + ix, dst);
-                noc_async_write_page(p_start + done + k, s_c1, dst);
-                if (++ox == cw) {
-                    ox = 0;
-                    if (++oy == ch) {
-                        oy = 0;
-                        ++sub;
-                    }
-                }
-            }
+        if constexpr (PAGE_4KB == 1) {
+            if (inflight) noc_async_write_barrier();
+            noc_async_write_page((p_start + done) >> 4, s_c1, cur_stg);
+            inflight = true;
+            ++buf_idx;
+        } else {
             noc_async_write_barrier();
-            done += n;
         }
+        done += n;
     }
+    if (inflight) noc_async_write_barrier();
 }
