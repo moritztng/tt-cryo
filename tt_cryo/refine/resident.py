@@ -2105,7 +2105,7 @@ class Resident:
                                  fold=bool(OWN_FOLD), groups=NG,
                                  half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
                                  shell_f32=SHELL_F32)
-                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, getattr(proj_rot, "last_variant", None)), len(oi))
+                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, use_blk16, getattr(proj_rot_blk16 if use_blk16 else proj_rot, "last_variant", None)), len(oi))
                 sh = None
                 v = None
                 if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63

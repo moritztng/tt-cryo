@@ -64,7 +64,6 @@ __attribute__((noinline)) void sfpu_pack_coords_face() {
 template <uint32_t P, uint32_t O>
 inline void sfpu_unpack_lerp_u16_face() {
     constexpr uint32_t S = 32;
-    const sfpi::vFloat bias = 32768.0f;
 #pragma GCC unroll 8
     for (int d = 0; d < 8; ++d) {
         sfpi::vUInt ua = sfpi::dst_reg[0];
@@ -76,8 +75,8 @@ inline void sfpu_unpack_lerp_u16_face() {
             ua = ua >> 16;
             ub = ub >> 16;
         }
-        sfpi::vFloat a = sfpi::int32_to_float(sfpi::vInt(ua), 0) - bias;
-        sfpi::vFloat b = sfpi::int32_to_float(sfpi::vInt(ub), 0) - bias;
+        sfpi::vFloat a = sfpi::int32_to_float(sfpi::vInt(ua), 0);
+        sfpi::vFloat b = sfpi::int32_to_float(sfpi::vInt(ub), 0);
         sfpi::vFloat f = sfpi::dst_reg[2 * S];
         sfpi::vFloat diff = b - a;
         sfpi::vFloat prod = diff * f;
@@ -104,6 +103,7 @@ inline void sfpu_lerp_exact_face() {
 inline void sfpu_lerp_scale_face() {
     // dst[0]=y0, dst[1]=y1, dst[2]=fz, dst[3]=scale -> dst[0] = (y0 + fz*(y1-y0)) * scale
     constexpr uint32_t S = 32;
+    const sfpi::vFloat bias = 32768.0f;
 #pragma GCC unroll 8
     for (int d = 0; d < 8; ++d) {
         sfpi::vFloat a = sfpi::dst_reg[0];
@@ -112,7 +112,7 @@ inline void sfpu_lerp_scale_face() {
         sfpi::vFloat sc = sfpi::dst_reg[3 * S];
         sfpi::vFloat diff = b - a;
         sfpi::vFloat prod = diff * f;
-        sfpi::vFloat v = a + prod;
+        sfpi::vFloat v = (a + prod) - bias;
         sfpi::dst_reg[0] = v * sc;
         sfpi::dst_reg++;
     }
@@ -359,19 +359,16 @@ inline void lerps(uint32_t cb_o) {
         for (uint32_t z = 0; z < 2; ++z) {
             const uint32_t base = 4 * z;
             tile_regs_acquire();
-            copy_tile_to_dst_init_short_with_dt(cb_f, cb_v);
+            copy_tile_to_dst_init_short(cb_v);
             copy_tile(cb_v, base + 0, 0);
             copy_tile(cb_v, base + 1, 1);
-            copy_tile_to_dst_init_short_with_dt(cb_v, cb_f);
             copy_tile(cb_f, 0, 2);
             if (P == 0) unpack_lerp_u16_tile<0, 3>();
             else        unpack_lerp_u16_tile<1, 3>();
-            copy_tile_to_dst_init_short_with_dt(cb_f, cb_v);
             copy_tile(cb_v, base + 2, 0);
             copy_tile(cb_v, base + 3, 1);
             if (P == 0) unpack_lerp_u16_tile<0, 1>();
             else        unpack_lerp_u16_tile<1, 1>();
-            copy_tile_to_dst_init_short_with_dt(cb_v, cb_f);
             copy_tile(cb_f, 1, 2);
             lerp_fused_tile<3, 1, 2, 0>();
             tile_regs_commit();
