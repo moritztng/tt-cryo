@@ -188,12 +188,23 @@ void kernel_main() {
         uint32_t blk_base = get_write_ptr(cb_in_rm);
         if (fast_s1) {
             const int32_t p_i = static_cast<int32_t>((oy_cur + CROP) * W + (ox_cur + CROP));
-            uint32_t dst = blk_base;
             for (int32_t ky = -1; ky <= 1; ++ky) {
                 const int32_t row_p = p_i + ky * dW;
-                read_contig(static_cast<uint32_t>(row_p - dI), 32, dst); dst += TAP_BYTES;
-                read_contig(static_cast<uint32_t>(row_p),      32, dst); dst += TAP_BYTES;
-                read_contig(static_cast<uint32_t>(row_p + dI), 32, dst); dst += TAP_BYTES;
+                const uint32_t t0 = blk_base + static_cast<uint32_t>((ky + 1) * 3) * TAP_BYTES;
+                const uint32_t t1 = t0 + TAP_BYTES;
+                const uint32_t t2 = t1 + TAP_BYTES;
+                read_contig(static_cast<uint32_t>(row_p - dI),      32, t0);
+                read_contig(static_cast<uint32_t>(row_p + 32 - dI), DIL, t1 + (32u - DIL) * ROW_BYTES);
+                read_contig(static_cast<uint32_t>(row_p + 32),      DIL, t2 + (32u - DIL) * ROW_BYTES);
+            }
+            noc_async_read_barrier();
+            for (int32_t ky = -1; ky <= 1; ++ky) {
+                const uint32_t t0 = blk_base + static_cast<uint32_t>((ky + 1) * 3) * TAP_BYTES;
+                const uint32_t t1 = t0 + TAP_BYTES;
+                const uint32_t t2 = t1 + TAP_BYTES;
+                noc_async_read(get_noc_addr(t0 + DIL * ROW_BYTES),        t1, (32u - DIL) * ROW_BYTES);
+                noc_async_read(get_noc_addr(t0 + (2u * DIL) * ROW_BYTES), t2, (32u - 2u * DIL) * ROW_BYTES);
+                noc_async_read(get_noc_addr(t1 + (32u - DIL) * ROW_BYTES), t2 + (32u - 2u * DIL) * ROW_BYTES, DIL * ROW_BYTES);
             }
         } else if (fast_s2_d2) {
             // For stride=2, dil=2, taps kx=-1,0,+1 shift by 2 input pixels = 1 output step.
