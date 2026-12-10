@@ -32,6 +32,8 @@ gets "no". The owner's requests always go first. guest_paths() names the socket 
 """
 import json
 import os
+import selectors
+import socket
 import sys
 import time
 
@@ -79,8 +81,6 @@ class _ListenServer:
     with non-blocking peek() so TT_RELION_OVERLAP can prefetch the next request while the chip runs."""
 
     def __init__(self, sock_path, idle_exit=0.0):
-        import selectors
-        import socket
         self.sock_path = sock_path
         self.idle_exit = idle_exit
         if os.path.exists(sock_path):
