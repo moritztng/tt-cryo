@@ -367,7 +367,7 @@ class Resident:
             elif slept > 0.0 and (t1 - t_sync) < 0.0005:
                 # Overshot the chip: decay aggressively instead of feeding our own sleep back into pred.
                 if p:
-                    p[:] = [min(p) * 0.5]
+                    p[:] = [min(p) * 0.9]
             elif dt < 1.5:
                 p.append(dt / per)
                 p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
@@ -401,7 +401,7 @@ class Resident:
             elif slept > 0.0 and (t1 - t_sync) < 0.0005:
                 # Overshot the chip: decay aggressively instead of feeding our own sleep back into pred.
                 if p:
-                    p[:] = [min(p) * 0.5]
+                    p[:] = [min(p) * 0.9]
             elif dt < 1.5:
                 p.append(dt / per)
                 p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
@@ -567,7 +567,7 @@ class Resident:
         t0 = time.time()
         self._sync_active_model()
         is_2d = (Z == 0)
-        need_bytes = len(mdl) * 16 * 4
+        need_bytes = len(mdl) * 16 * 4 * (2 if (globals().get("PROJ_BLK16", False) and not is_2d) else 1) + (len(mdl) * 8 if CHIP_TABLE else 0)
         self._evict_models(need_bytes)
         if len(self.pixsets) >= 8:
             for pix, _, _ in self.pixsets.values():

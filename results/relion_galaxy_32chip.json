@@ -1,0 +1,58 @@
+{
+  "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D (32-chip Blackhole Galaxy)",
+  "date_utc": "2026-12-10",
+  "host": "32-chip Blackhole Galaxy (AMD EPYC 9354P 32c/64t, 32x Blackhole)",
+  "base_sha": "f92617c",
+  "reference_8x_rtx_pro_6000_blackwell_s": 747.09,
+  "target_wall_s": 680.0,
+  "runs": [
+    {
+      "id": "run2",
+      "threads_per_rank": 288,
+      "mpi_ranks": 9,
+      "chips": 32,
+      "rc": 0,
+      "iterations": 27,
+      "wall_s": 1248.83,
+      "e_step_s": 1118,
+      "m_step_s": 9,
+      "cpu_s_total": 72502.92,
+      "cpu_util_pct": 5805,
+      "masked_resolution_A": 3.23758,
+      "fsc_gates_pass": true,
+      "aiclk_min_mhz": 1293,
+      "aiclk_under_1200": 0
+    },
+    {
+      "id": "run5",
+      "threads_per_rank": 128,
+      "mpi_ranks": 9,
+      "chips": 32,
+      "batch": 32,
+      "batch_wait_ms": 15,
+      "bp_workers": 12,
+      "sync_sleep": 0.90,
+      "rc": 0,
+      "iterations": 29,
+      "wall_s": 1279.85,
+      "e_step_s": 1160,
+      "m_step_s": 6,
+      "cpu_s_total": 75238.74,
+      "cpu_util_pct": 5878,
+      "masked_resolution_A": 3.23758,
+      "fsc_gates_pass": true,
+      "aiclk_min_mhz": 1293,
+      "aiclk_under_1200": 0,
+      "aiclk_samples": 34816
+    }
+  ],
+  "bottleneck_analysis": {
+    "status": "host_cpu_saturated_unfinished_work",
+    "host_cpu_s_total": 75238.74,
+    "host_hw_threads": 64,
+    "host_cpu_floor_s": 1175.6,
+    "relion_host_cpp_cpu_s": 40507.0,
+    "python_device_servers_cpu_s": 34731.7,
+    "device_compute_ceiling_s_per_chip": 225.3
+  }
+}
