@@ -1479,6 +1479,8 @@ bool wavgShells(
 		else
 			t_fine.valid = false;
 	}
+	if (!wavg_ok)
+		return false;
 	if (!ensureReady())
 		return false;
 
