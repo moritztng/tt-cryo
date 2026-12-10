@@ -1767,11 +1767,13 @@ class Resident:
         c["batches"], c["rows"], c["rows_padded"] = c["batches"] + 1, c["rows"] + R, c["rows_padded"] + rows
         return out
 
-    def _pack_multi2d_refs(self, B_chunk):
+    def _pack_multi2d_refs(self, B_chunk, hifi4=0):
         """Pack [O_c, self.K] float32 host projections into OCH-sized on-chip (B, B2) dicts."""
         out = []
-        for o0 in range(0, len(B_chunk), OCH):
-            bc = B_chunk[o0:o0 + OCH]
+        half_b2 = (hifi4 == 1)
+        och = OCH_HIFI4 if half_b2 else OCH
+        for o0 in range(0, len(B_chunk), och):
+            bc = B_chunk[o0:o0 + och]
             Op = -(-len(bc) // OBLK) * OBLK
             if Op > len(bc):
                 bp = np.empty((Op, self.K), np.float32)
@@ -1779,8 +1781,14 @@ class Resident:
                 bp[len(bc):] = bc[0]
             else:
                 bp = bc
-            tB = self._put(bp)
-            out.append(dict(O=len(bc), B=tB, B2=ttnn.multiply(tB, tB)))
+            tB = self._put_tile_fast(bp)
+            if half_b2:
+                b4 = bp.reshape(Op, self.NC, 2, self.W)
+                b2h = (b4[:, :, 0, :] * b4[:, :, 0, :] + b4[:, :, 1, :] * b4[:, :, 1, :]).reshape(Op, self.K // 2)
+                tB2 = self._put_tile_fast(np.ascontiguousarray(b2h, np.float32))
+            else:
+                tB2 = ttnn.multiply(tB, tB)
+            out.append(dict(O=len(bc), B=tB, B2=tB2))
         return out
 
     def d2_multi2d(self, ref_key, mdls, eul, cls_counts, X, Y, initY, maxR2, pf,
@@ -1819,12 +1827,12 @@ class Resident:
                 pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=hifi4, tight_rows=True)
                 _, _, _, _, ops, A0, A20, _, _ = pre
                 if ops is not None:
-                    U0, V0, M0, A20 = ops
+                    U0, V0, M0, A20 = ops[:4]
                     if M0 is None:
                         M0 = np.hypot(U0, V0)
                 ma, ma2 = _amax(A0 if ops is None else M0, 0), _amax(A20, 0)
                 ref_r, ref_i = project_2d_multi_host(mdls, eul, cls_counts, x, y, X, Y, initY, maxR2, pf)
-                refs = self._pack_multi2d_refs(self._kchip(ref_r, ref_i))
+                refs = self._pack_multi2d_refs(self._kchip(ref_r, ref_i), hifi4=hifi4)
                 t0 = self._mark("proj_s", t0, (self.NC,), -(-O // OBLK))
                 bal = self._balance(refs, ma, ma2, n, n2, hifi4=hifi4)
                 self._mark("refdig_s", t0, (self.Kp,), -(-O // OBLK))
@@ -1840,7 +1848,7 @@ class Resident:
         pre = self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=True, hifi4=hifi4, tight_rows=True)
         _, _, _, _, ops, A0, A20, _, _ = pre
         if ops is not None:
-            U0, V0, M0, A20 = ops
+            U0, V0, M0, A20 = ops[:4]
             if M0 is None:
                 M0 = np.hypot(U0, V0)
         ma, ma2 = _amax(A0 if ops is None else M0, 0), _amax(A20, 0)
@@ -1851,7 +1859,7 @@ class Resident:
         try:
             for o0 in range(0, O, omax):
                 o1 = min(O, o0 + omax)
-                refs = self._pack_multi2d_refs(B_all[o0:o1])
+                refs = self._pack_multi2d_refs(B_all[o0:o1], hifi4=hifi4)
                 bal = self._balance(refs, ma, ma2, self.n, self.n2, hifi4=hifi4)
                 try:
                     self.refs, self.bal, self.ref_key = refs, bal, tmp_rkey
