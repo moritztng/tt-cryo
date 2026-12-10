@@ -1723,7 +1723,7 @@ class TTNNTopazDenoiser:
         )
         return p, h // 2, w // 2
 
-    def _run_graph(self, x0_4d: Any, b: int, h0: int, w0: int) -> tuple[Any, int, int]:
+    def _run_graph(self, x0_4d: Any, b: int, h0: int, w0: int, out_dst: Any = None) -> tuple[Any, int, int]:
         import ttnn
 
         lrelu = ttnn.UnaryWithParam(ttnn.UnaryOpType.LEAKY_RELU, 0.1)
@@ -2062,15 +2062,19 @@ class TTNNTopazDenoiser:
                     y0 = y1
                 use_out_kernel = _DEC1_OUT_KDIR.is_dir()
                 out_rm_direct = (
-                    ttnn.empty(
-                        (1, 1, 4, n_px_d1),
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.ROW_MAJOR_LAYOUT,
-                        device=self.device,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    out_dst
+                    if (use_out_kernel and out_dst is not None)
+                    else (
+                        ttnn.empty(
+                            (1, 1, 4, n_px_d1),
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.ROW_MAJOR_LAYOUT,
+                            device=self.device,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        if use_out_kernel
+                        else None
                     )
-                    if use_out_kernel
-                    else None
                 )
                 out_parts: list[Any] = []
                 for yi0, yi1, t0, t1, out_y0 in strips:
@@ -2261,31 +2265,49 @@ class TTNNTopazDenoiser:
         out_w = ttnn.reshape(out_rm, out_wide) if out_wide is not None else out_rm
         ttnn.synchronize_device(self.device)
         res = self._unpack_output_tensor(ttnn.to_torch(out_w), b, oh, ow)
+        out_spec = out_rm.spec
         ttnn.deallocate(out_rm)
 
-        # Warm up slot 1 so any program-cache entries for its buffer address are compiled before capture.
+        # Pre-allocate both 2-CQ output buffers BEFORE capturing either trace so tid0
+        # temporaries can never alias out_dev1 in DRAM during concurrent CQ0/CQ1 execution.
+        out_dev0 = ttnn.allocate_tensor_on_device(out_spec, self.device)
+        out_dev1 = ttnn.allocate_tensor_on_device(out_spec, self.device)
+
+        # Warm up slot 1 so any program-cache entries for its buffer addresses are compiled before capture.
         ttnn.copy_host_to_device_tensor(xh, x_dev1)
         x1_4d = x_dev1 if keep_wide else (ttnn.reshape(x_dev1, in_shape) if wide is not None else x_dev1)
-        out_rm1, _, _ = self._run_graph(x1_4d, b, h0, w0)
+        out_rm1, _, _ = self._run_graph(x1_4d, b, h0, w0, out_dst=out_dev1)
         ttnn.synchronize_device(self.device)
-        ttnn.deallocate(out_rm1)
+        if out_rm1 is not out_dev1:
+            ttnn.deallocate(out_rm1)
 
         try:
             tid0 = ttnn.begin_trace_capture(self.device, cq_id=0)
             x0_t = x_dev0 if keep_wide else (ttnn.reshape(x_dev0, in_shape) if wide is not None else x_dev0)
-            out_rm0_t, oh_t, ow_t = self._run_graph(x0_t, b, h0, w0)
-            out_w0_t = ttnn.reshape(out_rm0_t, out_wide) if out_wide is not None else out_rm0_t
+            out_rm0_t, oh_t, ow_t = self._run_graph(x0_t, b, h0, w0, out_dst=out_dev0)
+            if out_rm0_t is not out_dev0:
+                ttnn.copy(out_rm0_t, out_dev0)
+                ttnn.deallocate(out_rm0_t)
+            out_w0_t = ttnn.reshape(out_dev0, out_wide) if out_wide is not None else out_dev0
             ttnn.end_trace_capture(self.device, tid0, cq_id=0)
 
             tid1 = ttnn.begin_trace_capture(self.device, cq_id=0)
             x1_t = x_dev1 if keep_wide else (ttnn.reshape(x_dev1, in_shape) if wide is not None else x_dev1)
-            out_rm1_t, _, _ = self._run_graph(x1_t, b, h0, w0)
-            out_w1_t = ttnn.reshape(out_rm1_t, out_wide) if out_wide is not None else out_rm1_t
+            out_rm1_t, _, _ = self._run_graph(x1_t, b, h0, w0, out_dst=out_dev1)
+            if out_rm1_t is not out_dev1:
+                ttnn.copy(out_rm1_t, out_dev1)
+                ttnn.deallocate(out_rm1_t)
+            out_w1_t = ttnn.reshape(out_dev1, out_wide) if out_wide is not None else out_dev1
             ttnn.end_trace_capture(self.device, tid1, cq_id=0)
             ttnn.synchronize_device(self.device)
             entry = (tid0, tid1, x_dev0, x_dev1, out_w0_t, out_w1_t, oh_t, ow_t)
             self._traces_2cq[key] = entry
         except RuntimeError:
+            for t_ in (out_dev0, out_dev1):
+                try:
+                    ttnn.deallocate(t_)
+                except Exception:
+                    pass
             entry = None
         return entry, res
 
