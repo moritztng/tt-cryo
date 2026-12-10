@@ -523,15 +523,57 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +				splat->slot.wait(l);
 +			}
 +		}
-+		if (best_s < 0) break;
- 		{
++				if (best_s < 0) break;
+		{
 -			std::lock_guard<std::mutex> l0(splat->slabs[s]), l1(splat->slabs[s + 1]);
++#ifdef TT_SPLAT_AVX512
++			static const int ytile = []{ const char *e = getenv("TT_RELION_SPLAT_YTILE"); return e ? atoi(e) : 16; }();
++			XFLOAT *v_end = v + 3UL * mdl_x_mdl_y * (size_t)mdlZ;
++			if (ytile > 0 && best_n >= 4096 && mdlY > ytile && 3UL * mdl_x_mdl_y * AccSplatLog::SLAB * sizeof(XFLOAT) > (1u << 20))
++			{
++				const int nbands = (mdlY + ytile - 1) / ytile;
++				thread_local std::vector<AccSplatPixel> ybuf;
++				thread_local std::vector<size_t> ycnt, ycur;
++				ycnt.assign(nbands + 1, 0);
++				for (size_t k = 0; k < take.size(); k++)
++				{
++					const AccSplatPixel *px = take[k].data();
++					const size_t n = take[k].size();
++					for (size_t i = 0; i < n; i++)
++					{
++						int b = (tt_floor(px[i].yp) - mdlInitY) / ytile;
++						if (b < 0) b = 0; else if (b >= nbands) b = nbands - 1;
++						ycnt[b + 1]++;
++					}
++				}
++				for (int b = 0; b < nbands; b++) ycnt[b + 1] += ycnt[b];
++				ycur = ycnt;
++				if (ybuf.size() < best_n) ybuf.resize(best_n);
++				for (size_t k = 0; k < take.size(); k++)
++				{
++					const AccSplatPixel *px = take[k].data();
++					const size_t n = take[k].size();
++					for (size_t i = 0; i < n; i++)
++					{
++						int b = (tt_floor(px[i].yp) - mdlInitY) / ytile;
++						if (b < 0) b = 0; else if (b >= nbands) b = nbands - 1;
++						ybuf[ycur[b]++] = px[i];
++					}
++				}
++				for (int b = 0; b < nbands; b++)
++				{
++					const size_t s0 = ycnt[b], n = ycnt[b + 1] - s0;
++					if (n) tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, &ybuf[s0], n, v_end);
++				}
++			}
++			else
++#endif
  			for (size_t k = 0; k < take.size(); k++)
  			{
  				const AccSplatPixel *px = &take[k][0];
  				const size_t run1 = take[k].size();
 +#ifdef TT_SPLAT_AVX512
-+				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, v + 3UL * mdl_x_mdl_y * (size_t)mdlZ);
++				tt_splat_apply_avx512(v, mdl_x, mdl_x_mdl_y, mdlInitY, mdlInitZ, px, run1, v_end);
 +				continue;
 +#endif
  				for (size_t i = 0; i < run1; i++)
