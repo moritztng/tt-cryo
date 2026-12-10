@@ -1559,7 +1559,7 @@ class TTNNTopazDenoiser:
             n_px = b * hh0 * hw0
             pad_c = self._enc1_pad_c
             if b == 1 and hw0 % 32 == 0 and hh0 >= 128 and n_px > 80_000 and getattr(self, "enc1_poly_l1", None) is not None:
-                max_sh = 190
+                max_sh = 252
                 e1_strips: list[tuple[int, int, int, int, int]] = []
                 y0_e = 0
                 while y0_e < hh0:
@@ -1656,7 +1656,7 @@ class TTNNTopazDenoiser:
                 and _ENC2_MAXPOOL2X2_CROP_KDIR.is_dir()
             ):
                 enc2_l1 = self._get_enc2_l1_op()
-                max_sh_e2 = 188
+                max_sh_e2 = 192
                 e2_strips: list[tuple[int, int, int, int, int]] = []
                 y0_e2 = 0
                 while y0_e2 < ch:

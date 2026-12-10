@@ -11,8 +11,9 @@ void kernel_main() {
 
     const uint32_t in_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t B_tiles = get_common_arg_val<uint32_t>(2);      // B / 32
-    const uint32_t shard_h = get_common_arg_val<uint32_t>(3);      // rows per core (e.g. 160, >= 64)
+    const uint32_t B_tiles = get_common_arg_val<uint32_t>(2);      // ceil(B / 32)
+    const uint32_t shard_h = get_common_arg_val<uint32_t>(3);      // rows per core (e.g. 128, >= 64)
+    const uint32_t B_rows  = get_common_arg_val<uint32_t>(4);      // exact B
 
     const uint32_t t_start = get_arg_val<uint32_t>(0);
     const uint32_t n_tiles = get_arg_val<uint32_t>(1);
@@ -36,19 +37,24 @@ void kernel_main() {
         const uint32_t row0 = (bm << 11) + pos;   // (bm * 32) * 64 + pos
         uint32_t cid = row0 / shard_h;
         uint32_t lrow = row0 - cid * shard_h;
+        const uint32_t b_base = bm << 5;
         for (uint32_t r = 0; r < 16; ++r) {
-            const uint32_t xy = get_common_arg_val<uint32_t>(4u + cid);
-            const uint64_t addr0 = get_noc_addr(xy & 0xffffu, xy >> 16, in_addr + (lrow << 8) + col_off);
-            noc_async_read(addr0, l1_dst + (r << 5), 32);
-            noc_async_read(addr0 + 32, l1_dst + 512u + (r << 5), 32);
+            if (b_base + r < B_rows) {
+                const uint32_t xy = get_common_arg_val<uint32_t>(5u + cid);
+                const uint64_t addr0 = get_noc_addr(xy & 0xffffu, xy >> 16, in_addr + (lrow << 8) + col_off);
+                noc_async_read(addr0, l1_dst + (r << 5), 32);
+                noc_async_read(addr0 + 32, l1_dst + 512u + (r << 5), 32);
+            }
             lrow += 64u;
             if (lrow >= shard_h) { lrow -= shard_h; ++cid; }
         }
         for (uint32_t r = 0; r < 16; ++r) {
-            const uint32_t xy = get_common_arg_val<uint32_t>(4u + cid);
-            const uint64_t addr0 = get_noc_addr(xy & 0xffffu, xy >> 16, in_addr + (lrow << 8) + col_off);
-            noc_async_read(addr0, l1_dst + 1024u + (r << 5), 32);
-            noc_async_read(addr0 + 32, l1_dst + 1536u + (r << 5), 32);
+            if (b_base + 16u + r < B_rows) {
+                const uint32_t xy = get_common_arg_val<uint32_t>(5u + cid);
+                const uint64_t addr0 = get_noc_addr(xy & 0xffffu, xy >> 16, in_addr + (lrow << 8) + col_off);
+                noc_async_read(addr0, l1_dst + 1024u + (r << 5), 32);
+                noc_async_read(addr0 + 32, l1_dst + 1536u + (r << 5), 32);
+            }
             lrow += 64u;
             if (lrow >= shard_h) { lrow -= shard_h; ++cid; }
         }
