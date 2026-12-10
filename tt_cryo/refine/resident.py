@@ -577,14 +577,35 @@ class Resident:
             for v in self.pages.values():
                 _free(*v)
             self.pixsets, self.phase, self.pages = {}, {}, {}
-        with _turn() if len(mdl) * (8 if CHIP_TABLE else 64) > 1 << 30 else contextlib.nullcontext():
-            if CHIP_TABLE:      # the turn covers what passes through the host; the chips then build side by side
-                tab = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
-                                                     self.dev, ttnn.DRAM_MEMORY_CONFIG)
-                pages = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
-            else:
-                tab = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+        def _alloc_tab():
+            with _turn() if len(mdl) * (8 if CHIP_TABLE else 64) > 1 << 30 else contextlib.nullcontext():
+                if CHIP_TABLE:      # the turn covers what passes through the host; the chips then build side by side
+                    t = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                                                       self.dev, ttnn.DRAM_MEMORY_CONFIG)
+                    p = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+                else:
+                    t = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+                    p = None
+                ttnn.synchronize_device(self.dev)
+                return t, p
+
+        try:
+            tab, pages = _alloc_tab()
+        except RuntimeError as exc:
+            if "Out of Memory" not in str(exc):
+                raise
+            # DRAM fragmentation can leave total free bytes >= need_bytes while the largest
+            # contiguous bank block is smaller than tab. Evict all cached models/caches and retry.
+            self._evict_models(1 << 60)
+            for pix, _, _ in self.pixsets.values():
+                ttnn.deallocate(pix)
+            for v in self.phase.values():
+                _free(*(v or ())[:2])
+            for v in self.pages.values():
+                _free(*v)
+            self.pixsets, self.phase, self.pages = {}, {}, {}
             ttnn.synchronize_device(self.dev)
+            tab, pages = _alloc_tab()
         if CHIP_TABLE:
             corner_table(pages, tab, X, Y)
             ttnn.synchronize_device(self.dev)
