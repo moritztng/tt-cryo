@@ -1,4 +1,4 @@
-// Writer for enc2_maxpool2x2_crop: writes pooled output tiles to DRAM at out_otr_start.
+// Writer for enc2_maxpool2x2_crop: pipelined DRAM tile writes (flushes per 4 tiles instead of per 1).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -15,13 +15,19 @@ void kernel_main() {
     if (n_otr == 0) return;
 
     const auto s_out = TensorAccessor(out_args, out_addr, TILE_BYTES);
-    for (uint32_t i = 0; i < n_otr; ++i) {
-        const uint32_t otr = out_otr_start + i;
-        for (uint32_t ct = 0; ct < ct_num; ++ct) {
-            cb_wait_front(cb_out, 1);
-            noc_async_write_page(otr * ct_num + ct, s_out, get_read_ptr(cb_out));
-            noc_async_write_barrier();
-            cb_pop_front(cb_out, 1);
+    const uint32_t total_tiles = n_otr * ct_num;
+    uint32_t tile_idx = out_otr_start * ct_num;
+    uint32_t rem = total_tiles;
+    while (rem > 0) {
+        const uint32_t batch = rem < 4u ? rem : 4u;
+        cb_wait_front(cb_out, batch);
+        uint32_t rptr = get_read_ptr(cb_out);
+        for (uint32_t k = 0; k < batch; ++k) {
+            noc_async_write_page(tile_idx + k, s_out, rptr + k * TILE_BYTES);
         }
+        noc_async_write_barrier();
+        cb_pop_front(cb_out, batch);
+        tile_idx += batch;
+        rem -= batch;
     }
 }
