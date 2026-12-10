@@ -72,12 +72,12 @@ On a workstation per-chip basis (`$3,750/chip` in a `$15k` QuietBox 2 vs `$25,00
 |---|---:|---:|---:|---:|---:|---:|
 | **MotionCor3 `40x4096^2` `1x1` MRC** | **1.19 s** (3,018 mov/h) | 3.055 s (1,179 mov/h) | 3.055 s (native CUDA) | **2.56x** | **17.07x** | **34.92x*** |
 | **MotionCor3 `40x4096^2` `5x5` MRC** | **1.44 s** (2,498 mov/h) | 3.155 s (1,141 mov/h) | 3.155 s (native CUDA) | **2.19x** | **14.60x** | **29.86x*** |
-| **RELION `Class2D` EM 1k** (`256 px, K=50, 2 it`) | **6.71 s** | 9.55 s | 9.35 s (`--j 8 --preread`) | **1.39x** | **9.29x** | coupled job |
-| **RELION `Class2D` VDAM 1k** (`256 px, K=50, 10 it`) | **14.70 s** | 22.98 s | 21.10 s (`--j 8 --preread`) | **1.44x** | **9.57x** | coupled job |
-| **RELION `Class3D` 40 A** (`256 px, K=3, 200 ptcls`) | **9.66 s** | 11.79 s | 11.57 s (`--j 8 --preread`) | **1.20x** | **7.98x** | coupled job |
+| **RELION `Class2D` EM 1k** (`256 px, K=50, 2 it`) | **6.52 s** | 9.55 s | 9.35 s (`--j 8 --preread`) | **1.43x** | **9.56x** | coupled job |
+| **RELION `Class2D` VDAM 1k** (`256 px, K=50, 10 it`) | **12.14 s** | 22.98 s | 21.10 s (`--j 8 --preread`) | **1.74x** | **11.59x** | coupled job |
+| **RELION `Class3D` 40 A** (`256 px, K=3, 200 ptcls`) | **9.63 s** | 11.79 s | 11.57 s (`--j 8 --preread`) | **1.20x** | **8.01x** | coupled job |
 | **RELION `Class3D` 15 A** (`256 px, K=3, 400 ptcls`) | **13.55 s** | 17.54 s | 16.88 s (`--j 8 --preread`) | **1.25x** | **8.31x** | coupled job |
 | **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | **12.17 s** (`12.08 s` min) | 15.06 s | 13.79 s (`--j 8 --preread`) | **1.13x** (**1.24x** vs stock) | **7.55x** | coupled job |
-| **RELION `Refine3D` MPI** (`64 px`, 1x BH vs 1x H100) | **11.87 s** | 26.08 s | 20.94 s (`--j 8 --preread`) | **1.76x** | **11.76x** | coupled job |
+| **RELION `Refine3D` MPI** (`64 px`, 1x BH vs 1x H100) | **9.38 s** | 26.08 s | 20.94 s (`--j 8 --preread`) | **2.23x** | **14.88x** | coupled job |
 | **Blush RELION hook `182^3`** (EMPIAR-11807 88 kDa) | **1.75 s** | 2.31 s | 2.31 s (stock hook) | **1.32x** | **8.79x** | **17.98x*** |
 | **Blush 3D U-Net `128^3`** (27 blk) | **0.112 s** | 0.785 s | 0.160 s (`B=16`) | **1.43x** (**7.02x** vs stock) | **9.55x** | **19.53x*** |
 | **Blush 3D U-Net `192^3`** (117 blk) | **0.435 s** | 4.097 s | 0.680 s (`B=16`) | **1.56x** (**9.41x** vs stock) | **10.41x** | **21.30x*** |
@@ -99,12 +99,12 @@ Where 1x H100 SXM5 wins on raw single-chip latency: large-batch Topaz picking (`
 | Workload | 1x Blackhole | 1x A100 Stock | 1x A100 Best Fair | Raw vs Fair | Workstation Perf/$ (QuietBox 2 vs A100 PCIe) | Server Perf/$ (Galaxy vs DGX A100*) |
 |---|---:|---:|---:|---:|---:|---:|
 | **EMPIAR-10028 `Refine3D`** (32x Galaxy vs 8x A100) | **1,338 s** | n/a | 2,782.7 s (1x: 8,180 s) | **2.08x** | n/a | **3.31x** (measured) |
-| **RELION `Class2D` EM 1k** (`256 px, K=50, 2 it`) | **6.71 s** | 19.66 s | 18.84 s (`--j 16 --preread`) | **2.81x** | **7.49x** | coupled job |
-| **RELION `Class2D` VDAM 1k** (`256 px, K=50, 10 it`) | **14.70 s** | 47.11 s | 47.11 s (`--j 4`) | **3.20x** | **8.55x** | coupled job |
-| **RELION `Class3D` 40 A** (`256 px, K=3, 200 ptcls`) | **9.66 s** | 23.70 s | 22.87 s (`--j 16 --preread`) | **2.37x** | **6.31x** | coupled job |
+| **RELION `Class2D` EM 1k** (`256 px, K=50, 2 it`) | **6.52 s** | 19.66 s | 18.84 s (`--j 16 --preread`) | **2.89x** | **7.71x** | coupled job |
+| **RELION `Class2D` VDAM 1k** (`256 px, K=50, 10 it`) | **12.14 s** | 47.11 s | 47.11 s (`--j 4`) | **3.88x** | **10.35x** | coupled job |
+| **RELION `Class3D` 40 A** (`256 px, K=3, 200 ptcls`) | **9.63 s** | 23.70 s | 22.87 s (`--j 16 --preread`) | **2.38x** | **6.34x** | coupled job |
 | **RELION `Class3D` 15 A** (`256 px, K=3, 400 ptcls`) | **13.55 s** | 34.35 s | 32.07 s (`--j 16 --preread`) | **2.37x** | **6.31x** | coupled job |
 | **RELION `InitialModel` VDAM** (`64 px, 500 ptcls`) | **12.17 s** | 44.64 s | 44.64 s (`--j 4`) | **3.67x** | **9.78x** | coupled job |
-| **RELION `Refine3D` MPI** (`64 px`, 1x BH vs 1x A100) | **11.87 s** | 42.40 s | 41.86 s (`--j 8 --preread`) | **3.53x** | **9.40x** | coupled job |
+| **RELION `Refine3D` MPI** (`64 px`, 1x BH vs 1x A100) | **9.38 s** | 42.40 s | 41.86 s (`--j 8 --preread`) | **4.46x** | **11.90x** | coupled job |
 | **Blush RELION hook `182^3`** (EMPIAR-11807 88 kDa) | **1.75 s** | 2.33 s | 2.33 s (stock hook) | **1.33x** | **3.55x** | **8.47x*** |
 | **Blush 3D U-Net `128^3`** (27 blk) | **0.112 s** | 1.05 s | 0.43 s (`fp16 B=16`) | **3.89x** (**9.36x** vs stock) | **10.37x** | **24.75x*** |
 | **Blush 3D U-Net `192^3`** (117 blk) | **0.435 s** | 3.29 s | 0.82 s (`fp16 B=16`) | **1.88x** (**7.55x** vs stock) | **5.00x** | **11.94x*** |
@@ -137,14 +137,14 @@ Measured on one Blackhole p300c card (`workstation` preset with warm kernel cach
 
 | Job | Dataset / Size | 1x Blackhole | 1x A100 Best Fair | 16-Core CPU | vs A100 Raw | Parity vs CPU | Active AICLK |
 |---|---|---:|---:|---:|---:|---|---|
-| `Class2D` EM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 2 iters | **6.71 s** (`dev=1.01 s`) | 18.84 s | 31.33 s | **2.81x** | Agreement 1.0000, psi MAD 0.0 deg, corr 1.0000 | 1343 to 1350 MHz |
-| `Class2D` VDAM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 10 iters | **14.70 s** (`dev=1.71 s`) | 47.11 s | 98.40 s | **3.20x** | Agreement 1.0000, psi MAD 0.0 deg, corr 0.999999 | 1318 to 1350 MHz |
-| `Class3D` (`K=3`, 40 A) | 256 px, 200 ptcls, 2 iters | **9.66 s** (`dev=1.41 s`) | 22.87 s | 20.13 s | **2.37x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1343 to 1350 MHz |
+| `Class2D` EM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 2 iters | **6.52 s** (`dev=1.01 s`) | 18.84 s | 31.33 s | **2.89x** | Agreement 1.0000, psi MAD 0.0 deg, corr 1.0000 | 1350 MHz |
+| `Class2D` VDAM (`K=50`, 1k ptcls) | 256 px, 1,000 ptcls, 10 iters | **12.14 s** (`dev=1.71 s`) | 47.11 s | 98.40 s | **3.88x** | Agreement 0.999, classes PCC 0.999998 | 1350 MHz |
+| `Class3D` (`K=3`, 40 A) | 256 px, 200 ptcls, 2 iters | **9.63 s** (`dev=1.41 s`) | 22.87 s | 20.13 s | **2.38x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1350 MHz |
 | `Class3D` (`K=3`, 15 A) | 256 px, 400 ptcls, 3 iters | **13.55 s** (`dev=3.78 s`) | 32.07 s | 37.67 s | **2.37x** | Agreement 1.0000, map Pearson 1.0000, FSC 1.0000 | 1337 to 1350 MHz |
 | `InitialModel` VDAM | 64 px tutorial, 500 ptcls, 20 iters | **12.17 s** (`dev=5.84 s`) | 44.64 s | 87.34 s | **3.67x** (**9.78x/$** PCIe) | Map Pearson 1.0000, FSC (>15 A) 1.0000 | 1325 to 1350 MHz |
-| `Refine3D` MPI (`-np 3`) | 64 px tutorial, 500 ptcls | **11.87 s** (1 chip, `dev=0.22 s`) | 41.86 s (1 GPU) | 52.33 s | **3.53x** (**9.40x/$** PCIe) | Full/half Pearson 1.0000, FSC 1.0000, 8.71 A | 1343 to 1350 MHz |
+| `Refine3D` MPI (`-np 3`) | 64 px tutorial, 500 ptcls | **9.38 s** (1 chip, `dev=0.22 s`) | 41.86 s (1 GPU) | 52.33 s | **4.46x** (**11.90x/$** PCIe) | Full/half Pearson 1.0000, FSC 1.0000, 8.71 A | 1350 MHz |
 
-Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default) collapses all `K` classes per particle into one device call, pairs a compiled OpenMP C reference projector (`project_2d_multi_c`) with an on-chip shift-basis cache and blocked dense-output transpose, and uses `HiFi4` on the 2D multi-class path while keeping 3D coarse passes on Ozaki (`COARSE_HIFI4=0`) with tight row-bucket padding (`tight_rows=True`), production 2-CQ D2H pipelining, and a bit-exact FP32 `shift_combine` kernel for exact 1.0000 map parity at 15 A. Combining that with the lock-free TLS small-volume backprojector (`integrations/relion/relion5-bp-tls.patch`), the host fast-path patches (`integrations/relion/relion5-host-fast.patch`, `integrations/relion/relion5-host-fast-w25.patch`), and multi-client 1-chip MPI sharing (`device_server.py --listen`), 1x Blackhole beats 1x H100 SXM5 raw on all 6 RELION-5 jobs (`Class2D` EM at **6.71 s** [`1.39x` raw vs H100, `2.81x` raw vs A100], `Class2D` VDAM, `Class3D` 40 A/15 A, `InitialModel` VDAM at **12.17 s** [`1.13x` raw vs H100, `3.67x` raw vs A100], and 64 px `Refine3D` MPI at **11.87 s** [`1.76x` raw vs H100, `3.53x` raw vs A100]). On 256 px `Class2D`, device compute is 15.0% of EM wall time (1.01 s / 6.71 s) and 11.6% of VDAM wall time (1.71 s / 14.70 s).
+Multi-class 2D batching (`diff2CoarseMulti2D`, enabled by default) collapses all `K` classes per particle into one device call, pairs a compiled OpenMP C reference projector (`project_2d_multi_c`) with an on-chip shift-basis cache and blocked dense-output transpose, and uses `HiFi4` on the 2D multi-class path while keeping 3D coarse passes on Ozaki (`COARSE_HIFI4=0`) with tight row-bucket padding (`tight_rows=True`), production 2-CQ D2H pipelining, and a fused FP32 `shift_turn_combine_reim` kernel for exact 1.0000 map parity at 15 A. Combining that with the lock-free TLS small-volume backprojector (`integrations/relion/relion5-bp-tls.patch`), the host fast-path patches (`integrations/relion/relion5-host-fast.patch`, `integrations/relion/relion5-host-fast-w25.patch`), and multi-client 1-chip MPI sharing (`device_server.py --listen`), 1x Blackhole beats 1x H100 SXM5 raw on all 6 RELION-5 jobs (`Class2D` EM at **6.52 s** [`1.43x` raw vs H100, `2.89x` raw vs A100], `Class2D` VDAM at **12.14 s** [`1.74x` raw vs H100, `3.88x` raw vs A100], `Class3D` 40 A/15 A, `InitialModel` VDAM at **12.17 s** [`1.13x` raw vs H100, `3.67x` raw vs A100], and 64 px `Refine3D` MPI at **9.38 s** [`2.23x` raw vs H100, `4.46x` raw vs A100]). On Box-360 EMPIAR-10028, the fused `shift_turn_combine_reim` kernel and host fast paths cut Galaxy-weighted top-6 coarse buckets by **28.1%** (`423.5 -> 304.7 s`, up to `2.78x` at `P=51177`).
 
 ## 3. Blush 3D U-Net Regularization & Small-Particle (<100 kDa) Validation
 
