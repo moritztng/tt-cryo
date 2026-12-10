@@ -81,8 +81,7 @@ inline void sfpu_unpack_lerp_u16_face() {
         sfpi::vFloat f = sfpi::dst_reg[2 * S];
         sfpi::vFloat diff = b - a;
         sfpi::vFloat prod = diff * f;
-        sfpi::dst_reg[O * S] = prod;
-        sfpi::dst_reg[O * S] = a + sfpi::dst_reg[O * S];
+        sfpi::dst_reg[O * S] = a + prod;
         sfpi::dst_reg++;
     }
 }
@@ -97,8 +96,7 @@ inline void sfpu_lerp_exact_face() {
         sfpi::vFloat f = sfpi::dst_reg[F * S];
         sfpi::vFloat diff = b - a;
         sfpi::vFloat prod = diff * f;
-        sfpi::dst_reg[O * S] = prod;
-        sfpi::dst_reg[O * S] = a + sfpi::dst_reg[O * S];
+        sfpi::dst_reg[O * S] = a + prod;
         sfpi::dst_reg++;
     }
 }
@@ -114,8 +112,7 @@ inline void sfpu_lerp_scale_face() {
         sfpi::vFloat sc = sfpi::dst_reg[3 * S];
         sfpi::vFloat diff = b - a;
         sfpi::vFloat prod = diff * f;
-        sfpi::dst_reg[0] = prod;
-        sfpi::vFloat v = a + sfpi::dst_reg[0];
+        sfpi::vFloat v = a + prod;
         sfpi::dst_reg[0] = v * sc;
         sfpi::dst_reg++;
     }
@@ -143,8 +140,7 @@ inline void sfpu_d2_exact_face() {
         sfpi::vFloat di = sfpi::dst_reg[1 * S] - sfpi::dst_reg[3 * S];
         sfpi::vFloat sr = dr * dr;
         sfpi::vFloat si = di * di;
-        sfpi::dst_reg[0] = sr; sfpi::dst_reg[1 * S] = si;
-        sfpi::dst_reg[0] = sfpi::dst_reg[0] + sfpi::dst_reg[1 * S];
+        sfpi::dst_reg[0] = sr + si;
         sfpi::dst_reg++;
     }
 }

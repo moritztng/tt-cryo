@@ -74,99 +74,123 @@ class _Stdin:
 STDIN = _Stdin()
 
 
-def _listen_requests(sock_path, idle_exit=0.0):
-    """Serve multiple local clients (e.g. MPI worker ranks sharing one chip) over an AF_UNIX socket."""
-    import selectors
-    import socket
-    if os.path.exists(sock_path):
-        os.unlink(sock_path)
-    ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    ls.bind(sock_path)
-    ls.listen(64)
-    sel = selectors.DefaultSelector()
-    sel.register(ls, selectors.EVENT_READ)
-    buf, segs, conns = {}, {}, {}
-    seen_any = False
-    empty_since = None
-    rr = []
-    try:
-        while True:
-            src = next((fd for fd in rr if fd in buf and b"\n" in buf[fd]), None)
-            if src is None:
-                timeout = None
-                if idle_exit > 0.0 and seen_any and not conns:
-                    if empty_since is None:
-                        empty_since = time.time()
-                    rem = idle_exit - (time.time() - empty_since)
-                    if rem <= 0.0:
-                        return
-                    timeout = rem
-                events = sel.select(timeout=timeout)
-                if not events:
-                    if idle_exit > 0.0 and seen_any and not conns and empty_since is not None and (time.time() - empty_since) >= idle_exit:
-                        return
-                    continue
-                for key, _ in events:
-                    if key.fileobj is ls:
-                        c = ls.accept()[0]
-                        fd = c.fileno()
-                        sel.register(c, selectors.EVENT_READ)
-                        buf[fd], segs[fd], conns[fd] = b"", {}, c
-                        rr.append(fd)
-                        seen_any = True
-                        empty_since = None
-                        continue
-                    fd = key.fd
-                    try:
-                        got = os.read(fd, 1 << 16)
-                    except OSError:
-                        got = b""
-                    if got:
-                        buf[fd] += got
-                    else:
-                        sel.unregister(key.fileobj)
-                        key.fileobj.close()
-                        for s_ in segs.pop(fd, {}).values():
-                            s_.close()
-                        buf.pop(fd, None)
-                        conns.pop(fd, None)
-                        if fd in rr:
-                            rr.remove(fd)
-                        if not conns and seen_any:
-                            empty_since = time.time()
+class _ListenServer:
+    """Serve multiple local clients (e.g. MPI worker ranks sharing one chip) over an AF_UNIX socket,
+    with non-blocking peek() so TT_RELION_OVERLAP can prefetch the next request while the chip runs."""
+
+    def __init__(self, sock_path, idle_exit=0.0):
+        import selectors
+        import socket
+        self.sock_path = sock_path
+        self.idle_exit = idle_exit
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+        self.ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.ls.bind(sock_path)
+        self.ls.listen(64)
+        self.sel = selectors.DefaultSelector()
+        self.sel.register(self.ls, selectors.EVENT_READ)
+        self.buf, self.segs, self.conns = {}, {}, {}
+        self.seen_any = False
+        self.empty_since = None
+        self.rr = []
+
+    def _poll(self, timeout):
+        events = self.sel.select(timeout=timeout)
+        for key, _ in events:
+            if key.fileobj is self.ls:
+                c = self.ls.accept()[0]
+                fd = c.fileno()
+                self.sel.register(c, selectors.EVENT_READ)
+                self.buf[fd], self.segs[fd], self.conns[fd] = b"", {}, c
+                self.rr.append(fd)
+                self.seen_any = True
+                self.empty_since = None
                 continue
-            # Rotate round-robin so two MPI ranks share the chip fairly
-            rr.remove(src)
-            rr.append(src)
-            line, _, buf[src] = buf[src].partition(b"\n")
-            c = conns[src]
-            def _say(a, sock=c):
+            fd = key.fd
+            try:
+                got = os.read(fd, 1 << 16)
+            except OSError:
+                got = b""
+            if got:
+                self.buf[fd] += got
+            else:
+                self.sel.unregister(key.fileobj)
+                key.fileobj.close()
+                for s_ in self.segs.pop(fd, {}).values():
+                    s_.close()
+                self.buf.pop(fd, None)
+                self.conns.pop(fd, None)
+                if fd in self.rr:
+                    self.rr.remove(fd)
+                if not self.conns and self.seen_any:
+                    self.empty_since = time.time()
+        return bool(events)
+
+    def peek(self):
+        src = next((fd for fd in self.rr if fd in self.buf and b"\n" in self.buf[fd]), None)
+        if src is None:
+            self._poll(0)
+            src = next((fd for fd in self.rr if fd in self.buf and b"\n" in self.buf[fd]), None)
+        if src is None:
+            return None, None
+        return self.buf[src].partition(b"\n")[0].decode(), self.segs[src]
+
+    def __iter__(self):
+        try:
+            while True:
+                src = next((fd for fd in self.rr if fd in self.buf and b"\n" in self.buf[fd]), None)
+                if src is None:
+                    timeout = None
+                    if self.idle_exit > 0.0 and self.seen_any and not self.conns:
+                        if self.empty_since is None:
+                            self.empty_since = time.time()
+                        rem = self.idle_exit - (time.time() - self.empty_since)
+                        if rem <= 0.0:
+                            return
+                        timeout = rem
+                    if not self._poll(timeout):
+                        if (self.idle_exit > 0.0 and self.seen_any and not self.conns
+                                and self.empty_since is not None
+                                and (time.time() - self.empty_since) >= self.idle_exit):
+                            return
+                    continue
+                # Rotate round-robin so two MPI ranks share the chip fairly
+                self.rr.remove(src)
+                self.rr.append(src)
+                line, _, self.buf[src] = self.buf[src].partition(b"\n")
+                c = self.conns[src]
+                def _say(a, sock=c):
+                    try:
+                        sock.sendall(a.encode())
+                    except OSError:
+                        pass
+                yield line.decode(), _say, self.segs[src], False
+        finally:
+            for c in list(self.conns.values()):
                 try:
-                    sock.sendall(a.encode())
+                    c.close()
                 except OSError:
                     pass
-            yield line.decode(), _say, segs[src], False
-    finally:
-        for c in list(conns.values()):
+            for d_ in self.segs.values():
+                for s_ in d_.values():
+                    try:
+                        s_.close()
+                    except Exception:
+                        pass
             try:
-                c.close()
+                self.ls.close()
             except OSError:
                 pass
-        for d_ in segs.values():
-            for s_ in d_.values():
+            if os.path.exists(self.sock_path):
                 try:
-                    s_.close()
-                except Exception:
+                    os.unlink(self.sock_path)
+                except OSError:
                     pass
-        try:
-            ls.close()
-        except OSError:
-            pass
-        if os.path.exists(sock_path):
-            try:
-                os.unlink(sock_path)
-            except OSError:
-                pass
+
+
+def _listen_requests(sock_path, idle_exit=0.0):
+    return iter(_ListenServer(sock_path, idle_exit=idle_exit))
 
 
 def _requests(reply, chip, held):
@@ -271,11 +295,14 @@ def _pix_key(P, x, y, cache, np):
     return key
 
 
-def _ahead(res, ahead, segs, np, pix_cache):
+def _ahead(res, ahead, segs, np, pix_cache, peek_fn=None):
     """Resident.hook (TT_RELION_OVERLAP), while the chip runs a phase of this request: when the next request has
     arrived and is a d2 of the own form on the held model, make its host operands now (ahead)."""
-    line = STDIN.peek()
-    if line is None or line == ahead[0]:
+    if peek_fn is not None:
+        line, segs = peek_fn()
+    else:
+        line = STDIN.peek()
+    if line is None or segs is None or line == ahead[0]:
         return
     ahead[:] = line, None
     try:
@@ -383,13 +410,15 @@ def main():
     wavg_n, wavg_s = 0, 0.0             # wavg requests and the seconds in them
     up = mm = down = 0.0
     cpu0 = None
-    req_iter = (_listen_requests(listen_sock, idle_exit=idle_exit) if listen_sock
+    listen_srv = _ListenServer(listen_sock, idle_exit=idle_exit) if listen_sock else None
+    listen_peek = listen_srv.peek if listen_srv is not None else None
+    req_iter = (iter(listen_srv) if listen_srv is not None
                 else _requests(reply, cid, lambda: (res.model_key if res is not None else None) or ""))
     for line, say, segs, guest in req_iter:
-        if res is not None and res.hook is None and not guest_mode and not listen_sock:
+        if res is not None and res.hook is None and not guest_mode:
             from tt_cryo.refine import resident
             if resident.OVERLAP:
-                res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache)
+                res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, peek_fn=listen_peek)
         req = json.loads(line)
         t0 = time.time()
         if cpu0 is None:
@@ -462,7 +491,7 @@ def main():
                 res = Resident(dev, n, n2, nc, nc2)
                 from tt_cryo.refine import resident
                 if resident.OVERLAP and not guest_mode:
-                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache)
+                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, peek_fn=listen_peek)
             ref_key = req.get("ref_key")
             if not req.get("models_sent") and not res.has_multi2d(ref_key):
                 say("miss\n")
@@ -514,7 +543,7 @@ def main():
                 res = Resident(dev, n, n2, nc, nc2)
                 from tt_cryo.refine import resident
                 if resident.OVERLAP and not guest_mode:
-                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache)
+                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, peek_fn=listen_peek)
             N, R, O, P = req["dims"]
             key, X, Y, Z, initY, initZ, maxR2, pf, nvox = req["model"]
             pr, own, nsh, nrow = req.get("prior"), req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
