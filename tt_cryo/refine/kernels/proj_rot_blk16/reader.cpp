@@ -202,6 +202,7 @@ void kernel_main() {
                         const uint32_t key = (bz << 20) | (by << 10) | bx;
                         const uint32_t slot = (bx ^ (by << 2) ^ (bz << 4)) & 63u;
                         const uint32_t of = ((zi & 3u) * 5u + (yi & 3u)) * 5u + (xi & 3u);
+                        if (n_pend == 64u) flush_pend();
                         const bool is_dirty = (slot < 32u) ? ((dirty_lo >> slot) & 1u) : ((dirty_hi >> (slot - 32u)) & 1u);
                         if (tag[slot] == key) {
                             if (!is_dirty) {
@@ -214,13 +215,12 @@ void kernel_main() {
                                 p[6144] = c[30]; p[7168] = c[31];
                                 sc0[k] = blk[125];
                             } else {
-                                if (n_pend == 64u) flush_pend();
                                 pend_k[n_pend] = uint16_t(k);
                                 pend_loc[n_pend] = uint16_t((slot << 7) | of);
                                 ++n_pend;
                             }
                         } else {
-                            if (is_dirty || n_pend == 64u) flush_pend();
+                            if (is_dirty) flush_pend();
                             tag[slot] = key;
                             const uint32_t blk_page = (bz * BY + by) * BX + bx;
                             const uint64_t addr = fast_bank
