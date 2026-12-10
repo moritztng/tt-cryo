@@ -1082,7 +1082,7 @@ def _conv3x3_sharded_op(
     m_blk = (2 if nt == 2 else 1) if fp32_acc else (4 if nt == 2 else 2)
     k_sub = 4 if (kt == 2 and tot_out <= 150_000) else (5 if (kt == 4 and tot_out <= 40_000) else 1)
     t_blk = m_blk * k_sub
-    in_bufs = 2 if (kt < 4 or tot_out <= 65_000) else 1
+    in_bufs = 4 if kt == 2 else (3 if (kt < 4 or tot_out <= 65_000) else 1)
     cbs = [
         ttnn.CBDescriptor(
             total_size=in_bufs * in_tiles * 2048,
@@ -1724,10 +1724,9 @@ class TTNNTopazPicker:
                 ops[k].enable_act_double_buffer = True
                 ops[k].enable_weights_double_buffer = (k == "res2_conv1")
                 ops[k].force_split_reader = (k == "res2_conv1")
-            abh_r3 = _best_abh(oh2 * ow2, 5)
             for k in ("res3_conv0", "res3_conv0_rm", "res3_conv1"):
-                ops[k].act_block_h_override = (abh_r3 if k == "res3_conv0_rm" else abh_half)
-                ops[k].enable_act_double_buffer = (k == "res3_conv0_rm")
+                ops[k].act_block_h_override = abh_half
+                ops[k].enable_act_double_buffer = False
                 ops[k].force_split_reader = (k == "res3_conv0_rm")
             ops["conv4_l1"].shard_layout = "height"
             ops["conv4_l1"].act_block_h_override = 0
@@ -2887,7 +2886,16 @@ class TTNNTopazPicker:
             host_tbufs, host_outs = host_entry
 
             def _unpack_st(tb: torch.Tensor) -> np.ndarray:
-                arr_out = bf16_torch_to_float32(tb).reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
+                u16 = tb.view(torch.uint16).numpy().reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
+                if n_tiles == 2 and concat_axis == 1:
+                    out_u16 = np.empty((exp_h, exp_w), dtype=np.uint16)
+                    w0 = min(tile_exp_w, exp_w)
+                    w1 = exp_w - w0
+                    out_u16[:, :w0] = u16[0, :exp_h, :w0]
+                    if w1 > 0:
+                        out_u16[:, w0:] = u16[1, :exp_h, :w1]
+                    return (out_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+                arr_out = (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
                 return _stitch(arr_out, yh, yw)
 
             ev_exec: list[Any] = [None, None]
