@@ -1710,6 +1710,8 @@ class Resident:
                         pending_d2h.append((self._d2h_enqueue(D), oo, r["O"], scaled_on_dev))
                         D = None  # freed in _d2h_finish
                     else:
+                        if pipe and self.dev is not None:
+                            self._sleep_sync(t0, ("fine_prod", rows, nb, self.Kp, -(-r["O"] // OBLK), bool(hifi4)))
                         d_arr = ttnn.to_torch(D).numpy()
                         if scaled_on_dev:
                             out[:, oo:oo + r["O"]] = d_arr[:, :r["O"]]
@@ -1741,6 +1743,8 @@ class Resident:
                     if t is not None:
                         ttnn.deallocate(t)
             if pending_d2h:
+                if pipe and self.dev is not None:
+                    self._sleep_sync(t0, ("fine_prod_mq", rows, nb, self.Kp, bool(hifi4)), len(pending_d2h))
                 for item, oo_i, O_i, scaled_on_dev in pending_d2h:
                     d_arr = self._d2h_finish(item)
                     if scaled_on_dev:
