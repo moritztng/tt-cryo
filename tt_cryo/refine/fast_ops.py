@@ -1138,6 +1138,34 @@ void splat_add_cubes_f32_c(float *out, const double *sums, const int32_t *org,
     }
 }
 
+void gather_img3_c(const float *xr, const float *xi, const float *w,
+                   const int32_t *keep, float *out_xr, float *out_xi, float *out_w,
+                   int N, int src_P, int dst_P, float corr_scale) {
+    for (int i = 0; i < N; i++) {
+        const float *sr = xr + (size_t)i * src_P;
+        const float *si = xi + (size_t)i * src_P;
+        const float *sw = w  + (size_t)i * src_P;
+        float *dr = out_xr + (size_t)i * dst_P;
+        float *di = out_xi + (size_t)i * dst_P;
+        float *dw = out_w  + (size_t)i * dst_P;
+        if (corr_scale == 1.0f) {
+            for (int j = 0; j < dst_P; j++) {
+                int k = keep[j];
+                dr[j] = sr[k];
+                di[j] = si[k];
+                dw[j] = sw[k];
+            }
+        } else {
+            for (int j = 0; j < dst_P; j++) {
+                int k = keep[j];
+                dr[j] = sr[k];
+                di[j] = si[k];
+                dw[j] = sw[k] * corr_scale;
+            }
+        }
+    }
+}
+
 """
 
 _LIB = None
@@ -1286,6 +1314,12 @@ def _load_lib():
             ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ]
         lib.splat_add_cubes_f32_c.restype = None
+        lib.gather_img3_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+        ]
+        lib.gather_img3_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -1732,3 +1766,22 @@ def splat_add_cubes_fast(out, sums, org, shape, init, S: int):
         if a0 < b0 and a1 < b1 and b2 > 0:
             out[z0 + a0:z0 + b0, y0 + a1:y0 + b1, int(x):int(x) + b2] += c[a0:b0, a1:b1, :b2]
     return out
+
+
+def gather_img3_fast(xr, xi, w, keep_i32, out_xr, out_xi, out_w, corr_scale: float = 1.0) -> bool:
+    """Gather xr, xi, w [N, src_P] along keep_i32 [dst_P] into out_* [N, dst_P] with fused corr_scale."""
+    lib = _load_lib()
+    if lib is None:
+        return False
+    if not (xr.flags["C_CONTIGUOUS"] and xi.flags["C_CONTIGUOUS"] and w.flags["C_CONTIGUOUS"]
+            and xr.dtype == np.float32 and xi.dtype == np.float32 and w.dtype == np.float32
+            and out_xr.flags["C_CONTIGUOUS"] and out_xi.flags["C_CONTIGUOUS"] and out_w.flags["C_CONTIGUOUS"]):
+        return False
+    N, src_P = int(xr.shape[0]), int(xr.shape[1])
+    dst_P = int(keep_i32.shape[0])
+    lib.gather_img3_c(
+        xr.ctypes.data, xi.ctypes.data, w.ctypes.data,
+        keep_i32.ctypes.data, out_xr.ctypes.data, out_xi.ctypes.data, out_w.ctypes.data,
+        N, src_P, dst_P, float(corr_scale),
+    )
+    return True

@@ -441,12 +441,19 @@ class _Server:
                 buf[o:o + a.size] = a.reshape(-1)
                 o += a.size
             if keep is not None:
-                np.take(xr, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P)); o += img_sz
-                np.take(xi, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P)); o += img_sz
-                np.take(w, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P))
-                if corr_scale != 1.0:
-                    buf[o:o + img_sz] *= corr_scale
-                o += img_sz
+                from tt_cryo.refine import fast_ops
+                keep_i32 = keep if keep.dtype == np.int32 else np.ascontiguousarray(keep, dtype=np.int32)
+                if fast_ops.gather_img3_fast(xr, xi, w, keep_i32,
+                                             buf[o:o + img_sz], buf[o + img_sz:o + 2 * img_sz],
+                                             buf[o + 2 * img_sz:o + 3 * img_sz], corr_scale):
+                    o += 3 * img_sz
+                else:
+                    np.take(xr, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P)); o += img_sz
+                    np.take(xi, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P)); o += img_sz
+                    np.take(w, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P))
+                    if corr_scale != 1.0:
+                        buf[o:o + img_sz] *= corr_scale
+                    o += img_sz
             else:
                 buf[o:o + img_sz] = xr.reshape(-1); o += img_sz
                 buf[o:o + img_sz] = xi.reshape(-1); o += img_sz

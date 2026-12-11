@@ -299,3 +299,21 @@ def test_splat_add_cubes_fast_matches_volume():
     out = np.zeros((*shape, 3), dtype=np.float64)
     fast_ops.splat_add_cubes_fast(out, sums, org, shape, init, S)
     np.testing.assert_allclose(out, ref, rtol=0.0, atol=1e-14)
+
+
+def test_gather_img3_fast_matches_numpy():
+    from tt_cryo.refine import fast_ops
+
+    rng = np.random.default_rng(7)
+    N, src_P, dst_P = 12, 1024, 387
+    xr = rng.standard_normal((N, src_P)).astype(np.float32)
+    xi = rng.standard_normal((N, src_P)).astype(np.float32)
+    w = rng.random((N, src_P)).astype(np.float32)
+    keep = np.sort(rng.choice(src_P, dst_P, replace=False)).astype(np.int32)
+    out_xr = np.empty(N * dst_P, dtype=np.float32)
+    out_xi = np.empty(N * dst_P, dtype=np.float32)
+    out_w = np.empty(N * dst_P, dtype=np.float32)
+    assert fast_ops.gather_img3_fast(xr, xi, w, keep, out_xr, out_xi, out_w, 0.5)
+    np.testing.assert_array_equal(out_xr.reshape(N, dst_P), xr[:, keep])
+    np.testing.assert_array_equal(out_xi.reshape(N, dst_P), xi[:, keep])
+    np.testing.assert_allclose(out_w.reshape(N, dst_P), w[:, keep] * np.float32(0.5), rtol=0.0, atol=0.0)
