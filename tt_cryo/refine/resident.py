@@ -616,11 +616,52 @@ class Resident:
                 ttnn.deallocate(e["tab"])
             if e.get("tab_blk") is not None:
                 ttnn.deallocate(e["tab_blk"][0])
+            if e.get("pages") is not None:
+                ttnn.deallocate(e["pages"])
             if k == self.model_key:
                 self.tab = None
                 self.tab_blk = None
                 self.model_key = None
                 self.refs, self.bal, self.ref_key = [], None, None
+
+    def _ensure_tab(self):
+        """Materialise the full corner table lazily if set_model deferred it (only needed for proj_rot, not blk16)."""
+        if self.tab is not None:
+            return self.tab
+        e = self.models.get(self.model_key) if self.model_key is not None else None
+        pages = None if e is None else e.get("pages")
+        if pages is None:
+            return self.tab
+        t0 = time.time()
+        nvox = e["nvox"]
+        tab_bytes = nvox * 16 * 4
+        if self._dram_free() < tab_bytes + DRAM_HEADROOM:
+            for k, ent in list(self.models.items()):
+                if k == self.model_key:
+                    continue
+                self._free_model_refs(ent)
+                if ent["tab"] is not None:
+                    ttnn.deallocate(ent["tab"])
+                if ent.get("tab_blk") is not None:
+                    ttnn.deallocate(ent["tab_blk"][0])
+                if ent.get("pages") is not None:
+                    ttnn.deallocate(ent["pages"])
+                del self.models[k]
+                if self._dram_free() >= tab_bytes + DRAM_HEADROOM:
+                    break
+        t = ttnn.allocate_tensor_on_device(ttnn.Shape([nvox, 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                                           self.dev, ttnn.DRAM_MEMORY_CONFIG)
+        t_ct = time.time()
+        corner_table(pages, t, e["geom"]["X"], e["geom"]["Y"])
+        self._sleep_sync(t_ct, ("corner_table", nvox))
+        ttnn.deallocate(pages)
+        e["pages"] = None
+        e["tab"] = t
+        e["nbytes"] = e.get("nbytes", 0) + tab_bytes - nvox * 8
+        self.tab = t
+        self.free = self._dram_free()
+        self.c["model_s"] += time.time() - t0
+        return t
 
     def set_model(self, key, mdl, X, Y, Z, initY, initZ, maxR2, pf):
         """mdl float32 [nvox, 2], RELION's padded half volume (3D: Z > 0) or 2D reference (Z == 0).
@@ -632,7 +673,12 @@ class Resident:
         t0 = time.time()
         self._sync_active_model()
         is_2d = (Z == 0)
-        need_bytes = len(mdl) * 16 * 4 * (2 if (globals().get("PROJ_BLK16", False) and not is_2d) else 1) + (len(mdl) * 8 if CHIP_TABLE else 0)
+        lazy_tab = bool(CHIP_TABLE and PROJ_BLK16 and not is_2d and X >= 100)
+        need_bytes = (
+            len(mdl) * 16 * 4 + len(mdl) * 8 if lazy_tab else
+            len(mdl) * 16 * 4 * (2 if (globals().get("PROJ_BLK16", False) and not is_2d) else 1)
+            + (len(mdl) * 8 if CHIP_TABLE else 0)
+        )
         self._evict_models(need_bytes)
         if len(self.pixsets) >= 8:
             for pix, _, _ in self.pixsets.values():
@@ -645,8 +691,9 @@ class Resident:
         def _alloc_tab():
             with _turn() if len(mdl) * (8 if CHIP_TABLE else 64) > 1 << 30 else contextlib.nullcontext():
                 if CHIP_TABLE:      # the turn covers what passes through the host; the chips then build side by side
-                    t = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
-                                                       self.dev, ttnn.DRAM_MEMORY_CONFIG)
+                    t = None if lazy_tab else ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                        self.dev, ttnn.DRAM_MEMORY_CONFIG)
                     p = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
                 else:
                     t = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
@@ -672,9 +719,11 @@ class Resident:
             ttnn.synchronize_device(self.dev)
             tab, pages = _alloc_tab()
         tab_blk = None
+        kept_pages = None
         if CHIP_TABLE:
             t_ct = time.time()
-            corner_table(pages, tab, X, Y)
+            if tab is not None:
+                corner_table(pages, tab, X, Y)
             if PROJ_BLK16 and not is_2d and X >= 100:
                 try:
                     tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
@@ -683,8 +732,16 @@ class Resident:
                     if "Out of Memory" not in str(exc):
                         raise
                     tab_blk = None
-            self._sleep_sync(t_ct, ("corner_table", len(mdl)))
-            ttnn.deallocate(pages)
+            if tab is None and tab_blk is None:
+                tab = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                    self.dev, ttnn.DRAM_MEMORY_CONFIG)
+                corner_table(pages, tab, X, Y)
+            self._sleep_sync(t_ct, ("corner_table_blk16" if tab is None else "corner_table", len(mdl)))
+            if tab is None:
+                kept_pages = pages
+            else:
+                ttnn.deallocate(pages)
         elif PROJ_BLK16 and not is_2d and X >= 100:
             pages = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
             try:
@@ -701,7 +758,8 @@ class Resident:
         # zeroed e6/e7 keeps zi = 0 and fz = 0 identically, yielding exact 2D bilinear interpolation.
         geom = dict(X=X, Y=Y, Z=2 if is_2d else Z, initY=initY, initZ=0 if is_2d else initZ,
                     maxR2=maxR2, is_2d=is_2d)
-        self.models[key] = dict(tab=tab, tab_blk=tab_blk, geom=geom, pf=pf, nbytes=need_bytes, refs=[], bal=None, ref_key=None)
+        self.models[key] = dict(tab=tab, tab_blk=tab_blk, pages=kept_pages, nvox=len(mdl),
+                                geom=geom, pf=pf, nbytes=need_bytes, refs=[], bal=None, ref_key=None)
         self.tab, self.tab_blk, self.geom, self.pf, self.model_key = tab, tab_blk, geom, pf, key
         self.refs, self.bal, self.ref_key = [], None, None
         self._rmin_ovf = 0
@@ -791,7 +849,7 @@ class Resident:
             rot[:len(e), :6] = self._rot6(e)
             rot[len(e):] = rot[0]               # pad with a real orientation, so the maxima are the set's own
             t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
-            pr = proj_rot(self.tab, self.pix, t_rot, self.geom)
+            pr = proj_rot(self._ensure_tab(), self.pix, t_rot, self.geom)
             ttnn.deallocate(t_rot)
             if half_b2 and self.dev is not None:
                 if self.W < 1024:
@@ -2397,12 +2455,12 @@ class Resident:
                                            part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
                                            fused_fold=use_fused_fold)
                     elif use_fused_fold:
-                        D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
+                        D = proj_rot(self._ensure_tab(), self.pix, t_rot, self.geom, img=t_img, T=T,
                                      fold=False, groups=NG, half=chip and HALF, shells=None,
                                      part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
                                      fused_fold=True)
                     else:
-                        D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
+                        D = proj_rot(self._ensure_tab(), self.pix, t_rot, self.geom, img=t_img, T=T,
                                      fold=bool(OWN_FOLD), groups=NG,
                                      half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
                                      shell_f32=SHELL_F32)
@@ -2565,7 +2623,7 @@ class Resident:
                     t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
                     t_img = self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)
                     ph[1], tp = ph[1] + time.time() - tp, time.time()
-                    D = proj_rot(self.tab, t_pix, t_rot, self.geom, img=t_img, T=T)
+                    D = proj_rot(self._ensure_tab(), t_pix, t_rot, self.geom, img=t_img, T=T)
                     v = ttnn.to_torch(D).numpy().reshape(len(oi), T, 1024)
                     for t in (D, t_img, t_rot):
                         ttnn.deallocate(t)
@@ -2709,7 +2767,7 @@ class Resident:
                 rot[j, :len(e), :6] = self._rot6(e)
                 rot[j, len(e):] = rot[j, 0]     # pad with one of its own, so the maxima are the set's
             t_rot = self._put(rot.reshape(q * On, 8), ttnn.ROW_MAJOR_LAYOUT)
-            B = self._kref(proj_rot(self.tab, self.pix, t_rot, self.geom), q * On)
+            B = self._kref(proj_rot(self._ensure_tab(), self.pix, t_rot, self.geom), q * On)
             ttnn.deallocate(t_rot)
             B2 = ttnn.multiply(B, B)
             t0 = self._mark("proj_s", t0, ("own", q, On, self.NC))
