@@ -43,9 +43,13 @@ inline void init_coord_params(uint32_t xs_max, uint32_t ys_max, uint32_t zs_max,
     union { uint32_t u; float f; } c;
     c.u = lim_bits;
     g_lim_f = c.f;
+    g_rot_base = 0u;
 }
 
-inline void load_rot_b(uint32_t b) {
+inline void load_rot_b(uint32_t b, bool sync_rot) {
+    if (sync_rot) {
+        ckernel::tensix_sync();
+    }
     if (!g_rot_base) {
         auto* mb = reinterpret_cast<volatile mailboxes_t*>(MEM_MAILBOX_BASE);
         uint32_t rd = mb->launch_msg_rd_ptr;
@@ -238,8 +242,8 @@ inline void sfpu_mul2_face() {
 }
 #endif
 
-ALWI void coords_rot_fused_tile(uint32_t b) {
-    MATH((load_rot_b(b)));
+ALWI void coords_rot_fused_tile(uint32_t b, bool sync_rot) {
+    MATH((load_rot_b(b, sync_rot)));
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_coords_fused_face, 0, VectorMode::RC)));
 }
 template <uint32_t OR, uint32_t OI>
@@ -273,7 +277,7 @@ inline void cp(uint32_t cb, uint32_t t, uint32_t d) {
     copy_tile(cb, t, d);
 }
 
-inline void coords(uint32_t b, bool own_xy) {
+inline void coords(uint32_t b, bool own_xy, bool sync_rot = false) {
     if (own_xy) cb_wait_front(cb_xy, 2);
     cb_reserve_back(cb_f, 3);
     cb_reserve_back(cb_i, 1);
@@ -281,7 +285,7 @@ inline void coords(uint32_t b, bool own_xy) {
     copy_tile_to_dst_init_short(cb_xy);
     copy_tile(cb_xy, 0, 0);
     copy_tile(cb_xy, 1, 1);
-    coords_rot_fused_tile(b);
+    coords_rot_fused_tile(b, sync_rot);
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, cb_f);
@@ -471,16 +475,16 @@ void kernel_main() {
             const uint32_t nb = (rlen - off < OB) ? (rlen - off) : OB;
             cb_wait_front(cb_c, OB);
             if (OB == 1) {
-                if (AHEAD) coords(0, true);
+                if (AHEAD) coords(0, true, true);
                 for (uint32_t ch = 0; ch < NC; ++ch) {
-                    if (!AHEAD || ch + 1 < NC) coords(0, true);
+                    if (!AHEAD || ch + 1 < NC) coords(0, true, !AHEAD && ch == 0);
                     lerps(T ? cb_b : cb_out);
                     if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, true, false);
                 }
             } else {
                 if (AHEAD) {
                     cb_wait_front(cb_xy, 2);
-                    coords(0, false);
+                    coords(0, false, true);
                     if (nb == 1) cb_pop_front(cb_xy, 2);
                     for (uint32_t ch = 0; ch < NC; ++ch) {
                         for (uint32_t b = 0; b < nb; ++b) {
@@ -504,7 +508,7 @@ void kernel_main() {
                     for (uint32_t ch = 0; ch < NC; ++ch) {
                         cb_wait_front(cb_xy, 2);
                         for (uint32_t b = 0; b < nb; ++b) {
-                            coords(b, false);
+                            coords(b, false, ch == 0 && b == 0);
                             if (b + 1 == nb) cb_pop_front(cb_xy, 2);
                             lerps(T ? cb_b : cb_out);
                             if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, false, b == 0 && NG);
