@@ -593,6 +593,13 @@ def main():
             pr, own, nsh, nrow = req.get("prior"), req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
             buf, sizes, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out) = _d2_views(req, shm, np)
             if req.get("model_sent"):
+                if spl is not None and nvox * 64 > 6 * (1 << 30):
+                    if hasattr(spl, "close"):
+                        spl.close()
+                    spl = None
+                    if hasattr(res, "evict_all"):
+                        res.evict_all()
+                    ttnn.synchronize_device(dev)
                 try:
                     res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
                 except RuntimeError as exc:
