@@ -141,6 +141,50 @@ inline uint64_t flt(const uint32_t* acc) {
     return sign | ((uint64_t)e << 52) | (m & (((uint64_t)1 << 52) - 1));
 }
 
+// Same 96-bit sum (units of 2^-55) as the bits of the nearest IEEE-754 float32, ties to even.
+// Exponent range for 0 <= p <= 95 is e = p + 72 in [72, 167], always normal in float32.
+inline uint32_t flt32(const uint32_t* acc) {
+    uint32_t w0 = acc[0], w1 = acc[1], w2 = acc[2];
+    const uint32_t sign = (w2 >> 31) << 31;
+    if (sign) {
+        w0 = ~w0 + 1; w1 = ~w1 + (w0 == 0); w2 = ~w2 + (w0 == 0 && w1 == 0);
+    }
+    if (!(w0 | w1 | w2)) return 0;
+    const int32_t p = w2 ? 95 - __builtin_clz(w2) : w1 ? 63 - __builtin_clz(w1) : 31 - __builtin_clz(w0);
+    const uint64_t lo = ((uint64_t)w1 << 32) | w0;
+    uint32_t m;
+    int32_t e = p + 72;
+    if (p <= 23) {
+        m = (uint32_t)(lo << (23 - p));
+    } else {
+        const uint32_t sh = (uint32_t)(p - 23);
+        if (sh < 64) {
+            m = (uint32_t)(lo >> sh);
+            if (sh > 40) m |= (uint32_t)((uint64_t)w2 << (64 - sh));
+            const uint64_t rem = lo & (((uint64_t)1 << sh) - 1);
+            const uint64_t half = (uint64_t)1 << (sh - 1);
+            if (rem > half || (rem == half && (m & 1u))) ++m;
+        } else {
+            const uint32_t sh2 = sh - 64;
+            m = w2 >> sh2;
+            bool gt, eq;
+            if (sh2 == 0) {
+                const uint64_t half = (uint64_t)1 << 63;
+                gt = lo > half;
+                eq = lo == half;
+            } else {
+                const uint32_t rem_hi = w2 & ((1u << sh2) - 1u);
+                const uint32_t half_hi = 1u << (sh2 - 1u);
+                gt = (rem_hi > half_hi) || (rem_hi == half_hi && lo != 0);
+                eq = (rem_hi == half_hi && lo == 0);
+            }
+            if (gt || (eq && (m & 1u))) ++m;
+        }
+        if (m >> 24) { m >>= 1; ++e; }
+    }
+    return sign | ((uint32_t)e << 23) | (m & 0x7fffffu);
+}
+
 // xm[|y|] = floor(sqrt(r^2 - y^2)): the last pixel of image row y inside the circle of radius r
 inline void circle(int32_t r, int32_t* xm) {
     int32_t x = r;
@@ -257,7 +301,7 @@ void kernel_main() {
     // Q: this processor's first buffer. Both dataflow processors of a tile run this kernel, each on its own cube
     // (Q = 0 and 5) and its own share of the deal; the normals and the deal are one copy that both of them load.
     constexpr uint32_t Q = get_compile_time_arg_val(base + 6);
-    constexpr uint32_t CB = S * S * S * 36, FB = S * S * S * 24, PB = MODE == 3 ? FB : MODE == 2 ? (R + 1) * 8 : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
+    constexpr uint32_t CB = S * S * S * 36, FB = MODE == 4 ? S * S * S * 12 : S * S * S * 24, PB = (MODE == 3 || MODE == 4) ? FB : MODE == 2 ? (R + 1) * 8 : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
     cb_reserve_back(cb_c, 1); cb_reserve_back(cb_p, 1);
@@ -273,10 +317,10 @@ void kernel_main() {
         for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_write(lc + o, sc.get_noc_addr(c, o), CB - o < CHUNK ? CB - o : CHUNK);
         noc_async_write_barrier();
     };
-    if (MODE == 3) {
-        // The volume back to the host: this core's cubes of the deal, every sum as float64 bits (flt), cube page c
-        // of the second tensor. Halo voxels go as they are; the host adds them to their neighbours. The cube is
-        // left zero: the next iteration starts from an empty volume without an upload.
+    if (MODE == 3 || MODE == 4) {
+        // The volume back to the host: this core's cubes of the deal, every sum as float64 bits (MODE 3) or
+        // float32 bits (MODE 4), cube page c of the second tensor. Halo voxels go as they are; the host adds
+        // them to their neighbours. The cube is left zero: the next iteration starts from an empty volume.
         const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(4), OB);
         const uint32_t first = get_arg_val<uint32_t>(0), n = get_arg_val<uint32_t>(1);
         cb_reserve_back(cb_o, 1);
@@ -287,9 +331,15 @@ void kernel_main() {
         for (uint32_t i = 0; i < n; ++i, deal += 4) {
             const uint32_t c = (uint32_t)deal[0];
             load(c);
-            for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to 2 j..
-                const uint64_t f = splat_cube::flt(v + 3 * j);
-                v[2 * j] = (uint32_t)f; v[2 * j + 1] = (uint32_t)(f >> 32);
+            if constexpr (MODE == 4) {
+                for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to j
+                    v[j] = splat_cube::flt32(v + 3 * j);
+                }
+            } else {
+                for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to 2 j..
+                    const uint64_t f = splat_cube::flt(v + 3 * j);
+                    v[2 * j] = (uint32_t)f; v[2 * j + 1] = (uint32_t)(f >> 32);
+                }
             }
             for (uint32_t o = 0; o < FB; o += CHUNK) noc_async_write(lc + o, sp.get_noc_addr(c, o), FB - o < CHUNK ? FB - o : CHUNK);
             noc_async_write_barrier();

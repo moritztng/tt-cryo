@@ -1184,7 +1184,9 @@ def _support(x, y, corr):
         keep, keep_idx, inv_idx = ent
         if inv_idx.size == 0:
             return None
-        if not np.asarray(corr).reshape(-1, x.size)[:, inv_idx].any():
+        from tt_cryo.refine import fast_ops
+        c2 = np.asarray(corr, np.float32).reshape(-1, x.size)
+        if not fast_ops.any_nonzero_cols_fast(c2, inv_idx):
             return keep_idx
     nz = np.asarray(corr).reshape(-1, x.size).any(axis=0)
     with _lock:
@@ -1193,10 +1195,10 @@ def _support(x, y, corr):
         if keep is None or nz[~keep].any():
             keep = nz if keep is None else keep | nz
             if keep.all() or not keep.any():
-                keep_idx, inv_idx = None, np.empty(0, np.int64)
+                keep_idx, inv_idx = None, np.empty(0, np.int32)
             else:
-                keep_idx = np.flatnonzero(keep)
-                inv_idx = np.flatnonzero(~keep)
+                keep_idx = np.flatnonzero(keep).astype(np.int32)
+                inv_idx = np.flatnonzero(~keep).astype(np.int32)
             _support_of[key] = (keep, keep_idx, inv_idx)
         else:
             keep_idx = ent[1]
@@ -1204,6 +1206,7 @@ def _support(x, y, corr):
 
 
 _eul_seen = [None, None]
+_xy_keep_cache = {}
 
 
 def _eul_hex(eul):
@@ -1236,8 +1239,15 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
     img_r = f32(img_r).reshape(-1, x.size)
     img_i = f32(img_i).reshape(-1, x.size)
     corr_2d = f32(corr).reshape(-1, x.size)
-    if keep is not None:
-        x, y = x[keep], y[keep]
+    xyk = (id(x), id(y), None if keep is None else id(keep))
+    xy_ent = _xy_keep_cache.get(xyk)
+    if xy_ent is None:
+        xk, yk = (x, y) if keep is None else (x[keep], y[keep])
+        xy_hex = hashlib.sha256(xk.tobytes() + yk.tobytes()).hexdigest()[:16]
+        if len(_xy_keep_cache) >= 64:
+            _xy_keep_cache.clear()
+        xy_ent = _xy_keep_cache[xyk] = (xk, yk, xy_hex)
+    x, y, xy_hex = xy_ent
     rows = shells is not None
     if rows:
         skey = (id(shells[0]), None if keep is None else id(keep))
@@ -1245,12 +1255,12 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
         if sent is None:
             ires = shells[0] if keep is None else shells[0][keep]
             neg_local = np.flatnonzero(ires < 0)
-            neg_orig = neg_local if keep is None else keep[neg_local]
+            neg_orig = (neg_local if keep is None else keep[neg_local]).astype(np.int32)
             sent = _shells_cache[skey] = (f32(ires), neg_orig)
         ires_f32, neg_orig = sent
-        shells = None if (neg_orig.size > 0 and corr_2d[:, neg_orig].any()) else (ires_f32, shells[1])
-    ref_key = ("%s.%s.%d.%s.%d" % (model[0], _eul_hex(eul), x.size,
-                                   hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16], geom[5]) if shared else None)
+        from tt_cryo.refine import fast_ops
+        shells = None if (neg_orig.size > 0 and fast_ops.any_nonzero_cols_fast(corr_2d, neg_orig)) else (ires_f32, shells[1])
+    ref_key = ("%s.%s.%d.%s.%d" % (model[0], _eul_hex(eul), x.size, xy_hex, geom[5]) if shared else None)
     prior_arg = None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP)
     tail = (f32(tx), f32(ty), f32(pn), ref_key, prior_arg, own) + ((shells,) if shells is not None else ())
     wrap = (lambda got: (got, None)) if rows and shells is None else (lambda got: got)

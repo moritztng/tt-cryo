@@ -2026,6 +2026,16 @@ int splat_planes_c(const float *eul, int O, double pf,
     return p;
 }
 
+int any_nonzero_cols_f32_c(const float *a, int N, int P, const int32_t *cols, int n_cols) {
+    for (int i = 0; i < N; i++) {
+        const float *row = a + (size_t)i * (size_t)P;
+        for (int j = 0; j < n_cols; j++) {
+            if (row[cols[j]] != 0.0f) return 1;
+        }
+    }
+    return 0;
+}
+
 """
 
 _LIB = None
@@ -2234,6 +2244,10 @@ def _load_lib():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
         ]
         lib.splat_planes_c.restype = ctypes.c_int
+        lib.any_nonzero_cols_f32_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ]
+        lib.any_nonzero_cols_f32_c.restype = ctypes.c_int
         _LIB = lib
     except Exception:
         _LIB = None
@@ -2871,4 +2885,15 @@ def splat_planes_fast(eul, pf, wimg, cnt, row_stride: int, timg, tw, hdr_out, nr
     if p == -2:
         raise AssertionError("splat planes exceed capacity")
     return int(p)
+
+
+def any_nonzero_cols_fast(arr, cols_i32) -> bool:
+    """Return True if any element in arr[:, cols_i32] is non-zero, without allocating a fancy-indexed copy."""
+    if cols_i32.size == 0:
+        return False
+    lib = _load_lib()
+    if lib is not None and arr.dtype == np.float32 and arr.flags["C_CONTIGUOUS"]:
+        c = cols_i32 if (cols_i32.dtype == np.int32 and cols_i32.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(cols_i32, dtype=np.int32)
+        return bool(lib.any_nonzero_cols_f32_c(arr.ctypes.data, int(arr.shape[0]), int(arr.shape[1]), c.ctypes.data, int(c.size)))
+    return bool(arr[:, cols_i32].any())
 

@@ -145,13 +145,15 @@ def serve(vol, req, mem, make):
             hdr[:] = (0, 0)
         else:
             hdr[:] = (vol.C, len(vol.org))
-            cubes_f64 = vol.read_cubes()
             if req.get("f32"):
                 out = np.ndarray((len(vol.org), vol.S**3 * 3), np.float32, mem, 16)
-                np.copyto(out, cubes_f64, casting="unsafe")
+                if hasattr(vol, "read_cubes_f32"):
+                    out[:] = vol.read_cubes_f32()
+                else:
+                    np.copyto(out, vol.read_cubes(), casting="unsafe")
             else:
                 out = np.ndarray((len(vol.org), vol.S**3 * 3), np.float64, mem, 16)
-                out[:] = cubes_f64
+                out[:] = vol.read_cubes()
     else:
         Z, Y, X, iz, iy = req["dims"]
         out = np.ndarray((Z, Y, X, 3), np.float64, mem)
@@ -386,6 +388,21 @@ class Chip:
             if not arr.flags.c_contiguous:
                 arr = np.ascontiguousarray(arr)
             return arr.view(np.float64).reshape(len(self.org), -1)
+        finally:
+            self.ttnn.deallocate(out)
+
+    def read_cubes_f32(self):
+        """Compact cube sums float32 [n_cubes, S^3 * 3]; halves D2H vs float64; resident sums zero afterwards."""
+        out = self.ttnn.allocate_tensor_on_device(
+            self.ttnn.Shape([len(self.org), self.S**3 * 3]),
+            self.ttnn.int32, self.ttnn.ROW_MAJOR_LAYOUT, self.dev, self.ttnn.DRAM_MEMORY_CONFIG,
+        )
+        try:
+            self._run(4, 0, out)
+            arr = self.ttnn.to_torch(out).numpy()
+            if not arr.flags.c_contiguous:
+                arr = np.ascontiguousarray(arr)
+            return arr.view(np.float32).reshape(len(self.org), -1)
         finally:
             self.ttnn.deallocate(out)
 
