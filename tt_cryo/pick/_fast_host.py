@@ -508,6 +508,44 @@ void fp32_to_bf16_c(const float *src, int64_t n, uint16_t *dst) {
     }
 }
 
+void fp32_to_bf16_slice_c(const float *__restrict__ src, int h, int w, int x0, int ws, uint16_t *__restrict__ dst) {
+    const int nt = pick_num_threads(4);
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(nt) schedule(static) if((int64_t)h * ws >= 65536)
+#endif
+    for (int y = 0; y < h; ++y) {
+        const float *srow = src + (int64_t)y * w + x0;
+        uint16_t *drow = dst + (int64_t)y * ws;
+        for (int x = 0; x < ws; ++x) {
+            drow[x] = f32_to_bf16_rne(srow[x]);
+        }
+    }
+}
+
+void bf16_stitch_h_to_f32_c(
+    const uint16_t *__restrict__ s0,
+    const uint16_t *__restrict__ s1,
+    int exp_h,
+    int yw,
+    int w0,
+    int w1,
+    float *__restrict__ out
+) {
+    const int exp_w = w0 + w1;
+    uint32_t *out32 = (uint32_t *)out;
+    for (int y = 0; y < exp_h; ++y) {
+        const uint16_t *r0 = s0 + (int64_t)y * yw;
+        const uint16_t *r1 = s1 + (int64_t)y * yw;
+        uint32_t *d = out32 + (int64_t)y * exp_w;
+        for (int x = 0; x < w0; ++x) {
+            d[x] = ((uint32_t)r0[x]) << 16;
+        }
+        for (int x = 0; x < w1; ++x) {
+            d[w0 + x] = ((uint32_t)r1[x]) << 16;
+        }
+    }
+}
+
 void batch_quantize_u8_lut_c(const float *__restrict__ src, int b, int n_per_img, uint8_t *__restrict__ out_u8) {
     // Quantize (B, 64, 64) float32 -> (B, 16, 32, 8) uint8 in 4x2 space-to-depth order,
     // with 256-entry bf16 LUT replicated into 8 pages (rows B .. B+7) to avoid DRAM bank hotspot.
@@ -749,6 +787,14 @@ def _load_lib() -> Any:
         lib.topaz_prep_zero_padded_s2d_bf16_c.restype = None
         lib.fp32_to_bf16_c.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
         lib.fp32_to_bf16_c.restype = None
+        lib.fp32_to_bf16_slice_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.fp32_to_bf16_slice_c.restype = None
+        lib.bf16_stitch_h_to_f32_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.bf16_stitch_h_to_f32_c.restype = None
         lib.batch_quantize_u8_lut_c.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         lib.batch_quantize_u8_lut_c.restype = None
         _LIB = lib
@@ -978,6 +1024,27 @@ def fp32_to_bf16_fast(src: np.ndarray, out_u16: np.ndarray) -> bool:
     if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"]:
         return False
     lib.fp32_to_bf16_c(src.ctypes.data, ctypes.c_int64(src.size), out_u16.ctypes.data)
+    return True
+
+
+def fp32_to_bf16_slice_fast(src: np.ndarray, x0: int, ws: int, out_u16: np.ndarray) -> bool:
+    lib = _load_lib()
+    if lib is None or src.dtype != np.float32 or not src.flags["C_CONTIGUOUS"] or src.ndim != 2:
+        return False
+    h, w = int(src.shape[0]), int(src.shape[1])
+    if x0 < 0 or ws <= 0 or x0 + ws > w or out_u16.size < h * ws:
+        return False
+    lib.fp32_to_bf16_slice_c(src.ctypes.data, h, w, x0, ws, out_u16.ctypes.data)
+    return True
+
+
+def bf16_stitch_h_to_f32_fast(
+    s0_u16: np.ndarray, s1_u16: np.ndarray, exp_h: int, yw: int, w0: int, w1: int, out_f32: np.ndarray
+) -> bool:
+    lib = _load_lib()
+    if lib is None or not s0_u16.flags["C_CONTIGUOUS"] or not s1_u16.flags["C_CONTIGUOUS"]:
+        return False
+    lib.bf16_stitch_h_to_f32_c(s0_u16.ctypes.data, s1_u16.ctypes.data, exp_h, yw, w0, w1, out_f32.ctypes.data)
     return True
 
 
