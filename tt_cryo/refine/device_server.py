@@ -280,7 +280,12 @@ def _d2_views(req, shm, np):
     row_words = nrow if rows_f32 else (1 + 2 * nrow)
     sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [(int(req["own_out"]) if own else R * O) + (row_words if nsh else 0)]
     buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
-    return buf, sizes, np.split(buf, np.cumsum(sizes)[:-1])
+    parts = []
+    pos = 0
+    for sz in sizes:
+        parts.append(buf[pos:pos + sz])
+        pos += sz
+    return buf, sizes, parts
 
 
 def _d2_multi2d_views(req, shm, np):
@@ -289,7 +294,12 @@ def _d2_multi2d_views(req, shm, np):
     nvox = req["geom"][5]
     sizes = [2 * K * nvox if req.get("models_sent") else 0, 9 * O, P, P, N * P, N * P, N * P, R, R, R, R * O]
     buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
-    return buf, sizes, np.split(buf, np.cumsum(sizes)[:-1])
+    parts = []
+    pos = 0
+    for sz in sizes:
+        parts.append(buf[pos:pos + sz])
+        pos += sz
+    return buf, sizes, parts
 
 
 def _pix_key(P, x, y, cache, np):
@@ -324,11 +334,12 @@ def _ahead(res, ahead, segs, np, pix_cache, ires_cache=None, peek_fn=None):
         line = STDIN.peek()
     if line is None or segs is None or line == ahead[0]:
         return
-    ahead[:] = line, None
+    ahead[:] = line, None, None
     try:
         r = json.loads(line)
     except ValueError:
         return
+    ahead[2] = r
     if (r.get("op") != "d2" or not (r.get("own") or r.get("prior")) or r.get("model_sent") or not r.get("staged")
             or r["model"][0] != res.model_key):
         return
@@ -410,7 +421,7 @@ def main():
     else:
         dev = open_device_2cq(device_id=0)
     guest_mode = os.environ.get("TT_RELION_GUEST", "0") not in ("", "0")
-    ahead = [None, None]                # TT_RELION_OVERLAP: the request line whose host operands are made, and they
+    ahead = [None, None, None]          # TT_RELION_OVERLAP: [line, pre, parsed_req] for the next request
     pix_cache = {}                      # P -> (pkey, x_copy, y_copy) to avoid per-batch tobytes() copies
     ires_cache = {}                     # P -> (ires_f32_copy, ires_i64) to avoid per-batch int64 conversions
     res = None                          # the resident diff2 state of this chip
@@ -446,7 +457,7 @@ def main():
             from tt_cryo.refine import resident
             if resident.OVERLAP:
                 res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, ires_cache, peek_fn=listen_peek)
-        req = json.loads(line)
+        req = ahead[2] if (ahead[0] == line and ahead[2] is not None) else json.loads(line)
         t0 = time.time()
         if cpu0 is None:
             cpu0 = time.process_time()
@@ -635,7 +646,7 @@ def main():
             t1 = time.time()
             ncand, ovf_name = None, None
             pre = ahead[1] if ahead[0] == line else None
-            ahead[:] = None, None
+            ahead[:] = None, None, None
             if pr:
                 cap = int(pr[1])
                 if own:

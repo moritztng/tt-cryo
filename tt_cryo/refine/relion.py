@@ -532,17 +532,29 @@ class _Server:
                 raise RuntimeError("device server died, rc=%s" % self.p.poll())
             t2 = time.time()
             if own is not None and prior is None:
-                cut = np.cumsum(nt * own_arr)[:-1]
-                out = [b.reshape(t_, -1) for b, t_ in zip(np.split(buf[o:o + nout].copy(), cut), nt)]
+                own_list = own if isinstance(own, list) else [int(v) for v in own]
+                nt_list = nt.tolist()
+                flat = buf[o:o + nout].copy()
+                out = []
+                pos = 0
+                for t_, n_ in zip(nt_list, own_list):
+                    sz = t_ * n_
+                    out.append(flat[pos:pos + sz].reshape(t_, n_))
+                    pos += sz
                 if nrow:
-                    cut = np.cumsum((nt + 1) * own_arr * shells[1])[:-1]
                     if rows_f32:
                         rbuf = buf[o + nout:o + nout + nrow].copy()
                     else:
                         at = (o + nout + 1) & ~1
                         rbuf = buf[at:at + 2 * nrow].view(np.float64).copy()
-                    out = (out, [b.reshape(n_, t_ + 1, -1) for b, n_, t_ in
-                                 zip(np.split(rbuf, cut), own, nt)])
+                    sh_s = shells[1]
+                    rows_out = []
+                    pos = 0
+                    for t_, n_ in zip(nt_list, own_list):
+                        sz = n_ * (t_ + 1) * sh_s
+                        rows_out.append(rbuf[pos:pos + sz].reshape(n_, t_ + 1, sh_s))
+                        pos += sz
+                    out = (out, rows_out)
             elif prior is None:
                 out = buf[o:o + R * O].reshape(R, O).copy()
             elif int(ans[1]) < 0:
