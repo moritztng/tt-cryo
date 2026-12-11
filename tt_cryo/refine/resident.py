@@ -1848,8 +1848,11 @@ class Resident:
                 if prior is None:
                     scaled_on_dev = (not hifi4 and self.dev is not None)
                     if self.multi_cq and len(refs) > 1:
-                        pending_d2h.append((self._d2h_enqueue(D), oo, r["O"], scaled_on_dev))
-                        D = None  # freed in _d2h_finish
+                        pending_d2h.append((
+                            self._d2h_enqueue(D), oo, r["O"], scaled_on_dev, time.time(),
+                            ("fine_prod", rows, nb, self.Kp, -(-r["O"] // OBLK), bool(hifi4)),
+                        ))
+                        D = None  # freed in _d2h_finish_sleep
                     else:
                         if pipe and self.dev is not None:
                             self._sleep_sync(t0, ("fine_prod", rows, nb, self.Kp, -(-r["O"] // OBLK), bool(hifi4)))
@@ -1884,10 +1887,8 @@ class Resident:
                     if t is not None:
                         ttnn.deallocate(t)
             if pending_d2h:
-                if pipe and self.dev is not None:
-                    self._sleep_sync(t0, ("fine_prod_mq", rows, nb, self.Kp, bool(hifi4)), len(pending_d2h))
-                for item, oo_i, O_i, scaled_on_dev in pending_d2h:
-                    d_arr = self._d2h_finish(item)
+                for item, oo_i, O_i, scaled_on_dev, t_enq, pkey in pending_d2h:
+                    d_arr = self._d2h_finish_sleep(item, t_enq, pkey)
                     if scaled_on_dev:
                         out[:, oo_i:oo_i + O_i] = d_arr[:, :O_i]
                     else:
@@ -2346,11 +2347,20 @@ class Resident:
                                      half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
                                      shell_f32=SHELL_F32)
                     proj_key = ("own_direct", T, NG, self.NC, shells is not None, use_blk16, getattr(proj_rot_blk16 if use_blk16 else proj_rot, "last_variant", None))
+                    ncores = getattr(self, "_ncores", 0)
+                    if not ncores:
+                        if self.dev is not None and hasattr(self.dev, "compute_with_storage_grid_size"):
+                            g = self.dev.compute_with_storage_grid_size()
+                            ncores = max(1, int(g.x) * int(g.y))
+                        else:
+                            ncores = 110
+                        self._ncores = ncores
+                    per_core = max(1, -(-n_oi // ncores))
                     if pending is not None:
                         (d2h_p, ids_p, n_oi_p, s0_p, NG_p, T_p, uff_p, ufast_p,
-                         t_rot_p, t_img_p, t_proj_p, pkey_p) = pending
+                         t_rot_p, t_img_p, t_proj_p, pkey_p, per_core_p) = pending
                         pending = None
-                        arr_p = self._d2h_finish_sleep(d2h_p, t_proj_p, ("proj_s",) + pkey_p, n_oi_p)
+                        arr_p = self._d2h_finish_sleep(d2h_p, t_proj_p, ("proj_s",) + pkey_p, per_core_p)
                         t_after_p = time.time()
                         c["proj_s"] += t_after_p - t_proj_p
                         for t in (t_rot_p, *t_img_p):
@@ -2363,10 +2373,10 @@ class Resident:
                     if has_more and self.multi_cq and PIPE_FINE and not SUB and self.dev is not None:
                         d2h_item = self._d2h_enqueue(D)
                         pending = (d2h_item, ids, n_oi, s0, NG, T, use_fused_fold, use_fast_fold,
-                                   t_rot, t_img, t_proj_cur, proj_key)
+                                   t_rot, t_img, t_proj_cur, proj_key, per_core)
                         t0 = time.time()
                     else:
-                        t0 = self._mark("proj_s", t_proj_cur, proj_key, n_oi)
+                        t0 = self._mark("proj_s", t_proj_cur, proj_key, per_core)
                         arr = ttnn.to_torch(D).numpy()
                         _unpack_pass(arr, ids, n_oi, s0, NG, T, use_fused_fold, use_fast_fold)
                         for t in (D, t_rot, *t_img):
@@ -2376,7 +2386,7 @@ class Resident:
                 s0 += NG * T_MAX
         finally:
             if pending is not None:
-                d2h_p, _, _, _, _, _, _, _, t_rot_p, t_img_p, _, _ = pending
+                d2h_p, _, _, _, _, _, _, _, t_rot_p, t_img_p, _, _, _ = pending
                 _, ev1_p, dev_t_p = d2h_p
                 if ev1_p is not None:
                     ttnn.event_synchronize(ev1_p)

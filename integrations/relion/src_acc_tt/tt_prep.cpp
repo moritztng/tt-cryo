@@ -1575,4 +1575,133 @@ void trans3_deinterleave(const double *dm_reim, const double *dn_reim,
 	}
 }
 
+namespace
+{
+struct alignas(64) PowerSlotHdr
+{
+	std::atomic<uint64_t> seq;
+	int32_t dx;
+	int32_t dy;
+	int32_t n;
+	uint32_t rad_bits;
+	uint32_t edge_bits;
+	uint32_t pad[9];
+};
+
+struct PowerChunk
+{
+	int n = 0;
+	int ix = 0;
+	size_t stride = 0;
+	std::vector<char> buf;
+
+	explicit PowerChunk(int box_n)
+	{
+		n = box_n;
+		ix = box_n / 2 + 1;
+		stride = (sizeof(PowerSlotHdr) + (size_t)ix * sizeof(double) + 63UL) & ~63UL;
+		buf.assign(1024UL * stride, 0);
+	}
+
+	char *slot(size_t idx) { return buf.data() + idx * stride; }
+};
+
+constexpr size_t POWER_CHUNK_SHIFT = 10;
+constexpr size_t POWER_CHUNK_MASK = (1UL << POWER_CHUNK_SHIFT) - 1UL;
+constexpr size_t POWER_MAX_CHUNKS = 2048; // up to 2,097,152 particles
+
+std::atomic<PowerChunk *> g_power_chunks[POWER_MAX_CHUNKS];
+std::mutex g_power_chunk_mu;
+
+bool power_cache_enabled()
+{
+	static const bool on = [] {
+		const char *e = getenv("TT_RELION_POWER_CACHE");
+		return !(e && e[0] == '0' && e[1] == '\0');
+	}();
+	return on;
+}
+
+inline uint32_t f32_bits(float v)
+{
+	uint32_t u = 0;
+	std::memcpy(&u, &v, sizeof(u));
+	return u;
+}
+
+PowerChunk *get_power_chunk(size_t ci, int n, bool create)
+{
+	if (ci >= POWER_MAX_CHUNKS || n <= 0) return nullptr;
+	PowerChunk *c = g_power_chunks[ci].load(std::memory_order_acquire);
+	if (c || !create) return c;
+	std::lock_guard<std::mutex> lk(g_power_chunk_mu);
+	c = g_power_chunks[ci].load(std::memory_order_relaxed);
+	if (!c)
+	{
+		c = new PowerChunk(n);
+		g_power_chunks[ci].store(c, std::memory_order_release);
+	}
+	return c;
+}
+}
+
+bool power_cache_lookup(long part_id, int dx, int dy, const Tables &t,
+                        float normcorr_val, int first, double *spectrum_out, double &high_out)
+{
+	if (!power_cache_enabled() || part_id < 0 || !spectrum_out) return false;
+	const size_t ci = (size_t)part_id >> POWER_CHUNK_SHIFT;
+	const size_t si = (size_t)part_id & POWER_CHUNK_MASK;
+	PowerChunk *c = get_power_chunk(ci, t.n, false);
+	if (!c || c->n != t.n) return false;
+	char *sp = c->slot(si);
+	auto *hdr = reinterpret_cast<PowerSlotHdr *>(sp);
+	const uint64_t s1 = hdr->seq.load(std::memory_order_acquire);
+	if (s1 == 0UL || (s1 & 1UL)) return false;
+	const uint32_t rb = f32_bits(t.radius), eb = f32_bits(t.edge);
+	if (hdr->dx != dx || hdr->dy != dy || hdr->n != t.n || hdr->rad_bits != rb || hdr->edge_bits != eb)
+		return false;
+	const int ix = c->ix;
+	const double *src = reinterpret_cast<const double *>(sp + sizeof(PowerSlotHdr));
+	const double nc = (double)normcorr_val;
+	const double nc2 = nc * nc;
+	double high = 0.0;
+	for (int s = 0; s < ix; s++)
+	{
+		const double ps = src[s] * nc2;
+		spectrum_out[s] = ps;
+		if (s >= first) high += ps;
+	}
+	std::atomic_thread_fence(std::memory_order_acquire);
+	const uint64_t s2 = hdr->seq.load(std::memory_order_relaxed);
+	if (s1 != s2) return false;
+	high_out = high;
+	return true;
+}
+
+void power_cache_store(long part_id, int dx, int dy, const Tables &t,
+                       float normcorr_val, const double *spectrum_in)
+{
+	if (!power_cache_enabled() || part_id < 0 || !spectrum_in || normcorr_val == 0.0f) return;
+	const size_t ci = (size_t)part_id >> POWER_CHUNK_SHIFT;
+	const size_t si = (size_t)part_id & POWER_CHUNK_MASK;
+	PowerChunk *c = get_power_chunk(ci, t.n, true);
+	if (!c || c->n != t.n) return;
+	char *sp = c->slot(si);
+	auto *hdr = reinterpret_cast<PowerSlotHdr *>(sp);
+	uint64_t s = hdr->seq.load(std::memory_order_relaxed);
+	if (s & 1UL) return;
+	if (!hdr->seq.compare_exchange_strong(s, s + 1UL, std::memory_order_acquire)) return;
+	hdr->dx = dx;
+	hdr->dy = dy;
+	hdr->n = t.n;
+	hdr->rad_bits = f32_bits(t.radius);
+	hdr->edge_bits = f32_bits(t.edge);
+	const int ix = c->ix;
+	double *dst = reinterpret_cast<double *>(sp + sizeof(PowerSlotHdr));
+	const double nc = (double)normcorr_val;
+	const double inv_nc2 = 1.0 / (nc * nc);
+	for (int i = 0; i < ix; i++) dst[i] = spectrum_in[i] * inv_nc2;
+	hdr->seq.store(s + 2UL, std::memory_order_release);
+}
+
 }
