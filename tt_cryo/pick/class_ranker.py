@@ -262,6 +262,7 @@ _CR_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
 _DRAM_BF16_TO_SHARDED_KDIR = _CR_KERNELS_DIR / "dram_bf16_to_sharded"
 _K_DEQUANT_S2D_4X2 = str(_CR_KERNELS_DIR / "dequant_s2d_4x2" / "reader.cpp")
 _K_SK16_TILIZE_SHARDED = str(_CR_KERNELS_DIR / "sk16_tilize_sharded" / "reader.cpp")
+_SUM_DIM0_KDIR = _CR_KERNELS_DIR / "sum_dim0"
 _CR_PREP_U8_BUFS: dict[tuple[int, int], tuple[np.ndarray, torch.Tensor]] = {}
 
 
@@ -463,6 +464,75 @@ def _sk16_tilize_sharded_op(x_sh: Any, b_pad: int) -> Any:
     )
     ttnn.generic_op([x_sh, x_t], ttnn.ProgramDescriptor(kernels=[kr, kw], semaphores=[], cbs=cbs))
     return x_t
+
+
+
+def _sum_dim0_l1_to_dram_op(partial: Any) -> Any:
+    """Sum `(S, M, N)` L1 interleaved bf16 TILE tensor along dim 0 directly to DRAM TILE `(M, N)`."""
+    import ttnn
+
+    dev = partial.device()
+    s_dim, m_dim, n_dim = int(partial.shape[0]), int(partial.shape[1]), int(partial.shape[2])
+    mt = (m_dim + 31) // 32
+    nt = (n_dim + 31) // 32
+    n_out = mt * nt
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([m_dim, n_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    )
+    grid = dev.compute_with_storage_grid_size()
+    gx = int(grid.x)
+    cores = []
+    r_rt = []
+    w_rt = []
+    for cid in range(n_out):
+        c = ttnn.CoreCoord(cid % gx, cid // gx)
+        cores.append(ttnn.CoreRange(c, c))
+        r_rt.append((c, [cid]))
+        w_rt.append((c, [cid]))
+    crs = ttnn.CoreRangeSet(cores)
+    cb_in = ttnn.CBDescriptor(
+        total_size=s_dim * 2048,
+        core_ranges=crs,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=2048)],
+    )
+    cb_out = ttnn.CBDescriptor(
+        total_size=2048,
+        core_ranges=crs,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=16, data_format=ttnn.bfloat16, page_size=2048)],
+    )
+    r_cta = list(ttnn.TensorAccessorArgs(partial).get_compile_time_args()) + [s_dim, n_out]
+    w_cta = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    rk = ttnn.KernelDescriptor(
+        kernel_source=str(_SUM_DIM0_KDIR / "reader.cpp"),
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=crs,
+        compile_time_args=r_cta,
+        common_runtime_args=[partial.buffer_address()],
+        runtime_args=r_rt,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    ck = ttnn.KernelDescriptor(
+        kernel_source=str(_SUM_DIM0_KDIR / "compute.cpp"),
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=crs,
+        compile_time_args=[s_dim],
+        config=ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            fp32_dest_acc_en=True,
+        ),
+    )
+    wk = ttnn.KernelDescriptor(
+        kernel_source=str(_SUM_DIM0_KDIR / "writer.cpp"),
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=crs,
+        compile_time_args=w_cta,
+        common_runtime_args=[out.buffer_address()],
+        runtime_args=w_rt,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[rk, ck, wk], semaphores=[], cbs=[cb_in, cb_out])
+    ttnn.generic_op([partial, out], prog)
+    return out
 
 
 class TTNNClassRanker:
@@ -736,7 +806,10 @@ class TTNNClassRanker:
             compute_kernel_config=self.compute_config,
         )
         ttnn.deallocate(x_t)
-        out = ttnn.sum(partial, dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if sk >= 2 and (sk & 1) == 0 and partial.dtype == ttnn.bfloat16 and partial.layout == ttnn.TILE_LAYOUT:
+            out = _sum_dim0_l1_to_dram_op(partial)
+        else:
+            out = ttnn.sum(partial, dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(partial)
         return out
 
