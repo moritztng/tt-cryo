@@ -1662,6 +1662,28 @@ bool splatVolume(double *out, int Z, int Y, int X, int initZ, int initY)
 	return ok;
 }
 
+bool splatVolume(float *out, int Z, int Y, int X, int initZ, int initY)
+{
+	static std::atomic<PyObject*> fn{nullptr};
+	if (!ensureReady())
+		return false;
+	PyGILState_STATE gil = PyGILState_Ensure();
+	PyObject *f = relionFn(fn, "splat_volume"), *res = nullptr;
+	if (f != nullptr)
+	{
+		PyObject *o = PyMemoryView_FromMemory((char*)out, (Py_ssize_t)Z * Y * X * 3 * (Py_ssize_t)sizeof(float), PyBUF_WRITE);
+		if (o != nullptr)
+			res = PyObject_CallFunction(f, "Oiiiii", o, Z, Y, X, initZ, initY);
+		Py_XDECREF(o);
+		if (res == nullptr)
+			PyErr_Print();
+	}
+	const bool ok = res != nullptr;
+	Py_XDECREF(res);
+	PyGILState_Release(gil);
+	return ok;
+}
+
 static void shutdownPrewarm()
 	{
 		if (g_shutdown_done.exchange(true, std::memory_order_acq_rel))

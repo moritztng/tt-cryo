@@ -986,7 +986,8 @@ def splat_batch(eul, wimg, cnt, timg, tw, rows, O, K, n, r, pf):
 def splat_volume(out_mv, Z, Y, X, init_z, init_y):
     """Adds the volumes of this rank's chips to out, float64 [Z, Y, X, 3] (voxel (x, y, z) at [z - init_z, y - init_y,
     x]; real, imag, weight). The chips start again from zero."""
-    out = np.frombuffer(out_mv, np.float64, Z * Y * X * 3).reshape(Z, Y, X, 3)
+    dt = np.float32 if out_mv.nbytes == Z * Y * X * 3 * 4 else np.float64
+    out = np.frombuffer(out_mv, dt, Z * Y * X * 3).reshape(Z, Y, X, 3)
     active = [s for s in _srv if getattr(s, "splats", False)]
     if not active:
         return
