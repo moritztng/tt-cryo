@@ -1044,3 +1044,169 @@ def test_direct_pages_tG_cache_reuse(monkeypatch):
     assert len(cache) == 1
     assert out3[1] in freed
 
+
+def test_window_cut_idx_fast_bit_exact():
+    """window_cut_idx_fast matches np.divmod + row_of + window_cut_fast bit-for-bit across chunks."""
+    from tt_cryo.refine.fast_ops import window_cut_fast, window_cut_idx_fast
+
+    rng = np.random.default_rng(42)
+    N = 17
+    rows = 128
+    dr = np.sort(rng.choice(rows, size=73, replace=False)).astype(np.int64)
+    row_of = np.full(rows, -1, np.int64)
+    row_of[dr] = np.arange(len(dr), dtype=np.int64)
+    pn = np.sort(rng.integers(0, N, size=len(dr), dtype=np.int64))
+    # Guarantee every particle has at least one row
+    for p in range(N):
+        pn[p] = p
+    pn.sort()
+    plt = rng.uniform(-5.0, 5.0, size=len(dr)).astype(np.float64)
+    window = 4.5
+
+    O_list = [4096, 4096, 2048]
+    o0_list = [0, 4096, 8192]
+    idx_list, vv_list = [], []
+    rr_ref, oo_ref = [], []
+    for O, o0 in zip(O_list, o0_list):
+        # Mix unsorted device rows and orientations, guaranteeing every active row appears
+        r_dev = np.concatenate([dr, rng.choice(dr, size=3000)])
+        c_loc = rng.integers(0, O, size=len(r_dev), dtype=np.int64)
+        perm = rng.permutation(len(r_dev))
+        r_dev, c_loc = r_dev[perm], c_loc[perm]
+        idx = r_dev * O + c_loc
+        vv = rng.uniform(0.0, 6.0, size=len(idx)).astype(np.float32)
+        idx_list.append(idx)
+        vv_list.append(vv)
+        r_, c_ = np.divmod(idx, O)
+        rr_ref.append(row_of[r_])
+        oo_ref.append(c_ + o0)
+
+    got = window_cut_idx_fast(idx_list, vv_list, O_list, o0_list, row_of, rows, plt, pn, N, window)
+    ref = window_cut_fast(rr_ref, oo_ref, vv_list, plt, pn, N, window)
+    assert got is not None and ref is not None
+    for g, r in zip(got, ref):
+        assert np.array_equal(g, r)
+
+
+def test_d2_own_direct_2cq_pipeline_bit_exact(monkeypatch):
+    """2-CQ D2H overlap in _d2_own_direct matches 1-CQ bit-for-bit across multi-s0 passes and frees all tensors."""
+    from tt_cryo.refine import resident as res_mod
+
+    rng = np.random.default_rng(7)
+    N, P = 4, 16
+    on = np.array([3, 2, 4, 2], dtype=np.int64)
+    nt = np.array([7, 5, 7, 3], dtype=np.int64)  # T_MAX=2, GROUPS=2 -> NG*T_MAX=4 -> 2 s0 passes
+    pn = np.repeat(np.arange(N, dtype=np.int64), nt)
+    r0 = np.concatenate([[0], np.cumsum(nt)])
+    e0 = np.concatenate([[0], np.cumsum(on)])
+    eul = rng.normal(size=(int(on.sum()), 9)).astype(np.float32)
+    xr = rng.normal(size=(N, P)).astype(np.float32)
+    xi = rng.normal(size=(N, P)).astype(np.float32)
+    w = rng.uniform(0.1, 1.0, size=(N, P)).astype(np.float32)
+    tx = rng.normal(size=int(nt.sum())).astype(np.float32) * 0.05
+    ty = rng.normal(size=int(nt.sum())).astype(np.float32) * 0.05
+    x = np.arange(P, dtype=np.float32)
+    y = np.arange(P, dtype=np.float32)
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self.arr = arr
+            self.freed = False
+
+        def cpu(self, blocking=False, cq_id=1):
+            return _FakeTensor(self.arr.copy())
+
+    def _run(multi_cq):
+        events = []
+        created = []
+
+        def fake_put(arr, layout=None, cq=0):
+            t = _FakeTensor(np.array(arr, copy=True))
+            created.append(t)
+            return t
+
+        def fake_direct_pages(self_r, G, n, ids, r0_, s0_, tx_, ty_, x_, y_, NG=1, zero=False, T_req=None,
+                              tG_cache=None, keep_tG=False):
+            t = _FakeTensor(np.array([s0_, NG, T_req or 2], dtype=np.int64))
+            created.append(t)
+            return t
+
+        def fake_proj_rot(tab, pix, t_rot, geom, img=None, T=2, fold=False, groups=1, **kw):
+            events.append(("proj_rot", int(img[0].arr[0]), len(t_rot.arr)))
+            # Deterministic uint32 FOLD=1 output [n_oi, NG, 64]
+            n_oi = len(t_rot.arr)
+            s0_val = int(img[0].arr[0])
+            u32 = np.zeros((n_oi, groups, 64), dtype=np.uint32)
+            for oi_i in range(n_oi):
+                for g_i in range(groups):
+                    for t_i in range(T):
+                        val_u64 = int((oi_i + 1 + s0_val * 10 + g_i * 3 + t_i) * (1 << 36))
+                        u32[oi_i, g_i, 2 * t_i] = val_u64 & 0xFFFFFFFF
+                        u32[oi_i, g_i, 2 * t_i + 1] = val_u64 >> 32
+            t = _FakeTensor(u32.view(np.float32))
+            created.append(t)
+            return t
+
+        def fake_to_torch(t):
+            return types.SimpleNamespace(numpy=lambda: t.arr)
+
+        def fake_deallocate(t):
+            if isinstance(t, _FakeTensor):
+                t.freed = True
+
+        def fake_record_event(dev, cq):
+            events.append(("record_event", cq))
+            return ("ev", cq, len(events))
+
+        def fake_wait_for_event(cq, ev):
+            events.append(("wait_for_event", cq))
+
+        def fake_event_sync(ev):
+            events.append(("event_sync", ev[1]))
+
+        monkeypatch.setattr(res_mod, "T_MAX", 2)
+        monkeypatch.setattr(res_mod, "GROUPS", 2)
+        monkeypatch.setattr(res_mod, "WIDE", True)
+        monkeypatch.setattr(res_mod, "SHIFT", True)
+        monkeypatch.setattr(res_mod, "OWN_FOLD", True)
+        monkeypatch.setattr(res_mod, "FAST_FOLD", False)
+        monkeypatch.setattr(res_mod, "PIPE_FINE", True)
+        monkeypatch.setattr(res_mod, "SUB", False)
+        monkeypatch.setattr(res_mod, "proj_rot", fake_proj_rot)
+        monkeypatch.setattr(res_mod.ttnn, "to_torch", fake_to_torch, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "deallocate", fake_deallocate, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "synchronize_device", lambda dev: None, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "record_event", fake_record_event, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "wait_for_event", fake_wait_for_event, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "event_synchronize", fake_event_sync, raising=False)
+
+        r = Resident(None)
+        r.dev = object()
+        r.multi_cq = multi_cq
+        r.free = 1 << 34
+        r.pkey = "k"
+        r.P, r.NC, r.K = P, 1, 2048
+        r.tab = "tab"
+        r.pix = "pix"
+        r.geom = {"maxR2": 100.0}
+        r.pf = 1.0
+        r._turns_ok = lambda x_, y_: True
+        r._put = fake_put
+        r._direct_pages = types.MethodType(fake_direct_pages, r)
+
+        out_d2 = np.empty(int((nt * on).sum()), dtype=np.float32)
+        res = r._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, 0.0, out_d2=out_d2)
+        assert res is None
+        assert all(t.freed for t in created), "all device tensors must be freed"
+        return out_d2, events
+
+    out_1cq, ev_1cq = _run(False)
+    out_2cq, ev_2cq = _run(True)
+    assert np.array_equal(out_2cq, out_1cq)
+    # Verify pass 1 proj_rot is enqueued BEFORE pass 0 event_sync (true 2-CQ overlap).
+    proj_idx = [i for i, e in enumerate(ev_2cq) if e[0] == "proj_rot"]
+    sync_idx = [i for i, e in enumerate(ev_2cq) if e[0] == "event_sync"]
+    assert len(proj_idx) == 2 and len(sync_idx) == 1
+    assert proj_idx[1] < sync_idx[0], ev_2cq
+
+

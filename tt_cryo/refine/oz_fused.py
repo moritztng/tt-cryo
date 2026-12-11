@@ -531,8 +531,24 @@ def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None, wa
         else:
             OUT_s = _cand_slice_out(OUT, nslots, cap_half, m)
             staged.append((D, o0, O, "ready", OUT_s, cnt))
+    ready_idx = [i for i, item in enumerate(staged) if item[3] == "ready"]
+    async_d2h = {}
+    if len(ready_idx) >= 2:
+        dev = staged[ready_idx[0]][4].device()
+        try:
+            from .resident import has_multi_cq
+            if has_multi_cq(dev):
+                ev0 = ttnn.record_event(dev, 0)
+                ttnn.wait_for_event(1, ev0)
+                for i in ready_idx:
+                    payload = staged[i][4]
+                    h = payload.cpu(blocking=False, cq_id=1)
+                    ev1 = ttnn.record_event(dev, 1)
+                    async_d2h[i] = (h, ev1, payload)
+        except Exception:
+            async_d2h.clear()
     out = []
-    for D, o0, O, kind, payload, cnt in staged:
+    for i, (D, o0, O, kind, payload, cnt) in enumerate(staged):
         if kind == "empty":
             out.append((D, o0, O, (np.empty(0, np.int64), np.empty(0, np.float32))))
         elif kind == "dense":
@@ -541,8 +557,14 @@ def cand_compact_many(chunks, thr, rows, cap=None, max_cap=1 << 17, sub=None, wa
             r_out, r_cnt, r_nslots, r_ch = payload
             out.append((D, o0, O, _cand_finish(D, thr, rows, O, r_out, r_cnt, r_nslots, r_ch, max_cap, sub)))
         else:
-            o = ttnn.to_torch(payload).numpy()
-            ttnn.deallocate(payload)
+            if i in async_d2h:
+                h, ev1, dev_t = async_d2h[i]
+                ttnn.event_synchronize(ev1)
+                o = ttnn.to_torch(h).numpy()
+                ttnn.deallocate(dev_t)
+            else:
+                o = ttnn.to_torch(payload).numpy()
+                ttnn.deallocate(payload)
             out.append((D, o0, O, _cand_unpack_host(o, cnt)))
     sub("rd_out_s", ts)
     return out
