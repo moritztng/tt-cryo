@@ -1,0 +1,319 @@
+{
+  "benchmark": "empiar_10028_refine3d_8gpu_cpu_matched_64t",
+  "date_utc": "2026-12-11",
+  "purpose": "Isolate host-CPU thread count vs accelerator speed by pinning an 8x RTX PRO 6000 Blackwell Server Edition host to 32 physical cores / 64 hardware threads (matching Blackhole Galaxy's single EPYC 9354P 32C/64T host), plus a same-box uncapped 256-thread control.",
+  "dataset": {
+    "name": "EMPIAR-10028 (Plasmodium falciparum 80S ribosome)",
+    "particles": 105247,
+    "box_size_px": 360,
+    "pixel_size_angstrom": 1.34,
+    "reference": "emd_2660.map",
+    "stacks_verified": 1081,
+    "total_bytes_staged": 54561217330
+  },
+  "system": {
+    "gpu_count": 8,
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "gpu_memory_mib": 97887,
+    "compute_cap": "12.0",
+    "cuda_arch_compiled": "sm_120",
+    "driver_version": "620.73.04",
+    "cuda_version": "12.8.93",
+    "power_limit_w": 600.0,
+    "power_max_limit_w": 600.0,
+    "max_sm_clock_mhz": 2430,
+    "max_mem_clock_mhz": 12481,
+    "pcie_link": "Gen5 x16",
+    "cpu_model": "AMD EPYC 9535 64-Core Processor",
+    "cpu_sockets": 2,
+    "cpu_threads_total": 256,
+    "cpu_threads_pinned": 64,
+    "numa_nodes": 2,
+    "ram_gb": 1133,
+    "gpu_topology": "4 GPUs per NUMA node (NODE within socket, SYS across sockets; PCIe Gen5 x16, no NVLink)"
+  },
+  "software": {
+    "relion_version": "5.0.1-commit-7f45a711",
+    "cpu_patches": [
+      "relion5-coarse-blocking.patch",
+      "relion5-nonzeroprob.patch"
+    ],
+    "mps_enabled": true,
+    "glibc_tunables": "glibc.malloc.hugetlb=1",
+    "preread_images": false
+  },
+  "run_full_n17_j4_64t_s0": {
+    "mpi_ranks": 17,
+    "ranks_per_gpu": 2,
+    "threads_per_rank": 4,
+    "pool": 100,
+    "random_seed": 0,
+    "cpu_pinning": "32 physical cores / 64 hardware threads (16C/32T on NUMA node 0 + 16C/32T on NUMA node 1, preserving local PCIe/NUMA affinity for all 8 GPUs)",
+    "taskset_mask": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207",
+    "exit_status": 0,
+    "iterations": 27,
+    "wall_time_s": 838.79,
+    "wall_time_human": "13m 58.79s",
+    "sec_per_iter_mean": 31.07,
+    "user_cpu_s": 33506.86,
+    "sys_cpu_s": 1125.7,
+    "avg_active_cpu_cores": 41.29,
+    "max_rss_kbytes": 14375572,
+    "swaps": 0,
+    "major_page_faults": 249,
+    "resolution_unmasked_angstrom": 3.9541,
+    "postprocess": {
+      "final_resolution_masked_angstrom": 3.23758,
+      "bfactor_sharpening": -134.73532,
+      "guinier_correlation": 0.975613,
+      "randomize_phases_from_angstrom": 8.463158,
+      "parity_band_angstrom": [
+        3.2266,
+        3.2704
+      ],
+      "parity_pass": true
+    },
+    "smi_telemetry": {
+      "total_samples": 6656,
+      "active_samples_util_ge_10pct": 4283,
+      "sm_clock_active_min_mhz": 2287.0,
+      "sm_clock_active_p10_mhz": 2302.0,
+      "sm_clock_active_median_mhz": 2355.0,
+      "sm_clock_active_mean_mhz": 2358.9,
+      "sm_clock_active_max_mhz": 2422.0,
+      "power_per_gpu_mean_w": 159.6,
+      "power_per_gpu_active_mean_w": 196.3,
+      "power_per_gpu_max_w": 439.5,
+      "power_8gpu_total_mean_w": 1276.7,
+      "gpu_energy_kwh": 0.297,
+      "temp_mean_c": 42.3,
+      "temp_max_c": 57.1,
+      "util_gpu_mean_pct": 54.5,
+      "util_gpu_median_pct": 80.0,
+      "memory_used_max_mib": 96880.0,
+      "clock_event_reasons": {
+        "0x0000000000000400": 5142,
+        "0x0000000000000000": 1514
+      },
+      "thermal_or_power_throttling_samples": 0,
+      "per_gpu": {
+        "gpu_0": {
+          "util_mean_pct": 54.1,
+          "power_mean_w": 157.7,
+          "power_max_w": 393.3,
+          "temp_max_c": 55.2,
+          "sm_clock_active_median_mhz": 2317.0,
+          "memory_used_max_mib": 96880.0
+        },
+        "gpu_1": {
+          "util_mean_pct": 53.8,
+          "power_mean_w": 155.3,
+          "power_max_w": 390.0,
+          "temp_max_c": 55.9,
+          "sm_clock_active_median_mhz": 2325.0,
+          "memory_used_max_mib": 96880.0
+        },
+        "gpu_2": {
+          "util_mean_pct": 54.2,
+          "power_mean_w": 158.6,
+          "power_max_w": 420.0,
+          "temp_max_c": 57.1,
+          "sm_clock_active_median_mhz": 2377.0,
+          "memory_used_max_mib": 96880.0
+        },
+        "gpu_3": {
+          "util_mean_pct": 54.8,
+          "power_mean_w": 168.9,
+          "power_max_w": 420.6,
+          "temp_max_c": 56.7,
+          "sm_clock_active_median_mhz": 2377.0,
+          "memory_used_max_mib": 96880.0
+        },
+        "gpu_4": {
+          "util_mean_pct": 54.5,
+          "power_mean_w": 159.3,
+          "power_max_w": 438.2,
+          "temp_max_c": 55.8,
+          "sm_clock_active_median_mhz": 2362.0,
+          "memory_used_max_mib": 96880.0
+        },
+        "gpu_5": {
+          "util_mean_pct": 54.7,
+          "power_mean_w": 158.9,
+          "power_max_w": 436.1,
+          "temp_max_c": 54.8,
+          "sm_clock_active_median_mhz": 2317.0,
+          "memory_used_max_mib": 96880.0
+        },
+        "gpu_6": {
+          "util_mean_pct": 54.8,
+          "power_mean_w": 161.8,
+          "power_max_w": 439.5,
+          "temp_max_c": 54.7,
+          "sm_clock_active_median_mhz": 2362.0,
+          "memory_used_max_mib": 96880.0
+        },
+        "gpu_7": {
+          "util_mean_pct": 55.3,
+          "power_mean_w": 156.2,
+          "power_max_w": 413.2,
+          "temp_max_c": 54.6,
+          "sm_clock_active_median_mhz": 2302.0,
+          "memory_used_max_mib": 96880.0
+        }
+      }
+    }
+  },
+  "run_full_n17_j12_uncapped_s0": {
+    "mpi_ranks": 17,
+    "ranks_per_gpu": 2,
+    "threads_per_rank": 12,
+    "pool": 100,
+    "random_seed": 0,
+    "cpu_pinning": "Uncapped same-box control (all 128 physical cores / 256 hardware threads)",
+    "taskset_mask": null,
+    "exit_status": 0,
+    "iterations": 27,
+    "wall_time_s": 788.17,
+    "wall_time_human": "13m 08.17s",
+    "sec_per_iter_mean": 29.19,
+    "user_cpu_s": 82924.32,
+    "sys_cpu_s": 1353.43,
+    "avg_active_cpu_cores": 106.93,
+    "max_rss_kbytes": 15262660,
+    "swaps": 0,
+    "major_page_faults": 271,
+    "resolution_unmasked_angstrom": 3.9541,
+    "postprocess": {
+      "final_resolution_masked_angstrom": 3.23758,
+      "bfactor_sharpening": -131.94477,
+      "guinier_correlation": 0.973802,
+      "randomize_phases_from_angstrom": 8.463158,
+      "parity_band_angstrom": [
+        3.2266,
+        3.2704
+      ],
+      "parity_pass": true
+    },
+    "smi_telemetry": {
+      "total_samples": 6288,
+      "active_samples_util_ge_10pct": 4006,
+      "sm_clock_active_min_mhz": 2295.0,
+      "sm_clock_active_p10_mhz": 2310.0,
+      "sm_clock_active_median_mhz": 2400.0,
+      "sm_clock_active_mean_mhz": 2379.4,
+      "sm_clock_active_max_mhz": 2430.0,
+      "power_per_gpu_mean_w": 163.8,
+      "power_per_gpu_active_mean_w": 201.1,
+      "power_per_gpu_max_w": 453.6,
+      "power_8gpu_total_mean_w": 1310.8,
+      "gpu_energy_kwh": 0.287,
+      "temp_mean_c": 44.3,
+      "temp_max_c": 59.1,
+      "util_gpu_mean_pct": 58.2,
+      "util_gpu_median_pct": 90.0,
+      "memory_used_max_mib": 93848.0,
+      "clock_event_reasons": {
+        "0x0000000000000400": 3798,
+        "0x0000000000000000": 2490
+      },
+      "thermal_or_power_throttling_samples": 0,
+      "per_gpu": {
+        "gpu_0": {
+          "util_mean_pct": 57.6,
+          "power_mean_w": 163.5,
+          "power_max_w": 422.2,
+          "temp_max_c": 57.5,
+          "sm_clock_active_median_mhz": 2317.0,
+          "memory_used_max_mib": 93848.0
+        },
+        "gpu_1": {
+          "util_mean_pct": 59.1,
+          "power_mean_w": 158.9,
+          "power_max_w": 399.6,
+          "temp_max_c": 58.8,
+          "sm_clock_active_median_mhz": 2422.0,
+          "memory_used_max_mib": 93848.0
+        },
+        "gpu_2": {
+          "util_mean_pct": 57.6,
+          "power_mean_w": 160.9,
+          "power_max_w": 442.4,
+          "temp_max_c": 58.7,
+          "sm_clock_active_median_mhz": 2422.0,
+          "memory_used_max_mib": 93848.0
+        },
+        "gpu_3": {
+          "util_mean_pct": 58.3,
+          "power_mean_w": 168.5,
+          "power_max_w": 432.7,
+          "temp_max_c": 59.1,
+          "sm_clock_active_median_mhz": 2422.0,
+          "memory_used_max_mib": 93158.0
+        },
+        "gpu_4": {
+          "util_mean_pct": 58.9,
+          "power_mean_w": 166.1,
+          "power_max_w": 453.6,
+          "temp_max_c": 58.1,
+          "sm_clock_active_median_mhz": 2362.0,
+          "memory_used_max_mib": 93122.0
+        },
+        "gpu_5": {
+          "util_mean_pct": 57.8,
+          "power_mean_w": 163.4,
+          "power_max_w": 412.8,
+          "temp_max_c": 56.4,
+          "sm_clock_active_median_mhz": 2317.0,
+          "memory_used_max_mib": 93122.0
+        },
+        "gpu_6": {
+          "util_mean_pct": 56.5,
+          "power_mean_w": 165.1,
+          "power_max_w": 416.9,
+          "temp_max_c": 56.6,
+          "sm_clock_active_median_mhz": 2362.0,
+          "memory_used_max_mib": 93848.0
+        },
+        "gpu_7": {
+          "util_mean_pct": 60.0,
+          "power_mean_w": 164.3,
+          "power_max_w": 451.6,
+          "temp_max_c": 57.1,
+          "sm_clock_active_median_mhz": 2302.0,
+          "memory_used_max_mib": 93158.0
+        }
+      }
+    }
+  },
+  "host_cpu_effect_decomposition": {
+    "same_box_256t_to_64t_delta_s": 50.62,
+    "same_box_256t_to_64t_slowdown_pct": 6.42,
+    "prior_epyc9575f_256t_wall_s": 747.09,
+    "cpu_sku_delta_9575f_to_9535_s": 41.08,
+    "combined_9575f_256t_to_9535_64t_delta_s": 91.7,
+    "combined_slowdown_pct": 12.27
+  },
+  "server_comparisons": {
+    "blackhole_galaxy_32chip_full18": {
+      "wall_time_s": 1338.0,
+      "iterations": 28,
+      "masked_resolution_angstrom": 3.23758,
+      "server_price_usd": 110000,
+      "rtxpro6000_8x_server_price_anchor_usd": 150000,
+      "rtxpro6000_8x_server_price_band_usd": [
+        140000,
+        170000
+      ],
+      "galaxy_vs_rtxpro6000_8x_64t_raw": 0.627,
+      "rtxpro6000_8x_64t_vs_galaxy_raw": 1.595,
+      "galaxy_vs_rtxpro6000_8x_64t_per_dollar_anchor": 0.855,
+      "galaxy_vs_rtxpro6000_8x_64t_per_dollar_band": [
+        0.798,
+        0.969
+      ],
+      "galaxy_vs_rtxpro6000_8x_uncapped_9535_raw": 0.589,
+      "galaxy_vs_rtxpro6000_8x_uncapped_9535_per_dollar_anchor": 0.803
+    }
+  }
+}
