@@ -1,0 +1,63 @@
+diff --git a/src/multidim_array.h b/src/multidim_array.h
+--- a/src/multidim_array.h
++++ b/src/multidim_array.h
+@@ -2687,20 +2687,23 @@
+         double minval = std::numeric_limits<double>::max();
+         double maxval = std::numeric_limits<double>::lowest();
+ 
+-        T* ptr = NULL;
+-        long int n;
+-
+-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY_ptr(*this, n, ptr)
++        const size_t sz = NZYXSIZE(*this);
++        const T* const base = data;
++        int r_thr = bigArrayThreads() / 2;
++        if (r_thr < 1) r_thr = 1;
++
++        #pragma omp parallel for schedule(static) reduction(+:avg,stddev) reduction(min:minval) reduction(max:maxval) num_threads(r_thr) if(sz >= ((size_t)1 << 18))
++        for (size_t i = 0; i < sz; i++)
+         {
+-            T Tval = *ptr;
++            T Tval = base[i];
+             double val = static_cast< double >(Tval);
+             avg += val;
+             stddev += val * val;
+ 
+-            if (Tval > maxval)
+-                maxval = Tval;
+-            else if (Tval < minval)
+-                minval = Tval;
++            if (val > maxval)
++                maxval = val;
++            if (val < minval)
++                minval = val;
+         }
+ 
+         avg /= NZYXSIZE(*this);
+diff --git a/src/image.h b/src/image.h
+--- a/src/image.h
++++ b/src/image.h
+@@ -747,8 +747,11 @@
+ 				else
+ 				{
+ 					float *ptr = (float *)page;
++					int r_thr = bigArrayThreads() / 2;
++					if (r_thr < 1) r_thr = 1;
++					#pragma omp parallel for schedule(static) num_threads(r_thr) if(pageSize >= ((size_t)1 << 18))
+ 					for (size_t i = 0; i < pageSize; i++)
+ 						ptr[i] = (float)srcPtr[i];
+ 				}
+ 				break;
+ 			}
+diff --git a/src/ml_model.cpp b/src/ml_model.cpp
+--- a/src/ml_model.cpp
++++ b/src/ml_model.cpp
+@@ -536,7 +536,7 @@
+ 		// Set correct voxel size in the header
+ 		for (int iclass = 0; iclass < nr_classes_bodies; iclass++)
+ 		{
+-			img() = Iref[iclass];
++			img().alias(Iref[iclass]);
+ 			img.setSamplingRateInHeader(pixel_size);
+ 			if (nr_bodies > 1)
+ 			{
