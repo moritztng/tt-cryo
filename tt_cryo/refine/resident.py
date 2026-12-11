@@ -672,6 +672,7 @@ class Resident:
             tab, pages = _alloc_tab()
         tab_blk = None
         if CHIP_TABLE:
+            t_ct = time.time()
             corner_table(pages, tab, X, Y)
             if PROJ_BLK16 and not is_2d and X >= 100:
                 try:
@@ -681,7 +682,7 @@ class Resident:
                     if "Out of Memory" not in str(exc):
                         raise
                     tab_blk = None
-            ttnn.synchronize_device(self.dev)
+            self._sleep_sync(t_ct, ("corner_table", len(mdl)))
             ttnn.deallocate(pages)
         elif PROJ_BLK16 and not is_2d and X >= 100:
             pages = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
