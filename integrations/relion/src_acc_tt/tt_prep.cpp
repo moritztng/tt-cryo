@@ -126,6 +126,26 @@ static std::unique_ptr<Tables> build(int n, float radius, float edge)
 		t->weight[i] = w;
 		t->weight_sum += w;
 	}
+	t->outer_l.resize(n);
+	t->inner_l.resize(n);
+	t->inner_r.resize(n);
+	t->outer_r.resize(n);
+	for (int y = 0; y < n; y++)
+	{
+		const float *wy = t->weight.data() + (size_t)y * n;
+		int ol = 0;
+		while (ol < n && wy[ol] == 1.0f) ol++;
+		int or_ = n;
+		while (or_ > ol && wy[or_ - 1] == 1.0f) or_--;
+		int il = ol;
+		while (il < or_ && wy[il] != 0.0f) il++;
+		int ir = il;
+		while (ir < or_ && wy[ir] == 0.0f) ir++;
+		t->outer_l[y] = (int16_t)ol;
+		t->inner_l[y] = (int16_t)il;
+		t->inner_r[y] = (int16_t)ir;
+		t->outer_r[y] = (int16_t)or_;
+	}
 	const int ix = n / 2 + 1;
 	t->shell.resize((size_t)n * ix);
 	for (int v = 0; v < n * ix; v++)
@@ -1702,6 +1722,613 @@ void power_cache_store(long part_id, int dx, int dy, const Tables &t,
 	const double inv_nc2 = 1.0 / (nc * nc);
 	for (int i = 0; i < ix; i++) dst[i] = spectrum_in[i] * inv_nc2;
 	hdr->seq.store(s + 2UL, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+// Fast AVX-512 360x360 R2C 2D FFT + zero-center span-masked shift/mask path
+// ---------------------------------------------------------------------------
+namespace
+{
+struct Fft360Tables
+{
+	float w180_5_re[4][4], w180_5_im[4][4];
+	float w180_3a_re[2][20], w180_3a_im[2][20];
+	float w180_3b_re[2][60], w180_3b_im[2][60];
+	float wr2c_re[91], wr2c_im[91];
+	float w360_5_re[4][8], w360_5_im[4][8];
+	float w360_3a_re[2][40], w360_3a_im[2][40];
+	float w360_3b_re[2][120], w360_3b_im[2][120];
+
+	Fft360Tables()
+	{
+		static constexpr double PI = 3.141592653589793238462643383279502884;
+		for (int j = 1; j <= 4; j++)
+			for (int k = 0; k < 4; k++) { double a = -2.0 * PI * j * k / 20.0; w180_5_re[j - 1][k] = (float)std::cos(a); w180_5_im[j - 1][k] = (float)std::sin(a); }
+		for (int j = 1; j <= 2; j++)
+			for (int k = 0; k < 20; k++) { double a = -2.0 * PI * j * k / 60.0; w180_3a_re[j - 1][k] = (float)std::cos(a); w180_3a_im[j - 1][k] = (float)std::sin(a); }
+		for (int j = 1; j <= 2; j++)
+			for (int k = 0; k < 60; k++) { double a = -2.0 * PI * j * k / 180.0; w180_3b_re[j - 1][k] = (float)std::cos(a); w180_3b_im[j - 1][k] = (float)std::sin(a); }
+		for (int k = 0; k <= 90; k++) { double a = -2.0 * PI * k / 360.0; wr2c_re[k] = (float)std::cos(a); wr2c_im[k] = (float)std::sin(a); }
+		for (int j = 1; j <= 4; j++)
+			for (int k = 0; k < 8; k++) { double a = -2.0 * PI * j * k / 40.0; w360_5_re[j - 1][k] = (float)std::cos(a); w360_5_im[j - 1][k] = (float)std::sin(a); }
+		for (int j = 1; j <= 2; j++)
+			for (int k = 0; k < 40; k++) { double a = -2.0 * PI * j * k / 120.0; w360_3a_re[j - 1][k] = (float)std::cos(a); w360_3a_im[j - 1][k] = (float)std::sin(a); }
+		for (int j = 1; j <= 2; j++)
+			for (int k = 0; k < 120; k++) { double a = -2.0 * PI * j * k / 360.0; w360_3b_re[j - 1][k] = (float)std::cos(a); w360_3b_im[j - 1][k] = (float)std::sin(a); }
+	}
+};
+
+static const Fft360Tables g_fft360_tab;
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline double sum_f32_to_f64_avx512(const float *a, int n)
+{
+	__m512d acc = _mm512_setzero_pd();
+	int i = 0;
+	for (; i + 8 <= n; i += 8)
+		acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_mm256_loadu_ps(a + i)));
+	double s = _mm512_reduce_add_pd(acc);
+	for (; i < n; i++) s += (double)a[i];
+	return s;
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void fill_f32_avx512(float *dst, int n, float val)
+{
+	__m512 v = _mm512_set1_ps(val);
+	int i = 0;
+	for (; i + 16 <= n; i += 16) _mm512_storeu_ps(dst + i, v);
+	for (; i < n; i++) dst[i] = val;
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void mask_span_inplace_avx512(float *s, const float *w, float bg, int n)
+{
+	const __m512 vbg = _mm512_set1_ps(bg);
+	int i = 0;
+	for (; i + 16 <= n; i += 16)
+	{
+		__m512 vs = _mm512_loadu_ps(s + i);
+		__m512 vw = _mm512_loadu_ps(w + i);
+		_mm512_storeu_ps(s + i, _mm512_fmadd_ps(vw, _mm512_sub_ps(vbg, vs), vs));
+	}
+	for (; i < n; i++) s[i] = s[i] + w[i] * (bg - s[i]);
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void fft_cmul(__m512 ar, __m512 ai, float wr, float wi, __m512 &or_, __m512 &oi)
+{
+	__m512 vwr = _mm512_set1_ps(wr), vwi = _mm512_set1_ps(wi);
+	or_ = _mm512_fmsub_ps(ar, vwr, _mm512_mul_ps(ai, vwi));
+	oi  = _mm512_fmadd_ps(ar, vwi, _mm512_mul_ps(ai, vwr));
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void fft_bfly3(
+	__m512 x0r, __m512 x0i, __m512 x1r, __m512 x1i, __m512 x2r, __m512 x2i,
+	__m512 &y0r, __m512 &y0i, __m512 &y1r, __m512 &y1i, __m512 &y2r, __m512 &y2i)
+{
+	const __m512 c1 = _mm512_set1_ps(-0.5f);
+	const __m512 s1 = _mm512_set1_ps(-0.86602540378443864676f);
+	__m512 t1r = _mm512_add_ps(x1r, x2r), t1i = _mm512_add_ps(x1i, x2i);
+	__m512 t2r = _mm512_sub_ps(x1r, x2r), t2i = _mm512_sub_ps(x1i, x2i);
+	y0r = _mm512_add_ps(x0r, t1r); y0i = _mm512_add_ps(x0i, t1i);
+	__m512 m1r = _mm512_fmadd_ps(c1, t1r, x0r), m1i = _mm512_fmadd_ps(c1, t1i, x0i);
+	__m512 m2r = _mm512_mul_ps(s1, t2i), m2i = _mm512_mul_ps(s1, t2r);
+	y1r = _mm512_sub_ps(m1r, m2r); y1i = _mm512_add_ps(m1i, m2i);
+	y2r = _mm512_add_ps(m1r, m2r); y2i = _mm512_sub_ps(m1i, m2i);
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void fft_bfly5(
+	__m512 x0r, __m512 x0i, __m512 x1r, __m512 x1i, __m512 x2r, __m512 x2i,
+	__m512 x3r, __m512 x3i, __m512 x4r, __m512 x4i,
+	__m512 &y0r, __m512 &y0i, __m512 &y1r, __m512 &y1i, __m512 &y2r, __m512 &y2i,
+	__m512 &y3r, __m512 &y3i, __m512 &y4r, __m512 &y4i)
+{
+	const __m512 c1 = _mm512_set1_ps(0.30901699437494742410f);
+	const __m512 c2 = _mm512_set1_ps(-0.80901699437494742410f);
+	const __m512 s1 = _mm512_set1_ps(-0.95105651629515357212f);
+	const __m512 s2 = _mm512_set1_ps(-0.58778525229247312917f);
+	__m512 a1r = _mm512_add_ps(x1r, x4r), a1i = _mm512_add_ps(x1i, x4i);
+	__m512 b1r = _mm512_sub_ps(x1r, x4r), b1i = _mm512_sub_ps(x1i, x4i);
+	__m512 a2r = _mm512_add_ps(x2r, x3r), a2i = _mm512_add_ps(x2i, x3i);
+	__m512 b2r = _mm512_sub_ps(x2r, x3r), b2i = _mm512_sub_ps(x2i, x3i);
+	y0r = _mm512_add_ps(x0r, _mm512_add_ps(a1r, a2r));
+	y0i = _mm512_add_ps(x0i, _mm512_add_ps(a1i, a2i));
+	__m512 r1r = _mm512_fmadd_ps(c2, a2r, _mm512_fmadd_ps(c1, a1r, x0r));
+	__m512 r1i = _mm512_fmadd_ps(c2, a2i, _mm512_fmadd_ps(c1, a1i, x0i));
+	__m512 r2r = _mm512_fmadd_ps(c1, a2r, _mm512_fmadd_ps(c2, a1r, x0r));
+	__m512 r2i = _mm512_fmadd_ps(c1, a2i, _mm512_fmadd_ps(c2, a1i, x0i));
+	__m512 i1r = _mm512_fmadd_ps(s2, b2i, _mm512_mul_ps(s1, b1i));
+	__m512 i1i = _mm512_fmadd_ps(s2, b2r, _mm512_mul_ps(s1, b1r));
+	__m512 i2r = _mm512_fnmadd_ps(s1, b2i, _mm512_mul_ps(s2, b1i));
+	__m512 i2i = _mm512_fnmadd_ps(s1, b2r, _mm512_mul_ps(s2, b1r));
+	y1r = _mm512_sub_ps(r1r, i1r); y1i = _mm512_add_ps(r1i, i1i);
+	y4r = _mm512_add_ps(r1r, i1r); y4i = _mm512_sub_ps(r1i, i1i);
+	y2r = _mm512_sub_ps(r2r, i2r); y2i = _mm512_add_ps(r2i, i2i);
+	y3r = _mm512_add_ps(r2r, i2r); y3i = _mm512_sub_ps(r2i, i2i);
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void transpose_16x16_avx512(const float *src, int src_stride, float *dst, int dst_stride)
+{
+	__m512 r[16], t[16];
+	for (int i = 0; i < 16; i++) r[i] = _mm512_loadu_ps(src + i * src_stride);
+	for (int i = 0; i < 16; i += 2)
+	{
+		t[i]     = _mm512_unpacklo_ps(r[i], r[i + 1]);
+		t[i + 1] = _mm512_unpackhi_ps(r[i], r[i + 1]);
+	}
+	for (int i = 0; i < 16; i += 4)
+	{
+		r[i]     = _mm512_shuffle_ps(t[i],     t[i + 2], 0x44);
+		r[i + 1] = _mm512_shuffle_ps(t[i],     t[i + 2], 0xEE);
+		r[i + 2] = _mm512_shuffle_ps(t[i + 1], t[i + 3], 0x44);
+		r[i + 3] = _mm512_shuffle_ps(t[i + 1], t[i + 3], 0xEE);
+	}
+	for (int i = 0; i < 16; i += 8)
+		for (int j = 0; j < 4; j++)
+		{
+			t[i + j]     = _mm512_shuffle_f32x4(r[i + j], r[i + 4 + j], 0x88);
+			t[i + 4 + j] = _mm512_shuffle_f32x4(r[i + j], r[i + 4 + j], 0xDD);
+		}
+	for (int j = 0; j < 4; j++)
+	{
+		r[j]      = _mm512_shuffle_f32x4(t[j],     t[8 + j],  0x88);
+		r[4 + j]  = _mm512_shuffle_f32x4(t[4 + j], t[12 + j], 0x88);
+		r[8 + j]  = _mm512_shuffle_f32x4(t[j],     t[8 + j],  0xDD);
+		r[12 + j] = _mm512_shuffle_f32x4(t[4 + j], t[12 + j], 0xDD);
+	}
+	for (int i = 0; i < 16; i++) _mm512_storeu_ps(dst + i * dst_stride, r[i]);
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static void fft180_16_avx512(__m512 *ar, __m512 *ai, __m512 *br, __m512 *bi)
+{
+	for (int l = 0; l < 45; l++)
+	{
+		__m512 x0r = ar[l], x0i = ai[l], x1r = ar[l + 45], x1i = ai[l + 45];
+		__m512 x2r = ar[l + 90], x2i = ai[l + 90], x3r = ar[l + 135], x3i = ai[l + 135];
+		__m512 t0r = _mm512_add_ps(x0r, x2r), t0i = _mm512_add_ps(x0i, x2i);
+		__m512 t1r = _mm512_sub_ps(x0r, x2r), t1i = _mm512_sub_ps(x0i, x2i);
+		__m512 t2r = _mm512_add_ps(x1r, x3r), t2i = _mm512_add_ps(x1i, x3i);
+		__m512 t3r = _mm512_sub_ps(x1r, x3r), t3i = _mm512_sub_ps(x1i, x3i);
+		int o = 4 * l;
+		br[o + 0] = _mm512_add_ps(t0r, t2r); bi[o + 0] = _mm512_add_ps(t0i, t2i);
+		br[o + 2] = _mm512_sub_ps(t0r, t2r); bi[o + 2] = _mm512_sub_ps(t0i, t2i);
+		br[o + 1] = _mm512_add_ps(t1r, t3i); bi[o + 1] = _mm512_sub_ps(t1i, t3r);
+		br[o + 3] = _mm512_sub_ps(t1r, t3i); bi[o + 3] = _mm512_add_ps(t1i, t3r);
+	}
+	for (int l = 0; l < 9; l++)
+		for (int k = 0; k < 4; k++)
+		{
+			int i0 = k + 4 * l;
+			__m512 x1r, x1i, x2r, x2i, x3r, x3i, x4r, x4i;
+			fft_cmul(br[i0 + 36],  bi[i0 + 36],  g_fft360_tab.w180_5_re[0][k], g_fft360_tab.w180_5_im[0][k], x1r, x1i);
+			fft_cmul(br[i0 + 72],  bi[i0 + 72],  g_fft360_tab.w180_5_re[1][k], g_fft360_tab.w180_5_im[1][k], x2r, x2i);
+			fft_cmul(br[i0 + 108], bi[i0 + 108], g_fft360_tab.w180_5_re[2][k], g_fft360_tab.w180_5_im[2][k], x3r, x3i);
+			fft_cmul(br[i0 + 144], bi[i0 + 144], g_fft360_tab.w180_5_re[3][k], g_fft360_tab.w180_5_im[3][k], x4r, x4i);
+			int o = k + 20 * l;
+			fft_bfly5(br[i0], bi[i0], x1r, x1i, x2r, x2i, x3r, x3i, x4r, x4i,
+			          ar[o], ai[o], ar[o + 4], ai[o + 4], ar[o + 8], ai[o + 8], ar[o + 12], ai[o + 12], ar[o + 16], ai[o + 16]);
+		}
+	for (int l = 0; l < 3; l++)
+		for (int k = 0; k < 20; k++)
+		{
+			int i0 = k + 20 * l;
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(ar[i0 + 60],  ai[i0 + 60],  g_fft360_tab.w180_3a_re[0][k], g_fft360_tab.w180_3a_im[0][k], x1r, x1i);
+			fft_cmul(ar[i0 + 120], ai[i0 + 120], g_fft360_tab.w180_3a_re[1][k], g_fft360_tab.w180_3a_im[1][k], x2r, x2i);
+			int o = k + 60 * l;
+			fft_bfly3(ar[i0], ai[i0], x1r, x1i, x2r, x2i, br[o], bi[o], br[o + 20], bi[o + 20], br[o + 40], bi[o + 40]);
+		}
+	for (int k = 0; k < 60; k++)
+	{
+		__m512 x1r, x1i, x2r, x2i;
+		fft_cmul(br[k + 60],  bi[k + 60],  g_fft360_tab.w180_3b_re[0][k], g_fft360_tab.w180_3b_im[0][k], x1r, x1i);
+		fft_cmul(br[k + 120], bi[k + 120], g_fft360_tab.w180_3b_re[1][k], g_fft360_tab.w180_3b_im[1][k], x2r, x2i);
+		fft_bfly3(br[k], bi[k], x1r, x1i, x2r, x2i, ar[k], ai[k], ar[k + 60], ai[k + 60], ar[k + 120], ai[k + 120]);
+	}
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static void fft360_16_avx512(__m512 *ar, __m512 *ai, __m512 *br, __m512 *bi)
+{
+	const __m512 invsq2 = _mm512_set1_ps(0.70710678118654752440f);
+	const __m512 zero = _mm512_setzero_ps();
+	for (int l = 0; l < 45; l++)
+	{
+		__m512 x0r = ar[l],       x0i = ai[l],       x1r = ar[l + 45],  x1i = ai[l + 45];
+		__m512 x2r = ar[l + 90],  x2i = ai[l + 90],  x3r = ar[l + 135], x3i = ai[l + 135];
+		__m512 x4r = ar[l + 180], x4i = ai[l + 180], x5r = ar[l + 225], x5i = ai[l + 225];
+		__m512 x6r = ar[l + 270], x6i = ai[l + 270], x7r = ar[l + 315], x7i = ai[l + 315];
+		__m512 a0r = _mm512_add_ps(x0r, x4r), a0i = _mm512_add_ps(x0i, x4i);
+		__m512 a1r = _mm512_sub_ps(x0r, x4r), a1i = _mm512_sub_ps(x0i, x4i);
+		__m512 a2r = _mm512_add_ps(x2r, x6r), a2i = _mm512_add_ps(x2i, x6i);
+		__m512 a3r = _mm512_sub_ps(x2r, x6r), a3i = _mm512_sub_ps(x2i, x6i);
+		__m512 e0r = _mm512_add_ps(a0r, a2r), e0i = _mm512_add_ps(a0i, a2i);
+		__m512 e2r = _mm512_sub_ps(a0r, a2r), e2i = _mm512_sub_ps(a0i, a2i);
+		__m512 e1r = _mm512_add_ps(a1r, a3i), e1i = _mm512_sub_ps(a1i, a3r);
+		__m512 e3r = _mm512_sub_ps(a1r, a3i), e3i = _mm512_add_ps(a1i, a3r);
+		__m512 b0r = _mm512_add_ps(x1r, x5r), b0i = _mm512_add_ps(x1i, x5i);
+		__m512 b1r = _mm512_sub_ps(x1r, x5r), b1i = _mm512_sub_ps(x1i, x5i);
+		__m512 b2r = _mm512_add_ps(x3r, x7r), b2i = _mm512_add_ps(x3i, x7i);
+		__m512 b3r = _mm512_sub_ps(x3r, x7r), b3i = _mm512_sub_ps(x3i, x7i);
+		__m512 o0r = _mm512_add_ps(b0r, b2r), o0i = _mm512_add_ps(b0i, b2i);
+		__m512 o2r = _mm512_sub_ps(b0r, b2r), o2i = _mm512_sub_ps(b0i, b2i);
+		__m512 o1r = _mm512_add_ps(b1r, b3i), o1i = _mm512_sub_ps(b1i, b3r);
+		__m512 o3r = _mm512_sub_ps(b1r, b3i), o3i = _mm512_add_ps(b1i, b3r);
+		__m512 t1r = _mm512_mul_ps(invsq2, _mm512_add_ps(o1r, o1i));
+		__m512 t1i = _mm512_mul_ps(invsq2, _mm512_sub_ps(o1i, o1r));
+		__m512 t2r = o2i, t2i = _mm512_sub_ps(zero, o2r);
+		__m512 t3r = _mm512_mul_ps(invsq2, _mm512_sub_ps(o3i, o3r));
+		__m512 t3i = _mm512_mul_ps(invsq2, _mm512_sub_ps(zero, _mm512_add_ps(o3r, o3i)));
+		int o = 8 * l;
+		br[o + 0] = _mm512_add_ps(e0r, o0r); bi[o + 0] = _mm512_add_ps(e0i, o0i);
+		br[o + 4] = _mm512_sub_ps(e0r, o0r); bi[o + 4] = _mm512_sub_ps(e0i, o0i);
+		br[o + 1] = _mm512_add_ps(e1r, t1r); bi[o + 1] = _mm512_add_ps(e1i, t1i);
+		br[o + 5] = _mm512_sub_ps(e1r, t1r); bi[o + 5] = _mm512_sub_ps(e1i, t1i);
+		br[o + 2] = _mm512_add_ps(e2r, t2r); bi[o + 2] = _mm512_add_ps(e2i, t2i);
+		br[o + 6] = _mm512_sub_ps(e2r, t2r); bi[o + 6] = _mm512_sub_ps(e2i, t2i);
+		br[o + 3] = _mm512_add_ps(e3r, t3r); bi[o + 3] = _mm512_add_ps(e3i, t3i);
+		br[o + 7] = _mm512_sub_ps(e3r, t3r); bi[o + 7] = _mm512_sub_ps(e3i, t3i);
+	}
+	for (int l = 0; l < 9; l++)
+		for (int k = 0; k < 8; k++)
+		{
+			int i0 = k + 8 * l;
+			__m512 x1r, x1i, x2r, x2i, x3r, x3i, x4r, x4i;
+			fft_cmul(br[i0 + 72],  bi[i0 + 72],  g_fft360_tab.w360_5_re[0][k], g_fft360_tab.w360_5_im[0][k], x1r, x1i);
+			fft_cmul(br[i0 + 144], bi[i0 + 144], g_fft360_tab.w360_5_re[1][k], g_fft360_tab.w360_5_im[1][k], x2r, x2i);
+			fft_cmul(br[i0 + 216], bi[i0 + 216], g_fft360_tab.w360_5_re[2][k], g_fft360_tab.w360_5_im[2][k], x3r, x3i);
+			fft_cmul(br[i0 + 288], bi[i0 + 288], g_fft360_tab.w360_5_re[3][k], g_fft360_tab.w360_5_im[3][k], x4r, x4i);
+			int o = k + 40 * l;
+			fft_bfly5(br[i0], bi[i0], x1r, x1i, x2r, x2i, x3r, x3i, x4r, x4i,
+			          ar[o], ai[o], ar[o + 8], ai[o + 8], ar[o + 16], ai[o + 16], ar[o + 24], ai[o + 24], ar[o + 32], ai[o + 32]);
+		}
+	for (int l = 0; l < 3; l++)
+		for (int k = 0; k < 40; k++)
+		{
+			int i0 = k + 40 * l;
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(ar[i0 + 120], ai[i0 + 120], g_fft360_tab.w360_3a_re[0][k], g_fft360_tab.w360_3a_im[0][k], x1r, x1i);
+			fft_cmul(ar[i0 + 240], ai[i0 + 240], g_fft360_tab.w360_3a_re[1][k], g_fft360_tab.w360_3a_im[1][k], x2r, x2i);
+			int o = k + 120 * l;
+			fft_bfly3(ar[i0], ai[i0], x1r, x1i, x2r, x2i, br[o], bi[o], br[o + 40], bi[o + 40], br[o + 80], bi[o + 80]);
+		}
+	for (int k = 0; k < 120; k++)
+	{
+		__m512 x1r, x1i, x2r, x2i;
+		fft_cmul(br[k + 120], bi[k + 120], g_fft360_tab.w360_3b_re[0][k], g_fft360_tab.w360_3b_im[0][k], x1r, x1i);
+		fft_cmul(br[k + 240], bi[k + 240], g_fft360_tab.w360_3b_re[1][k], g_fft360_tab.w360_3b_im[1][k], x2r, x2i);
+		fft_bfly3(br[k], bi[k], x1r, x1i, x2r, x2i, ar[k], ai[k], ar[k + 120], ai[k + 120], ar[k + 240], ai[k + 240]);
+	}
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void store_16_complex_f64_signed(__m512 vr, __m512 vi, __m512d vsc_lo, __m512d vsc_hi, double *dst)
+{
+	// Low 8 complex numbers
+	__m512d r0 = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(vr)), vsc_lo);
+	__m512d i0 = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(vi)), vsc_lo);
+	__m256d r0a = _mm512_castpd512_pd256(r0), r0b = _mm512_extractf64x4_pd(r0, 1);
+	__m256d i0a = _mm512_castpd512_pd256(i0), i0b = _mm512_extractf64x4_pd(i0, 1);
+	__m256d lo0 = _mm256_unpacklo_pd(r0a, i0a); // [r0,i0, r2,i2]
+	__m256d hi0 = _mm256_unpackhi_pd(r0a, i0a); // [r1,i1, r3,i3]
+	_mm256_storeu_pd(dst + 0,  _mm256_permute2f128_pd(lo0, hi0, 0x20)); // [r0,i0, r1,i1]
+	_mm256_storeu_pd(dst + 4,  _mm256_permute2f128_pd(lo0, hi0, 0x31)); // [r2,i2, r3,i3]
+	__m256d lo1 = _mm256_unpacklo_pd(r0b, i0b);
+	__m256d hi1 = _mm256_unpackhi_pd(r0b, i0b);
+	_mm256_storeu_pd(dst + 8,  _mm256_permute2f128_pd(lo1, hi1, 0x20));
+	_mm256_storeu_pd(dst + 12, _mm256_permute2f128_pd(lo1, hi1, 0x31));
+	// High 8 complex numbers
+	__m512d r1 = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(vr, 1)), vsc_hi);
+	__m512d i1 = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(vi, 1)), vsc_hi);
+	__m256d r1a = _mm512_castpd512_pd256(r1), r1b = _mm512_extractf64x4_pd(r1, 1);
+	__m256d i1a = _mm512_castpd512_pd256(i1), i1b = _mm512_extractf64x4_pd(i1, 1);
+	__m256d lo2 = _mm256_unpacklo_pd(r1a, i1a);
+	__m256d hi2 = _mm256_unpackhi_pd(r1a, i1a);
+	_mm256_storeu_pd(dst + 16, _mm256_permute2f128_pd(lo2, hi2, 0x20));
+	_mm256_storeu_pd(dst + 20, _mm256_permute2f128_pd(lo2, hi2, 0x31));
+	__m256d lo3 = _mm256_unpacklo_pd(r1b, i1b);
+	__m256d hi3 = _mm256_unpackhi_pd(r1b, i1b);
+	_mm256_storeu_pd(dst + 24, _mm256_permute2f128_pd(lo3, hi3, 0x20));
+	_mm256_storeu_pd(dst + 28, _mm256_permute2f128_pd(lo3, hi3, 0x31));
+}
+
+template <typename R>
+static void shift_bg_nocenter_impl(const R *img, int n, float norm, int dx, int dy,
+                                   const Tables &t, float *shifted, float &bg_out)
+{
+	if (dx >= n || dx <= -n || dy >= n || dy <= -n)
+	{
+		std::memset(shifted, 0, sizeof(float) * (size_t)n * n);
+		bg_out = 0.0f;
+		return;
+	}
+	const int x0 = dx < 0 ? -dx : 0, x1 = dx > 0 ? n - dx : n;
+	const int y0 = dy < 0 ? -dy : 0, y1 = dy > 0 ? n - dy : n;
+	const int dst_y0 = y0 + dy, dst_y1 = y1 + dy;
+	if (dst_y0 > 0) std::memset(shifted, 0, sizeof(float) * (size_t)dst_y0 * n);
+	if (dst_y1 < n) std::memset(shifted + (size_t)dst_y1 * n, 0, sizeof(float) * (size_t)(n - dst_y1) * n);
+	const float *w = t.weight.data();
+	const int16_t *ol = t.outer_l.data(), *il = t.inner_l.data(), *ir = t.inner_r.data(), *or_ = t.outer_r.data();
+	const int len = x1 - x0;
+	const bool avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma");
+	double sum = 0.0;
+	for (int y = y0; y < y1; y++)
+	{
+		const int ry = y + dy;
+		const R *s = img + (size_t)y * n;
+		float *sr = shifted + (size_t)ry * n;
+		if (dx > 0) std::memset(sr, 0, sizeof(float) * (size_t)dx);
+		else if (dx < 0) std::memset(sr + (n + dx), 0, sizeof(float) * (size_t)(-dx));
+		float *d = sr + dx;
+		if (norm != 1.0f)
+		{
+			#pragma omp simd
+			for (int x = x0; x < x1; x++) d[x] = (float)s[x] * norm;
+		}
+		else if (sizeof(R) == sizeof(float))
+			std::memcpy(d + x0, s + x0, sizeof(float) * (size_t)len);
+		else
+		{
+			#pragma omp simd
+			for (int x = x0; x < x1; x++) d[x] = (float)s[x];
+		}
+		const int a = ol[ry], b = il[ry], c = ir[ry], e = or_[ry];
+		const float *wy = w + (size_t)ry * n;
+		if (avx512)
+		{
+			if (a > 0) sum += sum_f32_to_f64_avx512(sr, a);
+			if (b > a) sum += dot_f32_to_f64_avx512(wy + a, sr + a, b - a);
+			if (e > c) sum += dot_f32_to_f64_avx512(wy + c, sr + c, e - c);
+			if (n > e) sum += sum_f32_to_f64_avx512(sr + e, n - e);
+		}
+		else
+		{
+			sum += dot_f32_to_f64(wy, sr, n);
+		}
+	}
+	bg_out = (float)(sum / t.weight_sum);
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static double forward_360_window_f64_centered_avx512(
+	const Tables &t, const float *real, int cur, float scale,
+	double *out_f64, bool need_power, int power_first, double *spectrum_out)
+{
+	static constexpr int N = 360, IX = 181, STRIDE = 192;
+	const int ox = cur / 2 + 1;
+	const int cols = need_power ? IX : ox;
+	const double sc = (double)scale;
+	// Thread-local SOA frequency buffer (360 x 192 x 4B x 2 = 553 KB, 64B aligned)
+	struct Buf360 {
+		alignas(64) float freq_re[N * STRIDE];
+		alignas(64) float freq_im[N * STRIDE];
+	};
+	static thread_local Buf360 buf;
+	float *freq_re = buf.freq_re, *freq_im = buf.freq_im;
+
+	alignas(64) __m512 ar[N], ai[N], br[N], bi[N];
+	alignas(64) float tmp_re[IX * 16], tmp_im[IX * 16];
+	const __m512 half = _mm512_set1_ps(0.5f);
+
+	// 1. Row R2C FFTs in blocks of 16 rows
+	for (int y0 = 0; y0 < N; y0 += 16)
+	{
+		const int ny = (y0 + 16 <= N) ? 16 : (N - y0);
+		if (ny == 16)
+		{
+			for (int x = 0; x < N; x += 16)
+			{
+				const int nx = (x + 16 <= N) ? 16 : (N - x);
+				alignas(64) float blk[16 * 16];
+				if (nx == 16)
+					transpose_16x16_avx512(real + y0 * N + x, N, blk, 16);
+				else
+					for (int r = 0; r < 16; r++)
+						for (int c = 0; c < nx; c++)
+							blk[c * 16 + r] = real[(y0 + r) * N + x + c];
+				for (int c = 0; c < nx; c += 2)
+				{
+					ar[(x + c) >> 1] = _mm512_load_ps(blk + c * 16);
+					ai[(x + c) >> 1] = _mm512_load_ps(blk + (c + 1) * 16);
+				}
+			}
+		}
+		else
+		{
+			for (int k = 0; k < 180; k++)
+			{
+				alignas(64) float er[16] = {0}, oi[16] = {0};
+				for (int r = 0; r < ny; r++)
+				{
+					er[r] = real[(y0 + r) * N + 2 * k];
+					oi[r] = real[(y0 + r) * N + 2 * k + 1];
+				}
+				ar[k] = _mm512_load_ps(er);
+				ai[k] = _mm512_load_ps(oi);
+			}
+		}
+		fft180_16_avx512(ar, ai, br, bi);
+		_mm512_store_ps(tmp_re + 0, _mm512_add_ps(ar[0], ai[0]));
+		_mm512_store_ps(tmp_im + 0, _mm512_setzero_ps());
+		_mm512_store_ps(tmp_re + 180 * 16, _mm512_sub_ps(ar[0], ai[0]));
+		_mm512_store_ps(tmp_im + 180 * 16, _mm512_setzero_ps());
+		_mm512_store_ps(tmp_re + 90 * 16, ar[90]);
+		_mm512_store_ps(tmp_im + 90 * 16, _mm512_sub_ps(_mm512_setzero_ps(), ai[90]));
+		for (int k = 1; k < 90; k++)
+		{
+			__m512 z1r = ar[k], z1i = ai[k], z2r = ar[180 - k], z2i = ai[180 - k];
+			__m512 er = _mm512_mul_ps(half, _mm512_add_ps(z1r, z2r));
+			__m512 ei = _mm512_mul_ps(half, _mm512_sub_ps(z1i, z2i));
+			__m512 or_ = _mm512_mul_ps(half, _mm512_add_ps(z1i, z2i));
+			__m512 oi = _mm512_mul_ps(half, _mm512_sub_ps(z2r, z1r));
+			__m512 tr, ti;
+			fft_cmul(or_, oi, g_fft360_tab.wr2c_re[k], g_fft360_tab.wr2c_im[k], tr, ti);
+			_mm512_store_ps(tmp_re + k * 16, _mm512_add_ps(er, tr));
+			_mm512_store_ps(tmp_im + k * 16, _mm512_add_ps(ei, ti));
+			_mm512_store_ps(tmp_re + (180 - k) * 16, _mm512_sub_ps(er, tr));
+			_mm512_store_ps(tmp_im + (180 - k) * 16, _mm512_sub_ps(ti, ei));
+		}
+		if (ny == 16)
+		{
+			int x = 0;
+			for (; x + 16 <= cols; x += 16)
+			{
+				transpose_16x16_avx512(tmp_re + x * 16, 16, freq_re + y0 * STRIDE + x, STRIDE);
+				transpose_16x16_avx512(tmp_im + x * 16, 16, freq_im + y0 * STRIDE + x, STRIDE);
+			}
+			for (; x < cols; x++)
+				for (int r = 0; r < 16; r++)
+				{
+					freq_re[(y0 + r) * STRIDE + x] = tmp_re[x * 16 + r];
+					freq_im[(y0 + r) * STRIDE + x] = tmp_im[x * 16 + r];
+				}
+		}
+		else
+		{
+			for (int r = 0; r < ny; r++)
+				for (int x = 0; x < cols; x++)
+				{
+					freq_re[(y0 + r) * STRIDE + x] = tmp_re[x * 16 + r];
+					freq_im[(y0 + r) * STRIDE + x] = tmp_im[x * 16 + r];
+				}
+		}
+	}
+
+	// 2. Column C2C FFTs in blocks of 16 columns, fused with (-1)^(i+j)*scale window_f64 + optional power
+	double pacc[IX + 1];
+	if (need_power) std::memset(pacc, 0, sizeof(pacc));
+	const uint16_t *shell = t.shell.data();
+	const __m512d vsc_even = _mm512_setr_pd( sc, -sc,  sc, -sc,  sc, -sc,  sc, -sc);
+	const __m512d vsc_odd  = _mm512_setr_pd(-sc,  sc, -sc,  sc, -sc,  sc, -sc,  sc);
+
+	for (int x0 = 0; x0 < cols; x0 += 16)
+	{
+		for (int y = 0; y < N; y++)
+		{
+			ar[y] = _mm512_load_ps(freq_re + y * STRIDE + x0);
+			ai[y] = _mm512_load_ps(freq_im + y * STRIDE + x0);
+		}
+		fft360_16_avx512(ar, ai, br, bi);
+
+		if (x0 < ox)
+		{
+			const int nx = (x0 + 16 <= ox) ? 16 : (ox - x0);
+			if (nx == 16)
+			{
+				for (int i = 0; i < cur; i++)
+				{
+					const int sy = (i < ox) ? i : (i - cur + N);
+					const __m512d vsc = (i & 1) ? vsc_odd : vsc_even;
+					store_16_complex_f64_signed(ar[sy], ai[sy], vsc, vsc, out_f64 + 2UL * ((size_t)i * ox + x0));
+				}
+			}
+			else
+			{
+				alignas(64) float rb[16], ib[16];
+				for (int i = 0; i < cur; i++)
+				{
+					const int sy = (i < ox) ? i : (i - cur + N);
+					_mm512_store_ps(rb, ar[sy]);
+					_mm512_store_ps(ib, ai[sy]);
+					double *dst = out_f64 + 2UL * ((size_t)i * ox + x0);
+					for (int j = 0; j < nx; j++)
+					{
+						const double s = ((i + x0 + j) & 1) ? -sc : sc;
+						dst[2 * j + 0] = (double)rb[j] * s;
+						dst[2 * j + 1] = (double)ib[j] * s;
+					}
+				}
+			}
+		}
+
+		if (need_power)
+		{
+			const int nx = (x0 + 16 <= IX) ? 16 : (IX - x0);
+			alignas(64) float rb[16], ib[16];
+			for (int y = 0; y < N; y++)
+			{
+				_mm512_store_ps(rb, ar[y]);
+				_mm512_store_ps(ib, ai[y]);
+				const uint16_t *sh = shell + y * IX + x0;
+				for (int j = 0; j < nx; j++)
+				{
+					const double re = (double)rb[j], im = (double)ib[j];
+					pacc[sh[j]] += re * re + im * im;
+				}
+			}
+		}
+	}
+
+	if (!need_power) return 0.0;
+	const double s2 = sc * sc;
+	double high = 0.0;
+	for (int s = 0; s < IX; s++)
+	{
+		const double ps = pacc[s] * s2;
+		spectrum_out[s] = ps;
+		if (s >= power_first) high += ps;
+	}
+	return high;
+}
+}
+
+bool has_fft360_avx512()
+{
+	static const bool ok = [] {
+		const char *e = getenv("TT_RELION_PREP_FFT360");
+		if (e && e[0] == '0') return false;
+		return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("fma");
+	}();
+	return ok;
+}
+
+void shift_bg_nocenter(const float *img, int n, float norm, int dx, int dy,
+                       const Tables &t, float *shifted, float &bg_out)
+{
+	shift_bg_nocenter_impl(img, n, norm, dx, dy, t, shifted, bg_out);
+}
+
+void shift_bg_nocenter(const double *img, int n, float norm, int dx, int dy,
+                       const Tables &t, float *shifted, float &bg_out)
+{
+	shift_bg_nocenter_impl(img, n, norm, dx, dy, t, shifted, bg_out);
+}
+
+void mask_inplace_nocenter(const Tables &t, float bg, float *shifted)
+{
+	const int n = t.n;
+	const float *w = t.weight.data();
+	const int16_t *ol = t.outer_l.data(), *il = t.inner_l.data(), *ir = t.inner_r.data(), *or_ = t.outer_r.data();
+	const bool avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma");
+	for (int y = 0; y < n; y++)
+	{
+		float *sr = shifted + (size_t)y * n;
+		const float *wy = w + (size_t)y * n;
+		const int a = ol[y], b = il[y], c = ir[y], e = or_[y];
+		if (avx512)
+		{
+			if (a > 0) fill_f32_avx512(sr, a, bg);
+			if (b > a) mask_span_inplace_avx512(sr + a, wy + a, bg, b - a);
+			if (e > c) mask_span_inplace_avx512(sr + c, wy + c, bg, e - c);
+			if (n > e) fill_f32_avx512(sr + e, n - e, bg);
+		}
+		else
+		{
+			for (int x = 0; x < n; x++) sr[x] = sr[x] + wy[x] * (bg - sr[x]);
+		}
+	}
+}
+
+double forward_360_window_f64_centered(const Tables &t, const float *real, int cur, float scale,
+                                       double *out_f64, bool need_power, int power_first,
+                                       double *spectrum_out)
+{
+	return forward_360_window_f64_centered_avx512(t, real, cur, scale, out_f64, need_power, power_first, spectrum_out);
 }
 
 }

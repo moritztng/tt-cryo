@@ -56,6 +56,7 @@ struct Tables
 	float radius, edge;           // mask radius and width of its cosine edge, pixels
 	std::vector<float> weight;    // n*n: 0 inside the mask, raised cosine across the edge, 1 outside
 	double weight_sum;
+	std::vector<int16_t> outer_l, inner_l, inner_r, outer_r;  // per-row w==1 / w==0 span boundaries
 	std::vector<uint16_t> shell;  // n*(n/2+1): shell of each Fourier pixel, n/2+1 for the ones RELION skips
 	enum { BLOCK = 32 };          // rows or columns per FFT call; a block starts on a 64-byte boundary
 	void *rows[2];                // fftwf plans: BLOCK rows real to complex, and the n % BLOCK that remain
@@ -136,6 +137,19 @@ void mask_center_with_bg(const Tables &t, const float *in, float bg, float *out)
 
 // Vectorized float32 -> float64 low-frequency window extraction (Complex<double> layout: interleaved re/im).
 void window_f64(const float *f, int n, int cur, float scale, double *out);
+
+// Fast AVX-512 360x360 path: skips real-space quadrant swap (applies exact (-1)^(ky+kx) sign flip in
+// Fourier space), uses row-span masking in-place on `shifted` (eliminating work.real), and runs a
+// 16-wide AVX-512 mixed-radix 360x360 R2C 2D FFT fused with window_f64 and optional power accumulation.
+bool has_fft360_avx512();
+void shift_bg_nocenter(const float *img, int n, float norm, int dx, int dy,
+                       const Tables &t, float *shifted, float &bg_out);
+void shift_bg_nocenter(const double *img, int n, float norm, int dx, int dy,
+                       const Tables &t, float *shifted, float &bg_out);
+void mask_inplace_nocenter(const Tables &t, float bg, float *shifted);
+double forward_360_window_f64_centered(const Tables &t, const float *real, int cur, float scale,
+                                       double *out_f64, bool need_power, int power_first,
+                                       double *spectrum_out);
 
 // TT_RELION_RAW_SHM=<path>: lock-free shared-memory cache of raw n x n float32 particle images keyed by
 // part_id only (100% hit rate after iteration 1, bit-exact to .mrcs, ~54.6 GB for 105k x 360^2).
