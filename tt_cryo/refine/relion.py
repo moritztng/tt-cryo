@@ -711,6 +711,7 @@ class _Server:
                 v[:] = a
 
         with self.lock:
+            self.splat_rp = (int(r), int(pf))
             self._alone({"op": "splat", "dims": [*dims, pf, cap, icap]}, 4 * splat.words(*dims), fill)
 
     def splat_read(self, shape, init):
@@ -718,6 +719,28 @@ class _Server:
         with self.lock:
             mem = self._alone({"op": "splat_read", "dims": [*shape, *init]}, 8 * 3 * int(np.prod(shape)), lambda mem: None)
             return np.ndarray((*shape, 3), np.float64, mem).copy()
+
+    def splat_read_into(self, out, shape, init, out_lock):
+        """Read compact cubes directly from shm and accumulate into out float64 [Z, Y, X, 3]."""
+        from tt_cryo.refine import fast_ops, splat
+        rp = getattr(self, "splat_rp", None)
+        if rp is None:
+            return
+        r, pf = rp
+        org_def = splat.cubes(r, pf, splat.CUBE)
+        need = 16 + 8 * len(org_def) * ((splat.CUBE + 1)**3) * 3
+        if r <= 32:
+            need = max(need, 16 + 8 * len(splat.cubes(r, pf, 8)) * (9**3) * 3)
+        with self.lock:
+            mem = self._alone({"op": "splat_read", "dims": [*shape, *init], "compact": 1}, need, lambda mem: None)
+            C, n_cubes = (int(v) for v in np.ndarray((2,), np.int64, mem))
+            if n_cubes <= 0:
+                return
+            S = C + 1
+            org = org_def if C == splat.CUBE else splat.cubes(r, pf, C)
+            sums = np.ndarray((n_cubes, S**3 * 3), np.float64, mem, 16)
+            with out_lock:
+                fast_ops.splat_add_cubes_fast(out, sums, org, shape, init, S)
 
 
 class _ModelMiss(Exception):
@@ -967,15 +990,27 @@ def splat_volume(out_mv, Z, Y, X, init_z, init_y):
     active = [s for s in _srv if getattr(s, "splats", False)]
     if not active:
         return
+    out_lock = threading.Lock()
     if len(active) == 1:
-        out += active[0].splat_read((Z, Y, X), (init_z, init_y))
-        active[0].splats = False
+        s = active[0]
+        if hasattr(s, "splat_read_into") and getattr(s, "splat_rp", None) is not None:
+            s.splat_read_into(out, (Z, Y, X), (init_z, init_y), out_lock)
+        else:
+            out += s.splat_read((Z, Y, X), (init_z, init_y))
+        s.splats = False
         return
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    def _read_one(s, dst=out):
+        if hasattr(s, "splat_read_into") and getattr(s, "splat_rp", None) is not None:
+            s.splat_read_into(dst, (Z, Y, X), (init_z, init_y), out_lock)
+        else:
+            vol = s.splat_read((Z, Y, X), (init_z, init_y))
+            with out_lock:
+                dst += vol
     with ThreadPoolExecutor(max_workers=len(active)) as pool:
-        futs = {pool.submit(s.splat_read, (Z, Y, X), (init_z, init_y)): s for s in active}
+        futs = {pool.submit(_read_one, s): s for s in active}
         for fut in as_completed(futs):
-            out += fut.result()
+            fut.result()
             futs[fut].splats = False
 
 
