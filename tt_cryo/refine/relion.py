@@ -441,6 +441,10 @@ class _Server:
                         + (row_words if nrow else 0))
             t0 = time.time()
             buf = self._segment(need, k)
+            shm_name = (self.shm if k is None else self.segs[k]).name
+            if k is not None and not send:
+                self.lock.release()
+                lock_held = False
             o = 0
             for a in head_parts:
                 buf[o:o + a.size] = a.reshape(-1)
@@ -471,7 +475,12 @@ class _Server:
                 buf[o:o + a.size] = a.reshape(-1)
                 o += a.size
             t1 = time.time()
-            req = {"op": "d2", "shm": (self.shm if k is None else self.segs[k]).name, "dims": [N, R, O, P],
+            if not lock_held:
+                t_lk1 = time.time()
+                self.lock.acquire()
+                lock_wait += time.time() - t_lk1
+                lock_held = True
+            req = {"op": "d2", "shm": shm_name, "dims": [N, R, O, P],
                    "model": model, "model_sent": send,
                    "client": self.c}
             if ref_key is not None:
@@ -2446,6 +2455,25 @@ def native_claim(full, peek):
     return True
 
 
+def _use_own_counts(on, tn, same):
+    """Fast equivalent of _use_own(batch, same) using on/tn int64 arrays directly (no per-particle dicts)."""
+    if not _OWN_FORM or same or not _RESIDENT or _BACKEND != "ttnn":
+        return False
+    if int(tn.max()) > 512:
+        return False
+    if _OWN_FORM == 1 or _OWN_DIRECT:
+        return True
+    if len(tn) < 2:
+        return False
+    o_sum = int(on.sum())
+    if o_sum < _OWN_FORM:
+        return False
+    o_max = int(on.max())
+    on_pad = -(-o_max // 32) * 32
+    on_pad = on_pad if on_pad <= 256 else -(-on_pad // 256) * 256
+    return on_pad <= 1024 and len(tn) * on_pad <= 2 * o_sum
+
+
 def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv, lt_mv, tn_mv, ir_mv, ii_mv, w_mv,
                  fine, waits):
     """One batch the bridge cut and stacked. on [N] and tn [N]: orientations and translations each particle brought;
@@ -2459,51 +2487,59 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
         f32 = lambda mv: np.frombuffer(mv, dtype=np.float32)  # noqa: E731
         on, tn = (np.frombuffer(mv, dtype=np.int64) for mv in (on_mv, tn_mv))
         n = len(tn)
-        cuts_t, cuts_o = np.concatenate([[0], np.cumsum(tn)]), np.concatenate([[0], np.cumsum(on)])
         tx, ty = f32(tx_mv), f32(ty_mv)
         if same:
             eul, lo, eh = _orient(eul_mv, int(on[0]), None if window is None else f32(lo_mv))
-            batch = [{"eul": eul, "eh": eh, "tx": tx[a:b]} for a, b in zip(cuts_t, cuts_t[1:])]
-            same = _shared(batch)
+            if n == 1 and int(on[0]) <= 1024 and _OWN_DIRECT and _use_own_counts(on, tn, False):
+                same = any(e[2] == eh for e in _sets["kept"])
+            else:
+                same = True
         else:
             eul = f32(eul_mv).reshape(-1, 9)
             lo = None if window is None else f32(lo_mv)
-            batch = [{"eul": eul[a:b], "eh": i, "tx": tx[c:d]}
-                     for i, (a, b, c, d) in enumerate(zip(cuts_o, cuts_o[1:], cuts_t, cuts_t[1:]))]
         lt = None if window is None else f32(lt_mv)
-        own = _use_own(batch, same)
+        own = _use_own_counts(on, tn, same)
         cand = (window is not None) and (same or (own and _OWN_CAND))
         ir, ii, w = (f32(mv).reshape(n, -1) for mv in (ir_mv, ii_mv, w_mv))
         # a batch of fine calls on their own sets: the shell rows for the particles' wavg come with it (_wavg_fused)
         grid = _get_fine_grid(ir.shape[1], geom[8], geom[9]) if _WAVG_FUSED and _OWN_DIRECT and own and fine == n else None
-        res = diff2_coarse_batch(mdl_mv, eul, tx, ty, np.repeat(np.arange(n), tn), ir, ii, w, *geom, shared=same,
+        res = diff2_coarse_batch(mdl_mv, eul, tx, ty, np.repeat(np.arange(n, dtype=np.int64), tn), ir, ii, w, *geom,
+                                 shared=same,
                                  prior=(lo, lt, window) if cand else None,
-                                 own=[int(v) for v in on] if own else None, **({"shells": grid} if grid is not None else {}))
+                                 own=on.tolist() if own else None, **({"shells": grid} if grid is not None else {}))
         native_rows = None
         if grid is not None:
             res, rows = res
             if _native_wavg_fused and rows is not None and not cand and window is None:
                 native_rows = rows
             else:
-                _keep_fine([{"eul": b["eul"].copy(), "tx": b["tx"].copy(), "ty": ty[c:d].copy(), "ir": ir[i].copy(), "ii": ii[i].copy(),
-                             "w": w[i].copy(), "rows": r}
-                            for i, (b, r, c, d) in enumerate(zip(batch, rows or (), cuts_t, cuts_t[1:]))])
+                cuts_t = np.concatenate([[0], np.cumsum(tn)])
+                cuts_o = np.concatenate([[0], np.cumsum(on)])
+                _keep_fine([{"eul": (eul if same else eul[a:b]).copy(), "tx": tx[c:d].copy(), "ty": ty[c:d].copy(),
+                             "ir": ir[i].copy(), "ii": ii[i].copy(), "w": w[i].copy(), "rows": r}
+                            for i, (a, b, c, d, r) in enumerate(zip(cuts_o, cuts_o[1:], cuts_t, cuts_t[1:], rows or ()))])
         t_back = time.time()
         if not cand:
-            if own:
-                res = list(res)
-            elif same:
-                res = [res[a:b] for a, b in zip(cuts_t, cuts_t[1:])]
+            if own and window is None:
+                if not isinstance(res, list):
+                    res = list(res)
             else:
-                res = [res[a:b, c:d] for a, b, c, d in zip(cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
-            if window is not None:      # own sets: the window is cut per block here
-                ws = [_window(r, lo if len(on) == 1 else lo[c:d], lt[a:b], np.zeros(b - a, np.int64), 1, window)
-                      for r, a, b, c, d in zip(res, cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
-                res = (np.concatenate([w_[0] + np.int32(a) for w_, a in zip(ws, cuts_t)]),
-                       np.concatenate([w_[1] for w_ in ws]), np.concatenate([w_[2] for w_ in ws]),
-                       np.concatenate([w_[3] for w_ in ws]))
-            else:
-                res = [np.asarray(r, np.float32) for r in res]
+                cuts_t = np.concatenate([[0], np.cumsum(tn)])
+                cuts_o = np.concatenate([[0], np.cumsum(on)])
+                if own:
+                    res = list(res)
+                elif same:
+                    res = [res[a:b] for a, b in zip(cuts_t, cuts_t[1:])]
+                else:
+                    res = [res[a:b, c:d] for a, b, c, d in zip(cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
+                if window is not None:      # own sets: the window is cut per block here
+                    ws = [_window(r, lo if len(on) == 1 else lo[c:d], lt[a:b], np.zeros(b - a, np.int64), 1, window)
+                          for r, a, b, c, d in zip(res, cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
+                    res = (np.concatenate([w_[0] + np.int32(a) for w_, a in zip(ws, cuts_t)]),
+                           np.concatenate([w_[1] for w_ in ws]), np.concatenate([w_[2] for w_ in ws]),
+                           np.concatenate([w_[3] for w_ in ws]))
+                else:
+                    res = [np.asarray(r, np.float32) for r in res]
         if window is not None:
             res = (np.ascontiguousarray(res[0], np.int32), np.ascontiguousarray(res[1], np.int32),
                    np.ascontiguousarray(res[2], np.float32), np.ascontiguousarray(res[3], np.float64))
