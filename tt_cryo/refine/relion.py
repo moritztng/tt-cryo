@@ -206,7 +206,7 @@ class _Server:
         self.lhs_key = None                 # key of the lhs this server's chip holds
         self.model_key = None               # most recently used model key (resident diff2)
         self.held_models = set()            # model keys currently cached on this chip
-        self.c = {"calls": 0, "bytes": 0, "rt_s": 0.0, "copy_s": 0.0}   # echoed into the server's exit line
+        self.c = {"calls": 0, "bytes": 0, "rt_s": 0.0, "copy_s": 0.0, "lock_s": 0.0}   # echoed into the server's exit line
         # staged hand-over (TT_RELION_STAGE): two requests may be with the server at once, each in a segment of its own
         self.segs, self.busy, self.drop = {}, [False, False], []
         self.sent = self.got = 0            # staged requests written / replies read: replies come in that order
@@ -399,13 +399,15 @@ class _Server:
         # Staged: the request is written while the chip may still run the batch before it, into the slot's own
         # segment; the server reads it the moment it has answered that one. The lock covers the writing only, and
         # the replies are read in the order the requests were written.
-        k, held = None, True
+        k, lock_held = None, True
+        t_lk0 = time.time()
         self.lock.acquire()
+        lock_wait = time.time() - t_lk0
         try:
-            held = getattr(self, "held_models", None)
-            if held is None:
-                held = self.held_models = ({self.model_key} if self.model_key is not None else set())
-            send = model[0] not in held
+            held_models = getattr(self, "held_models", None)
+            if held_models is None:
+                held_models = self.held_models = ({self.model_key} if self.model_key is not None else set())
+            send = model[0] not in held_models
             if _STAGE:
                 if send:
                     # Keep large one-time model uploads on slot 0 so slot 1 never grows to hold a 1.4 GB volume.
@@ -495,7 +497,7 @@ class _Server:
             if k is not None:
                 my, self.sent = self.sent, self.sent + 1
                 self.lock.release()
-                held = False
+                lock_held = False
                 with self.turn:
                     while self.got != my:
                         self.turn.wait()
@@ -554,8 +556,9 @@ class _Server:
                 c["bytes"] += need
                 c["rt_s"] = round(c["rt_s"] + t2 - t1, 4)
                 c["copy_s"] = round(c["copy_s"] + t1 - t0 + time.time() - t2, 4)
+                c["lock_s"] = round(c.get("lock_s", 0.0) + lock_wait, 4)
         finally:
-            if held:
+            if lock_held:
                 self.lock.release()
             if k is not None:
                 with self.turn:
@@ -952,8 +955,12 @@ def _idle(full=False, guests=True):
     """Staged hand-over, under _glock: a chip with nothing on it, or, for a full batch, one that runs a batch and has
     none waiting behind it (that batch is then with the server before the chip is free). Ties go to the chip whose
     running batch started earliest (finishes soonest). With every chip of the rank running, an idle chip of another
-    rank comes before the place behind a running batch (_guest)."""
-    s = min(_srv, key=lambda v: (v.inflight, getattr(v, "t_sent", 0.0)))
+    rank comes before the place behind a running batch (_guest). Chips running an exclusive op (_alone_busy, e.g.
+    splat) are skipped so d2 batches do not block behind self.lock."""
+    avail = [v for v in _srv if not getattr(v, "_alone_busy", False)]
+    if not avail:
+        return _guest() if (_GUEST_IDLE and guests) else None
+    s = min(avail, key=lambda v: (v.inflight, getattr(v, "t_sent", 0.0)))
     if s.inflight and _GUEST_IDLE and guests:
         s = _guest() or s
     return s if s.inflight == 0 or (full and s.inflight == 1) else None
@@ -997,10 +1004,15 @@ def splat_batch(eul, wimg, cnt, timg, tw, rows, O, K, n, r, pf):
     from tt_cryo.refine import splat
     arrays = [np.frombuffer(b, dtype, int(np.prod(shape))).reshape(shape) for b, (_, dtype, shape) in zip((eul, wimg, cnt, timg, tw, rows), splat.fields(O, K, n, r))]
     s = _server()
+    with _gcv:
+        s._alone_busy = True
     try:
         s.splat(arrays, r, int(pf), _SPLAT_BATCH, _SPLAT_BATCH // 2)
         s.splats = True
     finally:
+        with _gcv:
+            s._alone_busy = False
+            _gcv.notify_all()
         _done(s)
 
 
@@ -2231,6 +2243,7 @@ def _batch_line():
           f"rank_cpu_s={time.process_time():.1f} bridge_cpu_s={_cpu['C']:.1f}+{_cpu['F']:.1f} "
           f"lead_s={_stats['lead_s']:.1f} share_s={_stats['share_s']:.1f} "
           f"copy_s={sum(s_.c.get('copy_s', 0) for s_ in _srv):.1f} "
+          f"lock_s={sum(s_.c.get('lock_s', 0) for s_ in _srv):.1f} "
           f"rt_s={sum(s_.c.get('rt_s', 0) for s_ in _srv):.1f} "
           f"lead_cpu_s={_stats['lead_cpu_s']:.1f} "
           f"wait_s={_waits['stand']:.1f}+{_waits['queue']:.1f}+{_waits['chip']:.1f}+{_waits['wake']:.1f} "
