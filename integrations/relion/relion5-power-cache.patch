@@ -1,0 +1,31 @@
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -546,17 +546,24 @@
+ 
+                     // The masked transform, for alignment and classification, and its power per shell
+                     TTPrep::mask_center_with_bg(tables, shifted, bg, work.real);
+-                    TTPrep::forward(tables, work.real, work.freq, n/2 + 1);
++                    op.highres_Xi2_img.at(img_id) = 0.;
++                    bool power_hit = false;
++                    if (cur < n)
++                    {
++                        op.power_img.at(img_id).resize(n/2 + 1);
++                        power_hit = TTPrep::power_cache_lookup(part_id, dx, dy, tables, normcorr_val, cur/2 + 1,
++                                                               op.power_img.at(img_id).data, op.highres_Xi2_img.at(img_id));
++                    }
++                    TTPrep::forward(tables, work.real, work.freq, (cur < n && !power_hit) ? (n/2 + 1) : (cur/2 + 1));
+                     if (sizeof(RFLOAT) == sizeof(double))
+                         TTPrep::window_f64(fouriers, n, cur, scale, (double*)Fimg.data);
+                     else
+                         TTPrep::window(fouriers, n, cur, scale, Fimg.data);
+-                    op.highres_Xi2_img.at(img_id) = 0.;
+-                    if (cur < n)
++                    if (cur < n && !power_hit)
+                     {
+-                        op.power_img.at(img_id).resize(n/2 + 1);
+                         op.highres_Xi2_img.at(img_id) = TTPrep::power(tables, fouriers, scale, cur/2 + 1, op.power_img.at(img_id).data);
++                        TTPrep::power_cache_store(part_id, dx, dy, tables, normcorr_val, op.power_img.at(img_id).data);
+                     }
+                 }
+             }
+             CTOC(accMLO->timer,"ttPrep");

@@ -165,6 +165,15 @@ inline void window(const float *f, int n, int cur, float scale, C *out)
 // spectrum[s] = sum of |f * scale|^2 over shell s, for s in 0..n/2. Returns the sum over shells >= first.
 double power(const Tables &t, const float *f, float scale, int first, double *spectrum);
 
+// Per-particle lock-free cache of the unnormalised (normcorr_val == 1) masked power spectrum, keyed by
+// (part_id, dx, dy, n, radius, edge). ~1.5 KB per particle (~78 MB/rank for 52k particles). On a hit
+// when cur < n, the caller runs the masked FFT for cur/2+1 columns instead of n/2+1 and skips power().
+// Controlled by TT_RELION_POWER_CACHE (default 1; set 0 to disable).
+bool power_cache_lookup(long part_id, int dx, int dy, const Tables &t,
+                        float normcorr_val, int first, double *spectrum_out, double &high_out);
+void power_cache_store(long part_id, int dx, int dy, const Tables &t,
+                       float normcorr_val, const double *spectrum_in);
+
 // The CTF image of a plain optics group: no magnification matrix, no even Zernike offset, no dose weighting,
 // no CTF padding. CTF::getFftwImage calls CTF::getCTF per pixel, which evaluates the phase, one sin and one
 // exp through libm. Here the phase of a row is computed with the same double-precision expressions, then
