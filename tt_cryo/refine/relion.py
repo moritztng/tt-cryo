@@ -480,7 +480,7 @@ class _Server:
             if ans[:1] != ["ok"]:
                 raise RuntimeError("device server died, rc=%s" % self.p.poll())
             t2 = time.time()
-            if own is not None:
+            if own is not None and prior is None:
                 cut = np.cumsum(nt * np.asarray(own))[:-1]
                 out = [b.reshape(t_, -1) for b, t_ in zip(np.split(buf[o:o + nout].copy(), cut), nt)]
                 if nrow:
