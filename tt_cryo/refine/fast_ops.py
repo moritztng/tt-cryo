@@ -1471,6 +1471,57 @@ void gather_img3_c(const float *xr, const float *xi, const float *w,
     }
 }
 
+void direct_pages_par_c(const int64_t * __restrict__ ids, int n_ids,
+                        const int64_t * __restrict__ r0,
+                        const float * __restrict__ tx, const float * __restrict__ ty,
+                        int s0, int n, int W, double xm, double ym, int zero,
+                        float * __restrict__ par_f) {
+    const int stride = 4 * W + 16;
+    const double tp = 6.283185307179586476925286766559;
+    double max_cx = 0.0, max_cy = 0.0;
+    for (int j = 0; j < n_ids; j++) {
+        const int64_t i = ids[j];
+        const int64_t base = r0[i] + s0;
+        int64_t k = r0[i + 1] - r0[i] - s0;
+        if (k > W) k = W;
+        if (k < 0) k = 0;
+        for (int64_t t = 0; t < k; t++) {
+            const double ax = fabs((double)tx[base + t]);
+            const double ay = fabs((double)ty[base + t]);
+            if (ax > max_cx) max_cx = ax;
+            if (ay > max_cy) max_cy = ay;
+        }
+    }
+    const double q = ldexp(1.0, 23 - (int)ceil(log2((max_cx * xm + max_cy * ym) / tp + 1.0)));
+    memset(par_f, 0, (size_t)n * (size_t)stride * sizeof(float));
+    uint32_t *par_u = (uint32_t *)par_f;
+    for (int j = 0; j < n; j++) {
+        par_u[(size_t)j * (size_t)stride + (size_t)(4 * W)] = 0xFFFFFFFFu;
+    }
+    for (int j = 0; j < n_ids; j++) {
+        const int64_t i = ids[j];
+        const int64_t base = r0[i] + s0;
+        const int64_t rem = r0[i + 1] - r0[i] - s0;
+        int64_t k = rem;
+        if (k > W) k = W;
+        if (k < 0) k = 0;
+        float *row = par_f + (size_t)j * (size_t)stride;
+        for (int64_t t = 0; t < k; t++) {
+            const double vx = (double)tx[base + t];
+            const double vy = (double)ty[base + t];
+            const double a = rint(vx / tp * q) / q;
+            const double b = rint(vy / tp * q) / q;
+            row[4 * t + 0] = (float)a;
+            row[4 * t + 1] = (float)b;
+            row[4 * t + 2] = (float)(vx - tp * a);
+            row[4 * t + 3] = (float)(vy - tp * b);
+        }
+        if (zero && rem >= 0 && rem < W) {
+            par_u[(size_t)j * (size_t)stride + (size_t)(4 * W)] = (uint32_t)rem;
+        }
+    }
+}
+
 """
 
 _LIB = None
@@ -1640,6 +1691,13 @@ def _load_lib():
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
         ]
         lib.gather_img3_c.restype = None
+        lib.direct_pages_par_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.direct_pages_par_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -2151,5 +2209,23 @@ def gather_img3_fast(xr, xi, w, keep_i32, out_xr, out_xi, out_w, corr_scale: flo
         xr.ctypes.data, xi.ctypes.data, w.ctypes.data,
         keep_i32.ctypes.data, out_xr.ctypes.data, out_xi.ctypes.data, out_w.ctypes.data,
         N, src_P, dst_P, float(corr_scale),
+    )
+    return True
+
+
+def direct_pages_par_fast(ids, r0, tx, ty, s0: int, n: int, W: int, xm: float, ym: float, zero: bool, par_f_out):
+    """Build direct_pages parameter buffer [n, 4*W+16] float32 in C without temporary numpy arrays."""
+    lib = _load_lib()
+    if lib is None or tx.dtype != np.float32 or ty.dtype != np.float32:
+        return False
+    ids_c = np.ascontiguousarray(ids, dtype=np.int64)
+    r0_c = np.ascontiguousarray(r0, dtype=np.int64)
+    tx_c = tx if tx.flags.c_contiguous else np.ascontiguousarray(tx, dtype=np.float32)
+    ty_c = ty if ty.flags.c_contiguous else np.ascontiguousarray(ty, dtype=np.float32)
+    lib.direct_pages_par_c(
+        ids_c.ctypes.data, int(ids_c.shape[0]), r0_c.ctypes.data,
+        tx_c.ctypes.data, ty_c.ctypes.data,
+        int(s0), int(n), int(W), float(xm), float(ym), 1 if zero else 0,
+        par_f_out.ctypes.data,
     )
     return True
