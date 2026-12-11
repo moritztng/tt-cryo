@@ -494,7 +494,7 @@ class _Server:
             if prior is not None:
                 req["prior"] = [float(prior[2]), cap]
             if own is not None:
-                req["own"], req["own_out"] = [int(v) for v in own], nout
+                req["own"], req["own_out"] = (own if isinstance(own, list) else [int(v) for v in own]), nout
             if nrow:
                 req["shells"], req["rows_out"] = int(shells[1]), nrow
                 if rows_f32:
@@ -1277,7 +1277,7 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
         shells = None if (neg_orig.size > 0 and fast_ops.any_nonzero_cols_fast(corr_2d, neg_orig)) else (ires_f32, shells[1])
     ref_key = ("%s.%s.%d.%s.%d" % (model[0], _eul_hex(eul), x.size, xy_hex, geom[5]) if shared else None)
     prior_arg = None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP)
-    tail = (f32(tx), f32(ty), f32(pn), ref_key, prior_arg, own) + ((shells,) if shells is not None else ())
+    tail = (f32(tx), f32(ty), pn, ref_key, prior_arg, own) + ((shells,) if shells is not None else ())
     wrap = (lambda got: (got, None)) if rows and shells is None else (lambda got: got)
     s = _server()
     def _call(srv):
