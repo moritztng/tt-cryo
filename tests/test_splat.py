@@ -276,14 +276,15 @@ def test_chip_read_cubes_allocates_on_device_and_batch_reuses_buffers():
 
     rng = np.random.default_rng(7)
     b1 = _batch(rng, chip.r, 1, 4)
+    n1 = len(b1[5])
     chip.batch(*b1)
-    img_buf = chip._img
-    assert img_buf is not None and img_buf.shape == (chip.I * (2 * chip.r + 1), (chip.r + 1) * 2)
+    assert chip._img is None
+    assert ran[-1][2] == (n1 * (2 * chip.r + 1), (chip.r + 1) * 2)
     b2 = _batch(rng, chip.r, 1, 2)
     n2 = len(b2[5])
     chip.batch(*b2)
-    assert chip._img is img_buf
-    assert not chip._img[n2 * (2 * chip.r + 1):].any()
+    assert chip._img is None
+    assert ran[-1][2] == (n2 * (2 * chip.r + 1), (chip.r + 1) * 2)
 
 
 def test_splat_serve_compact_f32():
