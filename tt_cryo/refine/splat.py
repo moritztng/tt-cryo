@@ -187,7 +187,7 @@ class Chip:
     stays in the chip's DRAM from batch to batch; a batch holds up to `planes` planes (nplanes()) and `images` images
     (fewer cost no rebuild)."""
 
-    def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024, procs=1):
+    def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024, procs=2):
         import ttnn
         from tt_cryo.primitives import core_split
 
@@ -262,8 +262,6 @@ class Chip:
         hdr, nrm = np.zeros((2 * self.O, HW), np.uint32), np.zeros((1, self.O * 3), np.uint32)
         hdr[:len(h)], nrm[0, :m.size] = h, m.reshape(-1)
         img = np.asarray(rows, np.float32).reshape(n * R, W * 2)
-        if n < self.I:                                      # the program is built for `images` images: a short batch is padded
-            img = np.concatenate([img, np.zeros(((self.I - n) * R, W * 2), np.float32)])
         self.head, self.norm, img = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
         t1 = time.perf_counter()
         self._run(2, len(h), img)

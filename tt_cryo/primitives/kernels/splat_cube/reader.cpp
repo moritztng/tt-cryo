@@ -14,7 +14,14 @@ namespace splat_cube {
 // acc[0..2] += g * (int64)(vhi:vlo), g <= 2^31
 inline void add96(uint32_t* acc, uint32_t g, uint32_t vlo, uint32_t vhi) {
     const uint64_t lo = (uint64_t)g * vlo;
-    const int64_t mid = (int64_t)(uint64_t)g * (int32_t)vhi + (int64_t)(lo >> 32);
+    int64_t mid;
+    if (vhi == 0) {
+        mid = (int64_t)(lo >> 32);
+    } else if (vhi == 0xffffffffu) {
+        mid = (int64_t)(lo >> 32) - (int64_t)g;
+    } else {
+        mid = (int64_t)(uint64_t)g * (int32_t)vhi + (int64_t)(lo >> 32);
+    }
     const uint32_t t0 = (uint32_t)lo, t1 = (uint32_t)mid, t2 = (uint32_t)(mid >> 32);
     const uint32_t a0 = acc[0] + t0;
     const uint32_t c0 = a0 < t0;
@@ -27,16 +34,27 @@ inline void add96(uint32_t* acc, uint32_t g, uint32_t vlo, uint32_t vhi) {
 // one pixel into the cube at `v` (9 words a voxel), S voxels a side
 inline void pixel(uint32_t* v, const uint32_t* p, uint32_t S) {
     const uint32_t one = 1u << 30, fx = p[1], fy = p[2], fz = p[3];
+    const uint32_t fx0 = one - fx, fy0 = one - fy, fz0 = one - fz;
+    const uint32_t r0 = p[4], r1 = p[5], i0 = p[6], i1 = p[7], w0 = p[8], w1 = p[9];
     uint32_t* q = v + 9 * p[0];
+    const uint32_t stride_y = 9 * S, stride_z = 9 * S * S;
     for (uint32_t dz = 0; dz < 2; ++dz) {
+        const uint64_t fzv = dz ? fz : fz0;
+        uint32_t* qz = q + dz * stride_z;
         for (uint32_t dy = 0; dy < 2; ++dy) {
-            const uint64_t zy = ((uint64_t)(dz ? fz : one - fz) * (dy ? fy : one - fy) + (1u << 28)) >> 29;   // Q31
-            uint32_t* c = q + 9 * ((dz * S + dy) * S);
-            for (uint32_t dx = 0; dx < 2; ++dx, c += 9) {
-                const uint32_t g = (uint32_t)((zy * (dx ? fx : one - fx) + (1u << 29)) >> 30);                 // Q31
-                add96(c, g, p[4], p[5]);
-                add96(c + 3, g, p[6], p[7]);
-                add96(c + 6, g, p[8], p[9]);
+            const uint64_t zy = (fzv * (dy ? fy : fy0) + (1u << 28)) >> 29;   // Q31
+            uint32_t* c = qz + dy * stride_y;
+            const uint32_t g0 = (uint32_t)((zy * fx0 + (1u << 29)) >> 30);   // Q31
+            if (g0) {
+                add96(c, g0, r0, r1);
+                add96(c + 3, g0, i0, i1);
+                add96(c + 6, g0, w0, w1);
+            }
+            const uint32_t g1 = (uint32_t)((zy * fx + (1u << 29)) >> 30);    // Q31
+            if (g1) {
+                add96(c + 9, g1, r0, r1);
+                add96(c + 12, g1, i0, i1);
+                add96(c + 15, g1, w0, w1);
             }
         }
     }
@@ -167,6 +185,9 @@ inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_
     const bool strict = h[18] & 1;
     const uint32_t T = h[20] & 0xff, sh = 31 + (h[20] >> 8);
     const int32_t C = (int32_t)S - 1;
+    uint64_t wsum = 0;
+    for (uint32_t k = 0; k < T; ++k) wsum += h[22 + 2 * k];
+    const uint32_t wsum_lo = (uint32_t)wsum, wsum_hi = (uint32_t)(wsum >> 32);
     int64_t yc = 0;                                         // the row of twice the centre, Q43
     for (uint32_t i = 0; i < 3; ++i) yc += a1[i] * (2 * lo[i] + C);
     const int32_t ym = (int32_t)(yc >> 43), dy = 7 * C / 16 + 2;   // sqrt(3) C / 4 pixels
@@ -178,19 +199,38 @@ inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_
         const uint32_t* s[TM];
         for (uint32_t k = 0; k < T; ++k) s[k] = run(h[21 + 2 * k] + yr, (uint32_t)x0, len, k);
         const uint32_t* w = run(h[19] + yr, (uint32_t)x0, len, T);
+        int64_t X0 = a0[0] * x0 + a1[0] * y;
+        int64_t X1 = a0[1] * x0 + a1[1] * y;
+        int64_t X2 = a0[2] * x0 + a1[2] * y;
         sync();
-        for (uint32_t i = 0; i < len; ++i) {
+        for (uint32_t i = 0; i < len; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
             if ((int32_t)w[2 * i] <= 0) continue;           // fp32 bits: zero or negative
             uint32_t acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, p[10];
-            const int64_t fw = fix(w[2 * i]);
             for (uint32_t k = 0; k < T; ++k) {
+                const uint32_t hk = h[22 + 2 * k];
                 const int64_t re = fix(s[k][2 * i]), im = fix(s[k][2 * i + 1]);
-                add96(acc, h[22 + 2 * k], (uint32_t)re, (uint32_t)(re >> 32));
-                add96(acc + 3, h[22 + 2 * k], (uint32_t)im, (uint32_t)(im >> 32));
-                add96(acc + 6, h[22 + 2 * k], (uint32_t)fw, (uint32_t)(fw >> 32));
+                add96(acc, hk, (uint32_t)re, (uint32_t)(re >> 32));
+                add96(acc + 3, hk, (uint32_t)im, (uint32_t)(im >> 32));
+            }
+            const int64_t fw = fix(w[2 * i]);
+            const uint32_t fw_lo = (uint32_t)fw, fw_hi = (uint32_t)(fw >> 32);
+            add96(acc + 6, wsum_lo, fw_lo, fw_hi);
+            if (wsum_hi) {
+                const uint64_t hi_lo = (uint64_t)wsum_hi * fw_lo;
+                const int64_t hi_mid = (int64_t)(uint64_t)wsum_hi * (int32_t)fw_hi + (int64_t)(hi_lo >> 32);
+                const uint32_t t1 = (uint32_t)hi_lo, t2 = (uint32_t)hi_mid;
+                const uint32_t a1_ = acc[7] + t1;
+                acc[7] = a1_;
+                acc[8] += t2 + (a1_ < t1);
             }
             const int64_t f[3] = {rnd(acc, sh), strict ? -rnd(acc + 3, sh) : rnd(acc + 3, sh), rnd(acc + 6, sh)};
-            place(a0, a1, lo, S, x0 + (int32_t)i, y, p);
+            const uint32_t c0 = (uint32_t)((int32_t)(X0 >> 40) - lo[0]);
+            const uint32_t c1 = (uint32_t)((int32_t)(X1 >> 40) - lo[1]);
+            const uint32_t c2 = (uint32_t)((int32_t)(X2 >> 40) - lo[2]);
+            p[0] = (c2 * S + c1) * S + c0;
+            p[1] = (uint32_t)(((X0 & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
+            p[2] = (uint32_t)(((X1 & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
+            p[3] = (uint32_t)(((X2 & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
             for (uint32_t k = 0; k < 3; ++k) { p[4 + 2 * k] = (uint32_t)f[k]; p[5 + 2 * k] = (uint32_t)(f[k] >> 32); }
             pixel(v, p, S);
             ++n;
@@ -279,15 +319,17 @@ void kernel_main() {
             const uint32_t c = (uint32_t)deal[0];
             const int32_t* lo = deal + 1;
             load(c);
-            for (uint32_t r = 0; r < nh; ++r) {
-                if (!splat_cube::near(nrm + 3 * (r / 2), lo, S - 1)) continue;
-                noc_async_read_page(r, sh, lh);
-                noc_async_read_barrier();
-                splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k) {
-                    const uint32_t off = x0 * 8, al = off & ~63u, at = lp + k * SB;   // DRAM reads start on a 64-byte boundary
-                    noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * 8);
-                    return reinterpret_cast<const uint32_t*>(at) + (off - al) / 4;
-                }, [] { noc_async_read_barrier(); });
+            for (uint32_t o = 0; o < nh; o += 2) {
+                if (!splat_cube::near(nrm + 3 * (o >> 1), lo, S - 1)) continue;
+                for (uint32_t h_idx = o; h_idx < o + 2 && h_idx < nh; ++h_idx) {
+                    noc_async_read_page(h_idx, sh, lh);
+                    noc_async_read_barrier();
+                    splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k) {
+                        const uint32_t off = x0 * 8, al = off & ~63u, at = lp + k * SB;   // DRAM reads start on a 64-byte boundary
+                        noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * 8);
+                        return reinterpret_cast<const uint32_t*>(at) + (off - al) / 4;
+                    }, [] { noc_async_read_barrier(); });
+                }
             }
             store(c);
         }
