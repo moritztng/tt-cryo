@@ -95,7 +95,7 @@ __attribute__((noinline)) void sfpu_coords_fused_face() {
                 fx = fx - 1.0f;
                 ix = ix - 1;
             } v_endif;
-            sfpi::dst_reg[0] = px - fx;
+            sfpi::dst_reg[0] = v - fx;
             sfpi::vUInt ux = sfpi::vUInt(ix);
             of = ux & 3u;
             pk |= (ux >> 2) << 7;
@@ -110,7 +110,7 @@ __attribute__((noinline)) void sfpu_coords_fused_face() {
                 fy_i = fy_i - 1.0f;
                 iy = iy - 1;
             } v_endif;
-            sfpi::dst_reg[1 * S] = py - (fy_i - g_iy_f);
+            sfpi::dst_reg[1 * S] = v - fy_i;
             sfpi::vUInt uy = sfpi::vUInt(iy);
             sfpi::vUInt dy = uy & 3u;
             of += (dy << 2) + dy;
@@ -126,7 +126,7 @@ __attribute__((noinline)) void sfpu_coords_fused_face() {
                 fz_i = fz_i - 1.0f;
                 iz = iz - 1;
             } v_endif;
-            sfpi::dst_reg[2 * S] = pz - (fz_i - g_iz_f);
+            sfpi::dst_reg[2 * S] = v - fz_i;
             sfpi::vUInt uz = sfpi::vUInt(iz);
             sfpi::vUInt dz = uz & 3u;
             of += (dz << 4) + (dz << 3) + dz;
