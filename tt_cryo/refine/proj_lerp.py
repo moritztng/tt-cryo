@@ -937,7 +937,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         OB = min(PROJ_OB, ob_cap, max(1, w1))
         fold_b = (9 * _PAGE + 64 * NG) if fold == 4 else (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
         out_tiles = 8 if fold == 4 else 2 * T
-        fixed_b = (98 + out_tiles + NG * NA + T) * _PAGE + fold_b + 64 * (OB + 1)
+        fixed_b = (96 + out_tiles + NG * NA + T) * _PAGE + fold_b + 64 * (OB + 1)
         while OB > 1 and fixed_b + (NG * T) * OB * _PAGE > 1420 * 1024:
             OB -= 1
         if OB > 3 and fixed_b + (NG * T) * OB * _PAGE + NG * NA * _PAGE > 1420 * 1024:
@@ -1004,7 +1004,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         CB_QF = 12
         if OB > 1:
             cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
-                   cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 2),
+                   cb(CB_STAGE, u32, 256 * 1024, 1),
                    cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, 64, OB),
                    cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2), cb(CB_ROT, f32, 64, 1),
                    cb(CB_A, f32, _PAGE, cb_a_depth), cb(CB_GB, f32, _PAGE, 2),
@@ -1015,13 +1015,13 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
             cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
         else:
             cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
-                   cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 2), cb(CB_OUT, f32, _PAGE, 4),
+                   cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_OUT, f32, _PAGE, 4),
                    cb(CB_C, f32, 64, 1), cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2),
                    cb(CB_ROT, f32, 64, 1)]
             if T:
                 cbs += [cb(CB_A, f32, _PAGE, max(2, NG) * NA if fold == 4 else 2 * NA), cb(CB_GB, f32, _PAGE, 2),
                         cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T), cb(CB_B, f32, _PAGE, 4)]
-                cbs[5] = cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T)
+                cbs[4] = cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T)
                 cbs += [cb(CB_FOLD, u32, 256 * NG, 1)] if fold == 1 else []
                 cbs += [cb(CB_FOLD, u32, 8 * SP, T), cb(CB_MAP, u32, _PAGE, 1)] if fold == 2 else []
                 cbs += [cb(CB_FOLD, u32, 4 * SP, T + 2), cb(CB_MAP, u32, _PAGE, 1)] if fold == 3 else []
@@ -1032,9 +1032,9 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         wct = acc(out) + acc(lane_map) + acc(table_blk16) + acc(img) + [int(T > 0), fold, OB, ca_pre]
         cct = [(1 if PROJ_OB_PIPE else 0) if OB > 1 else AHEAD, int(T > 0), OB, int(fold == 4)]
         r_src, w_src, c_src = src("reader.cpp"), src("writer.cpp"), src("compute.cpp")
-        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for i in (CB_V, CB_F, CB_SC, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_QF, CB_A, CB_GB, CB_ACC, CB_B, 20):
+        for i in (CB_V, CB_F, CB_SC, CB_C, CB_XY, CB_P, CB_Q, CB_QF, CB_A, CB_GB, CB_ACC, CB_B, 20):
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
         sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
