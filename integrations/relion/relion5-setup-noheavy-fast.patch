@@ -1,0 +1,119 @@
+--- a/src/ml_model.cpp
++++ b/src/ml_model.cpp
+@@ -1523,32 +1523,44 @@
+ 	for (int iclass = 0; iclass < PPref.size(); iclass++)
+ 	{
+ 
++		if(PPrefRank.size() > 1)
++			do_heavy = PPrefRank[iclass];
++
+ 		MultidimArray<RFLOAT> Irefp;
++		MultidimArray<RFLOAT> *Iref_use = &Irefp;
+ 		if (nr_bodies > 1)
+ 		{
+ 			// ibody deals with overlapping bodies here, as iclass can be larger than nr_bodies when bodies overlap,
+ 			// but there are only nr_bodies Iref; ibody is the number of the original body (max nr_bodies)
+ 			int ibody = pointer_body_overlap_inv[iclass];
+-			Irefp = Iref[ibody] * masks_bodies[iclass];
+-			// Place each body with its center-of-mass in the center of the box
+-			selfTranslate(Irefp, -com_bodies[ibody], DONT_WRAP);
++			if (do_heavy)
++			{
++				Irefp = Iref[ibody] * masks_bodies[iclass];
++				// Place each body with its center-of-mass in the center of the box
++				selfTranslate(Irefp, -com_bodies[ibody], DONT_WRAP);
++			}
++			else
++			{
++				Iref_use = &Iref[ibody];
++			}
+ 		}
+-		else
++		else if (do_heavy)
+ 		{
+ 			Irefp = Iref[iclass];
+ 		}
+-
+-		if(PPrefRank.size() > 1)
+-			do_heavy = PPrefRank[iclass];
++		else
++		{
++			Iref_use = &Iref[iclass];
++		}
+ 
+ 		if (update_tau2_spectra && iclass < nr_classes * nr_bodies)
+ 		{
+-			PPref[iclass].computeFourierTransformMap(Irefp, tau2_class[iclass], current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
++			PPref[iclass].computeFourierTransformMap(*Iref_use, tau2_class[iclass], current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
+ 		}
+ 		else
+ 		{
+ 			MultidimArray<RFLOAT> dummy;
+-			PPref[iclass].computeFourierTransformMap(Irefp, dummy, current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
++			PPref[iclass].computeFourierTransformMap(*Iref_use, dummy, current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
+ 		}
+ 	}
+ 
+--- a/src/projector.cpp
++++ b/src/projector.cpp
+@@ -293,8 +293,6 @@
+ 	case 2:
+ 		if(do_heavy)
+ 			Mpad.initZeros(padoridim, padoridim);
+-		else
+-			Mpad.reshape(padoridim, padoridim);
+ 		if (data_dim == 2)
+ 			normfft = (RFLOAT)(padding_factor * padding_factor);
+ 		else
+@@ -303,10 +301,6 @@
+ 	case 3:
+ 		if(do_heavy && !pruned)
+ 			Mpad.initZeros(padoridim, padoridim, padoridim);
+-		else if (pruned)
+-			;
+-		else
+-			Mpad.reshape(padoridim, padoridim, padoridim);
+ 		if (data_dim == 3)
+ 			normfft = (RFLOAT)(padding_factor * padding_factor * padding_factor);
+ 		else
+@@ -460,18 +454,19 @@
+ 			}
+ 			else
+ #endif
+-			griddingCorrect(vol_in);
+-		else
+-			vol_in.setXmippOrigin();
+-	}
++				griddingCorrect(vol_in);
++		}
+ 
+-	TIMING_TOC(TIMING_GRID);
++		TIMING_TOC(TIMING_GRID);
+ 
+-	TIMING_TIC(TIMING_PAD);
++		TIMING_TIC(TIMING_PAD);
+ 
+-	// Pad translated map with zeros
+-	vol_in.setXmippOrigin();
+-	Mpad.setXmippOrigin();
++		// Pad translated map with zeros
++		if (do_heavy)
++		{
++			vol_in.setXmippOrigin();
++			Mpad.setXmippOrigin();
++		}
+ 	if(do_heavy && !pruned)
+ 	{
+ #if defined _CUDA_ENABLED || defined _HIP_ENABLED
+@@ -598,7 +593,10 @@
+ 	Mpad.clear();
+ 
+ 	// Resize data array to the right size and initialise to zero
+-	initZeros(current_size);
++	if (do_heavy)
++		initZeros(current_size);
++	else
++		initialiseData(current_size);
+ 
+ 	// Fill data only for those points with distance to origin less than max_r
+ 	// (other points will be zero because of initZeros() call above

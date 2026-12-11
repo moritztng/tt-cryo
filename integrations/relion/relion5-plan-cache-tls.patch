@@ -1,0 +1,41 @@
+--- a/src/acc/acc_projector_plan_impl.h
++++ b/src/acc/acc_projector_plan_impl.h
+@@ -195,19 +195,32 @@
+ 	{
+ 		tt_scalars = TTCoarsePlan::Scalars(sampling.random_perturbation, sampling.getAngularSampling(), nr_dir, nr_psi,
+ 				idir_min, idir_max, ipsi_min, ipsi_max, iclass, sampling.is_3D, inverseMatrix);
++		tt_live.reserve(idir_max - idir_min + 1);
+ 		for (unsigned long idir = idir_min; idir <= idir_max; idir++)
+ 			tt_live.push_back(DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], idir) > 0.);
+ 		if (L_.mdimx == 3 && L_.mdimy == 3)
+ 			tt_left.assign(L_.mdata, L_.mdata + 9);
+-		std::shared_ptr<const TTCoarsePlan> kept[TTPlanCache::SLOTS];
++		static thread_local std::shared_ptr<const TTCoarsePlan> tl_plan;
++		if (tl_plan && tl_plan->builtFrom(tt_scalars, tt_live, tt_left, sampling))
+ 		{
+-			std::lock_guard<std::mutex> lock(tt_plan_cache.mutex);
++			tt_plan = tl_plan;
++		}
++		else
++		{
++			std::shared_ptr<const TTCoarsePlan> kept[TTPlanCache::SLOTS];
++			{
++				std::lock_guard<std::mutex> lock(tt_plan_cache.mutex);
++				for (int i = 0; i < TTPlanCache::SLOTS; i++)
++					kept[i] = tt_plan_cache.slot[i];
++			}
+ 			for (int i = 0; i < TTPlanCache::SLOTS; i++)
+-				kept[i] = tt_plan_cache.slot[i];
++				if (kept[i] && kept[i]->builtFrom(tt_scalars, tt_live, tt_left, sampling))
++				{
++					tt_plan = kept[i];
++					tl_plan = tt_plan;
++					break;
++				}
+ 		}
+-		for (int i = 0; i < TTPlanCache::SLOTS && !tt_plan; i++)
+-			if (kept[i] && kept[i]->builtFrom(tt_scalars, tt_live, tt_left, sampling))
+-				tt_plan = kept[i];
+ 		if (tt_plan && tt_plan_cache.mode != 2)
+ 		{
+ 			orientation_num = tt_plan->iorientclasses.size();

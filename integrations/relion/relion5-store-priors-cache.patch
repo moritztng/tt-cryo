@@ -1,0 +1,188 @@
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -2877,31 +2877,98 @@
+ 
+ 	// pdf_orientation is img_id-independent, so we keep it above img_id scope
+ 	CTIC(accMLO->timer,"get_orient_priors");
+-	AccPtr<RFLOAT> pdfs				= ptrFactory.make<RFLOAT>((size_t)((sp.iclass_max-sp.iclass_min+1) * sp.nr_dir * sp.nr_psi));
+-	pdfs.allAlloc();
++	const size_t n_orient_pdfs = (size_t)((sp.iclass_max-sp.iclass_min+1) * sp.nr_dir * sp.nr_psi);
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++	const bool orient_cacheable = baseMLO->do_skip_align || baseMLO->do_skip_rotate ||
++			baseMLO->mymodel.orientational_prior_mode == NOPRIOR;
++	bool orient_hit = false;
++	struct TTOrientPriorCache {
++		int iter = -1;
++		int mode = -1;
++		bool skip = false;
++		unsigned long ic0 = 0, ic1 = 0, id0 = 0, id1 = 0, ip0 = 0, ip1 = 0;
++		const RFLOAT *pdir0 = nullptr;
++		long int pdir0_n = 0;
++		RFLOAT pdir0_first = 0., pdir0_last = 0., pcls0 = 0.;
++		std::vector<XFLOAT> ori;
++		std::vector<unsigned char> zeros_u8;
++	};
++	static thread_local TTOrientPriorCache tl_op;
++	const bool skip_flag = baseMLO->do_skip_align || baseMLO->do_skip_rotate;
++	const RFLOAT *pdir0 = (!skip_flag && orient_cacheable) ? baseMLO->mymodel.pdf_direction[sp.iclass_min].data : nullptr;
++	const long int pdir0_n = (!skip_flag && orient_cacheable) ? baseMLO->mymodel.pdf_direction[sp.iclass_min].nzyxdim : 0;
++	const RFLOAT pdir0_first = (pdir0 && pdir0_n > 0) ? pdir0[0] : (RFLOAT)0.;
++	const RFLOAT pdir0_last = (pdir0 && pdir0_n > 0) ? pdir0[pdir0_n - 1] : (RFLOAT)0.;
++	const RFLOAT pcls0 = baseMLO->mymodel.pdf_class[sp.iclass_min];
++	if (orient_cacheable &&
++	    tl_op.iter == baseMLO->iter && tl_op.mode == baseMLO->mymodel.orientational_prior_mode &&
++	    tl_op.skip == skip_flag &&
++	    tl_op.ic0 == sp.iclass_min && tl_op.ic1 == sp.iclass_max &&
++	    tl_op.id0 == sp.idir_min && tl_op.id1 == sp.idir_max &&
++	    tl_op.ip0 == sp.ipsi_min && tl_op.ip1 == sp.ipsi_max &&
++	    tl_op.pdir0 == pdir0 && tl_op.pdir0_n == pdir0_n &&
++	    tl_op.pdir0_first == pdir0_first && tl_op.pdir0_last == pdir0_last &&
++	    tl_op.pcls0 == pcls0 &&
++	    tl_op.ori.size() == n_orient_pdfs && tl_op.zeros_u8.size() == n_orient_pdfs)
++	{
++		if (n_orient_pdfs > 0)
++		{
++			memcpy(&pdf_orientation[0], tl_op.ori.data(), n_orient_pdfs * sizeof(XFLOAT));
++			static_assert(sizeof(bool) == sizeof(unsigned char), "bool must be 1 byte");
++			memcpy(&pdf_orientation_zeros[0], tl_op.zeros_u8.data(), n_orient_pdfs);
++		}
++		orient_hit = true;
++	}
++	if (!orient_hit)
++#endif
++	{
++		AccPtr<RFLOAT> pdfs				= ptrFactory.make<RFLOAT>(n_orient_pdfs);
++		pdfs.allAlloc();
+ 
+-	for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
+-		for (unsigned long idir = sp.idir_min, iorientclass = (exp_iclass-sp.iclass_min) * sp.nr_dir * sp.nr_psi; idir <=sp.idir_max; idir++)
+-			for (unsigned long ipsi = sp.ipsi_min; ipsi <= sp.ipsi_max; ipsi++, iorientclass++)
+-			{
+-				RFLOAT pdf(0);
++		for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
++			for (unsigned long idir = sp.idir_min, iorientclass = (exp_iclass-sp.iclass_min) * sp.nr_dir * sp.nr_psi; idir <=sp.idir_max; idir++)
++				for (unsigned long ipsi = sp.ipsi_min; ipsi <= sp.ipsi_max; ipsi++, iorientclass++)
++				{
++					RFLOAT pdf(0);
+ 
+-				if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
+-					pdf = baseMLO->mymodel.pdf_class[exp_iclass];
+-				else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
+-					pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[exp_iclass], idir);
+-				else
+-					pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
++					if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
++						pdf = baseMLO->mymodel.pdf_class[exp_iclass];
++					else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
++						pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[exp_iclass], idir);
++					else
++						pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
+ 
+-				pdfs[iorientclass] = pdf;
+-			}
++					pdfs[iorientclass] = pdf;
++				}
+ 
+-	pdfs.cpToDevice();
+-	AccUtilities::initOrientations(pdfs, pdf_orientation, pdf_orientation_zeros);
++		pdfs.cpToDevice();
++		AccUtilities::initOrientations(pdfs, pdf_orientation, pdf_orientation_zeros);
+ #if defined(_SYCL_ENABLED) && defined(USE_ONEDPL)
+-	pdf_orientation.cpToDevice();
+-	pdf_orientation_zeros.cpToDevice();
++		pdf_orientation.cpToDevice();
++		pdf_orientation_zeros.cpToDevice();
+ #endif
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++		if (orient_cacheable)
++		{
++			tl_op.ori.resize(n_orient_pdfs);
++			tl_op.zeros_u8.resize(n_orient_pdfs);
++			if (n_orient_pdfs > 0)
++			{
++				memcpy(tl_op.ori.data(), &pdf_orientation[0], n_orient_pdfs * sizeof(XFLOAT));
++				memcpy(tl_op.zeros_u8.data(), &pdf_orientation_zeros[0], n_orient_pdfs);
++			}
++			tl_op.iter = baseMLO->iter;
++			tl_op.mode = baseMLO->mymodel.orientational_prior_mode;
++			tl_op.skip = skip_flag;
++			tl_op.ic0 = sp.iclass_min; tl_op.ic1 = sp.iclass_max;
++			tl_op.id0 = sp.idir_min; tl_op.id1 = sp.idir_max;
++			tl_op.ip0 = sp.ipsi_min; tl_op.ip1 = sp.ipsi_max;
++			tl_op.pdir0 = pdir0; tl_op.pdir0_n = pdir0_n;
++			tl_op.pdir0_first = pdir0_first; tl_op.pdir0_last = pdir0_last;
++			tl_op.pcls0 = pcls0;
++		}
++#endif
++	}
+ 	CTOC(accMLO->timer,"get_orient_priors");
+ 
+ 	if(exp_ipass==0 || baseMLO->adaptive_oversampling!=0)
+@@ -4607,15 +4674,59 @@
+ 
+         // Calculate DLL for each particle
+         RFLOAT logsigma2 = 0.;
+-        RFLOAT remap_image_sizes = (baseMLO->mymodel.ori_size * baseMLO->mymodel.pixel_size) / (my_image_size * my_pixel_size);
+-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(baseMLO->Mresol_fine[optics_group])
+         {
+-            int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[optics_group], n);
+-            int ires_remapped = ROUND(remap_image_sizes * ires);
+-            // Note there is no sqrt in the normalisation term because of the 2-dimensionality of the complex-plane
+-            // Also exclude origin from logsigma2, as this will not be considered in the P-calculations
+-            if (ires > 0 && ires_remapped < XSIZE(baseMLO->mymodel.sigma2_noise[optics_group]))
+-                logsigma2 += sp.nr_images * log( 2. * PI * DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[optics_group], ires_remapped));
++            const MultidimArray<int> &mres = baseMLO->Mresol_fine[optics_group];
++            const MultidimArray<RFLOAT> &s2n = baseMLO->mymodel.sigma2_noise[optics_group];
++            const RFLOAT remap_image_sizes = (baseMLO->mymodel.ori_size * baseMLO->mymodel.pixel_size) / (my_image_size * my_pixel_size);
++            const long int s2n_x = XSIZE(s2n);
++            const RFLOAT s2n_0 = s2n_x > 0 ? DIRECT_A1D_ELEM(s2n, 0) : (RFLOAT)0.;
++            const RFLOAT s2n_m = s2n_x > 1 ? DIRECT_A1D_ELEM(s2n, s2n_x / 2) : (RFLOAT)0.;
++            const RFLOAT s2n_e = s2n_x > 0 ? DIRECT_A1D_ELEM(s2n, s2n_x - 1) : (RFLOAT)0.;
++            struct TTLogSigma2Cache {
++                int iter = -1;
++                int optics_group = -1;
++                unsigned long nr_images = 0;
++                const int *mres_ptr = nullptr;
++                long int mres_n = 0;
++                const RFLOAT *s2n_ptr = nullptr;
++                long int s2n_x = 0;
++                RFLOAT remap = 0.;
++                RFLOAT s2n_0 = 0., s2n_m = 0., s2n_e = 0.;
++                RFLOAT val = 0.;
++            };
++            static thread_local TTLogSigma2Cache tl_ls2;
++            if (tl_ls2.iter == baseMLO->iter && tl_ls2.optics_group == optics_group &&
++                tl_ls2.nr_images == sp.nr_images && tl_ls2.mres_ptr == mres.data &&
++                tl_ls2.mres_n == mres.nzyxdim && tl_ls2.s2n_ptr == s2n.data &&
++                tl_ls2.s2n_x == s2n_x && tl_ls2.remap == remap_image_sizes &&
++                tl_ls2.s2n_0 == s2n_0 && tl_ls2.s2n_m == s2n_m && tl_ls2.s2n_e == s2n_e)
++            {
++                logsigma2 = tl_ls2.val;
++            }
++            else
++            {
++                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(mres)
++                {
++                    int ires = DIRECT_MULTIDIM_ELEM(mres, n);
++                    int ires_remapped = ROUND(remap_image_sizes * ires);
++                    // Note there is no sqrt in the normalisation term because of the 2-dimensionality of the complex-plane
++                    // Also exclude origin from logsigma2, as this will not be considered in the P-calculations
++                    if (ires > 0 && ires_remapped < s2n_x)
++                        logsigma2 += sp.nr_images * log( 2. * PI * DIRECT_A1D_ELEM(s2n, ires_remapped));
++                }
++                tl_ls2.iter = baseMLO->iter;
++                tl_ls2.optics_group = optics_group;
++                tl_ls2.nr_images = sp.nr_images;
++                tl_ls2.mres_ptr = mres.data;
++                tl_ls2.mres_n = mres.nzyxdim;
++                tl_ls2.s2n_ptr = s2n.data;
++                tl_ls2.s2n_x = s2n_x;
++                tl_ls2.remap = remap_image_sizes;
++                tl_ls2.s2n_0 = s2n_0;
++                tl_ls2.s2n_m = s2n_m;
++                tl_ls2.s2n_e = s2n_e;
++                tl_ls2.val = logsigma2;
++            }
+         }
+ 
+         RFLOAT dLL;
