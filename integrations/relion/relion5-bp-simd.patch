@@ -386,10 +386,10 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +		XFLOAT *q = v + 3UL * ((size_t)z0 * mdl_x_mdl_y + (size_t)y0 * mdl_x + (size_t)x0);
 +		q_ring[slot] = q;
 +		const char *c = (const char *)q;
-+		__builtin_prefetch(c, 1); __builtin_prefetch(c + 20, 1);
-+		__builtin_prefetch(c + row_b, 1); __builtin_prefetch(c + row_b + 20, 1);
-+		__builtin_prefetch(c + plane_b, 1); __builtin_prefetch(c + plane_b + 20, 1);
-+		__builtin_prefetch(c + plane_b + row_b, 1); __builtin_prefetch(c + plane_b + row_b + 20, 1);
++		__builtin_prefetch(c, 1);
++		__builtin_prefetch(c + row_b, 1);
++		__builtin_prefetch(c + plane_b, 1);
++		__builtin_prefetch(c + plane_b + row_b, 1);
 +	};
 +
 +	const size_t pre = run1 < AHEAD ? run1 : AHEAD;
@@ -417,10 +417,10 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +		__m256 w3 = _mm256_maskz_permutexvar_ps(m6, p3, d01);
 +		XFLOAT *q1 = q + row_f, *q2 = q + plane_f, *q3 = q2 + row_f;
 +		if (__builtin_expect(q3 + 8 <= v_end, 1)) {
-+			_mm256_storeu_ps(q,  _mm256_add_ps(_mm256_loadu_ps(q),  _mm256_mul_ps(w0, val)));
-+			_mm256_storeu_ps(q1, _mm256_add_ps(_mm256_loadu_ps(q1), _mm256_mul_ps(w1, val)));
-+			_mm256_storeu_ps(q2, _mm256_add_ps(_mm256_loadu_ps(q2), _mm256_mul_ps(w2, val)));
-+			_mm256_storeu_ps(q3, _mm256_add_ps(_mm256_loadu_ps(q3), _mm256_mul_ps(w3, val)));
++			_mm256_storeu_ps(q,  _mm256_fmadd_ps(w0, val, _mm256_loadu_ps(q)));
++			_mm256_storeu_ps(q1, _mm256_fmadd_ps(w1, val, _mm256_loadu_ps(q1)));
++			_mm256_storeu_ps(q2, _mm256_fmadd_ps(w2, val, _mm256_loadu_ps(q2)));
++			_mm256_storeu_ps(q3, _mm256_fmadd_ps(w3, val, _mm256_loadu_ps(q3)));
 +		} else {
 +			_mm256_mask_storeu_ps(q,  m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q),  _mm256_mul_ps(w0, val)));
 +			_mm256_mask_storeu_ps(q1, m6, _mm256_add_ps(_mm256_maskz_loadu_ps(m6, q1), _mm256_mul_ps(w1, val)));
