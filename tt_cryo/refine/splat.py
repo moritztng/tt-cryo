@@ -13,6 +13,7 @@ cubes back into RELION's array.
 import ctypes
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -216,22 +217,24 @@ class Chip:
         tab, self.share, _ = deal(self.org, ncores * procs, C)
         self.tab = self._put(tab.reshape(1, -1))
         self.vol = self._put(np.zeros((len(self.org), self.S**3 * 9), np.uint32))
-        self.out = self._put(np.zeros((len(self.org), self.S**3 * 6), np.uint32))
+        self.out = None
         self.head, self.norm = self._put(np.zeros((2 * planes, HW), np.uint32)), self._put(np.zeros((1, planes * 3), np.uint32))
         self.src = str(kernel_dir("splat_cube") / "reader.cpp")
         self.t = (0.0, 0.0)                                 # the last batch's upload and run seconds
-        self._sync_sleep = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0"))
-        self._pred = {}
+        self._pred = {}                                     # (mode, r, pf) -> recent per-unit durations for SYNC_SLEEP
+        self.slept_s = 0.0
+        self.sync_spin_s = 0.0
 
     def close(self):
-        for name in ("tab", "vol", "out", "head", "norm"):
-            t = getattr(self, name, None)
+        """Explicitly release device DRAM buffers before re-creating a larger volume or closing the device."""
+        for attr in ("vol", "out", "tab", "head", "norm"):
+            t = getattr(self, attr, None)
             if t is not None:
                 try:
                     self.ttnn.deallocate(t)
                 except Exception:
                     pass
-                setattr(self, name, None)
+                setattr(self, attr, None)
 
     def _put(self, a):
         import torch
@@ -263,30 +266,33 @@ class Chip:
         cbs = [cb(3, self.O * 12), cb(4, ob)]
         for p in range(self.procs):
             cbs += [cb(5 * p, self.S**3 * 36), cb(5 * p + 1, (TM + 1) * row), cb(5 * p + 2, HW * 4)]
-        import time
         t0 = time.perf_counter()
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel(p) for p in range(self.procs)], semaphores=[], cbs=cbs))
-        key = (mode, self.r, self.S)
+        sync_sleep = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0"))
+        pred_key = (mode, self.r, self.pf)
         per = max(int(nh), 1) if mode == 2 else 1
         slept = 0.0
-        if self._sync_sleep > 0:
-            p = self._pred.get(key)
+        if sync_sleep > 0.0:
+            p = self._pred.get(pred_key)
             if p:
+                q = float(os.environ.get("TT_RELION_SYNC_QUANTILE", "0"))
                 sp = sorted(p)
-                pred = sp[len(sp) // 2]
-                d = t0 + self._sync_sleep * pred * per - time.perf_counter()
-                if d > 0.0005:
+                est = sp[min(len(sp) - 1, max(0, int(q * (len(sp) - 1))))] if q > 0.0 else sp[0]
+                d = t0 + sync_sleep * est * per - time.perf_counter()
+                if d > 0.0003:
                     d = min(d, 4.0)
                     time.sleep(d)
                     slept = d
+                    self.slept_s += d
         t_sync = time.perf_counter()
         ttnn.synchronize_device(self.dev)
         t1 = time.perf_counter()
-        if self._sync_sleep > 0:
-            dt = t1 - t0
-            p = self._pred.setdefault(key, None)
+        self.sync_spin_s += t1 - t_sync
+        dt = t1 - t0
+        if sync_sleep > 0.0:
+            p = self._pred.setdefault(pred_key, None)
             if p is None:
-                self._pred[key] = []
+                self._pred[pred_key] = []
             elif slept > 0.0 and (t1 - t_sync) < 0.0005:
                 if p:
                     p.append(min(p) * 0.98)
@@ -297,7 +303,6 @@ class Chip:
 
     def batch(self, eul, wimg, cnt, timg, tw, rows):
         """Host.batch's arguments; nplanes(cnt) <= planes and len(rows) <= images."""
-        import time
         n, R, W = len(rows), 2 * self.r + 1, self.r + 1
         assert n <= self.I and np.shape(rows)[1:] == (R, W, 2)
         t0 = time.perf_counter()
@@ -306,10 +311,17 @@ class Chip:
         hdr, nrm = np.zeros((2 * self.O, HW), np.uint32), np.zeros((1, self.O * 3), np.uint32)
         hdr[:len(h)], nrm[0, :m.size] = h, m.reshape(-1)
         img = np.asarray(rows, np.float32).reshape(n * R, W * 2)
-        self.head, self.norm, img = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
+        old_head, old_norm = self.head, self.norm
+        self.head, self.norm, img_t = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
+        if old_head is not None:
+            self.ttnn.deallocate(old_head)
+        if old_norm is not None:
+            self.ttnn.deallocate(old_norm)
         t1 = time.perf_counter()
-        self._run(2, len(h), img)
-        self.ttnn.deallocate(img)
+        try:
+            self._run(2, len(h), img_t)
+        finally:
+            self.ttnn.deallocate(img_t)
         self.t = (t1 - t0, time.perf_counter() - t1)
 
     def words(self):
@@ -318,8 +330,12 @@ class Chip:
 
     def read_cubes(self):
         """Compact cube sums float64 [n_cubes, S^3 * 3]; the resident sums are zero afterwards."""
-        self._run(3, 0, self.out)
-        return np.ascontiguousarray(self.ttnn.to_torch(self.out).numpy()).view(np.float64).reshape(len(self.org), -1)
+        out = self._put(np.zeros((len(self.org), self.S**3 * 6), np.uint32))
+        try:
+            self._run(3, 0, out)
+            return np.ascontiguousarray(self.ttnn.to_torch(out).numpy()).view(np.float64).reshape(len(self.org), -1)
+        finally:
+            self.ttnn.deallocate(out)
 
     def read(self, shape, init):
         """The volume in RELION's layout (volume()); the resident sums are zero afterwards."""

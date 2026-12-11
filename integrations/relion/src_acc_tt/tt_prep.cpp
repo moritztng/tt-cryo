@@ -417,35 +417,65 @@ void mask_center_with_bg(const Tables &t, const float *in, float bg, float *out)
 	}
 }
 
+__attribute__((target("avx512f")))
+static void power_accum_avx512(const float *f, const uint16_t *shell, int nv, double *a)
+{
+	int v = 0;
+	for (; v + 4 <= nv; v += 4)
+	{
+		__m512d vd = _mm512_cvtps_pd(_mm256_loadu_ps(f + 2 * v));
+		__m512d sq = _mm512_mul_pd(vd, vd);
+		alignas(64) double p[8];
+		_mm512_store_pd(p, sq);
+		a[shell[v + 0]] += p[0] + p[1];
+		a[shell[v + 1]] += p[2] + p[3];
+		a[shell[v + 2]] += p[4] + p[5];
+		a[shell[v + 3]] += p[6] + p[7];
+	}
+	for (; v < nv; v++)
+	{
+		const double re = (double)f[2 * v], im = (double)f[2 * v + 1];
+		a[shell[v]] += re * re + im * im;
+	}
+}
+
 double power(const Tables &t, const float *f, float scale, int first, double *spectrum)
 {
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
 	const int ix = t.n / 2 + 1;
 	const int nv = t.n * ix;
 	const uint16_t *shell = t.shell.data();
 	static thread_local std::vector<double> acc;
 	acc.assign(ix + 1, 0.);
 	double *a = acc.data();
-	int v = 0;
-	for (; v + 4 <= nv; v += 4)
+	if (has_avx512)
 	{
-		const float r0 = f[2 * v + 0], i0 = f[2 * v + 1];
-		const float r1 = f[2 * v + 2], i1 = f[2 * v + 3];
-		const float r2 = f[2 * v + 4], i2 = f[2 * v + 5];
-		const float r3 = f[2 * v + 6], i3 = f[2 * v + 7];
-		const double p0 = (double)r0 * (double)r0 + (double)i0 * (double)i0;
-		const double p1 = (double)r1 * (double)r1 + (double)i1 * (double)i1;
-		const double p2 = (double)r2 * (double)r2 + (double)i2 * (double)i2;
-		const double p3 = (double)r3 * (double)r3 + (double)i3 * (double)i3;
-		const uint16_t s0 = shell[v + 0], s1 = shell[v + 1], s2 = shell[v + 2], s3 = shell[v + 3];
-		a[s0] += p0;
-		a[s1] += p1;
-		a[s2] += p2;
-		a[s3] += p3;
+		power_accum_avx512(f, shell, nv, a);
 	}
-	for (; v < nv; v++)
+	else
 	{
-		const float re = f[2 * v], im = f[2 * v + 1];
-		a[shell[v]] += (double)re * (double)re + (double)im * (double)im;
+		int v = 0;
+		for (; v + 4 <= nv; v += 4)
+		{
+			const float r0 = f[2 * v + 0], i0 = f[2 * v + 1];
+			const float r1 = f[2 * v + 2], i1 = f[2 * v + 3];
+			const float r2 = f[2 * v + 4], i2 = f[2 * v + 5];
+			const float r3 = f[2 * v + 6], i3 = f[2 * v + 7];
+			const double p0 = (double)r0 * (double)r0 + (double)i0 * (double)i0;
+			const double p1 = (double)r1 * (double)r1 + (double)i1 * (double)i1;
+			const double p2 = (double)r2 * (double)r2 + (double)i2 * (double)i2;
+			const double p3 = (double)r3 * (double)r3 + (double)i3 * (double)i3;
+			const uint16_t s0 = shell[v + 0], s1 = shell[v + 1], s2 = shell[v + 2], s3 = shell[v + 3];
+			a[s0] += p0;
+			a[s1] += p1;
+			a[s2] += p2;
+			a[s3] += p3;
+		}
+		for (; v < nv; v++)
+		{
+			const float re = f[2 * v], im = f[2 * v + 1];
+			a[shell[v]] += (double)re * (double)re + (double)im * (double)im;
+		}
 	}
 	const double s2 = (double)scale * (double)scale;
 	double high = 0.;

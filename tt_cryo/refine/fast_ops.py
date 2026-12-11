@@ -19,7 +19,7 @@ _C_SRC = r"""
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -306,7 +306,17 @@ int unpack_shells_f32_c(const uint32_t *u32, int n_part, const int64_t *on, cons
                     }
                     if (need_row) {
                         const float *pf = (const float *)p32;
-                        for (int s = 0; s < S; s++) rp[s] = (double)pf[s];
+                        int s = 0;
+#ifdef __AVX512F__
+                        for (; s + 8 <= S; s += 8) {
+                            _mm512_storeu_pd(rp + s, _mm512_cvtps_pd(_mm256_loadu_ps(pf + s)));
+                        }
+#elif defined(__AVX2__)
+                        for (; s + 4 <= S; s += 4) {
+                            _mm256_storeu_pd(rp + s, _mm256_cvtps_pd(_mm_loadu_ps(pf + s)));
+                        }
+#endif
+                        for (; s < S; s++) rp[s] = (double)pf[s];
                         rp += S;
                     }
                 }
@@ -348,7 +358,17 @@ int unpack_shells_f32_c(const uint32_t *u32, int n_part, const int64_t *on, cons
                 }
                 if (need_row) {
                     const float *pf = (const float *)p32;
-                    for (int s = 0; s < S; s++) rp[s] = (double)pf[s];
+                    int s = 0;
+#ifdef __AVX512F__
+                    for (; s + 8 <= S; s += 8) {
+                        _mm512_storeu_pd(rp + s, _mm512_cvtps_pd(_mm256_loadu_ps(pf + s)));
+                    }
+#elif defined(__AVX2__)
+                    for (; s + 4 <= S; s += 4) {
+                        _mm256_storeu_pd(rp + s, _mm256_cvtps_pd(_mm_loadu_ps(pf + s)));
+                    }
+#endif
+                    for (; s < S; s++) rp[s] = (double)pf[s];
                     rp += S;
                 }
             }
@@ -1170,14 +1190,52 @@ void shift_operands_reim_c(const float *xr, const float *xi, const float *w,
             const size_t cim = cre + (size_t)W;
             if (half_a2 && s2_half_opt != NULL && m_row == NULL) {
                 const float *s2c = s2_half_opt + ch;
-                for (int l = 0; l < cnt; l++) {
-                    const double wd = (double)wx[p0 + l];
-                    const double xr_d = (double)rx[p0 + l];
-                    const double xi_d = (double)ix[p0 + l];
+                const float *wxp = wx + p0;
+                const float *rxp = rx + p0;
+                const float *ixp = ix + p0;
+                float *ure = u_row + cre;
+                float *uim = u_row + cim;
+                float *a2p = a2_row + ch;
+                int l = 0;
+#ifdef __AVX512F__
+                __m512d vnx = _mm512_setzero_pd();
+                for (; l + 8 <= cnt; l += 8) {
+                    __m256 vw_f = _mm256_loadu_ps(wxp + l);
+                    __m512d vwd = _mm512_cvtps_pd(vw_f);
+                    __m512d vxr = _mm512_cvtps_pd(_mm256_loadu_ps(rxp + l));
+                    __m512d vxi = _mm512_cvtps_pd(_mm256_loadu_ps(ixp + l));
+                    __m512d sq = _mm512_add_pd(_mm512_mul_pd(vxr, vxr), _mm512_mul_pd(vxi, vxi));
+                    vnx = _mm512_add_pd(vnx, _mm512_mul_pd(vwd, sq));
+                    _mm256_storeu_ps(ure + l, _mm512_cvtpd_ps(_mm512_mul_pd(vwd, vxr)));
+                    _mm256_storeu_ps(uim + l, _mm512_cvtpd_ps(_mm512_mul_pd(vwd, vxi)));
+                    _mm256_storeu_ps(a2p + l, _mm256_mul_ps(vw_f, _mm256_loadu_ps(s2c + l)));
+                }
+                nx += _mm512_reduce_add_pd(vnx);
+#elif defined(__AVX2__)
+                __m256d vnx = _mm256_setzero_pd();
+                for (; l + 4 <= cnt; l += 4) {
+                    __m128 vw_f = _mm_loadu_ps(wxp + l);
+                    __m256d vwd = _mm256_cvtps_pd(vw_f);
+                    __m256d vxr = _mm256_cvtps_pd(_mm_loadu_ps(rxp + l));
+                    __m256d vxi = _mm256_cvtps_pd(_mm_loadu_ps(ixp + l));
+                    __m256d sq = _mm256_add_pd(_mm256_mul_pd(vxr, vxr), _mm256_mul_pd(vxi, vxi));
+                    vnx = _mm256_add_pd(vnx, _mm256_mul_pd(vwd, sq));
+                    _mm_storeu_ps(ure + l, _mm256_cvtpd_ps(_mm256_mul_pd(vwd, vxr)));
+                    _mm_storeu_ps(uim + l, _mm256_cvtpd_ps(_mm256_mul_pd(vwd, vxi)));
+                    _mm_storeu_ps(a2p + l, _mm_mul_ps(vw_f, _mm_loadu_ps(s2c + l)));
+                }
+                double tmp_nx[4];
+                _mm256_storeu_pd(tmp_nx, vnx);
+                nx += (tmp_nx[0] + tmp_nx[1]) + (tmp_nx[2] + tmp_nx[3]);
+#endif
+                for (; l < cnt; l++) {
+                    const double wd = (double)wxp[l];
+                    const double xr_d = (double)rxp[l];
+                    const double xi_d = (double)ixp[l];
                     nx += wd * (xr_d * xr_d + xi_d * xi_d);
-                    u_row[cre + l] = (float)(wd * xr_d);
-                    u_row[cim + l] = (float)(wd * xi_d);
-                    a2_row[ch + l] = wx[p0 + l] * s2c[l];
+                    ure[l] = (float)(wd * xr_d);
+                    uim[l] = (float)(wd * xi_d);
+                    a2p[l] = wxp[l] * s2c[l];
                 }
             } else {
                 for (int l = 0; l < cnt; l++) {
