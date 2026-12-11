@@ -24,7 +24,7 @@ import ttnn
 
 from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
                        dense_window_cut_fast, nx_f64_fast, shift_operands_kchip_fast, shift_operands_reim_fast, slot_to_dst_flat, slot_to_dst_rm,
-                       own_window_cut_fast, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
+                       own_window_cut_fast, unpack_fold_fast, unpack_shells_fast, window_cut_fast, window_cut_idx_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
 from .d2_assemble import d2_assemble, shift_combine, shift_turn_combine, shift_turn_combine_reim
 
@@ -499,6 +499,47 @@ class Resident:
         ttnn.deallocate(dev_t)
         return arr
 
+    def _d2h_finish_sleep(self, item, t0=None, key=None, per=1):
+        """Finish an async CQ-1 D2H transfer with SYNC_SLEEP so event_synchronize does not busy-spin."""
+        h, ev1, dev_t = item
+        if ev1 is not None:
+            slept = 0.0
+            if SYNC_SLEEP > 0 and key is not None and t0 is not None:
+                due = t0 + SYNC_SLEEP * _pred_val(self.pred.get(key)) * per
+                d = due - time.time()
+                hook = getattr(self, "hook", None)
+                if d > 0.003 and hook is not None:
+                    h0 = time.time()
+                    hook()
+                    self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
+                    d = due - time.time()
+                if d > 0.0003:
+                    d = min(d, 4.0)
+                    time.sleep(d)
+                    slept = d
+                    self.c["slept_s"] += d
+            t_sync = time.time()
+            ttnn.event_synchronize(ev1)
+            t1 = time.time()
+            self.c["sync_spin_s"] = self.c.get("sync_spin_s", 0.0) + (t1 - t_sync)
+            if SYNC_SLEEP > 0 and key is not None and t0 is not None:
+                dt = t1 - t0
+                p = self.pred.setdefault(key, None)
+                if p is None:
+                    self.pred[key] = []
+                elif slept > 0.0 and (t1 - t_sync) < 0.0005:
+                    if p:
+                        p.append(min(p) * 0.98)
+                        p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
+                elif dt < 4.0 and (not p or (dt / per) < 4.0 * max(p)):
+                    p.append(dt / per)
+                    p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
+            arr = ttnn.to_torch(h).numpy()
+        else:
+            arr = h
+        ttnn.deallocate(dev_t)
+        return arr
+
     def _free_model_refs(self, entry):
         for r in entry["refs"]:
             for v in r.values():
@@ -899,6 +940,7 @@ class Resident:
             if len(i):
                 r_, c_ = np.divmod(i, O)
                 rr.append(r_); oo.append(c_ + o0); vv.append(d.reshape(-1)[i])
+        idx_chunks, vv_chunks, O_chunks, o0_chunks = [], [], [], []
         overflowed = list(compact_chunks) if skip_compact else []
         if compact_chunks and not skip_compact:
             t_thr = ttnn.from_torch(torch.from_numpy(thr.astype(np.float32).reshape(rows // 32, 32)),
@@ -913,8 +955,7 @@ class Resident:
                     if res is None:
                         overflowed.append((D, o0, O))
                     else:
-                        r_, c_ = np.divmod(res[0], O)
-                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+                        idx_chunks.append(res[0]); vv_chunks.append(res[1]); O_chunks.append(O); o0_chunks.append(o0)
             else:
                 for D, o0, O in compact_chunks:
                     res = cand_compact(D, t_thr, rows, O, sub=self._sub)
@@ -922,8 +963,7 @@ class Resident:
                     if res is None:
                         overflowed.append((D, o0, O))
                     else:
-                        r_, c_ = np.divmod(res[0], O)
-                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+                        idx_chunks.append(res[0]); vv_chunks.append(res[1]); O_chunks.append(O); o0_chunks.append(o0)
 
         if overflowed and not skip_compact and rmin_lazy and not rmin_exact and self.dev is not None:
             self._rmin_ovf += 1
@@ -944,8 +984,7 @@ class Resident:
                     if res is None:
                         still.append((D, o0, O))
                     else:
-                        r_, c_ = np.divmod(res[0], O)
-                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+                        idx_chunks.append(res[0]); vv_chunks.append(res[1]); O_chunks.append(O); o0_chunks.append(o0)
             else:
                 for D, o0, O in overflowed:
                     res = cand_compact(D, t_thr_ex, rows, O, sub=self._sub)
@@ -953,13 +992,36 @@ class Resident:
                     if res is None:
                         still.append((D, o0, O))
                     else:
-                        r_, c_ = np.divmod(res[0], O)
-                        rr.append(row_of[r_]); oo.append(c_ + o0); vv.append(res[1])
+                        idx_chunks.append(res[0]); vv_chunks.append(res[1]); O_chunks.append(O); o0_chunks.append(o0)
             ttnn.deallocate(t_thr_ex)
             overflowed = still
 
         if overflowed and not skip_compact:
             self._dense_ovf[dkey] = self._dense_ovf.get(dkey, 0) + 1
+        if idx_chunks and not overflowed and not small_chunks:
+            for D, _o0, _O in kept:
+                ttnn.deallocate(D)
+            if t_thr is not None:
+                ttnn.deallocate(t_thr)
+            fast_idx = window_cut_idx_fast(idx_chunks, vv_chunks, O_chunks, o0_chunks, row_of, rows, plt, pn, N, window)
+            if fast_idx is not None:
+                r_out, o_out, dl_out, best_out = fast_idx
+                self.c["cand"] = self.c.get("cand", 0) + len(r_out)
+                if self.dev is not None and not skip_compact and compact_chunks and len(r_out) * 12 >= len(dr) * total_O:
+                    self._dense_ovf[dkey] = self._dense_ovf.get(dkey, 0) + 1
+                self._sub("rd_post_s", ts)
+                return r_out, o_out, dl_out, best_out
+            for idx_c, vv_c, O_c, o0_c in zip(idx_chunks, vv_chunks, O_chunks, o0_chunks):
+                r_, c_ = np.divmod(idx_c, O_c)
+                rr.append(row_of[r_]); oo.append(c_ + o0_c); vv.append(vv_c)
+            out = self._window_cut(None, rr, oo, vv, plt, window, pn, N, total_O)
+            if self.dev is not None and not skip_compact and compact_chunks and len(out[0]) * 12 >= len(dr) * total_O:
+                self._dense_ovf[dkey] = self._dense_ovf.get(dkey, 0) + 1
+            self._sub("rd_post_s", ts)
+            return out
+        for idx_c, vv_c, O_c, o0_c in zip(idx_chunks, vv_chunks, O_chunks, o0_chunks):
+            r_, c_ = np.divmod(idx_c, O_c)
+            rr.append(row_of[r_]); oo.append(c_ + o0_c); vv.append(vv_c)
         if not rr and (overflowed or small_chunks):
             dense_raw = []
             for D, o0, O in overflowed:
@@ -2096,6 +2158,83 @@ class Resident:
         c = self.c
         s0 = 0
         tG_cache = {}
+        pending = None
+
+        def _unpack_pass(arr, ids_p, n_oi_p, s0_p, NG_p, T_p, uff_p, ufast_p):
+            nonlocal out, rows, d2_filled, rows_filled
+            sh = None
+            v = None
+            if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
+                u = np.ascontiguousarray(arr)
+                assert u.itemsize == 4, "the writer's words are 32 bits"
+                u32 = u.view(np.uint32).reshape(n_oi_p, NG_p * T_p, -1)
+                v_fast = unpack_shells_fast(
+                    u32, on[ids_p], ni[ids_p], NG_p * T_p, shells[1], shells[2],
+                    rows_out=out_rows if direct_rows else None,
+                    nt=nt[ids_p] if direct_d2 else None,
+                    d2_out=out_d2 if direct_d2 else None,
+                    s0=s0_p,
+                    d2_off=d2_off[ids_p] if direct_d2 else None,
+                    row_off=row_off[ids_p] if direct_rows else None,
+                    f32=SHELL_F32,
+                ) if (direct_rows or direct_d2) else None
+                if v_fast is True:
+                    d2_filled = True
+                    if direct_rows:
+                        rows_filled = True
+                elif v_fast is not None:
+                    v = v_fast
+                    if direct_rows:
+                        rows_filled = True
+                elif SHELL_F32:
+                    assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
+                    tot = (u32[:, :, -2].astype(np.uint64) << 32) | u32[:, :, -3].astype(np.uint64)
+                    v = tot * 2.0 ** -40
+                    sh = u32[:, :, :shells[2]].view(np.float32).astype(np.float64)
+                else:
+                    assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
+                    u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
+                    v, sh = u64.sum(-1) * 2.0 ** -40, u64[:, :, :shells[2]] * 2.0 ** -40
+            elif uff_p or ufast_p:
+                if uff_p:
+                    v = np.ascontiguousarray(arr)[:, :NG_p * T_p]
+                else:
+                    v = np.ascontiguousarray(arr).reshape(-1)[:n_oi_p * NG_p * T_p].reshape(n_oi_p, NG_p * T_p)
+                if direct_d2:
+                    off_p = 0
+                    for i, doff in zip(ids_p, d2_off[ids_p]):
+                        on_i, nt_i = int(on[i]), int(nt[i])
+                        k = min(nt_i - s0_p, NG_p * T_p)
+                        if k > 0:
+                            out_d2[doff:doff + nt_i * on_i].reshape(nt_i, on_i)[s0_p:s0_p + k] = v[off_p:off_p + on_i, :k].T
+                        off_p += on_i
+                    d2_filled = True
+                    v = None
+            elif OWN_FOLD:
+                u = np.ascontiguousarray(arr)
+                u32 = (u.view(np.uint32) if u.itemsize == 4 else u.astype(np.uint32)).reshape(n_oi_p, NG_p, 64)
+                if direct_d2 and unpack_fold_fast(u32, on[ids_p], nt[ids_p], NG_p, T_p, out_d2, s0=s0_p, d2_off=d2_off[ids_p]):
+                    d2_filled = True
+                else:
+                    u64 = u32.astype(np.int64)
+                    assert not u64[:, :, 63].any(), "a lane sum outside the range of the chip's fold"
+                    v = ((u64[:, :, 1:2 * T_p:2] * 4294967296.0 + u64[:, :, 0:2 * T_p:2]) * 2.0 ** -40).reshape(n_oi_p, NG_p * T_p)
+            else:
+                v = np.asarray(arr, dtype=np.float64).reshape(n_oi_p, NG_p * T_p, 1024).sum(-1)
+            if v is not None:
+                if out is None:
+                    out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
+                for i, vi in zip(ids_p, np.split(v, np.cumsum(on[ids_p])[:-1])):          # [on_i, NG T] each
+                    k = min(int(nt[i]) - s0_p, NG_p * T_p)
+                    if k > 0:
+                        out[i][s0_p:s0_p + k] = vi[:, :k].T
+            if sh is not None:
+                if rows is None:
+                    rows = [np.empty((on[i], ni[i], shells[2])) for i in range(N)]
+                for i, si in zip(ids_p, np.split(sh, np.cumsum(on[ids_p])[:-1])):
+                    k = min(int(ni[i]) - s0_p, NG_p * T_p)
+                    rows[i][:, s0_p:s0_p + k] = si[:, :k]
+
         try:
             while s0 < ni.max():                            # images s0 .. s0 + NG T of the particles that have them
                 sel = np.flatnonzero(ni > s0)
@@ -2120,10 +2259,17 @@ class Resident:
                     direct_rows = True
                 for p0 in range(0, len(sel), qmax):
                     ids = sel[p0:p0 + qmax]
-                    oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
-                    rot = np.zeros((len(oi), 8), np.float32)
-                    rot[:, :6] = self._rot6(eul[oi])
-                    rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
+                    if len(ids) == N and ids[0] == 0 and ids[-1] == N - 1:
+                        n_oi = len(eul)
+                        rot = np.zeros((n_oi, 8), np.float32)
+                        rot[:, :6] = self._rot6(eul)
+                        rot[:, 6] = np.repeat(np.arange(N), on)
+                    else:
+                        oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
+                        n_oi = len(oi)
+                        rot = np.zeros((n_oi, 8), np.float32)
+                        rot[:, :6] = self._rot6(eul[oi])
+                        rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
                     if not chip:
                         img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
                         for j, i in enumerate(ids):
@@ -2153,6 +2299,7 @@ class Resident:
                         and proj_rot is _proj_lerp.proj_rot
                     )
                     use_fast_fold = False
+                    t_proj_cur = t0
                     use_blk16 = (
                         PROJ_BLK16 and self.tab_blk is not None
                         and not self.geom.get("is_2d")
@@ -2177,85 +2324,45 @@ class Resident:
                                      fold=bool(OWN_FOLD), groups=NG,
                                      half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
                                      shell_f32=SHELL_F32)
-                    t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, use_blk16, getattr(proj_rot_blk16 if use_blk16 else proj_rot, "last_variant", None)), len(oi))
-                    sh = None
-                    v = None
-                    if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
-                        u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
-                        assert u.itemsize == 4, "the writer's words are 32 bits"
-                        u32 = u.view(np.uint32).reshape(len(oi), NG * T, -1)
-                        v_fast = unpack_shells_fast(
-                            u32, on[ids], ni[ids], NG * T, shells[1], shells[2],
-                            rows_out=out_rows if direct_rows else None,
-                            nt=nt[ids] if direct_d2 else None,
-                            d2_out=out_d2 if direct_d2 else None,
-                            s0=s0,
-                            d2_off=d2_off[ids] if direct_d2 else None,
-                            row_off=row_off[ids] if direct_rows else None,
-                            f32=SHELL_F32,
-                        ) if (direct_rows or direct_d2) else None
-                        if v_fast is True:
-                            d2_filled = True
-                            if direct_rows:
-                                rows_filled = True
-                        elif v_fast is not None:
-                            v = v_fast
-                            if direct_rows:
-                                rows_filled = True
-                        elif SHELL_F32:
-                            assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
-                            tot = (u32[:, :, -2].astype(np.uint64) << 32) | u32[:, :, -3].astype(np.uint64)
-                            v = tot * 2.0 ** -40
-                            sh = u32[:, :, :shells[2]].view(np.float32).astype(np.float64)
-                        else:
-                            assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
-                            u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
-                            v, sh = u64.sum(-1) * 2.0 ** -40, u64[:, :, :shells[2]] * 2.0 ** -40
-                    elif use_fused_fold or use_fast_fold:
-                        if use_fused_fold:
-                            v = np.ascontiguousarray(ttnn.to_torch(D).numpy())[:, :NG * T]
-                        else:
-                            v = np.ascontiguousarray(ttnn.to_torch(D).numpy()).reshape(-1)[:len(oi) * NG * T].reshape(len(oi), NG * T)
-                        if direct_d2:
-                            off_p = 0
-                            for i, doff in zip(ids, d2_off[ids]):
-                                on_i, nt_i = int(on[i]), int(nt[i])
-                                k = min(nt_i - s0, NG * T)
-                                if k > 0:
-                                    out_d2[doff:doff + nt_i * on_i].reshape(nt_i, on_i)[s0:s0 + k] = v[off_p:off_p + on_i, :k].T
-                                off_p += on_i
-                            d2_filled = True
-                            v = None
-                    elif OWN_FOLD:
-                        u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
-                        u32 = (u.view(np.uint32) if u.itemsize == 4 else u.astype(np.uint32)).reshape(len(oi), NG, 64)
-                        if direct_d2 and unpack_fold_fast(u32, on[ids], nt[ids], NG, T, out_d2, s0=s0, d2_off=d2_off[ids]):
-                            d2_filled = True
-                        else:
-                            u64 = u32.astype(np.int64)
-                            assert not u64[:, :, 63].any(), "a lane sum outside the range of the chip's fold"
-                            v = ((u64[:, :, 1:2 * T:2] * 4294967296.0 + u64[:, :, 0:2 * T:2]) * 2.0 ** -40).reshape(len(oi), NG * T)
+                    proj_key = ("own_direct", T, NG, self.NC, shells is not None, use_blk16, getattr(proj_rot_blk16 if use_blk16 else proj_rot, "last_variant", None))
+                    if pending is not None:
+                        (d2h_p, ids_p, n_oi_p, s0_p, NG_p, T_p, uff_p, ufast_p,
+                         t_rot_p, t_img_p, t_proj_p, pkey_p) = pending
+                        pending = None
+                        arr_p = self._d2h_finish_sleep(d2h_p, t_proj_p, ("proj_s",) + pkey_p, n_oi_p)
+                        t_after_p = time.time()
+                        c["proj_s"] += t_after_p - t_proj_p
+                        for t in (t_rot_p, *t_img_p):
+                            ttnn.deallocate(t)
+                        _unpack_pass(arr_p, ids_p, n_oi_p, s0_p, NG_p, T_p, uff_p, ufast_p)
+                        t_read_end = time.time()
+                        c["read_s"] += t_read_end - t_after_p
+                        t_proj_cur = max(t_proj_cur, t_after_p)
+                    has_more = (p0 + qmax < len(sel)) or (s0 + NG * T_MAX < ni.max())
+                    if has_more and self.multi_cq and PIPE_FINE and not SUB and self.dev is not None:
+                        d2h_item = self._d2h_enqueue(D)
+                        pending = (d2h_item, ids, n_oi, s0, NG, T, use_fused_fold, use_fast_fold,
+                                   t_rot, t_img, t_proj_cur, proj_key)
+                        t0 = time.time()
                     else:
-                        v = ttnn.to_torch(D).double().numpy().reshape(len(oi), NG * T, 1024).sum(-1)
-                    for t in (D, t_rot, *t_img):
-                        ttnn.deallocate(t)
-                    t0 = self._mark_host("read_s", t0) if (PIPE_FINE and not SUB) else self._mark("read_s", t0)
-                    if v is not None:
-                        if out is None:
-                            out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
-                        for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):          # [on_i, NG T] each
-                            k = min(int(nt[i]) - s0, NG * T)
-                            if k > 0:
-                                out[i][s0:s0 + k] = vi[:, :k].T
-                    if sh is not None:
-                        if rows is None:
-                            rows = [np.empty((on[i], ni[i], shells[2])) for i in range(N)]
-                        for i, si in zip(ids, np.split(sh, np.cumsum(on[ids])[:-1])):
-                            k = min(int(ni[i]) - s0, NG * T)
-                            rows[i][:, s0:s0 + k] = si[:, :k]
+                        t0 = self._mark("proj_s", t_proj_cur, proj_key, n_oi)
+                        arr = ttnn.to_torch(D).numpy()
+                        _unpack_pass(arr, ids, n_oi, s0, NG, T, use_fused_fold, use_fast_fold)
+                        for t in (D, t_rot, *t_img):
+                            ttnn.deallocate(t)
+                        t0 = self._mark_host("read_s", t0) if (PIPE_FINE and not SUB) else self._mark("read_s", t0)
                 c["rows_padded"] += len(sel) * NG * T
                 s0 += NG * T_MAX
         finally:
+            if pending is not None:
+                d2h_p, _, _, _, _, _, _, _, t_rot_p, t_img_p, _, _ = pending
+                _, ev1_p, dev_t_p = d2h_p
+                if ev1_p is not None:
+                    ttnn.event_synchronize(ev1_p)
+                ttnn.deallocate(dev_t_p)
+                for t in (t_rot_p, *t_img_p):
+                    ttnn.deallocate(t)
+                pending = None
             if tG_cache:
                 _free(*tG_cache.values())
                 tG_cache.clear()

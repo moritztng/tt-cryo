@@ -657,6 +657,148 @@ int window_cut_scatter_sort_c(int n_chunks,
     return 0;
 }
 
+static inline int64_t _fast_div_idx(uint64_t u, uint64_t d, double inv_d) {
+    if (u < 0x100000000ULL && d < 0x100000000ULL) {
+        uint64_t q = (uint64_t)((double)(uint32_t)u * inv_d);
+        if ((q + 1) * d <= u) q++;
+        else if (q * d > u) q--;
+        return (int64_t)q;
+    }
+    return (int64_t)(u / d);
+}
+
+int64_t window_cut_idx_count_c(int n_chunks,
+                               const int64_t *const *idx_ptrs,
+                               const float *const *vv_ptrs,
+                               const int64_t *lens,
+                               const int64_t *O_arr,
+                               const int64_t *row_of, int64_t rows,
+                               const double *plt, const int64_t *pn,
+                               int64_t R, int64_t N, double window,
+                               double *best, int64_t *row_cnt) {
+    for (int64_t p = 0; p < N; p++) best[p] = INFINITY;
+    memset(row_cnt, 0, (size_t)R * sizeof(int64_t));
+    for (int c = 0; c < n_chunks; c++) {
+        const int64_t *idx = idx_ptrs[c];
+        const float *vv = vv_ptrs[c];
+        int64_t len = lens[c];
+        uint64_t O_c = (uint64_t)O_arr[c];
+        if (O_c == 0) continue;
+        double inv_O = 1.0 / (double)O_c;
+        for (int64_t i = 0; i < len; i++) {
+            int64_t u_s = idx[i];
+            if (u_s < 0) return -1;
+            int64_t r_dev = _fast_div_idx((uint64_t)u_s, O_c, inv_O);
+            if (r_dev < 0 || r_dev >= rows) return -1;
+            int64_t r = row_of[r_dev];
+            if (r < 0 || r >= R) return -1;
+            double v = 2.0 * (double)vv[i] + plt[r];
+            int64_t p = pn[r];
+            if (v < best[p]) best[p] = v;
+        }
+    }
+    for (int64_t p = 0; p < N; p++) {
+        if (!isfinite(best[p])) return -2;
+    }
+    int64_t total = 0;
+    for (int c = 0; c < n_chunks; c++) {
+        const int64_t *idx = idx_ptrs[c];
+        const float *vv = vv_ptrs[c];
+        int64_t len = lens[c];
+        uint64_t O_c = (uint64_t)O_arr[c];
+        if (O_c == 0) continue;
+        double inv_O = 1.0 / (double)O_c;
+        for (int64_t i = 0; i < len; i++) {
+            int64_t r_dev = _fast_div_idx((uint64_t)idx[i], O_c, inv_O);
+            int64_t r = row_of[r_dev];
+            double dl = 2.0 * (double)vv[i] + plt[r] - best[pn[r]];
+            if (dl < window) {
+                row_cnt[r]++;
+                total++;
+            }
+        }
+    }
+    return total;
+}
+
+int window_cut_idx_scatter_sort_c(int n_chunks,
+                                  const int64_t *const *idx_ptrs,
+                                  const float *const *vv_ptrs,
+                                  const int64_t *lens,
+                                  const int64_t *O_arr,
+                                  const int64_t *o0_arr,
+                                  const int64_t *row_of, int64_t rows,
+                                  const double *plt, const int64_t *pn,
+                                  int64_t R, double window,
+                                  const double *best, const int64_t *row_cnt,
+                                  int32_t *out_rr, int32_t *out_oo, float *out_dl) {
+    (void)rows;
+    int64_t *off = (int64_t *)malloc((size_t)(R + 1) * sizeof(int64_t));
+    int64_t *cur = (int64_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int64_t));
+    uint8_t *sorted = (uint8_t *)malloc((size_t)(R > 0 ? R : 1));
+    int32_t *last_o = (int32_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int32_t));
+    if (!off || !cur || !sorted || !last_o) {
+        free(off); free(cur); free(sorted); free(last_o);
+        return -1;
+    }
+    off[0] = 0;
+    int64_t max_cnt = 0;
+    for (int64_t r = 0; r < R; r++) {
+        int64_t cnt = row_cnt[r];
+        off[r + 1] = off[r] + cnt;
+        cur[r] = off[r];
+        sorted[r] = 1;
+        last_o[r] = INT32_MIN;
+        if (cnt > max_cnt) max_cnt = cnt;
+    }
+    for (int c = 0; c < n_chunks; c++) {
+        const int64_t *idx = idx_ptrs[c];
+        const float *vv = vv_ptrs[c];
+        int64_t len = lens[c];
+        uint64_t O_c = (uint64_t)O_arr[c];
+        int64_t o0_c = o0_arr[c];
+        if (O_c == 0) continue;
+        double inv_O = 1.0 / (double)O_c;
+        for (int64_t i = 0; i < len; i++) {
+            uint64_t u = (uint64_t)idx[i];
+            int64_t r_dev = _fast_div_idx(u, O_c, inv_O);
+            int64_t r = row_of[r_dev];
+            double dl = 2.0 * (double)vv[i] + plt[r] - best[pn[r]];
+            if (dl < window) {
+                int64_t pos = cur[r]++;
+                int32_t o32 = (int32_t)((int64_t)(u - (uint64_t)r_dev * O_c) + o0_c);
+                out_rr[pos] = (int32_t)r;
+                out_oo[pos] = o32;
+                out_dl[pos] = (float)dl;
+                if (o32 < last_o[r]) sorted[r] = 0;
+                last_o[r] = o32;
+            }
+        }
+    }
+    if (max_cnt > 1) {
+        int32_t *tmp_o = (int32_t *)malloc((size_t)max_cnt * sizeof(int32_t));
+        float *tmp_d = (float *)malloc((size_t)max_cnt * sizeof(float));
+        if (!tmp_o || !tmp_d) {
+            free(tmp_o); free(tmp_d);
+            free(off); free(cur); free(sorted); free(last_o);
+            return -1;
+        }
+        for (int64_t r = 0; r < R; r++) {
+            int64_t cnt = row_cnt[r];
+            if (cnt > 1 && !sorted[r]) {
+                merge_sort_od(out_oo + off[r], out_dl + off[r], cnt, tmp_o, tmp_d);
+            }
+        }
+        free(tmp_o);
+        free(tmp_d);
+    }
+    free(off);
+    free(cur);
+    free(sorted);
+    free(last_o);
+    return 0;
+}
+
 /*
  * Exact float32 2D bilinear projection for K classes (mdlZ == 0).
  * mdls: K * nvox * 2 float32 (contiguous [K, X*Y, 2])
@@ -1305,6 +1447,21 @@ def _load_lib():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.window_cut_scatter_sort_c.restype = ctypes.c_int
+        lib.window_cut_idx_count_c.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.window_cut_idx_count_c.restype = ctypes.c_int64
+        lib.window_cut_idx_scatter_sort_c.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+            ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.window_cut_idx_scatter_sort_c.restype = ctypes.c_int
         lib.dense_window_cut_count_c.argtypes = [
             ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -1548,6 +1705,54 @@ def window_cut_fast(rr_list, oo_list, vv_list, plt, pn, N, window):
         rc = lib.window_cut_scatter_sort_c(
             n_chunks, rr_ptrs.ctypes.data, oo_ptrs.ctypes.data, vv_ptrs.ctypes.data,
             lens.ctypes.data, plt_c.ctypes.data, pn_c.ctypes.data, R, float(window),
+            best.ctypes.data, row_cnt.ctypes.data,
+            out_rr.ctypes.data, out_oo.ctypes.data, out_dl.ctypes.data,
+        )
+        if rc != 0:
+            return None
+    return out_rr, out_oo, out_dl, best
+
+
+def window_cut_idx_fast(idx_list, vv_list, O_list, o0_list, row_of, rows, plt, pn, N, window):
+    """Fused bit-exact C candidate window filter directly from flat cand_compact indices.
+
+    Eliminates per-chunk np.divmod(idx, O), row_of[r_], and c_ + o0 allocations in Resident._candidates.
+    """
+    lib = _load_lib()
+    if lib is None or not idx_list:
+        return None
+    n_chunks = len(idx_list)
+    idx_c = [np.ascontiguousarray(a, dtype=np.int64) for a in idx_list]
+    vv_c = [np.ascontiguousarray(a, dtype=np.float32) for a in vv_list]
+    O_c = np.ascontiguousarray(O_list, dtype=np.int64)
+    o0_c = np.ascontiguousarray(o0_list, dtype=np.int64)
+    row_of_c = np.ascontiguousarray(row_of, dtype=np.int64)
+    plt_c = np.ascontiguousarray(plt, dtype=np.float64)
+    pn_c = np.ascontiguousarray(pn, dtype=np.int64)
+    R = int(len(pn_c))
+    idx_ptrs = np.array([a.ctypes.data for a in idx_c], dtype=np.uint64)
+    vv_ptrs = np.array([a.ctypes.data for a in vv_c], dtype=np.uint64)
+    lens = np.array([len(a) for a in idx_c], dtype=np.int64)
+    best = np.empty(int(N), dtype=np.float64)
+    row_cnt = np.empty(R, dtype=np.int64)
+    total = int(lib.window_cut_idx_count_c(
+        n_chunks, idx_ptrs.ctypes.data, vv_ptrs.ctypes.data, lens.ctypes.data,
+        O_c.ctypes.data, row_of_c.ctypes.data, int(rows),
+        plt_c.ctypes.data, pn_c.ctypes.data, R, int(N), float(window),
+        best.ctypes.data, row_cnt.ctypes.data,
+    ))
+    if total == -1:
+        raise AssertionError("negative or out-of-range row index in candidate window")
+    if total == -2:
+        raise AssertionError("a particle's window missed its own best sample")
+    out_rr = np.empty(total, dtype=np.int32)
+    out_oo = np.empty(total, dtype=np.int32)
+    out_dl = np.empty(total, dtype=np.float32)
+    if total > 0:
+        rc = lib.window_cut_idx_scatter_sort_c(
+            n_chunks, idx_ptrs.ctypes.data, vv_ptrs.ctypes.data, lens.ctypes.data,
+            O_c.ctypes.data, o0_c.ctypes.data, row_of_c.ctypes.data, int(rows),
+            plt_c.ctypes.data, pn_c.ctypes.data, R, float(window),
             best.ctypes.data, row_cnt.ctypes.data,
             out_rr.ctypes.data, out_oo.ctypes.data, out_dl.ctypes.data,
         )
