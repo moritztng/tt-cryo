@@ -325,11 +325,14 @@ class _Server:
         from multiprocessing import resource_tracker, shared_memory
         shm = self.shm if k is None else self.segs.get(k)
         if shm is None or shm.size < need:
+            prev_sz = shm.size if shm is not None else 0
             if shm is not None:
                 if k is not None:
                     self.drop.append(shm.name)      # the server holds every staged segment until told
                 shm.close()
-            shm = shared_memory.SharedMemory(create=True, size=need)
+            alloc_sz = max(need, (prev_sz * 3) // 2 if prev_sz else (4 * 1024 * 1024))
+            alloc_sz = (alloc_sz + 65535) & ~65535
+            shm = shared_memory.SharedMemory(create=True, size=alloc_sz)
             resource_tracker.unregister(shm._name, "shared_memory")
             if k is None:
                 self.shm = shm
@@ -425,14 +428,17 @@ class _Server:
             if prior is not None:
                 cap = int(prior[3])
                 tail_parts += [np.asarray(prior[0], np.float32), np.asarray(prior[1], np.float32)]
+            own_arr = None
             if own is not None:
-                nt = np.bincount(pn.astype(np.int64), minlength=N)
-                nout = int((nt * np.asarray(own)).sum())
+                own_arr = np.asarray(own, np.int64)
+                pn_i64 = pn if pn.dtype == np.int64 else pn.astype(np.int64)
+                nt = np.bincount(pn_i64, minlength=N)
+                nout = int((nt * own_arr).sum())
             nrow = 0
             rows_f32 = False
             if shells is not None:
                 tail_parts.append(shells[0])
-                nrow = int(((nt + 1) * np.asarray(own)).sum()) * shells[1]
+                nrow = int(((nt + 1) * own_arr).sum()) * shells[1]
                 rows_f32 = bool(_SHELL_F32 and (not _native_wavg_fused or _native_wavg_fused_f32))
             img_sz = N * P
             in_floats = sum(a.size for a in head_parts) + 3 * img_sz + sum(a.size for a in tail_parts)
@@ -526,10 +532,10 @@ class _Server:
                 raise RuntimeError("device server died, rc=%s" % self.p.poll())
             t2 = time.time()
             if own is not None and prior is None:
-                cut = np.cumsum(nt * np.asarray(own))[:-1]
+                cut = np.cumsum(nt * own_arr)[:-1]
                 out = [b.reshape(t_, -1) for b, t_ in zip(np.split(buf[o:o + nout].copy(), cut), nt)]
                 if nrow:
-                    cut = np.cumsum((nt + 1) * np.asarray(own) * shells[1])[:-1]
+                    cut = np.cumsum((nt + 1) * own_arr * shells[1])[:-1]
                     if rows_f32:
                         rbuf = buf[o + nout:o + nout + nrow].copy()
                     else:
