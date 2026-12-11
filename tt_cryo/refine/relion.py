@@ -1746,7 +1746,7 @@ def diff2_coarse_batch(mdl, eul, tx, ty, pn, img_r, img_i, corr,
         args = (mdl, eul.numpy(), x.numpy(), y.numpy(), img_r, img_i, corr, tx, ty, pn,
                 (mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR2_padded, padding_factor))
         if own is not None:
-            return _resident_d2(*args, shared=False, own=own, shells=shells)
+            return _resident_d2(*args, shared=False, prior=prior, own=own, shells=shells)
         got = _resident_d2(*args, shared=shared, prior=prior)
         if got is None:                         # more candidates than the segment holds: the dense matrix, cut here
             got = _window(_resident_d2(*args, shared=shared), prior[0], prior[1], pn, len(img_r), prior[2])
@@ -1855,6 +1855,7 @@ _TILE_ROWS = 512
 # so any non-zero TT_RELION_OWN_FORM sends every batch of own sets there.
 _OWN_FORM = int(os.environ.get("TT_RELION_OWN_FORM", "0") or "0")
 _OWN_DIRECT = os.environ.get("TT_RELION_OWN_DIRECT", "") not in ("", "0")
+_OWN_CAND = os.environ.get("TT_RELION_OWN_CAND", "1") not in ("", "0")
 
 
 def _use_own(batch, same):
@@ -2162,12 +2163,12 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                     same = _shared(batch)
                     st = lambda k: np.stack([b[k] for b in batch])  # noqa: E731
                     cat = lambda k: np.concatenate([b[k] for b in batch])  # noqa: E731
-                    cand = prior is not None and same        # own orientation sets: the window is cut per block here
                     own = _use_own(batch, same)
+                    cand = (prior is not None) and (same or (own and _OWN_CAND))
                     res = diff2_coarse_batch(mdl_mv, batch[0]["eul"] if same else cat("eul"), cat("tx"), cat("ty"),
                                              np.repeat(np.arange(len(batch)), [b["tx"].size for b in batch]),
                                              st("ir"), st("ii"), st("w"), *geom, shared=same,
-                                             prior=(batch[0]["lo"], cat("lt"), prior[2]) if cand else None,
+                                             prior=(batch[0]["lo"] if same else cat("lo"), cat("lt"), prior[2]) if cand else None,
                                              own=[len(b["eul"]) for b in batch] if own else None,
                                              **({"shells": shells} if own and shells is not None else {}))
                     if own and shells is not None:
@@ -2283,8 +2284,8 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
             batch = [{"eul": eul[a:b], "eh": i, "tx": tx[c:d]}
                      for i, (a, b, c, d) in enumerate(zip(cuts_o, cuts_o[1:], cuts_t, cuts_t[1:]))]
         lt = None if window is None else f32(lt_mv)
-        cand = window is not None and same
         own = _use_own(batch, same)
+        cand = (window is not None) and (same or (own and _OWN_CAND))
         ir, ii, w = (f32(mv).reshape(n, -1) for mv in (ir_mv, ii_mv, w_mv))
         # a batch of fine calls on their own sets: the shell rows for the particles' wavg come with it (_wavg_fused)
         grid = _get_fine_grid(ir.shape[1], geom[8], geom[9]) if _WAVG_FUSED and _OWN_DIRECT and own and fine == n else None
