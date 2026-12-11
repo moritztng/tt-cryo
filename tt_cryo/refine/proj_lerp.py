@@ -107,6 +107,7 @@ PROJ_OB_PIPE = int(os.environ.get("TT_RELION_PROJ_OB_PIPE", "1"))
 PROJ_OB_SHELLS = int(os.environ.get("TT_RELION_PROJ_OB_SHELLS", "1"))
 PROJ_OB_G2 = int(os.environ.get("TT_RELION_PROJ_OB_G2", "4"))
 PROJ_OB_G3 = int(os.environ.get("TT_RELION_PROJ_OB_G3", "2"))
+PROJ_OB_G3_BLK16 = int(os.environ.get("TT_RELION_PROJ_OB_G3_BLK16", os.environ.get("TT_RELION_PROJ_OB_G3", "6")))
 PROJ_OB_T11 = int(os.environ.get("TT_RELION_PROJ_OB_T11", "4"))
 PROJ_OB_MIN_W1 = int(os.environ.get("TT_RELION_PROJ_OB_MIN_W1", "2"))
 T_MAX = 16      # translations per particle in one group of image pages
@@ -847,17 +848,17 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         elif NG == 2:
             ob_cap = PROJ_OB_G2 if w1 >= 4 else min(PROJ_OB_G2, 3)
         else:
-            ob_cap = PROJ_OB_G3
+            ob_cap = PROJ_OB_G3_BLK16
         OB = min(PROJ_OB, ob_cap, max(1, w1))
         fold_b = (9 * _PAGE + 64 * NG) if fold == 4 else (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
         out_tiles = 8 if fold == 4 else 2 * T
-        fixed_b = (106 + out_tiles + NG * NA + T) * _PAGE + fold_b + 64
-        while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
+        fixed_b = (98 + out_tiles + NG * NA + T) * _PAGE + fold_b + 64 * (OB + 1)
+        while OB > 1 and fixed_b + (NG * T) * OB * _PAGE > 1420 * 1024:
             OB -= 1
-        if OB > 3 and fixed_b + (6 + NG * T) * OB * _PAGE + NG * NA * _PAGE > 1420 * 1024:
-            if fixed_b + (6 + NG * T) * (OB - 1) * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
+        if OB > 3 and fixed_b + (NG * T) * OB * _PAGE + NG * NA * _PAGE > 1420 * 1024:
+            if fixed_b + (NG * T) * (OB - 1) * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
                 OB -= 1
-        if OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
+        if OB > 1 and fixed_b + (NG * T) * OB * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
             cb_a_depth = 2 * NG * NA
     else:
         OB = 1
@@ -907,10 +908,9 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     CB_QF = 12
     if OB > 1:
         cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
-               cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 4),
-               cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
+               cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 2),
+               cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, 64, OB),
                cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2), cb(CB_ROT, f32, 64, 1),
-               cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_QF, f32, _PAGE, 2),
                cb(CB_A, f32, _PAGE, cb_a_depth), cb(CB_GB, f32, _PAGE, 2),
                cb(CB_ACC, f32, _PAGE, (OB * NG + 1) * T), cb(CB_B, f32, _PAGE, 2)]
         cbs += [cb(CB_FOLD, u32, 256 * NG, 1)] if fold == 1 else []
@@ -919,9 +919,9 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
     else:
         cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
-               cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4),
-               cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2),
-               cb(CB_ROT, f32, 64, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_QF, f32, _PAGE, 2)]
+               cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 2), cb(CB_OUT, f32, _PAGE, 4),
+               cb(CB_C, f32, 64, 1), cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2),
+               cb(CB_ROT, f32, 64, 1)]
         if T:
             cbs += [cb(CB_A, f32, _PAGE, max(2, NG) * NA if fold == 4 else 2 * NA), cb(CB_GB, f32, _PAGE, 2),
                     cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T), cb(CB_B, f32, _PAGE, 4)]
@@ -986,7 +986,8 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         config=cfg,
     )
     sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
-            ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0)]
+            ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=2, core_ranges=grid, initial_value=0)]
     ttnn.generic_op([table_blk16, pix, rot] + imgs * (T > 0) + ([lane_map] if shells else []) + [out],
                     ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs))
     proj_rot_blk16.last_variant = (OB, ca_pre)
