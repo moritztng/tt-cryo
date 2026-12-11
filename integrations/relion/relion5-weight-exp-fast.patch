@@ -1,0 +1,162 @@
+diff --git a/src/acc/cpu/cpu_kernels/helper.h b/src/acc/cpu/cpu_kernels/helper.h
+--- a/src/acc/cpu/cpu_kernels/helper.h
++++ b/src/acc/cpu/cpu_kernels/helper.h
+@@ -25,19 +25,79 @@
+ 		unsigned long  nr_coarse_trans,
+ 		size_t max_idx)
+ {
+-	for (size_t idx = 0; idx < max_idx; idx++)
++	const T lowest = std::numeric_limits<T>::lowest();
++	size_t idx = 0;
++	for (unsigned long iorient = 0; idx < max_idx; iorient++)
+ 	{
+-		unsigned long  itrans = idx % nr_coarse_trans;
+-		unsigned long  iorient = (idx - itrans) / nr_coarse_trans;
+-
+-		T diff2 = g_weights[idx];
+-		if( diff2 < g_min_diff2 || g_pdf_orientation_zeros[iorient] || g_pdf_offset_zeros[itrans])
+-			g_weights[idx] = std::numeric_limits<T>::lowest();
++		const size_t rem = max_idx - idx;
++		const unsigned long n_tr = (rem < (size_t)nr_coarse_trans) ? (unsigned long)rem : nr_coarse_trans;
++		if (g_pdf_orientation_zeros[iorient])
++		{
++			for (unsigned long itrans = 0; itrans < n_tr; itrans++)
++				g_weights[idx + itrans] = lowest;
++		}
+ 		else
+-			g_weights[idx] = g_pdf_orientation[iorient] + g_pdf_offset[itrans] + g_min_diff2 - diff2;
++		{
++			const T pdf_o = g_pdf_orientation[iorient];
++			for (unsigned long itrans = 0; itrans < n_tr; itrans++)
++			{
++				const T diff2 = g_weights[idx + itrans];
++				if (diff2 < g_min_diff2 || g_pdf_offset_zeros[itrans])
++					g_weights[idx + itrans] = lowest;
++				else
++					g_weights[idx + itrans] = pdf_o + g_pdf_offset[itrans] + g_min_diff2 - diff2;
++			}
++		}
++		idx += n_tr;
+ 	}
+ }
+ 
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++#include <immintrin.h>
++#pragma GCC push_options
++#pragma GCC target("avx512f")
++static inline __m512 tt_expf_avx512(__m512 x)
++{
++	x = _mm512_max_ps(x, _mm512_set1_ps(-88.0f));
++	x = _mm512_min_ps(x, _mm512_set1_ps(88.722839f));
++	const __m512 log2e = _mm512_set1_ps(1.44269504088896341f);
++	const __m512 ln2_hi = _mm512_set1_ps(0.693145751953125f);
++	const __m512 ln2_lo = _mm512_set1_ps(1.428606765330187045e-6f);
++	__m512 fx = _mm512_roundscale_ps(_mm512_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
++	__m512 r = _mm512_fnmadd_ps(fx, ln2_hi, x);
++	r = _mm512_fnmadd_ps(fx, ln2_lo, r);
++	__m512 p = _mm512_set1_ps(1.3888889e-3f);
++	p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3333338e-3f));
++	p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1666668e-2f));
++	p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666667e-1f));
++	p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000000e-1f));
++	p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
++	p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
++	return _mm512_scalef_ps(p, fx);
++}
++static __attribute__((noinline)) void tt_exponentiate_f32_avx512(float *g_array, float add, size_t size)
++{
++	const __m512 vadd = _mm512_set1_ps(add);
++	const __m512 vmin = _mm512_set1_ps(-88.0f);
++	const __m512 vzero = _mm512_setzero_ps();
++	size_t idx = 0;
++	for (; idx + 16 <= size; idx += 16)
++	{
++		__m512 va = _mm512_add_ps(_mm512_loadu_ps(g_array + idx), vadd);
++		__mmask16 active = _mm512_cmp_ps_mask(va, vmin, _CMP_GE_OQ);
++		if (!active)
++			_mm512_storeu_ps(g_array + idx, vzero);
++		else
++			_mm512_storeu_ps(g_array + idx, _mm512_maskz_mov_ps(active, tt_expf_avx512(va)));
++	}
++	for (; idx < size; idx++)
++	{
++		float a = g_array[idx] + add;
++		g_array[idx] = (a < -88.f) ? 0.f : expf(a);
++	}
++}
++#pragma GCC pop_options
++#endif
+ 
+ template<typename T>
+ void exponentiate(
+@@ -45,6 +67,13 @@
+ 		T add,
+ 		size_t size)
+ {
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++	if (sizeof(T) == sizeof(float) && size >= 16 && __builtin_cpu_supports("avx512f"))
++	{
++		tt_exponentiate_f32_avx512((float *)g_array, (float)add, size);
++		return;
++	}
++#endif
+ 	for (size_t idx = 0; idx < size; idx++)
+ 	{
+ 		T a = g_array[idx] + add;
+diff --git a/src/acc/cpu/cpu_kernels/helper.cpp b/src/acc/cpu/cpu_kernels/helper.cpp
+--- a/src/acc/cpu/cpu_kernels/helper.cpp
++++ b/src/acc/cpu/cpu_kernels/helper.cpp
+@@ -40,22 +40,46 @@
+ 		long int job_num)
+ {
++	const XFLOAT lowest = std::numeric_limits<XFLOAT>::lowest();
+ 	for (long int jobid=0; jobid<job_num; jobid++)
+ 	{
+ 		long int pos = d_job_idx[jobid];
+ 		// index of comparison
+ 		long int ix = d_rot_id   [pos];   // each thread gets its own orient...
+ 		long int iy = d_trans_idx[pos];   // ...and it's starting trans...
+ 		long int in = d_job_num  [jobid]; // ...AND the number of translations to go through
+ 
+-		int c_itrans;
+-		for (long int itrans=0; itrans < in; itrans++, iy++)
++		XFLOAT *w = g_weights + pos;
++		if (g_pdf_orientation_zeros[ix])
+ 		{
+-			c_itrans = ( iy - (iy % oversamples_trans))/ oversamples_trans;
+-
+-			if( g_weights[pos+itrans] < min_diff2 || g_pdf_orientation_zeros[ix] || g_pdf_offset_zeros[c_itrans])
+-				g_weights[pos+itrans] = std::numeric_limits<XFLOAT>::lowest();
++			for (long int itrans = 0; itrans < in; itrans++)
++				w[itrans] = lowest;
++			continue;
++		}
++		const XFLOAT pdf_ori = g_pdf_orientation[ix];
++		long int c_itrans = iy / (long int)oversamples_trans;
++		long int rem = (long int)oversamples_trans - (iy % (long int)oversamples_trans);
++		long int itrans = 0;
++		while (itrans < in)
++		{
++			long int chunk = in - itrans;
++			if (chunk > rem) chunk = rem;
++			if (g_pdf_offset_zeros[c_itrans])
++			{
++				for (long int k = 0; k < chunk; k++)
++					w[itrans + k] = lowest;
++			}
+ 			else
+-				g_weights[pos+itrans] = g_pdf_orientation[ix] + g_pdf_offset[c_itrans] + min_diff2 - g_weights[pos+itrans];
++			{
++				const XFLOAT base = (pdf_ori + g_pdf_offset[c_itrans]) + min_diff2;
++				for (long int k = 0; k < chunk; k++)
++				{
++					const XFLOAT v = w[itrans + k];
++					w[itrans + k] = (v < min_diff2) ? lowest : (base - v);
++				}
++			}
++			itrans += chunk;
++			c_itrans++;
++			rem = (long int)oversamples_trans;
+ 		}
+ 	}
+ }
