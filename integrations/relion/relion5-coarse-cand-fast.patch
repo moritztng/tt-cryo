@@ -18,9 +18,9 @@ diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_
 +	const size_t n = corr_img.getSize();
 +	const bool do_cc = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
 +	const bool do_ctf = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
-+	const XFLOAT myscale = baseMLO->mymodel.scale_correction[group_id];
++	const XFLOAT fast_scale = baseMLO->mymodel.scale_correction[group_id];
 +	const bool do_scale = baseMLO->do_scale_correction;
-+	const XFLOAT scale2 = do_scale ? (myscale * myscale) : (XFLOAT)1;
++	const XFLOAT scale2 = do_scale ? (fast_scale * fast_scale) : (XFLOAT)1;
 +	if (!do_cc && sizeof(RFLOAT) == sizeof(double) && sizeof(XFLOAT) == sizeof(float))
 +	{
 +		const double * __restrict__ minv = (const double *)op.local_Minvsigma2.data;
