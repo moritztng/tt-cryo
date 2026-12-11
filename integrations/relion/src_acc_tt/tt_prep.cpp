@@ -330,11 +330,10 @@ namespace
 {
 struct ImgCacheEntry
 {
-	int dx = 0, dy = 0, cur = 0, n = 0;
+	int dx = 0, dy = 0, n = 0;
 	std::vector<float> fnomask;
 	std::vector<float> fimg;
 	std::vector<double> power;
-	double highres_xi2 = 0.0;
 	size_t bytes() const
 	{
 		return fnomask.size() * sizeof(float) + fimg.size() * sizeof(float) + power.size() * sizeof(double) + sizeof(*this);
@@ -376,23 +375,34 @@ bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float no
 	auto it = sh.map.find(part_id);
 	if (it == sh.map.end()) return false;
 	const auto &e = it->second;
-	if (e.dx != dx || e.dy != dy || e.cur != cur || e.n != n) return false;
+	if (e.dx != dx || e.dy != dy || e.n != n) return false;
 	if (!fnomask_out || !fimg_out) return true;
-	const size_t nf = e.fnomask.size();
+	const int ix = n / 2 + 1, ox = cur / 2 + 1;
 	const double nc = (double)normcorr;
 	const float *fn = e.fnomask.data(), *fi = e.fimg.data();
-	#pragma omp simd
-	for (size_t i = 0; i < nf; i++) fnomask_out[i] = (double)fn[i] * nc;
-	#pragma omp simd
-	for (size_t i = 0; i < nf; i++) fimg_out[i] = (double)fi[i] * nc;
+	for (int i = 0; i < cur; i++)
+	{
+		const size_t srow = 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
+		const size_t drow = 2UL * (size_t)i * (size_t)ox;
+		const size_t cnt = 2UL * (size_t)ox;
+		const float *sfn = fn + srow, *sfi = fi + srow;
+		double *dfn = fnomask_out + drow, *dfi = fimg_out + drow;
+		#pragma omp simd
+		for (size_t j = 0; j < cnt; j++) dfn[j] = (double)sfn[j] * nc;
+		#pragma omp simd
+		for (size_t j = 0; j < cnt; j++) dfi[j] = (double)sfi[j] * nc;
+	}
 	if (cur < n && power_out)
 	{
 		const double nc2 = nc * nc;
-		const size_t np = e.power.size();
+		const int np = (int)e.power.size();
 		const double *pw = e.power.data();
 		#pragma omp simd
-		for (size_t i = 0; i < np; i++) power_out[i] = pw[i] * nc2;
-		highres_xi2_out = e.highres_xi2 * nc2;
+		for (int i = 0; i < np; i++) power_out[i] = pw[i] * nc2;
+		double high = 0.0;
+		const int first = cur / 2 + 1;
+		for (int s = first; s < np; s++) high += pw[s];
+		highres_xi2_out = high * nc2;
 	}
 	else
 	{
@@ -401,12 +411,13 @@ bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float no
 	return true;
 }
 
-void cache_store_img_f64(long part_id, int dx, int dy, int cur, int n,
-                         const double *fnomask_base, const double *fimg_base,
-                         const double *power_base, double highres_xi2_base)
+void cache_store_img_f64_full(long part_id, int dx, int dy, int n,
+                              const double *fnomask_full_f64,
+                              const float *fouriers_full_f32, float scale,
+                              const double *power_full_f64)
 {
-	const size_t nf = 2UL * (size_t)cur * (size_t)(cur / 2 + 1);
-	const size_t np = (cur < n && power_base) ? (size_t)(n / 2 + 1) : 0UL;
+	const size_t nf = 2UL * (size_t)n * (size_t)(n / 2 + 1);
+	const size_t np = (size_t)(n / 2 + 1);
 	const size_t need = 2UL * nf * sizeof(float) + np * sizeof(double) + sizeof(ImgCacheEntry);
 	auto &sh = g_img_shards[(size_t)part_id & (CACHE_SHARDS - 1)];
 	std::lock_guard<std::mutex> lk(sh.m);
@@ -415,24 +426,15 @@ void cache_store_img_f64(long part_id, int dx, int dy, int cur, int n,
 	if (need > old_b && g_cache_bytes.load(std::memory_order_relaxed) + (need - old_b) > cache_limit_bytes())
 		return;
 	auto &e = sh.map[part_id];
-	e.dx = dx; e.dy = dy; e.cur = cur; e.n = n;
+	e.dx = dx; e.dy = dy; e.n = n;
 	e.fnomask.resize(nf);
 	e.fimg.resize(nf);
 	float *fn = e.fnomask.data(), *fi = e.fimg.data();
 	#pragma omp simd
-	for (size_t i = 0; i < nf; i++) fn[i] = (float)fnomask_base[i];
+	for (size_t i = 0; i < nf; i++) fn[i] = (float)fnomask_full_f64[i];
 	#pragma omp simd
-	for (size_t i = 0; i < nf; i++) fi[i] = (float)fimg_base[i];
-	if (np > 0)
-	{
-		e.power.assign(power_base, power_base + np);
-		e.highres_xi2 = highres_xi2_base;
-	}
-	else
-	{
-		e.power.clear();
-		e.highres_xi2 = 0.0;
-	}
+	for (size_t i = 0; i < nf; i++) fi[i] = fouriers_full_f32[i] * scale;
+	e.power.assign(power_full_f64, power_full_f64 + np);
 	if (need >= old_b) g_cache_bytes.fetch_add(need - old_b, std::memory_order_relaxed);
 	else g_cache_bytes.fetch_sub(old_b - need, std::memory_order_relaxed);
 }
