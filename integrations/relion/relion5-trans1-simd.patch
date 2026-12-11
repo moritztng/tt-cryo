@@ -1,0 +1,81 @@
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -1986,26 +1986,62 @@
+ 
+ 		int exp_current_image_size = (baseMLO->strict_highres_exp > 0.|| baseMLO->adaptive_oversampling > 0) ?
+ 				baseMLO->image_coarse_size[optics_group] : baseMLO->image_current_size[optics_group];
+-		MultidimArray<Complex > Fimg;
+-		windowFourierTransform(op.Fimg[img_id], Fimg, exp_current_image_size);
+-
+-		for (unsigned long i = 0; i < image_size; i ++)
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++		const MultidimArray<Complex > &src_m1 = op.Fimg[img_id];
++		const long int cur_x1 = (long int)exp_current_image_size / 2 + 1;
++		const bool direct_2d_t1 = !accMLO->dataIs3D && ZSIZE(src_m1) == 1
++			&& (long int)exp_current_image_size <= YSIZE(src_m1) && cur_x1 <= XSIZE(src_m1)
++			&& sizeof(RFLOAT) == sizeof(double) && sizeof(Complex) == 2 * sizeof(double)
++			&& (unsigned long)((long int)exp_current_image_size * cur_x1) == image_size;
++		if (direct_2d_t1)
+ 		{
+-			XFLOAT pixel_correction = 1.0/scale_correction;
+-			if (baseMLO->do_ctf_correction && fabs(op.local_Fctf[img_id].data[i]) > 1e-8)
++			const XFLOAT inv_scale = (XFLOAT)1.0 / scale_correction;
++			const bool do_ctf_div = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++			const double *ctf_ptr = do_ctf_div ? (const double *)op.local_Fctf[img_id].data : nullptr;
++			const long int old_y = YSIZE(src_m1), old_x = XSIZE(src_m1);
++			const double *dm = (const double *)src_m1.data;
++			XFLOAT *dst_re = &Fimg_[img_re_offset];
++			XFLOAT *dst_im = &Fimg_[img_im_offset];
++			if (old_y == (long int)exp_current_image_size && old_x == cur_x1)
+ 			{
+-				// if ctf[i]==0, pix_corr[i] becomes NaN.
+-				// However, corr_img[i]==0, so pix-diff in kernel==0.
+-				// This is ok since originally, pix-diff==Img.real^2 + Img.imag^2,
+-				// which is ori-indep, and we subtract min_diff form ALL orients.
+-
+-				if (baseMLO->refs_are_ctf_corrected)
++				TTPrep::trans2_pack(dm, ctf_ptr, dst_re, dst_im, (size_t)image_size, inv_scale, do_ctf_div);
++			}
++			else
++			{
++				const long int top_rows = (long int)exp_current_image_size / 2;
++				for (long int y = 0; y < top_rows; y++)
+ 				{
+-					pixel_correction /= op.local_Fctf[img_id].data[i];
++					const long int base = y * cur_x1;
++					TTPrep::trans2_pack(dm + 2L * y * old_x, do_ctf_div ? ctf_ptr + base : nullptr,
++						dst_re + base, dst_im + base, (size_t)cur_x1, inv_scale, do_ctf_div);
++				}
++				for (long int y = top_rows; y < (long int)exp_current_image_size; y++)
++				{
++					const long int sy = y - (long int)exp_current_image_size + old_y;
++					const long int base = y * cur_x1;
++					TTPrep::trans2_pack(dm + 2L * sy * old_x, do_ctf_div ? ctf_ptr + base : nullptr,
++						dst_re + base, dst_im + base, (size_t)cur_x1, inv_scale, do_ctf_div);
+ 				}
+ 			}
+-			Fimg_[img_re_offset+i] = Fimg.data[i].real * pixel_correction;
+-			Fimg_[img_im_offset+i] = Fimg.data[i].imag * pixel_correction;
++		}
++		else
++#endif
++		{
++			MultidimArray<Complex > Fimg;
++			windowFourierTransform(op.Fimg[img_id], Fimg, exp_current_image_size);
++
++			const XFLOAT inv_scale = (XFLOAT)1.0 / scale_correction;
++			const bool do_ctf_div = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++			for (unsigned long i = 0; i < image_size; i ++)
++			{
++				XFLOAT pixel_correction = inv_scale;
++				if (do_ctf_div && fabs(op.local_Fctf[img_id].data[i]) > 1e-8)
++				{
++					pixel_correction /= op.local_Fctf[img_id].data[i];
++				}
++				Fimg_[img_re_offset+i] = Fimg.data[i].real * pixel_correction;
++				Fimg_[img_im_offset+i] = Fimg.data[i].imag * pixel_correction;
++			}
+ 		}
+ 
+ 		trans_xyz.cpToDevice();
