@@ -728,24 +728,29 @@ class _Server:
             return np.ndarray((*shape, 3), np.float64, mem).copy()
 
     def splat_read_into(self, out, shape, init, out_lock):
-        """Read compact cubes directly from shm and accumulate into out float64 [Z, Y, X, 3]."""
+        """Read compact cubes directly from shm and accumulate into out [Z, Y, X, 3] (float32 or float64)."""
         from tt_cryo.refine import fast_ops, splat
         rp = getattr(self, "splat_rp", None)
         if rp is None:
             return
         r, pf = rp
+        use_f32 = (out.dtype == np.float32)
+        elem_bytes = 4 if use_f32 else 8
         org_def = splat.cubes(r, pf, splat.CUBE)
-        need = 16 + 8 * len(org_def) * ((splat.CUBE + 1)**3) * 3
+        need = 16 + elem_bytes * len(org_def) * ((splat.CUBE + 1)**3) * 3
         if r <= 32:
-            need = max(need, 16 + 8 * len(splat.cubes(r, pf, 8)) * (9**3) * 3)
+            need = max(need, 16 + elem_bytes * len(splat.cubes(r, pf, 8)) * (9**3) * 3)
+        req = {"op": "splat_read", "dims": [*shape, *init], "compact": 1}
+        if use_f32:
+            req["f32"] = 1
         with self.lock:
-            mem = self._alone({"op": "splat_read", "dims": [*shape, *init], "compact": 1}, need, lambda mem: None)
+            mem = self._alone(req, need, lambda mem: None)
             C, n_cubes = (int(v) for v in np.ndarray((2,), np.int64, mem))
             if n_cubes <= 0:
                 return
             S = C + 1
             org = org_def if C == splat.CUBE else splat.cubes(r, pf, C)
-            sums = np.ndarray((n_cubes, S**3 * 3), np.float64, mem, 16)
+            sums = np.ndarray((n_cubes, S**3 * 3), np.float32 if use_f32 else np.float64, mem, 16)
             with out_lock:
                 fast_ops.splat_add_cubes_fast(out, sums, org, shape, init, S)
 
@@ -991,8 +996,8 @@ def splat_batch(eul, wimg, cnt, timg, tw, rows, O, K, n, r, pf):
 
 
 def splat_volume(out_mv, Z, Y, X, init_z, init_y):
-    """Adds the volumes of this rank's chips to out, float64 [Z, Y, X, 3] (voxel (x, y, z) at [z - init_z, y - init_y,
-    x]; real, imag, weight). The chips start again from zero."""
+    """Adds the volumes of this rank's chips to out, [Z, Y, X, 3] float32 or float64 (voxel (x, y, z) at
+    [z - init_z, y - init_y, x]; real, imag, weight). The chips start again from zero."""
     dt = np.float32 if out_mv.nbytes == Z * Y * X * 3 * 4 else np.float64
     out = np.frombuffer(out_mv, dt, Z * Y * X * 3).reshape(Z, Y, X, 3)
     active = [s for s in _srv if getattr(s, "splats", False)]
@@ -1015,8 +1020,15 @@ def splat_volume(out_mv, Z, Y, X, init_z, init_y):
             vol = s.splat_read((Z, Y, X), (init_z, init_y))
             with out_lock:
                 dst += vol
-    # Cap per-rank concurrent chip reads on Nyquist volumes (>3 GB) to bound D2H RAM spikes.
-    n_workers = min(len(active), 2) if (Z * Y * X * 24 > 3 * (1 << 30)) else len(active)
+    use_compact = all(hasattr(s, "splat_read_into") and getattr(s, "splat_rp", None) is not None for s in active)
+    env_w = os.environ.get("TT_RELION_SPLAT_READ_WORKERS", "")
+    if env_w and int(env_w) > 0:
+        n_workers = min(len(active), int(env_w))
+    elif use_compact:
+        vol_bytes = Z * Y * X * (12 if dt == np.float32 else 24)
+        n_workers = min(len(active), 2) if vol_bytes > (1 << 30) else len(active)
+    else:
+        n_workers = 1 if (Z * Y * X * 24 > (1 << 30)) else len(active)
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
         futs = {pool.submit(_read_one, s): s for s in active}
         for fut in as_completed(futs):
