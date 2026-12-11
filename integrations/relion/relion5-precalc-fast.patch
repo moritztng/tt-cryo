@@ -117,7 +117,7 @@ diff --git a/src/ml_optimiser.cpp b/src/ml_optimiser.cpp
 -                    if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
 -                        DIRECT_MULTIDIM_ELEM(exp_local_Minvsigma2, n) = 1. / (sigma2_fudge * DIRECT_A1D_ELEM(mymodel.sigma2_noise[optics_group], ires_remapped));
 -                }
-+                    exp_local_Minvsigma2.resizeNoCp(fy, fx);
++                    exp_local_Minvsigma2.resizeNoCp(1, fy, fx);
 +                std::memcpy(exp_local_Minvsigma2.data, mc.arr.data, (size_t)mc.arr.nzyxdim * sizeof(RFLOAT));
              }
  

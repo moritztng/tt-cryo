@@ -942,10 +942,19 @@ def splat_volume(out_mv, Z, Y, X, init_z, init_y):
     """Adds the volumes of this rank's chips to out, float64 [Z, Y, X, 3] (voxel (x, y, z) at [z - init_z, y - init_y,
     x]; real, imag, weight). The chips start again from zero."""
     out = np.frombuffer(out_mv, np.float64, Z * Y * X * 3).reshape(Z, Y, X, 3)
-    for s in _srv:
-        if getattr(s, "splats", False):
-            out += s.splat_read((Z, Y, X), (init_z, init_y))
-            s.splats = False
+    active = [s for s in _srv if getattr(s, "splats", False)]
+    if not active:
+        return
+    if len(active) == 1:
+        out += active[0].splat_read((Z, Y, X), (init_z, init_y))
+        active[0].splats = False
+        return
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    with ThreadPoolExecutor(max_workers=len(active)) as pool:
+        futs = {pool.submit(s.splat_read, (Z, Y, X), (init_z, init_y)): s for s in active}
+        for fut in as_completed(futs):
+            out += fut.result()
+            futs[fut].splats = False
 
 
 def _matmul(lhs, rhs, lhs_key=None, sum0=False):
