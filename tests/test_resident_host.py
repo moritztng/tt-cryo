@@ -1210,3 +1210,220 @@ def test_d2_own_direct_2cq_pipeline_bit_exact(monkeypatch):
     assert proj_idx[1] < sync_idx[0], ev_2cq
 
 
+def test_set_model_lazy_tab_with_proj_blk16(monkeypatch):
+    """When CHIP_TABLE and PROJ_BLK16 are enabled for 3D X>=100, set_model skips eager corner_table
+    and keeps pages so _ensure_tab materializes tab only on first non-blk16 use."""
+    import tt_cryo.refine.resident as res_mod
+
+    ct_calls = []
+    blk_calls = []
+    freed = []
+
+    class _FakeDevTensor:
+        def __init__(self, tag):
+            self.tag = tag
+
+    def fake_alloc(shape, dtype, layout, dev, memcfg):
+        return _FakeDevTensor(("tab", tuple(shape)))
+
+    def fake_put(self, arr, layout):
+        return _FakeDevTensor(("pages", tuple(arr.shape)))
+
+    def fake_corner_table(pages, tab, X, Y):
+        ct_calls.append((pages.tag, tab.tag, X, Y))
+
+    def fake_corner_table_blk16(pages, X, Y, Z):
+        blk_calls.append((pages.tag, X, Y, Z))
+        return _FakeDevTensor(("tab_blk", X, Y, Z)), (X + 3) // 4, (Y + 3) // 4, (Z + 3) // 4
+
+    monkeypatch.setattr(res_mod, "CHIP_TABLE", True)
+    monkeypatch.setattr(res_mod, "PROJ_BLK16", 1)
+    monkeypatch.setattr(res_mod, "corner_table", fake_corner_table)
+    monkeypatch.setattr(res_mod, "corner_table_blk16", fake_corner_table_blk16)
+    monkeypatch.setattr(res_mod.ttnn, "allocate_tensor_on_device", fake_alloc, raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "Shape", lambda s: tuple(s), raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "float32", "f32", raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "ROW_MAJOR_LAYOUT", "RM", raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "DRAM_MEMORY_CONFIG", "DRAM", raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "synchronize_device", lambda dev: None, raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "deallocate", lambda t: freed.append(t.tag), raising=False)
+
+    r = Resident(None)
+    r._put = types.MethodType(fake_put, r)
+    r._sleep_sync = lambda t0, key: None
+    r._dram_free = lambda: 1 << 34
+
+    X, Y, Z = 100, 16, 16
+    mdl = np.zeros((X * Y * Z, 2), dtype=np.float32)
+    r.set_model("m1", mdl, X, Y, Z, -8, -8, 100.0, 1.0)
+
+    assert len(blk_calls) == 1
+    assert len(ct_calls) == 0, "corner_table must not run eagerly when PROJ_BLK16 builds tab_blk"
+    assert r.tab is None
+    assert r.tab_blk is not None
+    assert r.models["m1"]["pages"] is not None
+    assert r.models["m1"]["nbytes"] == len(mdl) * 16
+
+    # Materialize lazily on first non-blk16 use.
+    tab = r._ensure_tab()
+    assert tab is not None and r.tab is tab
+    assert len(ct_calls) == 1
+    assert r.models["m1"]["pages"] is None
+    assert any(tag[0] == "pages" for tag in freed)
+    # Second call is an O(1) cache hit.
+    assert r._ensure_tab() is tab
+    assert len(ct_calls) == 1
+
+    # Evicting a model whose tab was never materialized frees its pages and tab_blk cleanly.
+    freed.clear()
+    r.set_model("m2", mdl, X, Y, Z, -8, -8, 100.0, 1.0)
+    assert r.models["m2"]["pages"] is not None
+    r._evict_models(1 << 60)
+    assert any(tag[0] == "pages" for tag in freed)
+    assert any(tag[0] == "tab_blk" for tag in freed)
+
+
+def test_proj_rot_blk16_plan_cache(monkeypatch):
+    """proj_rot_blk16 caches CBs, TensorAccessorArgs, ComputeConfigDescriptor, and Semaphores across calls."""
+    import importlib
+    import sys
+
+    counts = {"cb": 0, "acc": 0, "cfg": 0, "sem": 0, "split": 0, "generic_op": 0}
+
+    class _Grid:
+        x = 2
+        y = 2
+
+    class _Coord:
+        def __init__(self, x, y):
+            self.x, self.y = x, y
+
+    class _Range:
+        def __init__(self, x0, y0, x1, y1):
+            self.start = _Coord(x0, y0)
+            self.end = _Coord(x1, y1)
+
+    class _RangeSet:
+        def __init__(self, ranges):
+            self._r = list(ranges)
+        def ranges(self):
+            return self._r
+
+    class _FakeTensor:
+        def __init__(self, shape, dtype="f32", layout="RM", dev=None, addr=1024):
+            self.shape = tuple(shape)
+            self.dtype = dtype
+            self.layout = layout
+            self._dev = dev
+            self._addr = addr
+        def device(self):
+            return self._dev
+        def buffer_address(self):
+            return self._addr
+
+    class _FakeDev:
+        def compute_with_storage_grid_size(self):
+            return _Grid()
+
+    class _FakeRT:
+        def __init__(self):
+            self.data = {}
+        def __getitem__(self, cx):
+            return self.data.setdefault(cx, {})
+
+    def fake_cb(**kw):
+        counts["cb"] += 1
+        return ("cb", kw)
+
+    class _FakeAcc:
+        def __init__(self, t):
+            counts["acc"] += 1
+        def get_compile_time_args(self):
+            return [1]
+
+    class _FakeCfg:
+        def __init__(self, **kw):
+            counts["cfg"] += 1
+            self.unpack_to_dest_mode = None
+
+    def fake_sem(**kw):
+        counts["sem"] += 1
+        return ("sem", kw)
+
+    def fake_split(g, work, row_major):
+        counts["split"] += 1
+        ncores = g.x * g.y
+        w1 = (work + ncores - 1) // ncores
+        w2 = work // ncores
+        r_all = _RangeSet([_Range(0, 0, g.x - 1, g.y - 1)])
+        return ncores, r_all, r_all, _RangeSet([]), w1, w2
+
+    fake_ttnn = types.SimpleNamespace(
+        float32="f32",
+        uint32="u32",
+        ROW_MAJOR_LAYOUT="RM",
+        DRAM_MEMORY_CONFIG="DRAM",
+        Shape=lambda s: tuple(s),
+        allocate_tensor_on_device=lambda shape, dtype, layout, dev, memcfg: _FakeTensor(shape, dtype, layout, dev, 4096),
+        CBFormatDescriptor=lambda **kw: kw,
+        CBDescriptor=fake_cb,
+        TensorAccessorArgs=_FakeAcc,
+        ComputeConfigDescriptor=_FakeCfg,
+        MathFidelity=types.SimpleNamespace(HiFi4="HiFi4"),
+        UnpackToDestMode=types.SimpleNamespace(Default=0, UnpackToDestFp32=1),
+        SemaphoreDescriptor=fake_sem,
+        RuntimeArgs=_FakeRT,
+        KernelDescriptor=types.SimpleNamespace(
+            SourceType=types.SimpleNamespace(FILE_PATH="FILE"),
+            __call__=lambda **kw: kw,
+        ),
+        ProgramDescriptor=lambda **kw: kw,
+        generic_op=lambda tensors, prog: counts.__setitem__("generic_op", counts["generic_op"] + 1),
+        CoreCoord=_Coord,
+        CoreRange=lambda a, b: _Range(a.x, a.y, b.x, b.y),
+        CoreRangeSet=lambda s: _RangeSet(s),
+    )
+    fake_ttnn.KernelDescriptor = type("KD", (), {
+        "SourceType": types.SimpleNamespace(FILE_PATH="FILE"),
+        "__new__": lambda cls, **kw: kw,
+    })
+
+    fake_cs = types.SimpleNamespace(split_work_to_cores=fake_split)
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    monkeypatch.setitem(sys.modules, "tt_cryo.primitives.core_split", fake_cs)
+    sys.modules.pop("tt_cryo.refine.proj_lerp", None)
+    pl = importlib.import_module("tt_cryo.refine.proj_lerp")
+    monkeypatch.setattr(pl, "ttnn", fake_ttnn)
+    monkeypatch.setattr(pl, "core_split", fake_cs)
+    pl._PROJ_ROT_BLK16_PLAN_CACHE.clear()
+    pl._SPLIT_WORK_CACHE.clear()
+    pl._CORE_SPLIT_CACHE.clear()
+
+    dev = _FakeDev()
+    tb = _FakeTensor((64, 128), "u32", "RM", dev, 100)
+    pix = _FakeTensor((16, 1024), "f32", "RM", dev, 200)
+    rot = _FakeTensor((16, 8), "f32", "RM", dev, 300)
+    img = _FakeTensor((4, 8, 32, 32 * 5), "f32", "RM", dev, 400)
+    geom = {"X": 100, "Y": 100, "Z": 100, "initY": -50, "initZ": -50, "maxR2": 900.0}
+
+    pl.proj_rot_blk16(tb, 25, 25, pix, rot, geom, img=img, T=2, fold=True, groups=1, part_counts=[8, 8])
+    c1 = dict(counts)
+    assert c1["generic_op"] == 1 and c1["cb"] > 0 and c1["acc"] == 8 and c1["cfg"] == 1 and c1["sem"] == 3
+
+    # Second call with same shape/variant must hit plan cache + split cache.
+    pl.proj_rot_blk16(tb, 25, 25, pix, rot, geom, img=img, T=2, fold=True, groups=1, part_counts=[8, 8])
+    assert counts["generic_op"] == 2
+    assert counts["cb"] == c1["cb"], "plan cache should avoid rebuilding CBDescriptors"
+    assert counts["acc"] == c1["acc"], "plan cache should avoid rebuilding TensorAccessorArgs"
+    assert counts["cfg"] == c1["cfg"], "plan cache should avoid rebuilding ComputeConfigDescriptor"
+    assert counts["sem"] == c1["sem"], "plan cache should avoid rebuilding SemaphoreDescriptors"
+    assert counts["split"] == c1["split"], "split cache should avoid recomputing split_work_to_cores"
+
+    # Changing T invalidates plan cache and rebuilds once.
+    img3 = _FakeTensor((4, 8, 32, 32 * 7), "f32", "RM", dev, 500)
+    pl.proj_rot_blk16(tb, 25, 25, pix, rot, geom, img=img3, T=3, fold=True, groups=1, part_counts=[8, 8])
+    assert counts["generic_op"] == 3
+    assert counts["cb"] > c1["cb"] and counts["cfg"] == 2
+
+
+

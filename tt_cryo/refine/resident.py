@@ -593,12 +593,14 @@ class Resident:
             return False
         return self.multi2d_cache[0] == (ref_key, self.n, self.n2, MULTI2D_HIFI4)
 
-    def _evict_models(self, need_bytes):
+    def _evict_models(self, need_bytes, keep=None):
         """Evict LRU cached refs / models until DRAM has room for need_bytes + DRAM_HEADROOM."""
         self._sync_active_model()
         for k, e in list(self.models.items()):
             if self._dram_free() >= need_bytes + DRAM_HEADROOM and len(self.models) < MAX_MODELS:
                 return
+            if k == keep:
+                continue
             if e["refs"]:
                 self._free_model_refs(e)
                 if k == self.model_key:
@@ -609,8 +611,12 @@ class Resident:
                 _free(oc, os_)
         if self._dram_free() < need_bytes + DRAM_HEADROOM and self.multi2d_cache is not None:
             self._drop_multi2d()
-        while self.models and (len(self.models) >= MAX_MODELS or self._dram_free() < need_bytes + DRAM_HEADROOM):
-            k, e = self.models.popitem(last=False)
+        for k in list(self.models.keys()):
+            if len(self.models) < MAX_MODELS and self._dram_free() >= need_bytes + DRAM_HEADROOM:
+                break
+            if k == keep:
+                continue
+            e = self.models.pop(k)
             self._free_model_refs(e)
             if e["tab"] is not None:
                 ttnn.deallocate(e["tab"])
@@ -625,43 +631,39 @@ class Resident:
                 self.refs, self.bal, self.ref_key = [], None, None
 
     def _ensure_tab(self):
-        """Materialise the full corner table lazily if set_model deferred it (only needed for proj_rot, not blk16)."""
-        if self.tab is not None:
+        """Materialize the fp32 corner table from resident model pages on first non-blk16 use."""
+        if self.tab is not None or self.model_key is None:
             return self.tab
-        e = self.models.get(self.model_key) if self.model_key is not None else None
-        pages = None if e is None else e.get("pages")
-        if pages is None:
+        e = self.models.get(self.model_key)
+        if e is None or e.get("pages") is None:
             return self.tab
-        t0 = time.time()
+        pages = e["pages"]
         nvox = e["nvox"]
-        tab_bytes = nvox * 16 * 4
-        if self._dram_free() < tab_bytes + DRAM_HEADROOM:
-            for k, ent in list(self.models.items()):
-                if k == self.model_key:
-                    continue
-                self._free_model_refs(ent)
-                if ent["tab"] is not None:
-                    ttnn.deallocate(ent["tab"])
-                if ent.get("tab_blk") is not None:
-                    ttnn.deallocate(ent["tab_blk"][0])
-                if ent.get("pages") is not None:
-                    ttnn.deallocate(ent["pages"])
-                del self.models[k]
-                if self._dram_free() >= tab_bytes + DRAM_HEADROOM:
-                    break
-        t = ttnn.allocate_tensor_on_device(ttnn.Shape([nvox, 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
-                                           self.dev, ttnn.DRAM_MEMORY_CONFIG)
+        geom = e["geom"]
+        t0 = time.time()
+        need = nvox * 16 * 4
+        self._evict_models(need, keep=self.model_key)
+        try:
+            tab = ttnn.allocate_tensor_on_device(ttnn.Shape([nvox, 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                                                 self.dev, ttnn.DRAM_MEMORY_CONFIG)
+        except RuntimeError as exc:
+            if "Out of Memory" not in str(exc):
+                raise
+            self._evict_models(1 << 60, keep=self.model_key)
+            ttnn.synchronize_device(self.dev)
+            tab = ttnn.allocate_tensor_on_device(ttnn.Shape([nvox, 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                                                 self.dev, ttnn.DRAM_MEMORY_CONFIG)
         t_ct = time.time()
-        corner_table(pages, t, e["geom"]["X"], e["geom"]["Y"])
+        corner_table(pages, tab, geom["X"], geom["Y"])
         self._sleep_sync(t_ct, ("corner_table", nvox))
         ttnn.deallocate(pages)
+        e["tab"] = tab
         e["pages"] = None
-        e["tab"] = t
-        e["nbytes"] = e.get("nbytes", 0) + tab_bytes - nvox * 8
-        self.tab = t
+        e["nbytes"] += need
+        self.tab = tab
         self.free = self._dram_free()
         self.c["model_s"] += time.time() - t0
-        return t
+        return tab
 
     def set_model(self, key, mdl, X, Y, Z, initY, initZ, maxR2, pf):
         """mdl float32 [nvox, 2], RELION's padded half volume (3D: Z > 0) or 2D reference (Z == 0).
@@ -673,12 +675,9 @@ class Resident:
         t0 = time.time()
         self._sync_active_model()
         is_2d = (Z == 0)
-        lazy_tab = bool(CHIP_TABLE and PROJ_BLK16 and not is_2d and X >= 100)
-        need_bytes = (
-            len(mdl) * 16 * 4 + len(mdl) * 8 if lazy_tab else
-            len(mdl) * 16 * 4 * (2 if (globals().get("PROJ_BLK16", False) and not is_2d) else 1)
-            + (len(mdl) * 8 if CHIP_TABLE else 0)
-        )
+        use_blk = bool(PROJ_BLK16 and not is_2d and X >= 100)
+        lazy_tab = bool(CHIP_TABLE and use_blk)
+        need_bytes = (len(mdl) * 16) if lazy_tab else (len(mdl) * 16 * 4 * (2 if use_blk else 1) + (len(mdl) * 8 if CHIP_TABLE else 0))
         self._evict_models(need_bytes)
         if len(self.pixsets) >= 8:
             for pix, _, _ in self.pixsets.values():
@@ -690,10 +689,12 @@ class Resident:
             self.pixsets, self.phase, self.pages = {}, {}, {}
         def _alloc_tab():
             with _turn() if len(mdl) * (8 if CHIP_TABLE else 64) > 1 << 30 else contextlib.nullcontext():
-                if CHIP_TABLE:      # the turn covers what passes through the host; the chips then build side by side
-                    t = None if lazy_tab else ttnn.allocate_tensor_on_device(
-                        ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
-                        self.dev, ttnn.DRAM_MEMORY_CONFIG)
+                if lazy_tab:
+                    t = None
+                    p = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+                elif CHIP_TABLE:    # the turn covers what passes through the host; the chips then build side by side
+                    t = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                                                       self.dev, ttnn.DRAM_MEMORY_CONFIG)
                     p = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
                 else:
                     t = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
@@ -719,12 +720,27 @@ class Resident:
             ttnn.synchronize_device(self.dev)
             tab, pages = _alloc_tab()
         tab_blk = None
-        kept_pages = None
-        if CHIP_TABLE:
+        if lazy_tab:
             t_ct = time.time()
-            if tab is not None:
+            try:
+                tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
+                tab_blk = (tb, bx, by)
+                self._sleep_sync(t_ct, ("corner_table_blk16", len(mdl)))
+            except RuntimeError as exc:
+                if "Out of Memory" not in str(exc):
+                    raise
+                tab_blk = None
+                tab = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                                                     self.dev, ttnn.DRAM_MEMORY_CONFIG)
                 corner_table(pages, tab, X, Y)
-            if PROJ_BLK16 and not is_2d and X >= 100:
+                self._sleep_sync(t_ct, ("corner_table", len(mdl)))
+                ttnn.deallocate(pages)
+                pages = None
+                need_bytes = len(mdl) * 16 * 4
+        elif CHIP_TABLE:
+            t_ct = time.time()
+            corner_table(pages, tab, X, Y)
+            if use_blk:
                 try:
                     tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
                     tab_blk = (tb, bx, by)
@@ -732,34 +748,27 @@ class Resident:
                     if "Out of Memory" not in str(exc):
                         raise
                     tab_blk = None
-            if tab is None and tab_blk is None:
-                tab = ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
-                    self.dev, ttnn.DRAM_MEMORY_CONFIG)
-                corner_table(pages, tab, X, Y)
-            self._sleep_sync(t_ct, ("corner_table_blk16" if tab is None else "corner_table", len(mdl)))
-            if tab is None:
-                kept_pages = pages
-            else:
-                ttnn.deallocate(pages)
-        elif PROJ_BLK16 and not is_2d and X >= 100:
-            pages = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+            self._sleep_sync(t_ct, ("corner_table", len(mdl)))
+            ttnn.deallocate(pages)
+            pages = None
+        elif use_blk:
+            p_tmp = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
             try:
-                tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
+                tb, bx, by, _bz = corner_table_blk16(p_tmp, X, Y, Z)
                 tab_blk = (tb, bx, by)
             except RuntimeError as exc:
                 if "Out of Memory" not in str(exc):
                     raise
                 tab_blk = None
             ttnn.synchronize_device(self.dev)
-            ttnn.deallocate(pages)
+            ttnn.deallocate(p_tmp)
         self.free = self._dram_free()
         # For 2D references (Z == 0), proj_rot clamps zi to [0, ZS - 2]; passing Z=2, initZ=0 with
         # zeroed e6/e7 keeps zi = 0 and fz = 0 identically, yielding exact 2D bilinear interpolation.
         geom = dict(X=X, Y=Y, Z=2 if is_2d else Z, initY=initY, initZ=0 if is_2d else initZ,
                     maxR2=maxR2, is_2d=is_2d)
-        self.models[key] = dict(tab=tab, tab_blk=tab_blk, pages=kept_pages, nvox=len(mdl),
-                                geom=geom, pf=pf, nbytes=need_bytes, refs=[], bal=None, ref_key=None)
+        self.models[key] = dict(tab=tab, tab_blk=tab_blk, pages=pages, nvox=len(mdl), geom=geom, pf=pf,
+                                nbytes=need_bytes, refs=[], bal=None, ref_key=None)
         self.tab, self.tab_blk, self.geom, self.pf, self.model_key = tab, tab_blk, geom, pf, key
         self.refs, self.bal, self.ref_key = [], None, None
         self._rmin_ovf = 0
