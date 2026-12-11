@@ -43,23 +43,15 @@ inline void init_coord_params(uint32_t xs_max, uint32_t ys_max, uint32_t zs_max,
     union { uint32_t u; float f; } c;
     c.u = lim_bits;
     g_lim_f = c.f;
-    g_rot_base = 0u;
 }
 
-inline void load_rot_b(uint32_t b, bool sync_rot) {
-    if (sync_rot) {
-        ckernel::tensix_sync();
-    }
+inline void load_rot_b(uint32_t b) {
     if (!g_rot_base) {
         auto* mb = reinterpret_cast<volatile mailboxes_t*>(MEM_MAILBOX_BASE);
         uint32_t rd = mb->launch_msg_rd_ptr;
         uint32_t base = mb->launch[rd].kernel_config.kernel_config_base[0];
         uint32_t off = mb->launch[rd].kernel_config.sem_offset[0];
-        volatile uint32_t* sem_rot = reinterpret_cast<volatile uint32_t*>(base + off + 2u * 16u);
-        uint32_t r = 0u;
-        while ((r = *sem_rot) == 0u) {}
-        asm volatile("fence" ::: "memory");
-        g_rot_base = r;
+        g_rot_base = *reinterpret_cast<volatile uint32_t*>(base + off + 2u * 16u);
     }
     const volatile float* rp = reinterpret_cast<const volatile float*>(g_rot_base + b * 64u);
     g_e0 = rp[0]; g_e1 = rp[1];
@@ -67,16 +59,28 @@ inline void load_rot_b(uint32_t b, bool sync_rot) {
     g_e4 = rp[4]; g_e5 = rp[5];
 }
 
-__attribute__((noinline)) void sfpu_coords_fused_face() {
+__attribute__((noinline)) void sfpu_rot_face() {
     // Input:  dst[0]=x, dst[1]=y
-    // Output: dst[0]=fx, dst[1]=fy, dst[2]=fz, dst[3]=packed u32 (of | bx<<7 | by<<14 | bz<<21 | neg<<30 | oob<<31)
+    // Output: dst[0]=px, dst[1]=py, dst[2]=pz
     constexpr uint32_t S = 32;
     for (int d = 0; d < 8; ++d) {
         sfpi::vFloat x = sfpi::dst_reg[0];
         sfpi::vFloat y = sfpi::dst_reg[1 * S];
-        sfpi::vFloat px = x * g_e0 + y * g_e1;
-        sfpi::vFloat py = x * g_e2 + y * g_e3;
-        sfpi::vFloat pz = x * g_e4 + y * g_e5;
+        sfpi::dst_reg[2 * S] = x * g_e4 + y * g_e5;
+        sfpi::dst_reg[1 * S] = x * g_e2 + y * g_e3;
+        sfpi::dst_reg[0]     = x * g_e0 + y * g_e1;
+        sfpi::dst_reg++;
+    }
+}
+
+__attribute__((noinline)) void sfpu_coords_post_face() {
+    // Input:  dst[0]=px, dst[1]=py, dst[2]=pz
+    // Output: dst[0]=fx, dst[1]=fy, dst[2]=fz, dst[3]=packed u32 (xi | yi<<10 | zi<<20 | neg<<30 | oob<<31)
+    constexpr uint32_t S = 32;
+    for (int d = 0; d < 8; ++d) {
+        sfpi::vFloat px = sfpi::dst_reg[0];
+        sfpi::vFloat py = sfpi::dst_reg[1 * S];
+        sfpi::vFloat pz = sfpi::dst_reg[2 * S];
         sfpi::vUInt pk = 0u;
         {
             sfpi::vFloat r2 = px * px + py * py + pz * pz;
@@ -99,39 +103,47 @@ __attribute__((noinline)) void sfpu_coords_fused_face() {
                 fx = fx - 1.0f;
                 ix = ix - 1;
             } v_endif;
-            sfpi::dst_reg[0] = v - fx;
+            sfpi::dst_reg[0] = px - fx;
             sfpi::vUInt ux = sfpi::vUInt(ix);
             of = ux & 3u;
             pk |= (ux >> 2) << 7;
         }
         {
-            sfpi::vFloat v = py + g_iy_f;
-            v_if (v < 0.0f) { v = 0.0f; } v_endif;
-            v_if (v > g_ys_max) { v = g_ys_max; } v_endif;
-            sfpi::vInt iy = sfpi::float_to_int16(v, sfpi::RoundMode::NearestEven);
-            sfpi::vFloat fy_i = sfpi::int32_to_float(iy, 0);
-            v_if (fy_i > v) {
-                fy_i = fy_i - 1.0f;
-                iy = iy - 1;
+            sfpi::vFloat a = sfpi::abs(py);
+            v_if (a > 1024.0f) { a = 1024.0f; } v_endif;
+            sfpi::vInt ia = sfpi::float_to_int16(a, sfpi::RoundMode::NearestEven);
+            sfpi::vFloat fa = sfpi::int32_to_float(ia, 0);
+            v_if (fa > a) { fa = fa - 1.0f; } v_endif;
+            sfpi::vFloat fl = fa;
+            v_if (py < 0.0f) {
+                fl = -fa;
+                v_if (fa != a) { fl = fl - 1.0f; } v_endif;
             } v_endif;
-            sfpi::dst_reg[1 * S] = v - fy_i;
-            sfpi::vUInt uy = sfpi::vUInt(iy);
+            sfpi::dst_reg[1 * S] = py - fl;
+            sfpi::vFloat iy_f = fl + g_iy_f;
+            v_if (iy_f < 0.0f) { iy_f = 0.0f; } v_endif;
+            v_if (iy_f > g_ys_max) { iy_f = g_ys_max; } v_endif;
+            sfpi::vUInt uy = sfpi::vUInt(sfpi::float_to_int16(iy_f, sfpi::RoundMode::NearestEven));
             sfpi::vUInt dy = uy & 3u;
             of += (dy << 2) + dy;
             pk |= (uy >> 2) << 14;
         }
         {
-            sfpi::vFloat v = pz + g_iz_f;
-            v_if (v < 0.0f) { v = 0.0f; } v_endif;
-            v_if (v > g_zs_max) { v = g_zs_max; } v_endif;
-            sfpi::vInt iz = sfpi::float_to_int16(v, sfpi::RoundMode::NearestEven);
-            sfpi::vFloat fz_i = sfpi::int32_to_float(iz, 0);
-            v_if (fz_i > v) {
-                fz_i = fz_i - 1.0f;
-                iz = iz - 1;
+            sfpi::vFloat a = sfpi::abs(pz);
+            v_if (a > 1024.0f) { a = 1024.0f; } v_endif;
+            sfpi::vInt ia = sfpi::float_to_int16(a, sfpi::RoundMode::NearestEven);
+            sfpi::vFloat fa = sfpi::int32_to_float(ia, 0);
+            v_if (fa > a) { fa = fa - 1.0f; } v_endif;
+            sfpi::vFloat fl = fa;
+            v_if (pz < 0.0f) {
+                fl = -fa;
+                v_if (fa != a) { fl = fl - 1.0f; } v_endif;
             } v_endif;
-            sfpi::dst_reg[2 * S] = v - fz_i;
-            sfpi::vUInt uz = sfpi::vUInt(iz);
+            sfpi::dst_reg[2 * S] = pz - fl;
+            sfpi::vFloat iz_f = fl + g_iz_f;
+            v_if (iz_f < 0.0f) { iz_f = 0.0f; } v_endif;
+            v_if (iz_f > g_zs_max) { iz_f = g_zs_max; } v_endif;
+            sfpi::vUInt uz = sfpi::vUInt(sfpi::float_to_int16(iz_f, sfpi::RoundMode::NearestEven));
             sfpi::vUInt dz = uz & 3u;
             of += (dz << 4) + (dz << 3) + dz;
             pk |= (uz >> 2) << 21;
@@ -141,94 +153,83 @@ __attribute__((noinline)) void sfpu_coords_fused_face() {
     }
 }
 
-template <uint32_t OR, uint32_t OI>
-__attribute__((noinline)) void sfpu_unpack_lerp_both_face() {
-    // dst[0]=va, dst[1]=vb, dst[2]=fx -> dst[OR]=re_x, dst[OI]=im_x
+template <uint32_t P, uint32_t O>
+inline void sfpu_unpack_lerp_u16_face() {
     constexpr uint32_t S = 32;
+#pragma GCC unroll 8
     for (int d = 0; d < 8; ++d) {
         sfpi::vUInt ua = sfpi::dst_reg[0];
         sfpi::vUInt ub = sfpi::dst_reg[1 * S];
-        sfpi::vFloat fx = sfpi::dst_reg[2 * S];
-        {
-            sfpi::vFloat a = sfpi::int32_to_float(sfpi::vInt(ua & 0xffffu), 0);
-            sfpi::vFloat b = sfpi::int32_to_float(sfpi::vInt(ub & 0xffffu), 0);
-            sfpi::dst_reg[OR * S] = (b - a) * fx + a;
+        if constexpr (P == 0) {
+            ua = ua & 0xffffu;
+            ub = ub & 0xffffu;
+        } else {
+            ua = ua >> 16;
+            ub = ub >> 16;
         }
-        {
-            sfpi::vFloat a = sfpi::int32_to_float(sfpi::vInt(ua >> 16), 0);
-            sfpi::vFloat b = sfpi::int32_to_float(sfpi::vInt(ub >> 16), 0);
-            sfpi::dst_reg[OI * S] = (b - a) * fx + a;
-        }
+        sfpi::vFloat a = sfpi::int32_to_float(sfpi::vInt(ua), 0);
+        sfpi::vFloat b = sfpi::int32_to_float(sfpi::vInt(ub), 0);
+        sfpi::vFloat f = sfpi::dst_reg[2 * S];
+        sfpi::vFloat diff = b - a;
+        sfpi::dst_reg[O * S] = diff * f + a;
         sfpi::dst_reg++;
     }
 }
 
-template <uint32_t OR, uint32_t OI>
-__attribute__((noinline)) void sfpu_unpack_lerp_y_both_face() {
-    // dst[0]=va, dst[1]=vb, dst[2]=fx, dst[3]=fy, dst[OR]=re_x0, dst[OI]=im_x0 -> dst[OR]=re_y, dst[OI]=im_y
+template <uint32_t A, uint32_t B, uint32_t F, uint32_t O>
+inline void sfpu_lerp_exact_face() {
     constexpr uint32_t S = 32;
+#pragma GCC unroll 8
     for (int d = 0; d < 8; ++d) {
-        sfpi::vUInt ua = sfpi::dst_reg[0];
-        sfpi::vUInt ub = sfpi::dst_reg[1 * S];
-        sfpi::vFloat fx = sfpi::dst_reg[2 * S];
-        sfpi::vFloat fy = sfpi::dst_reg[3 * S];
-        {
-            sfpi::vFloat a = sfpi::int32_to_float(sfpi::vInt(ua & 0xffffu), 0);
-            sfpi::vFloat b = sfpi::int32_to_float(sfpi::vInt(ub & 0xffffu), 0);
-            sfpi::vFloat x1 = (b - a) * fx + a;
-            sfpi::vFloat x0 = sfpi::dst_reg[OR * S];
-            sfpi::dst_reg[OR * S] = (x1 - x0) * fy + x0;
-        }
-        {
-            sfpi::vFloat a = sfpi::int32_to_float(sfpi::vInt(ua >> 16), 0);
-            sfpi::vFloat b = sfpi::int32_to_float(sfpi::vInt(ub >> 16), 0);
-            sfpi::vFloat x1 = (b - a) * fx + a;
-            sfpi::vFloat x0 = sfpi::dst_reg[OI * S];
-            sfpi::dst_reg[OI * S] = (x1 - x0) * fy + x0;
-        }
+        sfpi::vFloat a = sfpi::dst_reg[A * S];
+        sfpi::vFloat b = sfpi::dst_reg[B * S];
+        sfpi::vFloat f = sfpi::dst_reg[F * S];
+        sfpi::vFloat diff = b - a;
+        sfpi::dst_reg[O * S] = diff * f + a;
         sfpi::dst_reg++;
     }
 }
 
-__attribute__((noinline)) void sfpu_lerp_z_scale_both_face() {
-    // dst[4]=re_y0, dst[5]=im_y0, dst[6]=re_y1, dst[7]=im_y1, dst[2]=fz, dst[3]=sc -> dst[0]=re_out, dst[1]=im_out
+template <uint32_t P>
+inline void sfpu_lerp_scale_face() {
+    // dst[0]=y0, dst[1]=y1, dst[2]=fz, dst[3]=signed scale (sign bit = Friedel flip)
+    // P==0 (Re): multiply by |sc|; P==1 (Im): multiply by sc directly
     constexpr uint32_t S = 32;
     const sfpi::vFloat bias = 32768.0f;
+#pragma GCC unroll 8
     for (int d = 0; d < 8; ++d) {
-        sfpi::vFloat fz = sfpi::dst_reg[2 * S];
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[1 * S];
+        sfpi::vFloat f = sfpi::dst_reg[2 * S];
         sfpi::vFloat sc = sfpi::dst_reg[3 * S];
-        {
-            sfpi::vFloat y0 = sfpi::dst_reg[4 * S];
-            sfpi::vFloat y1 = sfpi::dst_reg[6 * S];
-            sfpi::vFloat v = ((y1 - y0) * fz + y0) - bias;
-            sfpi::dst_reg[0] = v * sfpi::abs(sc);
+        if constexpr (P == 0) {
+            sc = sfpi::abs(sc);
         }
-        {
-            sfpi::vFloat y0 = sfpi::dst_reg[5 * S];
-            sfpi::vFloat y1 = sfpi::dst_reg[7 * S];
-            sfpi::vFloat v = ((y1 - y0) * fz + y0) - bias;
-            sfpi::dst_reg[1 * S] = v * sc;
-        }
+        sfpi::vFloat diff = b - a;
+        sfpi::vFloat v = (diff * f + a) - bias;
+        sfpi::dst_reg[0] = v * sc;
         sfpi::dst_reg++;
     }
 }
 
-template <uint32_t K, bool ACC>
-__attribute__((noinline)) void sfpu_d2_batched_face() {
-    // Disjoint DST slots to avoid UnpackToDestFp32 vs SFPU WAR hazards on shared slots:
-    // dst[6]=gb_re, dst[7]=gb_im; K==0: a=(2,3)->dst[0]; K==1: a=(4,5)->dst[1].
+inline void sfpu_d2_exact_face() {
     constexpr uint32_t S = 32;
-    constexpr uint32_t AR = 2 + 2 * K;
-    constexpr uint32_t AI = 3 + 2 * K;
+#pragma GCC unroll 8
     for (int d = 0; d < 8; ++d) {
-        sfpi::vFloat dr = sfpi::dst_reg[6 * S] - sfpi::dst_reg[AR * S];
-        sfpi::vFloat di = sfpi::dst_reg[7 * S] - sfpi::dst_reg[AI * S];
-        sfpi::vFloat d2v = dr * dr + di * di;
-        if constexpr (ACC) {
-            sfpi::dst_reg[K * S] = sfpi::dst_reg[K * S] + d2v;
-        } else {
-            sfpi::dst_reg[K * S] = d2v;
-        }
+        sfpi::vFloat dr = sfpi::dst_reg[0] - sfpi::dst_reg[2 * S];
+        sfpi::vFloat di = sfpi::dst_reg[1 * S] - sfpi::dst_reg[3 * S];
+        sfpi::dst_reg[0] = dr * dr + di * di;
+        sfpi::dst_reg++;
+    }
+}
+
+inline void sfpu_add01_face() {
+    constexpr uint32_t S = 32;
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; ++d) {
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[1 * S];
+        sfpi::dst_reg[0] = a + b;
         sfpi::dst_reg++;
     }
 }
@@ -245,25 +246,28 @@ inline void sfpu_mul2_face() {
 }
 #endif
 
-ALWI void coords_rot_fused_tile(uint32_t b, bool sync_rot) {
-    MATH((load_rot_b(b, sync_rot)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_coords_fused_face, 0, VectorMode::RC)));
+ALWI void coords_rot_fused_tile(uint32_t b) {
+    MATH((load_rot_b(b)));
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_rot_face, 0, VectorMode::RC)));
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_coords_post_face, 0, VectorMode::RC)));
 }
-template <uint32_t OR, uint32_t OI>
-ALWI void unpack_lerp_both_tile() {
-    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_unpack_lerp_both_face<OR, OI>, 0, VectorMode::RC)));
+template <uint32_t P, uint32_t O>
+ALWI void unpack_lerp_u16_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_unpack_lerp_u16_face<P, O>, 0, VectorMode::RC)));
 }
-template <uint32_t OR, uint32_t OI>
-ALWI void unpack_lerp_y_both_tile() {
-    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_unpack_lerp_y_both_face<OR, OI>, 0, VectorMode::RC)));
+template <uint32_t A, uint32_t B, uint32_t F, uint32_t O>
+ALWI void lerp_fused_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_lerp_exact_face<A, B, F, O>, 0, VectorMode::RC)));
 }
-ALWI void lerp_z_scale_both_tile() {
-    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_lerp_z_scale_both_face, 0, VectorMode::RC)));
+template <uint32_t P>
+ALWI void lerp_scale_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_lerp_scale_face<P>, 0, VectorMode::RC)));
 }
-template <bool ACC>
-ALWI void d2_batched_tile(uint32_t k) {
-    if (k == 0)      MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_d2_batched_face<0, ACC>, 0, VectorMode::RC)));
-    else             MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_d2_batched_face<1, ACC>, 0, VectorMode::RC)));
+ALWI void d2_fused_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_d2_exact_face, 0, VectorMode::RC)));
+}
+ALWI void add01_fused_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_add01_face, 0, VectorMode::RC)));
 }
 ALWI void mul_gb_fused_tile() {
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_mul2_face, 0, VectorMode::RC)));
@@ -278,7 +282,7 @@ inline void cp(uint32_t cb, uint32_t t, uint32_t d) {
     copy_tile(cb, t, d);
 }
 
-inline void coords(uint32_t b, bool own_xy, bool sync_rot = false) {
+inline void coords(uint32_t b, bool own_xy) {
     if (own_xy) cb_wait_front(cb_xy, 2);
     cb_reserve_back(cb_f, 3);
     cb_reserve_back(cb_i, 1);
@@ -286,7 +290,7 @@ inline void coords(uint32_t b, bool own_xy, bool sync_rot = false) {
     copy_tile_to_dst_init_short(cb_xy);
     copy_tile(cb_xy, 0, 0);
     copy_tile(cb_xy, 1, 1);
-    coords_rot_fused_tile(b, sync_rot);
+    coords_rot_fused_tile(b);
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, cb_f);
@@ -307,30 +311,44 @@ inline void lerps(uint32_t cb_o) {
     cb_wait_front(cb_sc, 1);
     cb_wait_front(cb_f, 3);
     cb_reserve_back(cb_o, 2);
-    tile_regs_acquire();
-    copy_tile_to_dst_init_short(cb_v);
-    copy_tile(cb_f, 0, 2);
-    copy_tile(cb_f, 1, 3);
-    copy_tile(cb_v, 0, 0);
-    copy_tile(cb_v, 1, 1);
-    unpack_lerp_both_tile<4, 5>();
-    copy_tile(cb_v, 2, 0);
-    copy_tile(cb_v, 3, 1);
-    unpack_lerp_y_both_tile<4, 5>();
-    copy_tile(cb_v, 4, 0);
-    copy_tile(cb_v, 5, 1);
-    unpack_lerp_both_tile<6, 7>();
-    copy_tile(cb_v, 6, 0);
-    copy_tile(cb_v, 7, 1);
-    unpack_lerp_y_both_tile<6, 7>();
-    copy_tile(cb_f, 2, 2);
-    copy_tile(cb_sc, 0, 3);
-    lerp_z_scale_both_tile();
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_tile(0, cb_o);
-    pack_tile(1, cb_o);
-    tile_regs_release();
+    for (uint32_t P = 0; P < 2; ++P) {
+        cb_reserve_back(cb_y, 2);
+        for (uint32_t z = 0; z < 2; ++z) {
+            const uint32_t base = 4 * z;
+            tile_regs_acquire();
+            copy_tile_to_dst_init_short(cb_v);
+            copy_tile(cb_v, base + 0, 0);
+            copy_tile(cb_v, base + 1, 1);
+            copy_tile(cb_f, 0, 2);
+            if (P == 0) unpack_lerp_u16_tile<0, 3>();
+            else        unpack_lerp_u16_tile<1, 3>();
+            copy_tile(cb_v, base + 2, 0);
+            copy_tile(cb_v, base + 3, 1);
+            if (P == 0) unpack_lerp_u16_tile<0, 1>();
+            else        unpack_lerp_u16_tile<1, 1>();
+            copy_tile(cb_f, 1, 2);
+            lerp_fused_tile<3, 1, 2, 0>();
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_y);
+            tile_regs_release();
+        }
+        cb_push_back(cb_y, 2);
+        cb_wait_front(cb_y, 2);
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short(cb_y);
+        copy_tile(cb_y, 0, 0);
+        copy_tile(cb_y, 1, 1);
+        copy_tile(cb_f, 2, 2);
+        copy_tile(cb_sc, 0, 3);
+        if (P == 0) lerp_scale_tile<0>();
+        else        lerp_scale_tile<1>();
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_o);
+        tile_regs_release();
+        cb_pop_front(cb_y, 2);
+    }
     cb_push_back(cb_o, 2);
     cb_pop_front(cb_v, 8);
     cb_pop_front(cb_sc, 1);
@@ -404,23 +422,18 @@ inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bo
         if (own_a) cb_wait_front(cb_a, NA);
         else if (wait_a_grp && g > 0) cb_wait_front(cb_a, (g + 1) * NA);
         const uint32_t a_off = own_a ? 0 : g * NA;
-        uint32_t t = 0;
-        while (t < tg) {
-            // Keep K=1 so copy_tile(cb_acc, 0, 0) never straddles cb_acc's circular-buffer wrap boundary
-            // when total tiles per orientation (r_ni) is not a multiple of T (e.g. NG>=2).
-            const uint32_t K = 1;
+        for (uint32_t t = 0; t < tg; ++t) {
             if (!first) cb_wait_front(cb_acc, 1);
             cb_reserve_back(cb_o, 1);
             tile_regs_acquire();
-            copy_tile(cb_gb, 0, 6);
-            copy_tile(cb_gb, 1, 7);
+            copy_tile(cb_gb, 0, 0);
+            copy_tile(cb_gb, 1, 1);
             copy_tile(cb_a, a_off + 1 + 2 * t, 2);
             copy_tile(cb_a, a_off + 2 + 2 * t, 3);
+            d2_fused_tile();
             if (!first) {
-                copy_tile(cb_acc, 0, 0);
-                d2_batched_tile<true>(0);
-            } else {
-                d2_batched_tile<false>(0);
+                copy_tile(cb_acc, 0, 1);
+                add01_fused_tile();
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -428,13 +441,11 @@ inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bo
             tile_regs_release();
             cb_push_back(cb_o, 1);
             if (!first) cb_pop_front(cb_acc, 1);
-            t += K;
             if constexpr (FOLD4) {
                 if (last) {
-                    emitted += K;
-                    if (emitted == 8 || (g + 1 == ng_r && t == tg)) {
+                    ++emitted;
+                    if (emitted == 8 || (g + 1 == ng_r && t + 1 == tg)) {
                         fold_group_l1();
-                        copy_tile_to_dst_init_short(cb_gb);
                         emitted = 0;
                     }
                 }
@@ -472,16 +483,16 @@ void kernel_main() {
             const uint32_t nb = (rlen - off < OB) ? (rlen - off) : OB;
             cb_wait_front(cb_c, OB);
             if (OB == 1) {
-                if (AHEAD) coords(0, true, true);
+                if (AHEAD) coords(0, true);
                 for (uint32_t ch = 0; ch < NC; ++ch) {
-                    if (!AHEAD || ch + 1 < NC) coords(0, true, !AHEAD && ch == 0);
+                    if (!AHEAD || ch + 1 < NC) coords(0, true);
                     lerps(T ? cb_b : cb_out);
                     if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, true, false);
                 }
             } else {
                 if (AHEAD) {
                     cb_wait_front(cb_xy, 2);
-                    coords(0, false, true);
+                    coords(0, false);
                     if (nb == 1) cb_pop_front(cb_xy, 2);
                     for (uint32_t ch = 0; ch < NC; ++ch) {
                         for (uint32_t b = 0; b < nb; ++b) {
@@ -505,7 +516,7 @@ void kernel_main() {
                     for (uint32_t ch = 0; ch < NC; ++ch) {
                         cb_wait_front(cb_xy, 2);
                         for (uint32_t b = 0; b < nb; ++b) {
-                            coords(b, false, ch == 0 && b == 0);
+                            coords(b, false);
                             if (b + 1 == nb) cb_pop_front(cb_xy, 2);
                             lerps(T ? cb_b : cb_out);
                             if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, false, b == 0 && NG);
