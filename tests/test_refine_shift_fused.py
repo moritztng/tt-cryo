@@ -126,3 +126,72 @@ def test_shift_turn_combine_reim_device_bit_exact_and_bal_invalidation():
     finally:
         rmod.SHIFT_FUSED = saved
         ttnn.close_device(dev)
+
+
+@pytest.mark.skipif(os.environ.get("TT_CRYO_DEVICE_TESTS", "0") != "1", reason="device test requires TT_CRYO_DEVICE_TESTS=1")
+def test_proj_rot_blk16_device_parity():
+    from tt_cryo.primitives.device import pin
+    card = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
+    pin(card)
+    import ttnn
+    import tt_cryo.refine.resident as rmod
+    from tt_cryo.refine.resident import Resident, open_device_2cq
+
+    dev = open_device_2cq(0)
+    rng = np.random.default_rng(19)
+    saved_blk = rmod.PROJ_BLK16
+    saved_dir = rmod.OWN_DIRECT
+    try:
+        rmod.OWN_DIRECT = 1
+        X, Y, Z = 65, 128, 128
+        mdl = rng.standard_normal((X * Y * Z, 2)).astype(np.float32) * 0.05
+        res = Resident(dev)
+        res.free = res._dram_free()
+        res.set_model("m128", mdl, X, Y, Z, -64, -64, 60 * 60, 1)
+
+        xs = np.arange(0, 61, dtype=np.int32)
+        ys = np.arange(-60, 61, dtype=np.int32)
+        yy, xx = np.meshgrid(ys, xs, indexing="ij")
+        r2 = xx * xx + yy * yy
+        m = (r2 > 0) & (r2 <= 60 * 60) & ~((xx == 0) & (yy < 0))
+        x = xx[m].astype(np.float32)
+        y = yy[m].astype(np.float32)
+        sh_id = np.round(np.sqrt(r2[m])).astype(np.int64)
+        P, nsh = len(x), int(sh_id.max()) + 1
+        N, O, T = 8, 128, 9
+        on = np.full(N, O // N, np.int64)
+        M = rng.standard_normal((O, 3, 3))
+        Q, R = np.linalg.qr(M)
+        Q *= np.sign(np.diagonal(R, axis1=-2, axis2=-1))[:, None, :]
+        Q[np.linalg.det(Q) < 0, :, 0] *= -1
+        eul = Q.reshape(O, 9).astype(np.float32)
+        xr = rng.standard_normal((N, P)).astype(np.float32) * 0.1
+        xi = rng.standard_normal((N, P)).astype(np.float32) * 0.1
+        w = (np.abs(rng.standard_normal((N, P))) + 0.1).astype(np.float32)
+        tx = rng.uniform(-0.1, 0.1, N * T).astype(np.float32)
+        ty = rng.uniform(-0.1, 0.1, N * T).astype(np.float32)
+        pn = np.repeat(np.arange(N, dtype=np.int64), T)
+        res.set_pixels(("blk16_test", P), x, y)
+
+        out_d2_ref = np.empty(O * T, np.float32)
+        out_rows_ref = np.empty(O * (T + 1) * nsh, np.float64)
+        rmod.PROJ_BLK16 = 0
+        res.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y, ires=sh_id, shells=nsh,
+                   out_rows=out_rows_ref, out_d2=out_d2_ref)
+        ttnn.synchronize_device(dev)
+
+        out_d2_new = np.empty(O * T, np.float32)
+        out_rows_new = np.empty(O * (T + 1) * nsh, np.float64)
+        rmod.PROJ_BLK16 = 1
+        res.d2_own(eul, on, xr, xi, w, tx, ty, pn, x, y, ires=sh_id, shells=nsh,
+                   out_rows=out_rows_new, out_d2=out_d2_new)
+        ttnn.synchronize_device(dev)
+
+        assert not np.isnan(out_d2_new).any()
+        assert not np.isnan(out_rows_new).any()
+        assert float(np.corrcoef(out_d2_ref, out_d2_new)[0, 1]) >= 0.999999
+        assert float(np.corrcoef(out_rows_ref, out_rows_new)[0, 1]) >= 0.999999
+    finally:
+        rmod.PROJ_BLK16 = saved_blk
+        rmod.OWN_DIRECT = saved_dir
+        ttnn.close_device(dev)

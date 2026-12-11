@@ -8,8 +8,8 @@ import pytest
 
 sys.modules.setdefault("ttnn", types.SimpleNamespace(TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1, Tensor=object))
 for m in ("tt_cryo.refine.oz_fused", "tt_cryo.refine.proj_lerp"):
-    sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, cand_compact_many=None, row_min_enqueue=None, row_min_finish=None, oz_all=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None,
-                                                    corner_table=None, direct_pages=None, T_MAX=16, G_MAX=3, VP=512))
+    sys.modules.setdefault(m, types.SimpleNamespace(cand_compact=None, cand_compact_many=None, row_min_enqueue=None, row_min_finish=None, oz_all=None, oz_combine=None, oz_cut=None, oz_fused=None, proj_rot=None, proj_rot_blk16=None,
+                                                    corner_table=None, corner_table_blk16=None, direct_pages=None, T_MAX=16, G_MAX=3, VP=512))
 from tt_cryo.refine.resident import Resident  # noqa: E402
 
 

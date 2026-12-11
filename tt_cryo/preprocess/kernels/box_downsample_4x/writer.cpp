@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Writes each output tile to dst_tl (TILE_LAYOUT) AND untiles the row into dst_rm (ROW_MAJOR_LAYOUT).
 

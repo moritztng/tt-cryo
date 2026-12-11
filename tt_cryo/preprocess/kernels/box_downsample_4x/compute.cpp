@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Accumulates 16 input tiles (4 passes x 4 CBs) in fp32 DST and multiplies by 0.0625f.
 

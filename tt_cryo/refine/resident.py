@@ -91,7 +91,7 @@ def has_multi_cq(device) -> bool:
         return False
 _OZ_CAND_COMPACT = cand_compact
 from . import proj_lerp as _proj_lerp
-from .proj_lerp import G_MAX, T_MAX, VP, corner_table, direct_pages, proj_rot
+from .proj_lerp import G_MAX, T_MAX, VP, corner_table, corner_table_blk16, direct_pages, proj_rot, proj_rot_blk16
 
 fold_lanes_fp32 = getattr(_proj_lerp, "fold_lanes_fp32", None)
 
@@ -169,6 +169,7 @@ PIPE_FINE = os.environ.get("TT_RELION_PIPE_FINE", "1") not in ("", "0")
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
+PROJ_BLK16 = int(os.environ.get("TT_RELION_PROJ_BLK16", "1"))
 # Chips of a host that upload a large table at once. With CHIP_TABLE=1 the upload is 8 B/voxel (~1.5 GB at final,
 # vs 12 GB when host-built), so 8 concurrent turns use ~12-24 GB transiently without PCIe/host contention.
 TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "8" if CHIP_TABLE else "4"))
@@ -300,6 +301,7 @@ class Resident:
         self.nc = coarse_digits or digits
         self.nc2 = coarse_norm_digits or (self.n2 if coarse_digits is None else coarse_digits)
         self.tab = None
+        self.tab_blk = None
         self.free = None
         self.models = OrderedDict()  # model_key -> {tab, geom, pf, nbytes, refs, bal, ref_key}
         self.multi2d_cache = None    # (rkey, refs, bal) for batched multi-class 2D coarse passes
@@ -510,6 +512,7 @@ class Resident:
             e = self.models[key]
             self.models.move_to_end(key)
             self.tab = e["tab"]
+            self.tab_blk = e.get("tab_blk")
             self.geom = e["geom"]
             self.pf = e["pf"]
             self.model_key = key
@@ -554,8 +557,11 @@ class Resident:
             self._free_model_refs(e)
             if e["tab"] is not None:
                 ttnn.deallocate(e["tab"])
+            if e.get("tab_blk") is not None:
+                ttnn.deallocate(e["tab_blk"][0])
             if k == self.model_key:
                 self.tab = None
+                self.tab_blk = None
                 self.model_key = None
                 self.refs, self.bal, self.ref_key = [], None, None
 
@@ -608,8 +614,18 @@ class Resident:
             self.pixsets, self.phase, self.pages = {}, {}, {}
             ttnn.synchronize_device(self.dev)
             tab, pages = _alloc_tab()
+        tab_blk = None
         if CHIP_TABLE:
             corner_table(pages, tab, X, Y)
+            if PROJ_BLK16 and not is_2d and X >= 100:
+                tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
+                tab_blk = (tb, bx, by)
+            ttnn.synchronize_device(self.dev)
+            ttnn.deallocate(pages)
+        elif PROJ_BLK16 and not is_2d and X >= 100:
+            pages = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+            tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
+            tab_blk = (tb, bx, by)
             ttnn.synchronize_device(self.dev)
             ttnn.deallocate(pages)
         self.free = self._dram_free()
@@ -617,8 +633,8 @@ class Resident:
         # zeroed e6/e7 keeps zi = 0 and fz = 0 identically, yielding exact 2D bilinear interpolation.
         geom = dict(X=X, Y=Y, Z=2 if is_2d else Z, initY=initY, initZ=0 if is_2d else initZ,
                     maxR2=maxR2, is_2d=is_2d)
-        self.models[key] = dict(tab=tab, geom=geom, pf=pf, nbytes=need_bytes, refs=[], bal=None, ref_key=None)
-        self.tab, self.geom, self.pf, self.model_key = tab, geom, pf, key
+        self.models[key] = dict(tab=tab, tab_blk=tab_blk, geom=geom, pf=pf, nbytes=need_bytes, refs=[], bal=None, ref_key=None)
+        self.tab, self.tab_blk, self.geom, self.pf, self.model_key = tab, tab_blk, geom, pf, key
         self.refs, self.bal, self.ref_key = [], None, None
         self._rmin_ovf = 0
         self._dense_ovf = {}
@@ -2107,7 +2123,21 @@ class Resident:
                     and proj_rot is _proj_lerp.proj_rot
                 )
                 use_fast_fold = False
-                if use_fused_fold:
+                use_blk16 = (
+                    PROJ_BLK16 and self.tab_blk is not None
+                    and not self.geom.get("is_2d")
+                    and self.geom["X"] >= 100
+                    and self.NC >= 8
+                    and proj_rot is _proj_lerp.proj_rot
+                )
+                if use_blk16:
+                    tb, bx, by = self.tab_blk
+                    D = proj_rot_blk16(tb, bx, by, self.pix, t_rot, self.geom, img=t_img, T=T,
+                                       fold=False if use_fused_fold else bool(OWN_FOLD), groups=NG,
+                                       half=chip and HALF, shells=None if use_fused_fold else (shells and shells[:2]),
+                                       part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
+                                       fused_fold=use_fused_fold)
+                elif use_fused_fold:
                     D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
                                  fold=False, groups=NG, half=chip and HALF, shells=None,
                                  part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
@@ -2117,7 +2147,7 @@ class Resident:
                                  fold=bool(OWN_FOLD), groups=NG,
                                  half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
                                  shell_f32=SHELL_F32)
-                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, getattr(proj_rot, "last_variant", None)), len(oi))
+                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, use_blk16, getattr(proj_rot_blk16 if use_blk16 else proj_rot, "last_variant", None)), len(oi))
                 sh = None
                 v = None
                 if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
@@ -2210,20 +2240,36 @@ class Resident:
         AA = w[o].sum(1) @ rows[o, -1] / half_minv
         return parts, (AA + x2 - parts) / 2, AA
 
-    def _lane_layout(self, key, ires, shells):
+    def _lane_layout(self, key, ires, shells, x=None, y=None):
         """The pixels of the shells laid out one shell per run of lanes: (pix, slot, NC, fold). Pixel pix[j] sits at
-        slot[j] = chunk * 1024 + lane of NC chunks, a lane holds pixels of one shell, fold [1024, shells] says which."""
+        slot[j] = chunk * 1024 + lane of NC chunks, a lane holds pixels of one shell, fold [1024, shells] says which.
+        When x, y are provided, each shell is ordered by polar angle and split into NC contiguous angular wedges so
+        every 1024-pixel chunk is a compact 2D pie slice with high 3D block-cache locality."""
         if key not in self.lanes:
             pix = np.flatnonzero(ires > -1)
-            pix = pix[np.argsort(ires[pix], kind="stable")]
+            if x is not None and y is not None:
+                pix = pix[np.lexsort((np.arctan2(y[pix], x[pix]), ires[pix]))]
+            else:
+                pix = pix[np.argsort(ires[pix], kind="stable")]
             first = np.flatnonzero(np.r_[True, ires[pix][1:] != ires[pix][:-1]])
             count = np.diff(np.r_[first, len(pix)])
             NC = next(n for n in range(-(-len(pix) // 1024), 4096) if (-(-count // n)).sum() <= 1024)
             k = np.arange(len(pix)) - np.repeat(first, count)
-            lane = np.repeat(np.cumsum(np.r_[0, (-(-count // NC))[:-1]]), count) + k // NC
+            lane0 = np.repeat(np.cumsum(np.r_[0, (-(-count // NC))[:-1]]), count)
+            if x is not None and y is not None:
+                cnt = np.repeat(count, count)
+                q, r = cnt // NC, cnt % NC
+                cut = r * (q + 1)
+                hi = k < cut
+                chunk = np.where(hi, k // np.maximum(q + 1, 1), r + (k - cut) // np.maximum(q, 1))
+                sub = np.where(hi, k % np.maximum(q + 1, 1), (k - cut) % np.maximum(q, 1))
+                lane = lane0 + sub
+            else:
+                chunk = k % NC
+                lane = lane0 + k // NC
             fold = np.zeros((1024, shells))
             fold[lane, ires[pix]] = 1
-            self.lanes[key] = (pix, (k % NC) * 1024 + lane, NC, fold)
+            self.lanes[key] = (pix, chunk * 1024 + lane, NC, fold)
         return self.lanes[key]
 
     def wavg_shells(self, key, x, y, ires, shells, eul, on, w, xr, xi, g, tx, ty):
@@ -2241,7 +2287,7 @@ class Resident:
             parts = sum_ot w lanes(o, t)    AA = sum_o (sum_t w) lanes(o, zero)    XA = (AA + X2 - parts) / 2
         X2 = sum_ot w sum |X|^2 is the host's. Lane sums are float32 on the core; everything after is float64."""
         N = len(xr)
-        pix, slot, NC, fold = self._lane_layout(key, ires, shells)
+        pix, slot, NC, fold = self._lane_layout(key, ires, shells, x, y)
         if ("shells", key) not in self.pixsets:
             pxy = np.full((2, NC * 1024), FAR, np.float32)
             pxy[0, slot], pxy[1, slot] = x[pix], y[pix]
@@ -2360,7 +2406,7 @@ class Resident:
         assert (np.diff(pn) >= 0).all() and nt.min() > 0 and on.min() > 0
         if OWN_DIRECT and ires is not None:
             key = self.pkey
-            pix, slot, NC, fold = self._lane_layout(key, ires, shells)
+            pix, slot, NC, fold = self._lane_layout(key, ires, shells, x, y)
 
             def lay(a, fill=0):                 # [.., P] in pixel order -> [.., NC 1024] in lane order
                 b = np.full(a.shape[:-1] + (NC * 1024,), fill, a.dtype)
