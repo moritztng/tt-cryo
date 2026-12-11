@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Reads S tiles along dim 0 from L1 interleaved (S, M, N) for one output tile.
 

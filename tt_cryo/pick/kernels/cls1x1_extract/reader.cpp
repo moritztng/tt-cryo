@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Row-multicast weight + bias reader for fused Topaz 1x1 classifier + col-0 DRAM extract.
 

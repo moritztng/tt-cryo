@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
 /* tt_prep.h -- a particle's masked and unmasked transforms without per-particle setup.
  *
  * getFourierTransformsAndCtfs does, per particle and per iteration: scale by the norm correction, move by

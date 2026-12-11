@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Fused 1x1 classifier matmul on local L1 height-sharded TILE activation (N, 256) @ (256, 32) + bias.
 

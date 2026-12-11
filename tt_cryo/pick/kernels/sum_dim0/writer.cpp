@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Writes one summed bf16 tile from cb_out directly to DRAM interleaved (M, N).
 

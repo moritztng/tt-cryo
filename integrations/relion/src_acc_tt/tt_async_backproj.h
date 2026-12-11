@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
 #ifndef TT_ASYNC_BACKPROJ_H_
 #define TT_ASYNC_BACKPROJ_H_
 

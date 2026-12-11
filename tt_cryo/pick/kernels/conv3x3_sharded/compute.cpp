@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Custom height-sharded 3x3 conv2d compute kernel for Blackhole.
 // Batches T_BLK = M_BLK * K_SUB blocks of fast_tilize_block, then runs K_SUB

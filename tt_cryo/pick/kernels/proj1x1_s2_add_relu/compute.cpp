@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Compute kernel for fused 1x1 stride=2 projection + residual add + ReLU.
 // Reads split-reader RM blocks (cb0/cb4, Kt=2), tilizes to cb1, loads residual r (cb5, Nt=4)

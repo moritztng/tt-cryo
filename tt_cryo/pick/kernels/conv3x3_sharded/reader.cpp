@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Split-reader (BRISC NoC0 + NCRISC NoC1) height-sharded 3x3 conv2d reader for Blackhole.
 // Uses 1D row-multicast for weights+bias (10 row leaders read DRAM in parallel and multicast

@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // On-device zero-padded 2x2 space-to-depth (8-ch padded) from raw bf16 micrograph (H, W)
 // directly into HEIGHT_SHARDED L1 x_dev (1, 1, hs * ws, 8) with zero NoC writes.

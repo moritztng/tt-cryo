@@ -187,7 +187,7 @@ package and `tt-relion` console alias remain available so existing scripts keep 
 
 ## License
 
-- `tt_cryo/` (core package, CLI, `io/`, `preprocess/`, `pipeline/`, `pick/`, `polish/`, `refine/*.py`, `primitives/*.py`): **MIT**
-- `tt_cryo/primitives/kernels/`: **Apache-2.0**
-- `integrations/relion/`: **GPL-2.0** (RELION 5 patches and `src_acc_tt/` bridge)
+- `tt_cryo/` and `tt_relion/` (core package, CLI, `io/`, `preprocess/`, `pipeline/`, `pick/`, `polish/`, `refine/`, `primitives/*.py`, and original device kernels under `pick/kernels/`, `preprocess/kernels/`, `polish/kernels/`, `refine/kernels/`): **MIT** (`LICENSE`)
+- `tt_cryo/primitives/kernels/fft2d/`: **Apache-2.0** (Tenstorrent Metalium-derived 2D FFT kernels)
+- `integrations/relion/`: **GPL-2.0** (RELION 5 patches and `src_acc_tt/` bridge, isolated under `integrations/relion/LICENSE`)
 - Upstream Topaz, Topaz-Denoise, and ClassRanker weights: **GPL-3.0** (downloaded on demand with SHA-256 verification)

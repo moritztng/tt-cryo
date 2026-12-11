@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Fused HEIGHT_SHARDED (TILE or ROW_MAJOR) -> HEIGHT_SHARDED ROW_MAJOR border-crop kernel
 // for 128-ch bf16. When SRC_IS_RM==1, issues contiguous row-span NoC reads directly into

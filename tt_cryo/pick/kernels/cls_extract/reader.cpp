@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Extracts channel 0 from a HEIGHT_SHARDED TILE (N, 32) bf16 classifier output
 // directly into a DRAM ROW_MAJOR (total_tiles, 32) bf16 buffer (64 B per tile-row).

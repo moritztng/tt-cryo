@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Single-pass HEIGHT_SHARDED (TILE or ROW_MAJOR) -> (c0: L1 RM, c1: DRAM 4KB-page RM)
 // border-crop + 2x2 sub-phase split for 128-ch bf16 Topaz dense s=8.

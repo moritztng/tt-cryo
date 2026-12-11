@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Split-reader (BRISC + NCRISC) for fused 1x1 stride=2 projection + residual add + ReLU.
 // Reads HEIGHT_SHARDED TILE input h (Cin=64, Kt=2) with stride=2 spatial sampling and
