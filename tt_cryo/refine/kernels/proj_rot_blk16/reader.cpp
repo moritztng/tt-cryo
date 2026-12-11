@@ -55,8 +55,10 @@ void kernel_main() {
 
     uint32_t tag[256];
     for (uint32_t i = 0; i < 256; ++i) tag[i] = 0xffffffffu;
-    uint16_t pend_k[128];
-    uint16_t pend_loc[128];
+    uint8_t repl[128];
+    for (uint32_t i = 0; i < 128; ++i) repl[i] = 0u;
+    uint16_t loc_buf[512];
+    uint8_t pinned_slots[256];
 
     const auto images_dual_at = [&](uint32_t g, uint32_t a0, uint32_t ap, uint32_t tg) {
         const auto s_img = TensorAccessor(img_args, get_common_arg_val<uint32_t>(6 + g), PAGE);
@@ -156,108 +158,112 @@ void kernel_main() {
                     uint32_t* v0 = reinterpret_cast<uint32_t*>(wr_v);
                     uint32_t* sc0 = reinterpret_cast<uint32_t*>(wr_sc);
 
-                    uint32_t n_pend = 0;
-                    uint32_t n_dirty = 0;
-                    uint8_t dirty_slots[128];
-                    const uint32_t* last_blk = nullptr;
+                    uint32_t n_pinned = 0;
+                    bool any_miss = false;
+                    uint32_t k_start = 0;
                     uint32_t last_key = 0xffffffffu;
-                    uint32_t last_sc = 0u;
-                    const auto flush_pend = [&]() {
-                        if (!n_pend) return;
-                        noc_async_read_barrier();
-                        asm volatile("" ::: "memory");
-                        for (uint32_t d = 0; d < n_dirty; ++d) tag[dirty_slots[d]] &= 0x7fffffffu;
-                        n_dirty = 0;
-                        for (uint32_t i = 0; i < n_pend; ++i) {
-                            const uint32_t raw_k = pend_k[i];
-                            const uint32_t kk = raw_k & 0x7fffu;
-                            const uint32_t loc = pend_loc[i];
-                            const uint32_t sl = loc >> 7;
-                            const uint32_t of = loc & 127u;
-                            const uint32_t* blk = stg_p + (sl << 7);
-                            const uint32_t* c = blk + of;
+                    uint32_t last_sl7 = 0u;
+                    const auto flush_range = [&](uint32_t k_end) {
+                        if (any_miss) {
+                            noc_async_read_barrier();
+                            asm volatile("" ::: "memory");
+                            any_miss = false;
+                        }
+                        for (uint32_t d = 0; d < n_pinned; ++d) tag[pinned_slots[d]] &= 0x7fffffffu;
+                        n_pinned = 0;
+                        uint32_t prev_bo = 0xffffffffu;
+                        uint32_t prev_sc = 0u;
+                        for (uint32_t i = k_start; i < k_end; ++i) {
+                            const uint32_t e = loc_buf[i];
+                            if (__builtin_expect(e == 0xffffu, 0)) {
+                                sc0[i] = 0u;
+                                continue;
+                            }
+                            const uint32_t loc = e & 0x7fffu;
+                            const uint32_t bo = loc & ~127u;
+                            if (bo != prev_bo) {
+                                prev_bo = bo;
+                                prev_sc = stg_p[bo + 125u];
+                            }
+                            const uint32_t* c = stg_p + loc;
                             const uint32_t c0 = c[0], c1 = c[1], c2 = c[5], c3 = c[6];
                             const uint32_t c4 = c[25], c5 = c[26], c6 = c[30], c7 = c[31];
-                            const uint32_t sc = blk[125] | ((raw_k & 0x8000u) << 16);
-                            uint32_t* p = v0 + kk;
+                            uint32_t* p = v0 + i;
                             *p = c0; p += 1024; *p = c1; p += 1024;
                             *p = c2; p += 1024; *p = c3; p += 1024;
                             *p = c4; p += 1024; *p = c5; p += 1024;
                             *p = c6; p += 1024; *p = c7;
-                            sc0[kk] = sc;
+                            sc0[i] = prev_sc | ((e & 0x8000u) << 16);
                         }
-                        n_pend = 0;
+                        k_start = k_end;
                         last_key = 0xffffffffu;
                     };
 
                     for (uint32_t k = 0; k < 512; ++k) {
                         const uint32_t pk = in_p[k];
                         if (__builtin_expect((int32_t)pk < 0, 0)) {
-                            sc0[k] = 0u;
+                            loc_buf[k] = 0xffffu;
                             continue;
                         }
-                        const uint32_t sign = (pk << 1) & 0x80000000u;
-                        const uint32_t key = (pk >> 2) & 0x0ff3fcffu;
-                        const uint32_t dz = (pk >> 20) & 3u;
-                        const uint32_t dy = (pk >> 10) & 3u;
-                        const uint32_t dx = pk & 3u;
-                        const uint32_t zy = (dz << 2) + dz + dy;
-                        const uint32_t of = (zy << 2) + zy + dx;
+                        const uint32_t sign15 = (pk >> 15) & 0x8000u;
+                        const uint32_t of = pk & 127u;
+                        const uint32_t key = (pk >> 7) & 0x1fffffu;
                         if (__builtin_expect(key == last_key, 1)) {
-                            const uint32_t* c = last_blk + of;
-                            const uint32_t c0 = c[0], c1 = c[1], c2 = c[5], c3 = c[6];
-                            const uint32_t c4 = c[25], c5 = c[26], c6 = c[30], c7 = c[31];
-                            uint32_t* p = v0 + k;
-                            *p = c0; p += 1024; *p = c1; p += 1024;
-                            *p = c2; p += 1024; *p = c3; p += 1024;
-                            *p = c4; p += 1024; *p = c5; p += 1024;
-                            *p = c6; p += 1024; *p = c7;
-                            sc0[k] = last_sc | sign;
+                            loc_buf[k] = uint16_t(last_sl7 | of | sign15);
                             continue;
                         }
-                        const uint32_t bx = key & 0xffu;
-                        const uint32_t by = (key >> 10) & 0xffu;
-                        const uint32_t bz = key >> 20;
-                        const uint32_t slot = (bx ^ (by << 3) ^ (bz << 6)) & 255u;
-                        if (__builtin_expect(n_pend == 128u, 0)) flush_pend();
-                        const uint32_t t = tag[slot];
-                        if (__builtin_expect(t == key, 1)) {
-                            const uint32_t* blk = stg_p + (slot << 7);
-                            const uint32_t sc = blk[125];
-                            last_key = key;
-                            last_blk = blk;
-                            last_sc = sc;
-                            const uint32_t* c = blk + of;
-                            const uint32_t c0 = c[0], c1 = c[1], c2 = c[5], c3 = c[6];
-                            const uint32_t c4 = c[25], c5 = c[26], c6 = c[30], c7 = c[31];
-                            uint32_t* p = v0 + k;
-                            *p = c0; p += 1024; *p = c1; p += 1024;
-                            *p = c2; p += 1024; *p = c3; p += 1024;
-                            *p = c4; p += 1024; *p = c5; p += 1024;
-                            *p = c6; p += 1024; *p = c7;
-                            sc0[k] = sc | sign;
-                        } else {
-                            const uint16_t pk_k = uint16_t(k | (sign >> 16));
-                            if (t == (key | 0x80000000u)) {
-                                pend_k[n_pend] = pk_k;
-                                pend_loc[n_pend] = uint16_t((slot << 7) | of);
-                                ++n_pend;
-                            } else {
-                                if (t & 0x80000000u) flush_pend();
-                                tag[slot] = key | 0x80000000u;
-                                dirty_slots[n_dirty++] = uint8_t(slot);
-                                const uint32_t blk_page = (bz * BY + by) * BX + bx;
-                                const uint64_t addr = fast_bank
-                                    ? (bank_base[blk_page & 7u] + ((uint64_t)(blk_page >> 3) << 9))
-                                    : s_tab.get_noc_addr(blk_page);
-                                noc_async_read_one_packet(addr, stg_base + (slot << 9), BLK_BYTES);
-                                pend_k[n_pend] = pk_k;
-                                pend_loc[n_pend] = uint16_t((slot << 7) | of);
-                                ++n_pend;
+                        const uint32_t bx = key & 127u;
+                        const uint32_t by = (key >> 7) & 127u;
+                        const uint32_t bz = key >> 14;
+                        const uint32_t set = (bx ^ (by << 2) ^ (bz << 4) ^ (by >> 4) ^ (bz >> 3)) & 127u;
+                        const uint32_t s0 = set << 1;
+                        const uint32_t s1 = s0 | 1u;
+                        const uint32_t t0 = tag[s0];
+                        const uint32_t t1 = tag[s1];
+                        const uint32_t key_d = key | 0x80000000u;
+                        uint32_t sl;
+                        if ((t0 & 0x7fffffffu) == key) {
+                            sl = s0;
+                            if ((int32_t)t0 >= 0) {
+                                tag[s0] = key_d;
+                                pinned_slots[n_pinned++] = uint8_t(s0);
                             }
+                            repl[set] = 1u;
+                        } else if ((t1 & 0x7fffffffu) == key) {
+                            sl = s1;
+                            if ((int32_t)t1 >= 0) {
+                                tag[s1] = key_d;
+                                pinned_slots[n_pinned++] = uint8_t(s1);
+                            }
+                            repl[set] = 0u;
+                        } else {
+                            const bool d0 = (int32_t)t0 < 0;
+                            const bool d1 = (int32_t)t1 < 0;
+                            if (d0 && d1) {
+                                flush_range(k);
+                                sl = s0 + repl[set];
+                            } else if (d0) {
+                                sl = s1;
+                            } else if (d1) {
+                                sl = s0;
+                            } else {
+                                sl = s0 + repl[set];
+                            }
+                            repl[set] = uint8_t((sl & 1u) ^ 1u);
+                            tag[sl] = key_d;
+                            pinned_slots[n_pinned++] = uint8_t(sl);
+                            const uint32_t blk_page = (bz * BY + by) * BX + bx;
+                            const uint64_t addr = fast_bank
+                                ? (bank_base[blk_page & 7u] + ((uint64_t)(blk_page >> 3) << 9))
+                                : s_tab.get_noc_addr(blk_page);
+                            noc_async_read_one_packet(addr, stg_base + (sl << 9), BLK_BYTES);
+                            any_miss = true;
                         }
+                        last_key = key;
+                        last_sl7 = sl << 7;
+                        loc_buf[k] = uint16_t(last_sl7 | of | sign15);
                     }
-                    flush_pend();
+                    if (k_start < 512) flush_range(512);
 
                     while (*sem_done != seq) {}
                     asm volatile("" ::: "memory");
@@ -278,8 +284,9 @@ void kernel_main() {
                             const uint32_t rem = r_ni - g * T;
                             const uint32_t tg = rem < T ? rem : T;
                             images_dual_at(g, (part * NC + ch) * S + g * GS, ap0 + g * NA * PAGE, tg);
+                            cb_push_back(cb_a, NA);
                         }
-                        cb_push_back(cb_a, NG * NA);
+                        if (ng_r < NG) cb_push_back(cb_a, (NG - ng_r) * NA);
                     }
                 }
             }
