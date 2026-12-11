@@ -1,0 +1,73 @@
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+index 0000000..1111111 100644
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -3407,13 +3407,12 @@ void storeWeightedSums(OptimisationParamters &op,  SamplingParameters &sp,
+ 
+ 	// Make local copies of weighted sums (except BPrefs, which are too big)
+ 	// so that there are not too many mutex locks below
+-	std::vector<MultidimArray<RFLOAT> > thr_wsum_pdf_direction;
++	std::vector<std::vector<std::pair<long int, RFLOAT> > > thr_wsum_pdf_direction;
+ 	std::vector<RFLOAT> thr_wsum_norm_correction, thr_wsum_pdf_class, thr_wsum_prior_offsetx_class, thr_wsum_prior_offsety_class;
+ 	RFLOAT thr_wsum_sigma2_offset, thr_sumw_group;
+-	MultidimArray<RFLOAT> thr_metadata, zeroArray;
+-	// wsum_pdf_direction is a 1D-array (of length sampling.NrDirections()) for each class
+-	zeroArray.initZeros(baseMLO->sampling.NrDirections());
+-	thr_wsum_pdf_direction.resize(baseMLO->mymodel.nr_classes * baseMLO->mymodel.nr_bodies, zeroArray);
++	MultidimArray<RFLOAT> thr_metadata;
++	// Sparse per-particle direction weights avoid O(NrDirections) alloc/zero/copy and critical-section dense adds.
++	thr_wsum_pdf_direction.resize(baseMLO->mymodel.nr_classes * baseMLO->mymodel.nr_bodies);
+ 	// sumw_group is a RFLOAT for each group
+ 	thr_sumw_group= 0.;
+ 	// wsum_pdf_class is a RFLOAT for each class
+@@ -3644,7 +3643,7 @@ void storeWeightedSums(OptimisationParamters &op,  SamplingParameters &sp,
+ 
+             // store partials according to indices of the relevant dimension
+             unsigned ithr_wsum_pdf_direction = baseMLO->mymodel.nr_bodies > 1 ? ibody : iclass;
+-            DIRECT_MULTIDIM_ELEM(thr_wsum_pdf_direction[ithr_wsum_pdf_direction], mydir) += p_weights[n];
++            thr_wsum_pdf_direction[ithr_wsum_pdf_direction].emplace_back(mydir, p_weights[n]);
+             thr_sumw_group                                                               += p_weights[n];
+             thr_wsum_pdf_class[iclass]                                                   += p_weights[n];
+ 
+@@ -4490,21 +4489,25 @@ void storeWeightedSums(OptimisationParamters &op,  SamplingParameters &sp,
+ 
+ #ifdef _TT_ENABLED
+ 		// TT_RELION_RECORD_SUMS only: this particle's sums before they are added to wsum_model.
+-		if (TTSumsRecord::active())
++		if (TTSumsRecord::active()) {
++			std::vector<RFLOAT> rec_pdf_dir(baseMLO->sampling.NrDirections(), (RFLOAT)0.);
++			for (const auto &kv : thr_wsum_pdf_direction[0])
++				rec_pdf_dir[kv.first] += kv.second;
+ 			TTSumsRecord::particle(
+ 				(long)op.part_id, baseMLO->image_full_size[optics_group], baseMLO->image_current_size[optics_group],
+ 				(double)op.sum_weight, (double)op.significant_weight, (double)op.min_diff2,
+ 				XX(op.old_offset), YY(op.old_offset), XX(op.prior), YY(op.prior),
+ 				baseMLO->Mresol_fine[optics_group].data, (long)baseMLO->Mresol_fine[optics_group].nzyxdim,
+ 				baseMLO->mymodel.data_vs_prior_class[0].data, (long)baseMLO->mymodel.data_vs_prior_class[0].nzyxdim,
+ 				&FinePassWeights.weights[0], &FinePassWeights.rot_id[0], &FinePassWeights.rot_idx[0],
+ 				&FinePassWeights.trans_idx[0], &FinePassWeights.ihidden_overs[0], (long)FinePassWeights.weights.getSize(),
+ 				thr_wsum_sigma2_noise.data, (long)thr_wsum_sigma2_noise.nzyxdim,
+-				thr_wsum_pdf_direction[0].data, (long)thr_wsum_pdf_direction[0].nzyxdim,
++				rec_pdf_dir.data(), (long)rec_pdf_dir.size(),
+ 				(double)exp_wsum_norm_correction, (double)exp_wsum_scale_correction_XA, (double)exp_wsum_scale_correction_AA,
+ 				(double)thr_wsum_sigma2_offset, (double)thr_sumw_group, (double)dLL,
+ 				(double)DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_NORM),
+ 				(double)DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PMAX));
++		}
+ #endif
+ 		// Now, inside a global_mutex, update the other weighted sums among all threads
+ 		#pragma omp critical(AccMLO_global)
+@@ -4568,8 +4572,11 @@ void storeWeightedSums(OptimisationParamters &op,  SamplingParameters &sp,
+             }
+ 
+             for (int n = 0; n < baseMLO->mymodel.nr_classes * baseMLO->mymodel.nr_bodies; n++) {
+-                if (!(baseMLO->do_skip_align || baseMLO->do_skip_rotate))
+-                    baseMLO->wsum_model.pdf_direction[n] += thr_wsum_pdf_direction[n];
++                if (!(baseMLO->do_skip_align || baseMLO->do_skip_rotate)) {
++                    RFLOAT *dst = baseMLO->wsum_model.pdf_direction[n].data;
++                    for (const auto &kv : thr_wsum_pdf_direction[n])
++                        dst[kv.first] += kv.second;
++                }
+             }
+ 
+             baseMLO->wsum_model.sigma2_offset += thr_wsum_sigma2_offset;
