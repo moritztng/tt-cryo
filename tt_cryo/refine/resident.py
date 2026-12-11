@@ -22,7 +22,7 @@ import numpy as np
 import torch
 import ttnn
 
-from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
+from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, direct_pages_par_fast, project_2d_multi_host,
                        dense_window_cut_fast, nx_f64_fast, shift_operands_kchip_fast, shift_operands_reim_fast, slot_to_dst_flat, slot_to_dst_rm,
                        own_window_cut_fast, unpack_fold_fast, unpack_shells_fast, window_cut_fast, window_cut_idx_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
@@ -1350,15 +1350,6 @@ class Resident:
         T_use = T_req if (PAGE_KERN and NG == 1 and T_req is not None and 1 <= T_req <= T_MAX) else T_MAX
         T, NA, NC = T_use, 2 * T_use + 1, self.NC
         W = NG * (T if HALF else NA)            # phase tiles a chunk
-        cx_cy_buf = getattr(self, "_cx_cy_buf", None)
-        if cx_cy_buf is None or cx_cy_buf.shape != (2, n, NG * T):
-            cx_cy_buf = np.empty((2, n, NG * T), np.float64)
-            self._cx_cy_buf = cx_cy_buf
-        cx_cy_buf.fill(0.0)
-        cx, cy = cx_cy_buf[0], cx_cy_buf[1]
-        for j, i in enumerate(ids):
-            k = max(min(int(r0[i + 1] - r0[i]) - s0, NG * T), 0)
-            cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
         if PAGE_KERN:
             if (self.pkey, "xy") not in self.pages:
                 xy = np.zeros((2, NC * 1024), np.float32)
@@ -1399,33 +1390,52 @@ class Resident:
                     tG_cache[tG_key] = tG
                     tG_owned = False
             xm, ym = self.phase[self.pkey][2:4]
-            tp = 2 * np.pi
-            q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(cx).max() * xm + np.abs(cy).max() * ym) / tp + 1))))
-            a = np.rint(cx / tp * q) / q
-            b = np.rint(cy / tp * q) / q
             par_f = getattr(self, "_par_f_buf", None)
             if par_f is None or par_f.shape != (n, 4 * W + 16):
                 par_f = np.empty((n, 4 * W + 16), np.float32)
                 self._par_f_buf = par_f
-            par_f.fill(0.0)
-            par_f[:, 0:4 * W:4] = a
-            par_f[:, 1:4 * W:4] = b
-            par_f[:, 2:4 * W:4] = cx - tp * a
-            par_f[:, 3:4 * W:4] = cy - tp * b
-            par_u = par_f.view(np.uint32)
-            par_u[:, 4 * W] = 0xFFFFFFFF
-            if zero:
+            if not direct_pages_par_fast(ids, r0, tx, ty, s0, n, W, xm, ym, zero, par_f):
+                cx_cy_buf = getattr(self, "_cx_cy_buf", None)
+                if cx_cy_buf is None or cx_cy_buf.shape != (2, n, NG * T):
+                    cx_cy_buf = np.empty((2, n, NG * T), np.float64)
+                    self._cx_cy_buf = cx_cy_buf
+                cx_cy_buf.fill(0.0)
+                cx, cy = cx_cy_buf[0], cx_cy_buf[1]
                 for j, i in enumerate(ids):
-                    z = int(r0[i + 1] - r0[i]) - s0
-                    if 0 <= z < W:
-                        par_u[j, 4 * W] = z
-            t_par = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(par_u.view(np.int32))),
+                    k = max(min(int(r0[i + 1] - r0[i]) - s0, NG * T), 0)
+                    cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
+                tp = 2 * np.pi
+                q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(cx).max() * xm + np.abs(cy).max() * ym) / tp + 1))))
+                a = np.rint(cx / tp * q) / q
+                b = np.rint(cy / tp * q) / q
+                par_f.fill(0.0)
+                par_f[:, 0:4 * W:4] = a
+                par_f[:, 1:4 * W:4] = b
+                par_f[:, 2:4 * W:4] = cx - tp * a
+                par_f[:, 3:4 * W:4] = cy - tp * b
+                par_u = par_f.view(np.uint32)
+                par_u[:, 4 * W] = 0xFFFFFFFF
+                if zero:
+                    for j, i in enumerate(ids):
+                        z = int(r0[i + 1] - r0[i]) - s0
+                        if 0 <= z < W:
+                            par_u[j, 4 * W] = z
+            t_par = ttnn.from_torch(torch.from_numpy(par_f.view(np.int32)),
                                     dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
             t = direct_pages(t_xy, tG, t_par, n, NC, W)
             _free(t_par)
             if tG_owned:
                 _free(tG)
             return t
+        cx_cy_buf = getattr(self, "_cx_cy_buf", None)
+        if cx_cy_buf is None or cx_cy_buf.shape != (2, n, NG * T):
+            cx_cy_buf = np.empty((2, n, NG * T), np.float64)
+            self._cx_cy_buf = cx_cy_buf
+        cx_cy_buf.fill(0.0)
+        cx, cy = cx_cy_buf[0], cx_cy_buf[1]
+        for j, i in enumerate(ids):
+            k = max(min(int(r0[i + 1] - r0[i]) - s0, NG * T), 0)
+            cx[j, :k], cy[j, :k] = tx[r0[i] + s0:r0[i] + s0 + k], ty[r0[i] + s0:r0[i] + s0 + k]
         if (self.pkey, W) not in self.pages:
             xy = np.zeros((2, NC * 1024), np.float32)
             xy[0, :self.P], xy[1, :self.P] = x, y
