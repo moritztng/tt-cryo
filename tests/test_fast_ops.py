@@ -251,3 +251,34 @@ def test_window_cut_fast_bit_exact():
         window_cut_fast([np.array([-1], dtype=np.int64)], [np.array([0], dtype=np.int64)],
                         [np.array([1.0], dtype=np.float32)], plt, pn, N, window)
 
+
+
+def test_own_window_cut_fast_parity():
+    from tt_cryo.refine.fast_ops import own_window_cut_fast
+    from tt_cryo.refine.relion import _window
+
+    rng = np.random.default_rng(123)
+    N = 16
+    nt = rng.integers(5, 25, size=N)
+    on = rng.integers(32, 160, size=N)
+    blocks = [rng.uniform(0.0, 300.0, size=(int(t), int(o))).astype(np.float32) for t, o in zip(nt, on)]
+    lo = rng.uniform(0.0, 15.0, size=int(on.sum())).astype(np.float32)
+    lt = rng.uniform(0.0, 15.0, size=int(nt.sum())).astype(np.float32)
+    window = 138.0
+
+    got = own_window_cut_fast(blocks, lo.astype(np.float64), lt.astype(np.float64), on, nt, window)
+    assert got is not None
+
+    cuts_t = np.concatenate([[0], np.cumsum(nt)])
+    cuts_o = np.concatenate([[0], np.cumsum(on)])
+    ws = [_window(r, lo[c:d], lt[a:b], np.zeros(b - a, np.int64), 1, window)
+          for r, a, b, c, d in zip(blocks, cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
+    ref = (np.concatenate([w_[0] + np.int32(a) for w_, a in zip(ws, cuts_t)]),
+           np.concatenate([w_[1] for w_ in ws]),
+           np.concatenate([w_[2] for w_ in ws]),
+           np.concatenate([w_[3] for w_ in ws]))
+
+    assert np.array_equal(got[0], ref[0])
+    assert np.array_equal(got[1], ref[1])
+    assert np.array_equal(got[2], ref[2])
+    assert np.array_equal(got[3], ref[3])

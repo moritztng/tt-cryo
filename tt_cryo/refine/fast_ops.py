@@ -980,6 +980,96 @@ void shift_operands_reim_c(const float *xr, const float *xi, const float *w,
     }
 }
 
+
+int64_t own_window_cut_count_c(
+    int64_t N,
+    const void *const *blk_ptrs,
+    const int64_t *on,
+    const int64_t *nt,
+    const double *lo,
+    const double *lt,
+    double window,
+    double *best_out,
+    int64_t *part_cnt_out
+) {
+    int64_t total = 0;
+    int64_t e0 = 0, r0 = 0;
+    for (int64_t i = 0; i < N; i++) {
+        const float *blk = (const float *)blk_ptrs[i];
+        int64_t on_i = on[i];
+        int64_t nt_i = nt[i];
+        const double *lo_i = lo + e0;
+        const double *lt_i = lt + r0;
+        double best = INFINITY;
+        for (int64_t r = 0; r < nt_i; r++) {
+            double ltr = lt_i[r];
+            const float *row = blk + r * on_i;
+            for (int64_t o = 0; o < on_i; o++) {
+                double e = (double)row[o] + lo_i[o] + ltr;
+                if (e < best) best = e;
+            }
+        }
+        if (!isfinite(best)) return -1;
+        best_out[i] = best;
+        int64_t cnt = 0;
+        for (int64_t r = 0; r < nt_i; r++) {
+            double ltr = lt_i[r];
+            const float *row = blk + r * on_i;
+            for (int64_t o = 0; o < on_i; o++) {
+                double dl = ((double)row[o] + lo_i[o] + ltr) - best;
+                if (dl < window) cnt++;
+            }
+        }
+        part_cnt_out[i] = cnt;
+        total += cnt;
+        e0 += on_i;
+        r0 += nt_i;
+    }
+    return total;
+}
+
+int own_window_cut_scatter_c(
+    int64_t N,
+    const void *const *blk_ptrs,
+    const int64_t *on,
+    const int64_t *nt,
+    const double *lo,
+    const double *lt,
+    double window,
+    const double *best,
+    const int64_t *part_off,
+    int32_t *out_rr,
+    int32_t *out_oo,
+    float *out_dl
+) {
+    int64_t e0 = 0, r0 = 0;
+    for (int64_t i = 0; i < N; i++) {
+        const float *blk = (const float *)blk_ptrs[i];
+        int64_t on_i = on[i];
+        int64_t nt_i = nt[i];
+        const double *lo_i = lo + e0;
+        const double *lt_i = lt + r0;
+        double b = best[i];
+        int64_t k = part_off[i];
+        for (int64_t r = 0; r < nt_i; r++) {
+            double ltr = lt_i[r];
+            int32_t gr = (int32_t)(r0 + r);
+            const float *row = blk + r * on_i;
+            for (int64_t o = 0; o < on_i; o++) {
+                double dl = ((double)row[o] + lo_i[o] + ltr) - b;
+                if (dl < window) {
+                    out_rr[k] = gr;
+                    out_oo[k] = (int32_t)o;
+                    out_dl[k] = (float)dl;
+                    k++;
+                }
+            }
+        }
+        e0 += on_i;
+        r0 += nt_i;
+    }
+    return 0;
+}
 """
 
 _LIB = None
@@ -1079,6 +1169,19 @@ def _load_lib():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.dense_window_cut_scatter_c.restype = ctypes.c_int
+        lib.own_window_cut_count_c.argtypes = [
+            ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.own_window_cut_count_c.restype = ctypes.c_int64
+        lib.own_window_cut_scatter_c.argtypes = [
+            ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.own_window_cut_scatter_c.restype = ctypes.c_int
         lib.project_2d_multi_c.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
@@ -1322,6 +1425,50 @@ def dense_window_cut_fast(chunks, dr, plt, pn, N, window):
             nc, d_ptrs, o_pads.ctypes.data, o_offs.ctypes.data, o_lens.ctypes.data,
             dr_c.ctypes.data, plt_c.ctypes.data, pn_c.ctypes.data,
             R, float(window), best.ctypes.data, row_cnt.ctypes.data,
+            out_rr.ctypes.data, out_oo.ctypes.data, out_dl.ctypes.data,
+        )
+        if rc != 0:
+            return None
+    return out_rr, out_oo, out_dl, best
+
+
+def own_window_cut_fast(blocks, lo, lt, on, nt, window):
+    """Bit-exact candidate extraction from per-particle [nt_i, on_i] float32 d2_own blocks.
+
+    Returns (rr int32, oo int32, dl float32, best float64) in row-major (r_global, o_local) order,
+    matching _window per particle without allocating float64 [nt_i, on_i] intermediates.
+    """
+    lib = _load_lib()
+    if lib is None or not blocks:
+        return None
+    N = len(blocks)
+    blk_arrs = [np.ascontiguousarray(b, dtype=np.float32) for b in blocks]
+    blk_ptrs = (ctypes.c_void_p * N)(*[a.ctypes.data for a in blk_arrs])
+    on_c = np.ascontiguousarray(on, dtype=np.int64)
+    nt_c = np.ascontiguousarray(nt, dtype=np.int64)
+    lo_c = np.ascontiguousarray(lo, dtype=np.float64)
+    lt_c = np.ascontiguousarray(lt, dtype=np.float64)
+    best = np.empty(N, dtype=np.float64)
+    part_cnt = np.empty(N, dtype=np.int64)
+    total = int(lib.own_window_cut_count_c(
+        N, blk_ptrs, on_c.ctypes.data, nt_c.ctypes.data,
+        lo_c.ctypes.data, lt_c.ctypes.data, float(window),
+        best.ctypes.data, part_cnt.ctypes.data,
+    ))
+    if total < 0:
+        return None
+    out_rr = np.empty(total, dtype=np.int32)
+    out_oo = np.empty(total, dtype=np.int32)
+    out_dl = np.empty(total, dtype=np.float32)
+    if total > 0:
+        part_off = np.empty(N, dtype=np.int64)
+        part_off[0] = 0
+        if N > 1:
+            np.cumsum(part_cnt[:-1], out=part_off[1:])
+        rc = lib.own_window_cut_scatter_c(
+            N, blk_ptrs, on_c.ctypes.data, nt_c.ctypes.data,
+            lo_c.ctypes.data, lt_c.ctypes.data, float(window),
+            best.ctypes.data, part_off.ctypes.data,
             out_rr.ctypes.data, out_oo.ctypes.data, out_dl.ctypes.data,
         )
         if rc != 0:

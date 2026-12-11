@@ -538,9 +538,14 @@ def main():
             ahead[:] = None, None
             if pr:
                 cap = int(pr[1])
-                rr, oo, dl, best = res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
-                                          pn.astype(np.int64), x, y, req.get("ref_key"),
-                                          prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])), pre=pre)
+                if own:
+                    rr, oo, dl, best = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P),
+                                                  tx, ty, pn.astype(np.int64), x, y, pre=pre,
+                                                  prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])))
+                else:
+                    rr, oo, dl, best = res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
+                                              pn.astype(np.int64), x, y, req.get("ref_key"),
+                                              prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])), pre=pre)
                 ncand = len(rr)
                 if ncand <= cap:
                     out[:ncand].view(np.int32)[:] = rr
