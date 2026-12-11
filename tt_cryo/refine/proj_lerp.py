@@ -149,50 +149,95 @@ def _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=8, c_proj=128)
     if O < ncores or ncores <= 0:
         return None
     n_p = len(p_ends)
+    p_w = [c_proj + int(part_ni[i]) for i in range(n_p)]
     w_tot = 0
     prev = 0
     for i in range(n_p):
         c = p_ends[i] - prev
-        w_tot += c * (c_proj + int(part_ni[i]))
+        w_tot += c * p_w[i]
         prev = p_ends[i]
     core_runs = []
     pos = 0
     p_idx = 0
     w_done = 0
+    gy = g.y
     for ci in range(ncores):
-        cx = ci // g.y
-        cy = ci % g.y
+        cx = ci // gy
+        cy = ci % gy
         rem_cores = ncores - ci
         if rem_cores == 1:
             end = O
-        else:
-            target_w = (w_tot - w_done) / rem_cores
-            cur_w = 0
-            end = pos
-            while end < O and (O - end) > (rem_cores - 1):
-                while p_idx < n_p and p_ends[p_idx] <= end:
+            runs = []
+            nis = []
+            cur = pos
+            while cur < end and p_idx < n_p:
+                pe = p_ends[p_idx]
+                if pe <= cur:
                     p_idx += 1
-                ow = c_proj + int(part_ni[p_idx])
-                if cur_w > 0 and cur_w + ow * 0.5 > target_w:
-                    break
-                cur_w += ow
-                end += 1
-            if end == pos:
-                while p_idx < n_p and p_ends[p_idx] <= pos:
+                    continue
+                take = (end if end < pe else pe) - cur
+                runs.append(take)
+                nis.append(int(part_ni[p_idx]))
+                cur += take
+                if cur == pe:
                     p_idx += 1
-                cur_w = c_proj + int(part_ni[p_idx])
-                end = pos + 1
-            w_done += cur_w
-        per = end - pos
-        runs, nis = _core_runs(pos, per, p_ends, part_ni=part_ni, default_ni=full_ni)
+            if len(runs) > max_runs:
+                return None
+            core_runs.append((cx, cy, pos, end - pos, runs, nis))
+            pos = end
+            break
+        target_w = (w_tot - w_done) / rem_cores
+        max_end = O - (rem_cores - 1)
+        cur_w = 0
+        end = pos
+        runs = []
+        nis = []
+        while end < max_end:
+            while p_idx < n_p and p_ends[p_idx] <= end:
+                p_idx += 1
+            ow = p_w[p_idx]
+            if cur_w > 0 and cur_w + ow * 0.5 > target_w:
+                break
+            pe = p_ends[p_idx]
+            avail = (max_end if max_end < pe else pe) - end
+            rem_w = target_w - cur_w
+            if cur_w == 0 and rem_w < 0.5 * ow:
+                k = 1
+            else:
+                k = int((rem_w / ow) + 0.5)
+                if k < 1:
+                    k = 1
+                while k < avail and cur_w + k * ow + ow * 0.5 <= target_w:
+                    k += 1
+                while k > 1 and cur_w + (k - 1) * ow + ow * 0.5 > target_w:
+                    k -= 1
+            if k > avail:
+                k = avail
+            runs.append(k)
+            nis.append(int(part_ni[p_idx]))
+            cur_w += k * ow
+            end += k
+            if len(runs) > max_runs:
+                return None
+            if end < max_end and end < pe:
+                break
+        if end == pos:
+            while p_idx < n_p and p_ends[p_idx] <= pos:
+                p_idx += 1
+            cur_w = p_w[p_idx]
+            end = pos + 1
+            runs.append(1)
+            nis.append(int(part_ni[p_idx]))
+        w_done += cur_w
         if len(runs) > max_runs:
             return None
-        core_runs.append((cx, cy, pos, per, runs, nis))
+        core_runs.append((cx, cy, pos, end - pos, runs, nis))
         pos = end
     return core_runs
 
 
 _PROJ_ROT_PLAN_CACHE: dict[tuple, tuple] = {}
+_CORE_SPLIT_CACHE: dict[tuple, list[tuple[int, int, int, int]]] = {}
 
 
 def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=False, shells=None,
@@ -326,11 +371,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
 
     ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
     grid_sig = 0 if full_grid else O
-    tsig = lambda t: (  # noqa: E731
-        getattr(t.layout, "value", str(t.layout)),
-        int(t.shape[-1]),
-        getattr(t.dtype, "value", str(t.dtype)),
-    ) if hasattr(t, "layout") else (None, 0, None)
+    tsig = lambda t: (t.layout, int(t.shape[-1]), t.dtype) if hasattr(t, "layout") else (None, 0, None)  # noqa: E731
     plan_key = (
         int(g.x), int(g.y), grid_sig, T, NG, fold, OB, ca_pre, NA, SP, id(dev), PROJ_OB_PIPE, AHEAD,
         tsig(table), tsig(pix), tsig(rot), tsig(img), tsig(out), tsig(lane_map),
@@ -385,22 +426,31 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     grid, cbs, rct, wct, cct, r_src, w_src, c_src, cfg, sems = plan
     rt = ttnn.RuntimeArgs()
     if core_runs:
+        zpad = tuple([0] * (MAX_RUNS - k) for k in range(MAX_RUNS + 1))
+        npad = tuple([full_ni] * (MAX_RUNS - k) for k in range(MAX_RUNS + 1))
         for cx, cy, first, per, runs, nis in core_runs:
-            rt[cx][cy] = ([first, per, T, S, NG, GS, TL, len(runs)]
-                          + runs + [0] * (MAX_RUNS - len(runs))
-                          + nis + [full_ni] * (MAX_RUNS - len(nis)))
+            nr = len(runs)
+            rt[cx][cy] = [first, per, T, S, NG, GS, TL, nr] + runs + zpad[nr] + nis + npad[nr]
     else:
-        first = 0
-        for group, per in ((cg1, w1), (cg2, w2)):
-            for cr in group.ranges():
-                for cx in range(cr.start.x, cr.end.x + 1):
-                    for cy in range(cr.start.y, cr.end.y + 1):
-                        rt[cx][cy] = ([first, per, T, S, NG, GS, TL, 1, per]
-                                      + [0] * (MAX_RUNS - 1)
-                                      + [full_ni] * MAX_RUNS)
-                        first += per
-        assert first == O
-    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+        cs_key = (int(g.x), int(g.y), O)
+        cs_list = _CORE_SPLIT_CACHE.get(cs_key)
+        if cs_list is None:
+            cs_list = []
+            first = 0
+            for group, per in ((cg1, w1), (cg2, w2)):
+                for cr in group.ranges():
+                    for cx in range(cr.start.x, cr.end.x + 1):
+                        for cy in range(cr.start.y, cr.end.y + 1):
+                            cs_list.append((cx, cy, first, per))
+                            first += per
+            assert first == O
+            if len(_CORE_SPLIT_CACHE) >= 256:
+                _CORE_SPLIT_CACHE.clear()
+            _CORE_SPLIT_CACHE[cs_key] = cs_list
+        tail = [0] * (MAX_RUNS - 1) + [full_ni] * MAX_RUNS
+        for cx, cy, first, per in cs_list:
+            rt[cx][cy] = [first, per, T, S, NG, GS, TL, 1, per] + tail
+    path = _DP_FPATH if _DP_FPATH is not None else ttnn.KernelDescriptor.SourceType.FILE_PATH
     lim = struct.unpack("<I", struct.pack("<f", float(geom["maxR2"] + 1)))[0]
     reader = ttnn.KernelDescriptor(kernel_source=r_src, source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rt,

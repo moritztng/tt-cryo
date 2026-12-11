@@ -208,3 +208,80 @@ def test_rank_entry_points(monkeypatch):
         for s in srvs:
             s.p.stdin.close()
             assert s.p.wait(timeout=10) == 0
+
+
+def test_chip_read_cubes_allocates_on_device_and_batch_reuses_buffers():
+    """Chip.read_cubes uses allocate_tensor_on_device (no 4.6 GB host zero+H2D) and batch reuses staging buffers."""
+    class _FakeTTNN:
+        int32 = "int32"
+        ROW_MAJOR_LAYOUT = "RM"
+        DRAM_MEMORY_CONFIG = "DRAM"
+
+        def __init__(self):
+            self.allocs = []
+            self.deallocs = []
+            self.puts = 0
+
+        class Shape(tuple):
+            def __new__(cls, dims):
+                return super().__new__(cls, dims)
+
+        def allocate_tensor_on_device(self, shape, dtype, layout, dev, mem_cfg):
+            arr = np.zeros(tuple(shape), dtype=np.int32)
+            self.allocs.append((tuple(shape), dtype, layout))
+            return arr
+
+        def to_torch(self, t):
+            class _T:
+                def __init__(self, a):
+                    self._a = a
+
+                def numpy(self):
+                    return self._a
+
+            return _T(t)
+
+        def deallocate(self, t):
+            self.deallocs.append(t)
+
+    fake = _FakeTTNN()
+    chip = object.__new__(splat.Chip)
+    chip.ttnn = fake
+    chip.dev = object()
+    chip.org = np.zeros((4, 3), dtype=np.int64)
+    chip.S = 5
+    chip.r = 4
+    chip.pf = 2
+    chip.O = 32
+    chip.I = 64
+    chip.head = None
+    chip.norm = None
+    chip._hdr = np.zeros((2 * chip.O, splat.HW), np.uint32)
+    chip._nrm = np.zeros((1, chip.O * 3), np.uint32)
+    chip._prev_h = 0
+    chip._prev_m = 0
+    chip._img = None
+    chip._prev_n = 0
+    ran = []
+    chip._run = lambda mode, nh, second: ran.append((mode, nh, second.shape))
+    chip._put = lambda a: (setattr(fake, "puts", fake.puts + 1) or a.copy())
+
+    res = chip.read_cubes()
+    assert res.shape == (4, chip.S**3 * 3)
+    assert res.dtype == np.float64
+    assert fake.puts == 0
+    assert fake.allocs == [((4, chip.S**3 * 6), "int32", "RM")]
+    assert len(fake.deallocs) == 1
+    assert ran == [(3, 0, (4, chip.S**3 * 6))]
+
+    rng = np.random.default_rng(7)
+    b1 = _batch(rng, chip.r, 1, 4)
+    chip.batch(*b1)
+    img_buf = chip._img
+    assert img_buf is not None and img_buf.shape == (chip.I * (2 * chip.r + 1), (chip.r + 1) * 2)
+    b2 = _batch(rng, chip.r, 1, 2)
+    n2 = len(b2[5])
+    chip.batch(*b2)
+    assert chip._img is img_buf
+    assert not chip._img[n2 * (2 * chip.r + 1):].any()
+
