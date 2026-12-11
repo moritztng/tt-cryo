@@ -23,6 +23,7 @@ import torch
 import ttnn
 
 from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, direct_pages_par_fast, pack_rot_fast, project_2d_multi_host,
+                       unpack_fused_d2_fast,
                        dense_window_cut_fast, nx_f64_fast, shift_operands_kchip_fast, shift_operands_reim_fast, slot_to_dst_flat, slot_to_dst_rm,
                        own_window_cut_fast, unpack_fold_fast, unpack_shells_fast, window_cut_fast, window_cut_idx_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
@@ -2242,20 +2243,29 @@ class Resident:
                     u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
                     v, sh = u64.sum(-1) * 2.0 ** -40, u64[:, :, :shells[2]] * 2.0 ** -40
             elif uff_p or ufast_p:
-                if uff_p:
-                    v = np.ascontiguousarray(arr)[:, :NG_p * T_p]
-                else:
-                    v = np.ascontiguousarray(arr).reshape(-1)[:n_oi_p * NG_p * T_p].reshape(n_oi_p, NG_p * T_p)
-                if direct_d2:
-                    off_p = 0
-                    for i, doff in zip(ids_p, d2_off[ids_p]):
-                        on_i, nt_i = int(on[i]), int(nt[i])
-                        k = min(nt_i - s0_p, NG_p * T_p)
-                        if k > 0:
-                            out_d2[doff:doff + nt_i * on_i].reshape(nt_i, on_i)[s0_p:s0_p + k] = v[off_p:off_p + on_i, :k].T
-                        off_p += on_i
+                if uff_p and direct_d2 and unpack_fused_d2_fast(
+                        arr, on[ids_p], nt[ids_p], d2_off[ids_p], s0_p, NG_p * T_p, out_d2):
                     d2_filled = True
                     v = None
+                else:
+                    if uff_p:
+                        v = np.ascontiguousarray(arr)[:, :NG_p * T_p]
+                    else:
+                        v = np.ascontiguousarray(arr).reshape(-1)[:n_oi_p * NG_p * T_p].reshape(n_oi_p, NG_p * T_p)
+                    if direct_d2:
+                        if unpack_fused_d2_fast(v, on[ids_p], nt[ids_p], d2_off[ids_p], s0_p, NG_p * T_p, out_d2):
+                            d2_filled = True
+                            v = None
+                        else:
+                            off_p = 0
+                            for i, doff in zip(ids_p, d2_off[ids_p]):
+                                on_i, nt_i = int(on[i]), int(nt[i])
+                                k = min(nt_i - s0_p, NG_p * T_p)
+                                if k > 0:
+                                    out_d2[doff:doff + nt_i * on_i].reshape(nt_i, on_i)[s0_p:s0_p + k] = v[off_p:off_p + on_i, :k].T
+                                off_p += on_i
+                            d2_filled = True
+                            v = None
             elif OWN_FOLD:
                 u = np.ascontiguousarray(arr)
                 u32 = (u.view(np.uint32) if u.itemsize == 4 else u.astype(np.uint32)).reshape(n_oi_p, NG_p, 64)

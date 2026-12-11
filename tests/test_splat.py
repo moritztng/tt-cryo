@@ -285,3 +285,25 @@ def test_chip_read_cubes_allocates_on_device_and_batch_reuses_buffers():
     assert chip._img is img_buf
     assert not chip._img[n2 * (2 * chip.r + 1):].any()
 
+
+def test_splat_serve_compact_f32():
+    rng = np.random.default_rng(19)
+    C = 8
+    S = C + 1
+    org = splat.cubes(10, 2, C)
+    cubes_f64 = rng.normal(size=(len(org), S**3 * 3)).astype(np.float64)
+
+    class _FakeVol:
+        def __init__(self):
+            self.C, self.S, self.org = C, S, org
+        def read_cubes(self):
+            return cubes_f64
+
+    mem_f32 = bytearray(16 + 4 * cubes_f64.size)
+    splat.serve(_FakeVol(), {"op": "splat_read", "dims": [41, 41, 21, -20, -20], "compact": 1, "f32": 1}, mem_f32, None)
+    hdr = np.ndarray((2,), np.int64, mem_f32)
+    assert tuple(hdr) == (C, len(org))
+    got = np.ndarray(cubes_f64.shape, np.float32, mem_f32, 16)
+    assert np.array_equal(got.view(np.uint32), cubes_f64.astype(np.float32).view(np.uint32))
+
+

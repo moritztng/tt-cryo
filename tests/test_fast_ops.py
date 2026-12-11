@@ -252,7 +252,6 @@ def test_window_cut_fast_bit_exact():
                         [np.array([1.0], dtype=np.float32)], plt, pn, N, window)
 
 
-
 def test_own_window_cut_fast_parity():
     from tt_cryo.refine.fast_ops import own_window_cut_fast
     from tt_cryo.refine.relion import _window
@@ -317,3 +316,53 @@ def test_gather_img3_fast_matches_numpy():
     np.testing.assert_array_equal(out_xr.reshape(N, dst_P), xr[:, keep])
     np.testing.assert_array_equal(out_xi.reshape(N, dst_P), xi[:, keep])
     np.testing.assert_allclose(out_w.reshape(N, dst_P), w[:, keep] * np.float32(0.5), rtol=0.0, atol=0.0)
+
+
+def test_unpack_fused_d2_fast_bit_exact():
+    from tt_cryo.refine.fast_ops import unpack_fused_d2_fast
+    rng = np.random.default_rng(123)
+    on = np.array([17, 0, 35, 9, 41], dtype=np.int64)
+    nt = np.array([25, 10, 8, 25, 19], dtype=np.int64)
+    d2_off = np.concatenate([[0], np.cumsum(on * nt)])[:-1]
+    total = int((on * nt).sum())
+
+    for s0, max_k, pad_cols in [(0, 16, 32), (16, 16, 20), (0, 25, 25)]:
+        n_oi = int(on.sum())
+        arr = rng.normal(size=(n_oi, pad_cols)).astype(np.float32)
+        out_c = np.full(total, -7.0, dtype=np.float32)
+        out_ref = out_c.copy()
+
+        assert unpack_fused_d2_fast(arr, on, nt, d2_off, s0, max_k, out_c)
+        off_p = 0
+        for on_i, nt_i, doff in zip(on, nt, d2_off):
+            k = min(int(nt_i) - s0, max_k)
+            if k > 0 and on_i > 0:
+                out_ref[doff:doff + nt_i * on_i].reshape(nt_i, on_i)[s0:s0 + k] = arr[off_p:off_p + on_i, :k].T
+            off_p += int(on_i)
+        assert np.array_equal(out_c.view(np.uint32), out_ref.view(np.uint32))
+
+
+def test_splat_add_cubes_fast_omp_and_f32():
+    from tt_cryo.refine import splat
+    from tt_cryo.refine.fast_ops import splat_add_cubes_fast
+    rng = np.random.default_rng(77)
+    r, pf, C = 48, 2, 12
+    S = C + 1
+    org = splat.cubes(r, pf, C)
+    assert len(org) >= 256  # exercises 2-pass z-band OpenMP path
+    shape = (2 * pf * r + 1, 2 * pf * r + 1, pf * r + 1)
+    init = (-pf * r, -pf * r)
+    sums_f64 = rng.normal(size=(len(org), S**3 * 3)).astype(np.float64)
+    sums_f32 = sums_f64.astype(np.float32)
+
+    ref_f64 = splat.volume(sums_f64, org, shape, init, C=C)
+    out_f64 = np.zeros((*shape, 3), dtype=np.float64)
+    splat_add_cubes_fast(out_f64, sums_f64, org, shape, init, S)
+    assert np.allclose(out_f64, ref_f64, rtol=0.0, atol=1e-13)
+
+    out_f32_from_f64 = np.zeros((*shape, 3), dtype=np.float32)
+    out_f32_from_f32 = np.zeros((*shape, 3), dtype=np.float32)
+    splat_add_cubes_fast(out_f32_from_f64, sums_f64, org, shape, init, S)
+    splat_add_cubes_fast(out_f32_from_f32, sums_f32, org, shape, init, S)
+    assert np.array_equal(out_f32_from_f32.view(np.uint32), out_f32_from_f64.view(np.uint32))
+    assert np.allclose(out_f32_from_f32, ref_f64.astype(np.float32), rtol=1e-5, atol=1e-5)

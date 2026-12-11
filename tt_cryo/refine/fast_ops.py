@@ -1602,6 +1602,284 @@ void pack_rot_c(const float * __restrict__ eul, const int64_t * __restrict__ on_
     }
 }
 
+void unpack_fused_d2_c(const float * __restrict__ src, int src_stride,
+                       const int64_t * __restrict__ on_sel,
+                       const int64_t * __restrict__ nt_sel,
+                       const int64_t * __restrict__ d2_off_sel,
+                       int n_ids, int s0, int max_k,
+                       float * __restrict__ out_d2) {
+    int64_t off_p = 0;
+    for (int p = 0; p < n_ids; p++) {
+        const int64_t on_i = on_sel[p];
+        const int64_t nt_i = nt_sel[p];
+        int64_t k = nt_i - (int64_t)s0;
+        if (k > max_k) k = max_k;
+        if (k > 0 && on_i > 0) {
+            const float *sp = src + off_p * (int64_t)src_stride;
+            float *dp = out_d2 + d2_off_sel[p] + (int64_t)s0 * on_i;
+            const int B = 16;
+            for (int64_t o0 = 0; o0 < on_i; o0 += B) {
+                const int64_t oe = (o0 + B < on_i) ? (o0 + B) : on_i;
+                for (int64_t t0 = 0; t0 < k; t0 += B) {
+                    const int64_t te = (t0 + B < k) ? (t0 + B) : k;
+                    for (int64_t t = t0; t < te; t++) {
+                        float *drow = dp + t * on_i;
+                        for (int64_t o = o0; o < oe; o++) {
+                            drow[o] = sp[o * (int64_t)src_stride + t];
+                        }
+                    }
+                }
+            }
+        }
+        off_p += on_i;
+    }
+}
+
+static inline int _splat_add_threads(int n_cubes) {
+    if (n_cubes < 256) return 1;
+    const char *env = getenv("TT_RELION_SPLAT_ADD_THREADS");
+    int t = (env && *env) ? atoi(env) : 4;
+    if (t < 1) t = 1;
+    if (t > 16) t = 16;
+    return t;
+}
+
+static int _splat_build_zbands(const int32_t *org, int n_cubes, int S,
+                               int **band_off_out, int **band_idx_out) {
+    const int C = S - 1;
+    if (C <= 0 || n_cubes <= 0) return 0;
+    int min_oz = org[2], max_oz = org[2];
+    for (int i = 1; i < n_cubes; i++) {
+        int oz = org[3 * i + 2];
+        if (oz < min_oz) min_oz = oz;
+        if (oz > max_oz) max_oz = oz;
+    }
+    int n_bands = (max_oz - min_oz) / C + 1;
+    if (n_bands < 2) return 0;
+    int *counts = (int *)calloc((size_t)(n_bands + 1), sizeof(int));
+    int *idx = (int *)malloc((size_t)n_cubes * sizeof(int));
+    if (!counts || !idx) {
+        free(counts);
+        free(idx);
+        return 0;
+    }
+    for (int i = 0; i < n_cubes; i++) {
+        int b = (org[3 * i + 2] - min_oz) / C;
+        counts[b + 1]++;
+    }
+    for (int b = 0; b < n_bands; b++) counts[b + 1] += counts[b];
+    int *cursor = (int *)malloc((size_t)n_bands * sizeof(int));
+    if (!cursor) {
+        free(counts);
+        free(idx);
+        return 0;
+    }
+    memcpy(cursor, counts, (size_t)n_bands * sizeof(int));
+    for (int i = 0; i < n_cubes; i++) {
+        int b = (org[3 * i + 2] - min_oz) / C;
+        idx[cursor[b]++] = i;
+    }
+    free(cursor);
+    *band_off_out = counts;
+    *band_idx_out = idx;
+    return n_bands;
+}
+
+static inline void _splat_add_one_f64_f64(double * __restrict__ out, const double * __restrict__ sums,
+                                          const int32_t * __restrict__ org, int i,
+                                          int Z, int Y, int X, int init_z, int init_y, int S,
+                                          size_t stride_y, size_t stride_z,
+                                          size_t cube_elems, size_t plane_elems, size_t row_elems) {
+    const int ox = org[3 * i + 0];
+    const int oy = org[3 * i + 1];
+    const int oz = org[3 * i + 2];
+    const int z0 = oz - init_z;
+    const int y0 = oy - init_y;
+    const int az = z0 < 0 ? -z0 : 0;
+    const int ay = y0 < 0 ? -y0 : 0;
+    const int bz = S < (Z - z0) ? S : (Z - z0);
+    const int by = S < (Y - y0) ? S : (Y - y0);
+    const int bx = S < (X - ox) ? S : (X - ox);
+    if (az >= bz || ay >= by || bx <= 0) return;
+    const double *c = sums + (size_t)i * cube_elems;
+    const int n = bx * 3;
+    for (int dz = az; dz < bz; dz++) {
+        double *oz_ptr = out + (size_t)(z0 + dz) * stride_z;
+        const double *cz_ptr = c + (size_t)dz * plane_elems;
+        for (int dy = ay; dy < by; dy++) {
+            double * __restrict__ oy_ptr = oz_ptr + (size_t)(y0 + dy) * stride_y + (size_t)ox * 3;
+            const double * __restrict__ cy_ptr = cz_ptr + (size_t)dy * row_elems;
+            for (int k = 0; k < n; k++) oy_ptr[k] += cy_ptr[k];
+        }
+    }
+}
+
+void splat_add_cubes_c(double *out, const double *sums, const int32_t *org,
+                       int n_cubes, int Z, int Y, int X,
+                       int init_z, int init_y, int S) {
+    const size_t stride_y = (size_t)X * 3;
+    const size_t stride_z = (size_t)Y * stride_y;
+    const size_t cube_elems = (size_t)S * (size_t)S * (size_t)S * 3;
+    const size_t plane_elems = (size_t)S * (size_t)S * 3;
+    const size_t row_elems = (size_t)S * 3;
+    const int n_thr = _splat_add_threads(n_cubes);
+    int *band_off = NULL, *band_idx = NULL;
+    const int n_bands = (n_thr > 1) ? _splat_build_zbands(org, n_cubes, S, &band_off, &band_idx) : 0;
+    if (n_bands >= 2) {
+        for (int parity = 0; parity < 2; parity++) {
+            const int n_p = (n_bands - parity + 1) / 2;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(n_thr)
+#endif
+            for (int bi = 0; bi < n_p; bi++) {
+                const int b = parity + 2 * bi;
+                const int a = band_off[b], e = band_off[b + 1];
+                for (int p = a; p < e; p++) {
+                    _splat_add_one_f64_f64(out, sums, org, band_idx[p], Z, Y, X, init_z, init_y, S,
+                                           stride_y, stride_z, cube_elems, plane_elems, row_elems);
+                }
+            }
+        }
+        free(band_off);
+        free(band_idx);
+        return;
+    }
+    for (int i = 0; i < n_cubes; i++) {
+        _splat_add_one_f64_f64(out, sums, org, i, Z, Y, X, init_z, init_y, S,
+                               stride_y, stride_z, cube_elems, plane_elems, row_elems);
+    }
+}
+
+static inline void _splat_add_one_f32_f64(float * __restrict__ out, const double * __restrict__ sums,
+                                          const int32_t * __restrict__ org, int i,
+                                          int Z, int Y, int X, int init_z, int init_y, int S,
+                                          size_t stride_y, size_t stride_z,
+                                          size_t cube_elems, size_t plane_elems, size_t row_elems) {
+    const int ox = org[3 * i + 0];
+    const int oy = org[3 * i + 1];
+    const int oz = org[3 * i + 2];
+    const int z0 = oz - init_z;
+    const int y0 = oy - init_y;
+    const int az = z0 < 0 ? -z0 : 0;
+    const int ay = y0 < 0 ? -y0 : 0;
+    const int bz = S < (Z - z0) ? S : (Z - z0);
+    const int by = S < (Y - y0) ? S : (Y - y0);
+    const int bx = S < (X - ox) ? S : (X - ox);
+    if (az >= bz || ay >= by || bx <= 0) return;
+    const double *c = sums + (size_t)i * cube_elems;
+    const int n = bx * 3;
+    for (int dz = az; dz < bz; dz++) {
+        float *oz_ptr = out + (size_t)(z0 + dz) * stride_z;
+        const double *cz_ptr = c + (size_t)dz * plane_elems;
+        for (int dy = ay; dy < by; dy++) {
+            float * __restrict__ oy_ptr = oz_ptr + (size_t)(y0 + dy) * stride_y + (size_t)ox * 3;
+            const double * __restrict__ cy_ptr = cz_ptr + (size_t)dy * row_elems;
+            for (int k = 0; k < n; k++) oy_ptr[k] += (float)cy_ptr[k];
+        }
+    }
+}
+
+void splat_add_cubes_f32_c(float *out, const double *sums, const int32_t *org,
+                           int n_cubes, int Z, int Y, int X,
+                           int init_z, int init_y, int S) {
+    const size_t stride_y = (size_t)X * 3;
+    const size_t stride_z = (size_t)Y * stride_y;
+    const size_t cube_elems = (size_t)S * (size_t)S * (size_t)S * 3;
+    const size_t plane_elems = (size_t)S * (size_t)S * 3;
+    const size_t row_elems = (size_t)S * 3;
+    const int n_thr = _splat_add_threads(n_cubes);
+    int *band_off = NULL, *band_idx = NULL;
+    const int n_bands = (n_thr > 1) ? _splat_build_zbands(org, n_cubes, S, &band_off, &band_idx) : 0;
+    if (n_bands >= 2) {
+        for (int parity = 0; parity < 2; parity++) {
+            const int n_p = (n_bands - parity + 1) / 2;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(n_thr)
+#endif
+            for (int bi = 0; bi < n_p; bi++) {
+                const int b = parity + 2 * bi;
+                const int a = band_off[b], e = band_off[b + 1];
+                for (int p = a; p < e; p++) {
+                    _splat_add_one_f32_f64(out, sums, org, band_idx[p], Z, Y, X, init_z, init_y, S,
+                                           stride_y, stride_z, cube_elems, plane_elems, row_elems);
+                }
+            }
+        }
+        free(band_off);
+        free(band_idx);
+        return;
+    }
+    for (int i = 0; i < n_cubes; i++) {
+        _splat_add_one_f32_f64(out, sums, org, i, Z, Y, X, init_z, init_y, S,
+                               stride_y, stride_z, cube_elems, plane_elems, row_elems);
+    }
+}
+
+static inline void _splat_add_one_f32_f32(float * __restrict__ out, const float * __restrict__ sums,
+                                          const int32_t * __restrict__ org, int i,
+                                          int Z, int Y, int X, int init_z, int init_y, int S,
+                                          size_t stride_y, size_t stride_z,
+                                          size_t cube_elems, size_t plane_elems, size_t row_elems) {
+    const int ox = org[3 * i + 0];
+    const int oy = org[3 * i + 1];
+    const int oz = org[3 * i + 2];
+    const int z0 = oz - init_z;
+    const int y0 = oy - init_y;
+    const int az = z0 < 0 ? -z0 : 0;
+    const int ay = y0 < 0 ? -y0 : 0;
+    const int bz = S < (Z - z0) ? S : (Z - z0);
+    const int by = S < (Y - y0) ? S : (Y - y0);
+    const int bx = S < (X - ox) ? S : (X - ox);
+    if (az >= bz || ay >= by || bx <= 0) return;
+    const float *c = sums + (size_t)i * cube_elems;
+    const int n = bx * 3;
+    for (int dz = az; dz < bz; dz++) {
+        float *oz_ptr = out + (size_t)(z0 + dz) * stride_z;
+        const float *cz_ptr = c + (size_t)dz * plane_elems;
+        for (int dy = ay; dy < by; dy++) {
+            float * __restrict__ oy_ptr = oz_ptr + (size_t)(y0 + dy) * stride_y + (size_t)ox * 3;
+            const float * __restrict__ cy_ptr = cz_ptr + (size_t)dy * row_elems;
+            for (int k = 0; k < n; k++) oy_ptr[k] += cy_ptr[k];
+        }
+    }
+}
+
+void splat_add_cubes_f32_f32_c(float *out, const float *sums, const int32_t *org,
+                               int n_cubes, int Z, int Y, int X,
+                               int init_z, int init_y, int S) {
+    const size_t stride_y = (size_t)X * 3;
+    const size_t stride_z = (size_t)Y * stride_y;
+    const size_t cube_elems = (size_t)S * (size_t)S * (size_t)S * 3;
+    const size_t plane_elems = (size_t)S * (size_t)S * 3;
+    const size_t row_elems = (size_t)S * 3;
+    const int n_thr = _splat_add_threads(n_cubes);
+    int *band_off = NULL, *band_idx = NULL;
+    const int n_bands = (n_thr > 1) ? _splat_build_zbands(org, n_cubes, S, &band_off, &band_idx) : 0;
+    if (n_bands >= 2) {
+        for (int parity = 0; parity < 2; parity++) {
+            const int n_p = (n_bands - parity + 1) / 2;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(n_thr)
+#endif
+            for (int bi = 0; bi < n_p; bi++) {
+                const int b = parity + 2 * bi;
+                const int a = band_off[b], e = band_off[b + 1];
+                for (int p = a; p < e; p++) {
+                    _splat_add_one_f32_f32(out, sums, org, band_idx[p], Z, Y, X, init_z, init_y, S,
+                                           stride_y, stride_z, cube_elems, plane_elems, row_elems);
+                }
+            }
+        }
+        free(band_off);
+        free(band_idx);
+        return;
+    }
+    for (int i = 0; i < n_cubes; i++) {
+        _splat_add_one_f32_f32(out, sums, org, i, Z, Y, X, init_z, init_y, S,
+                               stride_y, stride_z, cube_elems, plane_elems, row_elems);
+    }
+}
+
 """
 
 _LIB = None
@@ -1783,6 +2061,24 @@ def _load_lib():
             ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.pack_rot_c.restype = None
+        lib.unpack_fused_d2_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.unpack_fused_d2_c.restype = None
+        _splat_add_args = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.splat_add_cubes_c.argtypes = _splat_add_args
+        lib.splat_add_cubes_c.restype = None
+        lib.splat_add_cubes_f32_c.argtypes = _splat_add_args
+        lib.splat_add_cubes_f32_c.restype = None
+        lib.splat_add_cubes_f32_f32_c.argtypes = _splat_add_args
+        lib.splat_add_cubes_f32_f32_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -2330,3 +2626,62 @@ def direct_pages_par_fast(ids, r0, tx, ty, s0: int, n: int, W: int, xm: float, y
         par_f_out.ctypes.data,
     )
     return True
+
+
+def unpack_fused_d2_fast(arr, on_sel, nt_sel, d2_off_sel, s0: int, max_k: int, out_d2) -> bool:
+    """Transpose [n_oi, >=max_k] float32 fused-fold d2 directly into flat out_d2 without copies."""
+    lib = _load_lib()
+    if lib is None or out_d2 is None or out_d2.dtype != np.float32 or not out_d2.flags["C_CONTIGUOUS"]:
+        return False
+    if arr.dtype != np.float32 or arr.ndim != 2 or arr.strides[1] != 4 or arr.strides[0] % 4 != 0:
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        if arr.ndim != 2:
+            return False
+    if arr.shape[1] < max_k:
+        return False
+    on_c = np.ascontiguousarray(on_sel, dtype=np.int64)
+    nt_c = np.ascontiguousarray(nt_sel, dtype=np.int64)
+    doff_c = np.ascontiguousarray(d2_off_sel, dtype=np.int64)
+    lib.unpack_fused_d2_c(
+        arr.ctypes.data, int(arr.strides[0] // 4),
+        on_c.ctypes.data, nt_c.ctypes.data, doff_c.ctypes.data,
+        int(on_c.shape[0]), int(s0), int(max_k),
+        out_d2.ctypes.data,
+    )
+    return True
+
+
+def splat_add_cubes_fast(out, sums, org, shape, init, S: int):
+    """Accumulate compact splat cubes (float32 or float64) [n_cubes, S^3*3] into out [Z, Y, X, 3]."""
+    Z, Y, X = int(shape[0]), int(shape[1]), int(shape[2])
+    iz, iy = int(init[0]), int(init[1])
+    org_c = np.ascontiguousarray(org, dtype=np.int32)
+    sums_dt = np.float32 if sums.dtype == np.float32 else np.float64
+    sums_c = sums if (sums.dtype == sums_dt and sums.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(sums, dtype=sums_dt)
+    lib = _load_lib()
+    if lib is not None and out.flags["C_CONTIGUOUS"]:
+        if out.dtype == np.float64 and sums_c.dtype == np.float64:
+            lib.splat_add_cubes_c(
+                out.ctypes.data, sums_c.ctypes.data, org_c.ctypes.data,
+                int(org_c.shape[0]), Z, Y, X, iz, iy, int(S),
+            )
+            return out
+        if out.dtype == np.float32 and sums_c.dtype == np.float32:
+            lib.splat_add_cubes_f32_f32_c(
+                out.ctypes.data, sums_c.ctypes.data, org_c.ctypes.data,
+                int(org_c.shape[0]), Z, Y, X, iz, iy, int(S),
+            )
+            return out
+        if out.dtype == np.float32 and sums_c.dtype == np.float64:
+            lib.splat_add_cubes_f32_c(
+                out.ctypes.data, sums_c.ctypes.data, org_c.ctypes.data,
+                int(org_c.shape[0]), Z, Y, X, iz, iy, int(S),
+            )
+            return out
+    for (x, y, z), c in zip(org_c, sums_c.reshape(-1, S, S, S, 3)):
+        z0, y0 = int(z) - iz, int(y) - iy
+        a0, a1 = max(0, -z0), max(0, -y0)
+        b0, b1, b2 = min(S, Z - z0), min(S, Y - y0), min(S, X - int(x))
+        if a0 < b0 and a1 < b1 and b2 > 0:
+            out[z0 + a0:z0 + b0, y0 + a1:y0 + b1, int(x):int(x) + b2] += c[a0:b0, a1:b1, :b2]
+    return out

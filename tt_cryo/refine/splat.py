@@ -145,8 +145,13 @@ def serve(vol, req, mem, make):
             hdr[:] = (0, 0)
         else:
             hdr[:] = (vol.C, len(vol.org))
-            out = np.ndarray((len(vol.org), vol.S**3 * 3), np.float64, mem, 16)
-            out[:] = vol.read_cubes()
+            cubes_f64 = vol.read_cubes()
+            if req.get("f32"):
+                out = np.ndarray((len(vol.org), vol.S**3 * 3), np.float32, mem, 16)
+                np.copyto(out, cubes_f64, casting="unsafe")
+            else:
+                out = np.ndarray((len(vol.org), vol.S**3 * 3), np.float64, mem, 16)
+                out[:] = cubes_f64
     else:
         Z, Y, X, iz, iy = req["dims"]
         out = np.ndarray((Z, Y, X, 3), np.float64, mem)
