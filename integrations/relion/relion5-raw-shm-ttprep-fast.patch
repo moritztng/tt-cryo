@@ -1,0 +1,141 @@
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -303,9 +303,17 @@
+             1.0f, nullptr, nullptr, nullptr, dummy_xi2);
+     }
+ #endif
++    const float *tt_raw_img = NULL;
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++    if (tt_case && !tt_img && !tt_cache_hit && TTPrep::raw_shm_enabled()
++        && baseMLO->image_full_size[optics_group] % 2 == 0)
++    {
++        tt_raw_img = TTPrep::raw_shm_get(part_id, baseMLO->image_full_size[optics_group]);
++    }
++#endif
+     CTIC(accMLO->timer,"readData");
+     // Get the image and recimg data
+-    if (!tt_cache_hit && baseMLO->do_parallel_disc_io)
++    if (!tt_cache_hit && !tt_raw_img && baseMLO->do_parallel_disc_io)
+     {
+ 
+         // If all followers had preread images into RAM: get those now
+@@ -359,7 +367,7 @@
+             rec_img().setXmippOrigin();
+         }
+     }
+-    else if (!tt_cache_hit)
++    else if (!tt_cache_hit && !tt_raw_img)
+     {
+         // Unpack the image from the imagedata
+         if (accMLO->dataIs3D || op.is_tomo) REPORT_ERROR("BUG: STA should always use parallel disc IO");
+@@ -389,6 +397,14 @@
+ 
+     }
+     CTOC(accMLO->timer,"readData");
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++    if (tt_case && !tt_img && !tt_cache_hit && !tt_raw_img && TTPrep::raw_shm_enabled()
++        && ZSIZE(img()) == 1 && XSIZE(img()) == YSIZE(img())
++        && XSIZE(img()) == baseMLO->image_full_size[optics_group])
++    {
++        TTPrep::raw_shm_put(part_id, XSIZE(img()), img().data);
++    }
++#endif
+ 
+     MultidimArray<RFLOAT> wholestack;
+     if (op.is_tomo) wholestack=img();
+@@ -414,10 +430,12 @@
+ 		size_t current_size_y = baseMLO->image_current_size[optics_group];
+ 		size_t current_size_z = (accMLO->dataIs3D) ? baseMLO->image_current_size[optics_group] : 1;
+ #ifdef _TT_ENABLED
+-		if (!tt_img && !tt_cache_hit)   // the fast path has its own plans
++		if (!tt_img && !tt_cache_hit && !tt_raw_img)   // the fast path has its own plans
+ #endif
+ 		accMLO->transformer1.setSize(img().xdim,img().ydim,img().zdim);
++#if !defined _TT_ENABLED || defined ACC_DOUBLE_PRECISION
+ 		Fimg.initZeros(current_size_z, current_size_y, current_size_x);
++#endif
+ 
+ 		// ------------------------------------------------------------------------------------------
+         // For multibodies: have the mask radius equal to maximum radius within body mask plus the translational offset search range
+@@ -428,15 +446,16 @@
+ #if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
+         // TT: the common case (2D, even square box, zero mask) with the per-particle setup taken out, see
+         // src/acc/tt/tt_prep.h. Same shift, mask, FFTs, window and power sums; everything else runs RELION's code below.
+-        const bool tt_prep = tt_cache_hit || tt_img || (tt_case && ZSIZE(img()) == 1 && XSIZE(img()) == YSIZE(img())
++        const bool tt_prep = tt_cache_hit || tt_raw_img || tt_img || (tt_case && ZSIZE(img()) == 1 && XSIZE(img()) == YSIZE(img())
+             && XSIZE(img()) % 2 == 0 && XSIZE(img()) == baseMLO->image_full_size[optics_group]);
+         if (tt_prep)
+         {
+             CTIC(accMLO->timer,"ttPrep");
+-            const int n = tt_cache_hit ? baseMLO->image_full_size[optics_group] : (tt_img ? XSIZE(*tt_img) : XSIZE(img()));
++            const int n = (tt_cache_hit || tt_raw_img) ? baseMLO->image_full_size[optics_group] : (tt_img ? XSIZE(*tt_img) : XSIZE(img()));
+             const int cur = baseMLO->image_current_size[optics_group];
+             const XFLOAT normcorr_val = baseMLO->do_norm_correction ? (XFLOAT)(baseMLO->mymodel.avg_norm_correction / normcorr) : 1;
+             const int dx = (int) XX(my_old_offset), dy = (int) YY(my_old_offset);
++            Fimg.resize(current_size_z, current_size_y, current_size_x);
+             MultidimArray<Complex> &Fnomask = op.Fimg_nomask.at(img_id);
+             Fnomask.resize(current_size_z, current_size_y, current_size_x);
+             bool used_cache = false;
+@@ -462,13 +481,14 @@
+                 TTPrep::Work &work = TTPrep::work(n);
+                 float *shifted = work.shifted;
+                 const float *fouriers = work.freq;
+-                if (tt_img)
+-                    TTPrep::shift(tt_img->data, n, shift_nc, dx, dy, shifted);
+-                else
+-                    TTPrep::shift(img().data, n, shift_nc, dx, dy, shifted);
+-
+                 if (do_store)
+                 {
++                    if (tt_raw_img)
++                        TTPrep::shift(tt_raw_img, n, shift_nc, dx, dy, shifted);
++                    else if (tt_img)
++                        TTPrep::shift(tt_img->data, n, shift_nc, dx, dy, shifted);
++                    else
++                        TTPrep::shift(img().data, n, shift_nc, dx, dy, shifted);
+                     static thread_local MultidimArray<Complex> Fnomask_full;
+                     static thread_local std::vector<double> power_full;
+                     const int ix = n / 2 + 1, ox = cur / 2 + 1;
+@@ -510,17 +530,30 @@
+                 }
+                 else
+                 {
++                    float bg = 0.0f;
++                    if (tt_raw_img)
++                        TTPrep::shift_center_bg(tt_raw_img, n, normcorr_val, dx, dy, tables, shifted, work.real, bg);
++                    else if (tt_img)
++                        TTPrep::shift_center_bg(tt_img->data, n, normcorr_val, dx, dy, tables, shifted, work.real, bg);
++                    else
++                        TTPrep::shift_center_bg(img().data, n, normcorr_val, dx, dy, tables, shifted, work.real, bg);
++
+                     // The unmasked transform, for the reconstruction
+-                    TTPrep::center(shifted, n, work.real);
+                     TTPrep::forward(tables, work.real, work.freq, cur/2 + 1);
+-                    TTPrep::window(fouriers, n, cur, scale, Fnomask.data);
++                    if (sizeof(RFLOAT) == sizeof(double))
++                        TTPrep::window_f64(fouriers, n, cur, scale, (double*)Fnomask.data);
++                    else
++                        TTPrep::window(fouriers, n, cur, scale, Fnomask.data);
+                     baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fnomask);
+                     baseMLO->mydata.obsModel.divideByMtf(optics_group, Fnomask);
+ 
+                     // The masked transform, for alignment and classification, and its power per shell
+-                    TTPrep::mask_center(tables, shifted, work.real);
++                    TTPrep::mask_center_with_bg(tables, shifted, bg, work.real);
+                     TTPrep::forward(tables, work.real, work.freq, n/2 + 1);
+-                    TTPrep::window(fouriers, n, cur, scale, Fimg.data);
++                    if (sizeof(RFLOAT) == sizeof(double))
++                        TTPrep::window_f64(fouriers, n, cur, scale, (double*)Fimg.data);
++                    else
++                        TTPrep::window(fouriers, n, cur, scale, Fimg.data);
+                     op.highres_Xi2_img.at(img_id) = 0.;
+                     if (cur < n)
+                     {
+@@ -533,6 +566,7 @@
+         }
+         else
+         {
++            Fimg.initZeros(current_size_z, current_size_y, current_size_x);
+ #endif
+ #ifdef _HIP_ENABLED
+         CTIC(hipMLO->timer,"makeNoiseMask");

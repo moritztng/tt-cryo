@@ -236,22 +236,222 @@ void mask_center(const Tables &t, const float *in, float *out)
 	}
 }
 
+namespace
+{
+__attribute__((target("avx512f")))
+double dot_f32_to_f64_avx512(const float *a, const float *b, int n)
+{
+	__m512d acc = _mm512_setzero_pd();
+	int i = 0;
+	for (; i + 8 <= n; i += 8)
+	{
+		__m512d va = _mm512_cvtps_pd(_mm256_loadu_ps(a + i));
+		__m512d vb = _mm512_cvtps_pd(_mm256_loadu_ps(b + i));
+		acc = _mm512_fmadd_pd(va, vb, acc);
+	}
+	double sum = _mm512_reduce_add_pd(acc);
+	for (; i < n; i++) sum += (double)a[i] * (double)b[i];
+	return sum;
+}
+
+__attribute__((target("avx2,fma")))
+double dot_f32_to_f64_avx2(const float *a, const float *b, int n)
+{
+	__m256d acc = _mm256_setzero_pd();
+	int i = 0;
+	for (; i + 4 <= n; i += 4)
+	{
+		__m256d va = _mm256_cvtps_pd(_mm_loadu_ps(a + i));
+		__m256d vb = _mm256_cvtps_pd(_mm_loadu_ps(b + i));
+		acc = _mm256_fmadd_pd(va, vb, acc);
+	}
+	double tmp[4];
+	_mm256_storeu_pd(tmp, acc);
+	double sum = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+	for (; i < n; i++) sum += (double)a[i] * (double)b[i];
+	return sum;
+}
+
+static inline double dot_f32_to_f64(const float *a, const float *b, int n)
+{
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	static const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+	if (has_avx512) return dot_f32_to_f64_avx512(a, b, n);
+	if (has_avx2) return dot_f32_to_f64_avx2(a, b, n);
+	double sum = 0.0;
+	for (int i = 0; i < n; i++) sum += (double)a[i] * (double)b[i];
+	return sum;
+}
+
+__attribute__((target("avx512f")))
+void mask_row_avx512(const float *s, const float *w, float bg, float *d, int n)
+{
+	const __m512 vbg = _mm512_set1_ps(bg);
+	int x = 0;
+	for (; x + 16 <= n; x += 16)
+	{
+		__m512 vs = _mm512_loadu_ps(s + x);
+		__m512 vw = _mm512_loadu_ps(w + x);
+		__m512 vr = _mm512_fmadd_ps(vw, _mm512_sub_ps(vbg, vs), vs);
+		_mm512_storeu_ps(d + x, vr);
+	}
+	for (; x < n; x++) d[x] = s[x] + w[x] * (bg - s[x]);
+}
+
+__attribute__((target("avx2,fma")))
+void mask_row_avx2(const float *s, const float *w, float bg, float *d, int n)
+{
+	const __m256 vbg = _mm256_set1_ps(bg);
+	int x = 0;
+	for (; x + 8 <= n; x += 8)
+	{
+		__m256 vs = _mm256_loadu_ps(s + x);
+		__m256 vw = _mm256_loadu_ps(w + x);
+		__m256 vr = _mm256_fmadd_ps(vw, _mm256_sub_ps(vbg, vs), vs);
+		_mm256_storeu_ps(d + x, vr);
+	}
+	for (; x < n; x++) d[x] = s[x] + w[x] * (bg - s[x]);
+}
+
+template <typename R>
+void shift_center_bg_impl(const R *img, int n, float norm, int dx, int dy,
+                          const Tables &t, float *shifted, float *centered, float &bg_out)
+{
+	const int h = n / 2;
+	if (dx >= n || dx <= -n || dy >= n || dy <= -n)
+	{
+		std::memset(shifted, 0, sizeof(float) * (size_t)n * n);
+		std::memset(centered, 0, sizeof(float) * (size_t)n * n);
+		bg_out = 0.0f;
+		return;
+	}
+	const int x0 = dx < 0 ? -dx : 0, x1 = dx > 0 ? n - dx : n;
+	const int y0 = dy < 0 ? -dy : 0, y1 = dy > 0 ? n - dy : n;
+	const int dst_y0 = y0 + dy, dst_y1 = y1 + dy;
+	for (int ry = 0; ry < dst_y0; ry++)
+	{
+		std::memset(shifted + (size_t)ry * n, 0, sizeof(float) * (size_t)n);
+		std::memset(centered + (size_t)((ry + h) % n) * n, 0, sizeof(float) * (size_t)n);
+	}
+	for (int ry = dst_y1; ry < n; ry++)
+	{
+		std::memset(shifted + (size_t)ry * n, 0, sizeof(float) * (size_t)n);
+		std::memset(centered + (size_t)((ry + h) % n) * n, 0, sizeof(float) * (size_t)n);
+	}
+	const float *w = t.weight.data();
+	const int len = x1 - x0;
+	double sum = 0.0;
+	for (int y = y0; y < y1; y++)
+	{
+		const int ry = y + dy;
+		const R *s = img + (size_t)y * n;
+		float *sr = shifted + (size_t)ry * n;
+		if (dx > 0)
+			std::memset(sr, 0, sizeof(float) * (size_t)dx);
+		else if (dx < 0)
+			std::memset(sr + (n + dx), 0, sizeof(float) * (size_t)(-dx));
+		float *d = sr + dx;
+		if (norm != 1.0f)
+		{
+			#pragma omp simd
+			for (int x = x0; x < x1; x++) d[x] = (float)s[x] * norm;
+		}
+		else if (sizeof(R) == sizeof(float))
+		{
+			std::memcpy(d + x0, s + x0, sizeof(float) * (size_t)len);
+		}
+		else
+		{
+			#pragma omp simd
+			for (int x = x0; x < x1; x++) d[x] = (float)s[x];
+		}
+		// sr is hot in L1d (1.44 KB for n=360): quadrant-swap to centered and accumulate bg sum now.
+		float *cr = centered + (size_t)((ry + h) % n) * n;
+		std::memcpy(cr + h, sr, sizeof(float) * (size_t)h);
+		std::memcpy(cr, sr + h, sizeof(float) * (size_t)h);
+		sum += dot_f32_to_f64(w + (size_t)ry * n, sr, n);
+	}
+	bg_out = (float)(sum / t.weight_sum);
+}
+}
+
+void shift_center_bg(const float *img, int n, float norm, int dx, int dy,
+                     const Tables &t, float *shifted, float *centered, float &bg_out)
+{
+	shift_center_bg_impl(img, n, norm, dx, dy, t, shifted, centered, bg_out);
+}
+
+void shift_center_bg(const double *img, int n, float norm, int dx, int dy,
+                     const Tables &t, float *shifted, float *centered, float &bg_out)
+{
+	shift_center_bg_impl(img, n, norm, dx, dy, t, shifted, centered, bg_out);
+}
+
+void mask_center_with_bg(const Tables &t, const float *in, float bg, float *out)
+{
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	static const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+	const int n = t.n, h = n / 2;
+	const float *w = t.weight.data();
+	for (int y = 0; y < n; y++)
+	{
+		const float *s = in + (size_t)y * n, *wy = w + (size_t)y * n;
+		float *d = out + (size_t)((y + h) % n) * n;
+		if (has_avx512)
+		{
+			mask_row_avx512(s, wy, bg, d + h, h);
+			mask_row_avx512(s + h, wy + h, bg, d, h);
+		}
+		else if (has_avx2)
+		{
+			mask_row_avx2(s, wy, bg, d + h, h);
+			mask_row_avx2(s + h, wy + h, bg, d, h);
+		}
+		else
+		{
+			#pragma omp simd
+			for (int x = 0; x < h; x++) d[x + h] = s[x] + wy[x] * (bg - s[x]);
+			#pragma omp simd
+			for (int x = h; x < n; x++) d[x - h] = s[x] + wy[x] * (bg - s[x]);
+		}
+	}
+}
+
 double power(const Tables &t, const float *f, float scale, int first, double *spectrum)
 {
 	const int ix = t.n / 2 + 1;
+	const int nv = t.n * ix;
 	const uint16_t *shell = t.shell.data();
 	static thread_local std::vector<double> acc;
 	acc.assign(ix + 1, 0.);
-	for (int v = 0; v < t.n * ix; v++)
+	double *a = acc.data();
+	int v = 0;
+	for (; v + 4 <= nv; v += 4)
+	{
+		const float r0 = f[2 * v + 0], i0 = f[2 * v + 1];
+		const float r1 = f[2 * v + 2], i1 = f[2 * v + 3];
+		const float r2 = f[2 * v + 4], i2 = f[2 * v + 5];
+		const float r3 = f[2 * v + 6], i3 = f[2 * v + 7];
+		const double p0 = (double)r0 * (double)r0 + (double)i0 * (double)i0;
+		const double p1 = (double)r1 * (double)r1 + (double)i1 * (double)i1;
+		const double p2 = (double)r2 * (double)r2 + (double)i2 * (double)i2;
+		const double p3 = (double)r3 * (double)r3 + (double)i3 * (double)i3;
+		const uint16_t s0 = shell[v + 0], s1 = shell[v + 1], s2 = shell[v + 2], s3 = shell[v + 3];
+		a[s0] += p0;
+		a[s1] += p1;
+		a[s2] += p2;
+		a[s3] += p3;
+	}
+	for (; v < nv; v++)
 	{
 		const float re = f[2 * v], im = f[2 * v + 1];
-		acc[shell[v]] += (double)re * (double)re + (double)im * (double)im;
+		a[shell[v]] += (double)re * (double)re + (double)im * (double)im;
 	}
 	const double s2 = (double)scale * (double)scale;
 	double high = 0.;
 	for (int s = 0; s < ix; s++)
 	{
-		const double ps = acc[s] * s2;
+		const double ps = a[s] * s2;
 		spectrum[s] = ps;
 		if (s >= first) high += ps;
 	}
@@ -1134,6 +1334,174 @@ void trans3_deinterleave_avx2(const double *dm_reim, const double *dn_reim,
 		dst_nim[i] = (float)dn_reim[2 * i + 1];
 	}
 }
+}
+
+void window_f64(const float *f, int n, int cur, float scale, double *out)
+{
+	const int ix = n / 2 + 1, ox = cur / 2 + 1;
+	const double sc = (double)scale;
+	const size_t cnt = 2UL * (size_t)ox;
+	for (int i = 0; i < cur; i++)
+	{
+		const float *s = f + 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
+		double *d = out + 2UL * (size_t)i * (size_t)ox;
+		f32_to_f64_scaled(s, d, cnt, sc);
+	}
+}
+
+namespace
+{
+struct alignas(64) RawShmSlotHdr
+{
+	std::atomic<uint64_t> seq;
+	int32_t n;
+	int32_t pad[13];
+};
+
+struct RawShmCache
+{
+	char *base = nullptr;
+	size_t total_bytes = 0;
+	size_t slot_bytes = 0;
+	size_t max_slots = 0;
+	int n = 0;
+
+	char *slot_ptr(long part_id) const { return base + (size_t)part_id * slot_bytes; }
+};
+
+const char *raw_shm_path()
+{
+	static const char *p = [] {
+		const char *e = getenv("TT_RELION_RAW_SHM");
+		return (e && e[0] != '\0' && e[0] != '0') ? e : nullptr;
+	}();
+	return p;
+}
+
+size_t raw_shm_limit_bytes()
+{
+	static const size_t lim = [] {
+		const char *e = getenv("TT_RELION_RAW_SHM_MB");
+		size_t mb = e ? (size_t)strtoull(e, nullptr, 10) : 61440UL;
+		return mb * 1024UL * 1024UL;
+	}();
+	return lim;
+}
+
+std::mutex g_raw_shm_mu;
+std::atomic<RawShmCache *> g_raw_shm_ptr{nullptr};
+bool g_raw_shm_attempted = false;
+
+RawShmCache *get_raw_shm(int n)
+{
+	RawShmCache *cur = g_raw_shm_ptr.load(std::memory_order_acquire);
+	if (cur) return cur;
+	const char *path = raw_shm_path();
+	if (!path || n <= 0) return nullptr;
+	std::lock_guard<std::mutex> lk(g_raw_shm_mu);
+	cur = g_raw_shm_ptr.load(std::memory_order_relaxed);
+	if (cur) return cur;
+	if (g_raw_shm_attempted) return nullptr;
+	g_raw_shm_attempted = true;
+
+	const size_t npix = (size_t)n * (size_t)n;
+	const size_t slot_bytes = (sizeof(RawShmSlotHdr) + npix * sizeof(float) + 63UL) & ~63UL;
+	const size_t max_slots = raw_shm_limit_bytes() / slot_bytes;
+	if (max_slots == 0) return nullptr;
+	const size_t total_bytes = max_slots * slot_bytes;
+
+	int fd = open(path, O_RDWR | O_CREAT, 0600);
+	if (fd < 0) return nullptr;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || (size_t)st.st_size < total_bytes)
+	{
+		if (ftruncate(fd, (off_t)total_bytes) != 0) { close(fd); return nullptr; }
+	}
+	void *p = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	close(fd);
+	if (p == MAP_FAILED) return nullptr;
+
+	RawShmCache *rc = new RawShmCache();
+	rc->base = (char *)p;
+	rc->total_bytes = total_bytes;
+	rc->slot_bytes = slot_bytes;
+	rc->max_slots = max_slots;
+	rc->n = n;
+	g_raw_shm_ptr.store(rc, std::memory_order_release);
+	return rc;
+}
+
+__attribute__((target("avx512f")))
+void f64_to_f32_avx512(const double *src, float *dst, size_t n)
+{
+	size_t i = 0;
+	for (; i + 8 <= n; i += 8)
+		_mm256_storeu_ps(dst + i, _mm512_cvtpd_ps(_mm512_loadu_pd(src + i)));
+	for (; i < n; i++) dst[i] = (float)src[i];
+}
+
+__attribute__((target("avx2")))
+void f64_to_f32_avx2(const double *src, float *dst, size_t n)
+{
+	size_t i = 0;
+	for (; i + 4 <= n; i += 4)
+		_mm_storeu_ps(dst + i, _mm256_cvtpd_ps(_mm256_loadu_pd(src + i)));
+	for (; i < n; i++) dst[i] = (float)src[i];
+}
+}
+
+bool raw_shm_enabled()
+{
+	return raw_shm_path() != nullptr;
+}
+
+const float *raw_shm_get(long part_id, int n)
+{
+	RawShmCache *rc = get_raw_shm(n);
+	if (!rc || part_id < 0 || (size_t)part_id >= rc->max_slots || n != rc->n)
+		return nullptr;
+	char *sp = rc->slot_ptr(part_id);
+	auto *hdr = reinterpret_cast<RawShmSlotHdr *>(sp);
+	if (hdr->seq.load(std::memory_order_acquire) != 2UL || hdr->n != n)
+		return nullptr;
+	return reinterpret_cast<const float *>(sp + sizeof(RawShmSlotHdr));
+}
+
+void raw_shm_put(long part_id, int n, const double *src)
+{
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	static const bool has_avx2 = __builtin_cpu_supports("avx2");
+	RawShmCache *rc = get_raw_shm(n);
+	if (!rc || part_id < 0 || (size_t)part_id >= rc->max_slots || n != rc->n)
+		return;
+	char *sp = rc->slot_ptr(part_id);
+	auto *hdr = reinterpret_cast<RawShmSlotHdr *>(sp);
+	uint64_t expected = 0UL;
+	if (!hdr->seq.compare_exchange_strong(expected, 1UL, std::memory_order_acquire))
+		return;
+	float *dst = reinterpret_cast<float *>(sp + sizeof(RawShmSlotHdr));
+	const size_t npix = (size_t)n * (size_t)n;
+	if (has_avx512) f64_to_f32_avx512(src, dst, npix);
+	else if (has_avx2) f64_to_f32_avx2(src, dst, npix);
+	else for (size_t i = 0; i < npix; i++) dst[i] = (float)src[i];
+	hdr->n = n;
+	hdr->seq.store(2UL, std::memory_order_release);
+}
+
+void raw_shm_put(long part_id, int n, const float *src)
+{
+	RawShmCache *rc = get_raw_shm(n);
+	if (!rc || part_id < 0 || (size_t)part_id >= rc->max_slots || n != rc->n)
+		return;
+	char *sp = rc->slot_ptr(part_id);
+	auto *hdr = reinterpret_cast<RawShmSlotHdr *>(sp);
+	uint64_t expected = 0UL;
+	if (!hdr->seq.compare_exchange_strong(expected, 1UL, std::memory_order_acquire))
+		return;
+	float *dst = reinterpret_cast<float *>(sp + sizeof(RawShmSlotHdr));
+	std::memcpy(dst, src, (size_t)n * (size_t)n * sizeof(float));
+	hdr->n = n;
+	hdr->seq.store(2UL, std::memory_order_release);
 }
 
 void trans2_pack(const double *fimg_reim, const double *ctf,

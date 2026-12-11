@@ -125,6 +125,25 @@ void center(const float *in, int n, float *out);
 // The same after the soft mask: outside the mask the image is replaced by its own weighted mean there.
 void mask_center(const Tables &t, const float *in, float *out);
 
+// Fused shift + quadrant-swap center + background mean under the mask (one pass per row, L1-resident).
+void shift_center_bg(const float *img, int n, float norm, int dx, int dy,
+                     const Tables &t, float *shifted, float *centered, float &bg_out);
+void shift_center_bg(const double *img, int n, float norm, int dx, int dy,
+                     const Tables &t, float *shifted, float *centered, float &bg_out);
+
+// Masked quadrant-swap using a precomputed background mean (from shift_center_bg).
+void mask_center_with_bg(const Tables &t, const float *in, float bg, float *out);
+
+// Vectorized float32 -> float64 low-frequency window extraction (Complex<double> layout: interleaved re/im).
+void window_f64(const float *f, int n, int cur, float scale, double *out);
+
+// TT_RELION_RAW_SHM=<path>: lock-free shared-memory cache of raw n x n float32 particle images keyed by
+// part_id only (100% hit rate after iteration 1, bit-exact to .mrcs, ~54.6 GB for 105k x 360^2).
+bool raw_shm_enabled();
+const float *raw_shm_get(long part_id, int n);
+void raw_shm_put(long part_id, int n, const double *src);
+void raw_shm_put(long part_id, int n, const float *src);
+
 // The cur x (cur/2+1) low-frequency window of an n x (n/2+1) transform, times scale. C is RELION's Complex.
 // Reads columns 0..cur/2 only.
 template <typename C>
