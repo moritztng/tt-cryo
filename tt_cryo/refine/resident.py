@@ -1259,8 +1259,14 @@ class Resident:
                 if n == G.shape[0] and len(ids) > 0 and ids[0] == 0 and ids[-1] == len(ids) - 1:
                     G_src = G
                 else:
-                    G_src = np.zeros((n, NC, 3, 1024), np.float32)
-                    G_src[:len(ids)] = G[ids]
+                    buf = getattr(self, "_g_src_buf", None)
+                    if buf is None or buf.shape != (n, NC, 3, 1024):
+                        buf = np.empty((n, NC, 3, 1024), np.float32)
+                        self._g_src_buf = buf
+                    buf[:len(ids)] = G[ids]
+                    if len(ids) < n:
+                        buf[len(ids):] = 0.0
+                    G_src = buf
                 tG = ttnn.from_torch(torch.from_numpy(G_src.reshape(3 * n * NC, 1024)),
                                      dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
             elif G.ndim == 5:
