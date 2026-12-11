@@ -277,7 +277,19 @@ def _pix_key(P, x, y, cache, np):
     return key
 
 
-def _ahead(res, ahead, segs, np, pix_cache):
+def _ires_i64(P, ires, cache, np):
+    """Cache float32 -> int64 shell-index conversion across batches with identical pixel layout."""
+    hit = cache.get(P)
+    if hit is not None and np.array_equal(ires, hit[0]):
+        return hit[1]
+    i64 = ires.astype(np.int64)
+    if len(cache) >= 8:
+        cache.clear()
+    cache[P] = (ires.copy(), i64)
+    return i64
+
+
+def _ahead(res, ahead, segs, np, pix_cache, ires_cache=None):
     """Resident.hook (TT_RELION_OVERLAP), while the chip runs a phase of this request: when the next request has
     arrived and is a d2 of the own form on the held model, make its host operands now (ahead)."""
     line = STDIN.peek()
@@ -300,7 +312,8 @@ def _ahead(res, ahead, segs, np, pix_cache):
     _, _, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *_rest) = _d2_views(r, segs[name], np)
     args = _pix_key(P, x, y, pix_cache, np), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P)
     nsh = int(r.get("shells", 0))
-    ahead[1] = (res.prep_own_shells(*args, x, y, _rest[0].astype(np.int64), nsh) if (r.get("own") and nsh) else
+    ir = _ires_i64(P, _rest[0], ires_cache, np) if (r.get("own") and nsh and ires_cache is not None) else (_rest[0].astype(np.int64) if (r.get("own") and nsh) else None)
+    ahead[1] = (res.prep_own_shells(*args, x, y, ir, nsh) if (r.get("own") and nsh) else
                 res.prep_own(*args, x, y) if r.get("own") else
                 res.prep_d2(*args, tx, ty, pn.astype(np.int64), x, y, ref_key=r.get("ref_key"),
                             has_prior=bool(r.get("prior"))))
@@ -370,6 +383,7 @@ def main():
     guest_mode = os.environ.get("TT_RELION_GUEST", "0") not in ("", "0")
     ahead = [None, None]                # TT_RELION_OVERLAP: the request line whose host operands are made, and they
     pix_cache = {}                      # P -> (pkey, x_copy, y_copy) to avoid per-batch tobytes() copies
+    ires_cache = {}                     # P -> (ires_f32_copy, ires_i64) to avoid per-batch int64 conversions
     res = None                          # the resident diff2 state of this chip
     if os.environ.get("TT_RELION_RESIDENT", "") not in ("", "0"):
         from tt_cryo.refine.resident import Resident
@@ -400,7 +414,7 @@ def main():
         if res is not None and res.hook is None and not guest_mode and not listen_sock:
             from tt_cryo.refine import resident
             if resident.OVERLAP:
-                res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache)
+                res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, ires_cache)
         req = json.loads(line)
         t0 = time.time()
         if cpu0 is None:
@@ -464,7 +478,7 @@ def main():
             x, y, ires, eul, w, xr, xi, g, tx, ty, d = wavg_wire.unpack(buf, P, shells, on, nt)
             res.set_radius(req["maxR2"])
             import zlib
-            ir = ires.astype(np.int64)
+            ir = _ires_i64(P, ires, ires_cache, np)
             key = (P, shells, zlib.crc32(ires.tobytes()), zlib.crc32(x.tobytes() + y.tobytes()))
             t1, c1 = time.time(), time.process_time()
             got = res.wavg_shells(key, x, y, ir, shells, eul, np.array(on), w, xr, xi, g, tx, ty)
@@ -600,7 +614,7 @@ def main():
                 out_d2 = out[:own_out]
                 got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                  pn.astype(np.int64), x, y,
-                                 **(dict(ires=pri[0].astype(np.int64), shells=nsh, pre=pre, out_rows=out_rows, out_d2=out_d2)
+                                 **(dict(ires=_ires_i64(P, pri[0], ires_cache, np), shells=nsh, pre=pre, out_rows=out_rows, out_d2=out_d2)
                                     if nsh else dict(pre=pre, out_d2=out_d2)))
                 if nsh:
                     got, rows = got
