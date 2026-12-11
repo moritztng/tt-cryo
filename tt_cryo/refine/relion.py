@@ -427,13 +427,16 @@ class _Server:
                 nt = np.bincount(pn.astype(np.int64), minlength=N)
                 nout = int((nt * np.asarray(own)).sum())
             nrow = 0
+            rows_f32 = False
             if shells is not None:
                 tail_parts.append(shells[0])
-                nrow = int(((nt + 1) * np.asarray(own)).sum()) * shells[1]      # float64, on an even word after the blocks
+                nrow = int(((nt + 1) * np.asarray(own)).sum()) * shells[1]
+                rows_f32 = bool(_SHELL_F32 and (not _native_wavg_fused or _native_wavg_fused_f32))
             img_sz = N * P
             in_floats = sum(a.size for a in head_parts) + 3 * img_sz + sum(a.size for a in tail_parts)
+            row_words = nrow if rows_f32 else (1 + 2 * nrow)
             need = 4 * (in_floats + ((R * O if own is None else nout) if prior is None else 3 * cap + 2 * N)
-                        + (1 + 2 * nrow if nrow else 0))
+                        + (row_words if nrow else 0))
             t0 = time.time()
             buf = self._segment(need, k)
             o = 0
@@ -477,6 +480,8 @@ class _Server:
                 req["own"], req["own_out"] = [int(v) for v in own], nout
             if nrow:
                 req["shells"], req["rows_out"] = int(shells[1]), nrow
+                if rows_f32:
+                    req["rows_f32"] = 1
             if k is not None:
                 req["staged"] = 1
                 if self.drop:
@@ -513,10 +518,14 @@ class _Server:
                 cut = np.cumsum(nt * np.asarray(own))[:-1]
                 out = [b.reshape(t_, -1) for b, t_ in zip(np.split(buf[o:o + nout].copy(), cut), nt)]
                 if nrow:
-                    at = (o + nout + 1) & ~1
                     cut = np.cumsum((nt + 1) * np.asarray(own) * shells[1])[:-1]
+                    if rows_f32:
+                        rbuf = buf[o + nout:o + nout + nrow].copy()
+                    else:
+                        at = (o + nout + 1) & ~1
+                        rbuf = buf[at:at + 2 * nrow].view(np.float64).copy()
                     out = (out, [b.reshape(n_, t_ + 1, -1) for b, n_, t_ in
-                                 zip(np.split(buf[at:at + 2 * nrow].view(np.float64).copy(), cut), own, nt)])
+                                 zip(np.split(rbuf, cut), own, nt)])
             elif prior is None:
                 out = buf[o:o + R * O].reshape(R, O).copy()
             elif int(ans[1]) < 0:
@@ -1746,7 +1755,9 @@ def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None, ref0=None):
 # (TT_RELION_OWN_DIRECT only) and the wavg sums are made from them on the host: no wavg request, no second projection.
 # A particle whose fine pass does not carry them (_wavg_fused) goes the TT_RELION_WAVG way, or to RELION's kernel.
 _WAVG_FUSED = int(os.environ.get("TT_RELION_WAVG_FUSED", "") or 0)
+_SHELL_F32 = os.environ.get("TT_RELION_SHELL_F32", "1") not in ("", "0")
 _native_wavg_fused = False  # set True by tt_bridge.cpp when it consumes (res, rows) natively
+_native_wavg_fused_f32 = False  # set True by tt_bridge.cpp when it accepts float32 rows natively
 _fine_grid = {}      # (image_size, imgX, imgY) -> (ires [P], shells), pre-populated or from first wavg call
 
 

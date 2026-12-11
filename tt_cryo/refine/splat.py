@@ -239,6 +239,25 @@ class Chip:
         self._pred = {}                                     # (mode, r, pf) -> recent per-unit durations for SYNC_SLEEP
         self.slept_s = 0.0
         self.sync_spin_s = 0.0
+        row = ((self.r + 1) * 8 + 127) & ~63                # a source's row in L1 (reader.cpp SB); a plane reads TM + 1 at once
+        ob = int(self.tab.shape[-1]) * 4
+
+        def _cb(i, page):
+            fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=page)
+            return ttnn.CBDescriptor(total_size=page, core_ranges=self.grid, format_descriptors=[fmt])
+
+        self._cbs = [_cb(3, self.O * 12), _cb(4, ob)]
+        for p in range(self.procs):
+            self._cbs += [_cb(5 * p, self.S**3 * 36), _cb(5 * p + 1, (TM + 1) * row), _cb(5 * p + 2, HW * 4)]
+        self._ob = ob
+        self._base_acc = (
+            list(ttnn.TensorAccessorArgs(self.vol).get_compile_time_args()),
+            list(ttnn.TensorAccessorArgs(self.head).get_compile_time_args()),
+            list(ttnn.TensorAccessorArgs(self.norm).get_compile_time_args()),
+            list(ttnn.TensorAccessorArgs(self.tab).get_compile_time_args()),
+        )
+        self._sec_acc_cache = {}
+        self._cfg_descs = (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
 
     def close(self):
         """Explicitly release device DRAM buffers before re-creating a larger volume or closing the device."""
@@ -260,8 +279,15 @@ class Chip:
     def _run(self, mode, nh, second):
         ttnn = self.ttnn
         io = [self.vol, second, self.head, self.norm, self.tab]
-        ob = int(self.tab.shape[-1]) * 4
-        args = sum((list(ttnn.TensorAccessorArgs(t).get_compile_time_args()) for t in io), [])
+        ob = self._ob
+        sec_key = (mode, tuple(int(d) for d in second.shape), second.dtype, second.layout)
+        sec_acc = self._sec_acc_cache.get(sec_key)
+        if sec_acc is None:
+            sec_acc = list(ttnn.TensorAccessorArgs(second).get_compile_time_args())
+            self._sec_acc_cache[sec_key] = sec_acc
+        a0, a2, a3, a4 = self._base_acc
+        args = a0 + sec_acc + a2 + a3 + a4
+        common = [t.buffer_address() for t in io]
 
         def kernel(p):                                      # processor p takes shares p, p + procs, ... and buffers 5 p ..
             rt = ttnn.RuntimeArgs()
@@ -270,19 +296,11 @@ class Chip:
             return ttnn.KernelDescriptor(
                 kernel_source=self.src, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=self.grid,
                 compile_time_args=args + [self.S, 8, mode, self.r, self.O * 12, ob, 5 * p], runtime_args=rt,
-                common_runtime_args=[t.buffer_address() for t in io],
-                config=(ttnn.ReaderConfigDescriptor, ttnn.WriterConfigDescriptor)[p]())
+                common_runtime_args=common,
+                config=self._cfg_descs[p])
 
-        def cb(i, page):
-            fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=page)
-            return ttnn.CBDescriptor(total_size=page, core_ranges=self.grid, format_descriptors=[fmt])
-
-        row = ((self.r + 1) * 8 + 127) & ~63                 # a source's row in L1 (reader.cpp SB); a plane reads TM + 1 at once
-        cbs = [cb(3, self.O * 12), cb(4, ob)]
-        for p in range(self.procs):
-            cbs += [cb(5 * p, self.S**3 * 36), cb(5 * p + 1, (TM + 1) * row), cb(5 * p + 2, HW * 4)]
         t0 = time.perf_counter()
-        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel(p) for p in range(self.procs)], semaphores=[], cbs=cbs))
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel(p) for p in range(self.procs)], semaphores=[], cbs=self._cbs))
         sync_sleep = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0"))
         pred_key = (mode, self.r, self.pf)
         per = max(int(nh), 1) if mode == 2 else 1
@@ -318,18 +336,23 @@ class Chip:
 
     def batch(self, eul, wimg, cnt, timg, tw, rows):
         """Host.batch's arguments; nplanes(cnt) <= planes and len(rows) <= images."""
+        from .fast_ops import splat_planes_fast
         n, R, W = len(rows), 2 * self.r + 1, self.r + 1
         assert n <= self.I and np.shape(rows)[1:] == (R, W, 2)
         t0 = time.perf_counter()
-        h, m = planes(eul, self.pf, np.asarray(wimg, np.int64) * R, cnt, np.asarray(timg, np.int64) * R, tw)
-        assert len(m) <= self.O
-        nh_new, nm_new = len(h), m.size
         hdr, nrm = self._hdr, self._nrm
-        hdr[:nh_new] = h
+        n_pl = splat_planes_fast(eul, self.pf, wimg, cnt, R, timg, tw, hdr, nrm)
+        if n_pl is not None:
+            nh_new, nm_new = 2 * n_pl, 3 * n_pl
+        else:
+            h, m = planes(eul, self.pf, np.asarray(wimg, np.int64) * R, cnt, np.asarray(timg, np.int64) * R, tw)
+            assert len(m) <= self.O
+            nh_new, nm_new = len(h), m.size
+            hdr[:nh_new] = h
+            nrm[0, :nm_new] = m.reshape(-1)
         if nh_new < self._prev_h:
             hdr[nh_new:self._prev_h] = 0
         self._prev_h = nh_new
-        nrm[0, :nm_new] = m.reshape(-1)
         if nm_new < self._prev_m:
             nrm[0, nm_new:self._prev_m] = 0
         self._prev_m = nm_new
@@ -342,7 +365,7 @@ class Chip:
             self.ttnn.deallocate(old_norm)
         t1 = time.perf_counter()
         try:
-            self._run(2, len(h), img_t)
+            self._run(2, nh_new, img_t)
         finally:
             self.ttnn.deallocate(img_t)
         self.t = (t1 - t0, time.perf_counter() - t1)

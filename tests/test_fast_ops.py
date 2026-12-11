@@ -366,3 +366,65 @@ def test_splat_add_cubes_fast_omp_and_f32():
     splat_add_cubes_fast(out_f32_from_f32, sums_f32, org, shape, init, S)
     assert np.array_equal(out_f32_from_f32.view(np.uint32), out_f32_from_f64.view(np.uint32))
     assert np.allclose(out_f32_from_f32, ref_f64.astype(np.float32), rtol=1e-5, atol=1e-5)
+
+
+def test_splat_planes_fast_bit_exact():
+    from tt_cryo.refine import splat
+    from tt_cryo.refine.fast_ops import splat_planes_fast
+    rng = np.random.default_rng(91)
+    O = 128
+    eul = rng.standard_normal((O, 9)).astype(np.float32)
+    wimg = np.arange(O, dtype=np.int32)
+    cnt = rng.integers(0, 22, size=O, dtype=np.int32)
+    cnt[0] = 0
+    cnt[1] = 1
+    cnt[2] = splat.TM
+    cnt[3] = splat.TM + 1
+    K = int(cnt.sum())
+    timg = rng.integers(0, 64, size=K, dtype=np.int32)
+    tw = rng.uniform(0.0, 1.0, size=K).astype(np.float32)
+    tw[0] = 0.0
+    R = 193
+    h_ref, m_ref = splat.planes(eul, 2, wimg.astype(np.int64) * R, cnt, timg.astype(np.int64) * R, tw)
+    P_ref = len(m_ref)
+    hdr = np.full((2 * (P_ref + 4), splat.HW), 0xdeadbeef, np.uint32)
+    nrm = np.full((1, (P_ref + 4) * 3), 0xdeadbeef, np.uint32)
+    P_got = splat_planes_fast(eul, 2, wimg, cnt, R, timg, tw, hdr, nrm)
+    assert P_got == P_ref
+    assert np.array_equal(hdr[:2 * P_got], h_ref)
+    assert np.array_equal(nrm[0, :3 * P_got].reshape(-1, 3), m_ref)
+
+    tw_bad = tw.copy()
+    tw_bad[0] = 1.01
+    with pytest.raises(AssertionError):
+        splat_planes_fast(eul, 2, wimg, cnt, R, timg, tw_bad, hdr, nrm)
+
+
+def test_unpack_shells_f32_f32_bit_exact():
+    rng = np.random.default_rng(55)
+    on = np.array([12, 7, 19, 5, 11], dtype=np.int64)
+    nt = np.array([8, 4, 15, 3, 10], dtype=np.int64)
+    ni = nt + 1
+    n_img = 16
+    S = 65
+    sp = -(-(S + 3) // 4) * 4
+    tot_o = int(on.sum())
+    u32 = np.zeros((tot_o, n_img, sp), dtype=np.uint32)
+    u32[:, :, :S] = rng.standard_normal((tot_o, n_img, S)).astype(np.float32).view(np.uint32)
+    u32[:, :, -3] = rng.integers(0, 1 << 31, size=(tot_o, n_img), dtype=np.uint32)
+    u32[:, :, -2] = rng.integers(0, 64, size=(tot_o, n_img), dtype=np.uint32)
+
+    d2_off = np.concatenate([[0], np.cumsum(on * nt)])[:-1]
+    row_off = np.concatenate([[0], np.cumsum(on * ni * S)])[:-1]
+    rows_f64 = np.empty(int((on * ni * S).sum()), dtype=np.float64)
+    rows_f32 = np.empty(int((on * ni * S).sum()), dtype=np.float32)
+    d2_f64 = np.empty(int((on * nt).sum()), dtype=np.float32)
+    d2_f32 = np.empty(int((on * nt).sum()), dtype=np.float32)
+
+    assert unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=rows_f64, nt=nt, d2_out=d2_f64,
+                              s0=0, d2_off=d2_off, row_off=row_off, f32=True) is True
+    assert unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=rows_f32, nt=nt, d2_out=d2_f32,
+                              s0=0, d2_off=d2_off, row_off=row_off, f32=True) is True
+    assert np.array_equal(d2_f32.view(np.uint32), d2_f64.view(np.uint32))
+    assert np.array_equal(rows_f32.astype(np.float64).view(np.uint64), rows_f64.view(np.uint64))
+

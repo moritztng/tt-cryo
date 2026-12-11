@@ -188,7 +188,8 @@ namespace
 		long n = -1; double best = 0.;
 		bool ok = false, done = false;
 		double t_in = 0., t_out = 0.;
-		std::vector<double> rows;               // fine wavg_fused: [on, tn + 1, shells]
+		std::vector<double> rows;               // fine wavg_fused: [on, tn + 1, shells] (f64)
+		std::vector<float> rows_f32;            // fine wavg_fused: [on, tn + 1, shells] (compact f32)
 		long shells = 0;
 		std::condition_variable cv;
 	};
@@ -199,6 +200,7 @@ namespace
 		long on = 0, tn = 0, image_size = 0, shells = 0;
 		std::vector<float> eul, tx, ty, ir, ii, corr;
 		std::vector<double> rows;
+		std::vector<float> rows_f32;
 	};
 	thread_local KeptFine t_fine;
 
@@ -545,10 +547,18 @@ namespace
 				if (!has_r) PyErr_Clear();
 				Py_BEGIN_ALLOW_THREADS
 				b[i]->ok = giveDense(*b[i], v);
-				if (has_r && rv.itemsize == 8 && rv.ndim == 3)
+				if (has_r && rv.itemsize == 4 && rv.ndim == 3)
+				{
+					const long nel = (long)(rv.len / 4);
+					b[i]->rows_f32.assign((const float*)rv.buf, (const float*)rv.buf + nel);
+					b[i]->rows.clear();
+					b[i]->shells = (long)rv.shape[2];
+				}
+				else if (has_r && rv.itemsize == 8 && rv.ndim == 3)
 				{
 					const long nel = (long)(rv.len / 8);
 					b[i]->rows.assign((const double*)rv.buf, (const double*)rv.buf + nel);
+					b[i]->rows_f32.clear();
 					b[i]->shells = (long)rv.shape[2];
 				}
 				Py_END_ALLOW_THREADS
@@ -695,7 +705,10 @@ namespace
 			on = Q.claim != nullptr && Q.run != nullptr && threads > 0;
 			const char *nf = std::getenv("TT_RELION_WAVG_FUSED_NATIVE");
 			if (on && !(nf && nf[0] == '0' && nf[1] == '\0'))
+			{
 				PyObject_SetAttrString(mod, "_native_wavg_fused", Py_True);
+				PyObject_SetAttrString(mod, "_native_wavg_fused_f32", Py_True);
+			}
 		}
 		if (cfg != nullptr && PyErr_Occurred()) PyErr_Print();
 		PyErr_Clear();                          // a tt_relion without the entry is not an error
@@ -1113,7 +1126,7 @@ bool diff2Fine(
 		it.tx = it.utx.data(); it.ty = it.uty.data(); it.tn = (long)it.utx.size();
 		if (!t_small)
 			submit(it, mdlComplex, mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2_padded, padding_factor, imgX, imgY, image_size);
-		if (it.ok && !it.rows.empty() && it.shells > 0)
+		if (it.ok && (!it.rows.empty() || !it.rows_f32.empty()) && it.shells > 0)
 		{
 			t_fine.valid = true;
 			t_fine.on = orientation_num;
@@ -1127,6 +1140,7 @@ bool diff2Fine(
 			t_fine.ii.assign(Fimg_imag, Fimg_imag + image_size);
 			t_fine.corr.assign(corr_img, corr_img + image_size);
 			t_fine.rows.swap(it.rows);
+			t_fine.rows_f32.swap(it.rows_f32);
 		}
 		else
 			t_fine.valid = false;
@@ -1371,26 +1385,51 @@ bool wavgFusedNative(
 	sc.aa.assign((size_t)S, 0.0);
 	sc.xa.assign((size_t)S, 0.0);
 	const long stride_o = (Tf + 1) * S;
-	const double * __restrict__ rows_p = kf.rows.data();
 	double * __restrict__ parts_p = sc.parts.data();
 	double * __restrict__ aa_p = sc.aa.data();
-	for (long o = 0; o < O; o++)
+	if (!kf.rows_f32.empty())
 	{
-		if (!sc.any_o[(size_t)o]) continue;
-		const double *ro = rows_p + o * stride_o;
-		const double *wfo = sc.wf.data() + o * Tf;
-		for (long j = 0; j < Tf; j++)
+		const float * __restrict__ rows_p = kf.rows_f32.data();
+		for (long o = 0; o < O; o++)
 		{
-			const double wv = wfo[j];
-			if (wv == 0.0) continue;
-			const double * __restrict__ r = ro + j * S;
+			if (!sc.any_o[(size_t)o]) continue;
+			const float *ro = rows_p + o * stride_o;
+			const double *wfo = sc.wf.data() + o * Tf;
+			for (long j = 0; j < Tf; j++)
+			{
+				const double wv = wfo[j];
+				if (wv == 0.0) continue;
+				const float * __restrict__ r = ro + j * S;
+				#pragma omp simd
+				for (long s = 0; s < S; s++) parts_p[s] += wv * (double)r[s];
+			}
+			const double wo = sc.w_o_sum[(size_t)o];
+			const float * __restrict__ rz = ro + Tf * S;
 			#pragma omp simd
-			for (long s = 0; s < S; s++) parts_p[s] += wv * r[s];
+			for (long s = 0; s < S; s++) aa_p[s] += wo * (double)rz[s];
 		}
-		const double wo = sc.w_o_sum[(size_t)o];
-		const double * __restrict__ rz = ro + Tf * S;
-		#pragma omp simd
-		for (long s = 0; s < S; s++) aa_p[s] += wo * rz[s];
+	}
+	else
+	{
+		const double * __restrict__ rows_p = kf.rows.data();
+		for (long o = 0; o < O; o++)
+		{
+			if (!sc.any_o[(size_t)o]) continue;
+			const double *ro = rows_p + o * stride_o;
+			const double *wfo = sc.wf.data() + o * Tf;
+			for (long j = 0; j < Tf; j++)
+			{
+				const double wv = wfo[j];
+				if (wv == 0.0) continue;
+				const double * __restrict__ r = ro + j * S;
+				#pragma omp simd
+				for (long s = 0; s < S; s++) parts_p[s] += wv * r[s];
+			}
+			const double wo = sc.w_o_sum[(size_t)o];
+			const double * __restrict__ rz = ro + Tf * S;
+			#pragma omp simd
+			for (long s = 0; s < S; s++) aa_p[s] += wo * rz[s];
+		}
 	}
 	for (long s = 0; s < S; s++)
 	{

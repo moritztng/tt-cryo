@@ -528,6 +528,8 @@ def direct_pages(xy, G, params, n, NC, W):
         cfg.unpack_to_dest_mode = modes
         plan = (grid, rt, cbs, r_ct, w_ct, cfg,
                 str(PAGES_DIR / "reader.cpp"), str(PAGES_DIR / "writer.cpp"), str(PAGES_DIR / "compute.cpp"))
+        if len(_DIRECT_PAGES_PLAN_CACHE) >= 512:
+            _DIRECT_PAGES_PLAN_CACHE.clear()
         _DIRECT_PAGES_PLAN_CACHE[pkey] = plan
     grid, rt, cbs, r_ct, w_ct, cfg, r_src, w_src, c_src = plan
     common = [xy.buffer_address(), G.buffer_address(), params.buffer_address(), out.buffer_address(), NC, n, W]
