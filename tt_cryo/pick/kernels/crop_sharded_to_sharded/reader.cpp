@@ -1,11 +1,10 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
-// Fused HEIGHT_SHARDED TILE -> HEIGHT_SHARDED ROW_MAJOR border-crop kernel for 128-ch bf16.
-// Reads 4 contiguous tiles (8 KB = 1 tile-row of 32x128 bf16) in a SINGLE NoC read directly
-// from the source core's L1 shard, and writes cropped rows directly into the local core's
-// L1 HEIGHT_SHARDED ROW_MAJOR shard (exact conv4_l1 input layout). Zero DRAM, zero S2I,
-// zero to_layout, zero slice, zero I2S. Both BRISC and NCRISC participate (220 RISCs).
+// Fused HEIGHT_SHARDED (TILE or ROW_MAJOR) -> HEIGHT_SHARDED ROW_MAJOR border-crop kernel
+// for 128-ch bf16. When SRC_IS_RM==1, issues contiguous row-span NoC reads directly into
+// the output shard with zero CPU copies and zero scratch CBs. Both BRISC and NCRISC
+// participate (220 RISCs).
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -27,21 +26,58 @@ void kernel_main() {
     const uint32_t b_start     = get_common_arg_val<uint32_t>(7);
     const uint32_t tr_per_core = get_common_arg_val<uint32_t>(8);
 
-    constexpr uint32_t cb_id = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_id     = get_compile_time_arg_val(0);
+    constexpr uint32_t SRC_IS_RM = get_compile_time_arg_val(1);
     constexpr uint32_t ROW_BYTES = 256;    // 128 bf16
     constexpr uint32_t TROW_BYTES = 8192;  // 4 tiles * 2048 B
 
-    const uint32_t cb_l1 = get_write_ptr(cb_id);
     const uint32_t out_base = dst_addr + local_row_off * ROW_BYTES;
     const uint32_t src_hw = hh * hw;
     const uint32_t out_hw = ch * cw;
 
-    uint32_t last_tr = 0xFFFFFFFFu;
     uint32_t ob = p_start / out_hw;
     uint32_t rem = p_start - ob * out_hw;
     uint32_t oy = rem / cw;
     uint32_t ox = rem - oy * cw;
 
+    if constexpr (SRC_IS_RM == 1) {
+        const uint32_t per_h_in = tr_per_core << 5;
+        uint32_t dst_ptr = out_base;
+        uint32_t left = p_count;
+        while (left > 0) {
+            const uint32_t row_rem = cw - ox;
+            const uint32_t seg = left < row_rem ? left : row_rem;
+            uint32_t src_pix = (b_start + ob) * src_hw + (oy + crop) * hw + (ox + crop);
+            uint32_t sc = src_pix / per_h_in;
+            uint32_t sr = src_pix - sc * per_h_in;
+            uint32_t s_rem = seg;
+            while (s_rem > 0) {
+                const uint32_t avail = per_h_in - sr;
+                const uint32_t take = s_rem < avail ? s_rem : avail;
+                const uint32_t xy = get_common_arg_val<uint32_t>(9 + sc);
+                const uint64_t noc_src = get_noc_addr(xy >> 16, xy & 0xFFFFu, src_addr + sr * ROW_BYTES);
+                noc_async_read(noc_src, dst_ptr, take * ROW_BYTES);
+                dst_ptr += take * ROW_BYTES;
+                s_rem -= take;
+                ++sc;
+                sr = 0;
+            }
+            left -= seg;
+            ox += seg;
+            if (ox == cw) {
+                ox = 0;
+                if (++oy == ch) {
+                    oy = 0;
+                    ++ob;
+                }
+            }
+        }
+        noc_async_read_barrier();
+        return;
+    }
+
+    const uint32_t cb_l1 = get_write_ptr(cb_id);
+    uint32_t last_tr = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < p_count; ++i) {
         const uint32_t src_pix = (b_start + ob) * src_hw + (oy + crop) * hw + (ox + crop);
         const uint32_t tr = src_pix >> 5;

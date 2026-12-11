@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
 #ifndef ACC_TT_BRIDGE_H_
 #define ACC_TT_BRIDGE_H_
 

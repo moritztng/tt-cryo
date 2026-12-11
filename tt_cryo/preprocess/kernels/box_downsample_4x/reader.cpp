@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // 4x4 box downsample reader:
 //   src_rm : (H, W) bfloat16 ROW_MAJOR_LAYOUT (H % 64 == 0, W % 128 == 0)
