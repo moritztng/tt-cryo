@@ -1228,7 +1228,9 @@ bool wavgFusedNative(
 		long O, long T, long P, long S)
 {
 	const long Tf = kf.tn;
-	if ((long)kf.rows.size() != O * (Tf + 1) * S)
+	const long expected_rows = O * (Tf + 1) * S;
+	if (!kf.rows_f32.empty() ? (long)kf.rows_f32.size() != expected_rows
+	                         : (long)kf.rows.size() != expected_rows)
 		return false;
 
 	struct Scratch {
