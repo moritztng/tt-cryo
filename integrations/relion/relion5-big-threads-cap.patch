@@ -66,3 +66,15 @@ diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
  #endif
  
  	// Just make sure the temporary arrays are empty...
+diff --git a/src/ml_optimiser.cpp b/src/ml_optimiser.cpp
+--- a/src/ml_optimiser.cpp
++++ b/src/ml_optimiser.cpp
+@@ -3995,7 +3995,7 @@
+ 
+     // Initialise Projectors and fill vector with power_spectra for all classes
+     MultidimArray<RFLOAT> *my_fourier_mask = (XSIZE(helical_fourier_mask) > 0) ? &helical_fourier_mask : NULL;
+-    mymodel.setFourierTransformMaps(!fix_tau, nr_threads, strict_lowres_exp, my_fourier_mask, do_transform);
++    mymodel.setFourierTransformMaps(!fix_tau, bigArrayThreads(), strict_lowres_exp, my_fourier_mask, do_transform);
+ 
+     // Initialise all weighted sums to zero
+     wsum_model.initZeros();
