@@ -129,7 +129,7 @@ SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # TT_RELION_SYNC_RECENT=<n>: predict from the shortest of a phase's last n runs instead of its shortest ever (0). On
 # a loaded host a phase runs well over its shortest ever, and the wait after the sleep is a spinning thread. A sleep
 # that overshoots is booked as the phase's time, so the prediction comes back down by SYNC_SLEEP a run.
-SYNC_RECENT = int(os.environ.get("TT_RELION_SYNC_RECENT", "0"))
+SYNC_RECENT = int(os.environ.get("TT_RELION_SYNC_RECENT", "8"))
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
@@ -351,13 +351,14 @@ class Resident:
                 self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
                 d = due - time.time()
             if d > 0.0003:
-                d = min(d, 0.5)
+                d = min(d, 4.0)
                 time.sleep(d)
                 slept = d
                 self.c["slept_s"] += d
         t_sync = time.time()
         ttnn.synchronize_device(self.dev)
         t1 = time.time()
+        self.c["sync_spin_s"] = self.c.get("sync_spin_s", 0.0) + (t1 - t_sync)
         dt = t1 - t0
         self.c[name] += dt
         if SYNC_SLEEP > 0 and key is not None:
@@ -389,13 +390,14 @@ class Resident:
                 self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
                 d = due - time.time()
             if d > 0.0003:
-                d = min(d, 0.5)
+                d = min(d, 4.0)
                 time.sleep(d)
                 slept = d
                 self.c["slept_s"] += d
         t_sync = time.time()
         ttnn.synchronize_device(self.dev)
         t1 = time.time()
+        self.c["sync_spin_s"] = self.c.get("sync_spin_s", 0.0) + (t1 - t_sync)
         dt = t1 - t0
         if SYNC_SLEEP > 0 and key is not None:
             p = self.pred.setdefault(key, None)
