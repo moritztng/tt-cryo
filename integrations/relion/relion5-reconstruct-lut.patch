@@ -1,0 +1,102 @@
+diff --git a/src/backprojector.cpp b/src/backprojector.cpp
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -1482,7 +1482,8 @@
+ 		RFLOAT padding_factor,
+ 		const TabFtBlob &tab_ftblob,
+ 		MultidimArray<RFLOAT> &Mconv,
+-		int r_thr)
++		int r_thr,
++		const RFLOAT *blob_lut = NULL)
+ {
+ 	const int padhdim = pad_size / 2;
+ 	if (ref_dim == 2)
+@@ -1493,13 +1494,39 @@
+ 	transformer.setReal(Mconv);
+ 	transformer.inverseFourierTransform();
+ 
+-	const RFLOAT normftblob = tab_ftblob(0.);
+-	const RFLOAT inv_scale = (RFLOAT)1. / (ori_size * padding_factor);
+-	const RFLOAT mask_lim = (RFLOAT)1. / ((RFLOAT)2. * padding_factor);
+ 	const long int zdim = (long int)ZSIZE(Mconv);
+ 	const long int ydim = (long int)YSIZE(Mconv);
+ 	const long int xdim = (long int)XSIZE(Mconv);
+ 
++	std::vector<RFLOAT> local_lut;
++	const RFLOAT *lut = blob_lut;
++	if (lut == NULL)
++	{
++		const long int max_abs = (long int)(pad_size - padhdim);
++		const long int max_r2_lut = (ref_dim == 2 ? 2L : 3L) * max_abs * max_abs;
++		const RFLOAT normftblob = tab_ftblob(0.);
++		const RFLOAT inv_scale = (RFLOAT)1. / (ori_size * padding_factor);
++		const RFLOAT mask_lim = (RFLOAT)1. / ((RFLOAT)2. * padding_factor);
++		local_lut.resize((size_t)(max_r2_lut + 1));
++		#pragma omp parallel for schedule(static) num_threads(r_thr) if(max_r2_lut >= 4096)
++		for (long int r2 = 0; r2 <= max_r2_lut; r2++)
++		{
++			const RFLOAT rval = sqrt((RFLOAT)r2) * inv_scale;
++			local_lut[(size_t)r2] = (do_mask && rval > mask_lim)
++				? (RFLOAT)0.
++				: (tab_ftblob(rval) / normftblob);
++		}
++		lut = local_lut.data();
++	}
++
++	std::vector<long int> jp2((size_t)xdim);
++	for (long int j = 0; j < xdim; j++)
++	{
++		const int jp = (j < padhdim) ? (int)j : (int)j - pad_size;
++		jp2[(size_t)j] = (long int)jp * jp;
++	}
++	const long int *jp2_p = jp2.data();
++
+ 	#pragma omp parallel for schedule(static) num_threads(r_thr) if(MULTIDIM_SIZE(Mconv) >= ((size_t)1 << 18))
+ 	for (long int k = 0; k < zdim; k++)
+ 	{
+@@ -1511,14 +1538,7 @@
+ 			const long int kip2 = kp2 + (long int)ip * ip;
+ 			RFLOAT *row = &DIRECT_A3D_ELEM(Mconv, k, i, 0);
+ 			for (long int j = 0; j < xdim; j++)
+-			{
+-				const int jp = (j < padhdim) ? (int)j : (int)j - pad_size;
+-				const RFLOAT rval = sqrt((RFLOAT)(kip2 + (long int)jp * jp)) * inv_scale;
+-				if (do_mask && rval > mask_lim)
+-					row[j] = 0.;
+-				else
+-					row[j] *= (tab_ftblob(rval) / normftblob);
+-			}
++				row[j] *= lut[kip2 + jp2_p[j]];
+ 		}
+ 	}
+ 
+@@ -1771,6 +1791,20 @@
+ 		Fnewweight.reshape(Fconv);
+ 		decenter(weight, Fnewweight, max_r2);
+ 		MultidimArray<RFLOAT> Mconv_buf;
++		std::vector<RFLOAT> blob_lut;
++		if (max_iter_preweight > 0)
++		{
++			const long int padhdim = pad_size / 2;
++			const long int max_abs = (long int)(pad_size - padhdim);
++			const long int max_r2_lut = (ref_dim == 2 ? 2L : 3L) * max_abs * max_abs;
++			const RFLOAT normftblob = tab_ftblob(0.);
++			const RFLOAT inv_scale = (RFLOAT)1. / (ori_size * padding_factor);
++			blob_lut.resize((size_t)(max_r2_lut + 1));
++			#pragma omp parallel for schedule(static) num_threads(r_thr) if(max_r2_lut >= 4096)
++			for (long int r2 = 0; r2 <= max_r2_lut; r2++)
++				blob_lut[(size_t)r2] = tab_ftblob(sqrt((RFLOAT)r2) * inv_scale) / normftblob;
++		}
++		const RFLOAT *blob_lut_p = blob_lut.empty() ? NULL : blob_lut.data();
+ 
+ 		RCTOC(ReconTimer,ReconS_5);
+ 		// Iterative algorithm as in  Eq. [14] in Pipe & Menon (1999)
+@@ -1798,7 +1832,7 @@
+ 
+ 			// convolute through Fourier-transform (as both grids are rectangular)
+ 			// Note that convoluteRealSpace acts on the complex array inside the transformer
+-			convoluteBlobRealSpaceBuf(transformer, false, ref_dim, pad_size, ori_size, padding_factor, tab_ftblob, Mconv_buf, r_thr);
++			convoluteBlobRealSpaceBuf(transformer, false, ref_dim, pad_size, ori_size, padding_factor, tab_ftblob, Mconv_buf, r_thr, blob_lut_p);
+ 
+ #ifdef DEBUG_RECONSTRUCT
+ 			RFLOAT w, corr_min = LARGE_NUMBER, corr_max = -LARGE_NUMBER, corr_avg=0., corr_nn=0.;
