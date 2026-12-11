@@ -282,3 +282,20 @@ def test_own_window_cut_fast_parity():
     assert np.array_equal(got[1], ref[1])
     assert np.array_equal(got[2], ref[2])
     assert np.array_equal(got[3], ref[3])
+
+
+def test_splat_add_cubes_fast_matches_volume():
+    from tt_cryo.refine import fast_ops, splat
+
+    rng = np.random.default_rng(42)
+    r, pf, C = 12, 2, splat.CUBE
+    org = splat.cubes(r, pf, C)
+    S = C + 1
+    sums = rng.standard_normal((len(org), S**3 * 3)).astype(np.float64)
+    shape = (2 * pf * r + 3, 2 * pf * r + 3, pf * r + 2)
+    init = (-(pf * r + 1), -(pf * r + 1))
+
+    ref = splat.volume(sums, org, shape, init, C)
+    out = np.zeros((*shape, 3), dtype=np.float64)
+    fast_ops.splat_add_cubes_fast(out, sums, org, shape, init, S)
+    np.testing.assert_allclose(out, ref, rtol=0.0, atol=1e-14)

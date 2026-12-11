@@ -137,6 +137,14 @@ def serve(vol, req, mem, make):
                 vol = None
             vol = make(r, pf, cap, icap)
         vol.batch(*views(mem, O, K, n, r))
+    elif req.get("compact"):
+        hdr = np.ndarray((2,), np.int64, mem)
+        if vol is None:
+            hdr[:] = (0, 0)
+        else:
+            hdr[:] = (vol.C, len(vol.org))
+            out = np.ndarray((len(vol.org), vol.S**3 * 3), np.float64, mem, 16)
+            out[:] = vol.read_cubes()
     else:
         Z, Y, X, iz, iy = req["dims"]
         out = np.ndarray((Z, Y, X, 3), np.float64, mem)
@@ -174,12 +182,16 @@ class Host:
         self.lib.splat_cube_batch(p(self.sums), p(self.tab), ctypes.c_uint32(len(self.org)), p(hdr), p(nrm), ctypes.c_uint32(len(hdr)),
                                   p(rows), ctypes.c_uint32(W), ctypes.c_uint32(self.S), ctypes.c_int32(self.r))
 
-    def read(self, shape, init):
-        """The volume in RELION's layout (volume()); the resident sums are zero afterwards."""
+    def read_cubes(self):
+        """Compact cube sums float64 [n_cubes, S^3 * 3]; the resident sums are zero afterwards."""
         out = np.zeros(self.sums.size // 3, np.uint64)
         self.lib.splat_cube_flt(self.sums.ctypes.data_as(ctypes.c_void_p), out.ctypes.data_as(ctypes.c_void_p), ctypes.c_uint64(out.size))
         self.sums[:] = 0
-        return volume(out.view(np.float64).reshape(len(self.org), -1), self.org, shape, init, self.C)
+        return out.view(np.float64).reshape(len(self.org), -1)
+
+    def read(self, shape, init):
+        """The volume in RELION's layout (volume()); the resident sums are zero afterwards."""
+        return volume(self.read_cubes(), self.org, shape, init, self.C)
 
 
 class Chip:
@@ -271,8 +283,11 @@ class Chip:
         """The integer sums as they are on the chip, uint32 [cubes, S^3 * 9] (Host.sums)."""
         return np.ascontiguousarray(self.ttnn.to_torch(self.vol).numpy()).view(np.uint32).reshape(len(self.org), -1)
 
+    def read_cubes(self):
+        """Compact cube sums float64 [n_cubes, S^3 * 3]; the resident sums are zero afterwards."""
+        self._run(3, 0, self.out)
+        return np.ascontiguousarray(self.ttnn.to_torch(self.out).numpy()).view(np.float64).reshape(len(self.org), -1)
+
     def read(self, shape, init):
         """The volume in RELION's layout (volume()); the resident sums are zero afterwards."""
-        self._run(3, 0, self.out)
-        f = np.ascontiguousarray(self.ttnn.to_torch(self.out).numpy()).view(np.float64).reshape(len(self.org), -1)
-        return volume(f, self.org, shape, init, self.C)
+        return volume(self.read_cubes(), self.org, shape, init, self.C)
