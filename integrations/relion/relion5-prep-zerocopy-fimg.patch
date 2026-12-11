@@ -1,0 +1,28 @@
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -412,9 +412,10 @@
+     for (int img_id = 0; img_id < sp.nr_images; img_id++)
+ 	{
+ 		CTIC(accMLO->timer,"init");
+-		MultidimArray<Complex > Fimg;
++		MultidimArray<Complex > &Fimg = op.Fimg.at(img_id);
+ 		MultidimArray<Complex > Faux;
+-		MultidimArray<RFLOAT> Fctf, FstMulti;
++		MultidimArray<RFLOAT> &Fctf = op.Fctf.at(img_id);
++		MultidimArray<RFLOAT> FstMulti;
+ 
+         // For 2D stacks in subtomogram averaging:
+         if (op.is_tomo)
+@@ -1101,10 +1102,7 @@
+ 		baseMLO->mydata.obsModel.divideByMtf(optics_group, Fimg);
+ 		CTOC(accMLO->timer,"selfApplyBeamTilt");
+ 
+-		// Store Fimg and Fctf
+-		op.Fimg.at(img_id) = Fimg;
+-		op.Fctf.at(img_id) = Fctf;
+-
++		// Fimg and Fctf are bound directly to op.Fimg.at(img_id) and op.Fctf.at(img_id) above.
+ #ifdef _TT_ENABLED
+ 		// TT_RELION_RECORD_PREP only: this particle's inputs and the five outputs, whichever path made them.
+ 		{

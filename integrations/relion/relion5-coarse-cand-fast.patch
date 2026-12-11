@@ -1,0 +1,202 @@
+diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_impl.h
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -17,6 +17,9 @@
+ #include "src/acc/tt/tt_bridge.h"
+ #include "src/acc/tt/tt_sums_record.h"
+ #endif
++#ifdef __AVX512F__
++#include <immintrin.h>
++#endif
+ 
+ #ifdef _CUDA_ENABLED
+ 	using deviceStream_t = cudaStream_t;
+@@ -180,6 +183,46 @@
+ 		long int group_id)
+ {
+ 
++	const size_t n = corr_img.getSize();
++	const bool do_cc = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
++	const bool do_ctf = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++	const XFLOAT myscale = baseMLO->mymodel.scale_correction[group_id];
++	const bool do_scale = baseMLO->do_scale_correction;
++	const XFLOAT scale2 = do_scale ? (myscale * myscale) : (XFLOAT)1;
++	if (!do_cc && sizeof(RFLOAT) == sizeof(double) && sizeof(XFLOAT) == sizeof(float))
++	{
++		const double * __restrict__ minv = (const double *)op.local_Minvsigma2.data;
++		const double * __restrict__ ctf = do_ctf ? (const double *)op.local_Fctf[img_id].data : NULL;
++		float * __restrict__ dst = (float *)corr_img.getHostPtr();
++		size_t i = 0;
++#ifdef __AVX512F__
++		const __m256 vscale2 = _mm256_set1_ps(scale2);
++		for (; i + 8 <= n; i += 8)
++		{
++			__m256 vf = _mm512_cvtpd_ps(_mm512_loadu_pd(minv + i));
++			if (do_ctf)
++			{
++				__m512d vc = _mm512_loadu_pd(ctf + i);
++				__m512d vd = _mm512_cvtps_pd(vf);
++				vf = _mm512_cvtpd_ps(_mm512_mul_pd(vd, _mm512_mul_pd(vc, vc)));
++			}
++			if (do_scale)
++				vf = _mm256_mul_ps(vf, vscale2);
++			_mm256_storeu_ps(dst + i, vf);
++		}
++#endif
++		for (; i < n; i++)
++		{
++			float v = (float)minv[i];
++			if (do_ctf)
++				v = (float)((double)v * (ctf[i] * ctf[i]));
++			if (do_scale)
++				v *= scale2;
++			dst[i] = v;
++		}
++		return;
++	}
++
+ 	// CC or not
+ 	if((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc)
+ 		for(size_t i = 0; i < corr_img.getSize(); i++)
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -1566,40 +1566,102 @@
+ 		// the orientation prior, as AccProjectorPlan::setup and the weight conversion read it
+-		lo.resize(plan.orientation_num);
++		const float *lo_ptr = NULL;
++		bool any_fin_lo = false;
+ 		if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
+ 		{
++			lo.resize(plan.orientation_num);
+ 			RFLOAT pdf = baseMLO->mymodel.pdf_class[iclass];
+ 			float v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
+ 			std::fill(lo.begin(), lo.end(), v);
++			lo_ptr = lo.data();
++			any_fin_lo = std::isfinite(v) && !lo.empty();
+ 		}
+ 		else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
+ 		{
+-			size_t last_idir = (size_t)-1;
+-			float last_v = 0.f;
+-			for (size_t i = 0; i < plan.orientation_num; i++)
++			struct CoarsePdfCache {
++				int iter = -1;
++				unsigned long iclass = (unsigned long)-1;
++				const void *pdf_data = NULL;
++				size_t ndir = 0;
++				std::vector<float> neg_log_pdf;
++				// Full per-orientation lo cache when coarseProjectionPlans is shared (not on-the-fly)
++				const void *iorient_data = NULL;
++				size_t ori_num = 0;
++				size_t nr_psi = 0;
++				size_t nr_orient = 0;
++				std::vector<float> lo_full;
++				bool any_fin = false;
++			};
++			static thread_local CoarsePdfCache pcache;
++			const MultidimArray<RFLOAT> &pdf_arr = baseMLO->mymodel.pdf_direction[iclass];
++			const size_t ndir = (size_t)NZYXSIZE(pdf_arr);
++			if (pcache.iter != baseMLO->iter || pcache.iclass != iclass
++			    || pcache.pdf_data != (const void *)pdf_arr.data || pcache.ndir != ndir)
+ 			{
+-				size_t idir = (plan.iorientclasses[i] - iclass * nr_orient) / sp.nr_psi;
+-				if (idir != last_idir)
++				pcache.iter = baseMLO->iter;
++				pcache.iclass = iclass;
++				pcache.pdf_data = (const void *)pdf_arr.data;
++				pcache.ndir = ndir;
++				pcache.neg_log_pdf.resize(ndir);
++				for (size_t d = 0; d < ndir; d++)
+ 				{
+-					last_idir = idir;
+-					RFLOAT pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[iclass], idir);
+-					last_v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++					RFLOAT pdf = DIRECT_MULTIDIM_ELEM(pdf_arr, d);
++					pcache.neg_log_pdf[d] = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
+ 				}
+-				lo[i] = last_v;
++				pcache.iorient_data = NULL;
++			}
++			if (!accMLO->generateProjectionPlanOnTheFly)
++			{
++				const void *iop = (const void *)plan.iorientclasses.getHostPtr();
++				if (pcache.iorient_data != iop || pcache.ori_num != plan.orientation_num
++				    || pcache.nr_psi != (size_t)sp.nr_psi || pcache.nr_orient != nr_orient)
++				{
++					pcache.iorient_data = iop;
++					pcache.ori_num = plan.orientation_num;
++					pcache.nr_psi = (size_t)sp.nr_psi;
++					pcache.nr_orient = nr_orient;
++					pcache.lo_full.resize(plan.orientation_num);
++					bool af = false;
++					const size_t cbase = iclass * nr_orient;
++					for (size_t i = 0; i < plan.orientation_num; i++)
++					{
++						size_t idir = (plan.iorientclasses[i] - cbase) / sp.nr_psi;
++						float v = pcache.neg_log_pdf[idir];
++						pcache.lo_full[i] = v;
++						if (!af && std::isfinite(v)) af = true;
++					}
++					pcache.any_fin = af;
++				}
++				lo_ptr = pcache.lo_full.data();
++				any_fin_lo = pcache.any_fin;
++			}
++			else
++			{
++				lo.resize(plan.orientation_num);
++				const size_t cbase = iclass * nr_orient;
++				for (size_t i = 0; i < plan.orientation_num; i++)
++				{
++					size_t idir = (plan.iorientclasses[i] - cbase) / sp.nr_psi;
++					float v = pcache.neg_log_pdf[idir];
++					lo[i] = v;
++					if (!any_fin_lo && std::isfinite(v)) any_fin_lo = true;
++				}
++				lo_ptr = lo.data();
+ 			}
+ 		}
+ 		else
+ 		{
++			lo.resize(plan.orientation_num);
+ 			for (size_t i = 0; i < plan.orientation_num; i++)
+ 			{
+ 				size_t iorient = plan.iorientclasses[i] - iclass * nr_orient;
+ 				size_t idir = iorient / sp.nr_psi, ipsi = iorient % sp.nr_psi;
+ 				RFLOAT pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
+-				lo[i] = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++				float v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++				lo[i] = v;
++				if (!any_fin_lo && std::isfinite(v)) any_fin_lo = true;
+ 			}
++			lo_ptr = lo.data();
+ 		}
+ 
+-		bool any_fin_lo = false;
+-		for (size_t i = 0; i < lo.size(); i++)
+-			if (std::isfinite(lo[i])) { any_fin_lo = true; break; }
+ 		if (!any_fin_lo)
+ 			continue;
+@@ -1615,17 +1670,19 @@
+ 				~plan.eulers, trans_x, trans_y,
+ 				Fimg_real, Fimg_imag, corr_img,
+-				lo.data(), lt.data(),
++				lo_ptr, lt.data(),
+ 				idx.data(), val.data(), cap, &best,
+ 				(long)plan.orientation_num, (long)translation_num, (long)image_size);
+ 		if (n < 0)
+ 			return false;
++		c_idx.reserve(c_idx.size() + (size_t)n);
++		c_e.reserve(c_e.size() + (size_t)n);
+ 		for (long k = 0; k < n; k++)
+ 		{
+ 			size_t i = idx[k] / translation_num, itrans = idx[k] % translation_num;
+ 			double e = (double)val[k] + best;
+ 			c_idx.push_back(plan.iorientclasses[i] * translation_num + itrans);
+ 			c_e.push_back(e);
+-			d2min = std::min(d2min, e - (double)lo[i] - (double)lt[itrans]);
++			d2min = std::min(d2min, e - (double)lo_ptr[i] - (double)lt[itrans]);
+ 		}
+ 	}
+ 	if (c_idx.empty())
