@@ -1015,8 +1015,8 @@ def splat_volume(out_mv, Z, Y, X, init_z, init_y):
             vol = s.splat_read((Z, Y, X), (init_z, init_y))
             with out_lock:
                 dst += vol
-    # Serialize per-rank chip reads on large Nyquist volumes (>1 GB) to avoid 32x simultaneous D2H RAM spikes.
-    n_workers = 1 if (Z * Y * X * 24 > (1 << 30)) else len(active)
+    # Cap per-rank concurrent chip reads on Nyquist volumes (>3 GB) to bound D2H RAM spikes.
+    n_workers = min(len(active), 2) if (Z * Y * X * 24 > 3 * (1 << 30)) else len(active)
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
         futs = {pool.submit(_read_one, s): s for s in active}
         for fut in as_completed(futs):
