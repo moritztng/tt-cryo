@@ -330,7 +330,7 @@ class Chip:
 
     def read_cubes(self):
         """Compact cube sums float64 [n_cubes, S^3 * 3]; the resident sums are zero afterwards."""
-        out = self._put(np.zeros((len(self.org), self.S**3 * 6), np.uint32))
+        out = self.ttnn.empty((len(self.org), self.S**3 * 6), dtype=self.ttnn.int32, layout=self.ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=self.ttnn.DRAM_MEMORY_CONFIG)
         try:
             self._run(3, 0, out)
             return np.ascontiguousarray(self.ttnn.to_torch(out).numpy()).view(np.float64).reshape(len(self.org), -1)
