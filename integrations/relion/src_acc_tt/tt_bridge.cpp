@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
 #ifdef _TT_ENABLED
 
 #include "src/acc/tt/tt_bridge.h"

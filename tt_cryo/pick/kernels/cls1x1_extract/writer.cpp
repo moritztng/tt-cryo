@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: © 2026 Moritz / ai& Bio
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Moritz Thüning
+// SPDX-License-Identifier: MIT
 //
 // Extracts col 0 from each 32x32 bf16 classifier tile in cb16 directly to DRAM ROW_MAJOR (total_tiles, 32).
 

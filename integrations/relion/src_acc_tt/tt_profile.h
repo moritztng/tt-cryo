@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
 /* tt_profile.h -- by-stage wall-clock accounting for RELION's accelerated E-step.
  *
  * Why this file exists. RELION's ALTCPU path has no observable stage breakdown, for two independent
