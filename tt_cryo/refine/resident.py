@@ -130,6 +130,19 @@ SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
 # a loaded host a phase runs well over its shortest ever, and the wait after the sleep is a spinning thread. A sleep
 # that overshoots is booked as the phase's time, so the prediction comes back down by SYNC_SLEEP a run.
 SYNC_RECENT = int(os.environ.get("TT_RELION_SYNC_RECENT", "8"))
+# TT_RELION_SYNC_QUANTILE=<q>: quantile of recent phase times used by SYNC_SLEEP (0.0 = min, 0.5 = median). On a
+# CPU-saturated Galaxy host, 0.5 avoids min-biased under-sleeping that burns thousands of CPU-s in synchronize_device.
+SYNC_QUANTILE = max(0.0, min(1.0, float(os.environ.get("TT_RELION_SYNC_QUANTILE", "0.0"))))
+
+
+def _pred_val(p):
+    if not p:
+        return 0.0
+    if SYNC_QUANTILE <= 0.0 or len(p) == 1:
+        return min(p)
+    s = sorted(p)
+    idx = min(len(s) - 1, int(SYNC_QUANTILE * (len(s) - 1)))
+    return s[idx]
 # Column tiles per unit of the own-form products (0: one unit per particle and digit, the widest). The fused product
 # hands whole units (digit k, row block, column block) to cores and unit k costs k + 1 digit pairs: q particles of
 # one row tile and one column block are q n unequal units, fewer than the cores of a chip, so the largest unit sets
@@ -342,7 +355,7 @@ class Resident:
         slept = 0.0
         if SYNC_SLEEP > 0 and key is not None:
             key = (name,) + tuple(key)
-            due = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per
+            due = t0 + SYNC_SLEEP * _pred_val(self.pred.get(key)) * per
             d = due - time.time()
             hook = getattr(self, "hook", None)     # (a test may make a Resident without __init__)
             if d > 0.003 and hook is not None:
@@ -381,7 +394,7 @@ class Resident:
         """SYNC_SLEEP + OVERLAP hook + synchronize_device without modifying phase totals (for sub-steps inside a phase)."""
         slept = 0.0
         if SYNC_SLEEP > 0 and key is not None:
-            due = t0 + SYNC_SLEEP * min(self.pred.get(key) or [0.0]) * per
+            due = t0 + SYNC_SLEEP * _pred_val(self.pred.get(key)) * per
             d = due - time.time()
             hook = getattr(self, "hook", None)
             if d > 0.003 and hook is not None:
