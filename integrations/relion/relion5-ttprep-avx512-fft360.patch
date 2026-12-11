@@ -1,0 +1,54 @@
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -531,6 +531,43 @@
+                 }
+                 else
+                 {
++#if defined(__x86_64__)
++                    if (n == 360 && sizeof(RFLOAT) == sizeof(double) && TTPrep::has_fft360_avx512())
++                    {
++                        float bg = 0.0f;
++                        if (tt_raw_img)
++                            TTPrep::shift_bg_nocenter(tt_raw_img, n, normcorr_val, dx, dy, tables, shifted, bg);
++                        else if (tt_img)
++                            TTPrep::shift_bg_nocenter(tt_img->data, n, normcorr_val, dx, dy, tables, shifted, bg);
++                        else
++                            TTPrep::shift_bg_nocenter(img().data, n, normcorr_val, dx, dy, tables, shifted, bg);
++
++                        TTPrep::forward_360_window_f64_centered(tables, shifted, cur, scale, (double*)Fnomask.data, false, 0, nullptr);
++                        baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fnomask);
++                        baseMLO->mydata.obsModel.divideByMtf(optics_group, Fnomask);
++
++                        TTPrep::mask_inplace_nocenter(tables, bg, shifted);
++                        op.highres_Xi2_img.at(img_id) = 0.;
++                        bool power_hit = false;
++                        if (cur < n)
++                        {
++                            op.power_img.at(img_id).resize(n/2 + 1);
++                            power_hit = TTPrep::power_cache_lookup(part_id, dx, dy, tables, normcorr_val, cur/2 + 1,
++                                                                   op.power_img.at(img_id).data, op.highres_Xi2_img.at(img_id));
++                        }
++                        const bool need_power = (cur < n && !power_hit);
++                        double hxi2 = TTPrep::forward_360_window_f64_centered(
++                            tables, shifted, cur, scale, (double*)Fimg.data,
++                            need_power, cur/2 + 1, need_power ? op.power_img.at(img_id).data : nullptr);
++                        if (need_power)
++                        {
++                            op.highres_Xi2_img.at(img_id) = hxi2;
++                            TTPrep::power_cache_store(part_id, dx, dy, tables, normcorr_val, op.power_img.at(img_id).data);
++                        }
++                    }
++                    else
++#endif
++                    {
+                     float bg = 0.0f;
+                     if (tt_raw_img)
+                         TTPrep::shift_center_bg(tt_raw_img, n, normcorr_val, dx, dy, tables, shifted, work.real, bg);
+@@ -568,6 +605,7 @@
+                         op.highres_Xi2_img.at(img_id) = TTPrep::power(tables, fouriers, scale, cur/2 + 1, op.power_img.at(img_id).data);
+                         TTPrep::power_cache_store(part_id, dx, dy, tables, normcorr_val, op.power_img.at(img_id).data);
+                     }
++                    }
+                 }
+             }
+             CTOC(accMLO->timer,"ttPrep");
