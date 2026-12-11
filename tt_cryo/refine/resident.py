@@ -2283,15 +2283,30 @@ class Resident:
                     ids = sel[p0:p0 + qmax]
                     if len(ids) == N and ids[0] == 0 and ids[-1] == N - 1:
                         n_oi = len(eul)
-                        rot = np.zeros((n_oi, 8), np.float32)
-                        rot[:, :6] = self._rot6(eul)
-                        rot[:, 6] = np.repeat(np.arange(N), on)
+                        e_src = eul
+                        on_sel = on
                     else:
                         oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
                         n_oi = len(oi)
-                        rot = np.zeros((n_oi, 8), np.float32)
-                        rot[:, :6] = self._rot6(eul[oi])
-                        rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
+                        e_src = eul[oi]
+                        on_sel = on[ids]
+                    rbuf = getattr(self, "_rot_buf", None)
+                    if rbuf is None or rbuf.shape[0] < n_oi:
+                        rbuf = np.empty((max(n_oi, 4096), 8), np.float32)
+                        self._rot_buf = rbuf
+                    rot = rbuf[:n_oi]
+                    pf = np.float32(self.pf)
+                    np.multiply(e_src[:, 0], pf, out=rot[:, 0])
+                    np.multiply(e_src[:, 1], pf, out=rot[:, 1])
+                    np.multiply(e_src[:, 3], pf, out=rot[:, 2])
+                    np.multiply(e_src[:, 4], pf, out=rot[:, 3])
+                    if (getattr(self, "geom", None) or {}).get("is_2d"):
+                        rot[:, 4:6] = 0.0
+                    else:
+                        np.multiply(e_src[:, 6], pf, out=rot[:, 4])
+                        np.multiply(e_src[:, 7], pf, out=rot[:, 5])
+                    rot[:, 6] = np.repeat(np.arange(len(ids), dtype=np.float32), on_sel)
+                    rot[:, 7] = 0.0
                     if not chip:
                         img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
                         for j, i in enumerate(ids):

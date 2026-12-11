@@ -216,9 +216,19 @@ class Chip:
         self.procs = procs                                  # 2: both dataflow processors of a tile, a cube each
         tab, self.share, _ = deal(self.org, ncores * procs, C)
         self.tab = self._put(tab.reshape(1, -1))
-        self.vol = self._put(np.zeros((len(self.org), self.S**3 * 9), np.uint32))
+        try:
+            self.vol = ttnn.zeros((len(self.org), self.S**3 * 9), dtype=ttnn.int32,
+                                  layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
+        except Exception:
+            self.vol = self._put(np.zeros((len(self.org), self.S**3 * 9), np.uint32))
         self.out = None
         self.head, self.norm = self._put(np.zeros((2 * planes, HW), np.uint32)), self._put(np.zeros((1, planes * 3), np.uint32))
+        self._hdr = np.zeros((2 * planes, HW), np.uint32)
+        self._nrm = np.zeros((1, planes * 3), np.uint32)
+        self._prev_h = 0
+        self._prev_m = 0
+        self._img = None
+        self._prev_n = 0
         self.src = str(kernel_dir("splat_cube") / "reader.cpp")
         self.t = (0.0, 0.0)                                 # the last batch's upload and run seconds
         self._pred = {}                                     # (mode, r, pf) -> recent per-unit durations for SYNC_SLEEP
@@ -308,9 +318,27 @@ class Chip:
         t0 = time.perf_counter()
         h, m = planes(eul, self.pf, np.asarray(wimg, np.int64) * R, cnt, np.asarray(timg, np.int64) * R, tw)
         assert len(m) <= self.O
-        hdr, nrm = np.zeros((2 * self.O, HW), np.uint32), np.zeros((1, self.O * 3), np.uint32)
-        hdr[:len(h)], nrm[0, :m.size] = h, m.reshape(-1)
-        img = np.asarray(rows, np.float32).reshape(n * R, W * 2)
+        nh_new, nm_new = len(h), m.size
+        hdr, nrm = self._hdr, self._nrm
+        hdr[:nh_new] = h
+        if nh_new < self._prev_h:
+            hdr[nh_new:self._prev_h] = 0
+        self._prev_h = nh_new
+        nrm[0, :nm_new] = m.reshape(-1)
+        if nm_new < self._prev_m:
+            nrm[0, nm_new:self._prev_m] = 0
+        self._prev_m = nm_new
+        img_src = np.asarray(rows, np.float32).reshape(n * R, W * 2)
+        if n == self.I:
+            img = img_src
+        else:                                               # the program is built for `images` images: a short batch is padded
+            if self._img is None:
+                self._img = np.zeros((self.I * R, W * 2), np.float32)
+            self._img[:n * R] = img_src
+            if n < self._prev_n:
+                self._img[n * R:self._prev_n * R] = 0
+            self._prev_n = n
+            img = self._img
         old_head, old_norm = self.head, self.norm
         self.head, self.norm, img_t = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
         if old_head is not None:
@@ -330,10 +358,16 @@ class Chip:
 
     def read_cubes(self):
         """Compact cube sums float64 [n_cubes, S^3 * 3]; the resident sums are zero afterwards."""
-        out = self.ttnn.empty((len(self.org), self.S**3 * 6), dtype=self.ttnn.int32, layout=self.ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=self.ttnn.DRAM_MEMORY_CONFIG)
+        out = self.ttnn.allocate_tensor_on_device(
+            self.ttnn.Shape([len(self.org), self.S**3 * 6]),
+            self.ttnn.int32, self.ttnn.ROW_MAJOR_LAYOUT, self.dev, self.ttnn.DRAM_MEMORY_CONFIG,
+        )
         try:
             self._run(3, 0, out)
-            return np.ascontiguousarray(self.ttnn.to_torch(out).numpy()).view(np.float64).reshape(len(self.org), -1)
+            arr = self.ttnn.to_torch(out).numpy()
+            if not arr.flags.c_contiguous:
+                arr = np.ascontiguousarray(arr)
+            return arr.view(np.float64).reshape(len(self.org), -1)
         finally:
             self.ttnn.deallocate(out)
 
