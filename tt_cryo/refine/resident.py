@@ -365,10 +365,11 @@ class Resident:
             if p is None:
                 self.pred[key] = []
             elif slept > 0.0 and (t1 - t_sync) < 0.0005:
-                # Overshot the chip: decay aggressively instead of feeding our own sleep back into pred.
+                # Overshot the chip: nudge prediction down gently without ratcheting into heavy busy-spin.
                 if p:
-                    p[:] = [min(p) * 0.9]
-            elif dt < 1.5:
+                    p.append(min(p) * 0.98)
+                    p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
+            elif dt < 4.0 and (not p or (dt / per) < 4.0 * max(p)):
                 p.append(dt / per)
                 p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
         return t1
@@ -399,10 +400,11 @@ class Resident:
             if p is None:
                 self.pred[key] = []
             elif slept > 0.0 and (t1 - t_sync) < 0.0005:
-                # Overshot the chip: decay aggressively instead of feeding our own sleep back into pred.
+                # Overshot the chip: nudge prediction down gently without ratcheting into heavy busy-spin.
                 if p:
-                    p[:] = [min(p) * 0.9]
-            elif dt < 1.5:
+                    p.append(min(p) * 0.98)
+                    p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
+            elif dt < 4.0 and (not p or (dt / per) < 4.0 * max(p)):
                 p.append(dt / per)
                 p[:] = p[-SYNC_RECENT:] if SYNC_RECENT else [min(p)]
         return t1
