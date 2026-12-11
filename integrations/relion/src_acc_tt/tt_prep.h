@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: GPL-2.0-only
-
 /* tt_prep.h -- a particle's masked and unmasked transforms without per-particle setup.
  *
  * getFourierTransformsAndCtfs does, per particle and per iteration: scale by the norm correction, move by
@@ -85,17 +83,39 @@ void forward(const Tables &t, const float *real, float *freq, int columns);
 template <typename R>
 inline void shift(const R *img, int n, float norm, int dx, int dy, float *out)
 {
-	memset(out, 0, sizeof(float) * (size_t)n * n);
+	if (dx >= n || dx <= -n || dy >= n || dy <= -n)
+	{
+		memset(out, 0, sizeof(float) * (size_t)n * n);
+		return;
+	}
 	const int x0 = dx < 0 ? -dx : 0, x1 = dx > 0 ? n - dx : n;
 	const int y0 = dy < 0 ? -dy : 0, y1 = dy > 0 ? n - dy : n;
+	if (dy > 0)
+		memset(out, 0, sizeof(float) * (size_t)dy * n);
+	else if (dy < 0)
+		memset(out + (size_t)(n + dy) * n, 0, sizeof(float) * (size_t)(-dy) * n);
+	const int len = x1 - x0;
 	for (int y = y0; y < y1; y++)
 	{
 		const R *s = img + (size_t)y * n;
-		float *d = out + (size_t)(y + dy) * n + dx;
-		if (norm != 1)
+		float *row = out + (size_t)(y + dy) * n;
+		if (dx > 0)
+			memset(row, 0, sizeof(float) * (size_t)dx);
+		else if (dx < 0)
+			memset(row + (n + dx), 0, sizeof(float) * (size_t)(-dx));
+		float *d = row + dx;
+		if (norm != 1.0f)
+		{
 			for (int x = x0; x < x1; x++) d[x] = (float)s[x] * norm;
+		}
+		else if (sizeof(R) == sizeof(float))
+		{
+			memcpy(d + x0, s + x0, sizeof(float) * (size_t)len);
+		}
 		else
+		{
 			for (int x = x0; x < x1; x++) d[x] = (float)s[x];
+		}
 	}
 }
 
@@ -152,18 +172,29 @@ public:
 	void put(const char *name, const char *dtype, const void *data, size_t item, long ydim, long xdim);
 };
 
-// TT_RELION_PREP_CACHE=1: per-rank in-RAM cache of unscaled (normcorr=1) Fnomask, Fimg, power_img,
-// highres_Xi2_img, and Fctf keyed by (part_id, dx, dy, cur, n). Bounded by TT_RELION_PREP_CACHE_MB
-// (default 20480 MB per rank) so it cannot OOM.
+// TT_RELION_PREP_CACHE=1: shared-memory (TT_RELION_PREP_CACHE_SHM) or per-rank in-RAM cache
+// of unscaled (normcorr=1) full n x (n/2+1) Fnomask, Fimg, and power_img keyed by
+// (part_id, dx, dy, n), independent of cur. Bounded by TT_RELION_PREP_CACHE_MB (default 20480 MB).
 bool cache_enabled();
+bool cache_can_store(long part_id, int n);
 bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float normcorr,
                           double *fnomask_out, double *fimg_out,
                           double *power_out, double &highres_xi2_out);
-void cache_store_img_f64(long part_id, int dx, int dy, int cur, int n,
-                         const double *fnomask_base, const double *fimg_base,
-                         const double *power_base, double highres_xi2_base);
+void cache_store_img_f64_full(long part_id, int dx, int dy, int n,
+                              const double *fnomask_full_f64,
+                              const float *fouriers_full_f32, float scale,
+                              const double *power_full_f64);
 bool cache_lookup_ctf(long part_id, int ydim, int xdim, double *ctf_out);
 void cache_store_ctf(long part_id, int ydim, int xdim, const double *ctf_in);
+
+// Vectorized translation_2 (Complex<double> -> float re/im with optional CTF division) and
+// translation_3 (paired Complex<double> -> float re/im deinterleave) helpers.
+void trans2_pack(const double *fimg_reim, const double *ctf,
+                 float *dst_re, float *dst_im, size_t n,
+                 float inv_scale, bool do_ctf_div);
+void trans3_deinterleave(const double *dm_reim, const double *dn_reim,
+                         float *dst_re, float *dst_im,
+                         float *dst_nre, float *dst_nim, size_t n);
 
 }
 
