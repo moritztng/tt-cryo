@@ -326,7 +326,11 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
 
     ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
     grid_sig = 0 if full_grid else O
-    tsig = lambda t: (int(t.layout), int(t.shape[-1]), int(t.dtype)) if hasattr(t, "layout") else (0, 0, 0)  # noqa: E731
+    tsig = lambda t: (  # noqa: E731
+        getattr(t.layout, "value", str(t.layout)),
+        int(t.shape[-1]),
+        getattr(t.dtype, "value", str(t.dtype)),
+    ) if hasattr(t, "layout") else (None, 0, None)
     plan_key = (
         int(g.x), int(g.y), grid_sig, T, NG, fold, OB, ca_pre, NA, SP, id(dev), PROJ_OB_PIPE, AHEAD,
         tsig(table), tsig(pix), tsig(rot), tsig(img), tsig(out), tsig(lane_map),
