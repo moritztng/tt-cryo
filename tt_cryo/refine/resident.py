@@ -24,7 +24,7 @@ import ttnn
 
 from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, project_2d_multi_host,
                        dense_window_cut_fast, nx_f64_fast, shift_operands_kchip_fast, shift_operands_reim_fast, slot_to_dst_flat, slot_to_dst_rm,
-                       unpack_fold_fast, unpack_shells_fast, window_cut_fast)
+                       own_window_cut_fast, unpack_fold_fast, unpack_shells_fast, window_cut_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
 from .d2_assemble import d2_assemble, shift_combine, shift_turn_combine, shift_turn_combine_reim
 
@@ -2300,7 +2300,36 @@ class Resident:
             out.append((parts, (AA + X2 - parts) / 2, AA))
         return out
 
-    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y, ires=None, shells=0, pre=None, out_rows=None, out_d2=None):
+    def _own_window_cut(self, blocks, lo, lt, on, nt, window):
+        """Candidate window over per-particle d2_own blocks [nt_i, on_i]: (rr, oo, dl, best)."""
+        fast = own_window_cut_fast(blocks, lo, lt, on, nt, window)
+        if fast is not None:
+            self.c["cand"] = self.c.get("cand", 0) + len(fast[0])
+            return fast
+        lo64 = np.asarray(lo, np.float64)
+        lt64 = np.asarray(lt, np.float64)
+        r0, e0 = 0, 0
+        rrs, oos, dls, bests = [], [], [], np.empty(len(blocks), np.float64)
+        for i, blk in enumerate(blocks):
+            nt_i, on_i = int(nt[i]), int(on[i])
+            e = blk.astype(np.float64) + lo64[e0:e0 + on_i][None, :] + lt64[r0:r0 + nt_i][:, None]
+            b = float(e.min())
+            assert np.isfinite(b), "a particle's window missed its own best sample"
+            bests[i] = b
+            dl = e - b
+            r, o = np.nonzero(dl < window)
+            rrs.append(r.astype(np.int32) + np.int32(r0))
+            oos.append(o.astype(np.int32))
+            dls.append(dl[r, o].astype(np.float32))
+            r0 += nt_i
+            e0 += on_i
+        rr = np.concatenate(rrs) if rrs else np.empty(0, np.int32)
+        oo = np.concatenate(oos) if oos else np.empty(0, np.int32)
+        dl = np.concatenate(dls) if dls else np.empty(0, np.float32)
+        self.c["cand"] = self.c.get("cand", 0) + len(rr)
+        return rr, oo, dl, bests
+
+    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y, ires=None, shells=0, pre=None, out_rows=None, out_d2=None, prior=None):
         """Every particle against its own orientations: a list of float32 [T_i, on_i]. eul [sum(on), 9] in particle
         order, on [N] the particles' set sizes; xr, xi, w, tx, ty, pn as in d2.
 
@@ -2357,6 +2386,7 @@ class Resident:
             finally:
                 self.set_pixels(key, None, None)
         if OWN_DIRECT:
+            d2_target = None if prior is not None else out_d2
             if self.dev is not None and self.P < self.NC * 1024 - 64 and int(os.environ.get("TT_RELION_BAL", "1")):
                 key = self.pkey
                 bx_far, by_far, bx, by, pix_i32, dst_flat, NC = self._get_bal_layout(key, x, y)
@@ -2364,10 +2394,12 @@ class Resident:
                 try:
                     if pre is None and SHIFT and self._turns_ok(bx, by):
                         pre = self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
-                    return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, bx, by, t0, pre=pre, out_d2=out_d2)
+                    got = self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, bx, by, t0, pre=pre, out_d2=d2_target)
                 finally:
                     self.set_pixels(key, x, y)
-            return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=pre, out_d2=out_d2)
+            else:
+                got = self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=pre, out_d2=d2_target)
+            return self._own_window_cut(got, prior[0], prior[1], on, nt, prior[2]) if prior is not None else got
         R1 = -(-int(nt.max()) // 32) * 32
         assert R1 <= RBLK, "more translations per particle than a row block holds"
         On = -(-int(on.max()) // 32) * 32
@@ -2451,4 +2483,4 @@ class Resident:
         c = self.c
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"], c["rows_padded"] = c["batches"] + 1, c["rows"] + len(pn), c["rows_padded"] + N * R1
-        return out
+        return self._own_window_cut(out, prior[0], prior[1], on, nt, prior[2]) if prior is not None else out
