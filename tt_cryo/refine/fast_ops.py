@@ -19,6 +19,9 @@ _C_SRC = r"""
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 void direct_operands_c(const float *xr, const float *xi, const float *w,
                        const int32_t *pix, const int32_t *dst_flat,
@@ -58,25 +61,36 @@ void direct_operands_c(const float *xr, const float *xi, const float *w,
     }
 }
 
-void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
-                          const int32_t *pix, const int32_t *dst_rm,
-                          float *out, int N, int N_pad, int P, int n_pix, int NC) {
+void direct_operands_rm_c(const float * __restrict__ xr, const float * __restrict__ xi, const float * __restrict__ w,
+                          const int32_t * __restrict__ pix, const int32_t * __restrict__ dst_rm,
+                          float * __restrict__ out, int N, int N_pad, int P, int n_pix, int NC) {
     const size_t pstride = (size_t)NC * 3072;
     if (pix == NULL) {
         #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)P >= 32768)
         for (int i = 0; i < N; i++) {
-            const float *rx = xr + (size_t)i * P;
-            const float *ix = xi + (size_t)i * P;
-            const float *wx = w  + (size_t)i * P;
-            float *o = out + (size_t)i * pstride;
+            const float * __restrict__ rx = xr + (size_t)i * P;
+            const float * __restrict__ ix = xi + (size_t)i * P;
+            const float * __restrict__ wx = w  + (size_t)i * P;
+            float * __restrict__ o = out + (size_t)i * pstride;
             for (int c = 0; c < NC; c++) {
                 int j0 = c * 1024;
                 int rem = P - j0;
                 int cnt = rem > 1024 ? 1024 : (rem > 0 ? rem : 0);
-                float *og  = o + (size_t)c * 3072;
-                float *or_ = og + 1024;
-                float *oi_ = og + 2048;
-                for (int l = 0; l < cnt; l++) {
+                float * __restrict__ og  = o + (size_t)c * 3072;
+                float * __restrict__ or_ = og + 1024;
+                float * __restrict__ oi_ = og + 2048;
+                int l = 0;
+#if defined(__AVX512F__)
+                for (; l + 8 <= cnt; l += 8) {
+                    __m512d gd = _mm512_sqrt_pd(_mm512_cvtps_pd(_mm256_loadu_ps(wx + j0 + l)));
+                    __m512d rd = _mm512_cvtps_pd(_mm256_loadu_ps(rx + j0 + l));
+                    __m512d id = _mm512_cvtps_pd(_mm256_loadu_ps(ix + j0 + l));
+                    _mm256_storeu_ps(og  + l, _mm512_cvtpd_ps(gd));
+                    _mm256_storeu_ps(or_ + l, _mm512_cvtpd_ps(_mm512_mul_pd(gd, rd)));
+                    _mm256_storeu_ps(oi_ + l, _mm512_cvtpd_ps(_mm512_mul_pd(gd, id)));
+                }
+#endif
+                for (; l < cnt; l++) {
                     double g = sqrt((double)wx[j0 + l]);
                     og[l]  = (float)g;
                     or_[l] = (float)(g * (double)rx[j0 + l]);
@@ -96,12 +110,42 @@ void direct_operands_rm_c(const float *xr, const float *xi, const float *w,
     } else {
         #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
         for (int i = 0; i < N; i++) {
-            const float *rx = xr + (size_t)i * P;
-            const float *ix = xi + (size_t)i * P;
-            const float *wx = w  + (size_t)i * P;
-            float *o = out + (size_t)i * pstride;
+            const float * __restrict__ rx = xr + (size_t)i * P;
+            const float * __restrict__ ix = xi + (size_t)i * P;
+            const float * __restrict__ wx = w  + (size_t)i * P;
+            float * __restrict__ o = out + (size_t)i * pstride;
             memset(o, 0, (size_t)pstride * sizeof(float));
-            for (int j = 0; j < n_pix; j++) {
+            int j = 0;
+#if defined(__AVX512F__)
+            for (; j + 8 <= n_pix; j += 8) {
+                __m256i vp = _mm256_loadu_si256((const __m256i *)(pix + j));
+                __m256 fw = _mm256_i32gather_ps(wx, vp, 4);
+                __m256 fr = _mm256_i32gather_ps(rx, vp, 4);
+                __m256 fi = _mm256_i32gather_ps(ix, vp, 4);
+                __m512d gd = _mm512_sqrt_pd(_mm512_cvtps_pd(fw));
+                __m256 fg = _mm512_cvtpd_ps(gd);
+                __m256 fgr = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fr)));
+                __m256 fgi = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fi)));
+                int d0 = dst_rm[j];
+                if (dst_rm[j + 7] == d0 + 7) {
+                    _mm256_storeu_ps(o + d0,        fg);
+                    _mm256_storeu_ps(o + d0 + 1024, fgr);
+                    _mm256_storeu_ps(o + d0 + 2048, fgi);
+                } else {
+                    float tg[8], tgr[8], tgi[8];
+                    _mm256_storeu_ps(tg, fg);
+                    _mm256_storeu_ps(tgr, fgr);
+                    _mm256_storeu_ps(tgi, fgi);
+                    for (int k = 0; k < 8; k++) {
+                        int d = dst_rm[j + k];
+                        o[d]        = tg[k];
+                        o[d + 1024] = tgr[k];
+                        o[d + 2048] = tgi[k];
+                    }
+                }
+            }
+#endif
+            for (; j < n_pix; j++) {
                 int p = pix[j];
                 double g = sqrt((double)wx[p]);
                 int d = dst_rm[j];
@@ -701,9 +745,12 @@ int64_t window_cut_idx_count_c(int n_chunks,
         if (!isfinite(best[p])) return -2;
     }
     int64_t total = 0;
+    double *bp_r = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
+    if (!bp_r) return -1;
+    for (int64_t r = 0; r < R; r++) bp_r[r] = best[pn[r]];
     for (int c = 0; c < n_chunks; c++) {
-        const int64_t *idx = idx_ptrs[c];
-        const float *vv = vv_ptrs[c];
+        const int64_t * __restrict__ idx = idx_ptrs[c];
+        const float * __restrict__ vv = vv_ptrs[c];
         int64_t len = lens[c];
         uint64_t O_c = (uint64_t)O_arr[c];
         if (O_c == 0) continue;
@@ -711,13 +758,14 @@ int64_t window_cut_idx_count_c(int n_chunks,
         for (int64_t i = 0; i < len; i++) {
             int64_t r_dev = _fast_div_idx((uint64_t)idx[i], O_c, inv_O);
             int64_t r = row_of[r_dev];
-            double dl = 2.0 * (double)vv[i] + plt[r] - best[pn[r]];
+            double dl = 2.0 * (double)vv[i] + plt[r] - bp_r[r];
             if (dl < window) {
                 row_cnt[r]++;
                 total++;
             }
         }
     }
+    free(bp_r);
     return total;
 }
 
@@ -737,8 +785,9 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
     int64_t *cur = (int64_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int64_t));
     uint8_t *sorted = (uint8_t *)malloc((size_t)(R > 0 ? R : 1));
     int32_t *last_o = (int32_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int32_t));
-    if (!off || !cur || !sorted || !last_o) {
-        free(off); free(cur); free(sorted); free(last_o);
+    double *bp_r = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
+    if (!off || !cur || !sorted || !last_o || !bp_r) {
+        free(off); free(cur); free(sorted); free(last_o); free(bp_r);
         return -1;
     }
     off[0] = 0;
@@ -749,11 +798,12 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
         cur[r] = off[r];
         sorted[r] = 1;
         last_o[r] = INT32_MIN;
+        bp_r[r] = best[pn[r]];
         if (cnt > max_cnt) max_cnt = cnt;
     }
     for (int c = 0; c < n_chunks; c++) {
-        const int64_t *idx = idx_ptrs[c];
-        const float *vv = vv_ptrs[c];
+        const int64_t * __restrict__ idx = idx_ptrs[c];
+        const float * __restrict__ vv = vv_ptrs[c];
         int64_t len = lens[c];
         uint64_t O_c = (uint64_t)O_arr[c];
         int64_t o0_c = o0_arr[c];
@@ -763,7 +813,7 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
             uint64_t u = (uint64_t)idx[i];
             int64_t r_dev = _fast_div_idx(u, O_c, inv_O);
             int64_t r = row_of[r_dev];
-            double dl = 2.0 * (double)vv[i] + plt[r] - best[pn[r]];
+            double dl = 2.0 * (double)vv[i] + plt[r] - bp_r[r];
             if (dl < window) {
                 int64_t pos = cur[r]++;
                 int32_t o32 = (int32_t)((int64_t)(u - (uint64_t)r_dev * O_c) + o0_c);
@@ -780,7 +830,7 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
         float *tmp_d = (float *)malloc((size_t)max_cnt * sizeof(float));
         if (!tmp_o || !tmp_d) {
             free(tmp_o); free(tmp_d);
-            free(off); free(cur); free(sorted); free(last_o);
+            free(off); free(cur); free(sorted); free(last_o); free(bp_r);
             return -1;
         }
         for (int64_t r = 0; r < R; r++) {
@@ -796,6 +846,7 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
     free(cur);
     free(sorted);
     free(last_o);
+    free(bp_r);
     return 0;
 }
 

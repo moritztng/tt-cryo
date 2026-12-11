@@ -1,0 +1,72 @@
+diff --git a/src/ml_optimiser.cpp b/src/ml_optimiser.cpp
+--- a/src/ml_optimiser.cpp
++++ b/src/ml_optimiser.cpp
+@@ -6908,14 +6908,19 @@
+     {
+         exp_current_image_size = image_current_size[optics_group];
+     }
+-    bool do_ctf_invsig = (exp_local_Fctf.size() > 0) ? YSIZE(exp_local_Fctf[0])  != exp_current_image_size : true; // size has changed
++    bool do_ctf_invsig = (exp_local_Fctf.size() > 0)
++        ? (YSIZE(exp_local_Fctf[0]) != exp_current_image_size ||
++           (!exp_local_Fctf[0].destroyData && exp_Fctf.size() > 0 && exp_local_Fctf[0].data != exp_Fctf[0].data))
++        : true; // size has changed or aliased Fctf buffer moved
+     const bool acc_onthefly = !do_shifts_onthefly && (do_gpu || do_sycl || do_cpu);
+     const bool do_cc_norm = (iter == 1 && do_firstiter_cc) || do_always_cc;
+     // In ACC/ALTCPU/TT mode shifts are applied on the fly in the kernels, so exp_local_Fimgs_shifted is
+     // unused. When exp_local_Fctf and exp_local_Minvsigma2 are already at exp_current_image_size (e.g.
+     // store_init right after Fine), skip the dead windowFourierTransform and nr_shifts vector resize.
+     if (acc_onthefly && !do_also_unmasked && !do_ctf_invsig && !do_subtomo_correction)
+     {
++        if (!is_for_store_wsums && exp_local_Minvsigma2.nzyxdim > 0)
++            exp_local_Minvsigma2.data[0] = (RFLOAT)0.;
+         return;
+     }
+     bool do_masked_shifts = (do_ctf_invsig || nr_shifts != exp_local_Fimgs_shifted[0].size()); // size or nr_shifts has changed
+@@ -6958,7 +6963,19 @@
+             // Also store downsized Fctfs
+             // In the second pass of the adaptive approach this will have no effect,
+             // since then exp_current_image_size will be the same as the size of exp_Fctfs
+-            windowFourierTransform(exp_Fctf[img_id], exp_local_Fctf[img_id], exp_current_image_size);
++            const int fz_ctf = (mymodel.data_dim == 3) ? exp_current_image_size : 1;
++            if (YSIZE(exp_Fctf[img_id]) == exp_current_image_size &&
++                XSIZE(exp_Fctf[img_id]) == exp_current_image_size / 2 + 1 &&
++                ZSIZE(exp_Fctf[img_id]) == fz_ctf)
++            {
++                exp_local_Fctf[img_id].alias(exp_Fctf[img_id]);
++            }
++            else
++            {
++                if (!exp_local_Fctf[img_id].destroyData)
++                    exp_local_Fctf[img_id].clear();
++                windowFourierTransform(exp_Fctf[img_id], exp_local_Fctf[img_id], exp_current_image_size);
++            }
+ 
+             // Also prepare Minvsigma2, which is the same for all img_id and all particles in (iter, optics_group, size)...
+             if (img_id == 0)
+@@ -7002,11 +7019,22 @@
+                     mc.dim = mymodel.data_dim; mc.fudge = sigma2_fudge; mc.remap = remap_image_sizes;
+                     mc.s2_ptr = s2_ptr; mc.s2_len = s2_len; mc.s2_0 = s2_0; mc.s2_mid = s2_mid;
+                 }
+-                if (mymodel.data_dim == 3)
+-                    exp_local_Minvsigma2.resizeNoCp(fz, fy, fx);
++                if (!do_subtomo_correction)
++                {
++                    if (mc.arr.nzyxdim > 0)
++                        mc.arr.data[0] = (RFLOAT)0.;
++                    exp_local_Minvsigma2.alias(mc.arr);
++                }
+                 else
+-                    exp_local_Minvsigma2.resizeNoCp(1, fy, fx);
+-                std::memcpy(exp_local_Minvsigma2.data, mc.arr.data, (size_t)mc.arr.nzyxdim * sizeof(RFLOAT));
++                {
++                    if (!exp_local_Minvsigma2.destroyData)
++                        exp_local_Minvsigma2.clear();
++                    if (mymodel.data_dim == 3)
++                        exp_local_Minvsigma2.resizeNoCp(fz, fy, fx);
++                    else
++                        exp_local_Minvsigma2.resizeNoCp(1, fy, fx);
++                    std::memcpy(exp_local_Minvsigma2.data, mc.arr.data, (size_t)mc.arr.nzyxdim * sizeof(RFLOAT));
++                }
+             }
+ 
+         }
