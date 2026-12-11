@@ -674,7 +674,7 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
             dev[0] = t0 + unit * per
             assert r._mark("proj_s", t0, ("k",), per) == dev[0]
         assert np.allclose(slept, want) and np.isclose(r.c["slept_s"], sum(want))
-    # A late compile outlier (>=1.5 s) does not poison pred, and an overshoot decays pred by 0.9x.
+    # A late compile outlier (>=1.5 s) does not poison pred, and an overshoot decays pred by 0.98x.
     monkeypatch.setattr(R, "SYNC_RECENT", 0)
     r, dev = Resident.__new__(Resident), [0.0]
     r.dev, r.pred, r.c = None, {}, dict(proj_s=0.0, slept_s=0.0)
@@ -684,7 +684,7 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
         t0 = now[0]
         dev[0] = t0 + unit * per
         r._mark("proj_s", t0, ("k",), per)
-    assert np.allclose(slept, [0.1]) and np.isclose(r.pred[("proj_s", "k")][0], 0.18)
+    assert np.allclose(slept, [0.1]) and np.isclose(r.pred[("proj_s", "k")][0], 0.196)
 
 
 @pytest.mark.parametrize("shift", [False, True])
