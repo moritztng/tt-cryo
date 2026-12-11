@@ -1,0 +1,137 @@
+diff --git a/src/backprojector.cpp b/src/backprojector.cpp
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -957,31 +957,51 @@
+ 	// Resize down_weight the same as down_data
+ 	down_weight.initZeros(avg);
+ 
+-	// Now calculate the down-sized sum
+-	int kp, ip, jp;
+-	FOR_ALL_ELEMENTS_IN_ARRAY3D(data)
++	// Now calculate the down-sized sum (parallelized over output kp slices, precomputed index tables)
++	int r_thr = bigArrayThreads() / 2;
++	if (r_thr < 1) r_thr = 1;
++	const long int z0 = STARTINGZ(data), z1 = FINISHINGZ(data);
++	const long int y0 = STARTINGY(data), y1 = FINISHINGY(data);
++	const long int x0 = STARTINGX(data), x1 = FINISHINGX(data);
++	const long int az0 = STARTINGZ(avg), azdim = ZSIZE(avg);
++	std::vector<std::vector<long int> > ks_by_kp(azdim);
++	for (long int k = z0; k <= z1; k++)
+ 	{
+-		kp = ROUND((RFLOAT)k/padding_factor);
+-		ip = ROUND((RFLOAT)i/padding_factor);
+-		jp = ROUND((RFLOAT)j/padding_factor);
+-
+-// TMP
+-//#define CHECK_SIZE
+-#ifdef CHECK_SIZE
+-		if (kp > FINISHINGZ(avg) || ip > FINISHINGY(avg) || jp > FINISHINGX(avg) ||
+-		    kp < STARTINGZ(avg) || ip < STARTINGY(avg) || jp < STARTINGX(avg))
++		long int kp = ROUND((RFLOAT)k / padding_factor);
++		ks_by_kp[kp - az0].push_back(k);
++	}
++	std::vector<int> ip_tab(y1 - y0 + 1);
++	for (long int i = y0; i <= y1; i++)
++		ip_tab[i - y0] = ROUND((RFLOAT)i / padding_factor);
++	std::vector<int> jp_tab(x1 - x0 + 1);
++	for (long int j = x0; j <= x1; j++)
++		jp_tab[j - x0] = ROUND((RFLOAT)j / padding_factor);
++
++	#pragma omp parallel for schedule(static) num_threads(r_thr) if(MULTIDIM_SIZE(data) >= ((size_t)1 << 18))
++	for (long int kp_idx = 0; kp_idx < azdim; kp_idx++)
++	{
++		const int kp = (int)(az0 + kp_idx);
++		const std::vector<long int> &ks = ks_by_kp[kp_idx];
++		for (size_t ki = 0; ki < ks.size(); ki++)
+ 		{
+-			std::cerr << " kp= " << kp << " ip= " << ip << " jp= " << jp << std::endl;
+-			avg.printShape();
+-			REPORT_ERROR("BackProjector::getDownsampledAverage: indices out of range");
++			const long int k = ks[ki];
++			for (long int i = y0; i <= y1; i++)
++			{
++				const int ip = ip_tab[i - y0];
++				for (long int j = x0; j <= x1; j++)
++				{
++					const int jp = jp_tab[j - x0];
++					A3D_ELEM(avg, kp, ip, jp) += A3D_ELEM(data, k, i, j);
++					A3D_ELEM(down_weight, kp, ip, jp) += (divide ? A3D_ELEM(weight, k, i, j) : 1.0);
++				}
++			}
+ 		}
+-#endif
+-		A3D_ELEM(avg, kp, ip, jp) += A3D_ELEM(data, k , i, j);
+-		A3D_ELEM(down_weight, kp, ip, jp) += (divide? A3D_ELEM(weight, k , i, j) : 1.0);
+ 	}
+ 
+ 	// Calculate the straightforward average in the downsampled arrays
+-	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(avg)
++	const size_t avg_sz = MULTIDIM_SIZE(avg);
++	#pragma omp parallel for schedule(static) num_threads(r_thr) if(avg_sz >= ((size_t)1 << 18))
++	for (size_t n = 0; n < avg_sz; n++)
+ 	{
+ 		if (DIRECT_MULTIDIM_ELEM(down_weight, n) > 0.)
+ 		{
+@@ -1007,23 +1034,48 @@
+ 	den2.initZeros(num);
+ 	fsc.initZeros(num);
+ 
+-	FOR_ALL_ELEMENTS_IN_ARRAY3D(avg1)
++	int r_thr = bigArrayThreads() / 2;
++	if (r_thr < 1) r_thr = 1;
++	const int n_shells = (int)XSIZE(num);
++	const long int z0 = STARTINGZ(avg1), z1 = FINISHINGZ(avg1);
++	const long int y0 = STARTINGY(avg1), y1 = FINISHINGY(avg1);
++	const long int x0 = STARTINGX(avg1), x1 = FINISHINGX(avg1);
++	const long int max_r2 = (long int)r_max * (long int)r_max;
++
++	#pragma omp parallel num_threads(r_thr) if(MULTIDIM_SIZE(avg1) >= ((size_t)1 << 18))
+ 	{
+-		const RFLOAT R = sqrt(k*k + i*i + j*j);
++		std::vector<RFLOAT> num_l(n_shells, (RFLOAT)0);
++		std::vector<RFLOAT> den1_l(n_shells, (RFLOAT)0);
++		std::vector<RFLOAT> den2_l(n_shells, (RFLOAT)0);
+ 
+-		if (R > r_max) continue;
++		#pragma omp for schedule(static)
++		for (long int k = z0; k <= z1; k++)
++		{
++			for (long int i = y0; i <= y1; i++)
++			{
++				const long int ki2 = k * k + i * i;
++				if (ki2 > max_r2) continue;
++				for (long int j = x0; j <= x1; j++)
++				{
++					const long int r2 = ki2 + j * j;
++					if (r2 > max_r2) continue;
++					const int idx = ROUND(sqrt((RFLOAT)r2));
++					const Complex z1c = A3D_ELEM(avg1, k, i, j);
++					const Complex z2c = A3D_ELEM(avg2, k, i, j);
++					num_l[idx] += z1c.real * z2c.real + z1c.imag * z2c.imag;
++					den1_l[idx] += z1c.norm();
++					den2_l[idx] += z2c.norm();
++				}
++			}
++		}
+ 
+-		int idx = ROUND(R);
+-
+-		Complex z1 = A3D_ELEM(avg1, k, i, j);
+-		Complex z2 = A3D_ELEM(avg2, k, i, j);
+-
+-		RFLOAT nrmz1 = z1.norm();
+-		RFLOAT nrmz2 = z2.norm();
+-
+-		num(idx) += z1.real * z2.real + z1.imag * z2.imag;
+-		den1(idx) += nrmz1;
+-		den2(idx) += nrmz2;
++		#pragma omp critical
++		for (int s = 0; s < n_shells; s++)
++		{
++			num(s) += num_l[s];
++			den1(s) += den1_l[s];
++			den2(s) += den2_l[s];
++		}
+ 	}
+ 
+ 	FOR_ALL_ELEMENTS_IN_ARRAY1D(fsc)
