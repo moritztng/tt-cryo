@@ -1,0 +1,230 @@
+Eliminate redundant precalculateShiftedImagesCtfsAndInvSigma2s work and direct-window translation_3.
+
+1. In ACC/ALTCPU/TT mode (do_cpu && !do_shifts_onthefly), exp_local_Fimgs_shifted is unused: return
+   immediately in store_init when exp_local_Fctf/Minvsigma2 are already at image_current_size, and
+   skip dead windowFourierTransform(exp_Fimg) + nr_shifts resize in Coarse/Fine.
+2. Cache exp_local_Minvsigma2 per (iter, optics_group, size) in a 2-slot thread_local cache.
+3. In translation_3, fuse 2D windowFourierTransform + (re, im) deinterleave directly into Fimgs.
+
+diff --git a/src/ml_optimiser.cpp b/src/ml_optimiser.cpp
+--- a/src/ml_optimiser.cpp
++++ b/src/ml_optimiser.cpp
+@@ -6820,6 +6820,15 @@
+         exp_current_image_size = image_current_size[optics_group];
+     }
+     bool do_ctf_invsig = (exp_local_Fctf.size() > 0) ? YSIZE(exp_local_Fctf[0])  != exp_current_image_size : true; // size has changed
++    const bool acc_onthefly = !do_shifts_onthefly && (do_gpu || do_sycl || do_cpu);
++    const bool do_cc_norm = (iter == 1 && do_firstiter_cc) || do_always_cc;
++    // In ACC/ALTCPU/TT mode shifts are applied on the fly in the kernels, so exp_local_Fimgs_shifted is
++    // unused. When exp_local_Fctf and exp_local_Minvsigma2 are already at exp_current_image_size (e.g.
++    // store_init right after Fine), skip the dead windowFourierTransform and nr_shifts vector resize.
++    if (acc_onthefly && !do_also_unmasked && !do_ctf_invsig && !do_subtomo_correction)
++    {
++        return;
++    }
+     bool do_masked_shifts = (do_ctf_invsig || nr_shifts != exp_local_Fimgs_shifted[0].size()); // size or nr_shifts has changed
+ 
+     MultidimArray<Complex > Fimg, Fimg_nomask;
+@@ -6827,8 +6836,10 @@
+     {
+         if (do_masked_shifts)
+         {
+-            windowFourierTransform(exp_Fimg[img_id], Fimg, exp_current_image_size);
+-            exp_local_Fimgs_shifted[img_id].resize(nr_shifts);
++            if (!acc_onthefly || (do_ctf_invsig && do_cc_norm))
++                windowFourierTransform(exp_Fimg[img_id], Fimg, exp_current_image_size);
++            if (!acc_onthefly)
++                exp_local_Fimgs_shifted[img_id].resize(nr_shifts);
+         }
+         if (do_also_unmasked)
+         {
+@@ -6838,13 +6849,13 @@
+ 
+         // Map from model_size sigma2_noise array to my_image_size
+         RFLOAT remap_image_sizes = (mymodel.ori_size * mymodel.pixel_size) / (my_image_size * my_pixel_size);
+-        int *myMresol = (YSIZE(Fimg) == image_coarse_size[optics_group]) ? Mresol_coarse[optics_group].data : Mresol_fine[optics_group].data;
++        int *myMresol = (exp_current_image_size == image_coarse_size[optics_group]) ? Mresol_coarse[optics_group].data : Mresol_fine[optics_group].data;
+         if (do_ctf_invsig)
+         {
+             // Also precalculate the sqrt of the sum of all Xi2
+             // Could exp_current_image_size ever be different from mymodel.current_size?
+             // Probably therefore do it here rather than in getFourierTransforms
+-            if ((iter == 1 && do_firstiter_cc) || do_always_cc)
++            if (do_cc_norm)
+             {
+                 RFLOAT sumxi2 = 0.;
+                 FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Fimg)
+@@ -6860,24 +6871,53 @@
+             // since then exp_current_image_size will be the same as the size of exp_Fctfs
+             windowFourierTransform(exp_Fctf[img_id], exp_local_Fctf[img_id], exp_current_image_size);
+ 
+-            // Also prepare Minvsigma2, which is the same for all img_id...
++            // Also prepare Minvsigma2, which is the same for all img_id and all particles in (iter, optics_group, size)...
+             if (img_id == 0)
+             {
++                const int fz = (mymodel.data_dim == 3) ? exp_current_image_size : 1;
++                const int fy = exp_current_image_size;
++                const int fx = exp_current_image_size / 2 + 1;
++                const RFLOAT *s2_ptr = mymodel.sigma2_noise[optics_group].data;
++                const long int s2_len = XSIZE(mymodel.sigma2_noise[optics_group]);
++                const RFLOAT s2_0 = (s2_len > 0) ? s2_ptr[0] : (RFLOAT)0.;
++                const RFLOAT s2_mid = (s2_len > 1) ? s2_ptr[s2_len / 2] : (RFLOAT)0.;
++                struct MinvCache {
++                    int iter = -1, og = -1, sz = -1, dim = -1;
++                    RFLOAT fudge = 0., remap = 0., s2_0 = 0., s2_mid = 0.;
++                    const RFLOAT *s2_ptr = nullptr;
++                    long int s2_len = 0;
++                    MultidimArray<RFLOAT> arr;
++                };
++                static thread_local MinvCache t_minv[2];
++                const int slot = (exp_current_image_size == image_coarse_size[optics_group]) ? 0 : 1;
++                MinvCache &mc = t_minv[slot];
++                if (mc.iter != iter || mc.og != optics_group || mc.sz != exp_current_image_size
++                        || mc.dim != mymodel.data_dim || mc.fudge != sigma2_fudge || mc.remap != remap_image_sizes
++                        || mc.s2_ptr != s2_ptr || mc.s2_len != s2_len || mc.s2_0 != s2_0 || mc.s2_mid != s2_mid)
++                {
++                    if (mymodel.data_dim == 3)
++                        mc.arr.initZeros(fz, fy, fx);
++                    else
++                        mc.arr.initZeros(fy, fx);
++                    // With optics_group and relevant size of Fimg, calculate inverse of sigma^2 for relevant parts of Mresol
++                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(mc.arr)
++                    {
++                        int ires = *(myMresol + n);
++                        int ires_remapped = ROUND(remap_image_sizes * ires);
++                        // Exclude origin (ires==0) from the Probability-calculation
++                        // This way we are invariant to additive factors
++                        if (ires > 0 && ires_remapped < s2_len)
++                            DIRECT_MULTIDIM_ELEM(mc.arr, n) = 1. / (sigma2_fudge * s2_ptr[ires_remapped]);
++                    }
++                    mc.iter = iter; mc.og = optics_group; mc.sz = exp_current_image_size;
++                    mc.dim = mymodel.data_dim; mc.fudge = sigma2_fudge; mc.remap = remap_image_sizes;
++                    mc.s2_ptr = s2_ptr; mc.s2_len = s2_len; mc.s2_0 = s2_0; mc.s2_mid = s2_mid;
++                }
+                 if (mymodel.data_dim == 3)
+-                    exp_local_Minvsigma2.initZeros(ZSIZE(Fimg), YSIZE(Fimg), XSIZE(Fimg));
++                    exp_local_Minvsigma2.resizeNoCp(fz, fy, fx);
+                 else
+-                    exp_local_Minvsigma2.initZeros(YSIZE(Fimg), XSIZE(Fimg));
+-
+-                // With optics_group and relevant size of Fimg, calculate inverse of sigma^2 for relevant parts of Mresol
+-                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(exp_local_Minvsigma2)
+-                {
+-                    int ires = *(myMresol + n);
+-                    int ires_remapped = ROUND(remap_image_sizes * ires);
+-                    // Exclude origin (ires==0) from the Probability-calculation
+-                    // This way we are invariant to additive factors
+-                    if (ires > 0 && ires_remapped < XSIZE(mymodel.sigma2_noise[optics_group]))
+-                        DIRECT_MULTIDIM_ELEM(exp_local_Minvsigma2, n) = 1. / (sigma2_fudge * DIRECT_A1D_ELEM(mymodel.sigma2_noise[optics_group], ires_remapped));
+-                }
++                    exp_local_Minvsigma2.resizeNoCp(fy, fx);
++                std::memcpy(exp_local_Minvsigma2.data, mc.arr.data, (size_t)mc.arr.nzyxdim * sizeof(RFLOAT));
+             }
+ 
+         }
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -3023,10 +3023,26 @@
+ 
+ 			CTIC(accMLO->timer,"translation_3");
+ 
++			const long int cur_dim = baseMLO->image_current_size[optics_group];
++			const long int cur_x = cur_dim / 2 + 1;
++			const MultidimArray<Complex > &src_m = op.Fimg[img_id];
++			const MultidimArray<Complex > &src_n = op.Fimg_nomask[img_id];
++			const bool direct_2d = !accMLO->dataIs3D && ZSIZE(src_m) == 1 && ZSIZE(src_n) == 1
++				&& YSIZE(src_m) == YSIZE(src_n) && XSIZE(src_m) == XSIZE(src_n)
++				&& cur_dim <= YSIZE(src_m) && cur_x <= XSIZE(src_m);
++
+ 			MultidimArray<Complex > Fimg, Fimg_nonmask;
+-			windowFourierTransform(op.Fimg[img_id], Fimg, baseMLO->image_current_size[optics_group]); //TODO PO isen't this already done in getFourierTransformsAndCtfs?
+-			windowFourierTransform(op.Fimg_nomask[img_id], Fimg_nonmask, baseMLO->image_current_size[optics_group]);
+-			unsigned long image_size = Fimg.nzyxdim;
++			unsigned long image_size;
++			if (direct_2d)
++			{
++				image_size = (unsigned long)cur_dim * (unsigned long)cur_x;
++			}
++			else
++			{
++				windowFourierTransform(op.Fimg[img_id], Fimg, cur_dim);
++				windowFourierTransform(op.Fimg_nomask[img_id], Fimg_nonmask, cur_dim);
++				image_size = Fimg.nzyxdim;
++			}
+ 
+ 			size_t re_offset = 0*(size_t)image_size;
+ 			size_t im_offset = 1*(size_t)image_size;
+@@ -3039,12 +3055,67 @@
+ #endif
+ 			Fimgs.allAlloc();
+ 
+-			for (unsigned long i = 0; i < image_size; i ++)
++			if (direct_2d)
+ 			{
+-				Fimgs[re_offset+i] = Fimg.data[i].real;
+-				Fimgs[im_offset+i] = Fimg.data[i].imag;
+-				Fimgs[re_nomask_offset+i] = Fimg_nonmask.data[i].real;
+-				Fimgs[im_nomask_offset+i] = Fimg_nonmask.data[i].imag;
++				const long int old_y = YSIZE(src_m);
++				const long int old_x = XSIZE(src_m);
++				const Complex *dm = src_m.data;
++				const Complex *dn = src_n.data;
++				XFLOAT *dst_re = &Fimgs[re_offset];
++				XFLOAT *dst_im = &Fimgs[im_offset];
++				XFLOAT *dst_nre = &Fimgs[re_nomask_offset];
++				XFLOAT *dst_nim = &Fimgs[im_nomask_offset];
++				if (old_y == cur_dim && old_x == cur_x)
++				{
++					for (unsigned long i = 0; i < image_size; i++)
++					{
++						dst_re[i] = dm[i].real;
++						dst_im[i] = dm[i].imag;
++						dst_nre[i] = dn[i].real;
++						dst_nim[i] = dn[i].imag;
++					}
++				}
++				else
++				{
++					const long int top_rows = cur_dim / 2; // 0 .. cur_dim/2 - 1 (positive freqs)
++					for (long int y = 0; y < top_rows; y++)
++					{
++						const Complex *rm = dm + y * old_x;
++						const Complex *rn = dn + y * old_x;
++						const long int base = y * cur_x;
++						for (long int x = 0; x < cur_x; x++)
++						{
++							dst_re[base + x] = rm[x].real;
++							dst_im[base + x] = rm[x].imag;
++							dst_nre[base + x] = rn[x].real;
++							dst_nim[base + x] = rn[x].imag;
++						}
++					}
++					for (long int y = top_rows; y < cur_dim; y++)
++					{
++						const long int sy = y - cur_dim + old_y;
++						const Complex *rm = dm + sy * old_x;
++						const Complex *rn = dn + sy * old_x;
++						const long int base = y * cur_x;
++						for (long int x = 0; x < cur_x; x++)
++						{
++							dst_re[base + x] = rm[x].real;
++							dst_im[base + x] = rm[x].imag;
++							dst_nre[base + x] = rn[x].real;
++							dst_nim[base + x] = rn[x].imag;
++						}
++					}
++				}
++			}
++			else
++			{
++				for (unsigned long i = 0; i < image_size; i ++)
++				{
++					Fimgs[re_offset+i] = Fimg.data[i].real;
++					Fimgs[im_offset+i] = Fimg.data[i].imag;
++					Fimgs[re_nomask_offset+i] = Fimg_nonmask.data[i].real;
++					Fimgs[im_nomask_offset+i] = Fimg_nonmask.data[i].imag;
++				}
+ 			}
+ 
+ 			Fimgs.cpToDevice();
