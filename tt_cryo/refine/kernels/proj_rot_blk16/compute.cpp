@@ -93,6 +93,7 @@ __attribute__((noinline)) void sfpu_coords_post_face() {
             pk |= sfpi::vUInt(0x40000000u);
         } v_endif;
 
+        sfpi::vUInt of = 0u;
         {
             sfpi::vFloat v = px;
             v_if (v > g_xs_max) { v = g_xs_max; } v_endif;
@@ -103,7 +104,9 @@ __attribute__((noinline)) void sfpu_coords_post_face() {
                 ix = ix - 1;
             } v_endif;
             sfpi::dst_reg[0] = px - fx;
-            pk |= sfpi::vUInt(ix);
+            sfpi::vUInt ux = sfpi::vUInt(ix);
+            of = ux & 3u;
+            pk |= (ux >> 2) << 7;
         }
         {
             sfpi::vFloat a = sfpi::abs(py);
@@ -120,7 +123,10 @@ __attribute__((noinline)) void sfpu_coords_post_face() {
             sfpi::vFloat iy_f = fl + g_iy_f;
             v_if (iy_f < 0.0f) { iy_f = 0.0f; } v_endif;
             v_if (iy_f > g_ys_max) { iy_f = g_ys_max; } v_endif;
-            pk |= (sfpi::vUInt(sfpi::float_to_int16(iy_f, sfpi::RoundMode::NearestEven)) << 10);
+            sfpi::vUInt uy = sfpi::vUInt(sfpi::float_to_int16(iy_f, sfpi::RoundMode::NearestEven));
+            sfpi::vUInt dy = uy & 3u;
+            of += (dy << 2) + dy;
+            pk |= (uy >> 2) << 14;
         }
         {
             sfpi::vFloat a = sfpi::abs(pz);
@@ -137,9 +143,12 @@ __attribute__((noinline)) void sfpu_coords_post_face() {
             sfpi::vFloat iz_f = fl + g_iz_f;
             v_if (iz_f < 0.0f) { iz_f = 0.0f; } v_endif;
             v_if (iz_f > g_zs_max) { iz_f = g_zs_max; } v_endif;
-            pk |= (sfpi::vUInt(sfpi::float_to_int16(iz_f, sfpi::RoundMode::NearestEven)) << 20);
+            sfpi::vUInt uz = sfpi::vUInt(sfpi::float_to_int16(iz_f, sfpi::RoundMode::NearestEven));
+            sfpi::vUInt dz = uz & 3u;
+            of += (dz << 4) + (dz << 3) + dz;
+            pk |= (uz >> 2) << 21;
         }
-        sfpi::dst_reg[3 * S] = pk;
+        sfpi::dst_reg[3 * S] = pk | of;
         sfpi::dst_reg++;
     }
 }
@@ -162,8 +171,7 @@ inline void sfpu_unpack_lerp_u16_face() {
         sfpi::vFloat b = sfpi::int32_to_float(sfpi::vInt(ub), 0);
         sfpi::vFloat f = sfpi::dst_reg[2 * S];
         sfpi::vFloat diff = b - a;
-        sfpi::vFloat prod = diff * f;
-        sfpi::dst_reg[O * S] = a + prod;
+        sfpi::dst_reg[O * S] = diff * f + a;
         sfpi::dst_reg++;
     }
 }
@@ -177,8 +185,7 @@ inline void sfpu_lerp_exact_face() {
         sfpi::vFloat b = sfpi::dst_reg[B * S];
         sfpi::vFloat f = sfpi::dst_reg[F * S];
         sfpi::vFloat diff = b - a;
-        sfpi::vFloat prod = diff * f;
-        sfpi::dst_reg[O * S] = a + prod;
+        sfpi::dst_reg[O * S] = diff * f + a;
         sfpi::dst_reg++;
     }
 }
@@ -199,8 +206,7 @@ inline void sfpu_lerp_scale_face() {
             sc = sfpi::abs(sc);
         }
         sfpi::vFloat diff = b - a;
-        sfpi::vFloat prod = diff * f;
-        sfpi::vFloat v = (a + prod) - bias;
+        sfpi::vFloat v = (diff * f + a) - bias;
         sfpi::dst_reg[0] = v * sc;
         sfpi::dst_reg++;
     }
@@ -212,9 +218,7 @@ inline void sfpu_d2_exact_face() {
     for (int d = 0; d < 8; ++d) {
         sfpi::vFloat dr = sfpi::dst_reg[0] - sfpi::dst_reg[2 * S];
         sfpi::vFloat di = sfpi::dst_reg[1 * S] - sfpi::dst_reg[3 * S];
-        sfpi::vFloat sr = dr * dr;
-        sfpi::vFloat si = di * di;
-        sfpi::dst_reg[0] = sr + si;
+        sfpi::dst_reg[0] = dr * dr + di * di;
         sfpi::dst_reg++;
     }
 }
@@ -388,12 +392,12 @@ inline void fold_group_l1() {
 }
 
 template <uint32_t FOLD4>
-inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bool own_a) {
+inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bool own_a, bool wait_a_grp) {
     const uint32_t NA = 2 * T + 1;
     uint32_t ng_r = (r_ni + T - 1) / T;
     if (ng_r > NG) ng_r = NG;
     cb_wait_front(cb_b, 2);
-    if (own_a) cb_wait_front(cb_a, NA);
+    if (own_a || wait_a_grp) cb_wait_front(cb_a, NA);
     cb_reserve_back(cb_gb, 2);
     tile_regs_acquire();
     copy_tile_to_dst_init_short(cb_b);
@@ -416,6 +420,7 @@ inline void d2(uint32_t T, uint32_t NG, uint32_t r_ni, bool first, bool last, bo
         const uint32_t rem = r_ni - g * T;
         const uint32_t tg = rem < T ? rem : T;
         if (own_a) cb_wait_front(cb_a, NA);
+        else if (wait_a_grp && g > 0) cb_wait_front(cb_a, (g + 1) * NA);
         const uint32_t a_off = own_a ? 0 : g * NA;
         for (uint32_t t = 0; t < tg; ++t) {
             if (!first) cb_wait_front(cb_acc, 1);
@@ -482,33 +487,45 @@ void kernel_main() {
                 for (uint32_t ch = 0; ch < NC; ++ch) {
                     if (!AHEAD || ch + 1 < NC) coords(0, true);
                     lerps(T ? cb_b : cb_out);
-                    if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, true);
+                    if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, true, false);
                 }
             } else {
-                for (uint32_t ch = 0; ch < NC; ++ch) {
+                if (AHEAD) {
                     cb_wait_front(cb_xy, 2);
-                    if (AHEAD) {
-                        coords(0, false);
-                        if (nb == 1) cb_pop_front(cb_xy, 2);
+                    coords(0, false);
+                    if (nb == 1) cb_pop_front(cb_xy, 2);
+                    for (uint32_t ch = 0; ch < NC; ++ch) {
                         for (uint32_t b = 0; b < nb; ++b) {
                             if (b + 1 < nb) {
                                 coords(b + 1, false);
                                 if (b + 1 == nb - 1) cb_pop_front(cb_xy, 2);
+                            } else if (ch + 1 < NC) {
+                                cb_wait_front(cb_xy, 2);
+                                coords(0, false);
+                                if (nb == 1) cb_pop_front(cb_xy, 2);
                             }
                             lerps(T ? cb_b : cb_out);
-                            if (b == 0 && NG) cb_wait_front(cb_a, NG * NA);
-                            if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, false);
+                            if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, false, b == 0 && NG);
                         }
-                    } else {
+                        if (NG) {
+                            cb_wait_front(cb_a, NG * NA);
+                            cb_pop_front(cb_a, NG * NA);
+                        }
+                    }
+                } else {
+                    for (uint32_t ch = 0; ch < NC; ++ch) {
+                        cb_wait_front(cb_xy, 2);
                         for (uint32_t b = 0; b < nb; ++b) {
                             coords(b, false);
                             if (b + 1 == nb) cb_pop_front(cb_xy, 2);
                             lerps(T ? cb_b : cb_out);
-                            if (b == 0 && NG) cb_wait_front(cb_a, NG * NA);
-                            if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, false);
+                            if (T) d2<FOLD4>(T, NG, r_ni, ch == 0, ch + 1 == NC, false, b == 0 && NG);
+                        }
+                        if (NG) {
+                            cb_wait_front(cb_a, NG * NA);
+                            cb_pop_front(cb_a, NG * NA);
                         }
                     }
-                    if (NG) cb_pop_front(cb_a, NG * NA);
                 }
             }
             cb_pop_front(cb_c, OB);
