@@ -326,7 +326,9 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
 
     ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
     grid_sig = 0 if full_grid else O
-    plan_key = (int(g.x), int(g.y), grid_sig, T, NG, fold, OB, ca_pre, SP, id(dev), PROJ_OB_PIPE, AHEAD)
+    img_lay = int(img.layout) if hasattr(img, "layout") else 0
+    out_lay = int(out.layout) if hasattr(out, "layout") else 0
+    plan_key = (int(g.x), int(g.y), grid_sig, T, NG, fold, OB, ca_pre, SP, id(dev), PROJ_OB_PIPE, AHEAD, img_lay, out_lay, bool(core_runs))
     plan = _PROJ_ROT_PLAN_CACHE.get(plan_key)
     if plan is None:
         f32 = ttnn.float32
