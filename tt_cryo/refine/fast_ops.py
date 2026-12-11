@@ -1104,6 +1104,40 @@ void splat_add_cubes_c(double *out, const double *sums, const int32_t *org,
     }
 }
 
+void splat_add_cubes_f32_c(float *out, const double *sums, const int32_t *org,
+                           int n_cubes, int Z, int Y, int X,
+                           int init_z, int init_y, int S) {
+    const size_t stride_y = (size_t)X * 3;
+    const size_t stride_z = (size_t)Y * stride_y;
+    const size_t cube_elems = (size_t)S * (size_t)S * (size_t)S * 3;
+    const size_t plane_elems = (size_t)S * (size_t)S * 3;
+    const size_t row_elems = (size_t)S * 3;
+    for (int i = 0; i < n_cubes; i++) {
+        int ox = org[3 * i + 0];
+        int oy = org[3 * i + 1];
+        int oz = org[3 * i + 2];
+        int z0 = oz - init_z;
+        int y0 = oy - init_y;
+        int az = z0 < 0 ? -z0 : 0;
+        int ay = y0 < 0 ? -y0 : 0;
+        int bz = S < (Z - z0) ? S : (Z - z0);
+        int by = S < (Y - y0) ? S : (Y - y0);
+        int bx = S < (X - ox) ? S : (X - ox);
+        if (az >= bz || ay >= by || bx <= 0) continue;
+        const double *c = sums + (size_t)i * cube_elems;
+        int n = bx * 3;
+        for (int dz = az; dz < bz; dz++) {
+            float *oz_ptr = out + (size_t)(z0 + dz) * stride_z;
+            const double *cz_ptr = c + (size_t)dz * plane_elems;
+            for (int dy = ay; dy < by; dy++) {
+                float *oy_ptr = oz_ptr + (size_t)(y0 + dy) * stride_y + (size_t)ox * 3;
+                const double *cy_ptr = cz_ptr + (size_t)dy * row_elems;
+                for (int k = 0; k < n; k++) oy_ptr[k] += (float)cy_ptr[k];
+            }
+        }
+    }
+}
+
 """
 
 _LIB = None
@@ -1246,6 +1280,12 @@ def _load_lib():
             ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ]
         lib.splat_add_cubes_c.restype = None
+        lib.splat_add_cubes_f32_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.splat_add_cubes_f32_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -1672,12 +1712,19 @@ def splat_add_cubes_fast(out, sums, org, shape, init, S: int):
     org_c = np.ascontiguousarray(org, dtype=np.int32)
     sums_c = np.ascontiguousarray(sums, dtype=np.float64)
     lib = _load_lib()
-    if lib is not None and out.flags["C_CONTIGUOUS"] and out.dtype == np.float64:
-        lib.splat_add_cubes_c(
-            out.ctypes.data, sums_c.ctypes.data, org_c.ctypes.data,
-            int(org_c.shape[0]), Z, Y, X, iz, iy, int(S),
-        )
-        return out
+    if lib is not None and out.flags["C_CONTIGUOUS"]:
+        if out.dtype == np.float64:
+            lib.splat_add_cubes_c(
+                out.ctypes.data, sums_c.ctypes.data, org_c.ctypes.data,
+                int(org_c.shape[0]), Z, Y, X, iz, iy, int(S),
+            )
+            return out
+        if out.dtype == np.float32:
+            lib.splat_add_cubes_f32_c(
+                out.ctypes.data, sums_c.ctypes.data, org_c.ctypes.data,
+                int(org_c.shape[0]), Z, Y, X, iz, iy, int(S),
+            )
+            return out
     for (x, y, z), c in zip(org_c, sums_c.reshape(-1, S, S, S, 3)):
         z0, y0 = int(z) - iz, int(y) - iy
         a0, a1 = max(0, -z0), max(0, -y0)
