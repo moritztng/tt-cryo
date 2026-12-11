@@ -11,6 +11,7 @@ and a unit normal a plane. At the end of an iteration the cores turn the sums in
 cubes back into RELION's array.
 """
 import ctypes
+import os
 import subprocess
 from pathlib import Path
 
@@ -219,6 +220,8 @@ class Chip:
         self.head, self.norm = self._put(np.zeros((2 * planes, HW), np.uint32)), self._put(np.zeros((1, planes * 3), np.uint32))
         self.src = str(kernel_dir("splat_cube") / "reader.cpp")
         self.t = (0.0, 0.0)                                 # the last batch's upload and run seconds
+        self._sync_sleep = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0"))
+        self._pred = {}
 
     def close(self):
         for name in ("tab", "vol", "out", "head", "norm"):
@@ -260,8 +263,37 @@ class Chip:
         cbs = [cb(3, self.O * 12), cb(4, ob)]
         for p in range(self.procs):
             cbs += [cb(5 * p, self.S**3 * 36), cb(5 * p + 1, (TM + 1) * row), cb(5 * p + 2, HW * 4)]
+        import time
+        t0 = time.perf_counter()
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel(p) for p in range(self.procs)], semaphores=[], cbs=cbs))
+        key = (mode, self.r, self.S)
+        per = max(int(nh), 1) if mode == 2 else 1
+        slept = 0.0
+        if self._sync_sleep > 0:
+            p = self._pred.get(key)
+            if p:
+                sp = sorted(p)
+                pred = sp[len(sp) // 2]
+                d = t0 + self._sync_sleep * pred * per - time.perf_counter()
+                if d > 0.0005:
+                    d = min(d, 4.0)
+                    time.sleep(d)
+                    slept = d
+        t_sync = time.perf_counter()
         ttnn.synchronize_device(self.dev)
+        t1 = time.perf_counter()
+        if self._sync_sleep > 0:
+            dt = t1 - t0
+            p = self._pred.setdefault(key, None)
+            if p is None:
+                self._pred[key] = []
+            elif slept > 0.0 and (t1 - t_sync) < 0.0005:
+                if p:
+                    p.append(min(p) * 0.98)
+                    p[:] = p[-8:]
+            elif dt < 10.0 and (not p or (dt / per) < 4.0 * max(p)):
+                p.append(dt / per)
+                p[:] = p[-8:]
 
     def batch(self, eul, wimg, cnt, timg, tw, rows):
         """Host.batch's arguments; nplanes(cnt) <= planes and len(rows) <= images."""
@@ -277,6 +309,7 @@ class Chip:
         self.head, self.norm, img = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
         t1 = time.perf_counter()
         self._run(2, len(h), img)
+        self.ttnn.deallocate(img)
         self.t = (t1 - t0, time.perf_counter() - t1)
 
     def words(self):
