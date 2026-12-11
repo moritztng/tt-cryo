@@ -674,14 +674,24 @@ class Resident:
         if CHIP_TABLE:
             corner_table(pages, tab, X, Y)
             if PROJ_BLK16 and not is_2d and X >= 100:
-                tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
-                tab_blk = (tb, bx, by)
+                try:
+                    tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
+                    tab_blk = (tb, bx, by)
+                except RuntimeError as exc:
+                    if "Out of Memory" not in str(exc):
+                        raise
+                    tab_blk = None
             ttnn.synchronize_device(self.dev)
             ttnn.deallocate(pages)
         elif PROJ_BLK16 and not is_2d and X >= 100:
             pages = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
-            tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
-            tab_blk = (tb, bx, by)
+            try:
+                tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
+                tab_blk = (tb, bx, by)
+            except RuntimeError as exc:
+                if "Out of Memory" not in str(exc):
+                    raise
+                tab_blk = None
             ttnn.synchronize_device(self.dev)
             ttnn.deallocate(pages)
         self.free = self._dram_free()
