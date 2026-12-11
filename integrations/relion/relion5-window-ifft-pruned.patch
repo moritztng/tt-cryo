@@ -1,0 +1,293 @@
+diff --git a/src/backprojector.cpp b/src/backprojector.cpp
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -2766,7 +2766,136 @@
+ 	tt.write("windoworidim_Fin.spi");
+ #endif
+ 
+-    // Resize incoming complex array to the correct size
++	// relion5-window-ifft-pruned: for 3D padded reconstructions (e.g. 720^3 -> 360^3),
++	// replace windowFourierTransform(padoridim) + CenterFFTbySign + full padoridim^3 iFFT
++	// + Mout.window(ori_size) + Mout /= normfft with a bit-exact pruned 3D separable iFFT
++	// that never allocates the padoridim^3 arrays and skips zero-padded Fourier pencils.
++	static const bool use_pruned_win = !(getenv("TT_RELION_WINDOW_PRUNED") != NULL && atoi(getenv("TT_RELION_WINDOW_PRUNED")) == 0);
++	if (use_pruned_win && ref_dim == 3 && padoridim > ori_size && (padoridim % 2 == 0) && (ori_size % 2 == 0) &&
++	    ZSIZE(Fin) == YSIZE(Fin) && YSIZE(Fin) / 2 + 1 == XSIZE(Fin) && XSIZE(Fin) <= (size_t)(padoridim / 2 + 1))
++	{
++#ifdef RELION_SINGLE_PRECISION
++		typedef fftwf_complex win_fftw_cplx;
++		typedef fftwf_plan win_fftw_plan;
++#define WIN_FFTW_(name) fftwf_##name
++#else
++		typedef fftw_complex win_fftw_cplx;
++		typedef fftw_plan win_fftw_plan;
++#define WIN_FFTW_(name) fftw_##name
++#endif
++		const int Zin = (int)ZSIZE(Fin), Yin = (int)YSIZE(Fin), Xin = (int)XSIZE(Fin);
++		const int P = padoridim, Ph = P / 2 + 1, N = ori_size, w0 = P / 2 - N / 2;
++		if (data_dim == 3)
++			normfft = (RFLOAT)(padding_factor * padding_factor * padding_factor);
++		else
++			normfft = (RFLOAT)(padding_factor * padding_factor * padding_factor * ori_size);
++		const RFLOAT inv_norm = (RFLOAT)1.0 / normfft;
++		const bool do_pad = (Ph > Xin);
++		const long int max_r2 = (long int)(Xin - 1) * (Xin - 1);
++		const int r_thr = std::max(1, bigArrayThreads() / 2);
++
++		std::vector<int> k_out(Zin), kp_arr(Zin), i_out(Yin), ip_arr(Yin);
++		for (int k = 0; k < Zin; k++)
++		{
++			const int kp = (k < Xin) ? k : k - Zin;
++			kp_arr[k] = kp;
++			k_out[k] = (kp < 0) ? kp + P : kp;
++		}
++		for (int i = 0; i < Yin; i++)
++		{
++			const int ip = (i < Xin) ? i : i - Yin;
++			ip_arr[i] = ip;
++			i_out[i] = (ip < 0) ? ip + P : ip;
++		}
++
++		static int cached_P = 0;
++		static win_fftw_plan plan_c2c = NULL;
++		static win_fftw_plan plan_c2r = NULL;
++		#pragma omp critical(tt_win_ifft_plan)
++		{
++			if (cached_P != P)
++			{
++				if (plan_c2c) WIN_FFTW_(destroy_plan)(plan_c2c);
++				if (plan_c2r) WIN_FFTW_(destroy_plan)(plan_c2r);
++				std::vector<Complex> dc(P);
++				std::vector<RFLOAT> dr(P);
++				plan_c2c = WIN_FFTW_(plan_dft_1d)(P, (win_fftw_cplx *)dc.data(), (win_fftw_cplx *)dc.data(), FFTW_BACKWARD, FFTW_ESTIMATE);
++				plan_c2r = WIN_FFTW_(plan_dft_c2r_1d)(P, (win_fftw_cplx *)dc.data(), dr.data(), FFTW_ESTIMATE);
++				cached_P = P;
++			}
++		}
++
++		// Stage 1: Z-axis 1D c2c backward FFT for active (j, i) pencils -> T1[z_w][j][i]
++		std::vector<Complex> T1((size_t)N * (size_t)Xin * (size_t)Yin, Complex(0., 0.));
++		#pragma omp parallel num_threads(r_thr)
++		{
++			std::vector<Complex> buf_z(P);
++			#pragma omp for schedule(dynamic, 1)
++			for (int j = 0; j < Xin; j++)
++			{
++				const long int j2 = (long int)j * j;
++				for (int i = 0; i < Yin; i++)
++				{
++					const long int ij2 = (long int)ip_arr[i] * ip_arr[i] + j2;
++					if (do_pad && ij2 > max_r2) continue;
++					std::memset(buf_z.data(), 0, (size_t)P * sizeof(Complex));
++					const int io = i_out[i];
++					const int ij_par = (io ^ j) & 1;
++					for (int k = 0; k < Zin; k++)
++					{
++						if (do_pad && (long int)kp_arr[k] * kp_arr[k] + ij2 > max_r2) continue;
++						const int ko = k_out[k];
++						const Complex v = DIRECT_A3D_ELEM(Fin, k, i, j);
++						buf_z[ko] = (((ko & 1) ^ ij_par) != 0) ? Complex(-v.real, -v.imag) : v;
++					}
++					WIN_FFTW_(execute_dft)(plan_c2c, (win_fftw_cplx *)buf_z.data(), (win_fftw_cplx *)buf_z.data());
++					for (int z = 0; z < N; z++)
++						T1[((size_t)z * (size_t)Xin + (size_t)j) * (size_t)Yin + (size_t)i] = buf_z[w0 + z];
++				}
++			}
++		}
++		Fin.clear();
++		transformer.fReal = NULL;
++
++		// Stage 2 + 3 fused per z_w slice: Y-axis 1D c2c + X-axis 1D c2r directly into Mout(N, N, N)
++		Mout.reshape(N, N, N);
++		Mout.setXmippOrigin();
++		#pragma omp parallel num_threads(r_thr)
++		{
++			std::vector<Complex> T2((size_t)N * (size_t)Xin);
++			std::vector<Complex> buf_y(P);
++			std::vector<Complex> buf_xc(Ph);
++			std::vector<RFLOAT> buf_xr(P);
++			#pragma omp for schedule(static)
++			for (int z = 0; z < N; z++)
++			{
++				for (int j = 0; j < Xin; j++)
++				{
++					std::memset(buf_y.data(), 0, (size_t)P * sizeof(Complex));
++					const Complex *src = &T1[((size_t)z * (size_t)Xin + (size_t)j) * (size_t)Yin];
++					for (int i = 0; i < Yin; i++)
++						buf_y[i_out[i]] = src[i];
++					WIN_FFTW_(execute_dft)(plan_c2c, (win_fftw_cplx *)buf_y.data(), (win_fftw_cplx *)buf_y.data());
++					for (int y = 0; y < N; y++)
++						T2[(size_t)y * (size_t)Xin + (size_t)j] = buf_y[w0 + y];
++				}
++				for (int y = 0; y < N; y++)
++				{
++					std::memcpy(buf_xc.data(), &T2[(size_t)y * (size_t)Xin], (size_t)Xin * sizeof(Complex));
++					if (Xin < Ph)
++						std::memset(buf_xc.data() + Xin, 0, (size_t)(Ph - Xin) * sizeof(Complex));
++					WIN_FFTW_(execute_dft_c2r)(plan_c2r, (win_fftw_cplx *)buf_xc.data(), buf_xr.data());
++					RFLOAT *dst = &DIRECT_A3D_ELEM(Mout, z, y, 0);
++					for (int x = 0; x < N; x++)
++						dst[x] = buf_xr[w0 + x] * inv_norm;
++				}
++			}
++		}
++#undef WIN_FFTW_
++	}
++	else
++	{
++	// Resize incoming complex array to the correct size
+ 	windowFourierTransform(Fin, padoridim);
+ 	RCTOC(OriDimTimer,OriDim2);
+ 	RCTIC(OriDimTimer,OriDim3);
+@@ -2843,6 +2968,7 @@
+ 	RCTIC(OriDimTimer,OriDim8);
+ 	Mout /= normfft;
+ 	RCTOC(OriDimTimer,OriDim8);
++	}
+ #ifdef DEBUG_WINDOWORIDIMREALSPACE
+ 	tt()=Mout;
+ 	tt.write("windoworidim_Mwindowed.spi");
+diff --git a/src/projector.cpp b/src/projector.cpp
+--- a/src/projector.cpp
++++ b/src/projector.cpp
+@@ -749,34 +749,46 @@
+ {
+ 	// Correct real-space map by dividing it by the Fourier transform of the interpolator(s)
+ 	vol_in.setXmippOrigin();
+-	PARALLEL_IF_BIG(MULTIDIM_SIZE(vol_in))
+-	FOR_ALL_ELEMENTS_IN_ARRAY3D(vol_in)
++	const bool is_nn = (interpolator == NEAREST_NEIGHBOUR && r_min_nn == 0);
++	const bool is_tri = (interpolator == TRILINEAR || (interpolator == NEAREST_NEIGHBOUR && r_min_nn > 0));
++	if (!is_nn && !is_tri)
++		REPORT_ERROR("BUG Projector::griddingCorrect: unrecognised interpolator scheme.");
++
++	const long int z0 = STARTINGZ(vol_in), z1 = FINISHINGZ(vol_in);
++	const long int y0 = STARTINGY(vol_in), y1 = FINISHINGY(vol_in);
++	const long int x0 = STARTINGX(vol_in), x1 = FINISHINGX(vol_in);
++	const long int max_k = std::max(std::labs(z0), std::labs(z1));
++	const long int max_i = std::max(std::labs(y0), std::labs(y1));
++	const long int max_j = std::max(std::labs(x0), std::labs(x1));
++	const long int max_r2 = max_k * max_k + max_i * max_i + max_j * max_j;
++	const RFLOAT inv_scale = (RFLOAT)1.0 / (ori_size * padding_factor);
++	std::vector<RFLOAT> inv_lut((size_t)(max_r2 + 1));
++	inv_lut[0] = (RFLOAT)1.0;
++	const int r_thr = std::max(1, bigArrayThreads() / 2);
++	#pragma omp parallel for schedule(static) num_threads(r_thr) if(max_r2 >= 4096)
++	for (long int r2 = 1; r2 <= max_r2; r2++)
+ 	{
+-		RFLOAT r = sqrt((RFLOAT)(k*k+i*i+j*j));
+-		// if r==0: do nothing (i.e. divide by 1)
+-		if (r > 0.)
++		const RFLOAT rval = sqrt((RFLOAT)r2) * inv_scale;
++		const RFLOAT sinc = sin(PI * rval) / (PI * rval);
++		inv_lut[(size_t)r2] = is_nn ? ((RFLOAT)1.0 / sinc) : ((RFLOAT)1.0 / (sinc * sinc));
++	}
++	const RFLOAT *lut_p = inv_lut.data();
++	const long int nx = x1 - x0 + 1;
++	std::vector<long int> j2_tab((size_t)nx);
++	for (long int j = x0; j <= x1; j++)
++		j2_tab[(size_t)(j - x0)] = j * j;
++	const long int *j2_p = j2_tab.data();
++
++	#pragma omp parallel for schedule(static) num_threads(r_thr) if(MULTIDIM_SIZE(vol_in) >= ((size_t)1 << 18))
++	for (long int k = z0; k <= z1; k++)
++	{
++		const long int k2 = k * k;
++		for (long int i = y0; i <= y1; i++)
+ 		{
+-			RFLOAT rval = r / (ori_size * padding_factor);
+-			RFLOAT sinc = sin(PI * rval) / ( PI * rval);
+-			//RFLOAT ftblob = blob_Fourier_val(rval, blob) / blob_Fourier_val(0., blob);
+-			// Interpolation (goes with "interpolator") to go from arbitrary to fine grid
+-			if (interpolator==NEAREST_NEIGHBOUR && r_min_nn == 0)
+-			{
+-				// NN interpolation is convolution with a rectangular pulse, which FT is a sinc function
+-				A3D_ELEM(vol_in, k, i, j) /= sinc;
+-			}
+-			else if (interpolator==TRILINEAR || (interpolator==NEAREST_NEIGHBOUR && r_min_nn > 0) )
+-			{
+-				// trilinear interpolation is convolution with a triangular pulse, which FT is a sinc^2 function
+-				A3D_ELEM(vol_in, k, i, j) /= sinc * sinc;
+-			}
+-			else
+-				REPORT_ERROR("BUG Projector::griddingCorrect: unrecognised interpolator scheme.");
+-//#define DEBUG_GRIDDING_CORRECT
+-#ifdef DEBUG_GRIDDING_CORRECT
+-			if (k==0 && i==0 && j > 0)
+-				std::cerr << " j= " << j << " sinc= " << sinc << std::endl;
+-#endif
++			const long int ki2 = k2 + i * i;
++			RFLOAT *row = &A3D_ELEM(vol_in, k, i, x0);
++			for (long int jj = 0; jj < nx; jj++)
++				row[jj] *= lut_p[ki2 + j2_p[jj]];
+ 		}
+ 	}
+ }
+diff --git a/src/mask.cpp b/src/mask.cpp
+--- a/src/mask.cpp
++++ b/src/mask.cpp
+@@ -48,6 +48,8 @@
+ 	if (radius < 0)
+ 		radius = (RFLOAT)XSIZE(vol)/2.;
+ 	radius_p = radius + cosine_width;
++	const RFLOAT radius2 = radius * radius;
++	const RFLOAT radius_p2 = radius_p * radius_p;
+ 
+ 
+ 	if (Mnoise == NULL)
+@@ -63,23 +65,28 @@
+ 		{
+ 			const long int k = kz0 + kz;
+ 			RFLOAT ls = 0., lsb = 0.;
++			const long int k2 = k * k;
+ 			for (long int i = y0; i <= yF; i++)
++			{
++				const long int ki2 = k2 + i * i;
+ 			for (long int j = x0; j <= xF; j++)
+ 			{
+-				RFLOAT r = sqrt((RFLOAT)(k*k + i*i + j*j));
+-				if (r < radius)
++				const RFLOAT r2 = (RFLOAT)(ki2 + j * j);
++				if (r2 < radius2)
+ 					continue;
+-				else if (r > radius_p)
++				else if (r2 > radius_p2)
+ 				{
+ 					ls  += 1.;
+ 					lsb += A3D_ELEM(vol, k, i, j);
+ 				}
+ 				else
+ 				{
++					RFLOAT r = sqrt(r2);
+ 					RFLOAT rc = 0.5 + 0.5 * cos(PI * (radius_p - r) / cosine_width );
+ 					ls  += rc;
+ 					lsb += rc * A3D_ELEM(vol, k, i, j);
+ 				}
++			}
+ 			}
+ 			sk[kz] = ls;
+ 			sbk[kz] = lsb;
+@@ -95,19 +102,20 @@
+ 	PARALLEL_IF_BIG(MULTIDIM_SIZE(vol))
+ 	FOR_ALL_ELEMENTS_IN_ARRAY3D(vol)
+ 	{
+-		RFLOAT r = sqrt((RFLOAT)(k*k + i*i + j*j));
+-		if (r < radius)
++		const RFLOAT r2 = (RFLOAT)(k*k + i*i + j*j);
++		if (r2 < radius2)
+ 		{
+ 			continue;
+ 		}
+-		else if (r > radius_p)
++		else if (r2 > radius_p2)
+ 		{
+ 			A3D_ELEM(vol, k, i, j) = (Mnoise == NULL) ? sum_bg : A3D_ELEM(*Mnoise, k, i, j);
+ 		}
+ 		else
+ 		{
++			RFLOAT r = sqrt(r2);
+ 			RFLOAT raisedcos = 0.5 + 0.5 * cos(PI * (radius_p - r) / cosine_width );
+ 			RFLOAT add = (Mnoise == NULL) ?  sum_bg : A3D_ELEM(*Mnoise, k, i, j);
+ 			A3D_ELEM(vol, k, i, j) = (1 - raisedcos) * A3D_ELEM(vol, k, i, j) + raisedcos * add;
+ 		}
+ 	}
