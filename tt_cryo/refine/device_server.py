@@ -37,6 +37,9 @@ import time
 
 os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 os.environ.setdefault("GOMP_SPINCOUNT", "0")
+_SRV_THREADS = os.environ.get("TT_RELION_SERVER_THREADS", "1")
+for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ[_k] = _SRV_THREADS
 
 
 def guest_paths(chip):
@@ -340,6 +343,11 @@ def main():
 
     import numpy as np
     import torch
+    try:
+        torch.set_num_threads(max(1, int(_SRV_THREADS)))
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
 
     slots = int(os.environ.get("TT_RELION_OPEN_SLOTS", "4"))
     cid = os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0]
