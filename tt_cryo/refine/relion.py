@@ -379,7 +379,8 @@ class _Server:
         return out
 
 
-    def d2(self, mdl_mv, model, eul, x, y, xr, xi, w, tx, ty, pn, ref_key, prior=None, own=None, shells=None):
+    def d2(self, mdl_mv, model, eul, x, y, xr, xi, w, tx, ty, pn, ref_key, prior=None, own=None, shells=None,
+           keep=None, corr_scale=1.0):
         """Resident diff2 on this chip (device_server "d2"): float32 [R, O], row r = particle pn[r] at translation
         (tx[r], ty[r]). model = [key, X, Y, Z, initY, initZ, maxR2, pf, nvox]; the volume is shipped only when this
         chip does not hold that key.
@@ -417,23 +418,44 @@ class _Server:
                     with self.turn:
                         k = self.busy.index(False)
                         self.busy[k] = True
-            parts = ([np.frombuffer(mdl_mv, dtype=np.float32)] if send else []) + [eul, x, y, xr, xi, w, tx, ty, pn]
+            head_parts = ([np.frombuffer(mdl_mv, dtype=np.float32)] if send else []) + [eul, x, y]
+            tail_parts = [tx, ty, pn]
             if prior is not None:
                 cap = int(prior[3])
-                parts += [np.asarray(prior[0], np.float32), np.asarray(prior[1], np.float32)]
+                tail_parts += [np.asarray(prior[0], np.float32), np.asarray(prior[1], np.float32)]
             if own is not None:
                 nt = np.bincount(pn.astype(np.int64), minlength=N)
                 nout = int((nt * np.asarray(own)).sum())
             nrow = 0
             if shells is not None:
-                parts.append(shells[0])
+                tail_parts.append(shells[0])
                 nrow = int(((nt + 1) * np.asarray(own)).sum()) * shells[1]      # float64, on an even word after the blocks
-            need = 4 * (sum(a.size for a in parts) + ((R * O if own is None else nout) if prior is None else 3 * cap + 2 * N)
+            img_sz = N * P
+            in_floats = sum(a.size for a in head_parts) + 3 * img_sz + sum(a.size for a in tail_parts)
+            need = 4 * (in_floats + ((R * O if own is None else nout) if prior is None else 3 * cap + 2 * N)
                         + (1 + 2 * nrow if nrow else 0))
             t0 = time.time()
             buf = self._segment(need, k)
             o = 0
-            for a in parts:
+            for a in head_parts:
+                buf[o:o + a.size] = a.reshape(-1)
+                o += a.size
+            if keep is not None:
+                np.take(xr, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P)); o += img_sz
+                np.take(xi, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P)); o += img_sz
+                np.take(w, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P))
+                if corr_scale != 1.0:
+                    buf[o:o + img_sz] *= corr_scale
+                o += img_sz
+            else:
+                buf[o:o + img_sz] = xr.reshape(-1); o += img_sz
+                buf[o:o + img_sz] = xi.reshape(-1); o += img_sz
+                if corr_scale != 1.0:
+                    np.multiply(w.reshape(-1), corr_scale, out=buf[o:o + img_sz])
+                else:
+                    buf[o:o + img_sz] = w.reshape(-1)
+                o += img_sz
+            for a in tail_parts:
                 buf[o:o + a.size] = a.reshape(-1)
                 o += a.size
             t1 = time.time()
@@ -1048,18 +1070,59 @@ _PIX_DROP = os.environ.get("TT_RELION_PIX_DROP", "1") not in ("", "0")
 _support_of = {}        # pixel grid -> bool [P], the pixels some particle has weighted. It only grows.
 
 
+_pix_coords_cache = {}
+_pix_id_set = set()
+_shells_cache = {}
+_mkey_cache = [None, None]
+
+
+def _pixel_coords(image_size, imgX, imgY, maxR):
+    """Cached (x, y, xy_hex) float32 Fourier pixel coordinates for a given image grid."""
+    key = (int(image_size), int(imgX), int(imgY), int(maxR))
+    ent = _pix_coords_cache.get(key)
+    if ent is not None:
+        return ent
+    import hashlib
+    pix = np.arange(image_size, dtype=np.int64)
+    x = (pix % imgX).astype(np.float32)
+    yi = pix // imgX
+    y = np.where(yi > maxR, yi - imgY, yi).astype(np.float32)
+    xy_hex = hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16]
+    ent = (x, y, xy_hex)
+    _pix_id_set.add((id(x), id(y)))
+    _pix_coords_cache[key] = ent
+    return ent
+
+
 def _support(x, y, corr):
     """-> the indices of the pixels to hand over (ascending), or None for all of them. One set per pixel grid: a
     batch that weights a pixel outside it widens it, so the chip sees few distinct sets and never a wrong one."""
     if not _PIX_DROP:
         return None
+    pkey = (id(x), id(y))
+    key = pkey if pkey in _pix_id_set else (x.size, hash(x.tobytes()), hash(y.tobytes()))
+    ent = _support_of.get(key)
+    if ent is not None:
+        keep, keep_idx, inv_idx = ent
+        if inv_idx.size == 0:
+            return None
+        if not np.asarray(corr).reshape(-1, x.size)[:, inv_idx].any():
+            return keep_idx
     nz = np.asarray(corr).reshape(-1, x.size).any(axis=0)
-    key = (x.size, hash(x.tobytes()), hash(y.tobytes()))
     with _lock:
-        keep = _support_of.get(key)
+        ent = _support_of.get(key)
+        keep = None if ent is None else ent[0]
         if keep is None or nz[~keep].any():
-            keep = _support_of[key] = nz if keep is None else keep | nz
-    return None if keep.all() or not keep.any() else np.flatnonzero(keep)
+            keep = nz if keep is None else keep | nz
+            if keep.all() or not keep.any():
+                keep_idx, inv_idx = None, np.empty(0, np.int64)
+            else:
+                keep_idx = np.flatnonzero(keep)
+                inv_idx = np.flatnonzero(~keep)
+            _support_of[key] = (keep, keep_idx, inv_idx)
+        else:
+            keep_idx = ent[1]
+    return keep_idx
 
 
 _eul_seen = [None, None]
@@ -1083,35 +1146,57 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
     import hashlib
     mdlX, mdlY, mdlZ = geom[:3]
     nvox = mdlX * mdlY * (mdlZ if mdlZ > 0 else 1)
-    model = [hashlib.sha256(repr(_model_key(mdl_mv, geom)).encode()).hexdigest(), *geom, nvox]
+    mkey = _model_key(mdl_mv, geom)
+    if _mkey_cache[0] == mkey:
+        mhex = _mkey_cache[1]
+    else:
+        mhex = hashlib.sha256(repr(mkey).encode()).hexdigest()
+        _mkey_cache[:] = [mkey, mhex]
+    model = [mhex, *geom, nvox]
     f32 = lambda a: np.asarray(a, np.float32)  # noqa: E731
     keep = _support(x, y, corr)
+    img_r = f32(img_r).reshape(-1, x.size)
+    img_i = f32(img_i).reshape(-1, x.size)
+    corr_2d = f32(corr).reshape(-1, x.size)
     if keep is not None:
         x, y = x[keep], y[keep]
-        img_r, img_i, corr = (np.asarray(a).reshape(-1, a.shape[-1])[:, keep] for a in (img_r, img_i, corr))
     rows = shells is not None
     if rows:
-        ires = shells[0] if keep is None else shells[0][keep]
-        shells = None if np.asarray(corr)[:, ires < 0].any() else (f32(ires), shells[1])
-    args = (mdl_mv, model, eul, x, y, f32(img_r), f32(img_i), f32(corr) * 0.5, f32(tx), f32(ty), f32(pn),
-            "%s.%s.%d.%s.%d" % (model[0], _eul_hex(eul), x.size,
-                                hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16], geom[5]) if shared else None,
-            None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP), own) + ((shells,) if shells is not None else ())
+        skey = (id(shells[0]), None if keep is None else id(keep))
+        sent = _shells_cache.get(skey)
+        if sent is None:
+            ires = shells[0] if keep is None else shells[0][keep]
+            neg_local = np.flatnonzero(ires < 0)
+            neg_orig = neg_local if keep is None else keep[neg_local]
+            sent = _shells_cache[skey] = (f32(ires), neg_orig)
+        ires_f32, neg_orig = sent
+        shells = None if (neg_orig.size > 0 and corr_2d[:, neg_orig].any()) else (ires_f32, shells[1])
+    ref_key = ("%s.%s.%d.%s.%d" % (model[0], _eul_hex(eul), x.size,
+                                   hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16], geom[5]) if shared else None)
+    prior_arg = None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP)
+    tail = (f32(tx), f32(ty), f32(pn), ref_key, prior_arg, own) + ((shells,) if shells is not None else ())
     wrap = (lambda got: (got, None)) if rows and shells is None else (lambda got: got)
     s = _server()
+    def _call(srv):
+        if isinstance(srv, _Server):
+            return srv.d2(mdl_mv, model, eul, x, y, img_r, img_i, corr_2d, *tail, keep=keep, corr_scale=0.5)
+        ir_s = img_r if keep is None else img_r[:, keep]
+        ii_s = img_i if keep is None else img_i[:, keep]
+        c_s = (corr_2d if keep is None else corr_2d[:, keep]) * 0.5
+        return srv.d2(mdl_mv, model, eul, x, y, ir_s, ii_s, c_s, *tail)
     try:
         if getattr(s, "guest", False):
             try:
                 if model[0] not in s.held_models:
                     raise _NotHeld
-                return wrap(s.d2(*args))
+                return wrap(_call(s))
             except _NotHeld:        # the model changed since the chip was picked: one of the rank's own
                 _done(s)
                 s = _server(own=True)
         try:
-            return wrap(s.d2(*args))
+            return wrap(_call(s))
         except _ModelMiss:
-            return wrap(s.d2(*args))
+            return wrap(_call(s))
     finally:
         _done(s)
 
@@ -1742,17 +1827,13 @@ def diff2_coarse_batch(mdl, eul, tx, ty, pn, img_r, img_i, corr,
     one product of [R, 2P] by [2P, O]; |ref|^2_w is one product of [N, P] by [P, O]; |shift|^2_w is a row
     norm. Entry for entry this equals N calls of diff2_coarse, which tests/test_batch.py checks.
     """
-    t = _torch()
     image_size = img_r.shape[1]
     pn = np.asarray(pn, np.int64)
-    eul = t.from_numpy(np.ascontiguousarray(eul, dtype=np.float32).reshape(-1, 9))
-    pix = t.arange(image_size, dtype=t.int64)
-    x = (pix % imgX).to(t.float32)
-    yi = pix // imgX
-    y = t.where(yi > maxR, yi - imgY, yi).to(t.float32)
     rows_of = pn
     if _RESIDENT and _BACKEND == "ttnn":
-        args = (mdl, eul.numpy(), x.numpy(), y.numpy(), img_r, img_i, corr, tx, ty, pn,
+        eul_np = np.ascontiguousarray(eul, dtype=np.float32).reshape(-1, 9)
+        x_np, y_np, _ = _pixel_coords(image_size, imgX, imgY, maxR)
+        args = (mdl, eul_np, x_np, y_np, img_r, img_i, corr, tx, ty, pn,
                 (mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR2_padded, padding_factor))
         if own is not None:
             return _resident_d2(*args, shared=False, prior=prior, own=own, shells=shells)
@@ -1760,6 +1841,12 @@ def diff2_coarse_batch(mdl, eul, tx, ty, pn, img_r, img_i, corr,
         if got is None:                         # more candidates than the segment holds: the dense matrix, cut here
             got = _window(_resident_d2(*args, shared=shared), prior[0], prior[1], pn, len(img_r), prior[2])
         return got
+    t = _torch()
+    eul = t.from_numpy(np.ascontiguousarray(eul, dtype=np.float32).reshape(-1, 9))
+    pix = t.arange(image_size, dtype=t.int64)
+    x = (pix % imgX).to(t.float32)
+    yi = pix // imgX
+    y = t.where(yi > maxR, yi - imgY, yi).to(t.float32)
     ref_r, ref_i, ref_a2, ref_key = _shared_refs(t, mdl, eul, x, y,
                                 (mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR2_padded, padding_factor), shared)
     pn = t.from_numpy(pn)
@@ -2288,7 +2375,7 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
             batch = [{"eul": eul, "eh": eh, "tx": tx[a:b]} for a, b in zip(cuts_t, cuts_t[1:])]
             same = _shared(batch)
         else:
-            eul = f32(eul_mv).reshape(-1, 9).copy()
+            eul = f32(eul_mv).reshape(-1, 9)
             lo = None if window is None else f32(lo_mv)
             batch = [{"eul": eul[a:b], "eh": i, "tx": tx[c:d]}
                      for i, (a, b, c, d) in enumerate(zip(cuts_o, cuts_o[1:], cuts_t, cuts_t[1:]))]
@@ -2307,7 +2394,7 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
             if _native_wavg_fused and rows is not None and not cand and window is None:
                 native_rows = rows
             else:
-                _keep_fine([{"eul": b["eul"], "tx": b["tx"].copy(), "ty": ty[c:d].copy(), "ir": ir[i].copy(), "ii": ii[i].copy(),
+                _keep_fine([{"eul": b["eul"].copy(), "tx": b["tx"].copy(), "ty": ty[c:d].copy(), "ir": ir[i].copy(), "ii": ii[i].copy(),
                              "w": w[i].copy(), "rows": r}
                             for i, (b, r, c, d) in enumerate(zip(batch, rows or (), cuts_t, cuts_t[1:]))])
         t_back = time.time()
