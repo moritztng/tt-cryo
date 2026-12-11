@@ -984,3 +984,63 @@ def test_2cq_config_and_fallback(monkeypatch):
     assert d1 == "dev-1-fallback"
     assert res_mod.has_multi_cq(d1) is False
     assert len(calls) == 2 and calls[0][1] == {"num_command_queues": 2} and calls[1][1] == {}
+
+
+def test_direct_pages_tG_cache_reuse(monkeypatch):
+    """_direct_pages reuses cached tG across translation-group passes and frees immediately when keep_tG=False."""
+    from tt_cryo.refine import resident as res_mod
+
+    uploads = []
+    freed = []
+
+    def fake_from_torch(t, **kw):
+        tok = ("tok", len(uploads), tuple(t.shape))
+        uploads.append(tok)
+        return tok
+
+    def fake_free(*ts):
+        freed.extend(ts)
+
+    def fake_direct_pages(t_xy, tG, t_par, n, NC, W):
+        return ("out", tG, n, NC, W)
+
+    monkeypatch.setattr(res_mod, "PAGE_KERN", True)
+    monkeypatch.setattr(res_mod, "HALF", True)
+    monkeypatch.setattr(res_mod.ttnn, "from_torch", fake_from_torch, raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "uint32", "uint32", raising=False)
+    monkeypatch.setattr(res_mod, "_free", fake_free)
+    monkeypatch.setattr(res_mod, "direct_pages", fake_direct_pages)
+
+    r = Resident(None)
+    r.pkey = "k"
+    r.P = 8
+    r.NC = 1
+    r.pages[("k", "xy")] = ["t_xy"]
+    r.phase["k"] = (None, None, 10.0, 10.0)
+
+    G = np.zeros((8, 1, 3, 1024), np.float32)
+    ids = np.arange(4, dtype=np.int64)
+    r0 = np.array([0, 4, 8, 12, 16], dtype=np.int64)
+    tx = np.zeros(16, np.float32)
+    ty = np.zeros(16, np.float32)
+    x = np.arange(8, dtype=np.float32)
+    y = np.arange(8, dtype=np.float32)
+
+    cache = {}
+    out1 = r._direct_pages(G, 8, ids, r0, 0, tx, ty, x, y, NG=1, zero=True, T_req=2, tG_cache=cache, keep_tG=True)
+    assert len(cache) == 1
+    assert len(uploads) == 2  # tG + t_par
+    assert out1[1] not in freed
+
+    # Second pass with identical (n, ids) reuses cached tG: only t_par is uploaded.
+    out2 = r._direct_pages(G, 8, ids, r0, 2, tx, ty, x, y, NG=1, zero=True, T_req=2, tG_cache=cache, keep_tG=False)
+    assert out2[1] == out1[1]
+    assert len(uploads) == 3  # only t_par uploaded
+    assert out1[1] not in freed  # still owned by cache
+
+    # Uncached single-pass call with keep_tG=False frees tG immediately.
+    ids2 = np.array([0, 2], dtype=np.int64)
+    out3 = r._direct_pages(G, 8, ids2, r0, 0, tx, ty, x, y, NG=1, zero=True, T_req=2, tG_cache=cache, keep_tG=False)
+    assert len(cache) == 1
+    assert out3[1] in freed
+

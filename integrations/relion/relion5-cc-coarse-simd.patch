@@ -1,0 +1,366 @@
+--- a/src/acc/cpu/cpu_kernels/diff2.h
++++ b/src/acc/cpu/cpu_kernels/diff2.h
+@@ -6,6 +6,8 @@
+ #include <fstream>
+ #include <string.h>
+ #include <stdlib.h>
++#include <memory>
++#include <mutex>
+ 
+ #include "src/acc/cpu/cpu_settings.h"
+ #include "src/acc/acc_projector.h"
+@@ -745,6 +747,109 @@
+ // image and takes the norm of the projection again for every (orientation, translation) pair. Here the shifted, weighted
+ // image of each translation is made once per call and the norm once per orientation, so an orientation costs one
+ // projection and trans_num dot products. TT_RELION_CC_COARSE=0 at run time takes the stock loop.
++struct PackedCCRefKey {
++	const void *refs;
++	const void *mdl;
++	unsigned long grid_size;
++	int xSize, ySize, maxR;
++	XFLOAT e_first[6];
++	XFLOAT e_last[6];
++	bool operator==(const PackedCCRefKey &o) const {
++		return refs == o.refs && mdl == o.mdl && grid_size == o.grid_size &&
++			xSize == o.xSize && ySize == o.ySize && maxR == o.maxR &&
++			memcmp(e_first, o.e_first, sizeof(e_first)) == 0 &&
++			memcmp(e_last, o.e_last, sizeof(e_last)) == 0;
++	}
++};
++
++struct PackedCCRef {
++	PackedCCRefKey key;
++	long n_pad;
++	std::vector<XFLOAT> ref_r;
++	std::vector<XFLOAT> ref_i;
++	std::vector<XFLOAT> ref_p2;
++};
++
++inline std::shared_ptr<PackedCCRef> get_or_build_packed_cc_ref(
++		const PackedCCRefKey &key,
++		long n, long n_pad,
++		const int *px, const int *py, const unsigned long *at,
++		const XFLOAT *g_eulers,
++		AccProjectorKernel &projector)
++{
++	thread_local std::shared_ptr<PackedCCRef> tl_last;
++	if (tl_last && tl_last->key == key)
++		return tl_last;
++
++	static std::mutex cache_mu;
++	static std::shared_ptr<PackedCCRef> cache[8];
++	static int cache_next = 0;
++	{
++		std::lock_guard<std::mutex> lk(cache_mu);
++		for (int i = 0; i < 8; i++) {
++			if (cache[i] && cache[i]->key == key) {
++				tl_last = cache[i];
++				return tl_last;
++			}
++		}
++	}
++
++	std::shared_ptr<PackedCCRef> entry(new PackedCCRef());
++	entry->key = key;
++	entry->n_pad = n_pad;
++	const size_t total = (size_t)key.grid_size * (size_t)n_pad;
++	entry->ref_r.assign(total, (XFLOAT)0.0);
++	entry->ref_i.assign(total, (XFLOAT)0.0);
++	entry->ref_p2.assign(total, (XFLOAT)0.0);
++	for (unsigned long iorient = 0; iorient < key.grid_size; iorient++) {
++		XFLOAT *rr = entry->ref_r.data() + (size_t)iorient * (size_t)n_pad;
++		XFLOAT *ri = entry->ref_i.data() + (size_t)iorient * (size_t)n_pad;
++		XFLOAT *rp = entry->ref_p2.data() + (size_t)iorient * (size_t)n_pad;
++		const XFLOAT *eu = g_eulers + iorient * 9;
++		bool ref_fill = false;
++		AccRefCache::Row *ref_row = projector.refs ?
++			projector.refs->row(eu, key.xSize, key.ySize, key.maxR, ref_fill) : NULL;
++		if (ref_row && !ref_fill) {
++			const XFLOAT *cr = ref_row->v, *ci = ref_row->v + (size_t)key.xSize * (size_t)key.ySize;
++			for (long k = 0; k < n; k++) {
++				rr[k] = cr[at[k]];
++				ri[k] = ci[at[k]];
++			}
++		} else {
++			XFLOAT e0 = eu[0], e1 = eu[1], e3 = eu[3], e4 = eu[4], e6 = eu[6], e7 = eu[7];
++#if _OPENMP >= 201307
++			#pragma omp simd simdlen(SIMD_LEN)
++#endif
++			for (long k = 0; k < n; k++)
++				projector.project3Dmodel(px[k], py[k], e0, e1, e3, e4, e6, e7, rr[k], ri[k]);
++			if (ref_fill) {
++				XFLOAT *cr = ref_row->v, *ci = ref_row->v + (size_t)key.xSize * (size_t)key.ySize;
++				for (long k = 0; k < n; k++) {
++					cr[at[k]] = rr[k];
++					ci[at[k]] = ri[k];
++				}
++				AccRefCache::ready(ref_row);
++			}
++		}
++		for (long k = 0; k < n; k++)
++			rp[k] = rr[k] * rr[k] + ri[k] * ri[k];
++	}
++
++	{
++		std::lock_guard<std::mutex> lk(cache_mu);
++		for (int i = 0; i < 8; i++) {
++			if (cache[i] && cache[i]->key == key) {
++				tl_last = cache[i];
++				return tl_last;
++			}
++		}
++		cache[cache_next] = entry;
++		cache_next = (cache_next + 1) & 7;
++	}
++	tl_last = entry;
++	return tl_last;
++}
++
+ template<bool REF3D>
+ inline void diff2_CC_coarse_2D(
+ 		unsigned long     grid_size,
+@@ -778,33 +883,49 @@
+ 			&sin_y[0][0], &cos_y[0][0]);
+ 
+ 	// The pixels the stock loop visits, in its order
+-	std::vector<int> px, py;
+-	std::vector<unsigned long> at;
+-	for(int iy = 0; iy < ySize; iy++) {
+-		int xstart = 0, xend = xSize;
+-		int y = iy;
+-		if (iy > projector.maxR) {
+-			if (iy >= ySize - projector.maxR)
+-				y = iy - ySize;
+-			else {
+-				xstart = projector.maxR;
+-				xend   = xstart + 1;
+-			}
+-		}
+-		for(int x = xstart; x < xend; x++) {
+-			px.push_back(x);
+-			py.push_back(y);
+-			at.push_back((unsigned long)iy * (unsigned long)xSize + x);
++	thread_local int tl_xSize = -1, tl_ySize = -1, tl_maxR = -1;
++	thread_local std::vector<int> px, py;
++	thread_local std::vector<unsigned long> at;
++	if (tl_xSize != xSize || tl_ySize != ySize || tl_maxR != projector.maxR) {
++		px.clear();
++		py.clear();
++		at.clear();
++		for(int iy = 0; iy < ySize; iy++) {
++			int xstart = 0, xend = xSize;
++			int y = iy;
++			if (iy > projector.maxR) {
++				if (iy >= ySize - projector.maxR)
++					y = iy - ySize;
++				else {
++					xstart = projector.maxR;
++					xend   = xstart + 1;
++				}
++			}
++			for(int x = xstart; x < xend; x++) {
++				px.push_back(x);
++				py.push_back(y);
++				at.push_back((unsigned long)iy * (unsigned long)xSize + x);
++			}
+ 		}
++		tl_xSize = xSize;
++		tl_ySize = ySize;
++		tl_maxR = projector.maxR;
+ 	}
+-	const long n = px.size();
++	const long n = (long)px.size();
++	const long n_pad = (n + 15L) & ~15L;
+ 
+ 	// Shifted image times the pixel weight, per translation
+-	std::vector<XFLOAT> corr(n), img_real(trans_num * n), img_imag(trans_num * n), ref_real(n), ref_imag(n);
++	thread_local std::vector<XFLOAT> corr, img_real, img_imag, ref_real, ref_imag;
++	corr.resize((size_t)n_pad);
++	img_real.resize((size_t)trans_num * (size_t)n_pad);
++	img_imag.resize((size_t)trans_num * (size_t)n_pad);
+ 	for(long k = 0; k < n; k++)
+ 		corr[k] = g_corr_img[at[k]];
++	for(long k = n; k < n_pad; k++)
++		corr[k] = (XFLOAT)0.0;
+ 	for(unsigned long itrans=0; itrans<trans_num; itrans++) {
+-		XFLOAT *tr = &img_real[itrans * n], *ti = &img_imag[itrans * n];
++		XFLOAT *tr = &img_real[(size_t)itrans * (size_t)n_pad];
++		XFLOAT *ti = &img_imag[(size_t)itrans * (size_t)n_pad];
+ 		for(long k = 0; k < n; k++) {
+ 			int y = py[k];
+ 			XFLOAT trans_cos_y = (y < 0) ?  cos_y[itrans][-y] : cos_y[itrans][y];
+@@ -814,8 +935,165 @@
+ 			tr[k] = (cc * g_imgs_real[at[k]] - ss * g_imgs_imag[at[k]]) * corr[k];
+ 			ti[k] = (cc * g_imgs_imag[at[k]] + ss * g_imgs_real[at[k]]) * corr[k];
+ 		}
++		for(long k = n; k < n_pad; k++) {
++			tr[k] = (XFLOAT)0.0;
++			ti[k] = (XFLOAT)0.0;
++		}
++	}
++
++	// Fast 4-orientation x 4-translation SIMD path using a shared flat packed reference table
++	// when projector.refs is active (no orientation priors, e.g. it001 --firstiter_cc).
++	static const bool use_simd = getenv("TT_RELION_CC_COARSE_SIMD") == NULL || atoi(getenv("TT_RELION_CC_COARSE_SIMD")) != 0;
++	if (use_simd && REF3D && projector.refs && grid_size > 0 && grid_size * (unsigned long)n_pad <= 4000000UL) {
++		PackedCCRefKey key;
++		key.refs = (const void *)projector.refs;
++		key.mdl = (const void *)projector.mdlComplex;
++		key.grid_size = grid_size;
++		key.xSize = xSize;
++		key.ySize = ySize;
++		key.maxR = projector.maxR;
++		const XFLOAT *ef = g_eulers;
++		const XFLOAT *el = g_eulers + (grid_size - 1) * 9;
++		key.e_first[0] = ef[0]; key.e_first[1] = ef[1]; key.e_first[2] = ef[3];
++		key.e_first[3] = ef[4]; key.e_first[4] = ef[6]; key.e_first[5] = ef[7];
++		key.e_last[0] = el[0]; key.e_last[1] = el[1]; key.e_last[2] = el[3];
++		key.e_last[3] = el[4]; key.e_last[4] = el[6]; key.e_last[5] = el[7];
++		std::shared_ptr<PackedCCRef> packed = get_or_build_packed_cc_ref(
++				key, n, n_pad, px.data(), py.data(), at.data(), g_eulers, projector);
++		const XFLOAT *ref_r_all = packed->ref_r.data();
++		const XFLOAT *ref_i_all = packed->ref_i.data();
++		const XFLOAT *ref_p2_all = packed->ref_p2.data();
++		const XFLOAT *corr_p = corr.data();
++		const XFLOAT *img_r_all = img_real.data();
++		const XFLOAT *img_i_all = img_imag.data();
++
++		unsigned long o = 0;
++		for (; o + 4 <= grid_size; o += 4) {
++			const XFLOAT *rr0 = ref_r_all + (size_t)(o + 0) * (size_t)n_pad;
++			const XFLOAT *ri0 = ref_i_all + (size_t)(o + 0) * (size_t)n_pad;
++			const XFLOAT *p20 = ref_p2_all + (size_t)(o + 0) * (size_t)n_pad;
++			const XFLOAT *rr1 = ref_r_all + (size_t)(o + 1) * (size_t)n_pad;
++			const XFLOAT *ri1 = ref_i_all + (size_t)(o + 1) * (size_t)n_pad;
++			const XFLOAT *p21 = ref_p2_all + (size_t)(o + 1) * (size_t)n_pad;
++			const XFLOAT *rr2 = ref_r_all + (size_t)(o + 2) * (size_t)n_pad;
++			const XFLOAT *ri2 = ref_i_all + (size_t)(o + 2) * (size_t)n_pad;
++			const XFLOAT *p22 = ref_p2_all + (size_t)(o + 2) * (size_t)n_pad;
++			const XFLOAT *rr3 = ref_r_all + (size_t)(o + 3) * (size_t)n_pad;
++			const XFLOAT *ri3 = ref_i_all + (size_t)(o + 3) * (size_t)n_pad;
++			const XFLOAT *p23 = ref_p2_all + (size_t)(o + 3) * (size_t)n_pad;
++
++			XFLOAT sn0 = (XFLOAT)0.0, sn1 = (XFLOAT)0.0, sn2 = (XFLOAT)0.0, sn3 = (XFLOAT)0.0;
++#if _OPENMP >= 201307
++			#pragma omp simd reduction(+:sn0,sn1,sn2,sn3)
++#endif
++			for (long k = 0; k < n_pad; k++) {
++				XFLOAT c = corr_p[k];
++				sn0 += p20[k] * c;
++				sn1 += p21[k] * c;
++				sn2 += p22[k] * c;
++				sn3 += p23[k] * c;
++			}
++#ifdef RELION_SINGLE_PRECISION
++			sn0 = sqrtf(sn0); sn1 = sqrtf(sn1); sn2 = sqrtf(sn2); sn3 = sqrtf(sn3);
++#else
++			sn0 = sqrt(sn0); sn1 = sqrt(sn1); sn2 = sqrt(sn2); sn3 = sqrt(sn3);
++#endif
++			XFLOAT *d0 = g_diff2 + (size_t)(o + 0) * (size_t)trans_num;
++			XFLOAT *d1 = g_diff2 + (size_t)(o + 1) * (size_t)trans_num;
++			XFLOAT *d2 = g_diff2 + (size_t)(o + 2) * (size_t)trans_num;
++			XFLOAT *d3 = g_diff2 + (size_t)(o + 3) * (size_t)trans_num;
++
++			unsigned long t = 0;
++			for (; t + 4 <= trans_num; t += 4) {
++				const XFLOAT *tr0 = img_r_all + (size_t)(t + 0) * (size_t)n_pad;
++				const XFLOAT *ti0 = img_i_all + (size_t)(t + 0) * (size_t)n_pad;
++				const XFLOAT *tr1 = img_r_all + (size_t)(t + 1) * (size_t)n_pad;
++				const XFLOAT *ti1 = img_i_all + (size_t)(t + 1) * (size_t)n_pad;
++				const XFLOAT *tr2 = img_r_all + (size_t)(t + 2) * (size_t)n_pad;
++				const XFLOAT *ti2 = img_i_all + (size_t)(t + 2) * (size_t)n_pad;
++				const XFLOAT *tr3 = img_r_all + (size_t)(t + 3) * (size_t)n_pad;
++				const XFLOAT *ti3 = img_i_all + (size_t)(t + 3) * (size_t)n_pad;
++				XFLOAT a00 = 0, a01 = 0, a02 = 0, a03 = 0;
++				XFLOAT a10 = 0, a11 = 0, a12 = 0, a13 = 0;
++				XFLOAT a20 = 0, a21 = 0, a22 = 0, a23 = 0;
++				XFLOAT a30 = 0, a31 = 0, a32 = 0, a33 = 0;
++#if _OPENMP >= 201307
++				#pragma omp simd reduction(+:a00,a01,a02,a03,a10,a11,a12,a13,a20,a21,a22,a23,a30,a31,a32,a33)
++#endif
++				for (long k = 0; k < n_pad; k++) {
++					XFLOAT r0r = rr0[k], r0i = ri0[k], r1r = rr1[k], r1i = ri1[k];
++					XFLOAT r2r = rr2[k], r2i = ri2[k], r3r = rr3[k], r3i = ri3[k];
++					XFLOAT t0r = tr0[k], t0i = ti0[k], t1r = tr1[k], t1i = ti1[k];
++					XFLOAT t2r = tr2[k], t2i = ti2[k], t3r = tr3[k], t3i = ti3[k];
++					a00 += r0r * t0r + r0i * t0i; a01 += r0r * t1r + r0i * t1i;
++					a02 += r0r * t2r + r0i * t2i; a03 += r0r * t3r + r0i * t3i;
++					a10 += r1r * t0r + r1i * t0i; a11 += r1r * t1r + r1i * t1i;
++					a12 += r1r * t2r + r1i * t2i; a13 += r1r * t3r + r1i * t3i;
++					a20 += r2r * t0r + r2i * t0i; a21 += r2r * t1r + r2i * t1i;
++					a22 += r2r * t2r + r2i * t2i; a23 += r2r * t3r + r2i * t3i;
++					a30 += r3r * t0r + r3i * t0i; a31 += r3r * t1r + r3i * t1i;
++					a32 += r3r * t2r + r3i * t2i; a33 += r3r * t3r + r3i * t3i;
++				}
++				d0[t + 0] += -(a00 / sn0); d0[t + 1] += -(a01 / sn0);
++				d0[t + 2] += -(a02 / sn0); d0[t + 3] += -(a03 / sn0);
++				d1[t + 0] += -(a10 / sn1); d1[t + 1] += -(a11 / sn1);
++				d1[t + 2] += -(a12 / sn1); d1[t + 3] += -(a13 / sn1);
++				d2[t + 0] += -(a20 / sn2); d2[t + 1] += -(a21 / sn2);
++				d2[t + 2] += -(a22 / sn2); d2[t + 3] += -(a23 / sn2);
++				d3[t + 0] += -(a30 / sn3); d3[t + 1] += -(a31 / sn3);
++				d3[t + 2] += -(a32 / sn3); d3[t + 3] += -(a33 / sn3);
++			}
++			for (; t < trans_num; t++) {
++				const XFLOAT *tr0 = img_r_all + (size_t)t * (size_t)n_pad;
++				const XFLOAT *ti0 = img_i_all + (size_t)t * (size_t)n_pad;
++				XFLOAT a0 = 0, a1 = 0, a2 = 0, a3 = 0;
++#if _OPENMP >= 201307
++				#pragma omp simd reduction(+:a0,a1,a2,a3)
++#endif
++				for (long k = 0; k < n_pad; k++) {
++					XFLOAT t0r = tr0[k], t0i = ti0[k];
++					a0 += rr0[k] * t0r + ri0[k] * t0i;
++					a1 += rr1[k] * t0r + ri1[k] * t0i;
++					a2 += rr2[k] * t0r + ri2[k] * t0i;
++					a3 += rr3[k] * t0r + ri3[k] * t0i;
++				}
++				d0[t] += -(a0 / sn0); d1[t] += -(a1 / sn1);
++				d2[t] += -(a2 / sn2); d3[t] += -(a3 / sn3);
++			}
++		}
++		for (; o < grid_size; o++) {
++			const XFLOAT *rr0 = ref_r_all + (size_t)o * (size_t)n_pad;
++			const XFLOAT *ri0 = ref_i_all + (size_t)o * (size_t)n_pad;
++			const XFLOAT *p20 = ref_p2_all + (size_t)o * (size_t)n_pad;
++			XFLOAT sn0 = (XFLOAT)0.0;
++#if _OPENMP >= 201307
++			#pragma omp simd reduction(+:sn0)
++#endif
++			for (long k = 0; k < n_pad; k++)
++				sn0 += p20[k] * corr_p[k];
++#ifdef RELION_SINGLE_PRECISION
++			sn0 = sqrtf(sn0);
++#else
++			sn0 = sqrt(sn0);
++#endif
++			XFLOAT *d0 = g_diff2 + (size_t)o * (size_t)trans_num;
++			for (unsigned long t = 0; t < trans_num; t++) {
++				const XFLOAT *tr0 = img_r_all + (size_t)t * (size_t)n_pad;
++				const XFLOAT *ti0 = img_i_all + (size_t)t * (size_t)n_pad;
++				XFLOAT a0 = (XFLOAT)0.0;
++#if _OPENMP >= 201307
++				#pragma omp simd reduction(+:a0)
++#endif
++				for (long k = 0; k < n_pad; k++)
++					a0 += rr0[k] * tr0[k] + ri0[k] * ti0[k];
++				d0[t] += -(a0 / sn0);
++			}
++		}
++		return;
+ 	}
+ 
++	ref_real.resize((size_t)n_pad);
++	ref_imag.resize((size_t)n_pad);
+ 	for (unsigned long iorient = 0; iorient < grid_size; iorient++) {
+ 		XFLOAT e0,e1,e3,e4,e6,e7;
+ 		e0 = g_eulers[iorient*9  ];
+@@ -876,7 +1154,7 @@
+ #endif
+ 
+ 		for(unsigned long itrans=0; itrans<trans_num; itrans++) {
+-			const XFLOAT *tr = &img_real[itrans * n], *ti = &img_imag[itrans * n];
++			const XFLOAT *tr = &img_real[(size_t)itrans * (size_t)n_pad], *ti = &img_imag[(size_t)itrans * (size_t)n_pad];
+ 			XFLOAT sum_weight = (XFLOAT)0.0;
+ #if _OPENMP >= 201307
+ 			#pragma omp simd reduction(+:sum_weight)

@@ -184,8 +184,8 @@ PIPE_FINE = os.environ.get("TT_RELION_PIPE_FINE", "1") not in ("", "0")
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
 PROJ_BLK16 = int(os.environ.get("TT_RELION_PROJ_BLK16", "1"))
 # Chips of a host that upload a large table at once. With CHIP_TABLE=1 the upload is 8 B/voxel (~1.5 GB at final,
-# vs 12 GB when host-built), so 8 concurrent turns use ~12-24 GB transiently without PCIe/host contention.
-TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "8" if CHIP_TABLE else "4"))
+# vs 12 GB when host-built), so 16 concurrent turns cut 32-chip Galaxy serialization from 4 waves to 2.
+TURNS = int(os.environ.get("TT_RELION_TABLE_TURNS", "16" if CHIP_TABLE else "4"))
 MAX_MODELS = int(os.environ.get("TT_RELION_MAX_MODELS", "256"))
 DRAM_HEADROOM = int(os.environ.get("TT_RELION_DRAM_HEADROOM_MB", "4096")) << 20
 
@@ -295,7 +295,7 @@ def _turn():
             except BlockingIOError:
                 os.close(f)
         else:
-            time.sleep(0.1)
+            time.sleep(0.01)
     try:
         yield
     finally:
@@ -1257,7 +1257,8 @@ class Resident:
         _free(th)
         return c, s
 
-    def _direct_pages(self, G, n, ids, r0, s0, tx, ty, x, y, NG=1, zero=False, T_req=None):
+    def _direct_pages(self, G, n, ids, r0, s0, tx, ty, x, y, NG=1, zero=False, T_req=None,
+                      tG_cache=None, keep_tG=False):
         """proj_rot's image pages of particles ids at translations s0 .. s0 + T_MAX, made on the chip: no translated
         row passes through the host. G [N, NC, 32, 96] = g, g re X, g im X per chunk as three tiles (_wide).
 
@@ -1291,32 +1292,39 @@ class Resident:
                 xy[0, :self.P], xy[1, :self.P] = x, y
                 self.pages[self.pkey, "xy"] = [self._put(_wide(xy.reshape(2, NC, 1, 1024)))]
             t_xy = self.pages[self.pkey, "xy"][0]
-            if G.ndim == 4 and G.shape[2] == 3 and G.shape[3] == 1024:
-                if n == G.shape[0] and len(ids) > 0 and ids[0] == 0 and ids[-1] == len(ids) - 1:
-                    G_src = G
+            tG_key = (n, ids.tobytes()) if tG_cache is not None else None
+            tG = tG_cache.get(tG_key) if tG_key is not None else None
+            tG_owned = (tG is None)
+            if tG is None:
+                if G.ndim == 4 and G.shape[2] == 3 and G.shape[3] == 1024:
+                    if n == G.shape[0] and len(ids) > 0 and ids[0] == 0 and ids[-1] == len(ids) - 1:
+                        G_src = G
+                    else:
+                        buf = getattr(self, "_g_src_buf", None)
+                        if buf is None or buf.shape != (n, NC, 3, 1024):
+                            buf = np.empty((n, NC, 3, 1024), np.float32)
+                            self._g_src_buf = buf
+                        buf[:len(ids)] = G[ids]
+                        if len(ids) < n:
+                            buf[len(ids):] = 0.0
+                        G_src = buf
+                    tG = ttnn.from_torch(torch.from_numpy(G_src.reshape(3 * n * NC, 1024)),
+                                         dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+                elif G.ndim == 5:
+                    G_src = np.zeros((n, NC, 3, 1024), np.float32)
+                    for k in range(3):
+                        G_src[:len(ids), :, k] = G[k, ids].reshape(len(ids), NC, 1024)[..., _INV_FACE]
+                    tG = ttnn.from_torch(torch.from_numpy(G_src.reshape(3 * n * NC, 1024)),
+                                         dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
                 else:
-                    buf = getattr(self, "_g_src_buf", None)
-                    if buf is None or buf.shape != (n, NC, 3, 1024):
-                        buf = np.empty((n, NC, 3, 1024), np.float32)
-                        self._g_src_buf = buf
-                    buf[:len(ids)] = G[ids]
-                    if len(ids) < n:
-                        buf[len(ids):] = 0.0
-                    G_src = buf
-                tG = ttnn.from_torch(torch.from_numpy(G_src.reshape(3 * n * NC, 1024)),
-                                     dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-            elif G.ndim == 5:
-                G_src = np.zeros((n, NC, 3, 1024), np.float32)
-                for k in range(3):
-                    G_src[:len(ids), :, k] = G[k, ids].reshape(len(ids), NC, 1024)[..., _INV_FACE]
-                tG = ttnn.from_torch(torch.from_numpy(G_src.reshape(3 * n * NC, 1024)),
-                                     dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-            else:
-                G_src = np.zeros((n, NC, 3, 1024), np.float32)
-                for k in range(3):
-                    G_src[:len(ids), :, k] = G[ids][..., 32 * k:32 * k + 32].reshape(len(ids), NC, 1024)[..., _INV_FACE]
-                tG = ttnn.from_torch(torch.from_numpy(G_src.reshape(3 * n * NC, 1024)),
-                                     dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+                    G_src = np.zeros((n, NC, 3, 1024), np.float32)
+                    for k in range(3):
+                        G_src[:len(ids), :, k] = G[ids][..., 32 * k:32 * k + 32].reshape(len(ids), NC, 1024)[..., _INV_FACE]
+                    tG = ttnn.from_torch(torch.from_numpy(G_src.reshape(3 * n * NC, 1024)),
+                                         dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+                if tG_cache is not None and keep_tG:
+                    tG_cache[tG_key] = tG
+                    tG_owned = False
             xm, ym = self.phase[self.pkey][2:4]
             tp = 2 * np.pi
             q = 2.0 ** (23 - int(np.ceil(np.log2((np.abs(cx).max() * xm + np.abs(cy).max() * ym) / tp + 1))))
@@ -1341,7 +1349,9 @@ class Resident:
             t_par = ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(par_u.view(np.int32))),
                                     dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
             t = direct_pages(t_xy, tG, t_par, n, NC, W)
-            _free(tG, t_par)
+            _free(t_par)
+            if tG_owned:
+                _free(tG)
             return t
         if (self.pkey, W) not in self.pages:
             xy = np.zeros((2, NC * 1024), np.float32)
@@ -2085,161 +2095,170 @@ class Resident:
         row_off = np.concatenate([[0], np.cumsum(on * ni * shells[2])]) if direct_rows else None
         c = self.c
         s0 = 0
-        while s0 < ni.max():                            # images s0 .. s0 + NG T of the particles that have them
-            sel = np.flatnonzero(ni > s0)
-            T = min(int(ni[sel].max()) - s0, T_MAX)
-            # chip pages: one program takes the page groups that at least half of its orientations still need, so
-            # an orientation is projected once for them; a few particles with many more translations go on alone
-            need = -(-(ni[sel] - s0) // T_MAX)
-            NG = max(g for g in range(1, GROUPS + 1) if 2 * on[sel][need >= g].sum() >= on[sel].sum()) if chip else 1
-            T = T_MAX if NG > 1 else T
-            T_page = T if (PAGE_KERN and NG == 1) else (T_MAX if chip else T)
-            page = self.NC * (2 * T_page + 1) * 4096 * NG             # a particle's image tiles
-            qmax = max(1, min(self.free // (16 if chip else 2),
-                              (1 << 30) if PAGE_KERN else (1 << 28)) // page)     # PAGE_KERN: single output tensor
-            if not direct_d2 and out is None:
-                out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
-            if shells is not None and not direct_rows and rows is None:
-                _row_off_loc = np.concatenate([[0], np.cumsum(on * ni * shells[2])])
-                _rows_flat = np.empty(int(_row_off_loc[-1]), np.float64)
-                rows = [_rows_flat[_row_off_loc[i]:_row_off_loc[i + 1]].reshape(on[i], ni[i], shells[2]) for i in range(N)]
-                out_rows = _rows_flat
-                row_off = _row_off_loc
-                direct_rows = True
-            for p0 in range(0, len(sel), qmax):
-                ids = sel[p0:p0 + qmax]
-                oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
-                rot = np.zeros((len(oi), 8), np.float32)
-                rot[:, :6] = self._rot6(eul[oi])
-                rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
-                if not chip:
-                    img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
-                    for j, i in enumerate(ids):
-                        img[j, :, 0, :W] = G[i, :, 0]
-                        a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]              # [<= T, NC, 2, W]
-                        img[j, :, 1:1 + 2 * len(a), :W] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), W)
-                t0 = self._mark_host("host_s", t0) if (PIPE_FINE and not SUB) else self._mark("host_s", t0)
-                t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
-                n = min(-(-len(ids) // 8) * 8, qmax)
-                zero = shells is not None
-                t_img = ([self._direct_pages(G, n, ids, r0, s0, tx, ty, x, y, NG, zero, T_req=T)] if chip and WIDE else
-                         [self._direct_pages(G, n, ids, r0, s0 + g * T_MAX, tx, ty, x, y, zero=zero) for g in range(NG)] if chip
-                         else [self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)])
-                # the image upload, where the digit path books its image digits; the chip's part of a page build is
-                # slept through like the other phases instead of spun through
-                W_eff = NG * (T if (PAGE_KERN and NG == 1) else T_MAX)
-                if PIPE_FINE and not SUB:
-                    t0 = self._mark_host("imgdig_s", t0)
-                else:
-                    t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
-                p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
-                use_fused_fold = (
-                    shells is None and OWN_FOLD and FAST_FOLD
-                    and proj_rot is _proj_lerp.proj_rot
-                )
-                use_fast_fold = False
-                use_blk16 = (
-                    PROJ_BLK16 and self.tab_blk is not None
-                    and not self.geom.get("is_2d")
-                    and self.geom["X"] >= 100
-                    and self.NC >= 8
-                    and proj_rot is _proj_lerp.proj_rot
-                )
-                if use_blk16:
-                    tb, bx, by = self.tab_blk
-                    D = proj_rot_blk16(tb, bx, by, self.pix, t_rot, self.geom, img=t_img, T=T,
-                                       fold=False if use_fused_fold else bool(OWN_FOLD), groups=NG,
-                                       half=chip and HALF, shells=None if use_fused_fold else (shells and shells[:2]),
-                                       part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
-                                       fused_fold=use_fused_fold)
-                elif use_fused_fold:
-                    D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
-                                 fold=False, groups=NG, half=chip and HALF, shells=None,
-                                 part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
-                                 fused_fold=True)
-                else:
-                    D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
-                                 fold=bool(OWN_FOLD), groups=NG,
-                                 half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
-                                 shell_f32=SHELL_F32)
-                t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, use_blk16, getattr(proj_rot_blk16 if use_blk16 else proj_rot, "last_variant", None)), len(oi))
-                sh = None
-                v = None
-                if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
-                    u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
-                    assert u.itemsize == 4, "the writer's words are 32 bits"
-                    u32 = u.view(np.uint32).reshape(len(oi), NG * T, -1)
-                    v_fast = unpack_shells_fast(
-                        u32, on[ids], ni[ids], NG * T, shells[1], shells[2],
-                        rows_out=out_rows if direct_rows else None,
-                        nt=nt[ids] if direct_d2 else None,
-                        d2_out=out_d2 if direct_d2 else None,
-                        s0=s0,
-                        d2_off=d2_off[ids] if direct_d2 else None,
-                        row_off=row_off[ids] if direct_rows else None,
-                        f32=SHELL_F32,
-                    ) if (direct_rows or direct_d2) else None
-                    if v_fast is True:
-                        d2_filled = True
-                        if direct_rows:
-                            rows_filled = True
-                    elif v_fast is not None:
-                        v = v_fast
-                        if direct_rows:
-                            rows_filled = True
-                    elif SHELL_F32:
-                        assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
-                        tot = (u32[:, :, -2].astype(np.uint64) << 32) | u32[:, :, -3].astype(np.uint64)
-                        v = tot * 2.0 ** -40
-                        sh = u32[:, :, :shells[2]].view(np.float32).astype(np.float64)
+        tG_cache = {}
+        try:
+            while s0 < ni.max():                            # images s0 .. s0 + NG T of the particles that have them
+                sel = np.flatnonzero(ni > s0)
+                T = min(int(ni[sel].max()) - s0, T_MAX)
+                # chip pages: one program takes the page groups that at least half of its orientations still need, so
+                # an orientation is projected once for them; a few particles with many more translations go on alone
+                need = -(-(ni[sel] - s0) // T_MAX)
+                NG = max(g for g in range(1, GROUPS + 1) if 2 * on[sel][need >= g].sum() >= on[sel].sum()) if chip else 1
+                T = T_MAX if NG > 1 else T
+                T_page = T if (PAGE_KERN and NG == 1) else (T_MAX if chip else T)
+                page = self.NC * (2 * T_page + 1) * 4096 * NG             # a particle's image tiles
+                qmax = max(1, min(self.free // (16 if chip else 2),
+                                  (1 << 30) if PAGE_KERN else (1 << 28)) // page)     # PAGE_KERN: single output tensor
+                if not direct_d2 and out is None:
+                    out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
+                if shells is not None and not direct_rows and rows is None:
+                    _row_off_loc = np.concatenate([[0], np.cumsum(on * ni * shells[2])])
+                    _rows_flat = np.empty(int(_row_off_loc[-1]), np.float64)
+                    rows = [_rows_flat[_row_off_loc[i]:_row_off_loc[i + 1]].reshape(on[i], ni[i], shells[2]) for i in range(N)]
+                    out_rows = _rows_flat
+                    row_off = _row_off_loc
+                    direct_rows = True
+                for p0 in range(0, len(sel), qmax):
+                    ids = sel[p0:p0 + qmax]
+                    oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
+                    rot = np.zeros((len(oi), 8), np.float32)
+                    rot[:, :6] = self._rot6(eul[oi])
+                    rot[:, 6] = np.repeat(np.arange(len(ids)), on[ids])
+                    if not chip:
+                        img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
+                        for j, i in enumerate(ids):
+                            img[j, :, 0, :W] = G[i, :, 0]
+                            a = A[r0[i] + s0:min(r0[i] + s0 + T, r0[i + 1])]              # [<= T, NC, 2, W]
+                            img[j, :, 1:1 + 2 * len(a), :W] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), W)
+                    t0 = self._mark_host("host_s", t0) if (PIPE_FINE and not SUB) else self._mark("host_s", t0)
+                    t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
+                    n = min(-(-len(ids) // 8) * 8, qmax)
+                    zero = shells is not None
+                    keep_tG = (s0 + NG * T_MAX < ni.max()) or (not WIDE and NG > 1)
+                    t_img = ([self._direct_pages(G, n, ids, r0, s0, tx, ty, x, y, NG, zero, T_req=T,
+                                                 tG_cache=tG_cache, keep_tG=keep_tG)] if chip and WIDE else
+                             [self._direct_pages(G, n, ids, r0, s0 + g * T_MAX, tx, ty, x, y, zero=zero,
+                                                 tG_cache=tG_cache, keep_tG=keep_tG) for g in range(NG)] if chip
+                             else [self._put(img.reshape(-1, 1024), ttnn.ROW_MAJOR_LAYOUT)])
+                    # the image upload, where the digit path books its image digits; the chip's part of a page build is
+                    # slept through like the other phases instead of spun through
+                    W_eff = NG * (T if (PAGE_KERN and NG == 1) else T_MAX)
+                    if PIPE_FINE and not SUB:
+                        t0 = self._mark_host("imgdig_s", t0)
                     else:
-                        assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
-                        u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
-                        v, sh = u64.sum(-1) * 2.0 ** -40, u64[:, :, :shells[2]] * 2.0 ** -40
-                elif use_fused_fold or use_fast_fold:
-                    if use_fused_fold:
-                        v = np.ascontiguousarray(ttnn.to_torch(D).numpy())[:, :NG * T]
+                        t0 = self._mark("imgdig_s", t0, ("pages", self.pkey, n, W_eff, zero) if chip else None)
+                    p_ni = np.minimum(np.maximum(ni[ids] - s0, 1), NG * T) if (direct_d2 or shells is None) else None
+                    use_fused_fold = (
+                        shells is None and OWN_FOLD and FAST_FOLD
+                        and proj_rot is _proj_lerp.proj_rot
+                    )
+                    use_fast_fold = False
+                    use_blk16 = (
+                        PROJ_BLK16 and self.tab_blk is not None
+                        and not self.geom.get("is_2d")
+                        and self.geom["X"] >= 100
+                        and self.NC >= 8
+                        and proj_rot is _proj_lerp.proj_rot
+                    )
+                    if use_blk16:
+                        tb, bx, by = self.tab_blk
+                        D = proj_rot_blk16(tb, bx, by, self.pix, t_rot, self.geom, img=t_img, T=T,
+                                           fold=False if use_fused_fold else bool(OWN_FOLD), groups=NG,
+                                           half=chip and HALF, shells=None if use_fused_fold else (shells and shells[:2]),
+                                           part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
+                                           fused_fold=use_fused_fold)
+                    elif use_fused_fold:
+                        D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
+                                     fold=False, groups=NG, half=chip and HALF, shells=None,
+                                     part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
+                                     fused_fold=True)
                     else:
-                        v = np.ascontiguousarray(ttnn.to_torch(D).numpy()).reshape(-1)[:len(oi) * NG * T].reshape(len(oi), NG * T)
-                    if direct_d2:
-                        off_p = 0
-                        for i, doff in zip(ids, d2_off[ids]):
-                            on_i, nt_i = int(on[i]), int(nt[i])
-                            k = min(nt_i - s0, NG * T)
+                        D = proj_rot(self.tab, self.pix, t_rot, self.geom, img=t_img, T=T,
+                                     fold=bool(OWN_FOLD), groups=NG,
+                                     half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
+                                     shell_f32=SHELL_F32)
+                    t0 = self._mark("proj_s", t0, ("own_direct", T, NG, self.NC, shells is not None, use_blk16, getattr(proj_rot_blk16 if use_blk16 else proj_rot, "last_variant", None)), len(oi))
+                    sh = None
+                    v = None
+                    if shells:      # uint64 sums are exact: a lane is under 2^53 units, 1,024 of them under 2^63
+                        u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
+                        assert u.itemsize == 4, "the writer's words are 32 bits"
+                        u32 = u.view(np.uint32).reshape(len(oi), NG * T, -1)
+                        v_fast = unpack_shells_fast(
+                            u32, on[ids], ni[ids], NG * T, shells[1], shells[2],
+                            rows_out=out_rows if direct_rows else None,
+                            nt=nt[ids] if direct_d2 else None,
+                            d2_out=out_d2 if direct_d2 else None,
+                            s0=s0,
+                            d2_off=d2_off[ids] if direct_d2 else None,
+                            row_off=row_off[ids] if direct_rows else None,
+                            f32=SHELL_F32,
+                        ) if (direct_rows or direct_d2) else None
+                        if v_fast is True:
+                            d2_filled = True
+                            if direct_rows:
+                                rows_filled = True
+                        elif v_fast is not None:
+                            v = v_fast
+                            if direct_rows:
+                                rows_filled = True
+                        elif SHELL_F32:
+                            assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
+                            tot = (u32[:, :, -2].astype(np.uint64) << 32) | u32[:, :, -3].astype(np.uint64)
+                            v = tot * 2.0 ** -40
+                            sh = u32[:, :, :shells[2]].view(np.float32).astype(np.float64)
+                        else:
+                            assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
+                            u64 = u32.view("<u8")   # (low, high) words: no pass over the 256 words an (orientation, image) brings
+                            v, sh = u64.sum(-1) * 2.0 ** -40, u64[:, :, :shells[2]] * 2.0 ** -40
+                    elif use_fused_fold or use_fast_fold:
+                        if use_fused_fold:
+                            v = np.ascontiguousarray(ttnn.to_torch(D).numpy())[:, :NG * T]
+                        else:
+                            v = np.ascontiguousarray(ttnn.to_torch(D).numpy()).reshape(-1)[:len(oi) * NG * T].reshape(len(oi), NG * T)
+                        if direct_d2:
+                            off_p = 0
+                            for i, doff in zip(ids, d2_off[ids]):
+                                on_i, nt_i = int(on[i]), int(nt[i])
+                                k = min(nt_i - s0, NG * T)
+                                if k > 0:
+                                    out_d2[doff:doff + nt_i * on_i].reshape(nt_i, on_i)[s0:s0 + k] = v[off_p:off_p + on_i, :k].T
+                                off_p += on_i
+                            d2_filled = True
+                            v = None
+                    elif OWN_FOLD:
+                        u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
+                        u32 = (u.view(np.uint32) if u.itemsize == 4 else u.astype(np.uint32)).reshape(len(oi), NG, 64)
+                        if direct_d2 and unpack_fold_fast(u32, on[ids], nt[ids], NG, T, out_d2, s0=s0, d2_off=d2_off[ids]):
+                            d2_filled = True
+                        else:
+                            u64 = u32.astype(np.int64)
+                            assert not u64[:, :, 63].any(), "a lane sum outside the range of the chip's fold"
+                            v = ((u64[:, :, 1:2 * T:2] * 4294967296.0 + u64[:, :, 0:2 * T:2]) * 2.0 ** -40).reshape(len(oi), NG * T)
+                    else:
+                        v = ttnn.to_torch(D).double().numpy().reshape(len(oi), NG * T, 1024).sum(-1)
+                    for t in (D, t_rot, *t_img):
+                        ttnn.deallocate(t)
+                    t0 = self._mark_host("read_s", t0) if (PIPE_FINE and not SUB) else self._mark("read_s", t0)
+                    if v is not None:
+                        if out is None:
+                            out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
+                        for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):          # [on_i, NG T] each
+                            k = min(int(nt[i]) - s0, NG * T)
                             if k > 0:
-                                out_d2[doff:doff + nt_i * on_i].reshape(nt_i, on_i)[s0:s0 + k] = v[off_p:off_p + on_i, :k].T
-                            off_p += on_i
-                        d2_filled = True
-                        v = None
-                elif OWN_FOLD:
-                    u = np.ascontiguousarray(ttnn.to_torch(D).numpy())
-                    u32 = (u.view(np.uint32) if u.itemsize == 4 else u.astype(np.uint32)).reshape(len(oi), NG, 64)
-                    if direct_d2 and unpack_fold_fast(u32, on[ids], nt[ids], NG, T, out_d2, s0=s0, d2_off=d2_off[ids]):
-                        d2_filled = True
-                    else:
-                        u64 = u32.astype(np.int64)
-                        assert not u64[:, :, 63].any(), "a lane sum outside the range of the chip's fold"
-                        v = ((u64[:, :, 1:2 * T:2] * 4294967296.0 + u64[:, :, 0:2 * T:2]) * 2.0 ** -40).reshape(len(oi), NG * T)
-                else:
-                    v = ttnn.to_torch(D).double().numpy().reshape(len(oi), NG * T, 1024).sum(-1)
-                for t in (D, t_rot, *t_img):
-                    ttnn.deallocate(t)
-                t0 = self._mark_host("read_s", t0) if (PIPE_FINE and not SUB) else self._mark("read_s", t0)
-                if v is not None:
-                    if out is None:
-                        out = [np.empty((nt[i], on[i]), np.float32) for i in range(N)]
-                    for i, vi in zip(ids, np.split(v, np.cumsum(on[ids])[:-1])):          # [on_i, NG T] each
-                        k = min(int(nt[i]) - s0, NG * T)
-                        if k > 0:
-                            out[i][s0:s0 + k] = vi[:, :k].T
-                if sh is not None:
-                    if rows is None:
-                        rows = [np.empty((on[i], ni[i], shells[2])) for i in range(N)]
-                    for i, si in zip(ids, np.split(sh, np.cumsum(on[ids])[:-1])):
-                        k = min(int(ni[i]) - s0, NG * T)
-                        rows[i][:, s0:s0 + k] = si[:, :k]
-            c["rows_padded"] += len(sel) * NG * T
-            s0 += NG * T_MAX
+                                out[i][s0:s0 + k] = vi[:, :k].T
+                    if sh is not None:
+                        if rows is None:
+                            rows = [np.empty((on[i], ni[i], shells[2])) for i in range(N)]
+                        for i, si in zip(ids, np.split(sh, np.cumsum(on[ids])[:-1])):
+                            k = min(int(ni[i]) - s0, NG * T)
+                            rows[i][:, s0:s0 + k] = si[:, :k]
+                c["rows_padded"] += len(sel) * NG * T
+                s0 += NG * T_MAX
+        finally:
+            if tG_cache:
+                _free(*tG_cache.values())
+                tG_cache.clear()
         c["dev_s"] += time.time() - t1
         c["batches"], c["rows"] = c["batches"] + 1, c["rows"] + len(pn)
         res_out = None if d2_filled else out
