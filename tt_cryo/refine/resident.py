@@ -22,7 +22,7 @@ import numpy as np
 import torch
 import ttnn
 
-from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, direct_pages_par_fast, project_2d_multi_host,
+from .fast_ops import (_INV_FACE, direct_operands_fast, direct_operands_rm_fast, direct_pages_par_fast, pack_rot_fast, project_2d_multi_host,
                        dense_window_cut_fast, nx_f64_fast, shift_operands_kchip_fast, shift_operands_reim_fast, slot_to_dst_flat, slot_to_dst_rm,
                        own_window_cut_fast, unpack_fold_fast, unpack_shells_fast, window_cut_fast, window_cut_idx_fast)
 from .oz_fused import cand_compact, cand_compact_many, oz_all, oz_combine, oz_cut, oz_fused, row_min_enqueue, row_min_finish
@@ -1368,7 +1368,7 @@ class Resident:
                         if buf is None or buf.shape != (n, NC, 3, 1024):
                             buf = np.empty((n, NC, 3, 1024), np.float32)
                             self._g_src_buf = buf
-                        buf[:len(ids)] = G[ids]
+                        np.take(G, ids, axis=0, out=buf[:len(ids)])
                         if len(ids) < n:
                             buf[len(ids):] = 0.0
                         G_src = buf
@@ -2062,10 +2062,31 @@ class Resident:
         A[at] = U
         return A, e, ea
 
+    def _get_g_rm_buf(self, n_pad, NC, pix_i32=None, dst_flat=None, P=0):
+        """2-slot ping-pong prezeroed [n_pad, NC, 3, 1024] fp32 buffer (safe with OVERLAP ahead prep)."""
+        bufs = getattr(self, "_g_rm_bufs", None)
+        if bufs is None:
+            bufs = [None, None]
+            self._g_rm_bufs = bufs
+            self._g_rm_slot = 0
+        slot = self._g_rm_slot
+        self._g_rm_slot = slot ^ 1
+        entry = bufs[slot]
+        if entry is not None:
+            buf, e_NC, e_pix, e_dst, e_P = entry
+            if e_NC == NC and buf.shape[0] >= n_pad and e_pix is pix_i32 and e_dst is dst_flat and e_P == P:
+                return buf[:n_pad], True
+        cap = max(n_pad, 40)
+        buf = np.zeros((cap, NC, 3, 1024), dtype=np.float32)
+        bufs[slot] = (buf, NC, pix_i32, dst_flat, P)
+        return buf[:n_pad], True
+
     def _direct_operands(self, xr, xi, w):
         """g, g re X, g im X in linear tile-face order [N_pad, NC, 3, 1024] for PAGE_KERN, else [N, NC, 32, 96]."""
         if PAGE_KERN:
-            fast = direct_operands_rm_fast(xr, xi, w, self.NC, n_pad=-(-len(xr) // 8) * 8)
+            n_pad = -(-len(xr) // 8) * 8
+            buf, prezeroed = self._get_g_rm_buf(n_pad, self.NC, P=xr.shape[1])
+            fast = direct_operands_rm_fast(xr, xi, w, self.NC, n_pad=n_pad, out=buf, prezeroed=prezeroed)
             if fast is not None:
                 return fast
         dk = (self.P, self.NC)
@@ -2084,7 +2105,10 @@ class Resident:
     def _direct_operands_lanes(self, xr, xi, w, pix_i32, dst_flat, NC):
         """Fused lane-layout scatter + _direct_operands (linear tile-face [N_pad, NC, 3, 1024] for PAGE_KERN)."""
         if PAGE_KERN:
-            fast = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=dst_flat, pix=pix_i32, n_pad=-(-len(xr) // 8) * 8)
+            n_pad = -(-len(xr) // 8) * 8
+            buf, prezeroed = self._get_g_rm_buf(n_pad, NC, pix_i32=pix_i32, dst_flat=dst_flat)
+            fast = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=dst_flat, pix=pix_i32,
+                                           n_pad=n_pad, out=buf, prezeroed=prezeroed)
             if fast is not None:
                 return fast
         fast = direct_operands_fast(xr, xi, w, NC, dst_flat, pix=pix_i32)
@@ -2295,18 +2319,20 @@ class Resident:
                         rbuf = np.empty((max(n_oi, 4096), 8), np.float32)
                         self._rot_buf = rbuf
                     rot = rbuf[:n_oi]
-                    pf = np.float32(self.pf)
-                    np.multiply(e_src[:, 0], pf, out=rot[:, 0])
-                    np.multiply(e_src[:, 1], pf, out=rot[:, 1])
-                    np.multiply(e_src[:, 3], pf, out=rot[:, 2])
-                    np.multiply(e_src[:, 4], pf, out=rot[:, 3])
-                    if (getattr(self, "geom", None) or {}).get("is_2d"):
-                        rot[:, 4:6] = 0.0
-                    else:
-                        np.multiply(e_src[:, 6], pf, out=rot[:, 4])
-                        np.multiply(e_src[:, 7], pf, out=rot[:, 5])
-                    rot[:, 6] = np.repeat(np.arange(len(ids), dtype=np.float32), on_sel)
-                    rot[:, 7] = 0.0
+                    is_2d = bool((getattr(self, "geom", None) or {}).get("is_2d"))
+                    if not pack_rot_fast(e_src, on_sel, self.pf, is_2d, rot):
+                        pf = np.float32(self.pf)
+                        np.multiply(e_src[:, 0], pf, out=rot[:, 0])
+                        np.multiply(e_src[:, 1], pf, out=rot[:, 1])
+                        np.multiply(e_src[:, 3], pf, out=rot[:, 2])
+                        np.multiply(e_src[:, 4], pf, out=rot[:, 3])
+                        if is_2d:
+                            rot[:, 4:6] = 0.0
+                        else:
+                            np.multiply(e_src[:, 6], pf, out=rot[:, 4])
+                            np.multiply(e_src[:, 7], pf, out=rot[:, 5])
+                        rot[:, 6] = np.repeat(np.arange(len(ids), dtype=np.float32), on_sel)
+                        rot[:, 7] = 0.0
                     if not chip:
                         img = np.zeros((len(ids), self.NC, 2 * T + 1, 1024), np.float32)
                         for j, i in enumerate(ids):

@@ -63,7 +63,7 @@ void direct_operands_c(const float *xr, const float *xi, const float *w,
 
 void direct_operands_rm_c(const float * __restrict__ xr, const float * __restrict__ xi, const float * __restrict__ w,
                           const int32_t * __restrict__ pix, const int32_t * __restrict__ dst_rm,
-                          float * __restrict__ out, int N, int N_pad, int P, int n_pix, int NC) {
+                          float * __restrict__ out, int N, int N_pad, int P, int n_pix, int NC, int prezeroed) {
     const size_t pstride = (size_t)NC * 3072;
     if (pix == NULL) {
         #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)P >= 32768)
@@ -96,7 +96,7 @@ void direct_operands_rm_c(const float * __restrict__ xr, const float * __restric
                     or_[l] = (float)(g * (double)rx[j0 + l]);
                     oi_[l] = (float)(g * (double)ix[j0 + l]);
                 }
-                if (cnt < 1024) {
+                if (!prezeroed && cnt < 1024) {
                     size_t z = (size_t)(1024 - cnt) * sizeof(float);
                     memset(og  + cnt, 0, z);
                     memset(or_ + cnt, 0, z);
@@ -114,9 +114,49 @@ void direct_operands_rm_c(const float * __restrict__ xr, const float * __restric
             const float * __restrict__ ix = xi + (size_t)i * P;
             const float * __restrict__ wx = w  + (size_t)i * P;
             float * __restrict__ o = out + (size_t)i * pstride;
-            memset(o, 0, (size_t)pstride * sizeof(float));
+            if (!prezeroed) {
+                memset(o, 0, (size_t)pstride * sizeof(float));
+            }
             int j = 0;
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+            const __m256i vstep = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            for (; j + 8 <= n_pix; j += 8) {
+                __m256i vp = _mm256_loadu_si256((const __m256i *)(pix + j));
+                const int p0 = pix[j];
+                __m256 fw, fr, fi;
+                if (_mm256_cmpeq_epi32_mask(vp, _mm256_add_epi32(_mm256_set1_epi32(p0), vstep)) == 0xFF) {
+                    fw = _mm256_loadu_ps(wx + p0);
+                    fr = _mm256_loadu_ps(rx + p0);
+                    fi = _mm256_loadu_ps(ix + p0);
+                } else {
+                    fw = _mm256_i32gather_ps(wx, vp, 4);
+                    fr = _mm256_i32gather_ps(rx, vp, 4);
+                    fi = _mm256_i32gather_ps(ix, vp, 4);
+                }
+                __m512d gd = _mm512_sqrt_pd(_mm512_cvtps_pd(fw));
+                __m256 fg = _mm512_cvtpd_ps(gd);
+                __m256 fgr = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fr)));
+                __m256 fgi = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fi)));
+                __m256i vd = _mm256_loadu_si256((const __m256i *)(dst_rm + j));
+                const int d0 = dst_rm[j];
+                if (_mm256_cmpeq_epi32_mask(vd, _mm256_add_epi32(_mm256_set1_epi32(d0), vstep)) == 0xFF) {
+                    _mm256_storeu_ps(o + d0,        fg);
+                    _mm256_storeu_ps(o + d0 + 1024, fgr);
+                    _mm256_storeu_ps(o + d0 + 2048, fgi);
+                } else {
+                    float tg[8], tgr[8], tgi[8];
+                    _mm256_storeu_ps(tg, fg);
+                    _mm256_storeu_ps(tgr, fgr);
+                    _mm256_storeu_ps(tgi, fgi);
+                    for (int k = 0; k < 8; k++) {
+                        int d = dst_rm[j + k];
+                        o[d]        = tg[k];
+                        o[d + 1024] = tgr[k];
+                        o[d + 2048] = tgi[k];
+                    }
+                }
+            }
+#elif defined(__AVX512F__)
             for (; j + 8 <= n_pix; j += 8) {
                 __m256i vp = _mm256_loadu_si256((const __m256i *)(pix + j));
                 __m256 fw = _mm256_i32gather_ps(wx, vp, 4);
@@ -1522,6 +1562,46 @@ void direct_pages_par_c(const int64_t * __restrict__ ids, int n_ids,
     }
 }
 
+void pack_rot_c(const float * __restrict__ eul, const int64_t * __restrict__ on_sel,
+                int n_ids, float pf, int is_2d, float * __restrict__ rot) {
+    size_t idx = 0;
+    if (is_2d) {
+        for (int p = 0; p < n_ids; p++) {
+            const float fp = (float)p;
+            const int64_t cnt = on_sel[p];
+            for (int64_t k = 0; k < cnt; k++, idx++) {
+                const float *e = eul + idx * 9;
+                float *r = rot + idx * 8;
+                r[0] = e[0] * pf;
+                r[1] = e[1] * pf;
+                r[2] = e[3] * pf;
+                r[3] = e[4] * pf;
+                r[4] = 0.0f;
+                r[5] = 0.0f;
+                r[6] = fp;
+                r[7] = 0.0f;
+            }
+        }
+    } else {
+        for (int p = 0; p < n_ids; p++) {
+            const float fp = (float)p;
+            const int64_t cnt = on_sel[p];
+            for (int64_t k = 0; k < cnt; k++, idx++) {
+                const float *e = eul + idx * 9;
+                float *r = rot + idx * 8;
+                r[0] = e[0] * pf;
+                r[1] = e[1] * pf;
+                r[2] = e[3] * pf;
+                r[3] = e[4] * pf;
+                r[4] = e[6] * pf;
+                r[5] = e[7] * pf;
+                r[6] = fp;
+                r[7] = 0.0f;
+            }
+        }
+    }
+}
+
 """
 
 _LIB = None
@@ -1573,7 +1653,7 @@ def _load_lib():
         lib = ctypes.CDLL(so)
         lib.direct_operands_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4
         lib.direct_operands_c.restype = None
-        lib.direct_operands_rm_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 5
+        lib.direct_operands_rm_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 6
         lib.direct_operands_rm_c.restype = None
         lib.unpack_shells_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
@@ -1698,6 +1778,11 @@ def _load_lib():
             ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.direct_pages_par_c.restype = None
+        lib.pack_rot_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.pack_rot_c.restype = None
         _LIB = lib
     except Exception:
         _LIB = None
@@ -1742,7 +1827,7 @@ def slot_to_dst_rm(slot: np.ndarray) -> np.ndarray:
     return ((s >> 10) * 3072 + (s & 1023)).astype(np.int32)
 
 
-def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0):
+def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0, out=None, prezeroed=False):
     """Bit-exact [N_pad, NC, 3, 1024] fp32 (g, g*xr, g*xi) in linear tile-face order for ROW_MAJOR upload."""
     lib = _load_lib()
     if lib is None:
@@ -1752,16 +1837,32 @@ def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0):
     w_c = np.ascontiguousarray(w, dtype=np.float32)
     N, P = xr_c.shape
     N_pad = max(N, int(n_pad))
-    out = np.empty((N_pad, NC, 3, 1024), dtype=np.float32)
+    if out is None:
+        out = np.empty((N_pad, NC, 3, 1024), dtype=np.float32)
+        prezeroed = False
     pix_ptr = None if pix is None else pix.ctypes.data
     dst_ptr = None if dst_rm is None else dst_rm.ctypes.data
     n_pix = 0 if dst_rm is None else len(dst_rm)
     lib.direct_operands_rm_c(
         xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
         pix_ptr, dst_ptr, out.ctypes.data,
-        N, N_pad, P, n_pix, NC,
+        N, N_pad, P, n_pix, NC, int(bool(prezeroed)),
     )
     return out
+
+
+def pack_rot_fast(eul, on_sel, pf: float, is_2d: bool, rot_out) -> bool:
+    """Pack [n_oi, 9] float32 Euler matrices + particle indices into [n_oi, 8] float32 rot_out in one pass."""
+    lib = _load_lib()
+    if lib is None:
+        return False
+    e_c = np.ascontiguousarray(eul, dtype=np.float32)
+    on_c = np.ascontiguousarray(on_sel, dtype=np.int64)
+    lib.pack_rot_c(
+        e_c.ctypes.data, on_c.ctypes.data, int(len(on_c)),
+        float(pf), int(bool(is_2d)), rot_out.ctypes.data,
+    )
+    return True
 
 
 def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None, nt=None, d2_out=None,
