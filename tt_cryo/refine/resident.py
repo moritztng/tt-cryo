@@ -630,6 +630,20 @@ class Resident:
                 self.model_key = None
                 self.refs, self.bal, self.ref_key = [], None, None
 
+    def evict_all(self, keep_active=False):
+        """Evict cached models/refs/aux caches to reclaim DRAM (e.g. when splat hits DRAM OOM)."""
+        self._evict_models(1 << 60, keep=self.model_key if keep_active else None)
+        if not keep_active:
+            for pix, _, _ in self.pixsets.values():
+                ttnn.deallocate(pix)
+            for v in self.phase.values():
+                _free(*(v or ())[:2])
+            for v in self.pages.values():
+                _free(*v)
+            self.pixsets, self.phase, self.pages = {}, {}, {}
+        ttnn.synchronize_device(self.dev)
+        self.free = self._dram_free()
+
     def _ensure_tab(self):
         """Materialize the fp32 corner table from resident model pages on first non-blk16 use."""
         if self.tab is not None or self.model_key is None:

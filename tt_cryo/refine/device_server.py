@@ -474,7 +474,7 @@ def main():
                     spl.close()
                     spl = None
                 if res is not None and hasattr(res, "evict_all"):
-                    res.evict_all()
+                    res.evict_all(keep_active=True)
                 try:
                     spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
                 except RuntimeError as e2:
@@ -483,8 +483,18 @@ def main():
                     if spl is not None and hasattr(spl, "close"):
                         spl.close()
                         spl = None
-                    say("no\n")
-                    continue
+                    if res is not None and hasattr(res, "evict_all"):
+                        res.evict_all(keep_active=False)
+                    try:
+                        spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
+                    except RuntimeError as e3:
+                        if "Out of Memory" not in str(e3):
+                            raise
+                        if spl is not None and hasattr(spl, "close"):
+                            spl.close()
+                            spl = None
+                        say("no\n")
+                        continue
             spl_n, spl_s = spl_n + 1, spl_s + time.time() - t0
             mm += time.time() - t0        # the chip is busy with it: counted in busy_s
             if batchlog:
