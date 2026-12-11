@@ -1,0 +1,99 @@
+diff --git a/src/backprojector.cpp b/src/backprojector.cpp
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -25,6 +25,11 @@
+  */
+ 
+ #include "src/backprojector.h"
++#include <algorithm>
++#include <cstring>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ 
+ // rlx-iter2: reconstruct()'s own timer is kept in every build and printed only when its caller asks (TT_RELION_RECON_TIMES on rank 1).
+ #define TT_RECON_TIMER 1
+@@ -49,9 +53,33 @@
+ void BackProjector::initZeros(int current_size)
+ {
+ 
+ 	initialiseDataAndWeight(current_size);
+-	data.initZeros();
+-	weight.initZeros();
++#ifdef _OPENMP
++	const size_t n_data = (size_t)data.nzyxdim;
++	const size_t n_weight = (size_t)weight.nzyxdim;
++	if (n_data >= ((size_t)1 << 20))
++	{
++		const int nt = std::max(1, std::min(8, omp_get_max_threads()));
++		#pragma omp parallel num_threads(nt)
++		{
++			const int tid = omp_get_thread_num();
++			const int nthr = omp_get_num_threads();
++			const size_t d0 = (n_data * (size_t)tid) / (size_t)nthr;
++			const size_t d1 = (n_data * (size_t)(tid + 1)) / (size_t)nthr;
++			if (d1 > d0)
++				memset(data.data + d0, 0, (d1 - d0) * sizeof(Complex));
++			const size_t w0 = (n_weight * (size_t)tid) / (size_t)nthr;
++			const size_t w1 = (n_weight * (size_t)(tid + 1)) / (size_t)nthr;
++			if (w1 > w0)
++				memset(weight.data + w0, 0, (w1 - w0) * sizeof(RFLOAT));
++		}
++	}
++	else
++#endif
++	{
++		data.initZeros();
++		weight.initZeros();
++	}
+ }
+ 
+ void BackProjector::backproject2Dto3D(const MultidimArray<Complex > &f2d,
+diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
+--- a/src/acc/acc_backprojector_impl.h
++++ b/src/acc/acc_backprojector_impl.h
+@@ -583,7 +583,21 @@
+ {
+ #ifdef ALTCPU
+ 	sharedFlush();
+-	splatFlush(true, true);
++	if (splat)
++	{
++#ifdef _OPENMP
++		const int t_flush = std::max(1, std::min(splat->flushers, 8));
++		if (t_flush > 1)
++		{
++			#pragma omp parallel num_threads(t_flush)
++			{
++				splatFlush(true, true);
++			}
++		}
++		else
++#endif
++			splatFlush(true, true);
++	}
+ 	chipRead();
+ 	r = d_mdlReal;
+ 	i = d_mdlImag;
+diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
+--- a/src/ml_optimiser_mpi.cpp
++++ b/src/ml_optimiser_mpi.cpp
+@@ -2040,9 +2040,15 @@
+ 					#pragma omp parallel for num_threads(c_thr) if((size_t)(s) >= ((size_t)1 << 22))
+ 					for (unsigned long n = 0; n < s; n++)
+ 					{
+-						wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[3 * n];
+-						wsum_model.BPref[j].data.data[n].imag += (RFLOAT) imags[3 * n];
+-						wsum_model.BPref[j].weight.data[n] += (RFLOAT) weights[3 * n];
++						const XFLOAT rv = reals[3 * n];
++						const XFLOAT iv = imags[3 * n];
++						const XFLOAT wv = weights[3 * n];
++						if (rv != (XFLOAT)0 || iv != (XFLOAT)0 || wv != (XFLOAT)0)
++						{
++							wsum_model.BPref[j].data.data[n].real += (RFLOAT) rv;
++							wsum_model.BPref[j].data.data[n].imag += (RFLOAT) iv;
++							wsum_model.BPref[j].weight.data[n] += (RFLOAT) wv;
++						}
+ 					}
+ 
+ 					b->backprojectors[j].clear();
