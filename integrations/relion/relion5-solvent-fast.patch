@@ -1,0 +1,60 @@
+diff --git a/src/ml_optimiser.cpp b/src/ml_optimiser.cpp
+--- a/src/ml_optimiser.cpp
++++ b/src/ml_optimiser.cpp
+@@ -5509,6 +5509,56 @@ void MlOptimiser::solventFlatten()
+     if (mymodel.nr_bodies > 1)
+         return;
+ 
++    // Fast in-place spherical solvent mask: avoids allocating a 373 MB Isolvent volume on every rank
++    // every iteration, skips sqrt/cos outside the soft-edge shell, and caps OpenMP threads so all ranks
++    // running solventFlatten() concurrently do not oversubscribe the host CPU.
++    if (fn_mask == "None" && !do_helical_refine && fn_lowpass_mask == "None" && fn_mask2 == "None")
++    {
++        const RFLOAT radius = (particle_diameter / (2. * mymodel.pixel_size));
++        const RFLOAT radius_p = radius + width_mask_edge;
++        const RFLOAT r2_in = radius * radius;
++        const RFLOAT r2_out = radius_p * radius_p;
++        const RFLOAT inv_w = (width_mask_edge > 0.) ? (PI / width_mask_edge) : (RFLOAT)0.;
++        const int s_thr = std::max(1, bigArrayThreads() / 4);
++        for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
++        {
++            MultidimArray<RFLOAT> &Iref = mymodel.Iref[iclass];
++            const long int nz = (long int)ZSIZE(Iref), ny = (long int)YSIZE(Iref), nx = (long int)XSIZE(Iref);
++            const long int z0 = -(nz / 2), y0 = -(ny / 2), x0 = -(nx / 2);
++            #pragma omp parallel for num_threads(s_thr) schedule(static) if(MULTIDIM_SIZE(Iref) >= ((size_t)1 << 20))
++            for (long int kk = 0; kk < nz; kk++)
++            {
++                const RFLOAT k = (RFLOAT)(kk + z0);
++                const RFLOAT k2 = k * k;
++                for (long int ii = 0; ii < ny; ii++)
++                {
++                    const RFLOAT i = (RFLOAT)(ii + y0);
++                    const RFLOAT ki2 = k2 + i * i;
++                    RFLOAT *row = &DIRECT_A3D_ELEM(Iref, kk, ii, 0);
++                    for (long int jj = 0; jj < nx; jj++)
++                    {
++                        const RFLOAT j = (RFLOAT)(jj + x0);
++                        const RFLOAT r2 = ki2 + j * j;
++                        if (r2 > r2_out)
++                            row[jj] = (RFLOAT)0.;
++                        else if (r2 >= r2_in)
++                        {
++                            const RFLOAT r = sqrt(r2);
++                            if (r > radius_p)
++                                row[jj] = (RFLOAT)0.;
++                            else if (r >= radius)
++                                row[jj] *= (RFLOAT)0.5 - (RFLOAT)0.5 * cos(inv_w * (radius_p - r));
++                        }
++                    }
++                }
++            }
++        }
++#ifdef DEBUG
++        std::cerr << "Leaving MlOptimiser::solventFlatten" << std::endl;
++#endif
++        return;
++    }
++
+     // First read solvent mask from disc, or pre-calculate it
+     Image<RFLOAT> Isolvent, Isolvent2, Ilowpass;
+     Isolvent().resize(mymodel.Iref[0]);
