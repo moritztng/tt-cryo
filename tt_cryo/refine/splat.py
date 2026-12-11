@@ -333,17 +333,7 @@ class Chip:
         if nm_new < self._prev_m:
             nrm[0, nm_new:self._prev_m] = 0
         self._prev_m = nm_new
-        img_src = np.asarray(rows, np.float32).reshape(n * R, W * 2)
-        if n == self.I:
-            img = img_src
-        else:                                               # the program is built for `images` images: a short batch is padded
-            if self._img is None:
-                self._img = np.zeros((self.I * R, W * 2), np.float32)
-            self._img[:n * R] = img_src
-            if n < self._prev_n:
-                self._img[n * R:self._prev_n * R] = 0
-            self._prev_n = n
-            img = self._img
+        img = np.ascontiguousarray(rows, np.float32).reshape(n * R, W * 2)
         old_head, old_norm = self.head, self.norm
         self.head, self.norm, img_t = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
         if old_head is not None:
