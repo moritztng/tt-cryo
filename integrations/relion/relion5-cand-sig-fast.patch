@@ -1,0 +1,95 @@
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -1615,31 +1615,78 @@
+ 			kbest = k;
+ 
+ 	// the best sample gets exp(50), as kernel_exponentiate( ..., 50 - weights_max) gives it
+-	std::vector<XFLOAT> w(n), sorted;
+-	sorted.reserve(n);
++	static thread_local std::vector<XFLOAT> w, sorted, radix_tmp;
++	w.resize(n);
++	sorted.clear();
++	if (sorted.capacity() < n) sorted.reserve(n);
++	const double ebest = op.tt_cand_e[kbest];
+ 	for (size_t k = 0; k < n; k++)
+ 	{
+-		XFLOAT a = (XFLOAT)(50. - (op.tt_cand_e[k] - op.tt_cand_e[kbest]));
+-		w[k] = (a < -88.f) ? 0.f : exp(a);
+-		if (w[k] > 0.f)
+-			sorted.push_back(w[k]);
++		XFLOAT a = (XFLOAT)(50. - (op.tt_cand_e[k] - ebest));
++		XFLOAT wk = (a < -88.f) ? (XFLOAT)0. : exp(a);
++		w[k] = wk;
++		if (wk > (XFLOAT)0.)
++			sorted.push_back(wk);
+ 	}
+-	std::sort(sorted.begin(), sorted.end());
+ 	const size_t filteredSize = sorted.size();
+-	std::vector<XFLOAT> cumulative_sum(filteredSize);
+-	XFLOAT sum = 0.f;
+-	for (size_t i = 0; i < filteredSize; i++)
++	if (sizeof(XFLOAT) == sizeof(float) && filteredSize > 256)
+ 	{
+-		sum += sorted[i];
+-		cumulative_sum[i] = sum;
++		// All elements are positive IEEE-754 floats: uint32 bit order equals float order (O(n) LSD radix sort).
++		radix_tmp.resize(filteredSize);
++		uint32_t *src = reinterpret_cast<uint32_t *>(sorted.data());
++		uint32_t *dst = reinterpret_cast<uint32_t *>(radix_tmp.data());
++		size_t cnt[4][256] = {};
++		for (size_t i = 0; i < filteredSize; i++)
++		{
++			uint32_t u = src[i];
++			cnt[0][u & 0xffu]++;
++			cnt[1][(u >> 8) & 0xffu]++;
++			cnt[2][(u >> 16) & 0xffu]++;
++			cnt[3][(u >> 24) & 0xffu]++;
++		}
++		for (int pass = 0; pass < 4; pass++)
++		{
++			size_t *c = cnt[pass];
++			bool trivial = false;
++			size_t off = 0;
++			for (int b = 0; b < 256; b++)
++			{
++				size_t k = c[b];
++				if (k == filteredSize) { trivial = true; break; }
++				c[b] = off;
++				off += k;
++			}
++			if (trivial) continue;
++			const int shift = pass * 8;
++			for (size_t i = 0; i < filteredSize; i++)
++			{
++				uint32_t u = src[i];
++				dst[c[(u >> shift) & 0xffu]++] = u;
++			}
++			std::swap(src, dst);
++		}
++		if (src != reinterpret_cast<uint32_t *>(sorted.data()))
++			sorted.swap(radix_tmp);
++	}
++	else
++	{
++		std::sort(sorted.begin(), sorted.end());
+ 	}
+-	op.sum_weight = cumulative_sum[filteredSize - 1];
++	XFLOAT sum = (XFLOAT)0.;
++	for (size_t i = 0; i < filteredSize; i++)
++		sum += sorted[i];
++	op.sum_weight = sum;
+ 
+ 	const XFLOAT threshold = (XFLOAT)((1 - baseMLO->adaptive_fraction) * op.sum_weight);
+ 	size_t thresholdIdx = 0;
++	XFLOAT csum = (filteredSize > 0) ? sorted[0] : (XFLOAT)0.;
+ 	for (size_t i = 0; i + 1 < filteredSize; i++)
+-		if (cumulative_sum[i] <= threshold && threshold < cumulative_sum[i+1])
++	{
++		XFLOAT next = csum + sorted[i + 1];
++		if (csum <= threshold && threshold < next)
+ 			thresholdIdx = i + 1;
++		csum = next;
++	}
+ 	long int my_nr_significant_coarse_samples = filteredSize - thresholdIdx;
+ 	if (baseMLO->maximum_significants > 0 &&
+ 			my_nr_significant_coarse_samples > baseMLO->maximum_significants)
