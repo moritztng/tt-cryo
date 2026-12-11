@@ -1362,14 +1362,18 @@ class Resident:
             tG_owned = (tG is None)
             if tG is None:
                 if G.ndim == 4 and G.shape[2] == 3 and G.shape[3] == 1024:
-                    if n == G.shape[0] and len(ids) > 0 and ids[0] == 0 and ids[-1] == len(ids) - 1:
-                        G_src = G
+                    contig_ids = len(ids) > 0 and int(ids[-1]) - int(ids[0]) == len(ids) - 1
+                    if contig_ids and n == len(ids):
+                        G_src = G[int(ids[0]):int(ids[-1]) + 1]
                     else:
                         buf = getattr(self, "_g_src_buf", None)
                         if buf is None or buf.shape != (n, NC, 3, 1024):
                             buf = np.empty((n, NC, 3, 1024), np.float32)
                             self._g_src_buf = buf
-                        np.take(G, ids, axis=0, out=buf[:len(ids)])
+                        if contig_ids:
+                            buf[:len(ids)] = G[int(ids[0]):int(ids[-1]) + 1]
+                        else:
+                            np.take(G, ids, axis=0, out=buf[:len(ids)])
                         if len(ids) < n:
                             buf[len(ids):] = 0.0
                         G_src = buf
@@ -2083,9 +2087,9 @@ class Resident:
         return buf[:n_pad], True
 
     def _direct_operands(self, xr, xi, w):
-        """g, g re X, g im X in linear tile-face order [N_pad, NC, 3, 1024] for PAGE_KERN, else [N, NC, 32, 96]."""
+        """g, g re X, g im X in linear tile-face order [N, NC, 3, 1024] for PAGE_KERN, else [N, NC, 32, 96]."""
         if PAGE_KERN:
-            n_pad = -(-len(xr) // 8) * 8
+            n_pad = len(xr)
             buf, prezeroed = self._get_g_rm_buf(n_pad, self.NC, P=xr.shape[1])
             fast = direct_operands_rm_fast(xr, xi, w, self.NC, n_pad=n_pad, out=buf, prezeroed=prezeroed)
             if fast is not None:
@@ -2104,9 +2108,9 @@ class Resident:
         return z.reshape(3, len(xr), self.NC, 1024)[..., _FACE]
 
     def _direct_operands_lanes(self, xr, xi, w, pix_i32, dst_flat, NC):
-        """Fused lane-layout scatter + _direct_operands (linear tile-face [N_pad, NC, 3, 1024] for PAGE_KERN)."""
+        """Fused lane-layout scatter + _direct_operands (linear tile-face [N, NC, 3, 1024] for PAGE_KERN)."""
         if PAGE_KERN:
-            n_pad = -(-len(xr) // 8) * 8
+            n_pad = len(xr)
             buf, prezeroed = self._get_g_rm_buf(n_pad, NC, pix_i32=pix_i32, dst_flat=dst_flat)
             fast = direct_operands_rm_fast(xr, xi, w, NC, dst_rm=dst_flat, pix=pix_i32,
                                            n_pad=n_pad, out=buf, prezeroed=prezeroed)
@@ -2319,6 +2323,11 @@ class Resident:
                         n_oi = len(eul)
                         e_src = eul
                         on_sel = on
+                    elif len(ids) > 0 and int(ids[-1]) - int(ids[0]) == len(ids) - 1:
+                        i0, i1 = int(ids[0]), int(ids[-1]) + 1
+                        e_src = eul[int(e0[i0]):int(e0[i1])]
+                        n_oi = len(e_src)
+                        on_sel = on[i0:i1]
                     else:
                         oi = np.concatenate([np.arange(e0[i], e0[i + 1]) for i in ids])
                         n_oi = len(oi)
@@ -2351,7 +2360,7 @@ class Resident:
                             img[j, :, 1:1 + 2 * len(a), :W] = a.transpose(1, 0, 2, 3).reshape(self.NC, 2 * len(a), W)
                     t0 = self._mark_host("host_s", t0) if (PIPE_FINE and not SUB) else self._mark("host_s", t0)
                     t_rot = self._put(rot, ttnn.ROW_MAJOR_LAYOUT)
-                    n = min(-(-len(ids) // 8) * 8, qmax)
+                    n = len(ids) if (chip and PAGE_KERN) else min(-(-len(ids) // 8) * 8, qmax)
                     zero = shells is not None
                     keep_tG = (s0 + NG * T_MAX < ni.max()) or (not WIDE and NG > 1)
                     t_img = ([self._direct_pages(G, n, ids, r0, s0, tx, ty, x, y, NG, zero, T_req=T,

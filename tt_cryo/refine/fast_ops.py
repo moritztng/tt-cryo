@@ -1807,10 +1807,223 @@ void splat_add_cubes_f32_f32_c(float *out, const float *sums, const int32_t *org
         free(band_idx);
         return;
     }
-    for (int i = 0; i < n_cubes; i++) {
+        for (int i = 0; i < n_cubes; i++) {
         _splat_add_one_f32_f32(out, sums, org, i, Z, Y, X, init_z, init_y, S,
                                stride_y, stride_z, cube_elems, plane_elems, row_elems);
     }
+}
+
+int unpack_shells_f32_f32_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *ni,
+                            const int64_t *nt, int n_img, int sp, int S, int s0,
+                            double *v_out, float *d2_out, const int64_t *d2_off,
+                            float *rows_out, const int64_t *row_off) {
+    const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
+    const size_t sp1 = (size_t)sp;
+    const size_t row_bytes = (size_t)S * sizeof(float);
+    if (n_part >= 4 && (!d2_out || d2_off != NULL) && (!rows_out || row_off != NULL)) {
+        size_t o_base_stack[1024];
+        size_t *o_base = (n_part <= 1024) ? o_base_stack : (size_t *)malloc((size_t)n_part * sizeof(size_t));
+        size_t acc = 0;
+        for (int i = 0; i < n_part; i++) { o_base[i] = acc; acc += (size_t)on[i]; }
+        int err = 0;
+        #pragma omp parallel for schedule(static) reduction(|:err) if(n_part >= 4 && acc * (size_t)n_img * (size_t)S >= 262144)
+        for (int i = 0; i < n_part; i++) {
+            const int64_t oi = on[i];
+            const int64_t nii = ni[i];
+            const int64_t nti = nt ? nt[i] : 0;
+            int64_t k_row = nii - s0;
+            if (k_row > n_img) k_row = n_img;
+            if (k_row < 0) k_row = 0;
+            int64_t k_d2 = nti - s0;
+            if (k_d2 > n_img) k_d2 = n_img;
+            if (k_d2 < 0) k_d2 = 0;
+            float *dp = d2_out ? (d2_out + d2_off[i]) : NULL;
+            float *rp_part = rows_out ? (rows_out + row_off[i]) : NULL;
+            size_t og = o_base[i];
+            for (int64_t o = 0; o < oi; o++, og++) {
+                float *rp = rp_part ? rp_part + (o * nii + s0) * S : NULL;
+                int64_t k_lim = k_row > k_d2 ? k_row : k_d2;
+                if (v_out != NULL) k_lim = n_img;
+                for (int t = 0; t < k_lim; t++) {
+                    const uint32_t *p32 = u32 + (og * (size_t)n_img + (size_t)t) * sp1;
+                    if (p32[sp1 - 1] != 0) { err = 1; continue; }
+                    const int need_val = (v_out != NULL) || (dp != NULL && t < k_d2);
+                    const int need_row = (rp != NULL && t < k_row);
+                    if (!need_val && !need_row) continue;
+                    if (need_val) {
+                        uint64_t tot = ((uint64_t)p32[sp1 - 2] << 32) | (uint64_t)p32[sp1 - 3];
+                        double val = (double)tot * scale;
+                        if (v_out != NULL) v_out[og * (size_t)n_img + (size_t)t] = val;
+                        if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
+                    }
+                    if (need_row) {
+                        memcpy(rp, p32, row_bytes);
+                        rp += S;
+                    }
+                }
+            }
+        }
+        if (o_base != o_base_stack) free(o_base);
+        return err ? -1 : 0;
+    }
+    size_t o_global = 0;
+    float *dp_seq = d2_out;
+    float *rp_seq = rows_out;
+    for (int i = 0; i < n_part; i++) {
+        const int64_t oi = on[i];
+        const int64_t nii = ni[i];
+        const int64_t nti = nt ? nt[i] : 0;
+        int64_t k_row = nii - s0;
+        if (k_row > n_img) k_row = n_img;
+        if (k_row < 0) k_row = 0;
+        int64_t k_d2 = nti - s0;
+        if (k_d2 > n_img) k_d2 = n_img;
+        if (k_d2 < 0) k_d2 = 0;
+        float *dp = d2_out ? (d2_off ? d2_out + d2_off[i] : dp_seq) : NULL;
+        float *rp_part = rows_out ? (row_off ? rows_out + row_off[i] : rp_seq) : NULL;
+        for (int64_t o = 0; o < oi; o++, o_global++) {
+            float *rp = rp_part ? rp_part + (o * nii + s0) * S : NULL;
+            int64_t k_lim = k_row > k_d2 ? k_row : k_d2;
+            if (v_out != NULL) k_lim = n_img;
+            for (int t = 0; t < k_lim; t++) {
+                const uint32_t *p32 = u32 + (o_global * (size_t)n_img + (size_t)t) * sp1;
+                if (p32[sp1 - 1] != 0) return -1;
+                const int need_val = (v_out != NULL) || (dp != NULL && t < k_d2);
+                const int need_row = (rp != NULL && t < k_row);
+                if (!need_val && !need_row) continue;
+                if (need_val) {
+                    uint64_t tot = ((uint64_t)p32[sp1 - 2] << 32) | (uint64_t)p32[sp1 - 3];
+                    double val = (double)tot * scale;
+                    if (v_out != NULL) v_out[o_global * (size_t)n_img + (size_t)t] = val;
+                    if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
+                }
+                if (need_row) {
+                    memcpy(rp, p32, row_bytes);
+                    rp += S;
+                }
+            }
+        }
+        if (dp_seq && !d2_off) dp_seq += nti * oi;
+        if (rp_seq && !row_off) rp_seq += oi * nii * S;
+    }
+    return 0;
+}
+
+int splat_planes_c(const float *eul, int O, double pf,
+                   const int32_t *wimg, const int32_t *cnt, int row_stride,
+                   const int32_t *timg, const float *tw,
+                   uint32_t *hdr_out, uint32_t *nrm_out, int max_planes) {
+    const int HW = 48;
+    const int TM = 13;
+    const double q40 = pf * 1099511627776.0;  /* pf * 2^40 */
+    const double p32 = 4294967296.0;          /* 2^32 */
+    const double p30 = 1073741824.0;          /* 2^30 */
+    int p = 0;
+    size_t term_off = 0;
+    for (int i = 0; i < O; i++) {
+        const int c = cnt[i];
+        if (c <= 0) continue;
+        const int pieces = (c + TM - 1) / TM;
+        if (p + pieces > max_planes) return -2;
+        const float *ei = eul + (size_t)i * 9;
+        const double e0 = (double)ei[0], e1 = (double)ei[1];
+        const double e3 = (double)ei[3], e4 = (double)ei[4];
+        const double e6 = (double)ei[6], e7 = (double)ei[7];
+        int64_t ap[6];
+        ap[0] = (int64_t)rint(e0 * q40);
+        ap[1] = (int64_t)rint(e3 * q40);
+        ap[2] = (int64_t)rint(e6 * q40);
+        ap[3] = (int64_t)rint(e1 * q40);
+        ap[4] = (int64_t)rint(e4 * q40);
+        ap[5] = (int64_t)rint(e7 * q40);
+        uint32_t a_lo_p[6], a_hi_p[6], a_lo_n[6], a_hi_n[6];
+        for (int j = 0; j < 6; j++) {
+            uint64_t up = (uint64_t)ap[j];
+            uint64_t un = (uint64_t)(-ap[j]);
+            a_lo_p[j] = (uint32_t)(up & 0xffffffffULL);
+            a_hi_p[j] = (uint32_t)((up >> 32) & 0xffffffffULL);
+            a_lo_n[j] = (uint32_t)(un & 0xffffffffULL);
+            a_hi_n[j] = (uint32_t)((un >> 32) & 0xffffffffULL);
+        }
+        uint32_t m_inv[3], e_inv[3];
+        for (int j = 0; j < 3; j++) {
+            int64_t av = ap[j] < 0 ? -ap[j] : ap[j];
+            if (av < 1) av = 1;
+            int ex = 0;
+            double fr = frexp(1.0 / (double)av, &ex);
+            double mf = floor(fr * p32);
+            m_inv[j] = (mf >= 4294967295.0) ? 0xffffffffu : (uint32_t)mf;
+            e_inv[j] = (uint32_t)(32 - ex);
+        }
+        const double cx = e3 * e7 - e6 * e4;
+        const double cy = e6 * e1 - e0 * e7;
+        const double cz = e0 * e4 - e3 * e1;
+        const double norm = sqrt(cx * cx + cy * cy + cz * cz);
+        const uint32_t n0 = (uint32_t)((int64_t)rint((cx / norm) * p30) & 0xffffffffLL);
+        const uint32_t n1 = (uint32_t)((int64_t)rint((cy / norm) * p30) & 0xffffffffLL);
+        const uint32_t n2 = (uint32_t)((int64_t)rint((cz / norm) * p30) & 0xffffffffLL);
+        const uint32_t wp = (uint32_t)((int64_t)wimg[i] * (int64_t)row_stride);
+        for (int pc = 0; pc < pieces; pc++, p++) {
+            const size_t t0 = term_off + (size_t)pc * (size_t)TM;
+            int T = c - pc * TM;
+            if (T > TM) T = TM;
+            double max_tw = (double)tw[t0];
+            for (int k = 1; k < T; k++) {
+                double v = (double)tw[t0 + (size_t)k];
+                if (v > max_tw) max_tw = v;
+            }
+            if (max_tw > 1.0) return -1;
+            int sh_ex = 0;
+            frexp(max_tw, &sh_ex);
+            int sh = 1 - sh_ex;
+            if (sh < 0) sh = 0;
+            if (sh > 24) sh = 24;
+            const double w_scale = ldexp(1.0, 31 + sh);
+            uint32_t *h0 = hdr_out + (size_t)(2 * p) * (size_t)HW;
+            uint32_t *h1 = h0 + HW;
+            for (int j = 0; j < 6; j++) {
+                h0[2 * j]     = a_lo_p[j];
+                h0[2 * j + 1] = a_hi_p[j];
+                h1[2 * j]     = a_lo_n[j];
+                h1[2 * j + 1] = a_hi_n[j];
+            }
+            for (int j = 0; j < 3; j++) {
+                h0[12 + j] = m_inv[j];
+                h1[12 + j] = m_inv[j];
+                h0[15 + j] = e_inv[j];
+                h1[15 + j] = e_inv[j];
+            }
+            h0[18] = 0;
+            h1[18] = 1;
+            h0[19] = wp;
+            h1[19] = wp;
+            const uint32_t t_sh = (uint32_t)(T + 256 * sh);
+            h0[20] = t_sh;
+            h1[20] = t_sh;
+            for (int k = 0; k < T; k++) {
+                const uint32_t tp = (uint32_t)((int64_t)timg[t0 + (size_t)k] * (int64_t)row_stride);
+                const uint32_t twq = (uint32_t)(int64_t)rint((double)tw[t0 + (size_t)k] * w_scale);
+                h0[21 + 2 * k] = tp;
+                h1[21 + 2 * k] = tp;
+                h0[22 + 2 * k] = twq;
+                h1[22 + 2 * k] = twq;
+            }
+            for (int k = T; k < TM; k++) {
+                h0[21 + 2 * k] = 0;
+                h0[22 + 2 * k] = 0;
+                h1[21 + 2 * k] = 0;
+                h1[22 + 2 * k] = 0;
+            }
+            h0[47] = 0;
+            h1[47] = 0;
+            uint32_t *nm = nrm_out + (size_t)p * 3;
+            nm[0] = n0;
+            nm[1] = n1;
+            nm[2] = n2;
+        }
+        term_off += (size_t)c;
+    }
+    return p;
 }
 
 """
@@ -1875,6 +2088,8 @@ def _load_lib():
         lib.unpack_shells_c.restype = ctypes.c_int
         lib.unpack_shells_f32_c.argtypes = lib.unpack_shells_c.argtypes
         lib.unpack_shells_f32_c.restype = ctypes.c_int
+        lib.unpack_shells_f32_f32_c.argtypes = lib.unpack_shells_c.argtypes
+        lib.unpack_shells_f32_f32_c.restype = ctypes.c_int
         lib.unpack_fold_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
@@ -2012,6 +2227,13 @@ def _load_lib():
         lib.splat_add_cubes_f32_c.restype = None
         lib.splat_add_cubes_f32_f32_c.argtypes = _splat_add_args
         lib.splat_add_cubes_f32_f32_c.restype = None
+        lib.splat_planes_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_double,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ]
+        lib.splat_planes_c.restype = ctypes.c_int
         _LIB = lib
     except Exception:
         _LIB = None
@@ -2118,7 +2340,10 @@ def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None, nt=None, d2_out
     nt_ptr = 0 if nt_c is None else nt_c.ctypes.data
     r_ptr = 0 if rows_out is None else rows_out.ctypes.data
     ro_ptr = 0 if (ro_c is None or r_ptr == 0) else ro_c.ctypes.data
-    fn = lib.unpack_shells_f32_c if f32 else lib.unpack_shells_c
+    if f32 and rows_out is not None and rows_out.dtype == np.float32:
+        fn = lib.unpack_shells_f32_f32_c
+    else:
+        fn = lib.unpack_shells_f32_c if f32 else lib.unpack_shells_c
     rc = fn(
         u_c.ctypes.data, len(on_c), on_c.ctypes.data, ni_c.ctypes.data,
         nt_ptr, int(n_img), int(sp), int(S), int(s0),
@@ -2618,3 +2843,32 @@ def splat_add_cubes_fast(out, sums, org, shape, init, S: int):
         if a0 < b0 and a1 < b1 and b2 > 0:
             out[z0 + a0:z0 + b0, y0 + a1:y0 + b1, int(x):int(x) + b2] += c[a0:b0, a1:b1, :b2]
     return out
+
+
+def splat_planes_fast(eul, pf, wimg, cnt, row_stride: int, timg, tw, hdr_out, nrm_out):
+    """Build splat half-plane headers and unit normals directly into caller uint32 buffers.
+    Returns number of planes P (>= 0), or None if C helper unavailable/incompatible."""
+    lib = _load_lib()
+    if lib is None or hdr_out is None or nrm_out is None:
+        return None
+    if (hdr_out.dtype != np.uint32 or nrm_out.dtype != np.uint32
+            or not hdr_out.flags["C_CONTIGUOUS"] or not nrm_out.flags["C_CONTIGUOUS"]):
+        return None
+    e_c = np.ascontiguousarray(eul, dtype=np.float32).reshape(-1, 9)
+    w_c = np.ascontiguousarray(wimg, dtype=np.int32).reshape(-1)
+    c_c = np.ascontiguousarray(cnt, dtype=np.int32).reshape(-1)
+    t_c = np.ascontiguousarray(timg, dtype=np.int32).reshape(-1)
+    tw_c = np.ascontiguousarray(tw, dtype=np.float32).reshape(-1)
+    max_planes = min(int(hdr_out.size // (2 * 48)), int(nrm_out.size // 3))
+    p = lib.splat_planes_c(
+        e_c.ctypes.data, int(e_c.shape[0]), float(pf),
+        w_c.ctypes.data, c_c.ctypes.data, int(row_stride),
+        t_c.ctypes.data, tw_c.ctypes.data,
+        hdr_out.ctypes.data, nrm_out.ctypes.data, int(max_planes),
+    )
+    if p == -1:
+        raise AssertionError("splat term weight > 1")
+    if p == -2:
+        raise AssertionError("splat planes exceed capacity")
+    return int(p)
+

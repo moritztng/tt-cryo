@@ -275,8 +275,10 @@ def _d2_views(req, shm, np):
     # "shells": S with "own": each pixel's shell [P] follows pn, and after the blocks, on an even word, come
     # the sums by shell as float64, "rows_out" of them ([on_i, T_i + 1, S] per particle).
     own, nsh, nrow = req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
+    rows_f32 = bool(req.get("rows_f32"))
     sizes += [P] if nsh else []
-    sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [(int(req["own_out"]) if own else R * O) + (1 + 2 * nrow if nsh else 0)]
+    row_words = nrow if rows_f32 else (1 + 2 * nrow)
+    sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [(int(req["own_out"]) if own else R * O) + (row_words if nsh else 0)]
     buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
     return buf, sizes, np.split(buf, np.cumsum(sizes)[:-1])
 
@@ -535,7 +537,7 @@ def main():
                 res = Resident(dev, n, n2, nc, nc2)
                 from tt_cryo.refine import resident
                 if resident.OVERLAP and not guest_mode:
-                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, peek_fn=listen_peek)
+                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, ires_cache, peek_fn=listen_peek)
             ref_key = req.get("ref_key")
             if not req.get("models_sent") and not res.has_multi2d(ref_key):
                 say("miss\n")
@@ -587,7 +589,7 @@ def main():
                 res = Resident(dev, n, n2, nc, nc2)
                 from tt_cryo.refine import resident
                 if resident.OVERLAP and not guest_mode:
-                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, peek_fn=listen_peek)
+                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, ires_cache, peek_fn=listen_peek)
             N, R, O, P = req["dims"]
             key, X, Y, Z, initY, initZ, maxR2, pf, nvox = req["model"]
             pr, own, nsh, nrow = req.get("prior"), req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
@@ -656,8 +658,16 @@ def main():
                     ovf.close()
             elif own:
                 own_out = int(req["own_out"])
-                at = (sum(sizes[:-1]) + own_out + 1) & ~1
-                out_rows = buf[at:at + 2 * nrow].view(np.float64) if nsh else None
+                rows_f32 = bool(req.get("rows_f32"))
+                if nsh:
+                    if rows_f32:
+                        at = sum(sizes[:-1]) + own_out
+                        out_rows = buf[at:at + nrow]
+                    else:
+                        at = (sum(sizes[:-1]) + own_out + 1) & ~1
+                        out_rows = buf[at:at + 2 * nrow].view(np.float64)
+                else:
+                    out_rows = None
                 out_d2 = out[:own_out]
                 got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                  pn.astype(np.int64), x, y,
@@ -666,7 +676,8 @@ def main():
                 if nsh:
                     got, rows = got
                     if rows is not None:
-                        out_rows[:] = np.concatenate([r.ravel() for r in rows])
+                        flat_r = np.concatenate([r.ravel() for r in rows])
+                        out_rows[:] = flat_r.astype(np.float32, copy=False) if rows_f32 else flat_r
                 del out_rows
                 if got is not None:
                     out_d2[:] = np.concatenate([b.ravel() for b in got])
