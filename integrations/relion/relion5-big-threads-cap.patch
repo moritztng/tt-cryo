@@ -1,0 +1,68 @@
+diff --git a/src/fftw.cpp b/src/fftw.cpp
+--- a/src/fftw.cpp
++++ b/src/fftw.cpp
+@@ -47,9 +47,21 @@
+ #include "src/macros.h"
+ #include "src/fftw.h"
+ 
++#include <cstdlib>
++#include <thread>
+ 
+ static int big_array_threads = 1;
+-void setBigArrayThreads(int nr_threads) { big_array_threads = std::max(1, nr_threads); }
++void setBigArrayThreads(int nr_threads)
++{
++	int cap = 0;
++	if (const char *env = getenv("TT_RELION_BIG_THREADS"))
++		cap = atoi(env);
++	if (cap <= 0) {
++		unsigned hw = std::thread::hardware_concurrency();
++		cap = hw > 0 ? std::max(1, (int)(hw / 2)) : nr_threads;
++	}
++	big_array_threads = std::max(1, std::min(nr_threads, cap));
++}
+ int bigArrayThreads() { return big_array_threads; }
+ 
+ #ifdef RELION_SINGLE_PRECISION
+diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
+--- a/src/ml_optimiser_mpi.cpp
++++ b/src/ml_optimiser_mpi.cpp
+@@ -755,7 +755,8 @@
+ 
+ 	// And allow plans before expectation to run using allowed
+ 	// number of threads
+-	fftw_plan_with_nthreads(nr_threads);
++	setBigArrayThreads(nr_threads);
++	fftw_plan_with_nthreads(bigArrayThreads());
+ #endif
+ 
+ 	MlOptimiser::initialiseGeneral(node->rank);
+@@ -1140,7 +1141,7 @@
+ 
+ #ifdef MKLFFT
+ 	// Allow parallel FFTW execution
+-	fftw_plan_with_nthreads(nr_threads);
++	fftw_plan_with_nthreads(bigArrayThreads());
+ #endif
+ 
+ 	// Initialise some stuff
+@@ -2026,7 +2027,9 @@
+ 
+ 					b->backprojectors[j].getMdlDataPtrs(reals, imags, weights);
+ 
+-					PARALLEL_IF_BIG(s)
++					const int c_ranks = std::max(1, node->size - 1);
++					const int c_thr = std::max(1, std::min(bigArrayThreads(), (bigArrayThreads() * 2 + c_ranks - 1) / c_ranks));
++					#pragma omp parallel for num_threads(c_thr) if((size_t)(s) >= ((size_t)1 << 22))
+ 					for (unsigned long n = 0; n < s; n++)
+ 					{
+ 						wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[3 * n];
+@@ -2071,7 +2074,7 @@
+ #ifdef  MKLFFT
+ 	// Allow parallel FFTW execution to continue now that we are outside the parallel
+ 	// portion of expectation
+-	fftw_plan_with_nthreads(nr_threads);
++	fftw_plan_with_nthreads(bigArrayThreads());
+ #endif
+ 
+ 	// Just make sure the temporary arrays are empty...
