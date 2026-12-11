@@ -26,7 +26,9 @@ from tt_cryo.io.star import StarBlock, read_star, write_star
 from tt_cryo.pick._fast_host import (
     batch_s2d_2x2_8ch_bf16_fast,
     batch_s2d_2x2_bf16_fast,
+    bf16_stitch_h_to_f32_fast,
     fp32_to_bf16_fast,
+    fp32_to_bf16_slice_fast,
     topaz_prep_zero_padded_s2d_8ch_bf16_fast,
     topaz_prep_zero_padded_s2d_bf16_fast,
 )
@@ -2749,6 +2751,26 @@ class TTNNTopazPicker:
 
         return ttnn.Tensor(self._prep_raw_bf16_torch(arr, key, slot=slot))
 
+    def _prep_raw_bf16_slice_ttnn(self, arr: np.ndarray, h: int, x0: int, ws: int, *, slot: int = 0) -> Any:
+        import ttnn
+
+        arr_c = arr if (arr.dtype == np.float32 and arr.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(arr, dtype=np.float32)
+        cache = getattr(self, "_raw_bf16_slice_cache", None)
+        if cache is None:
+            cache = {}
+            self._raw_bf16_slice_cache = cache
+        ckey = (h, ws, slot)
+        entry = cache.get(ckey)
+        if entry is None:
+            buf_u16 = np.empty((h, ws), dtype=np.uint16)
+            buf_t = torch.from_numpy(buf_u16).view(torch.bfloat16)
+            entry = (buf_u16, buf_t)
+            cache[ckey] = entry
+        buf_u16, buf_t = entry
+        if not fp32_to_bf16_slice_fast(arr_c, x0, ws, buf_u16):
+            buf_u16[...] = self._fp32_to_bf16_u16(np.ascontiguousarray(arr_c[:, x0 : x0 + ws], dtype=np.float32))
+        return ttnn.Tensor(buf_t)
+
     def _forward_strided_raw_pipelined(
         self,
         arrs: list[np.ndarray],
@@ -2808,29 +2830,28 @@ class TTNNTopazPicker:
             return out_dram, yh, yw
 
         if self._multi_cq and len(arrs) >= 2:
+            # Check if vertical 2-strip can use half-strip H2D startup overlap
+            use_split_h2d = False
+            xs0 = w_s0 = xo0_rel = xs1 = w_s1 = xo1_rel = 0
+            if n_tiles == 2 and concat_axis == 1:
+                _xs0 = max(0, x_offs[0]) & ~15
+                _xe0 = min(w, ((x_offs[0] + 2 * ws + 15) // 16) * 16)
+                _ws0 = _xe0 - _xs0
+                _xs1 = max(0, x_offs[1]) & ~15
+                _xe1 = w
+                _ws1 = _xe1 - _xs1
+                if (_ws0 * 2) % 32 == 0 and (_ws1 * 2) % 32 == 0 and _ws0 < w and _ws1 < w:
+                    use_split_h2d = True
+                    xs0, w_s0, xo0_rel = _xs0, _ws0, x_offs[0] - _xs0
+                    xs1, w_s1, xo1_rel = _xs1, _ws1, x_offs[1] - _xs1
+
             entry2 = self._traces_2cq.get(key)
             if entry2 is None:
                 if self._traces or self._traces_2cq:
                     self.release_traces()
-                t0 = self._prep_raw_bf16_torch(arrs[0], (h, w), slot=0)
-                xh0 = ttnn.Tensor(t0)
-                img0 = ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([h, w]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
-                )
-                img1 = ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([h, w]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
-                )
                 x_dev = ttnn.allocate_tensor_on_device(
                     self._make_sharded_input_spec_8ch(ttnn.Shape([1, 1, hs * ws, 8]), 1, hs, ws), self.device
                 )
-                ttnn.copy_host_to_device_tensor(xh0, img0)
-                out0, yh, yw = _run_strips(img0, x_dev)
-                ttnn.synchronize_device(self.device)
-                arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
-                ttnn.deallocate(out0)
-                results[0] = _stitch(arr_out0, yh, yw)
-                start_idx = 1
-
                 out_t0 = ttnn.allocate_tensor_on_device(
                     ttnn.Shape([n_tiles * n_tiles_per_strip, 32]),
                     ttnn.bfloat16,
@@ -2845,30 +2866,131 @@ class TTNNTopazPicker:
                     self.device,
                     ttnn.DRAM_MEMORY_CONFIG,
                 )
-                ttnn.copy_host_to_device_tensor(xh0, img1)
-                _run_strips(img1, x_dev, out_dst=out_t1)
-                ttnn.synchronize_device(self.device)
+                if use_split_h2d:
+                    img0_s0 = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([h, w_s0]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+                    )
+                    img0_s1 = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([h, w_s1]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+                    )
+                    img1_s0 = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([h, w_s0]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+                    )
+                    img1_s1 = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([h, w_s1]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+                    )
 
-                tid0 = ttnn.begin_trace_capture(self.device, cq_id=0)
-                try:
-                    _, yh_t, yw_t = _run_strips(img0, x_dev, out_dst=out_t0)
-                finally:
-                    ttnn.end_trace_capture(self.device, tid0, cq_id=0)
-                ttnn.synchronize_device(self.device)
+                    def _run_s0(im0: Any, out_dst: Any) -> tuple[int, int]:
+                        _s2d_8ch_pad_op(im0, x_dev, h, w_s0, hs, ws, y_offs[0], xo0_rel)
+                        _, yh_v, yw_v = self._run_strided_graph_l1(
+                            x_dev, 1, hs, ws, cls_out_buf=out_dst, cls_tile_off=0
+                        )
+                        return yh_v, yw_v
 
-                tid1 = ttnn.begin_trace_capture(self.device, cq_id=0)
-                try:
+                    def _run_s1(im1: Any, out_dst: Any) -> tuple[int, int]:
+                        _s2d_8ch_pad_op(im1, x_dev, h, w_s1, hs, ws, y_offs[1], xo1_rel)
+                        _, yh_v, yw_v = self._run_strided_graph_l1(
+                            x_dev, 1, hs, ws, cls_out_buf=out_dst, cls_tile_off=n_tiles_per_strip
+                        )
+                        return yh_v, yw_v
+
+                    xh0_s0 = self._prep_raw_bf16_slice_ttnn(arrs[0], h, xs0, w_s0, slot=0)
+                    xh0_s1 = self._prep_raw_bf16_slice_ttnn(arrs[0], h, xs1, w_s1, slot=1)
+                    ttnn.copy_host_to_device_tensor(xh0_s0, img0_s0)
+                    ttnn.copy_host_to_device_tensor(xh0_s1, img0_s1)
+                    yh, yw = _run_s0(img0_s0, out_t0)
+                    _run_s1(img0_s1, out_t0)
+                    ttnn.synchronize_device(self.device)
+                    arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out_t0)).reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
+                    results[0] = _stitch(arr_out0, yh, yw)
+                    start_idx = 1
+
+                    ttnn.copy_host_to_device_tensor(xh0_s0, img1_s0)
+                    ttnn.copy_host_to_device_tensor(xh0_s1, img1_s1)
+                    _run_s0(img1_s0, out_t1)
+                    _run_s1(img1_s1, out_t1)
+                    ttnn.synchronize_device(self.device)
+
+                    tid0_s0 = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    try:
+                        yh_t, yw_t = _run_s0(img0_s0, out_t0)
+                    finally:
+                        ttnn.end_trace_capture(self.device, tid0_s0, cq_id=0)
+                    ttnn.synchronize_device(self.device)
+
+                    tid0_s1 = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    try:
+                        _run_s1(img0_s1, out_t0)
+                    finally:
+                        ttnn.end_trace_capture(self.device, tid0_s1, cq_id=0)
+                    ttnn.synchronize_device(self.device)
+
+                    tid0_both = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    try:
+                        _run_s0(img0_s0, out_t0)
+                        _run_s1(img0_s1, out_t0)
+                    finally:
+                        ttnn.end_trace_capture(self.device, tid0_both, cq_id=0)
+                    ttnn.synchronize_device(self.device)
+
+                    tid1_both = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    try:
+                        _run_s0(img1_s0, out_t1)
+                        _run_s1(img1_s1, out_t1)
+                    finally:
+                        ttnn.end_trace_capture(self.device, tid1_both, cq_id=0)
+                    ttnn.synchronize_device(self.device)
+
+                    entry2 = (
+                        (tid0_both, tid1_both, tid0_s0, tid0_s1),
+                        (img0_s0, img0_s1, img1_s0, img1_s1),
+                        x_dev,
+                        (out_t0, out_t1),
+                        yh_t,
+                        yw_t,
+                        True,
+                    )
+                else:
+                    t0 = self._prep_raw_bf16_torch(arrs[0], (h, w), slot=0)
+                    xh0 = ttnn.Tensor(t0)
+                    img0 = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([h, w]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+                    )
+                    img1 = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([h, w]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+                    )
+                    ttnn.copy_host_to_device_tensor(xh0, img0)
+                    out0, yh, yw = _run_strips(img0, x_dev)
+                    ttnn.synchronize_device(self.device)
+                    arr_out0 = bf16_torch_to_float32(ttnn.to_torch(out0)).reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
+                    ttnn.deallocate(out0)
+                    results[0] = _stitch(arr_out0, yh, yw)
+                    start_idx = 1
+
+                    ttnn.copy_host_to_device_tensor(xh0, img1)
                     _run_strips(img1, x_dev, out_dst=out_t1)
-                finally:
-                    ttnn.end_trace_capture(self.device, tid1, cq_id=0)
-                ttnn.synchronize_device(self.device)
-                entry2 = ((tid0, tid1), (img0, img1), x_dev, (out_t0, out_t1), yh_t, yw_t)
+                    ttnn.synchronize_device(self.device)
+
+                    tid0 = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    try:
+                        _, yh_t, yw_t = _run_strips(img0, x_dev, out_dst=out_t0)
+                    finally:
+                        ttnn.end_trace_capture(self.device, tid0, cq_id=0)
+                    ttnn.synchronize_device(self.device)
+
+                    tid1 = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    try:
+                        _run_strips(img1, x_dev, out_dst=out_t1)
+                    finally:
+                        ttnn.end_trace_capture(self.device, tid1, cq_id=0)
+                    ttnn.synchronize_device(self.device)
+                    entry2 = ((tid0, tid1), (img0, img1), x_dev, (out_t0, out_t1), yh_t, yw_t, False)
                 self._traces_2cq[key] = entry2
 
             if start_idx >= len(arrs):
                 return results
 
-            tids, img_devs, _x_dev, out_ts, yh, yw = entry2
+            tids, img_devs, _x_dev, out_ts, yh, yw, is_split = entry2
             out_shape_t = tuple(out_ts[0].shape)
             out_cache = getattr(self, "_out_host_cache", None)
             if out_cache is None:
@@ -2886,40 +3008,80 @@ class TTNNTopazPicker:
             host_tbufs, host_outs = host_entry
 
             def _unpack_st(tb: torch.Tensor) -> np.ndarray:
-                u16 = tb.view(torch.uint16).numpy().reshape(n_tiles, n_tiles_per_strip * 32)[:, : yh * yw].reshape(n_tiles, yh, yw)
+                u16 = tb.view(torch.uint16).numpy().reshape(n_tiles, n_tiles_per_strip * 32)
                 if n_tiles == 2 and concat_axis == 1:
-                    out_u16 = np.empty((exp_h, exp_w), dtype=np.uint16)
                     w0 = min(tile_exp_w, exp_w)
                     w1 = exp_w - w0
-                    out_u16[:, :w0] = u16[0, :exp_h, :w0]
+                    out_f32 = np.empty((exp_h, exp_w), dtype=np.float32)
+                    if bf16_stitch_h_to_f32_fast(u16[0], u16[1], exp_h, yw, w0, w1, out_f32):
+                        return out_f32
+                    u16_3d = u16[:, : yh * yw].reshape(n_tiles, yh, yw)
+                    out_u16 = np.empty((exp_h, exp_w), dtype=np.uint16)
+                    out_u16[:, :w0] = u16_3d[0, :exp_h, :w0]
                     if w1 > 0:
-                        out_u16[:, w0:] = u16[1, :exp_h, :w1]
+                        out_u16[:, w0:] = u16_3d[1, :exp_h, :w1]
                     return (out_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
-                arr_out = (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+                u16_3d = u16[:, : yh * yw].reshape(n_tiles, yh, yw)
+                arr_out = (u16_3d.astype(np.uint32) << np.uint32(16)).view(np.float32)
                 return _stitch(arr_out, yh, yw)
 
             ev_exec: list[Any] = [None, None]
             ev_d2h: list[Any] = [None, None]
             pending_idx: list[int | None] = [None, None]
-            kept_xh: list[Any] = [None, None]
+            kept_xh: list[Any] = [None, None, None, None]
 
             for step_i, idx in enumerate(range(start_idx, len(arrs))):
                 s = step_i & 1
                 prev = s ^ 1
-                xh = self._prep_raw_bf16_ttnn(arrs[idx], (h, w), slot=s)
                 unpack_idx = None
-                if ev_d2h[s] is not None:
-                    ttnn.event_synchronize(ev_d2h[s])
-                    unpack_idx = pending_idx[s]
-                    ev_d2h[s] = None
+                if is_split:
+                    if step_i == 0:
+                        # Start Strip 0 as soon as left half arrives; overlap right half H2D with Strip 0 compute
+                        xh_s0 = self._prep_raw_bf16_slice_ttnn(arrs[idx], h, xs0, w_s0, slot=0)
+                        kept_xh[0] = xh_s0
+                        ttnn.copy_host_to_device_tensor(xh_s0, img_devs[0], cq_id=1)
+                        ev_h0 = ttnn.record_event(self.device, 1)
+                        ttnn.wait_for_event(0, ev_h0)
+                        ttnn.execute_trace(self.device, tids[2], cq_id=0, blocking=False)
 
-                kept_xh[s] = xh
-                ttnn.copy_host_to_device_tensor(xh, img_devs[s], cq_id=1)
-                ev_h2d = ttnn.record_event(self.device, 1)
-                ttnn.wait_for_event(0, ev_h2d)
-                ttnn.execute_trace(self.device, tids[s], cq_id=0, blocking=False)
-                ev_exec[s] = ttnn.record_event(self.device, 0)
-                pending_idx[s] = idx
+                        xh_s1 = self._prep_raw_bf16_slice_ttnn(arrs[idx], h, xs1, w_s1, slot=1)
+                        kept_xh[1] = xh_s1
+                        ttnn.copy_host_to_device_tensor(xh_s1, img_devs[1], cq_id=1)
+                        ev_h1 = ttnn.record_event(self.device, 1)
+                        ttnn.wait_for_event(0, ev_h1)
+                        ttnn.execute_trace(self.device, tids[3], cq_id=0, blocking=False)
+                        ev_exec[0] = ttnn.record_event(self.device, 0)
+                        pending_idx[0] = idx
+                        continue
+
+                    xh_s0 = self._prep_raw_bf16_slice_ttnn(arrs[idx], h, xs0, w_s0, slot=2 * s)
+                    xh_s1 = self._prep_raw_bf16_slice_ttnn(arrs[idx], h, xs1, w_s1, slot=2 * s + 1)
+                    if ev_d2h[s] is not None:
+                        ttnn.event_synchronize(ev_d2h[s])
+                        unpack_idx = pending_idx[s]
+                        ev_d2h[s] = None
+                    kept_xh[2 * s] = xh_s0
+                    kept_xh[2 * s + 1] = xh_s1
+                    ttnn.copy_host_to_device_tensor(xh_s0, img_devs[2 * s], cq_id=1)
+                    ttnn.copy_host_to_device_tensor(xh_s1, img_devs[2 * s + 1], cq_id=1)
+                    ev_h2d = ttnn.record_event(self.device, 1)
+                    ttnn.wait_for_event(0, ev_h2d)
+                    ttnn.execute_trace(self.device, tids[s], cq_id=0, blocking=False)
+                    ev_exec[s] = ttnn.record_event(self.device, 0)
+                    pending_idx[s] = idx
+                else:
+                    xh = self._prep_raw_bf16_ttnn(arrs[idx], (h, w), slot=s)
+                    if ev_d2h[s] is not None:
+                        ttnn.event_synchronize(ev_d2h[s])
+                        unpack_idx = pending_idx[s]
+                        ev_d2h[s] = None
+                    kept_xh[s] = xh
+                    ttnn.copy_host_to_device_tensor(xh, img_devs[s], cq_id=1)
+                    ev_h2d = ttnn.record_event(self.device, 1)
+                    ttnn.wait_for_event(0, ev_h2d)
+                    ttnn.execute_trace(self.device, tids[s], cq_id=0, blocking=False)
+                    ev_exec[s] = ttnn.record_event(self.device, 0)
+                    pending_idx[s] = idx
 
                 if ev_exec[prev] is not None:
                     ttnn.wait_for_event(1, ev_exec[prev])
