@@ -747,7 +747,12 @@ def main():
     # synchronised; the client fields are the bridge's (round trip incl. the server, shm copies, bytes).
     # Print before close_device so teardown time is excluded from cpu_s and totals flush even if teardown hangs.
     if spl_n:
-        print("TTSPLATS chip=%s calls=%d s=%.3f" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), spl_n, spl_s), file=sys.stderr, flush=True)
+        extra = ""
+        if spl is not None and hasattr(spl, "slept_s"):
+            extra = " slept_s=%.3f spin_s=%.3f" % (spl.slept_s, spl.sync_spin_s)
+        print("TTSPLATS chip=%s calls=%d s=%.3f%s" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), spl_n, spl_s, extra), file=sys.stderr, flush=True)
+    if spl is not None and hasattr(spl, "close"):
+        spl.close()
     if wavg_n:
         print("TTWAVG chip=%s calls=%d s=%.3f" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), wavg_n, wavg_s), file=sys.stderr, flush=True)
     print("TTDEV chip=%s calls=%d busy_s=%.3f up_s=%.3f mm_s=%.3f down_s=%.3f life_s=%.3f client=%s"

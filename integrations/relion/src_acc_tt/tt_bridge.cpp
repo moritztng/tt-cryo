@@ -1222,7 +1222,7 @@ bool wavgFusedNative(
 		std::vector<long> t_map;
 		std::vector<double> wf, w_o_sum;
 		std::vector<int> first, second, cnt;
-		std::vector<double> half, q_min, q_max, x2_sh, x2_dead, parts, xa, aa;
+		std::vector<double> half, x2_sh, x2_dead, parts, xa, aa;
 	};
 	thread_local Scratch sc;
 
@@ -1292,29 +1292,35 @@ bool wavgFusedNative(
 	sc.second.assign((size_t)S, -1);
 	sc.cnt.assign((size_t)S, 0);
 	sc.half.assign((size_t)S, 0.0);
-	sc.q_min.assign((size_t)S, 1e300);
-	sc.q_max.assign((size_t)S, -1e300);
 	sc.x2_sh.assign((size_t)S, 0.0);
 	sc.x2_dead.assign((size_t)S, 0.0);
 
 	const double g_const = (double)(float)part_scale;
 	bool has_origin = false;
 	double max_re = 0.0, max_im = 0.0, max_err_re = 0.0, max_err_im = 0.0;
-	const float *kf_ir = kf.ir.data(), *kf_ii = kf.ii.data(), *kf_c = kf.corr.data();
+	const float * __restrict__ kf_ir = kf.ir.data();
+	const float * __restrict__ kf_ii = kf.ii.data();
+	const float * __restrict__ kf_c = kf.corr.data();
+	int * __restrict__ first_p = sc.first.data();
+	int * __restrict__ second_p = sc.second.data();
+	int * __restrict__ cnt_p = sc.cnt.data();
+	double * __restrict__ half_p = sc.half.data();
+	double * __restrict__ x2_sh_p = sc.x2_sh.data();
+	double * __restrict__ x2_dead_p = sc.x2_dead.data();
 
 	for (long p = 0; p < P; p++)
 	{
 		const int s = ires[p];
 		if (s < 0) continue;
 		if (s >= S) return false;
-		if (sc.first[(size_t)s] < 0) sc.first[(size_t)s] = (int)p;
-		else if (sc.second[(size_t)s] < 0) sc.second[(size_t)s] = (int)p;
+		if (first_p[s] < 0) first_p[s] = (int)p;
+		else if (second_p[s] < 0) second_p[s] = (int)p;
 
 		const double gp = refs_are_ctf_corrected ? (double)ctfs[p] : g_const;
 		const double rep = (double)Fimg_real[p], imp = (double)Fimg_imag[p];
 		const double cp = (double)kf_c[p];
 		const double x2p = rep * rep + imp * imp;
-		sc.x2_sh[(size_t)s] += x2p;
+		x2_sh_p[s] += x2p;
 
 		bool live = std::fabs(gp) > 1e-8;
 		if (p == 0 && live && cp == 0.0)
@@ -1332,18 +1338,23 @@ bool wavgFusedNative(
 			const double eim = std::fabs((double)kf_ii[p] * gp - imp);
 			if (ere > max_err_re) max_err_re = ere;
 			if (eim > max_err_im) max_err_im = eim;
-			const double q = cp / (2.0 * gp * gp);
-			sc.half[(size_t)s] += q;
-			sc.cnt[(size_t)s] += 1;
-			if (q < sc.q_min[(size_t)s]) sc.q_min[(size_t)s] = q;
-			if (q > sc.q_max[(size_t)s]) sc.q_max[(size_t)s] = q;
+			const double two_gp2 = 2.0 * gp * gp;
+			if (cnt_p[s] == 0)
+			{
+				half_p[s] = cp / two_gp2;
+				cnt_p[s] = 1;
+			}
+			else if (std::fabs(cp - half_p[s] * two_gp2) > 2e-5 * cp)
+			{
+				return false;
+			}
 		}
 		else
 		{
 			if (!(p == 0 && has_origin))
 			{
 				if (cp != 0.0) return false;
-				sc.x2_dead[(size_t)s] += x2p;
+				x2_dead_p[s] += x2p;
 			}
 		}
 	}
@@ -1352,23 +1363,17 @@ bool wavgFusedNative(
 		return false;
 	for (long s = 0; s < S; s++)
 	{
-		if (sc.cnt[(size_t)s] > 0)
-		{
-			const double h = sc.half[(size_t)s] / (double)sc.cnt[(size_t)s];
-			sc.half[(size_t)s] = h;
-			if (std::fabs(sc.q_max[(size_t)s] - h) > 1e-5 * h || std::fabs(sc.q_min[(size_t)s] - h) > 1e-5 * h)
-				return false;
-		}
-		else
-			sc.half[(size_t)s] = 1.0;
+		if (cnt_p[s] == 0)
+			half_p[s] = 1.0;
 	}
 
 	sc.parts.assign((size_t)S, 0.0);
 	sc.aa.assign((size_t)S, 0.0);
 	sc.xa.assign((size_t)S, 0.0);
 	const long stride_o = (Tf + 1) * S;
-	const double *rows_p = kf.rows.data();
-	double *parts_p = sc.parts.data(), *aa_p = sc.aa.data();
+	const double * __restrict__ rows_p = kf.rows.data();
+	double * __restrict__ parts_p = sc.parts.data();
+	double * __restrict__ aa_p = sc.aa.data();
 	for (long o = 0; o < O; o++)
 	{
 		if (!sc.any_o[(size_t)o]) continue;
@@ -1378,11 +1383,13 @@ bool wavgFusedNative(
 		{
 			const double wv = wfo[j];
 			if (wv == 0.0) continue;
-			const double *r = ro + j * S;
+			const double * __restrict__ r = ro + j * S;
+			#pragma omp simd
 			for (long s = 0; s < S; s++) parts_p[s] += wv * r[s];
 		}
 		const double wo = sc.w_o_sum[(size_t)o];
-		const double *rz = ro + Tf * S;
+		const double * __restrict__ rz = ro + Tf * S;
+		#pragma omp simd
 		for (long s = 0; s < S; s++) aa_p[s] += wo * rz[s];
 	}
 	for (long s = 0; s < S; s++)
