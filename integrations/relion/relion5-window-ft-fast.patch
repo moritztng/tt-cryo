@@ -4,12 +4,10 @@
  	switch (in.getDim())
  	{
  	case 1:
--		out.initZeros(newhdim);
-+		out.resizeNoCp(newhdim);
+ 		out.initZeros(newhdim);
  		break;
  	case 2:
--		out.initZeros(newdim, newhdim);
-+		out.resizeNoCp(newdim, newhdim);
+ 		out.initZeros(newdim, newhdim);
  		break;
  	case 3:
 -		out.initZeros(newdim, newdim, newhdim);
