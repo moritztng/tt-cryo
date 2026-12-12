@@ -3090,4 +3090,197 @@ void build_corr_img(float *corr, const double *minv, const double *ctf, size_t n
 	}
 }
 
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx512f")))
+static void reduce_wdiff2s_prefix_avx512(
+	size_t image_size, const int * __restrict__ mresol_p,
+	int max_r, size_t dvp_n,
+	const float * __restrict__ waa_p, const float * __restrict__ wxa_p,
+	const float * __restrict__ wsum_p,
+	double inv_nr_images, double * __restrict__ sigma2_p,
+	double &out_aa, double &out_xa, double &out_norm)
+{
+	const size_t nsh = dvp_n + 1;
+	double s0[512], s1[512], s2[512], s3[512];
+	std::memset(s0, 0, nsh * sizeof(double));
+	std::memset(s1, 0, nsh * sizeof(double));
+	std::memset(s2, 0, nsh * sizeof(double));
+	std::memset(s3, 0, nsh * sizeof(double));
+
+	const __m512i vmax = _mm512_set1_epi32(max_r);
+	__m512d vaa0 = _mm512_setzero_pd(), vaa1 = _mm512_setzero_pd();
+	__m512d vxa0 = _mm512_setzero_pd(), vxa1 = _mm512_setzero_pd();
+	size_t j = 0;
+	for (; j + 16 <= image_size; j += 16)
+	{
+		const __m512i vr = _mm512_loadu_si512((const void *)(mresol_p + j));
+		const __mmask16 km = _mm512_cmp_epu32_mask(vr, vmax, _MM_CMPINT_LE);
+		if (km)
+		{
+			const __mmask8 k0 = (__mmask8)(km & 0xFF);
+			const __mmask8 k1 = (__mmask8)(km >> 8);
+			vaa0 = _mm512_mask_add_pd(vaa0, k0, vaa0, _mm512_cvtps_pd(_mm256_loadu_ps(waa_p + j)));
+			vaa1 = _mm512_mask_add_pd(vaa1, k1, vaa1, _mm512_cvtps_pd(_mm256_loadu_ps(waa_p + j + 8)));
+			vxa0 = _mm512_mask_add_pd(vxa0, k0, vxa0, _mm512_cvtps_pd(_mm256_loadu_ps(wxa_p + j)));
+			vxa1 = _mm512_mask_add_pd(vxa1, k1, vxa1, _mm512_cvtps_pd(_mm256_loadu_ps(wxa_p + j + 8)));
+		}
+		for (int k = 0; k < 16; k += 4)
+		{
+			s0[mresol_p[j + k + 0] + 1] += (double)wsum_p[j + k + 0];
+			s1[mresol_p[j + k + 1] + 1] += (double)wsum_p[j + k + 1];
+			s2[mresol_p[j + k + 2] + 1] += (double)wsum_p[j + k + 2];
+			s3[mresol_p[j + k + 3] + 1] += (double)wsum_p[j + k + 3];
+		}
+	}
+	double acc_aa = _mm512_reduce_add_pd(_mm512_add_pd(vaa0, vaa1));
+	double acc_xa = _mm512_reduce_add_pd(_mm512_add_pd(vxa0, vxa1));
+	for (; j < image_size; j++)
+	{
+		const int r = mresol_p[j];
+		if ((unsigned)r <= (unsigned)max_r)
+		{
+			acc_aa += (double)waa_p[j];
+			acc_xa += (double)wxa_p[j];
+		}
+		s0[r + 1] += (double)wsum_p[j];
+	}
+	out_aa += acc_aa;
+	out_xa += acc_xa;
+	double acc_norm = 0.0;
+	for (size_t i = 0; i < dvp_n; i++)
+	{
+		const double v = ((s0[i + 1] + s1[i + 1]) + (s2[i + 1] + s3[i + 1])) * inv_nr_images;
+		sigma2_p[i] += v;
+		acc_norm += v;
+	}
+	out_norm += acc_norm;
+}
+#endif
+
+void reduce_wdiff2s(size_t image_size, const int * __restrict__ mresol_p,
+                    const double * __restrict__ dvp, size_t dvp_n,
+                    const float * __restrict__ waa_p, const float * __restrict__ wxa_p,
+                    const float * __restrict__ wsum_p,
+                    double inv_nr_images, bool do_scale,
+                    double * __restrict__ sigma2_p,
+                    double &out_aa, double &out_xa, double &out_norm)
+{
+	const size_t nsh = dvp_n + 1;
+	if (do_scale && dvp != nullptr && nsh <= 512)
+	{
+		int max_r = -1;
+		bool is_prefix = true;
+		for (size_t i = 0; i < dvp_n; i++)
+		{
+			if (dvp[i] > 3.0)
+			{
+				if (max_r + 1 == (int)i) max_r = (int)i;
+				else { is_prefix = false; break; }
+			}
+		}
+#if defined(__x86_64__) && defined(__GNUC__)
+		if (is_prefix && max_r >= 0 && __builtin_cpu_supports("avx512f"))
+		{
+			reduce_wdiff2s_prefix_avx512(
+				image_size, mresol_p, max_r, dvp_n,
+				waa_p, wxa_p, wsum_p, inv_nr_images, sigma2_p,
+				out_aa, out_xa, out_norm);
+			return;
+		}
+#endif
+		double s0[512], s1[512], s2[512], s3[512], dmask[512];
+		std::memset(s0, 0, nsh * sizeof(double));
+		std::memset(s1, 0, nsh * sizeof(double));
+		std::memset(s2, 0, nsh * sizeof(double));
+		std::memset(s3, 0, nsh * sizeof(double));
+		dmask[0] = 0.0;
+		for (size_t i = 0; i < dvp_n; i++) dmask[i + 1] = (dvp[i] > 3.0) ? 1.0 : 0.0;
+		double aa0 = 0., aa1 = 0., aa2 = 0., aa3 = 0.;
+		double xa0 = 0., xa1 = 0., xa2 = 0., xa3 = 0.;
+		size_t j = 0;
+		for (; j + 4 <= image_size; j += 4)
+		{
+			const int r0 = mresol_p[j + 0] + 1;
+			const int r1 = mresol_p[j + 1] + 1;
+			const int r2 = mresol_p[j + 2] + 1;
+			const int r3 = mresol_p[j + 3] + 1;
+			const double m0 = dmask[r0], m1 = dmask[r1], m2 = dmask[r2], m3 = dmask[r3];
+			aa0 += (double)waa_p[j + 0] * m0; aa1 += (double)waa_p[j + 1] * m1;
+			aa2 += (double)waa_p[j + 2] * m2; aa3 += (double)waa_p[j + 3] * m3;
+			xa0 += (double)wxa_p[j + 0] * m0; xa1 += (double)wxa_p[j + 1] * m1;
+			xa2 += (double)wxa_p[j + 2] * m2; xa3 += (double)wxa_p[j + 3] * m3;
+			s0[r0] += (double)wsum_p[j + 0]; s1[r1] += (double)wsum_p[j + 1];
+			s2[r2] += (double)wsum_p[j + 2]; s3[r3] += (double)wsum_p[j + 3];
+		}
+		for (; j < image_size; j++)
+		{
+			const int r = mresol_p[j] + 1;
+			const double m = dmask[r];
+			aa0 += (double)waa_p[j] * m;
+			xa0 += (double)wxa_p[j] * m;
+			s0[r] += (double)wsum_p[j];
+		}
+		out_aa += (aa0 + aa1) + (aa2 + aa3);
+		out_xa += (xa0 + xa1) + (xa2 + xa3);
+		double acc_norm = 0.0;
+		for (size_t i = 0; i < dvp_n; i++)
+		{
+			const double v = ((s0[i + 1] + s1[i + 1]) + (s2[i + 1] + s3[i + 1])) * inv_nr_images;
+			sigma2_p[i] += v;
+			acc_norm += v;
+		}
+		out_norm += acc_norm;
+		return;
+	}
+	if (!do_scale && nsh <= 512)
+	{
+		double s0[512], s1[512], s2[512], s3[512];
+		std::memset(s0, 0, nsh * sizeof(double));
+		std::memset(s1, 0, nsh * sizeof(double));
+		std::memset(s2, 0, nsh * sizeof(double));
+		std::memset(s3, 0, nsh * sizeof(double));
+		size_t j = 0;
+		for (; j + 4 <= image_size; j += 4)
+		{
+			s0[mresol_p[j + 0] + 1] += (double)wsum_p[j + 0];
+			s1[mresol_p[j + 1] + 1] += (double)wsum_p[j + 1];
+			s2[mresol_p[j + 2] + 1] += (double)wsum_p[j + 2];
+			s3[mresol_p[j + 3] + 1] += (double)wsum_p[j + 3];
+		}
+		for (; j < image_size; j++)
+			s0[mresol_p[j] + 1] += (double)wsum_p[j];
+		double acc_norm = 0.0;
+		for (size_t i = 0; i < dvp_n; i++)
+		{
+			const double v = ((s0[i + 1] + s1[i + 1]) + (s2[i + 1] + s3[i + 1])) * inv_nr_images;
+			sigma2_p[i] += v;
+			acc_norm += v;
+		}
+		out_norm += acc_norm;
+		return;
+	}
+	double acc_aa = 0., acc_xa = 0., acc_norm = 0.;
+	for (size_t j = 0; j < image_size; j++)
+	{
+		const int ires = mresol_p[j];
+		if (ires > -1)
+		{
+			if (do_scale && dvp[ires] > 3.0)
+			{
+				acc_aa += (double)waa_p[j];
+				acc_xa += (double)wxa_p[j];
+			}
+			const double v = (double)wsum_p[j] * inv_nr_images;
+			sigma2_p[ires] += v;
+			acc_norm += v;
+		}
+	}
+	if (do_scale)
+	{
+		out_aa += acc_aa;
+		out_xa += acc_xa;
+	}
+	out_norm += acc_norm;
+}
+
 }
