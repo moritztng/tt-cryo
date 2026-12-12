@@ -1,0 +1,111 @@
+{
+  "benchmark": "empiar_10028_refine3d_1gpu_workstation",
+  "date_utc": "2026-12-12",
+  "purpose": "Fair 1x NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB GDDR7 ECC, 600 W TDP, native sm_120) workstation baseline for full 105,247-particle EMPIAR-10028 RELION 5 Refine3D, paired against 4-chip Tenstorrent Blackhole QuietBox 2.",
+  "dataset": {
+    "name": "EMPIAR-10028 (Plasmodium falciparum 80S ribosome)",
+    "particles": 105247,
+    "box_size_px": 360,
+    "pixel_size_angstrom": 1.34,
+    "reference": "emd_2660.map",
+    "stacks_verified": 1081,
+    "total_bytes_staged": 54561217981
+  },
+  "system": {
+    "gpu_count": 1,
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "gpu_memory_mib": 97887,
+    "compute_cap": "12.0",
+    "cuda_arch_compiled": "sm_120",
+    "driver_version": "595.112.13",
+    "cuda_version": "12.8.93",
+    "power_limit_w": 600.0,
+    "power_max_limit_w": 600.0,
+    "max_sm_clock_mhz": 2430,
+    "max_mem_clock_mhz": 12481,
+    "pcie_link": "Gen5 x16",
+    "cpu_model": "Intel(R) Xeon(R) 6960P",
+    "cpu_sockets": 2,
+    "cpu_threads_total": 288,
+    "numa_nodes": 6,
+    "ram_gb": 1007,
+    "gpu_numa_node": 0,
+    "gpu_cpu_affinity": "0-23,144-167"
+  },
+  "software": {
+    "relion_version": "5.0.1-commit-7f45a711",
+    "cpu_patches": [
+      "relion5-coarse-blocking.patch",
+      "relion5-nonzeroprob.patch"
+    ],
+    "mps_enabled": true,
+    "glibc_tunables": "glibc.malloc.hugetlb=1",
+    "preread_images": false
+  },
+  "rank_thread_probe": {
+    "probe_n3_j16_2iter_s": null,
+    "probe_n3_j16_note": "Timed out / exceeded 10-minute probe cap (did not complete 2 iters in 603 s)",
+    "probe_n5_j8_2iter_s": 436,
+    "selected_config": {
+      "mpi_ranks": 5,
+      "worker_ranks_on_gpu0": 4,
+      "threads_per_rank": 8,
+      "pool": 100
+    }
+  },
+  "run_full_n5_j8_s0": {
+    "mpi_ranks": 5,
+    "worker_ranks_on_gpu0": 4,
+    "threads_per_rank": 8,
+    "pool": 100,
+    "random_seed": 0,
+    "exit_status": 0,
+    "iterations": 27,
+    "wall_time_s": 6614.0,
+    "wall_time_human": "1h 50m 14s",
+    "sec_per_iter_mean": 244.96,
+    "user_cpu_s": 117172.35,
+    "sys_cpu_s": 3328.25,
+    "avg_active_cpu_cores": 18.21,
+    "cpu_saturation_note": "Average active CPU was 18.21 cores (well below a 16C/32T workstation CPU like QuietBox EPYC 8124P), so no separate 32-thread CPU-pinned control run was required.",
+    "max_rss_kbytes": 15011344,
+    "swaps": 0,
+    "major_page_faults": 2337,
+    "nan_count": 0,
+    "resolution_unmasked_angstrom": 3.9541,
+    "postprocess": {
+      "final_resolution_masked_angstrom": 3.25946,
+      "bfactor_sharpening": -134.568,
+      "guinier_correlation": 0.961191,
+      "randomize_phases_from_angstrom": 8.46316,
+      "parity_band_angstrom": [
+        3.2266,
+        3.2704
+      ],
+      "parity_pass": true
+    },
+    "smi_telemetry": {
+      "total_samples": 6613,
+      "active_samples_util_ge_10pct": 6235,
+      "sm_clock_active_min_mhz": 2302.0,
+      "sm_clock_active_p10_mhz": 2325.0,
+      "sm_clock_active_median_mhz": 2377.0,
+      "sm_clock_active_mean_mhz": 2376.0,
+      "sm_clock_active_max_mhz": 2422.0,
+      "power_mean_w": 304.0,
+      "power_active_mean_w": 316.6,
+      "power_max_w": 611.1,
+      "gpu_energy_kwh": 0.5585,
+      "temp_mean_c": 46.3,
+      "temp_max_c": 67.0,
+      "util_gpu_mean_pct": 86.2,
+      "util_gpu_median_pct": 98.0,
+      "memory_used_max_mib": 94433.0,
+      "clock_event_reasons": {
+        "0x0000000000000000": 6299,
+        "0x0000000000000004": 314
+      },
+      "thermal_or_power_throttling_samples": 0
+    }
+  }
+}
