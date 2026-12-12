@@ -1,0 +1,180 @@
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -276,6 +276,147 @@
+ 		}
+ 	}
+ }
++
++static __attribute__((noinline)) void tt_bp_zrow_shared_avx512(
++	const CpuKernels::ZRows &zrows, int img_x, int img_y, int img_y_half, const int * __restrict__ xmax_y,
++	const XFLOAT * __restrict__ fw_base, const XFLOAT * __restrict__ img_re_inv, const XFLOAT * __restrict__ img_im_inv,
++	XFLOAT * __restrict__ acc, AccOrientRows::Row *row)
++{
++	const size_t nlive = zrows.live.size();
++	if (!nlive) return;
++	const size_t img_xy = (size_t)img_x * (size_t)img_y;
++	const __m512 v_zero = _mm512_setzero_ps();
++	const __m512 v_sw = _mm512_set1_ps(zrows.sw);
++	const int nx = zrows.n, ny = zrows.ny;
++	const XFLOAT *gr0 = &zrows.gr[(size_t)zrows.live[0] * nx];
++	const XFLOAT *gi0 = &zrows.gi[(size_t)zrows.live[0] * nx];
++	const size_t t0 = zrows.rep[zrows.live[0]];
++	const XFLOAT *cy0_tab = zrows.cos_y + t0 * ny;
++	const XFLOAT *sy0_tab = zrows.sin_y + t0 * ny;
++	const size_t nlive_fast = nlive < 64 ? nlive : 64;
++	const XFLOAT *gr_ptrs[64], *gi_ptrs[64];
++	const XFLOAT *cy_tabs[64], *sy_tabs[64];
++	for (size_t k = 1; k < nlive_fast; k++) {
++		const size_t lg = (size_t)zrows.live[k];
++		const size_t tk = zrows.rep[lg];
++		gr_ptrs[k] = &zrows.gr[lg * nx];
++		gi_ptrs[k] = &zrows.gi[lg * nx];
++		cy_tabs[k] = zrows.cos_y + tk * ny;
++		sy_tabs[k] = zrows.sin_y + tk * ny;
++	}
++	XFLOAT * __restrict__ acc_re = acc;
++	XFLOAT * __restrict__ acc_im = acc + img_xy;
++	XFLOAT * __restrict__ acc_fw = acc + 2 * img_xy;
++	for (int iy = 0; iy < img_y; iy++) {
++		const int xmax = xmax_y[iy];
++		if (xmax <= 0) continue;
++		const int y = iy > img_y_half ? iy - img_y : iy;
++		const int ay = y < 0 ? -y : y;
++		const size_t pixel = (size_t)iy * (size_t)img_x;
++		const XFLOAT *fwb = fw_base + pixel;
++		const XFLOAT *iri = img_re_inv + pixel;
++		const XFLOAT *iii = img_im_inv + pixel;
++		XFLOAT *are = acc_re + pixel;
++		XFLOAT *aim = acc_im + pixel;
++		XFLOAT *afw = acc_fw + pixel;
++		const __m512 v_cy0 = _mm512_set1_ps(cy0_tab[ay]);
++		const __m512 v_sy0 = _mm512_set1_ps(y < 0 ? -sy0_tab[ay] : sy0_tab[ay]);
++		__m512 v_cyk_arr[8], v_syk_arr[8];
++		XFLOAT cyk_row[64], syk_row[64];
++		for (size_t k = 1; k < nlive_fast; k++) {
++			const XFLOAT cy = cy_tabs[k][ay];
++			const XFLOAT sy = y < 0 ? -sy_tabs[k][ay] : sy_tabs[k][ay];
++			cyk_row[k] = cy;
++			syk_row[k] = sy;
++			if (k < 8) { v_cyk_arr[k] = _mm512_set1_ps(cy); v_syk_arr[k] = _mm512_set1_ps(sy); }
++		}
++		int x = 0;
++		for (; x + 16 <= xmax; x += 16) {
++			__m512 rx = _mm512_loadu_ps(gr0 + x);
++			__m512 ix = _mm512_loadu_ps(gi0 + x);
++			__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(rx, v_cy0), _mm512_mul_ps(ix, v_sy0));
++			__m512 vzi = _mm512_add_ps(_mm512_mul_ps(ix, v_cy0), _mm512_mul_ps(rx, v_sy0));
++			for (size_t k = 1; k < nlive_fast; k++) {
++				__m512 vcy = k < 8 ? v_cyk_arr[k] : _mm512_set1_ps(cyk_row[k]);
++				__m512 vsy = k < 8 ? v_syk_arr[k] : _mm512_set1_ps(syk_row[k]);
++				rx = _mm512_loadu_ps(gr_ptrs[k] + x);
++				ix = _mm512_loadu_ps(gi_ptrs[k] + x);
++				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(rx, vcy), _mm512_mul_ps(ix, vsy)));
++				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(ix, vcy), _mm512_mul_ps(rx, vsy)));
++			}
++			for (size_t k = nlive_fast; k < nlive; k++) {
++				const size_t lg = (size_t)zrows.live[k];
++				const size_t tk = zrows.rep[lg];
++				__m512 vcy = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++				__m512 vsy = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++				rx = _mm512_loadu_ps(&zrows.gr[lg * nx + x]);
++				ix = _mm512_loadu_ps(&zrows.gi[lg * nx + x]);
++				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(rx, vcy), _mm512_mul_ps(ix, vsy)));
++				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(ix, vcy), _mm512_mul_ps(rx, vsy)));
++			}
++			__m512 vfw = _mm512_mul_ps(v_sw, _mm512_loadu_ps(fwb + x));
++			__mmask16 ml = _mm512_cmp_ps_mask(vfw, v_zero, _CMP_GT_OQ);
++			__m512 vir = _mm512_loadu_ps(iri + x);
++			__m512 vii = _mm512_loadu_ps(iii + x);
++			_mm512_storeu_ps(are + x, _mm512_maskz_sub_ps(ml, _mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii)));
++			_mm512_storeu_ps(aim + x, _mm512_maskz_add_ps(ml, _mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir)));
++			_mm512_storeu_ps(afw + x, _mm512_maskz_mov_ps(ml, vfw));
++		}
++		if (x < xmax) {
++			__mmask16 m = (__mmask16)((1u << (xmax - x)) - 1u);
++			__m512 rx = _mm512_maskz_loadu_ps(m, gr0 + x);
++			__m512 ix = _mm512_maskz_loadu_ps(m, gi0 + x);
++			__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(rx, v_cy0), _mm512_mul_ps(ix, v_sy0));
++			__m512 vzi = _mm512_add_ps(_mm512_mul_ps(ix, v_cy0), _mm512_mul_ps(rx, v_sy0));
++			for (size_t k = 1; k < nlive_fast; k++) {
++				__m512 vcy = k < 8 ? v_cyk_arr[k] : _mm512_set1_ps(cyk_row[k]);
++				__m512 vsy = k < 8 ? v_syk_arr[k] : _mm512_set1_ps(syk_row[k]);
++				rx = _mm512_maskz_loadu_ps(m, gr_ptrs[k] + x);
++				ix = _mm512_maskz_loadu_ps(m, gi_ptrs[k] + x);
++				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(rx, vcy), _mm512_mul_ps(ix, vsy)));
++				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(ix, vcy), _mm512_mul_ps(rx, vsy)));
++			}
++			for (size_t k = nlive_fast; k < nlive; k++) {
++				const size_t lg = (size_t)zrows.live[k];
++				const size_t tk = zrows.rep[lg];
++				__m512 vcy = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++				__m512 vsy = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++				rx = _mm512_maskz_loadu_ps(m, &zrows.gr[lg * nx + x]);
++				ix = _mm512_maskz_loadu_ps(m, &zrows.gi[lg * nx + x]);
++				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(rx, vcy), _mm512_mul_ps(ix, vsy)));
++				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(ix, vcy), _mm512_mul_ps(rx, vsy)));
++			}
++			__m512 vfw = _mm512_mul_ps(v_sw, _mm512_maskz_loadu_ps(m, fwb + x));
++			__mmask16 ml = _mm512_mask_cmp_ps_mask(m, vfw, v_zero, _CMP_GT_OQ);
++			__m512 vir = _mm512_maskz_loadu_ps(m, iri + x);
++			__m512 vii = _mm512_maskz_loadu_ps(m, iii + x);
++			_mm512_mask_storeu_ps(are + x, m, _mm512_maskz_sub_ps(ml, _mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii)));
++			_mm512_mask_storeu_ps(aim + x, m, _mm512_maskz_add_ps(ml, _mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir)));
++			_mm512_mask_storeu_ps(afw + x, m, _mm512_maskz_mov_ps(ml, vfw));
++		}
++	}
++	std::lock_guard<std::mutex> l(row->m);
++	XFLOAT * __restrict__ vr = row->v;
++	XFLOAT * __restrict__ vi = row->v + img_xy;
++	XFLOAT * __restrict__ vw = row->v + 2 * img_xy;
++	for (int iy = 0; iy < img_y; iy++) {
++		const int xmax = xmax_y[iy];
++		if (xmax <= 0) continue;
++		const size_t pixel = (size_t)iy * (size_t)img_x;
++		int x = 0;
++		for (; x + 16 <= xmax; x += 16) {
++			_mm512_storeu_ps(vr + pixel + x, _mm512_add_ps(_mm512_loadu_ps(vr + pixel + x), _mm512_loadu_ps(acc_re + pixel + x)));
++			_mm512_storeu_ps(vi + pixel + x, _mm512_add_ps(_mm512_loadu_ps(vi + pixel + x), _mm512_loadu_ps(acc_im + pixel + x)));
++			_mm512_storeu_ps(vw + pixel + x, _mm512_add_ps(_mm512_loadu_ps(vw + pixel + x), _mm512_loadu_ps(acc_fw + pixel + x)));
++		}
++		if (x < xmax) {
++			__mmask16 m = (__mmask16)((1u << (xmax - x)) - 1u);
++			_mm512_mask_storeu_ps(vr + pixel + x, m, _mm512_add_ps(_mm512_maskz_loadu_ps(m, vr + pixel + x), _mm512_maskz_loadu_ps(m, acc_re + pixel + x)));
++			_mm512_mask_storeu_ps(vi + pixel + x, m, _mm512_add_ps(_mm512_maskz_loadu_ps(m, vi + pixel + x), _mm512_maskz_loadu_ps(m, acc_im + pixel + x)));
++			_mm512_mask_storeu_ps(vw + pixel + x, m, _mm512_add_ps(_mm512_maskz_loadu_ps(m, vw + pixel + x), _mm512_maskz_loadu_ps(m, acc_fw + pixel + x)));
++		}
++	}
++}
+ #pragma GCC pop_options
+ #endif
+ namespace CpuKernels
+@@ -850,7 +969,7 @@
+ 	const bool use_z = CpuKernels::sumsThroughZ();
+ #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
+ 	thread_local std::vector<XFLOAT> fw_base, img_re_inv, img_im_inv;
+-	if (use_z && defer) {
++	if (use_z && (defer || shared) && !bp_chip) {
+ 		if (fw_base.size() < img_xy) {
+ 			fw_base.resize(img_xy);
+ 			img_re_inv.resize(img_xy);
+@@ -946,13 +1065,18 @@
+ 			s_eulers[i] = g_eulers[img*9+i];
+ 
+ 		AccOrientRows::Row *row = shared ? shared->row(s_eulers, img_x, img_y) : NULL;
+-		if (row) acc.assign(3 * img_xy, (XFLOAT) 0.0);
+ 		if (use_z) zrows.orientation(g_weights + img * trans_num, significant_weight, (XFLOAT) 1.0);
+ #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(TT_BP_AVX512) && !defined(ACC_DOUBLE_PRECISION)
++		if (use_z && row) {
++			if (acc.size() < 3 * img_xy) acc.resize(3 * img_xy);
++			tt_bp_zrow_shared_avx512(zrows, img_x, img_y, img_y_half, xmax_y, fw_base.data(), img_re_inv.data(), img_im_inv.data(), acc.data(), row);
++			continue;
++		}
+ 		if (use_z && !row && defer) {
+ 			tt_bp_zrow_splat_avx512(zrows, s_eulers, img_x, img_y, img_y_half, xmax_y, fw_base.data(), img_re_inv.data(), img_im_inv.data(), max_r2_vol, padding_factor, defer, bp_defer);
+ 			continue;
+ 		}
+ #endif
++		if (row) acc.assign(3 * img_xy, (XFLOAT) 0.0);
+ 		size_t pixel = 0;
+ 		for(int iy = 0; iy < img_y; iy++) {
+ 			int y = iy;
