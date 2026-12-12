@@ -477,60 +477,100 @@ inline int64_t mul_u17_i64(uint32_t g, int64_t v) {
     return (int64_t)g * v;
 }
 
+inline int64_t fix18_bf16(uint32_t bf) {
+    const int32_t e = (int32_t)((bf >> 7) & 0xffu);
+    if (!e) return 0;
+    const uint32_t m = (bf & 0x7fu) | 0x80u;
+    const int32_t s = e - 116;
+    if (s <= 0) {
+        const int32_t ns = -s;
+        if (ns > 8) return 0;
+        const int32_t q = (int32_t)(ns ? ((m + (1u << (ns - 1))) >> ns) : m);
+        return (bf & 0x8000u) ? -(int64_t)q : (int64_t)q;
+    }
+    if (s <= 23) {
+        const int32_t q = (int32_t)(m << s);
+        return (bf & 0x8000u) ? -(int64_t)q : (int64_t)q;
+    }
+    const int64_t q = (int64_t)m << s;
+    return (bf & 0x8000u) ? -q : q;
+}
+
+inline int64_t mul_u17_bf16(uint32_t hk, uint32_t bf) {
+    const int32_t e = (int32_t)((bf >> 7) & 0xffu);
+    if (!e) return 0;
+    const uint32_t m = (bf & 0x7fu) | 0x80u;
+    const int32_t s = e - 116;
+    if (s <= 0) {
+        const int32_t ns = -s;
+        if (ns > 8) return 0;
+        const int32_t q = (int32_t)(ns ? ((m + (1u << (ns - 1))) >> ns) : m);
+        const int32_t sv = (bf & 0x8000u) ? -q : q;
+        return (int64_t)(int32_t)hk * (int64_t)sv;
+    }
+    if (s <= 23) {
+        const int32_t q = (int32_t)(m << s);
+        const int32_t sv = (bf & 0x8000u) ? -q : q;
+        return (int64_t)(int32_t)hk * (int64_t)sv;
+    }
+    const int64_t q = (int64_t)m << s;
+    return (int64_t)hk * ((bf & 0x8000u) ? -q : q);
+}
+
 inline void pixel64(int64_t* v, uint32_t idx, uint32_t fx, uint32_t fy, uint32_t fz,
                     int64_t r, int64_t im, int64_t w, uint32_t S) {
     const uint32_t one = 1u << 14;
     const uint32_t fx0 = one - fx, fy0 = one - fy, fz0 = one - fz;
     int64_t* q = v + 3 * idx;
     const uint32_t sy = 3 * S, sz = 3 * S * S;
+    const uint32_t zy00 = (fz0 * fy0 + (1u << 13)) >> 14;
+    const uint32_t zy01 = fz0 - zy00;
+    const uint32_t zy10 = (fz * fy0 + (1u << 13)) >> 14;
+    const uint32_t zy11 = fz - zy10;
     const int32_t r32 = (int32_t)r, i32 = (int32_t)im, w32 = (int32_t)w;
     const bool small = ((int64_t)r32 == r) & ((int64_t)i32 == im) & ((int64_t)w32 == w);
     if (small) {
-        for (uint32_t dz = 0; dz < 2; ++dz) {
-            const uint32_t fzv = dz ? fz : fz0;
-            int64_t* qz = q + dz * sz;
-            for (uint32_t dy = 0; dy < 2; ++dy) {
-                const uint32_t zy = (fzv * (dy ? fy : fy0) + (1u << 13)) >> 14;
-                int64_t* c = qz + dy * sy;
-                const uint32_t g0 = (zy * fx0 + (1u << 13)) >> 14;
-                const uint32_t g1 = zy - g0;
-                if (g0) {
-                    const int64_t g0s = (int64_t)(int32_t)g0;
-                    c[0] += g0s * (int64_t)r32;
-                    c[1] += g0s * (int64_t)i32;
-                    c[2] += g0s * (int64_t)w32;
-                }
-                if (g1) {
-                    const int64_t g1s = (int64_t)(int32_t)g1;
-                    c[3] += g1s * (int64_t)r32;
-                    c[4] += g1s * (int64_t)i32;
-                    c[5] += g1s * (int64_t)w32;
-                }
+        const auto add_pair = [&](int64_t* c, uint32_t zy) {
+            const uint32_t g0 = (zy * fx0 + (1u << 13)) >> 14;
+            const uint32_t g1 = zy - g0;
+            if (g0) {
+                const int64_t g0s = (int64_t)(int32_t)g0;
+                c[0] += g0s * (int64_t)r32;
+                c[1] += g0s * (int64_t)i32;
+                c[2] += g0s * (int64_t)w32;
             }
-        }
+            if (g1) {
+                const int64_t g1s = (int64_t)(int32_t)g1;
+                c[3] += g1s * (int64_t)r32;
+                c[4] += g1s * (int64_t)i32;
+                c[5] += g1s * (int64_t)w32;
+            }
+        };
+        add_pair(q, zy00);
+        add_pair(q + sy, zy01);
+        add_pair(q + sz, zy10);
+        add_pair(q + sz + sy, zy11);
     } else {
-        for (uint32_t dz = 0; dz < 2; ++dz) {
-            const uint32_t fzv = dz ? fz : fz0;
-            int64_t* qz = q + dz * sz;
-            for (uint32_t dy = 0; dy < 2; ++dy) {
-                const uint32_t zy = (fzv * (dy ? fy : fy0) + (1u << 13)) >> 14;
-                int64_t* c = qz + dy * sy;
-                const uint32_t g0 = (zy * fx0 + (1u << 13)) >> 14;
-                const uint32_t g1 = zy - g0;
-                if (g0) {
-                    const int64_t g0s = (int64_t)g0;
-                    c[0] += g0s * r;
-                    c[1] += g0s * im;
-                    c[2] += g0s * w;
-                }
-                if (g1) {
-                    const int64_t g1s = (int64_t)g1;
-                    c[3] += g1s * r;
-                    c[4] += g1s * im;
-                    c[5] += g1s * w;
-                }
+        const auto add_pair = [&](int64_t* c, uint32_t zy) {
+            const uint32_t g0 = (zy * fx0 + (1u << 13)) >> 14;
+            const uint32_t g1 = zy - g0;
+            if (g0) {
+                const int64_t g0s = (int64_t)g0;
+                c[0] += g0s * r;
+                c[1] += g0s * im;
+                c[2] += g0s * w;
             }
-        }
+            if (g1) {
+                const int64_t g1s = (int64_t)g1;
+                c[3] += g1s * r;
+                c[4] += g1s * im;
+                c[5] += g1s * w;
+            }
+        };
+        add_pair(q, zy00);
+        add_pair(q + sy, zy01);
+        add_pair(q + sz, zy10);
+        add_pair(q + sz + sy, zy11);
     }
 }
 
@@ -631,14 +671,23 @@ inline uint32_t plane_half_db64(int64_t* v, const uint32_t* h, const int64_t* a0
             const uint32_t hk = hk16[0];
             const uint32_t* s0 = s_c[0];
             for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
-                const uint32_t wb = BF16 ? (w_c[i] << 16) : w_c[2 * i];
-                if ((int32_t)wb <= 0) continue;
-                const uint32_t rb = BF16 ? (s0[i] << 16) : s0[2 * i];
-                const uint32_t ib = BF16 ? (s0[i] & 0xffff0000u) : s0[2 * i + 1];
-                const int64_t f0 = (mul_u17_i64(hk, fix18(rb)) + half) >> sh16;
-                int64_t f1 = (mul_u17_i64(hk, fix18(ib)) + half) >> sh16;
+                int64_t f0, f1, f2;
+                if constexpr (BF16) {
+                    const uint32_t wbf = w_c[i] & 0xffffu;
+                    if (wbf == 0 || (wbf & 0x8000u)) continue;
+                    const uint32_t p = s0[i];
+                    f0 = (mul_u17_bf16(hk, p & 0xffffu) + half) >> sh16;
+                    f1 = (mul_u17_bf16(hk, p >> 16) + half) >> sh16;
+                    f2 = (mul_u17_bf16(hk, wbf) + half) >> sh16;
+                } else {
+                    const uint32_t wb = w_c[2 * i];
+                    if ((int32_t)wb <= 0) continue;
+                    const uint32_t rb = s0[2 * i], ib = s0[2 * i + 1];
+                    f0 = (mul_u17_i64(hk, fix18(rb)) + half) >> sh16;
+                    f1 = (mul_u17_i64(hk, fix18(ib)) + half) >> sh16;
+                    f2 = (mul_u17_i64(hk, fix18(wb)) + half) >> sh16;
+                }
                 if (strict) f1 = -f1;
-                const int64_t f2 = (mul_u17_i64(hk, fix18(wb)) + half) >> sh16;
                 const uint32_t c0 = (uint32_t)((int32_t)(X0 >> 40) - lo[0]);
                 const uint32_t c1 = (uint32_t)((int32_t)(X1 >> 40) - lo[1]);
                 const uint32_t c2 = (uint32_t)((int32_t)(X2 >> 40) - lo[2]);
@@ -651,20 +700,31 @@ inline uint32_t plane_half_db64(int64_t* v, const uint32_t* h, const int64_t* a0
             }
         } else {
             for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
-                const uint32_t wb = BF16 ? (w_c[i] << 16) : w_c[2 * i];
-                if ((int32_t)wb <= 0) continue;
-                int64_t ar = 0, ai = 0;
-                for (uint32_t k = 0; k < T; ++k) {
-                    const uint32_t hk = hk16[k];
-                    const uint32_t rb = BF16 ? (s_c[k][i] << 16) : s_c[k][2 * i];
-                    const uint32_t ib = BF16 ? (s_c[k][i] & 0xffff0000u) : s_c[k][2 * i + 1];
-                    ar += mul_u17_i64(hk, fix18(rb));
-                    ai += mul_u17_i64(hk, fix18(ib));
+                int64_t ar = 0, ai = 0, f2;
+                if constexpr (BF16) {
+                    const uint32_t wbf = w_c[i] & 0xffffu;
+                    if (wbf == 0 || (wbf & 0x8000u)) continue;
+                    for (uint32_t k = 0; k < T; ++k) {
+                        const uint32_t hk = hk16[k];
+                        const uint32_t p = s_c[k][i];
+                        ar += mul_u17_bf16(hk, p & 0xffffu);
+                        ai += mul_u17_bf16(hk, p >> 16);
+                    }
+                    f2 = (fix18_bf16(wbf) * wsum16 + half) >> sh16;
+                } else {
+                    const uint32_t wb = w_c[2 * i];
+                    if ((int32_t)wb <= 0) continue;
+                    for (uint32_t k = 0; k < T; ++k) {
+                        const uint32_t hk = hk16[k];
+                        const uint32_t rb = s_c[k][2 * i], ib = s_c[k][2 * i + 1];
+                        ar += mul_u17_i64(hk, fix18(rb));
+                        ai += mul_u17_i64(hk, fix18(ib));
+                    }
+                    f2 = (fix18(wb) * wsum16 + half) >> sh16;
                 }
                 const int64_t f0 = (ar + half) >> sh16;
                 int64_t f1 = (ai + half) >> sh16;
                 if (strict) f1 = -f1;
-                const int64_t f2 = (fix18(wb) * wsum16 + half) >> sh16;
                 const uint32_t c0 = (uint32_t)((int32_t)(X0 >> 40) - lo[0]);
                 const uint32_t c1 = (uint32_t)((int32_t)(X1 >> 40) - lo[1]);
                 const uint32_t c2 = (uint32_t)((int32_t)(X2 >> 40) - lo[2]);
