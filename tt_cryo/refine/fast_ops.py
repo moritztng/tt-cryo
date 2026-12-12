@@ -2712,14 +2712,22 @@ int unpack_shells_f32_f32_c(const uint32_t *u32, int n_part, const int64_t *on, 
     return 0;
 }
 
-int splat_planes_c(const float *eul, int O, double pf,
-                   const int32_t *wimg, const int32_t *cnt, int row_stride,
-                   const int32_t *timg, const float *tw,
-                   uint32_t *hdr_out, uint32_t *nrm_out, int max_planes) {
+static inline double _rint_d(double x) {
+#if defined(__SSE4_1__)
+    return _mm_cvtsd_f64(_mm_round_sd(_mm_setzero_pd(), _mm_set_sd(x),
+                                      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+#else
+    return rint(x);
+#endif
+}
+
+int splat_planes_c(const float * __restrict__ eul, int O, double pf,
+                   const int32_t * __restrict__ wimg, const int32_t * __restrict__ cnt, int row_stride,
+                   const int32_t * __restrict__ timg, const float * __restrict__ tw,
+                   uint32_t * __restrict__ hdr_out, uint32_t * __restrict__ nrm_out, int max_planes) {
     const int HW = 48;
     const int TM = 13;
     const double q40 = pf * 1099511627776.0;  /* pf * 2^40 */
-    const double p32 = 4294967296.0;          /* 2^32 */
     const double p30 = 1073741824.0;          /* 2^30 */
     int p = 0;
     size_t term_off = 0;
@@ -2733,12 +2741,12 @@ int splat_planes_c(const float *eul, int O, double pf,
         const double e3 = (double)ei[3], e4 = (double)ei[4];
         const double e6 = (double)ei[6], e7 = (double)ei[7];
         int64_t ap[6];
-        ap[0] = (int64_t)rint(e0 * q40);
-        ap[1] = (int64_t)rint(e3 * q40);
-        ap[2] = (int64_t)rint(e6 * q40);
-        ap[3] = (int64_t)rint(e1 * q40);
-        ap[4] = (int64_t)rint(e4 * q40);
-        ap[5] = (int64_t)rint(e7 * q40);
+        ap[0] = (int64_t)_rint_d(e0 * q40);
+        ap[1] = (int64_t)_rint_d(e3 * q40);
+        ap[2] = (int64_t)_rint_d(e6 * q40);
+        ap[3] = (int64_t)_rint_d(e1 * q40);
+        ap[4] = (int64_t)_rint_d(e4 * q40);
+        ap[5] = (int64_t)_rint_d(e7 * q40);
         uint32_t a_lo_p[6], a_hi_p[6], a_lo_n[6], a_hi_n[6];
         for (int j = 0; j < 6; j++) {
             uint64_t up = (uint64_t)ap[j];
@@ -2752,38 +2760,48 @@ int splat_planes_c(const float *eul, int O, double pf,
         for (int j = 0; j < 3; j++) {
             int64_t av = ap[j] < 0 ? -ap[j] : ap[j];
             if (av < 1) av = 1;
-            int ex = 0;
-            double fr = frexp(1.0 / (double)av, &ex);
-            double mf = floor(fr * p32);
-            m_inv[j] = (mf >= 4294967295.0) ? 0xffffffffu : (uint32_t)mf;
-            e_inv[j] = (uint32_t)(32 - ex);
+            double inv = 1.0 / (double)av;
+            uint64_t ibits;
+            memcpy(&ibits, &inv, sizeof(ibits));
+            int raw_exp = (int)((ibits >> 52) & 0x7FFu);
+            m_inv[j] = (uint32_t)((0x0010000000000000ULL | (ibits & 0x000FFFFFFFFFFFFFULL)) >> 21);
+            e_inv[j] = (uint32_t)(1054 - raw_exp);
         }
         const double cx = e3 * e7 - e6 * e4;
         const double cy = e6 * e1 - e0 * e7;
         const double cz = e0 * e4 - e3 * e1;
         const double norm = sqrt(cx * cx + cy * cy + cz * cz);
-        const uint32_t n0 = (uint32_t)((int64_t)rint((cx / norm) * p30) & 0xffffffffLL);
-        const uint32_t n1 = (uint32_t)((int64_t)rint((cy / norm) * p30) & 0xffffffffLL);
-        const uint32_t n2 = (uint32_t)((int64_t)rint((cz / norm) * p30) & 0xffffffffLL);
+        const uint32_t n0 = (uint32_t)((int64_t)_rint_d((cx / norm) * p30) & 0xffffffffLL);
+        const uint32_t n1 = (uint32_t)((int64_t)_rint_d((cy / norm) * p30) & 0xffffffffLL);
+        const uint32_t n2 = (uint32_t)((int64_t)_rint_d((cz / norm) * p30) & 0xffffffffLL);
         const uint32_t wp = (uint32_t)((int64_t)wimg[i] * (int64_t)row_stride);
         for (int pc = 0; pc < pieces; pc++, p++) {
             const size_t t0 = term_off + (size_t)pc * (size_t)TM;
             int T = c - pc * TM;
             if (T > TM) T = TM;
-            double max_tw = (double)tw[t0];
+            float max_tw_f = tw[t0];
             for (int k = 1; k < T; k++) {
-                double v = (double)tw[t0 + (size_t)k];
-                if (v > max_tw) max_tw = v;
+                float v = tw[t0 + (size_t)k];
+                if (v > max_tw_f) max_tw_f = v;
             }
+            const double max_tw = (double)max_tw_f;
             if (max_tw > 1.0) return -1;
-            int sh_ex = 0;
-            frexp(max_tw, &sh_ex);
-            int sh = 1 - sh_ex;
-            if (sh < 0) sh = 0;
-            if (sh > 24) sh = 24;
-            const double w_scale = ldexp(1.0, 31 + sh);
-            uint32_t *h0 = hdr_out + (size_t)(2 * p) * (size_t)HW;
-            uint32_t *h1 = h0 + HW;
+            int sh;
+            if (max_tw <= 0.0) {
+                sh = 1;
+            } else {
+                uint64_t mbits;
+                memcpy(&mbits, &max_tw, sizeof(mbits));
+                int sh_ex = (int)((mbits >> 52) & 0x7FFu) - 1022;
+                sh = 1 - sh_ex;
+                if (sh < 0) sh = 0;
+                else if (sh > 24) sh = 24;
+            }
+            const uint64_t sbits = (uint64_t)(1054 + sh) << 52;
+            double w_scale;
+            memcpy(&w_scale, &sbits, sizeof(w_scale));
+            uint32_t * __restrict__ h0 = hdr_out + (size_t)(2 * p) * (size_t)HW;
+            uint32_t * __restrict__ h1 = h0 + HW;
             for (int j = 0; j < 6; j++) {
                 h0[2 * j]     = a_lo_p[j];
                 h0[2 * j + 1] = a_hi_p[j];
@@ -2805,21 +2823,16 @@ int splat_planes_c(const float *eul, int O, double pf,
             h1[20] = t_sh;
             for (int k = 0; k < T; k++) {
                 const uint32_t tp = (uint32_t)((int64_t)timg[t0 + (size_t)k] * (int64_t)row_stride);
-                const uint32_t twq = (uint32_t)(int64_t)rint((double)tw[t0 + (size_t)k] * w_scale);
+                const uint32_t twq = (uint32_t)(int64_t)_rint_d((double)tw[t0 + (size_t)k] * w_scale);
                 h0[21 + 2 * k] = tp;
                 h1[21 + 2 * k] = tp;
                 h0[22 + 2 * k] = twq;
                 h1[22 + 2 * k] = twq;
             }
-            for (int k = T; k < TM; k++) {
-                h0[21 + 2 * k] = 0;
-                h0[22 + 2 * k] = 0;
-                h1[21 + 2 * k] = 0;
-                h1[22 + 2 * k] = 0;
-            }
-            h0[47] = 0;
-            h1[47] = 0;
-            uint32_t *nm = nrm_out + (size_t)p * 3;
+            const int zoff = 21 + 2 * T;
+            memset(h0 + zoff, 0, (size_t)(HW - zoff) * sizeof(uint32_t));
+            memset(h1 + zoff, 0, (size_t)(HW - zoff) * sizeof(uint32_t));
+            uint32_t * __restrict__ nm = nrm_out + (size_t)p * 3;
             nm[0] = n0;
             nm[1] = n1;
             nm[2] = n2;
