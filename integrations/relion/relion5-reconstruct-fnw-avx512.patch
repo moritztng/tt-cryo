@@ -1,0 +1,275 @@
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -1737,6 +1737,139 @@
+ #pragma GCC push_options
+ #pragma GCC target("avx512f")
+ #pragma GCC optimize("fp-contract=off")
++static void tt_reconstruct_fnw_init_avx512(
++		double * __restrict__ fnw_base,
++		long int fz, long int fy, long int fx,
++		long int max_r2, int r_thr)
++{
++	const __m512d vone = _mm512_set1_pd(1.0);
++	const __m512d vzero = _mm512_setzero_pd();
++	const long int plane_stride = fy * fx;
++	#pragma omp parallel for schedule(static) num_threads(r_thr) if((size_t)(fz * plane_stride) >= ((size_t)1 << 18))
++	for (long int k = 0; k < fz; k++)
++	{
++		const long int kp = (k < fx) ? k : (k - fz);
++		const long int kp2 = kp * kp;
++		const long int k_off = k * plane_stride;
++		for (long int i = 0; i < fy; i++)
++		{
++			const long int ip = (i < fx) ? i : (i - fy);
++			const long int kip2 = kp2 + ip * ip;
++			double *fnw_row = fnw_base + k_off + i * fx;
++			long int jmax = 0;
++			if (kip2 < max_r2)
++			{
++				const long int rem = max_r2 - kip2;
++				long int jm = (long int)sqrt((double)rem);
++				while (jm * jm < rem) jm++;
++				while (jm > 0 && (jm - 1) * (jm - 1) >= rem) jm--;
++				jmax = (jm < fx) ? jm : fx;
++			}
++			long int j = 0;
++			while (j < jmax && (((uintptr_t)(fnw_row + j) & 63U) != 0))
++				fnw_row[j++] = 1.0;
++			if (((uintptr_t)(fnw_row + j) & 63U) == 0)
++			{
++				for (; j + 8 <= jmax; j += 8)
++					_mm512_stream_pd(fnw_row + j, vone);
++			}
++			for (; j < jmax; j++)
++				fnw_row[j] = 1.0;
++			while (j < fx && (((uintptr_t)(fnw_row + j) & 63U) != 0))
++				fnw_row[j++] = 0.0;
++			if (((uintptr_t)(fnw_row + j) & 63U) == 0)
++			{
++				for (; j + 8 <= fx; j += 8)
++					_mm512_stream_pd(fnw_row + j, vzero);
++			}
++			for (; j < fx; j++)
++				fnw_row[j] = 0.0;
++		}
++	}
++	_mm_sfence();
++}
++
++static void tt_reconstruct_fnw_mul_avx512(
++		Complex * __restrict__ fc_base,
++		const double * __restrict__ fnw_base,
++		const double * __restrict__ fw_base,
++		long int fz, long int fy, long int fx,
++		long int max_r2, int r_thr)
++{
++	const __m512d vzero = _mm512_setzero_pd();
++	const __m512i idx0 = _mm512_set_epi64(8, 3, 8, 2, 8, 1, 8, 0);
++	const __m512i idx1 = _mm512_set_epi64(8, 7, 8, 6, 8, 5, 8, 4);
++	const long int plane_stride = fy * fx;
++	#pragma omp parallel for schedule(static) num_threads(r_thr) if((size_t)(fz * plane_stride) >= ((size_t)1 << 18))
++	for (long int k = 0; k < fz; k++)
++	{
++		const long int kp = (k < fx) ? k : (k - fz);
++		const long int kp2 = kp * kp;
++		const long int k_off = k * plane_stride;
++		for (long int i = 0; i < fy; i++)
++		{
++			const long int ip = (i < fx) ? i : (i - fy);
++			const long int kip2 = kp2 + ip * ip;
++			const long int row_off = k_off + i * fx;
++			double *fc_d = reinterpret_cast<double *>(fc_base + row_off);
++			const double *fnw_row = fnw_base + row_off;
++			const double *fw_row = fw_base + row_off;
++			long int jmax = 0;
++			if (kip2 < max_r2)
++			{
++				const long int rem = max_r2 - kip2;
++				long int jm = (long int)sqrt((double)rem);
++				while (jm * jm < rem) jm++;
++				while (jm > 0 && (jm - 1) * (jm - 1) >= rem) jm--;
++				jmax = (jm < fx) ? jm : fx;
++			}
++			long int j = 0;
++			while (j < jmax && (((uintptr_t)(fc_d + 2 * j) & 63U) != 0))
++			{
++				fc_d[2 * j] = fnw_row[j] * fw_row[j];
++				fc_d[2 * j + 1] = 0.0;
++				j++;
++			}
++			if (((uintptr_t)(fc_d + 2 * j) & 63U) == 0)
++			{
++				for (; j + 8 <= jmax; j += 8)
++				{
++					__m512d p = _mm512_mul_pd(_mm512_loadu_pd(fnw_row + j), _mm512_loadu_pd(fw_row + j));
++					_mm512_stream_pd(fc_d + 2 * j, _mm512_permutex2var_pd(p, idx0, vzero));
++					_mm512_stream_pd(fc_d + 2 * j + 8, _mm512_permutex2var_pd(p, idx1, vzero));
++				}
++			}
++			for (; j < jmax; j++)
++			{
++				fc_d[2 * j] = fnw_row[j] * fw_row[j];
++				fc_d[2 * j + 1] = 0.0;
++			}
++			while (j < fx && (((uintptr_t)(fc_d + 2 * j) & 63U) != 0))
++			{
++				fc_d[2 * j] = 0.0;
++				fc_d[2 * j + 1] = 0.0;
++				j++;
++			}
++			if (((uintptr_t)(fc_d + 2 * j) & 63U) == 0)
++			{
++				for (; j + 8 <= fx; j += 8)
++				{
++					_mm512_stream_pd(fc_d + 2 * j, vzero);
++					_mm512_stream_pd(fc_d + 2 * j + 8, vzero);
++				}
++				for (; j + 4 <= fx; j += 4)
++					_mm512_stream_pd(fc_d + 2 * j, vzero);
++			}
++			for (; j < fx; j++)
++			{
++				fc_d[2 * j] = 0.0;
++				fc_d[2 * j + 1] = 0.0;
++			}
++		}
++	}
++	_mm_sfence();
++}
++
+ static void tt_reconstruct_div_avx512(
+ 		const Complex * __restrict__ fc,
+ 		double * __restrict__ fnw,
+@@ -2186,26 +2294,39 @@
+ 		RCTIC(ReconTimer,ReconS_5);
+ 
+ 		// Initialise Fnewweight with 1's and 0's. (also see comments below)
++		// Fnewweight can become too large for a float: always keep this one in double-precision
++		MultidimArray<double> Fnewweight;
++		Fnewweight.reshape(Fconv);
+ 		{
+-			const long int z0 = STARTINGZ(weight), z1 = FINISHINGZ(weight);
+-			const long int y0 = STARTINGY(weight), y1 = FINISHINGY(weight);
+-			const long int x0 = STARTINGX(weight), x1 = FINISHINGX(weight);
+-			#pragma omp parallel for schedule(static) num_threads(r_thr) if(MULTIDIM_SIZE(weight) >= ((size_t)1 << 18))
+-			for (long int k = z0; k <= z1; k++)
+-			{
+-				const long int k2 = k * k;
+-				for (long int i = y0; i <= y1; i++)
+-				{
+-					const long int ki2 = k2 + i * i;
+-					for (long int j = x0; j <= x1; j++)
+-						A3D_ELEM(weight, k, i, j) = (ki2 + j * j < max_r2) ? (RFLOAT)1. : (RFLOAT)0.;
++			const long int fz = (long int)ZSIZE(Fconv);
++			const long int fy = (long int)YSIZE(Fconv);
++			const long int fx = (long int)XSIZE(Fconv);
++#if defined(__x86_64__) && defined(__GNUC__)
++			static const bool has_avx512 = __builtin_cpu_supports("avx512f");
++			if (has_avx512)
++			{
++				tt_reconstruct_fnw_init_avx512(MULTIDIM_ARRAY(Fnewweight), fz, fy, fx, max_r2, r_thr);
++			}
++			else
++#endif
++			{
++				double *fnw_base = MULTIDIM_ARRAY(Fnewweight);
++				#pragma omp parallel for schedule(static) num_threads(r_thr) if(MULTIDIM_SIZE(Fnewweight) >= ((size_t)1 << 18))
++				for (long int k = 0; k < fz; k++)
++				{
++					const long int kp = (k < fx) ? k : (k - fz);
++					const long int kp2 = kp * kp;
++					for (long int i = 0; i < fy; i++)
++					{
++						const long int ip = (i < fx) ? i : (i - fy);
++						const long int kip2 = kp2 + ip * ip;
++						double *fnw_row = fnw_base + (k * fy + i) * fx;
++						for (long int j = 0; j < fx; j++)
++							fnw_row[j] = (kip2 + j * j < max_r2) ? 1.0 : 0.0;
++					}
+ 				}
+ 			}
+ 		}
+-		// Fnewweight can become too large for a float: always keep this one in double-precision
+-		MultidimArray<double> Fnewweight;
+-		Fnewweight.reshape(Fconv);
+-		decenter(weight, Fnewweight, max_r2);
+ 		MultidimArray<RFLOAT> Mconv_buf;
+ 		std::vector<RFLOAT> blob_lut;
+ 		if (max_iter_preweight > 0)
+@@ -2237,13 +2359,26 @@
+ 			// That is why Fnewweight is multiplied by Fweight prior to the convolution
+ 
+ 			{
+-				const size_t fc_n = MULTIDIM_SIZE(Fconv);
+-				Complex *fc_p = MULTIDIM_ARRAY(Fconv);
+-				const double *fnw_p = MULTIDIM_ARRAY(Fnewweight);
+-				const RFLOAT *fw_p = MULTIDIM_ARRAY(Fweight);
+-				#pragma omp parallel for schedule(static) num_threads(r_thr) if(fc_n >= ((size_t)1 << 18))
+-				for (size_t n = 0; n < fc_n; n++)
+-					fc_p[n] = fnw_p[n] * fw_p[n];
++				const long int fz = (long int)ZSIZE(Fconv);
++				const long int fy = (long int)YSIZE(Fconv);
++				const long int fx = (long int)XSIZE(Fconv);
++#if defined(__x86_64__) && defined(__GNUC__)
++				static const bool has_avx512 = __builtin_cpu_supports("avx512f");
++				if (has_avx512 && sizeof(RFLOAT) == sizeof(double) && sizeof(Complex) == 2 * sizeof(double))
++				{
++					tt_reconstruct_fnw_mul_avx512(MULTIDIM_ARRAY(Fconv), MULTIDIM_ARRAY(Fnewweight), MULTIDIM_ARRAY(Fweight), fz, fy, fx, max_r2, r_thr);
++				}
++				else
++#endif
++				{
++					const size_t fc_n = MULTIDIM_SIZE(Fconv);
++					Complex *fc_p = MULTIDIM_ARRAY(Fconv);
++					const double *fnw_p = MULTIDIM_ARRAY(Fnewweight);
++					const RFLOAT *fw_p = MULTIDIM_ARRAY(Fweight);
++					#pragma omp parallel for schedule(static) num_threads(r_thr) if(fc_n >= ((size_t)1 << 18))
++					for (size_t n = 0; n < fc_n; n++)
++						fc_p[n] = fnw_p[n] * fw_p[n];
++				}
+ 			}
+ 
+ 			// convolute through Fourier-transform (as both grids are rectangular)
+@@ -2341,18 +2475,35 @@
+ 		// Apply the iteratively determined weight
+ 		Projector::decenter(data, Fconv, max_r2);
+ 		{
+-			const size_t fc_n = MULTIDIM_SIZE(Fconv);
++			const long int fz = (long int)ZSIZE(Fconv);
++			const long int fy = (long int)YSIZE(Fconv);
++			const long int fx = (long int)XSIZE(Fconv);
+ 			Complex *fc_p = MULTIDIM_ARRAY(Fconv);
+ 			double *fnw_p = MULTIDIM_ARRAY(Fnewweight);
+-			#pragma omp parallel for schedule(static) num_threads(r_thr) if(fc_n >= ((size_t)1 << 18))
+-			for (size_t n = 0; n < fc_n; n++)
++			#pragma omp parallel for schedule(static) num_threads(r_thr) if(MULTIDIM_SIZE(Fconv) >= ((size_t)1 << 18))
++			for (long int k = 0; k < fz; k++)
+ 			{
++				const long int kp = (k < fx) ? k : (k - fz);
++				const long int kp2 = kp * kp;
++				for (long int i = 0; i < fy; i++)
++				{
++					const long int ip = (i < fx) ? i : (i - fy);
++					const long int kip2 = kp2 + ip * ip;
++					if (kip2 >= max_r2) continue;
++					const long int row_off = (k * fy + i) * fx;
++					Complex *fc_row = fc_p + row_off;
++					double *fnw_row = fnw_p + row_off;
++					for (long int j = 0; j < fx; j++)
++					{
++						if (kip2 + j * j >= max_r2) break;
+ #ifdef  RELION_SINGLE_PRECISION
+-				// Prevent numerical instabilities in single-precision reconstruction with very unevenly sampled orientations
+-				if (fnw_p[n] > 1e20)
+-					fnw_p[n] = 1e20;
++						// Prevent numerical instabilities in single-precision reconstruction with very unevenly sampled orientations
++						if (fnw_row[j] > 1e20)
++							fnw_row[j] = 1e20;
+ #endif
+-				fc_p[n] *= fnw_p[n];
++						fc_row[j] *= fnw_row[j];
++					}
++				}
+ 			}
+ 		}
+ 

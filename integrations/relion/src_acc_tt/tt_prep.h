@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: GPL-2.0-only
-
 /* tt_prep.h -- a particle's masked and unmasked transforms without per-particle setup.
  *
  * getFourierTransformsAndCtfs does, per particle and per iteration: scale by the norm correction, move by
@@ -58,6 +56,7 @@ struct Tables
 	float radius, edge;           // mask radius and width of its cosine edge, pixels
 	std::vector<float> weight;    // n*n: 0 inside the mask, raised cosine across the edge, 1 outside
 	double weight_sum;
+	std::vector<int16_t> outer_l, inner_l, inner_r, outer_r;  // per-row w==1 / w==0 span boundaries
 	std::vector<uint16_t> shell;  // n*(n/2+1): shell of each Fourier pixel, n/2+1 for the ones RELION skips
 	enum { BLOCK = 32 };          // rows or columns per FFT call; a block starts on a 64-byte boundary
 	void *rows[2];                // fftwf plans: BLOCK rows real to complex, and the n % BLOCK that remain
@@ -85,17 +84,39 @@ void forward(const Tables &t, const float *real, float *freq, int columns);
 template <typename R>
 inline void shift(const R *img, int n, float norm, int dx, int dy, float *out)
 {
-	memset(out, 0, sizeof(float) * (size_t)n * n);
+	if (dx >= n || dx <= -n || dy >= n || dy <= -n)
+	{
+		memset(out, 0, sizeof(float) * (size_t)n * n);
+		return;
+	}
 	const int x0 = dx < 0 ? -dx : 0, x1 = dx > 0 ? n - dx : n;
 	const int y0 = dy < 0 ? -dy : 0, y1 = dy > 0 ? n - dy : n;
+	if (dy > 0)
+		memset(out, 0, sizeof(float) * (size_t)dy * n);
+	else if (dy < 0)
+		memset(out + (size_t)(n + dy) * n, 0, sizeof(float) * (size_t)(-dy) * n);
+	const int len = x1 - x0;
 	for (int y = y0; y < y1; y++)
 	{
 		const R *s = img + (size_t)y * n;
-		float *d = out + (size_t)(y + dy) * n + dx;
-		if (norm != 1)
+		float *row = out + (size_t)(y + dy) * n;
+		if (dx > 0)
+			memset(row, 0, sizeof(float) * (size_t)dx);
+		else if (dx < 0)
+			memset(row + (n + dx), 0, sizeof(float) * (size_t)(-dx));
+		float *d = row + dx;
+		if (norm != 1.0f)
+		{
 			for (int x = x0; x < x1; x++) d[x] = (float)s[x] * norm;
+		}
+		else if (sizeof(R) == sizeof(float))
+		{
+			memcpy(d + x0, s + x0, sizeof(float) * (size_t)len);
+		}
 		else
+		{
 			for (int x = x0; x < x1; x++) d[x] = (float)s[x];
+		}
 	}
 }
 
@@ -104,6 +125,45 @@ void center(const float *in, int n, float *out);
 
 // The same after the soft mask: outside the mask the image is replaced by its own weighted mean there.
 void mask_center(const Tables &t, const float *in, float *out);
+
+// Fused shift + quadrant-swap center + background mean under the mask (one pass per row, L1-resident).
+void shift_center_bg(const float *img, int n, float norm, int dx, int dy,
+                     const Tables &t, float *shifted, float *centered, float &bg_out);
+void shift_center_bg(const double *img, int n, float norm, int dx, int dy,
+                     const Tables &t, float *shifted, float *centered, float &bg_out);
+
+// Masked quadrant-swap using a precomputed background mean (from shift_center_bg).
+void mask_center_with_bg(const Tables &t, const float *in, float bg, float *out);
+
+// Vectorized float32 -> float64 low-frequency window extraction (Complex<double> layout: interleaved re/im).
+void window_f64(const float *f, int n, int cur, float scale, double *out);
+
+// Fast AVX-512 360x360 path: skips real-space quadrant swap (applies exact (-1)^(ky+kx) sign flip in
+// Fourier space), uses row-span masking in-place on `shifted` (eliminating work.real), and runs a
+// 16-wide AVX-512 mixed-radix 360x360 R2C 2D FFT fused with window_f64 and optional power accumulation.
+bool has_fft360_avx512();
+void shift_bg_nocenter(const float *img, int n, float norm, int dx, int dy,
+                       const Tables &t, float *shifted, float &bg_out);
+void shift_bg_nocenter(const double *img, int n, float norm, int dx, int dy,
+                       const Tables &t, float *shifted, float &bg_out);
+void mask_inplace_nocenter(const Tables &t, float bg, float *shifted);
+double forward_360_window_f64_centered(const Tables &t, const float *real, int cur, float scale,
+                                       double *out_f64, bool need_power, int power_first,
+                                       double *spectrum_out, bool is_masked = false,
+                                       float mask_bg = 0.0f);
+
+// AVX-512/AVX2 FP64 in-place scaling and paired low-frequency window+scale extraction (used in do_store).
+void scale_f64_inplace(double *data, size_t count, double scale);
+void window_scale_f64_pair(const double *src_a, const double *src_b,
+                           double *dst_a, double *dst_b,
+                           int n, int cur, double scale);
+
+// TT_RELION_RAW_SHM=<path>: lock-free shared-memory cache of raw n x n float32 particle images keyed by
+// part_id only (100% hit rate after iteration 1, bit-exact to .mrcs, ~54.6 GB for 105k x 360^2).
+bool raw_shm_enabled();
+const float *raw_shm_get(long part_id, int n);
+void raw_shm_put(long part_id, int n, const double *src);
+void raw_shm_put(long part_id, int n, const float *src);
 
 // The cur x (cur/2+1) low-frequency window of an n x (n/2+1) transform, times scale. C is RELION's Complex.
 // Reads columns 0..cur/2 only.
@@ -125,6 +185,15 @@ inline void window(const float *f, int n, int cur, float scale, C *out)
 
 // spectrum[s] = sum of |f * scale|^2 over shell s, for s in 0..n/2. Returns the sum over shells >= first.
 double power(const Tables &t, const float *f, float scale, int first, double *spectrum);
+
+// Per-particle lock-free cache of the unnormalised (normcorr_val == 1) masked power spectrum, keyed by
+// (part_id, dx, dy, n, radius, edge). ~1.5 KB per particle (~78 MB/rank for 52k particles). On a hit
+// when cur < n, the caller runs the masked FFT for cur/2+1 columns instead of n/2+1 and skips power().
+// Controlled by TT_RELION_POWER_CACHE (default 1; set 0 to disable).
+bool power_cache_lookup(long part_id, int dx, int dy, const Tables &t,
+                        float normcorr_val, int first, double *spectrum_out, double &high_out);
+void power_cache_store(long part_id, int dx, int dy, const Tables &t,
+                       float normcorr_val, const double *spectrum_in);
 
 // The CTF image of a plain optics group: no magnification matrix, no even Zernike offset, no dose weighting,
 // no CTF padding. CTF::getFftwImage calls CTF::getCTF per pixel, which evaluates the phase, one sin and one
@@ -151,6 +220,63 @@ public:
 	void put(const char *name, double v) { put(name, "f8", &v, sizeof v, 1, 1); }
 	void put(const char *name, const char *dtype, const void *data, size_t item, long ydim, long xdim);
 };
+
+// TT_RELION_PREP_CACHE=1: shared-memory (TT_RELION_PREP_CACHE_SHM) or per-rank in-RAM cache
+// of unscaled (normcorr=1) full n x (n/2+1) Fnomask, Fimg, and power_img keyed by
+// (part_id, dx, dy, n), independent of cur. Bounded by TT_RELION_PREP_CACHE_MB (default 20480 MB).
+bool cache_enabled();
+int cache_min_cur();
+bool cache_can_store(long part_id, int n);
+bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float normcorr,
+                          double *fnomask_out, double *fimg_out,
+                          double *power_out, double &highres_xi2_out);
+void cache_store_img_f64_full(long part_id, int dx, int dy, int n,
+                              const double *fnomask_full_f64,
+                              const float *fouriers_full_f32, float scale,
+                              const double *power_full_f64);
+void cache_store_img_f64_both(long part_id, int dx, int dy, int n,
+                              const double *fnomask_full_f64,
+                              const double *fimg_full_f64,
+                              const double *power_full_f64);
+bool cache_lookup_ctf(long part_id, int ydim, int xdim, double *ctf_out);
+void cache_store_ctf(long part_id, int ydim, int xdim, const double *ctf_in);
+
+// Vectorized translation_2 (Complex<double> -> float re/im with optional CTF division) and
+// translation_3 (paired Complex<double> -> float re/im deinterleave) helpers.
+void trans2_pack(const double *fimg_reim, const double *ctf,
+                 float *dst_re, float *dst_im, size_t n,
+                 float inv_scale, bool do_ctf_div);
+void trans2_pack_circle(const double *fimg_reim, const double *ctf,
+                        float *dst_re, float *dst_im,
+                        long cur_dim, long cur_x, long old_y, long old_x,
+                        float inv_scale, bool do_ctf_div);
+void trans3_deinterleave(const double *dm_reim, const double *dn_reim,
+                         float *dst_re, float *dst_im,
+                         float *dst_nre, float *dst_nim, size_t n);
+void trans3_deinterleave_circle(const double *dm_reim, const double *dn_reim,
+                                float *dst_re, float *dst_im,
+                                float *dst_nre, float *dst_nim,
+                                long cur_dim, long cur_x, long old_y, long old_x);
+
+// Vectorized 2048-bucket histogram + argmax and bucket-collect helpers for
+// convertAllSquaredDifferencesToWeights (tt_fast_sort).
+void fast_sort_hist_f32(const float *uptr, size_t n,
+                        uint32_t *cnt, double *bsum,
+                        size_t &filtered_size, float &max_val, size_t &max_idx);
+size_t fast_sort_collect_f32(const float *uptr, size_t n, uint32_t sb, float *out);
+
+// Single-pass vectorized buildCorrImage helper (bit-exact to RELION's 3-pass loop).
+void build_corr_img(float *corr, const double *minv, const double *ctf, size_t n,
+                    bool do_cc, double sqrt_xi2, bool do_ctf, bool do_scale, float myscale);
+
+// Vectorized post-backproject wdiff2s AA/XA + sigma2_noise/norm_correction reduction
+// for storeWeightedSums (4-stripe L1 shell accumulation + AVX-512 prefix AA/XA).
+void reduce_wdiff2s(size_t image_size, const int *mresol_p,
+                    const double *dvp, size_t dvp_n,
+                    const float *waa_p, const float *wxa_p, const float *wsum_p,
+                    double inv_nr_images, bool do_scale,
+                    double *sigma2_p,
+                    double &out_aa, double &out_xa, double &out_norm);
 
 }
 

@@ -1,0 +1,83 @@
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -2476,19 +2476,42 @@
+ 		// the current allocation and then re-allocate the then determined (smaller) volume
+ 
+ 
+-		MultidimArray<Complex > Fref;
+-		Fref.resize(op.local_Minvsigma2);
+-
+ 		/*====================================
+ 				Generate Translations
+ 		======================================*/
+ 
+ 		CTIC(accMLO->timer,"translation_2");
+ 
+-		std::vector<RFLOAT> oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
++		const bool can_cache_t2 = !op.is_tomo && !((baseMLO->do_helical_refine) && (!baseMLO->ignore_helical_symmetry));
++		struct TTTrans2Cache {
++			int iter = -1, optics_group = -1, adaptive_os = -1, full_size = -1;
++			long int itrans_min = -1, itrans_max = -1;
++			unsigned long trans_num = 0;
++			RFLOAT pixel_size = -1.0;
++			bool shifts3d = false;
++			std::vector<XFLOAT> xyz;
++		};
++		thread_local TTTrans2Cache t2_cache;
++		if (can_cache_t2
++			&& t2_cache.iter == baseMLO->iter
++			&& t2_cache.optics_group == optics_group
++			&& t2_cache.adaptive_os == baseMLO->adaptive_oversampling
++			&& t2_cache.full_size == baseMLO->image_full_size[optics_group]
++			&& t2_cache.itrans_min == sp.itrans_min
++			&& t2_cache.itrans_max == sp.itrans_max
++			&& t2_cache.trans_num == translation_num
++			&& t2_cache.pixel_size == my_pixel_size
++			&& t2_cache.shifts3d == accMLO->shiftsIs3D
++			&& t2_cache.xyz.size() == (size_t)translation_num * 3)
++		{
++			memcpy(&trans_xyz[0], t2_cache.xyz.data(), (size_t)translation_num * 3 * sizeof(XFLOAT));
++		}
++		else
++		{
++			std::vector<RFLOAT> oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
+ 
+-		int j = 0;
+-		for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
++			int j = 0;
++			for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
+ 		{
+ 			baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size, oversampled_translations_x,
+ 					oversampled_translations_y, oversampled_translations_z,
+@@ -2534,6 +2558,20 @@
+ 				j ++;
+ 			}
+ 		}
++			if (can_cache_t2)
++			{
++				t2_cache.iter = baseMLO->iter;
++				t2_cache.optics_group = optics_group;
++				t2_cache.adaptive_os = baseMLO->adaptive_oversampling;
++				t2_cache.full_size = baseMLO->image_full_size[optics_group];
++				t2_cache.itrans_min = sp.itrans_min;
++				t2_cache.itrans_max = sp.itrans_max;
++				t2_cache.trans_num = translation_num;
++				t2_cache.pixel_size = my_pixel_size;
++				t2_cache.shifts3d = accMLO->shiftsIs3D;
++				t2_cache.xyz.assign(&trans_xyz[0], &trans_xyz[0] + (size_t)translation_num * 3);
++			}
++		}
+ 
+ 		XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : 1;
+ 
+@@ -2658,7 +2696,9 @@
+                     FPCMasks[exp_iclass].firstPos = newDataSize;
+ 
+                 long unsigned ihidden(0);
+-                std::vector< long unsigned > iover_transes, ihiddens;
++                thread_local std::vector< long unsigned > iover_transes, ihiddens;
++                iover_transes.clear(); ihiddens.clear();
++                iover_transes.reserve(translation_num); ihiddens.reserve(translation_num);
+ 
+                 for (long int itrans = sp.itrans_min; itrans <= sp.itrans_max; itrans++, ihidden++)
+                 {

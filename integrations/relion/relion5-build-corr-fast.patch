@@ -1,0 +1,22 @@
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -179,6 +179,19 @@ void buildCorrImage(MlOptimiser *baseMLO,
+ 		long int group_id)
+ {
+ 
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++	if (sizeof(RFLOAT) == sizeof(double) && sizeof(XFLOAT) == sizeof(float))
++	{
++		const bool do_cc = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
++		const bool do_ctf = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++		TTPrep::build_corr_img(
++			~corr_img, (const double *)op.local_Minvsigma2.data,
++			do_ctf ? (const double *)op.local_Fctf[img_id].data : nullptr,
++			corr_img.getSize(), do_cc, (double)op.local_sqrtXi2[img_id],
++			do_ctf, baseMLO->do_scale_correction, (float)baseMLO->mymodel.scale_correction[group_id]);
++		return;
++	}
++#endif
+ 	// CC or not
+ 	if((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc)
+ 		for(size_t i = 0; i < corr_img.getSize(); i++)

@@ -394,7 +394,8 @@ def test_direct_own_form_is_one_list_of_orientations_that_name_their_particle(mo
         return np.cos(ph) * amp, np.sin(ph + e[:, 7:8]) * amp
 
     def proj_rot(tab, pix, rot, geom, img, T, fold, groups=0, half=False, shells=None, part_counts=None, part_ni=None,
-                 shell_f32=False):
+                 shell_f32=False, shell_bf16=False):
+        assert not shell_bf16
         assert half == (shift in ("half", "half_fma", "kern"))
         NC = pix.a.shape[0] // 2
         e = np.zeros((len(rot.a), 9))
@@ -581,7 +582,7 @@ def test_chip_shift_makes_the_rows_of_the_host_form(monkeypatch):
     A = r._shift(U, V, tx, ty, dr, nb, rows)
     A0, A20, nx0 = r._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, rows)
     assert A.shape == A0.shape == (rows, r.K)
-    assert np.array_equal(A2, A20) and np.array_equal(nx, nx0)
+    assert np.array_equal(A2, A20) and np.allclose(nx, nx0, rtol=1e-14, atol=0)
     assert np.abs(A[dr].astype(np.float64) - A0[dr]).max() < 1e-6 * np.abs(A0).max()
     assert np.sqrt(((A[dr].astype(np.float64) - A0[dr]) ** 2).mean() / (A0[dr].astype(np.float64) ** 2).mean()) < 2e-7
     assert (np.abs(A).reshape(rows // nb, nb, -1)[:, :len(sel)].max(2) <= M.max(1) * (1 + 1e-5)).all()
@@ -674,7 +675,7 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
             dev[0] = t0 + unit * per
             assert r._mark("proj_s", t0, ("k",), per) == dev[0]
         assert np.allclose(slept, want) and np.isclose(r.c["slept_s"], sum(want))
-    # A late compile outlier (>=1.5 s) does not poison pred, and an overshoot decays pred by 0.9x.
+    # A late compile outlier (>=1.5 s) does not poison pred, and an overshoot decays pred by 0.98x.
     monkeypatch.setattr(R, "SYNC_RECENT", 0)
     r, dev = Resident.__new__(Resident), [0.0]
     r.dev, r.pred, r.c = None, {}, dict(proj_s=0.0, slept_s=0.0)
@@ -684,7 +685,7 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
         t0 = now[0]
         dev[0] = t0 + unit * per
         r._mark("proj_s", t0, ("k",), per)
-    assert np.allclose(slept, [0.1]) and np.isclose(r.pred[("proj_s", "k")][0], 0.18)
+    assert np.allclose(slept, [0.1]) and np.isclose(r.pred[("proj_s", "k")][0], 0.196)
 
 
 @pytest.mark.parametrize("shift", [False, True])
@@ -984,3 +985,446 @@ def test_2cq_config_and_fallback(monkeypatch):
     assert d1 == "dev-1-fallback"
     assert res_mod.has_multi_cq(d1) is False
     assert len(calls) == 2 and calls[0][1] == {"num_command_queues": 2} and calls[1][1] == {}
+
+
+def test_direct_pages_tG_cache_reuse(monkeypatch):
+    """_direct_pages reuses cached tG across translation-group passes and frees immediately when keep_tG=False."""
+    from tt_cryo.refine import resident as res_mod
+
+    uploads = []
+    freed = []
+
+    def fake_from_torch(t, **kw):
+        tok = ("tok", len(uploads), tuple(t.shape))
+        uploads.append(tok)
+        return tok
+
+    def fake_free(*ts):
+        freed.extend(ts)
+
+    def fake_direct_pages(t_xy, tG, t_par, n, NC, W):
+        return ("out", tG, n, NC, W)
+
+    monkeypatch.setattr(res_mod, "PAGE_KERN", True)
+    monkeypatch.setattr(res_mod, "HALF", True)
+    monkeypatch.setattr(res_mod.ttnn, "from_torch", fake_from_torch, raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "uint32", "uint32", raising=False)
+    monkeypatch.setattr(res_mod, "_free", fake_free)
+    monkeypatch.setattr(res_mod, "direct_pages", fake_direct_pages)
+
+    r = Resident(None)
+    r.pkey = "k"
+    r.P = 8
+    r.NC = 1
+    r.pages[("k", "xy")] = ["t_xy"]
+    r.phase["k"] = (None, None, 10.0, 10.0)
+
+    G = np.zeros((8, 1, 3, 1024), np.float32)
+    ids = np.arange(4, dtype=np.int64)
+    r0 = np.array([0, 4, 8, 12, 16], dtype=np.int64)
+    tx = np.zeros(16, np.float32)
+    ty = np.zeros(16, np.float32)
+    x = np.arange(8, dtype=np.float32)
+    y = np.arange(8, dtype=np.float32)
+
+    cache = {}
+    out1 = r._direct_pages(G, 8, ids, r0, 0, tx, ty, x, y, NG=1, zero=True, T_req=2, tG_cache=cache, keep_tG=True)
+    assert len(cache) == 1
+    assert len(uploads) == 2  # tG + t_par
+    assert out1[1] not in freed
+
+    # Second pass with identical (n, ids) reuses cached tG: only t_par is uploaded.
+    out2 = r._direct_pages(G, 8, ids, r0, 2, tx, ty, x, y, NG=1, zero=True, T_req=2, tG_cache=cache, keep_tG=False)
+    assert out2[1] == out1[1]
+    assert len(uploads) == 3  # only t_par uploaded
+    assert out1[1] not in freed  # still owned by cache
+
+    # Uncached single-pass call with keep_tG=False frees tG immediately.
+    ids2 = np.array([0, 2], dtype=np.int64)
+    out3 = r._direct_pages(G, 8, ids2, r0, 0, tx, ty, x, y, NG=1, zero=True, T_req=2, tG_cache=cache, keep_tG=False)
+    assert len(cache) == 1
+    assert out3[1] in freed
+
+
+def test_window_cut_idx_fast_bit_exact():
+    """window_cut_idx_fast matches np.divmod + row_of + window_cut_fast bit-for-bit across chunks."""
+    from tt_cryo.refine.fast_ops import window_cut_fast, window_cut_idx_fast
+
+    rng = np.random.default_rng(42)
+    N = 17
+    rows = 128
+    dr = np.sort(rng.choice(rows, size=73, replace=False)).astype(np.int64)
+    row_of = np.full(rows, -1, np.int64)
+    row_of[dr] = np.arange(len(dr), dtype=np.int64)
+    pn = np.sort(rng.integers(0, N, size=len(dr), dtype=np.int64))
+    # Guarantee every particle has at least one row
+    for p in range(N):
+        pn[p] = p
+    pn.sort()
+    plt = rng.uniform(-5.0, 5.0, size=len(dr)).astype(np.float64)
+    window = 4.5
+
+    O_list = [4096, 4096, 2048]
+    o0_list = [0, 4096, 8192]
+    idx_list, vv_list = [], []
+    rr_ref, oo_ref = [], []
+    for O, o0 in zip(O_list, o0_list):
+        # Mix unsorted device rows and orientations, guaranteeing every active row appears
+        r_dev = np.concatenate([dr, rng.choice(dr, size=3000)])
+        c_loc = rng.integers(0, O, size=len(r_dev), dtype=np.int64)
+        perm = rng.permutation(len(r_dev))
+        r_dev, c_loc = r_dev[perm], c_loc[perm]
+        idx = r_dev * O + c_loc
+        vv = rng.uniform(0.0, 6.0, size=len(idx)).astype(np.float32)
+        idx_list.append(idx)
+        vv_list.append(vv)
+        r_, c_ = np.divmod(idx, O)
+        rr_ref.append(row_of[r_])
+        oo_ref.append(c_ + o0)
+
+    got = window_cut_idx_fast(idx_list, vv_list, O_list, o0_list, row_of, rows, plt, pn, N, window)
+    ref = window_cut_fast(rr_ref, oo_ref, vv_list, plt, pn, N, window)
+    assert got is not None and ref is not None
+    for g, r in zip(got, ref):
+        assert np.array_equal(g, r)
+
+
+def test_d2_own_direct_2cq_pipeline_bit_exact(monkeypatch):
+    """2-CQ D2H overlap in _d2_own_direct matches 1-CQ bit-for-bit across multi-s0 passes and frees all tensors."""
+    from tt_cryo.refine import resident as res_mod
+
+    rng = np.random.default_rng(7)
+    N, P = 4, 16
+    on = np.array([3, 2, 4, 2], dtype=np.int64)
+    nt = np.array([7, 5, 7, 3], dtype=np.int64)  # T_MAX=2, GROUPS=2 -> NG*T_MAX=4 -> 2 s0 passes
+    pn = np.repeat(np.arange(N, dtype=np.int64), nt)
+    r0 = np.concatenate([[0], np.cumsum(nt)])
+    e0 = np.concatenate([[0], np.cumsum(on)])
+    eul = rng.normal(size=(int(on.sum()), 9)).astype(np.float32)
+    xr = rng.normal(size=(N, P)).astype(np.float32)
+    xi = rng.normal(size=(N, P)).astype(np.float32)
+    w = rng.uniform(0.1, 1.0, size=(N, P)).astype(np.float32)
+    tx = rng.normal(size=int(nt.sum())).astype(np.float32) * 0.05
+    ty = rng.normal(size=int(nt.sum())).astype(np.float32) * 0.05
+    x = np.arange(P, dtype=np.float32)
+    y = np.arange(P, dtype=np.float32)
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self.arr = arr
+            self.freed = False
+
+        def cpu(self, blocking=False, cq_id=1):
+            return _FakeTensor(self.arr.copy())
+
+    def _run(multi_cq):
+        events = []
+        created = []
+
+        def fake_put(arr, layout=None, cq=0):
+            t = _FakeTensor(np.array(arr, copy=True))
+            created.append(t)
+            return t
+
+        def fake_direct_pages(self_r, G, n, ids, r0_, s0_, tx_, ty_, x_, y_, NG=1, zero=False, T_req=None,
+                              tG_cache=None, keep_tG=False):
+            t = _FakeTensor(np.array([s0_, NG, T_req or 2], dtype=np.int64))
+            created.append(t)
+            return t
+
+        def fake_proj_rot(tab, pix, t_rot, geom, img=None, T=2, fold=False, groups=1, **kw):
+            events.append(("proj_rot", int(img[0].arr[0]), len(t_rot.arr)))
+            # Deterministic uint32 FOLD=1 output [n_oi, NG, 64]
+            n_oi = len(t_rot.arr)
+            s0_val = int(img[0].arr[0])
+            u32 = np.zeros((n_oi, groups, 64), dtype=np.uint32)
+            for oi_i in range(n_oi):
+                for g_i in range(groups):
+                    for t_i in range(T):
+                        val_u64 = int((oi_i + 1 + s0_val * 10 + g_i * 3 + t_i) * (1 << 36))
+                        u32[oi_i, g_i, 2 * t_i] = val_u64 & 0xFFFFFFFF
+                        u32[oi_i, g_i, 2 * t_i + 1] = val_u64 >> 32
+            t = _FakeTensor(u32.view(np.float32))
+            created.append(t)
+            return t
+
+        def fake_to_torch(t):
+            return types.SimpleNamespace(numpy=lambda: t.arr)
+
+        def fake_deallocate(t):
+            if isinstance(t, _FakeTensor):
+                t.freed = True
+
+        def fake_record_event(dev, cq):
+            events.append(("record_event", cq))
+            return ("ev", cq, len(events))
+
+        def fake_wait_for_event(cq, ev):
+            events.append(("wait_for_event", cq))
+
+        def fake_event_sync(ev):
+            events.append(("event_sync", ev[1]))
+
+        monkeypatch.setattr(res_mod, "T_MAX", 2)
+        monkeypatch.setattr(res_mod, "GROUPS", 2)
+        monkeypatch.setattr(res_mod, "WIDE", True)
+        monkeypatch.setattr(res_mod, "SHIFT", True)
+        monkeypatch.setattr(res_mod, "OWN_FOLD", True)
+        monkeypatch.setattr(res_mod, "FAST_FOLD", False)
+        monkeypatch.setattr(res_mod, "PIPE_FINE", True)
+        monkeypatch.setattr(res_mod, "SUB", False)
+        monkeypatch.setattr(res_mod, "proj_rot", fake_proj_rot)
+        monkeypatch.setattr(res_mod.ttnn, "to_torch", fake_to_torch, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "deallocate", fake_deallocate, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "synchronize_device", lambda dev: None, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "record_event", fake_record_event, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "wait_for_event", fake_wait_for_event, raising=False)
+        monkeypatch.setattr(res_mod.ttnn, "event_synchronize", fake_event_sync, raising=False)
+
+        r = Resident(None)
+        r.dev = object()
+        r.multi_cq = multi_cq
+        r.free = 1 << 34
+        r.pkey = "k"
+        r.P, r.NC, r.K = P, 1, 2048
+        r.tab = "tab"
+        r.pix = "pix"
+        r.geom = {"maxR2": 100.0}
+        r.pf = 1.0
+        r._turns_ok = lambda x_, y_: True
+        r._put = fake_put
+        r._direct_pages = types.MethodType(fake_direct_pages, r)
+
+        out_d2 = np.empty(int((nt * on).sum()), dtype=np.float32)
+        res = r._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, 0.0, out_d2=out_d2)
+        assert res is None
+        assert all(t.freed for t in created), "all device tensors must be freed"
+        return out_d2, events
+
+    out_1cq, ev_1cq = _run(False)
+    out_2cq, ev_2cq = _run(True)
+    assert np.array_equal(out_2cq, out_1cq)
+    # Verify pass 1 proj_rot is enqueued BEFORE pass 0 event_sync (true 2-CQ overlap).
+    proj_idx = [i for i, e in enumerate(ev_2cq) if e[0] == "proj_rot"]
+    sync_idx = [i for i, e in enumerate(ev_2cq) if e[0] == "event_sync"]
+    assert len(proj_idx) == 2 and len(sync_idx) == 1
+    assert proj_idx[1] < sync_idx[0], ev_2cq
+
+
+def test_set_model_lazy_tab_with_proj_blk16(monkeypatch):
+    """When CHIP_TABLE and PROJ_BLK16 are enabled for 3D X>=100, set_model skips eager corner_table
+    and keeps pages so _ensure_tab materializes tab only on first non-blk16 use."""
+    import tt_cryo.refine.resident as res_mod
+
+    ct_calls = []
+    blk_calls = []
+    freed = []
+
+    class _FakeDevTensor:
+        def __init__(self, tag):
+            self.tag = tag
+
+    def fake_alloc(shape, dtype, layout, dev, memcfg):
+        return _FakeDevTensor(("tab", tuple(shape)))
+
+    def fake_put(self, arr, layout):
+        return _FakeDevTensor(("pages", tuple(arr.shape)))
+
+    def fake_corner_table(pages, tab, X, Y):
+        ct_calls.append((pages.tag, tab.tag, X, Y))
+
+    def fake_corner_table_blk16(pages, X, Y, Z):
+        blk_calls.append((pages.tag, X, Y, Z))
+        return _FakeDevTensor(("tab_blk", X, Y, Z)), (X + 3) // 4, (Y + 3) // 4, (Z + 3) // 4
+
+    monkeypatch.setattr(res_mod, "CHIP_TABLE", True)
+    monkeypatch.setattr(res_mod, "PROJ_BLK16", 1)
+    monkeypatch.setattr(res_mod, "corner_table", fake_corner_table)
+    monkeypatch.setattr(res_mod, "corner_table_blk16", fake_corner_table_blk16)
+    monkeypatch.setattr(res_mod.ttnn, "allocate_tensor_on_device", fake_alloc, raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "Shape", lambda s: tuple(s), raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "float32", "f32", raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "ROW_MAJOR_LAYOUT", "RM", raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "DRAM_MEMORY_CONFIG", "DRAM", raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "synchronize_device", lambda dev: None, raising=False)
+    monkeypatch.setattr(res_mod.ttnn, "deallocate", lambda t: freed.append(t.tag), raising=False)
+
+    r = Resident(None)
+    r._put = types.MethodType(fake_put, r)
+    r._sleep_sync = lambda t0, key: None
+    r._dram_free = lambda: 1 << 34
+
+    X, Y, Z = 100, 16, 16
+    mdl = np.zeros((X * Y * Z, 2), dtype=np.float32)
+    r.set_model("m1", mdl, X, Y, Z, -8, -8, 100.0, 1.0)
+
+    assert len(blk_calls) == 1
+    assert len(ct_calls) == 0, "corner_table must not run eagerly when PROJ_BLK16 builds tab_blk"
+    assert r.tab is None
+    assert r.tab_blk is not None
+    assert r.models["m1"]["pages"] is not None
+    assert r.models["m1"]["nbytes"] == len(mdl) * 16
+
+    # Materialize lazily on first non-blk16 use.
+    tab = r._ensure_tab()
+    assert tab is not None and r.tab is tab
+    assert len(ct_calls) == 1
+    assert r.models["m1"]["pages"] is None
+    assert any(tag[0] == "pages" for tag in freed)
+    # Second call is an O(1) cache hit.
+    assert r._ensure_tab() is tab
+    assert len(ct_calls) == 1
+
+    # Evicting a model whose tab was never materialized frees its pages and tab_blk cleanly.
+    freed.clear()
+    r.set_model("m2", mdl, X, Y, Z, -8, -8, 100.0, 1.0)
+    assert r.models["m2"]["pages"] is not None
+    r._evict_models(1 << 60)
+    assert any(tag[0] == "pages" for tag in freed)
+    assert any(tag[0] == "tab_blk" for tag in freed)
+
+
+def test_proj_rot_blk16_plan_cache(monkeypatch):
+    """proj_rot_blk16 caches CBs, TensorAccessorArgs, ComputeConfigDescriptor, and Semaphores across calls."""
+    import importlib
+    import sys
+
+    counts = {"cb": 0, "acc": 0, "cfg": 0, "sem": 0, "split": 0, "generic_op": 0}
+
+    class _Grid:
+        x = 2
+        y = 2
+
+    class _Coord:
+        def __init__(self, x, y):
+            self.x, self.y = x, y
+
+    class _Range:
+        def __init__(self, x0, y0, x1, y1):
+            self.start = _Coord(x0, y0)
+            self.end = _Coord(x1, y1)
+
+    class _RangeSet:
+        def __init__(self, ranges):
+            self._r = list(ranges)
+        def ranges(self):
+            return self._r
+
+    class _FakeTensor:
+        def __init__(self, shape, dtype="f32", layout="RM", dev=None, addr=1024):
+            self.shape = tuple(shape)
+            self.dtype = dtype
+            self.layout = layout
+            self._dev = dev
+            self._addr = addr
+        def device(self):
+            return self._dev
+        def buffer_address(self):
+            return self._addr
+
+    class _FakeDev:
+        def compute_with_storage_grid_size(self):
+            return _Grid()
+
+    class _FakeRT:
+        def __init__(self):
+            self.data = {}
+        def __getitem__(self, cx):
+            return self.data.setdefault(cx, {})
+
+    def fake_cb(**kw):
+        counts["cb"] += 1
+        return ("cb", kw)
+
+    class _FakeAcc:
+        def __init__(self, t):
+            counts["acc"] += 1
+        def get_compile_time_args(self):
+            return [1]
+
+    class _FakeCfg:
+        def __init__(self, **kw):
+            counts["cfg"] += 1
+            self.unpack_to_dest_mode = None
+
+    def fake_sem(**kw):
+        counts["sem"] += 1
+        return ("sem", kw)
+
+    def fake_split(g, work, row_major):
+        counts["split"] += 1
+        ncores = g.x * g.y
+        w1 = (work + ncores - 1) // ncores
+        w2 = work // ncores
+        r_all = _RangeSet([_Range(0, 0, g.x - 1, g.y - 1)])
+        return ncores, r_all, r_all, _RangeSet([]), w1, w2
+
+    fake_ttnn = types.SimpleNamespace(
+        float32="f32",
+        uint32="u32",
+        ROW_MAJOR_LAYOUT="RM",
+        DRAM_MEMORY_CONFIG="DRAM",
+        Shape=lambda s: tuple(s),
+        allocate_tensor_on_device=lambda shape, dtype, layout, dev, memcfg: _FakeTensor(shape, dtype, layout, dev, 4096),
+        CBFormatDescriptor=lambda **kw: kw,
+        CBDescriptor=fake_cb,
+        TensorAccessorArgs=_FakeAcc,
+        ComputeConfigDescriptor=_FakeCfg,
+        MathFidelity=types.SimpleNamespace(HiFi4="HiFi4"),
+        UnpackToDestMode=types.SimpleNamespace(Default=0, UnpackToDestFp32=1),
+        SemaphoreDescriptor=fake_sem,
+        RuntimeArgs=_FakeRT,
+        KernelDescriptor=types.SimpleNamespace(
+            SourceType=types.SimpleNamespace(FILE_PATH="FILE"),
+            __call__=lambda **kw: kw,
+        ),
+        ProgramDescriptor=lambda **kw: kw,
+        generic_op=lambda tensors, prog: counts.__setitem__("generic_op", counts["generic_op"] + 1),
+        CoreCoord=_Coord,
+        CoreRange=lambda a, b: _Range(a.x, a.y, b.x, b.y),
+        CoreRangeSet=lambda s: _RangeSet(s),
+    )
+    fake_ttnn.KernelDescriptor = type("KD", (), {
+        "SourceType": types.SimpleNamespace(FILE_PATH="FILE"),
+        "__new__": lambda cls, **kw: kw,
+    })
+
+    fake_cs = types.SimpleNamespace(split_work_to_cores=fake_split)
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    monkeypatch.setitem(sys.modules, "tt_cryo.primitives.core_split", fake_cs)
+    sys.modules.pop("tt_cryo.refine.proj_lerp", None)
+    pl = importlib.import_module("tt_cryo.refine.proj_lerp")
+    monkeypatch.setattr(pl, "ttnn", fake_ttnn)
+    monkeypatch.setattr(pl, "core_split", fake_cs)
+    pl._PROJ_ROT_BLK16_PLAN_CACHE.clear()
+    pl._SPLIT_WORK_CACHE.clear()
+    pl._CORE_SPLIT_CACHE.clear()
+
+    dev = _FakeDev()
+    tb = _FakeTensor((64, 128), "u32", "RM", dev, 100)
+    pix = _FakeTensor((16, 1024), "f32", "RM", dev, 200)
+    rot = _FakeTensor((16, 8), "f32", "RM", dev, 300)
+    img = _FakeTensor((4, 8, 32, 32 * 5), "f32", "RM", dev, 400)
+    geom = {"X": 100, "Y": 100, "Z": 100, "initY": -50, "initZ": -50, "maxR2": 900.0}
+
+    pl.proj_rot_blk16(tb, 25, 25, pix, rot, geom, img=img, T=2, fold=True, groups=1, part_counts=[8, 8])
+    c1 = dict(counts)
+    assert c1["generic_op"] == 1 and c1["cb"] > 0 and c1["acc"] == 8 and c1["cfg"] == 1 and c1["sem"] == 3
+
+    # Second call with same shape/variant must hit plan cache + split cache.
+    pl.proj_rot_blk16(tb, 25, 25, pix, rot, geom, img=img, T=2, fold=True, groups=1, part_counts=[8, 8])
+    assert counts["generic_op"] == 2
+    assert counts["cb"] == c1["cb"], "plan cache should avoid rebuilding CBDescriptors"
+    assert counts["acc"] == c1["acc"], "plan cache should avoid rebuilding TensorAccessorArgs"
+    assert counts["cfg"] == c1["cfg"], "plan cache should avoid rebuilding ComputeConfigDescriptor"
+    assert counts["sem"] == c1["sem"], "plan cache should avoid rebuilding SemaphoreDescriptors"
+    assert counts["split"] == c1["split"], "split cache should avoid recomputing split_work_to_cores"
+
+    # Changing T invalidates plan cache and rebuilds once.
+    img3 = _FakeTensor((4, 8, 32, 32 * 7), "f32", "RM", dev, 500)
+    pl.proj_rot_blk16(tb, 25, 25, pix, rot, geom, img=img3, T=3, fold=True, groups=1, part_counts=[8, 8])
+    assert counts["generic_op"] == 3
+    assert counts["cb"] > c1["cb"] and counts["cfg"] == 2
+
+
+

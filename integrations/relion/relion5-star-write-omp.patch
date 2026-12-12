@@ -1,0 +1,86 @@
+--- a/src/metadata_table.cpp
++++ b/src/metadata_table.cpp
+@@ -43,6 +43,9 @@
+  ***************************************************************************/
+ 
+ #include <random>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ #include "src/metadata_table.h"
+ #include "src/metadata_label.h"
+ 
+@@ -1408,6 +1411,65 @@
+ 		// Write actual data block
+         //SHWS 31jul2024: writing of large STAR files on our ceph file system was very slow.
+         //SHWS 31jul2024: writing big data blocks (10,000 lines) in one go is much, much faster
++#ifdef _OPENMP
++		const long int n_obj = (long int)objects.size();
++		if (n_obj >= 4096)
++		{
++			int n_thr = omp_get_max_threads();
++			if (n_thr > 16) n_thr = 16;
++			if (n_thr < 1) n_thr = 1;
++			std::vector<std::string> chunks(n_thr);
++			#pragma omp parallel num_threads(n_thr)
++			{
++				const int tid = omp_get_thread_num();
++				const long int r0 = (n_obj * tid) / n_thr;
++				const long int r1 = (n_obj * (tid + 1)) / n_thr;
++				std::string &buf = chunks[tid];
++				buf.reserve((size_t)(r1 - r0) * (activeLabels.size() * 14 + 8));
++				std::string val, entryComment;
++				for (long int idx = r0; idx < r1; idx++)
++				{
++					entryComment.clear();
++					for (long i = 0; i < (long)activeLabels.size(); i++)
++					{
++						EMDLabel l = activeLabels[i];
++						if (l == EMDL_UNKNOWN_LABEL)
++						{
++							long offset = unknownLabelPosition2Offset[i];
++							val = objects[idx]->unknowns[offset];
++							escapeStringForSTAR(val);
++							if (val.size() < 10) buf.append(10 - val.size(), ' ');
++							buf.append(val);
++							buf.push_back(' ');
++						}
++						else if (l != EMDL_COMMENT && l != EMDL_SORTED_IDX)
++						{
++							val.clear();
++							getValueToString(l, val, idx, true);
++							if (val.size() < 10) buf.append(10 - val.size(), ' ');
++							buf.append(val);
++							buf.push_back(' ');
++						}
++						if (l == EMDL_COMMENT)
++						{
++							getValue(EMDL_COMMENT, entryComment, idx);
++						}
++					}
++					if (!entryComment.empty())
++					{
++						buf.append("# ");
++						buf.append(entryComment);
++					}
++					buf.push_back('\n');
++				}
++			}
++			for (int t = 0; t < n_thr; t++)
++				out.write(chunks[t].data(), chunks[t].size());
++			out.write(" \n", 2);
++		}
++		else
++#endif
++		{
+         std::ostringstream dataBlockStream;
+ 		for (long int idx = 0; idx < objects.size(); idx++)
+ 		{
+@@ -1460,6 +1522,7 @@
+         dataBlockStream << " \n";
+         //out << " \n";
+         out << dataBlockStream.str();
++		}
+ 
+ 	}
+ 	else // isList

@@ -1,0 +1,105 @@
+diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
+--- a/src/ml_optimiser_mpi.cpp
++++ b/src/ml_optimiser_mpi.cpp
+@@ -1255,6 +1255,62 @@
+ 	return h;
+ }
+ #endif
++
++#if defined(__x86_64__) && defined(__GNUC__)
++#include <immintrin.h>
++#include <cstdint>
++#pragma GCC push_options
++#pragma GCC target("avx512f")
++#pragma GCC optimize("fp-contract=off")
++static void tt_copy_complex_f64_to_f32_avx512(
++		const double * __restrict__ src,
++		float * __restrict__ dst,
++		size_t n_complex,
++		int n_thr)
++{
++	const size_t nf = n_complex * 2;
++	const bool use_nt = (n_complex >= ((size_t)1 << 18)) && (((uintptr_t)dst & 63u) == 0);
++	#pragma omp parallel num_threads(n_thr) if(n_complex >= ((size_t)1 << 18))
++	{
++		const int tid = omp_get_thread_num();
++		const int nt = omp_get_num_threads();
++		size_t chunk = ((nf + (size_t)nt - 1) / (size_t)nt + 15) & ~(size_t)15;
++		size_t beg = (size_t)tid * chunk;
++		size_t end = beg + chunk;
++		if (end > nf) end = nf;
++		if (beg < end)
++		{
++			size_t i = beg;
++			const size_t n16 = beg + ((end - beg) & ~(size_t)15);
++			if (use_nt)
++			{
++				for (; i < n16; i += 16)
++				{
++					__m256 lo = _mm512_cvtpd_ps(_mm512_loadu_pd(src + i));
++					__m256 hi = _mm512_cvtpd_ps(_mm512_loadu_pd(src + i + 8));
++					__m512 v = _mm512_castpd_ps(_mm512_insertf64x4(
++						_mm512_castps_pd(_mm512_castps256_ps512(lo)), _mm256_castps_pd(hi), 1));
++					_mm512_stream_ps(dst + i, v);
++				}
++				_mm_sfence();
++			}
++			else
++			{
++				for (; i < n16; i += 16)
++				{
++					__m256 lo = _mm512_cvtpd_ps(_mm512_loadu_pd(src + i));
++					__m256 hi = _mm512_cvtpd_ps(_mm512_loadu_pd(src + i + 8));
++					__m512 v = _mm512_castpd_ps(_mm512_insertf64x4(
++						_mm512_castps_pd(_mm512_castps256_ps512(lo)), _mm256_castps_pd(hi), 1));
++					_mm512_storeu_ps(dst + i, v);
++				}
++			}
++			for (; i < end; i++) dst[i] = (float)src[i];
++		}
++	}
++}
++#pragma GCC pop_options
++#endif
+ 
+ void MlOptimiserMpi::expectation()
+ {
+@@ -1619,15 +1675,31 @@
+ 			std::complex<XFLOAT> *pData = mdlClassComplex[iclass];
+ 
+ 			// Copy results into complex number array (elementwise, on the big-array threads)
+-			PARALLEL_IF_BIG(mdlXYZ)
+-			for (size_t i = 0; i < mdlXYZ; i ++)
++#if defined(__x86_64__) && defined(__GNUC__)
++			static const bool tt_mdlcopy_avx512 = __builtin_cpu_supports("avx512f");
++			if (tt_mdlcopy_avx512 &&
++			    sizeof(RFLOAT) == sizeof(double) && sizeof(XFLOAT) == sizeof(float) &&
++			    sizeof(Complex) == 2 * sizeof(double) && sizeof(std::complex<XFLOAT>) == 2 * sizeof(float))
+ 			{
+-				std::complex<XFLOAT> arrayval(
+-					(XFLOAT) mymodel.PPref[iclass].data.data[i].real,
+-					(XFLOAT) mymodel.PPref[iclass].data.data[i].imag
+-				);
+-				pData[i] = arrayval;
++				tt_copy_complex_f64_to_f32_avx512(
++					(const double *)mymodel.PPref[iclass].data.data,
++					(float *)pData,
++					mdlXYZ,
++					bigArrayThreads());
+ 			}
++			else
++#endif
++			{
++				PARALLEL_IF_BIG(mdlXYZ)
++				for (size_t i = 0; i < mdlXYZ; i ++)
++				{
++					std::complex<XFLOAT> arrayval(
++						(XFLOAT) mymodel.PPref[iclass].data.data[i].real,
++						(XFLOAT) mymodel.PPref[iclass].data.data[i].imag
++					);
++					pData[i] = arrayval;
++				}
++			}
+ 		}
+ 
+ 		MlDataBundle *b = new MlDataBundle();

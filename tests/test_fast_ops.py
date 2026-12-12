@@ -251,3 +251,297 @@ def test_window_cut_fast_bit_exact():
         window_cut_fast([np.array([-1], dtype=np.int64)], [np.array([0], dtype=np.int64)],
                         [np.array([1.0], dtype=np.float32)], plt, pn, N, window)
 
+
+def test_own_window_cut_fast_parity():
+    from tt_cryo.refine.fast_ops import own_window_cut_fast
+    from tt_cryo.refine.relion import _window
+
+    rng = np.random.default_rng(123)
+    N = 16
+    nt = rng.integers(5, 25, size=N)
+    on = rng.integers(32, 160, size=N)
+    blocks = [rng.uniform(0.0, 300.0, size=(int(t), int(o))).astype(np.float32) for t, o in zip(nt, on)]
+    lo = rng.uniform(0.0, 15.0, size=int(on.sum())).astype(np.float32)
+    lt = rng.uniform(0.0, 15.0, size=int(nt.sum())).astype(np.float32)
+    window = 138.0
+
+    got = own_window_cut_fast(blocks, lo.astype(np.float64), lt.astype(np.float64), on, nt, window)
+    assert got is not None
+
+    cuts_t = np.concatenate([[0], np.cumsum(nt)])
+    cuts_o = np.concatenate([[0], np.cumsum(on)])
+    ws = [_window(r, lo[c:d], lt[a:b], np.zeros(b - a, np.int64), 1, window)
+          for r, a, b, c, d in zip(blocks, cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
+    ref = (np.concatenate([w_[0] + np.int32(a) for w_, a in zip(ws, cuts_t)]),
+           np.concatenate([w_[1] for w_ in ws]),
+           np.concatenate([w_[2] for w_ in ws]),
+           np.concatenate([w_[3] for w_ in ws]))
+
+    assert np.array_equal(got[0], ref[0])
+    assert np.array_equal(got[1], ref[1])
+    assert np.array_equal(got[2], ref[2])
+    assert np.array_equal(got[3], ref[3])
+
+
+def test_splat_add_cubes_fast_matches_volume():
+    from tt_cryo.refine import fast_ops, splat
+
+    rng = np.random.default_rng(42)
+    r, pf, C = 12, 2, splat.CUBE
+    org = splat.cubes(r, pf, C)
+    S = C + 1
+    sums = rng.standard_normal((len(org), S**3 * 3)).astype(np.float64)
+    shape = (2 * pf * r + 3, 2 * pf * r + 3, pf * r + 2)
+    init = (-(pf * r + 1), -(pf * r + 1))
+
+    ref = splat.volume(sums, org, shape, init, C)
+    out = np.zeros((*shape, 3), dtype=np.float64)
+    fast_ops.splat_add_cubes_fast(out, sums, org, shape, init, S)
+    np.testing.assert_allclose(out, ref, rtol=0.0, atol=1e-14)
+
+
+def test_gather_img3_fast_matches_numpy():
+    from tt_cryo.refine import fast_ops
+
+    rng = np.random.default_rng(7)
+    N, src_P, dst_P = 12, 1024, 387
+    xr = rng.standard_normal((N, src_P)).astype(np.float32)
+    xi = rng.standard_normal((N, src_P)).astype(np.float32)
+    w = rng.random((N, src_P)).astype(np.float32)
+    keep = np.sort(rng.choice(src_P, dst_P, replace=False)).astype(np.int32)
+    out_xr = np.empty(N * dst_P, dtype=np.float32)
+    out_xi = np.empty(N * dst_P, dtype=np.float32)
+    out_w = np.empty(N * dst_P, dtype=np.float32)
+    assert fast_ops.gather_img3_fast(xr, xi, w, keep, out_xr, out_xi, out_w, 0.5)
+    np.testing.assert_array_equal(out_xr.reshape(N, dst_P), xr[:, keep])
+    np.testing.assert_array_equal(out_xi.reshape(N, dst_P), xi[:, keep])
+    np.testing.assert_allclose(out_w.reshape(N, dst_P), w[:, keep] * np.float32(0.5), rtol=0.0, atol=0.0)
+
+
+def test_unpack_fused_d2_fast_bit_exact():
+    from tt_cryo.refine.fast_ops import unpack_fused_d2_fast
+    rng = np.random.default_rng(123)
+    on = np.array([17, 0, 35, 9, 41], dtype=np.int64)
+    nt = np.array([25, 10, 8, 25, 19], dtype=np.int64)
+    d2_off = np.concatenate([[0], np.cumsum(on * nt)])[:-1]
+    total = int((on * nt).sum())
+
+    for s0, max_k, pad_cols in [(0, 16, 32), (16, 16, 20), (0, 25, 25)]:
+        n_oi = int(on.sum())
+        arr = rng.normal(size=(n_oi, pad_cols)).astype(np.float32)
+        out_c = np.full(total, -7.0, dtype=np.float32)
+        out_ref = out_c.copy()
+
+        assert unpack_fused_d2_fast(arr, on, nt, d2_off, s0, max_k, out_c)
+        off_p = 0
+        for on_i, nt_i, doff in zip(on, nt, d2_off):
+            k = min(int(nt_i) - s0, max_k)
+            if k > 0 and on_i > 0:
+                out_ref[doff:doff + nt_i * on_i].reshape(nt_i, on_i)[s0:s0 + k] = arr[off_p:off_p + on_i, :k].T
+            off_p += int(on_i)
+        assert np.array_equal(out_c.view(np.uint32), out_ref.view(np.uint32))
+
+
+def test_splat_add_cubes_fast_omp_and_f32():
+    from tt_cryo.refine import splat
+    from tt_cryo.refine.fast_ops import splat_add_cubes_fast
+    rng = np.random.default_rng(77)
+    r, pf, C = 48, 2, 12
+    S = C + 1
+    org = splat.cubes(r, pf, C)
+    assert len(org) >= 256  # exercises 2-pass z-band OpenMP path
+    shape = (2 * pf * r + 1, 2 * pf * r + 1, pf * r + 1)
+    init = (-pf * r, -pf * r)
+    sums_f64 = rng.normal(size=(len(org), S**3 * 3)).astype(np.float64)
+    sums_f32 = sums_f64.astype(np.float32)
+
+    ref_f64 = splat.volume(sums_f64, org, shape, init, C=C)
+    out_f64 = np.zeros((*shape, 3), dtype=np.float64)
+    splat_add_cubes_fast(out_f64, sums_f64, org, shape, init, S)
+    assert np.allclose(out_f64, ref_f64, rtol=0.0, atol=1e-13)
+
+    out_f32_from_f64 = np.zeros((*shape, 3), dtype=np.float32)
+    out_f32_from_f32 = np.zeros((*shape, 3), dtype=np.float32)
+    splat_add_cubes_fast(out_f32_from_f64, sums_f64, org, shape, init, S)
+    splat_add_cubes_fast(out_f32_from_f32, sums_f32, org, shape, init, S)
+    assert np.array_equal(out_f32_from_f32.view(np.uint32), out_f32_from_f64.view(np.uint32))
+    assert np.allclose(out_f32_from_f32, ref_f64.astype(np.float32), rtol=1e-5, atol=1e-5)
+
+
+def test_splat_planes_fast_bit_exact():
+    from tt_cryo.refine import splat
+    from tt_cryo.refine.fast_ops import splat_planes_fast
+    rng = np.random.default_rng(91)
+    O = 128
+    eul = rng.standard_normal((O, 9)).astype(np.float32)
+    wimg = np.arange(O, dtype=np.int32)
+    cnt = rng.integers(0, 22, size=O, dtype=np.int32)
+    cnt[0] = 0
+    cnt[1] = 1
+    cnt[2] = splat.TM
+    cnt[3] = splat.TM + 1
+    K = int(cnt.sum())
+    timg = rng.integers(0, 64, size=K, dtype=np.int32)
+    tw = rng.uniform(0.0, 1.0, size=K).astype(np.float32)
+    tw[0] = 0.0
+    R = 193
+    h_ref, m_ref = splat.planes(eul, 2, wimg.astype(np.int64) * R, cnt, timg.astype(np.int64) * R, tw)
+    P_ref = len(m_ref)
+    hdr = np.full((2 * (P_ref + 4), splat.HW), 0xdeadbeef, np.uint32)
+    nrm = np.full((1, (P_ref + 4) * 3), 0xdeadbeef, np.uint32)
+    P_got = splat_planes_fast(eul, 2, wimg, cnt, R, timg, tw, hdr, nrm)
+    assert P_got == P_ref
+    assert np.array_equal(hdr[:2 * P_got], h_ref)
+    assert np.array_equal(nrm[0, :3 * P_got].reshape(-1, 3), m_ref)
+
+    tw_bad = tw.copy()
+    tw_bad[0] = 1.01
+    with pytest.raises(AssertionError):
+        splat_planes_fast(eul, 2, wimg, cnt, R, timg, tw_bad, hdr, nrm)
+
+
+def test_unpack_shells_f32_f32_bit_exact():
+    rng = np.random.default_rng(55)
+    on = np.array([12, 7, 19, 5, 11], dtype=np.int64)
+    nt = np.array([8, 4, 15, 3, 10], dtype=np.int64)
+    ni = nt + 1
+    n_img = 16
+    S = 65
+    sp = -(-(S + 3) // 4) * 4
+    tot_o = int(on.sum())
+    u32 = np.zeros((tot_o, n_img, sp), dtype=np.uint32)
+    u32[:, :, :S] = rng.standard_normal((tot_o, n_img, S)).astype(np.float32).view(np.uint32)
+    u32[:, :, -3] = rng.integers(0, 1 << 31, size=(tot_o, n_img), dtype=np.uint32)
+    u32[:, :, -2] = rng.integers(0, 64, size=(tot_o, n_img), dtype=np.uint32)
+
+    d2_off = np.concatenate([[0], np.cumsum(on * nt)])[:-1]
+    row_off = np.concatenate([[0], np.cumsum(on * ni * S)])[:-1]
+    rows_f64 = np.empty(int((on * ni * S).sum()), dtype=np.float64)
+    rows_f32 = np.empty(int((on * ni * S).sum()), dtype=np.float32)
+    d2_f64 = np.empty(int((on * nt).sum()), dtype=np.float32)
+    d2_f32 = np.empty(int((on * nt).sum()), dtype=np.float32)
+
+    assert unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=rows_f64, nt=nt, d2_out=d2_f64,
+                              s0=0, d2_off=d2_off, row_off=row_off, f32=True) is True
+    assert unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=rows_f32, nt=nt, d2_out=d2_f32,
+                              s0=0, d2_off=d2_off, row_off=row_off, f32=True) is True
+    assert np.array_equal(d2_f32.view(np.uint32), d2_f64.view(np.uint32))
+    assert np.array_equal(rows_f32.astype(np.float64).view(np.uint64), rows_f64.view(np.uint64))
+
+
+def test_shift_operands_reim_fast_parity():
+    from tt_cryo.refine.fast_ops import shift_operands_reim_fast
+
+    rng = np.random.default_rng(42)
+    N, P, NC, W, nb = 9, 1307, 2, 1024, 16
+    xr = rng.standard_normal((N, P)).astype(np.float32)
+    xi = rng.standard_normal((N, P)).astype(np.float32)
+    w = rng.uniform(0.05, 3.0, (N, P)).astype(np.float32)
+    sel = np.array([0, 2, 2, 5, 8, 1], dtype=np.int64)
+    s2_half = rng.uniform(0.2, 2.5, (NC * W,)).astype(np.float32)
+    s2_full = rng.uniform(0.2, 2.5, (2 * NC * W,)).astype(np.float32)
+
+    for need_m in (False, True):
+        for half_a2 in (True, False):
+            for use_s2 in (False, True):
+                s2 = (s2_half if half_a2 else s2_full) if use_s2 else None
+                U, M, A2, nx = shift_operands_reim_fast(
+                    xr, xi, w, sel, NC, W, nb, need_m=need_m, s2=s2, half_a2=half_a2
+                )
+                assert U.shape == (nb, 2 * NC * W)
+                assert A2.shape == (nb, NC * W if half_a2 else 2 * NC * W)
+                assert (M is None) == (not need_m)
+                assert np.all(U[len(sel):] == 0.0)
+                assert np.all(A2[len(sel):] == 0.0)
+
+                xr_s = xr[sel].astype(np.float64)
+                xi_s = xi[sel].astype(np.float64)
+                w_s = w[sel].astype(np.float64)
+                nx_ref = (w_s * (xr_s * xr_s + xi_s * xi_s)).sum(axis=1)
+                np.testing.assert_allclose(nx, nx_ref, rtol=1e-13, atol=1e-13)
+
+                wr_ref = (w_s * xr_s).astype(np.float32)
+                wi_ref = (w_s * xi_s).astype(np.float32)
+                for c in range(NC):
+                    p0 = c * W
+                    cnt = max(0, min(W, P - p0))
+                    cre, cim = c * 2 * W, c * 2 * W + W
+                    np.testing.assert_array_equal(U[:len(sel), cre:cre + cnt], wr_ref[:, p0:p0 + cnt])
+                    np.testing.assert_array_equal(U[:len(sel), cim:cim + cnt], wi_ref[:, p0:p0 + cnt])
+                    if cnt < W:
+                        assert np.all(U[:len(sel), cre + cnt:cre + W] == 0.0)
+                        assert np.all(U[:len(sel), cim + cnt:cim + W] == 0.0)
+                    if half_a2:
+                        ch = c * W
+                        a2_ref = w[sel, p0:p0 + cnt] * (s2[ch:ch + cnt] if use_s2 else np.float32(1.0))
+                        np.testing.assert_array_equal(A2[:len(sel), ch:ch + cnt], a2_ref)
+                    else:
+                        a2r_ref = w[sel, p0:p0 + cnt] * (s2[cre:cre + cnt] if use_s2 else np.float32(1.0))
+                        a2i_ref = w[sel, p0:p0 + cnt] * (s2[cim:cim + cnt] if use_s2 else np.float32(1.0))
+                        np.testing.assert_array_equal(A2[:len(sel), cre:cre + cnt], a2r_ref)
+                        np.testing.assert_array_equal(A2[:len(sel), cim:cim + cnt], a2i_ref)
+                    if need_m:
+                        mv_ref = np.hypot(wr_ref[:, p0:p0 + cnt], wi_ref[:, p0:p0 + cnt])
+                        np.testing.assert_allclose(M[:, cre:cre + cnt], mv_ref, rtol=1e-6, atol=0.0)
+                        np.testing.assert_allclose(M[:, cim:cim + cnt], mv_ref, rtol=1e-6, atol=0.0)
+
+
+def test_shift_operands_kchip_fast_parity():
+    from tt_cryo.refine.fast_ops import shift_operands_kchip_fast
+
+    rng = np.random.default_rng(20261212)
+    N, P, W = 7, 173, 64
+    NC = (P + W - 1) // W
+    nb = 10
+    K = 2 * NC * W
+    xr = rng.normal(size=(N, P)).astype(np.float32)
+    xi = rng.normal(size=(N, P)).astype(np.float32)
+    w = rng.uniform(0.1, 3.0, size=(N, P)).astype(np.float32)
+    sel = np.array([5, 0, 3, 6, 1], dtype=np.int64)
+    s_full = rng.uniform(0.5, 1.5, size=K).astype(np.float32)
+    s2_full = rng.uniform(0.5, 1.5, size=K).astype(np.float32)
+
+    xr_s = xr[sel].astype(np.float64)
+    xi_s = xi[sel].astype(np.float64)
+    w_s = w[sel].astype(np.float64)
+    nx_ref = (w_s * (xr_s * xr_s + xi_s * xi_s)).sum(axis=1)
+    wr_ref = (w_s * xr_s).astype(np.float32)
+    wi_ref = (w_s * xi_s).astype(np.float32)
+
+    for use_s in (True, False):
+        for use_s2 in (True, False):
+            for need_m in (False, True):
+                U, V, M, A2, nx = shift_operands_kchip_fast(
+                    xr, xi, w, sel, NC, W, nb, need_m=need_m,
+                    s=s_full if use_s else None, s2=s2_full if use_s2 else None,
+                )
+                assert U.shape == (nb, K) and V.shape == (nb, K) and A2.shape == (nb, K)
+                assert (M is None) == (not need_m)
+                assert np.all(U[len(sel):] == 0.0)
+                assert np.all(V[len(sel):] == 0.0)
+                assert np.all(A2[len(sel):] == 0.0)
+                np.testing.assert_allclose(nx, nx_ref, rtol=1e-13, atol=1e-13)
+                for c in range(NC):
+                    p0 = c * W
+                    cnt = max(0, min(W, P - p0))
+                    cre, cim = c * 2 * W, c * 2 * W + W
+                    sr = s_full[cre:cre + cnt] if use_s else np.float32(1.0)
+                    si = s_full[cim:cim + cnt] if use_s else np.float32(1.0)
+                    s2r = s2_full[cre:cre + cnt] if use_s2 else np.float32(1.0)
+                    s2i = s2_full[cim:cim + cnt] if use_s2 else np.float32(1.0)
+                    np.testing.assert_allclose(U[:len(sel), cre:cre + cnt], wr_ref[:, p0:p0 + cnt] * sr, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(U[:len(sel), cim:cim + cnt], wi_ref[:, p0:p0 + cnt] * si, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(V[:len(sel), cre:cre + cnt], (-wi_ref[:, p0:p0 + cnt]) * sr, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(V[:len(sel), cim:cim + cnt], wr_ref[:, p0:p0 + cnt] * si, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(A2[:len(sel), cre:cre + cnt], w[sel, p0:p0 + cnt] * s2r, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(A2[:len(sel), cim:cim + cnt], w[sel, p0:p0 + cnt] * s2i, rtol=1e-6, atol=0.0)
+                    if cnt < W:
+                        assert np.all(U[:len(sel), cre + cnt:cre + W] == 0.0)
+                        assert np.all(V[:len(sel), cre + cnt:cre + W] == 0.0)
+                        assert np.all(A2[:len(sel), cre + cnt:cre + W] == 0.0)
+                    if need_m:
+                        mv_ref = np.hypot(wr_ref[:, p0:p0 + cnt], wi_ref[:, p0:p0 + cnt])
+                        np.testing.assert_allclose(M[:, cre:cre + cnt], mv_ref, rtol=1e-6, atol=0.0)
+                        np.testing.assert_allclose(M[:, cim:cim + cnt], mv_ref, rtol=1e-6, atol=0.0)
+
+

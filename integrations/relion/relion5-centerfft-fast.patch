@@ -1,0 +1,73 @@
+RELION 5 (relion5-centerfft-fast): replace 3-pass scalar/strided 3D and 2-pass 2D CenterFFT (#ifndef FAST_CENTERFFT) for even dimensions with a single-pass contiguous half-row swap (OpenMP-parallel for large 3D volumes).
+
+--- a/src/fftw.h
++++ b/src/fftw.h
+@@ -534,6 +534,29 @@
+ 	else if ( v.getDim() == 2 )
+ 	{
+ 		// 2D
++		const long int xdim = XSIZE(v);
++		const long int ydim = YSIZE(v);
++		if ((xdim & 1) == 0 && (ydim & 1) == 0 && xdim > 0 && ydim > 0)
++		{
++			const long int hx = xdim >> 1;
++			const long int hy = ydim >> 1;
++			T *data = MULTIDIM_ARRAY(v);
++			for (long int y = 0; y < hy; y++)
++			{
++				T *r0 = data + y * xdim;
++				T *r1 = data + (y + hy) * xdim;
++				for (long int x = 0; x < hx; x++)
++				{
++					T t0 = r0[x];
++					r0[x] = r1[x + hx];
++					r1[x + hx] = t0;
++					T t1 = r0[x + hx];
++					r0[x + hx] = r1[x];
++					r1[x] = t1;
++				}
++			}
++			return;
++		}
+ 		MultidimArray< T > aux;
+ 		int l, shift;
+ 
+@@ -596,5 +619,38 @@
+ 	else if ( v.getDim() == 3 )
+ 	{
+ 		// 3D
++		const long int xdim = XSIZE(v);
++		const long int ydim = YSIZE(v);
++		const long int zdim = ZSIZE(v);
++		if ((xdim & 1) == 0 && (ydim & 1) == 0 && (zdim & 1) == 0 && xdim > 0 && ydim > 0 && zdim > 0)
++		{
++			const long int hx = xdim >> 1;
++			const long int hy = ydim >> 1;
++			const long int hz = zdim >> 1;
++			const size_t xydim = (size_t)ydim * (size_t)xdim;
++			T *data = MULTIDIM_ARRAY(v);
++			#pragma omp parallel for schedule(static) if((size_t)zdim * xydim >= ((size_t)1 << 18))
++			for (long int z = 0; z < hz; z++)
++			{
++				T *sz0 = data + (size_t)z * xydim;
++				T *sz1 = data + (size_t)(z + hz) * xydim;
++				for (long int y = 0; y < ydim; y++)
++				{
++					const long int yp = (y < hy) ? (y + hy) : (y - hy);
++					T *r0 = sz0 + (size_t)y * (size_t)xdim;
++					T *r1 = sz1 + (size_t)yp * (size_t)xdim;
++					for (long int x = 0; x < hx; x++)
++					{
++						T t0 = r0[x];
++						r0[x] = r1[x + hx];
++						r1[x + hx] = t0;
++						T t1 = r0[x + hx];
++						r0[x + hx] = r1[x];
++						r1[x] = t1;
++					}
++				}
++			}
++			return;
++		}
+ 		MultidimArray< T > aux;
+ 		int l, shift;

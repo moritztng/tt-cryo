@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 
+import numpy as np
 import ttnn
 from tt_cryo.primitives import core_split
 from ..primitives.kdir import kernel_dir
@@ -107,6 +108,7 @@ PROJ_OB_PIPE = int(os.environ.get("TT_RELION_PROJ_OB_PIPE", "1"))
 PROJ_OB_SHELLS = int(os.environ.get("TT_RELION_PROJ_OB_SHELLS", "1"))
 PROJ_OB_G2 = int(os.environ.get("TT_RELION_PROJ_OB_G2", "4"))
 PROJ_OB_G3 = int(os.environ.get("TT_RELION_PROJ_OB_G3", "2"))
+PROJ_OB_G3_BLK16 = int(os.environ.get("TT_RELION_PROJ_OB_G3_BLK16", os.environ.get("TT_RELION_PROJ_OB_G3", "6")))
 PROJ_OB_T11 = int(os.environ.get("TT_RELION_PROJ_OB_T11", "4"))
 PROJ_OB_MIN_W1 = int(os.environ.get("TT_RELION_PROJ_OB_MIN_W1", "2"))
 T_MAX = 16      # translations per particle in one group of image pages
@@ -148,51 +150,176 @@ def _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=8, c_proj=128)
     if O < ncores or ncores <= 0:
         return None
     n_p = len(p_ends)
+    p_w = [c_proj + int(part_ni[i]) for i in range(n_p)]
     w_tot = 0
     prev = 0
     for i in range(n_p):
         c = p_ends[i] - prev
-        w_tot += c * (c_proj + int(part_ni[i]))
+        w_tot += c * p_w[i]
         prev = p_ends[i]
     core_runs = []
     pos = 0
     p_idx = 0
     w_done = 0
+    gy = g.y
     for ci in range(ncores):
-        cx = ci // g.y
-        cy = ci % g.y
+        cx = ci // gy
+        cy = ci % gy
         rem_cores = ncores - ci
         if rem_cores == 1:
             end = O
-        else:
-            target_w = (w_tot - w_done) / rem_cores
-            cur_w = 0
-            end = pos
-            while end < O and (O - end) > (rem_cores - 1):
-                while p_idx < n_p and p_ends[p_idx] <= end:
+            runs = []
+            nis = []
+            cur = pos
+            while cur < end and p_idx < n_p:
+                pe = p_ends[p_idx]
+                if pe <= cur:
                     p_idx += 1
-                ow = c_proj + int(part_ni[p_idx])
-                if cur_w > 0 and cur_w + ow * 0.5 > target_w:
-                    break
-                cur_w += ow
-                end += 1
-            if end == pos:
-                while p_idx < n_p and p_ends[p_idx] <= pos:
+                    continue
+                take = (end if end < pe else pe) - cur
+                runs.append(take)
+                nis.append(int(part_ni[p_idx]))
+                cur += take
+                if cur == pe:
                     p_idx += 1
-                cur_w = c_proj + int(part_ni[p_idx])
-                end = pos + 1
-            w_done += cur_w
-        per = end - pos
-        runs, nis = _core_runs(pos, per, p_ends, part_ni=part_ni, default_ni=full_ni)
+            if len(runs) > max_runs:
+                return None
+            core_runs.append((cx, cy, pos, end - pos, runs, nis))
+            pos = end
+            break
+        target_w = (w_tot - w_done) / rem_cores
+        max_end = O - (rem_cores - 1)
+        cur_w = 0
+        end = pos
+        runs = []
+        nis = []
+        while end < max_end:
+            while p_idx < n_p and p_ends[p_idx] <= end:
+                p_idx += 1
+            ow = p_w[p_idx]
+            if cur_w > 0 and cur_w + ow * 0.5 > target_w:
+                break
+            pe = p_ends[p_idx]
+            avail = (max_end if max_end < pe else pe) - end
+            rem_w = target_w - cur_w
+            if cur_w == 0 and rem_w < 0.5 * ow:
+                k = 1
+            else:
+                k = int((rem_w / ow) + 0.5)
+                if k < 1:
+                    k = 1
+                while k < avail and cur_w + k * ow + ow * 0.5 <= target_w:
+                    k += 1
+                while k > 1 and cur_w + (k - 1) * ow + ow * 0.5 > target_w:
+                    k -= 1
+            if k > avail:
+                k = avail
+            runs.append(k)
+            nis.append(int(part_ni[p_idx]))
+            cur_w += k * ow
+            end += k
+            if len(runs) > max_runs:
+                return None
+            if end < max_end and end < pe:
+                break
+        if end == pos:
+            while p_idx < n_p and p_ends[p_idx] <= pos:
+                p_idx += 1
+            cur_w = p_w[p_idx]
+            end = pos + 1
+            runs.append(1)
+            nis.append(int(part_ni[p_idx]))
+        w_done += cur_w
         if len(runs) > max_runs:
             return None
-        core_runs.append((cx, cy, pos, per, runs, nis))
+        core_runs.append((cx, cy, pos, end - pos, runs, nis))
         pos = end
     return core_runs
 
 
+
+_FULL_GRID_CACHE: dict[tuple[int, int], tuple] = {}
+_CORE_SPLIT_ARR_CACHE: dict[tuple[int, int, int], tuple] = {}
+
+
+def _get_full_grid(g):
+    key = (int(g.x), int(g.y))
+    v = _FULL_GRID_CACHE.get(key)
+    if v is None:
+        gx, gy = key
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+        coords = [(ci // gy, ci % gy) for ci in range(gx * gy)]
+        v = (grid, coords)
+        _FULL_GRID_CACHE[key] = v
+    return v
+
+
+def _get_core_split_arrays(g, O, cg1, w1, cg2, w2):
+    cs_key = (int(g.x), int(g.y), O)
+    v = _CORE_SPLIT_ARR_CACHE.get(cs_key)
+    if v is None:
+        cs_list = _CORE_SPLIT_CACHE.get(cs_key)
+        if cs_list is None:
+            cs_list = []
+            first = 0
+            for group, per in ((cg1, w1), (cg2, w2)):
+                for cr in group.ranges():
+                    for cx in range(cr.start.x, cr.end.x + 1):
+                        for cy in range(cr.start.y, cr.end.y + 1):
+                            cs_list.append((cx, cy, first, per))
+                            first += per
+            assert first == O
+            if len(_CORE_SPLIT_CACHE) >= 256:
+                _CORE_SPLIT_CACHE.clear()
+            _CORE_SPLIT_CACHE[cs_key] = cs_list
+        coords = [(cx, cy) for cx, cy, _, _ in cs_list]
+        fp = np.asarray([(first, per) for _, _, first, per in cs_list], dtype=np.int32)
+        if len(_CORE_SPLIT_ARR_CACHE) >= 256:
+            _CORE_SPLIT_ARR_CACHE.clear()
+        v = (cs_list, coords, fp)
+        _CORE_SPLIT_ARR_CACHE[cs_key] = v
+    return v
+
+
+def _compute_core_runs_fast(g, O, cg1, w1, cg2, w2, part_counts, part_ni, full_ni, max_runs, T, S, NG, GS, TL, grid, OB):
+    """Fast C path for core_runs -> (rt_rows_list, coords, grid, full_grid, OB) or None to fall back."""
+    from .fast_ops import core_split_weighted_rt_fast, core_split_unweighted_rt_fast
+    p_ends = np.cumsum(np.asarray(part_counts, dtype=np.int32), dtype=np.int32)
+    assert len(p_ends) > 0 and int(p_ends[-1]) == O
+    pni = None if part_ni is None else np.ascontiguousarray(part_ni, dtype=np.int32)
+    full_grid = O >= int(g.x) * int(g.y)
+    if pni is not None and pni.size > 0 and int(pni.min()) < int(pni.max()):
+        rt_arr = core_split_weighted_rt_fast(int(g.x), int(g.y), O, p_ends, pni, full_ni, max_runs, 128, T, S, NG, GS, TL)
+        if rt_arr is not None:
+            fgrid, coords = _get_full_grid(g)
+            return rt_arr.tolist(), coords, fgrid, True, OB
+    _, coords, fp = _get_core_split_arrays(g, O, cg1, w1, cg2, w2)
+    rt_arr = core_split_unweighted_rt_fast(fp, p_ends, pni, full_ni, max_runs, T, S, NG, GS, TL)
+    if rt_arr is not None:
+        return rt_arr.tolist(), coords, grid, full_grid, OB
+    return None, None, grid, full_grid, 1
+
+_PROJ_ROT_PLAN_CACHE: dict[tuple, tuple] = {}
+_PROJ_ROT_BLK16_PLAN_CACHE: dict[tuple, tuple] = {}
+_CORE_SPLIT_CACHE: dict[tuple, list[tuple[int, int, int, int]]] = {}
+_SPLIT_WORK_CACHE: dict[tuple, tuple] = {}
+
+
+def _split_work_cached(g, O):
+    key = (int(g.x), int(g.y), int(O))
+    hit = _SPLIT_WORK_CACHE.get(key)
+    if hit is not None:
+        return hit
+    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, O, 0)
+    hit = (grid, cg1, cg2, w1, w2)
+    if len(_SPLIT_WORK_CACHE) >= 256:
+        _SPLIT_WORK_CACHE.clear()
+    _SPLIT_WORK_CACHE[key] = hit
+    return hit
+
+
 def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=False, shells=None,
-             part_counts=None, part_ni=None, shell_f32=False, fused_fold=False):
+             part_counts=None, part_ni=None, shell_f32=False, fused_fold=False, shell_bf16=False):
     """Full on-chip projection: rot fp32 RM [O, 8] = PF * (e0, e1, e3, e4, e6, e7, 0, 0) per orientation; pix fp32 RM
     [2 NC, 1024] = pixel x, y per 1024-pixel chunk (pad pixels far outside the radius); table as proj_lerp, laid out on the
     padded half volume geom = dict(X, Y, Z, initY, initZ, maxR2). Out fp32 RM [2 O NC, 1024]: (o, chunk) -> re, im rows.
@@ -235,20 +362,20 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     assert T <= T_MAX, "the image and accumulator tiles of more translations do not fit beside the projection's CBs"
     assert T or not (fold or shells)
     lane_map, SP = shells or (None, 0)
-    fold = (3 if shell_f32 else 2) if shells else (4 if (fused_fold and T) else int(bool(fold)))
+    fold = (5 if shell_bf16 else 3 if shell_f32 else 2) if shells else (4 if (fused_fold and T) else int(bool(fold)))
     out_shape = ([O, 16 * NG] if fold == 4 else
-                 [O * NG * T, SP] if fold == 3 else
+                 [O * NG * T, SP] if fold in (3, 5) else
                  [O * NG * T, 2 * SP] if fold == 2 else
                  [O, 64 * NG] if fold == 1 else
                  [O * NG * T if T else 2 * O * NC, 1024])
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape),
-                                         ttnn.uint32 if fold in (1, 2, 3) else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
+                                         ttnn.uint32 if fold in (1, 2, 3, 5) else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
     lane_map = out if lane_map is None else lane_map    # the writer takes two tensors; without shells the second is never read
     imgs = imgs or [rot]                        # the kernels take four tensors; without T the fourth is never read
     img = imgs[0]
     g = dev.compute_with_storage_grid_size()
-    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, O, 0)
+    grid, cg1, cg2, w1, w2 = _split_work_cached(g, O)
 
     def cb(i, dt, page, depth):
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
@@ -265,7 +392,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
             ob_cap = PROJ_OB_G3
         OB = min(PROJ_OB, ob_cap)
         # Keep total CB L1 under 1,420 KB (BH usable ~1,464 KB) for any T/NG/SP.
-        fold_b = (9 * _PAGE + 64 * NG) if fold == 4 else (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
+        fold_b = (9 * _PAGE + 64 * NG) if fold == 4 else (4 * SP * (T + 4) + _PAGE) if fold == 5 else (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
         out_tiles = 8 if fold == 4 else 2 * T
         fixed_b = (80 + out_tiles + NG * NA + T) * _PAGE + fold_b + 1088
         while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
@@ -283,120 +410,110 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     core_runs = []
     full_ni = NG * T
     want_runs = (OB > 1) or (T > 0 and part_counts is not None and part_ni is not None)
+    full_grid = O >= int(g.x) * int(g.y)
+    fast_rt = None
+    fast_coords = None
     if want_runs:
-        p_ends = []
-        acc_n = 0
-        for c in part_counts:
-            acc_n += int(c)
-            p_ends.append(acc_n)
-        assert acc_n == O
-        if part_ni is not None and len(part_ni) > 0 and min(part_ni) < max(part_ni):
-            w_runs = _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=MAX_RUNS)
-            if w_runs is not None:
-                core_runs = w_runs
-                grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
-        if not core_runs:
+        fast_rt, fast_coords, grid, full_grid, OB = _compute_core_runs_fast(
+            g, O, cg1, w1, cg2, w2, part_counts, part_ni, full_ni, MAX_RUNS, T, S, NG, GS, TL, grid, OB
+        )
+
+    ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
+    grid_sig = 0 if full_grid else O
+    tsig = lambda t: (t.layout, int(t.shape[-1]), t.dtype) if hasattr(t, "layout") else (None, 0, None)  # noqa: E731
+    plan_key = (
+        int(g.x), int(g.y), grid_sig, T, NG, fold, OB, ca_pre, NA, SP, id(dev), PROJ_OB_PIPE, AHEAD,
+        tsig(table), tsig(pix), tsig(rot), tsig(img), tsig(out), tsig(lane_map),
+    )
+    plan = _PROJ_ROT_PLAN_CACHE.get(plan_key)
+    if plan is None:
+        f32 = ttnn.float32
+        if OB > 1:
+            cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1),
+                   cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
+                   cb(CB_XY, f32, _PAGE, 4), cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1),
+                   cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_FLAG, ttnn.uint32, 1024, 1),
+                   cb(CB_A, f32, _PAGE, cb_a_depth), cb(CB_GB, f32, _PAGE, 2),
+                   cb(CB_ACC, f32, _PAGE, (OB * NG + 1) * T), cb(CB_B, f32, _PAGE, 2)]
+            cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
+            cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
+            cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 2), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 3 else []
+            cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 4), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 5 else []
+            cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
+        else:
+            cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1), cb(CB_X, f32, _PAGE, 8),
+                   cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4), cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4),
+                   cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 3),
+                   cb(CB_FLAG, ttnn.uint32, 1024, 1)]
+            if T:
+                cbs += [cb(CB_A, f32, _PAGE, max(2, NG) * NA if fold == 4 else 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T),
+                        cb(CB_B, f32, _PAGE, 4)]    # CB_ACC: every group's sums of the last chunk and the one being added to
+                cbs[5] = cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T)
+                cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
+                cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
+                cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 2), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 3 else []
+                cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 4), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 5 else []
+                cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+        src = lambda n: str(ROT_DIR / n)  # noqa: E731
+        rct = acc(table) + acc(pix) + acc(rot) + acc(img) + [int(T > 0), OB, ca_pre]
+        wct = acc(out) + acc(lane_map) + acc(table) + acc(img) + [int(T > 0), fold, OB, ca_pre]
+        cct = [(1 if PROJ_OB_PIPE else 0) if OB > 1 else AHEAD, int(T > 0), OB]
+        if fold == 4:
+            from .proj_rot_fused import get_fused_fold_paths
+            c_src, w_src = get_fused_fold_paths(ROT_DIR)
+        else:
+            c_src, w_src = src("compute.cpp"), src("writer.cpp")
+        r_src = src("reader.cpp")
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for i in (CB_V, CB_F, CB_X, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_A, CB_GB, CB_ACC, CB_B, 20):
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
+                ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0)]
+        plan = (grid, cbs, rct, wct, cct, r_src, w_src, c_src, cfg, sems)
+        _PROJ_ROT_PLAN_CACHE[plan_key] = plan
+    grid, cbs, rct, wct, cct, r_src, w_src, c_src, cfg, sems = plan
+    rt = ttnn.RuntimeArgs()
+    if fast_rt is not None:
+        for (cx, cy), row in zip(fast_coords, fast_rt):
+            rt[cx][cy] = row
+    else:
+        cs_key = (int(g.x), int(g.y), O)
+        cs_list = _CORE_SPLIT_CACHE.get(cs_key)
+        if cs_list is None:
+            cs_list = []
             first = 0
-            ok_runs = True
             for group, per in ((cg1, w1), (cg2, w2)):
                 for cr in group.ranges():
                     for cx in range(cr.start.x, cr.end.x + 1):
                         for cy in range(cr.start.y, cr.end.y + 1):
-                            runs, nis = _core_runs(first, per, p_ends, part_ni=part_ni, default_ni=full_ni)
-                            if len(runs) > MAX_RUNS:
-                                ok_runs = False
-                                OB = 1
-                                break
-                            core_runs.append((cx, cy, first, per, runs, nis))
+                            cs_list.append((cx, cy, first, per))
                             first += per
-                        if not ok_runs:
-                            break
-                    if not ok_runs:
-                        break
-                if not ok_runs:
-                    break
-            if not ok_runs:
-                core_runs = []
-
-    f32 = ttnn.float32
-    if OB > 1:
-        cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1),
-               cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
-               cb(CB_XY, f32, _PAGE, 4), cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1),
-               cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_FLAG, ttnn.uint32, 1024, 1),
-               cb(CB_A, f32, _PAGE, cb_a_depth), cb(CB_GB, f32, _PAGE, 2),
-               cb(CB_ACC, f32, _PAGE, (OB * NG + 1) * T), cb(CB_B, f32, _PAGE, 2)]
-        cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
-        cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
-        cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 2), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 3 else []
-        cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
-    else:
-        cbs = [cb(CB_V, f32, _PAGE, 32), cb(CB_F, f32, _PAGE, 6), cb(CB_STAGE, f32, 64 * 1024, 1), cb(CB_X, f32, _PAGE, 8),
-               cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4), cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4),
-               cb(CB_I, f32, _PAGE, 10), cb(CB_ROT, f32, 64, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 3),
-               cb(CB_FLAG, ttnn.uint32, 1024, 1)]
-        if T:
-            cbs += [cb(CB_A, f32, _PAGE, max(2, NG) * NA if fold == 4 else 2 * NA), cb(CB_GB, f32, _PAGE, 2), cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T),
-                    cb(CB_B, f32, _PAGE, 4)]    # CB_ACC: every group's sums of the last chunk and the one being added to
-            cbs[5] = cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T)
-            cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
-            cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
-            cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 2), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 3 else []
-            cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
-    rt = ttnn.RuntimeArgs()
-    if core_runs:
-        for cx, cy, first, per, runs, nis in core_runs:
-            rt[cx][cy] = ([first, per, T, S, NG, GS, TL, len(runs)]
-                          + runs + [0] * (MAX_RUNS - len(runs))
-                          + nis + [full_ni] * (MAX_RUNS - len(nis)))
-    else:
-        first = 0
-        for group, per in ((cg1, w1), (cg2, w2)):
-            for cr in group.ranges():
-                for cx in range(cr.start.x, cr.end.x + 1):
-                    for cy in range(cr.start.y, cr.end.y + 1):
-                        rt[cx][cy] = ([first, per, T, S, NG, GS, TL, 1, per]
-                                      + [0] * (MAX_RUNS - 1)
-                                      + [full_ni] * MAX_RUNS)
-                        first += per
-        assert first == O
-    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    src = lambda n: str(ROT_DIR / n)  # noqa: E731
-    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+            assert first == O
+            if len(_CORE_SPLIT_CACHE) >= 256:
+                _CORE_SPLIT_CACHE.clear()
+            _CORE_SPLIT_CACHE[cs_key] = cs_list
+        tail = [0] * (MAX_RUNS - 1) + [full_ni] * MAX_RUNS
+        for cx, cy, first, per in cs_list:
+            rt[cx][cy] = [first, per, T, S, NG, GS, TL, 1, per] + tail
+    path = _DP_FPATH if _DP_FPATH is not None else ttnn.KernelDescriptor.SourceType.FILE_PATH
     lim = struct.unpack("<I", struct.pack("<f", float(geom["maxR2"] + 1)))[0]
-    ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
-    rct = acc(table) + acc(pix) + acc(rot) + acc(img) + [int(T > 0), OB, ca_pre]
-    reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
+    reader = ttnn.KernelDescriptor(kernel_source=r_src, source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rt,
                                    common_runtime_args=[table.buffer_address(), pix.buffer_address(), rot.buffer_address(),
                                                         NC, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"]]
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
-                                   config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, 'ReaderConfigDescriptor') else None))
-    if fold == 4:
-        from .proj_rot_fused import get_fused_fold_paths
-        c_src, w_src = get_fused_fold_paths(ROT_DIR)
-        w_stype = c_stype = path
-    else:
-        c_src, w_src = src("compute.cpp"), src("writer.cpp")
-        w_stype = c_stype = path
-    writer = ttnn.KernelDescriptor(kernel_source=w_src, source_type=w_stype, core_ranges=grid,
-                                   compile_time_args=acc(out) + acc(lane_map) + acc(table) + acc(img)
-                                   + [int(T > 0), fold, OB, ca_pre],
-                                   runtime_args=rt,
+                                   config=_DP_RCFG)
+    writer = ttnn.KernelDescriptor(kernel_source=w_src, source_type=path, core_ranges=grid,
+                                   compile_time_args=wct, runtime_args=rt,
                                    common_runtime_args=[out.buffer_address(), lane_map.buffer_address(), table.buffer_address(),
                                                         NC, SP, lim, geom["X"], geom["Y"], geom["Z"], -geom["initY"], -geom["initZ"]]
                                    + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
-                                   config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, 'WriterConfigDescriptor') else None))
-    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-    modes = [ttnn.UnpackToDestMode.Default] * 64
-    for i in (CB_V, CB_F, CB_X, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_A, CB_GB, CB_ACC, CB_B, 20):
-        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    cfg.unpack_to_dest_mode = modes
-    compute = ttnn.KernelDescriptor(kernel_source=c_src, source_type=c_stype, core_ranges=grid,
-                                    compile_time_args=[(1 if PROJ_OB_PIPE else 0) if OB > 1 else AHEAD, int(T > 0), OB],
-                                    runtime_args=rt, common_runtime_args=[NC], config=cfg)
-    sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
-            ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0)]
+                                   config=_DP_WCFG)
+    compute = ttnn.KernelDescriptor(kernel_source=c_src, source_type=path, core_ranges=grid,
+                                    compile_time_args=cct, runtime_args=rt, common_runtime_args=[NC], config=cfg)
     ttnn.generic_op([table, pix, rot] + imgs * (T > 0) + ([lane_map] if shells else []) + [out],
                     ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs))
     proj_rot.last_variant = (OB, ca_pre)
@@ -459,6 +576,8 @@ def direct_pages(xy, G, params, n, NC, W):
         cfg.unpack_to_dest_mode = modes
         plan = (grid, rt, cbs, r_ct, w_ct, cfg,
                 str(PAGES_DIR / "reader.cpp"), str(PAGES_DIR / "writer.cpp"), str(PAGES_DIR / "compute.cpp"))
+        if len(_DIRECT_PAGES_PLAN_CACHE) >= 512:
+            _DIRECT_PAGES_PLAN_CACHE.clear()
         _DIRECT_PAGES_PLAN_CACHE[pkey] = plan
     grid, rt, cbs, r_ct, w_ct, cfg, r_src, w_src, c_src = plan
     common = [xy.buffer_address(), G.buffer_address(), params.buffer_address(), out.buffer_address(), NC, n, W]
@@ -801,7 +920,7 @@ def corner_table_blk16(pages, X, Y, Z):
 
 
 def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=False,
-                   shells=None, part_counts=None, part_ni=None, shell_f32=False, fused_fold=False):
+                   shells=None, part_counts=None, part_ni=None, shell_f32=False, fused_fold=False, shell_bf16=False):
     """5x5x5 block-scaled uint16 cached proj_rot with SFPU-packed uint32 coords and 8-tile complex-packed cb_v."""
     import struct
     dev = pix.device()
@@ -819,22 +938,22 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     assert T <= T_MAX
     assert T or not (fold or shells)
     lane_map, SP = shells or (None, 0)
-    fold = (3 if shell_f32 else 2) if shells else (4 if (fused_fold and T) else int(bool(fold)))
+    fold = (5 if shell_bf16 else 3 if shell_f32 else 2) if shells else (4 if (fused_fold and T) else int(bool(fold)))
     out_shape = ([O, 16 * NG] if fold == 4 else
-                 [O * NG * T, SP] if fold == 3 else
+                 [O * NG * T, SP] if fold in (3, 5) else
                  [O * NG * T, 2 * SP] if fold == 2 else
                  [O, 64 * NG] if fold == 1 else
                  [O * NG * T if T else 2 * O * NC, 1024])
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape(out_shape),
-        ttnn.uint32 if fold in (1, 2, 3) else ttnn.float32,
+        ttnn.uint32 if fold in (1, 2, 3, 5) else ttnn.float32,
         ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG,
     )
     lane_map = out if lane_map is None else lane_map
     imgs = imgs or [rot]
     img = imgs[0]
     g = dev.compute_with_storage_grid_size()
-    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, O, 0)
+    grid, cg1, cg2, w1, w2 = _split_work_cached(g, O)
 
     def cb(i, dt, page, depth):
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=page)
@@ -847,17 +966,17 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
         elif NG == 2:
             ob_cap = PROJ_OB_G2 if w1 >= 4 else min(PROJ_OB_G2, 3)
         else:
-            ob_cap = PROJ_OB_G3
+            ob_cap = PROJ_OB_G3_BLK16
         OB = min(PROJ_OB, ob_cap, max(1, w1))
-        fold_b = (9 * _PAGE + 64 * NG) if fold == 4 else (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
+        fold_b = (9 * _PAGE + 64 * NG) if fold == 4 else (4 * SP * (T + 4) + _PAGE) if fold == 5 else (4 * SP * (T + 2) + _PAGE) if fold == 3 else (8 * SP * T + _PAGE) if fold == 2 else (256 * NG if fold == 1 else 0)
         out_tiles = 8 if fold == 4 else 2 * T
-        fixed_b = (106 + out_tiles + NG * NA + T) * _PAGE + fold_b + 64
-        while OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE > 1420 * 1024:
+        fixed_b = (96 + out_tiles + NG * NA + T) * _PAGE + fold_b + 64 * (OB + 1)
+        while OB > 1 and fixed_b + (NG * T) * OB * _PAGE > 1420 * 1024:
             OB -= 1
-        if OB > 3 and fixed_b + (6 + NG * T) * OB * _PAGE + NG * NA * _PAGE > 1420 * 1024:
-            if fixed_b + (6 + NG * T) * (OB - 1) * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
+        if OB > 3 and fixed_b + (NG * T) * OB * _PAGE + NG * NA * _PAGE > 1420 * 1024:
+            if fixed_b + (NG * T) * (OB - 1) * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
                 OB -= 1
-        if OB > 1 and fixed_b + (6 + NG * T) * OB * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
+        if OB > 1 and fixed_b + (NG * T) * OB * _PAGE + NG * NA * _PAGE <= 1420 * 1024:
             cb_a_depth = 2 * NG * NA
     else:
         OB = 1
@@ -866,127 +985,122 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     core_runs = []
     full_ni = NG * T
     want_runs = (OB > 1) or (T > 0 and part_counts is not None and part_ni is not None)
+    full_grid = O >= int(g.x) * int(g.y)
+    fast_rt = None
+    fast_coords = None
     if want_runs:
-        p_ends = []
-        acc_n = 0
-        for c in part_counts:
-            acc_n += int(c)
-            p_ends.append(acc_n)
-        assert acc_n == O
-        if part_ni is not None and len(part_ni) > 0 and min(part_ni) < max(part_ni):
-            w_runs = _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=MAX_RUNS)
-            if w_runs is not None:
-                core_runs = w_runs
-                grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
-        if not core_runs:
+        fast_rt, fast_coords, grid, full_grid, OB = _compute_core_runs_fast(
+            g, O, cg1, w1, cg2, w2, part_counts, part_ni, full_ni, MAX_RUNS, T, S, NG, GS, TL, grid, OB
+        )
+
+    ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
+    grid_sig = 0 if full_grid else O
+    tsig = lambda t: (t.layout, int(t.shape[-1]), t.dtype) if hasattr(t, "layout") else (None, 0, None)  # noqa: E731
+    plan_key = (
+        int(g.x), int(g.y), grid_sig, T, NG, fold, OB, ca_pre, NA, SP, id(dev), PROJ_OB_PIPE, AHEAD,
+        tsig(table_blk16), tsig(pix), tsig(rot), tsig(img), tsig(out), tsig(lane_map),
+    )
+    plan = _PROJ_ROT_BLK16_PLAN_CACHE.get(plan_key)
+    if plan is None:
+        f32 = ttnn.float32
+        u32 = ttnn.uint32
+        CB_SC = 2
+        CB_QF = 12
+        if OB > 1:
+            cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
+                   cb(CB_STAGE, u32, 256 * 1024, 1),
+                   cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, 64, OB),
+                   cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2), cb(CB_ROT, f32, 64, 1),
+                   cb(CB_A, f32, _PAGE, cb_a_depth), cb(CB_GB, f32, _PAGE, 2),
+                   cb(CB_ACC, f32, _PAGE, (OB * NG + 1) * T), cb(CB_B, f32, _PAGE, 2)]
+            cbs += [cb(CB_FOLD, u32, 256 * NG, 1)] if fold == 1 else []
+            cbs += [cb(CB_FOLD, u32, 8 * SP, T), cb(CB_MAP, u32, _PAGE, 1)] if fold == 2 else []
+            cbs += [cb(CB_FOLD, u32, 4 * SP, T + 2), cb(CB_MAP, u32, _PAGE, 1)] if fold == 3 else []
+            cbs += [cb(CB_FOLD, u32, 4 * SP, T + 4), cb(CB_MAP, u32, _PAGE, 1)] if fold == 5 else []
+            cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
+        else:
+            cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
+                   cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_OUT, f32, _PAGE, 4),
+                   cb(CB_C, f32, 64, 1), cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2),
+                   cb(CB_ROT, f32, 64, 1)]
+            if T:
+                cbs += [cb(CB_A, f32, _PAGE, max(2, NG) * NA if fold == 4 else 2 * NA), cb(CB_GB, f32, _PAGE, 2),
+                        cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T), cb(CB_B, f32, _PAGE, 4)]
+                cbs[4] = cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T)
+                cbs += [cb(CB_FOLD, u32, 256 * NG, 1)] if fold == 1 else []
+                cbs += [cb(CB_FOLD, u32, 8 * SP, T), cb(CB_MAP, u32, _PAGE, 1)] if fold == 2 else []
+                cbs += [cb(CB_FOLD, u32, 4 * SP, T + 2), cb(CB_MAP, u32, _PAGE, 1)] if fold == 3 else []
+                cbs += [cb(CB_FOLD, u32, 4 * SP, T + 4), cb(CB_MAP, u32, _PAGE, 1)] if fold == 5 else []
+                cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+        src = lambda n: str(ROT_BLK16_DIR / n)  # noqa: E731
+        rct = acc(table_blk16) + acc(pix) + acc(rot) + acc(img) + [int(T > 0), OB, ca_pre]
+        wct = acc(out) + acc(lane_map) + acc(table_blk16) + acc(img) + [int(T > 0), fold, OB, ca_pre]
+        cct = [(1 if PROJ_OB_PIPE else 0) if OB > 1 else AHEAD, int(T > 0), OB, int(fold == 4)]
+        r_src, w_src, c_src = src("reader.cpp"), src("writer.cpp"), src("compute.cpp")
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for i in (CB_V, CB_F, CB_SC, CB_C, CB_XY, CB_P, CB_Q, CB_QF, CB_A, CB_GB, CB_ACC, CB_B, 20):
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
+                ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0),
+                ttnn.SemaphoreDescriptor(id=2, core_ranges=grid, initial_value=0)]
+        plan = (grid, cbs, rct, wct, cct, r_src, w_src, c_src, cfg, sems)
+        if len(_PROJ_ROT_BLK16_PLAN_CACHE) >= 512:
+            _PROJ_ROT_BLK16_PLAN_CACHE.clear()
+        _PROJ_ROT_BLK16_PLAN_CACHE[plan_key] = plan
+    grid, cbs, rct, wct, cct, r_src, w_src, c_src, cfg, sems = plan
+
+    rt = ttnn.RuntimeArgs()
+    if fast_rt is not None:
+        for (cx, cy), row in zip(fast_coords, fast_rt):
+            rt[cx][cy] = row
+    else:
+        cs_key = (int(g.x), int(g.y), O)
+        cs_list = _CORE_SPLIT_CACHE.get(cs_key)
+        if cs_list is None:
+            cs_list = []
             first = 0
-            ok_runs = True
             for group, per in ((cg1, w1), (cg2, w2)):
                 for cr in group.ranges():
                     for cx in range(cr.start.x, cr.end.x + 1):
                         for cy in range(cr.start.y, cr.end.y + 1):
-                            runs, nis = _core_runs(first, per, p_ends, part_ni=part_ni, default_ni=full_ni)
-                            if len(runs) > MAX_RUNS:
-                                ok_runs = False
-                                OB = 1
-                                break
-                            core_runs.append((cx, cy, first, per, runs, nis))
+                            cs_list.append((cx, cy, first, per))
                             first += per
-                        if not ok_runs:
-                            break
-                    if not ok_runs:
-                        break
-                if not ok_runs:
-                    break
-            if not ok_runs:
-                core_runs = []
+            assert first == O
+            if len(_CORE_SPLIT_CACHE) >= 256:
+                _CORE_SPLIT_CACHE.clear()
+            _CORE_SPLIT_CACHE[cs_key] = cs_list
+        tail = [0] * (MAX_RUNS - 1) + [full_ni] * MAX_RUNS
+        for cx, cy, first, per in cs_list:
+            rt[cx][cy] = [first, per, T, S, NG, GS, TL, 1, per] + tail
 
-    f32 = ttnn.float32
-    u32 = ttnn.uint32
-    CB_SC = 2
-    CB_QF = 12
-    if OB > 1:
-        cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
-               cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 4),
-               cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T), cb(CB_C, f32, _PAGE, 6 * OB),
-               cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2), cb(CB_ROT, f32, 64, 1),
-               cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_QF, f32, _PAGE, 2),
-               cb(CB_A, f32, _PAGE, cb_a_depth), cb(CB_GB, f32, _PAGE, 2),
-               cb(CB_ACC, f32, _PAGE, (OB * NG + 1) * T), cb(CB_B, f32, _PAGE, 2)]
-        cbs += [cb(CB_FOLD, u32, 256 * NG, 1)] if fold == 1 else []
-        cbs += [cb(CB_FOLD, u32, 8 * SP, T), cb(CB_MAP, u32, _PAGE, 1)] if fold == 2 else []
-        cbs += [cb(CB_FOLD, u32, 4 * SP, T + 2), cb(CB_MAP, u32, _PAGE, 1)] if fold == 3 else []
-        cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
-    else:
-        cbs = [cb(CB_V, f32, _PAGE, 16), cb(CB_F, f32, _PAGE, 6), cb(CB_SC, f32, _PAGE, 2),
-               cb(CB_STAGE, u32, 256 * 1024, 1), cb(CB_Y, f32, _PAGE, 4), cb(CB_OUT, f32, _PAGE, 4),
-               cb(CB_C, f32, _PAGE, 6), cb(CB_XY, f32, _PAGE, 4), cb(CB_I, u32, _PAGE, 2),
-               cb(CB_ROT, f32, 64, 1), cb(CB_P, f32, _PAGE, 3), cb(CB_Q, f32, _PAGE, 1), cb(CB_QF, f32, _PAGE, 2)]
-        if T:
-            cbs += [cb(CB_A, f32, _PAGE, max(2, NG) * NA if fold == 4 else 2 * NA), cb(CB_GB, f32, _PAGE, 2),
-                    cb(CB_ACC, f32, _PAGE, max(2, NG + 1) * T), cb(CB_B, f32, _PAGE, 4)]
-            cbs[5] = cb(CB_OUT, f32, _PAGE, 8 if fold == 4 else 2 * T)
-            cbs += [cb(CB_FOLD, u32, 256 * NG, 1)] if fold == 1 else []
-            cbs += [cb(CB_FOLD, u32, 8 * SP, T), cb(CB_MAP, u32, _PAGE, 1)] if fold == 2 else []
-            cbs += [cb(CB_FOLD, u32, 4 * SP, T + 2), cb(CB_MAP, u32, _PAGE, 1)] if fold == 3 else []
-            cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
-
-    rt = ttnn.RuntimeArgs()
-    if core_runs:
-        for cx, cy, first, per, runs, nis in core_runs:
-            rt[cx][cy] = ([first, per, T, S, NG, GS, TL, len(runs)]
-                          + runs + [0] * (MAX_RUNS - len(runs))
-                          + nis + [full_ni] * (MAX_RUNS - len(nis)))
-    else:
-        first = 0
-        for group, per in ((cg1, w1), (cg2, w2)):
-            for cr in group.ranges():
-                for cx in range(cr.start.x, cr.end.x + 1):
-                    for cy in range(cr.start.y, cr.end.y + 1):
-                        rt[cx][cy] = ([first, per, T, S, NG, GS, TL, 1, per]
-                                      + [0] * (MAX_RUNS - 1)
-                                      + [full_ni] * MAX_RUNS)
-                        first += per
-        assert first == O
-
-    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    src = lambda n: str(ROT_BLK16_DIR / n)  # noqa: E731
-    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    path = _DP_FPATH if _DP_FPATH is not None else ttnn.KernelDescriptor.SourceType.FILE_PATH
     lim = struct.unpack("<I", struct.pack("<f", float(geom["maxR2"] + 1)))[0]
-    ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
     reader = ttnn.KernelDescriptor(
-        kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
-        compile_time_args=acc(table_blk16) + acc(pix) + acc(rot) + acc(img) + [int(T > 0), OB, ca_pre],
-        runtime_args=rt,
+        kernel_source=r_src, source_type=path, core_ranges=grid,
+        compile_time_args=rct, runtime_args=rt,
         common_runtime_args=[table_blk16.buffer_address(), pix.buffer_address(), rot.buffer_address(),
                              NC, int(BX), int(BY)] + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
-        config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, "ReaderConfigDescriptor") else None),
+        config=_DP_RCFG,
     )
     writer = ttnn.KernelDescriptor(
-        kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
-        compile_time_args=acc(out) + acc(lane_map) + acc(table_blk16) + acc(img) + [int(T > 0), fold, OB, ca_pre],
-        runtime_args=rt,
+        kernel_source=w_src, source_type=path, core_ranges=grid,
+        compile_time_args=wct, runtime_args=rt,
         common_runtime_args=[out.buffer_address(), lane_map.buffer_address(), table_blk16.buffer_address(),
                              NC, SP, int(BX), int(BY)] + [imgs[g % len(imgs)].buffer_address() for g in range(NG)],
-        config=(ttnn.WriterConfigDescriptor() if hasattr(ttnn, "WriterConfigDescriptor") else None),
+        config=_DP_WCFG,
     )
-    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-    modes = [ttnn.UnpackToDestMode.Default] * 64
-    for i in (CB_V, CB_F, CB_SC, CB_Y, CB_C, CB_XY, CB_P, CB_Q, CB_QF, CB_A, CB_GB, CB_ACC, CB_B, 20):
-        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    cfg.unpack_to_dest_mode = modes
     iy_u = (-int(geom["initY"])) & 0xffffffff
     iz_u = (-int(geom["initZ"])) & 0xffffffff
     compute = ttnn.KernelDescriptor(
-        kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
-        compile_time_args=[(1 if PROJ_OB_PIPE else 0) if OB > 1 else AHEAD, int(T > 0), OB, int(fold == 4)],
-        runtime_args=rt,
+        kernel_source=c_src, source_type=path, core_ranges=grid,
+        compile_time_args=cct, runtime_args=rt,
         common_runtime_args=[NC, max(0, int(geom["X"]) - 2), max(0, int(geom["Y"]) - 2),
                              max(0, int(geom["Z"]) - 2), iy_u, iz_u, lim],
         config=cfg,
     )
-    sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
-            ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0)]
     ttnn.generic_op([table_blk16, pix, rot] + imgs * (T > 0) + ([lane_map] if shells else []) + [out],
                     ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs))
     proj_rot_blk16.last_variant = (OB, ca_pre)
