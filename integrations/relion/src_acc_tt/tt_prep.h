@@ -250,6 +250,10 @@ void fast_sort_hist_f32(const float *uptr, size_t n,
                         size_t &filtered_size, float &max_val, size_t &max_idx);
 size_t fast_sort_collect_f32(const float *uptr, size_t n, uint32_t sb, float *out);
 
+// Single-pass vectorized buildCorrImage helper (bit-exact to RELION's 3-pass loop).
+void build_corr_img(float *corr, const double *minv, const double *ctf, size_t n,
+                    bool do_cc, double sqrt_xi2, bool do_ctf, bool do_scale, float myscale);
+
 }
 
 #endif

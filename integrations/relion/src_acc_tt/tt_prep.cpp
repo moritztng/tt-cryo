@@ -2968,4 +2968,116 @@ double forward_360_window_f64_centered(const Tables &t, const float *real, int c
 	return forward_360_window_f64_centered_avx512(t, real, cur, scale, out_f64, need_power, power_first, spectrum_out);
 }
 
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx512f")))
+static void build_corr_img_avx512(
+	float * __restrict__ corr, const double * __restrict__ minv, const double * __restrict__ ctf, size_t n,
+	bool do_cc, double sqrt_xi2, bool do_ctf, bool do_scale, float myscale)
+{
+	const float cc_f = do_cc ? (float)(1.0 / (sqrt_xi2 * sqrt_xi2)) : 0.0f;
+	const float sc2 = myscale * myscale;
+	const __m512d v_cc_d = _mm512_set1_pd((double)cc_f);
+	const __m256 v_cc_f = _mm256_set1_ps(cc_f);
+	const __m256 v_sc2 = _mm256_set1_ps(sc2);
+	size_t i = 0;
+	if (do_ctf)
+	{
+		if (!do_cc)
+		{
+			if (do_scale)
+			{
+				for (; i + 8 <= n; i += 8)
+				{
+					__m256 vf = _mm512_cvtpd_ps(_mm512_loadu_pd(minv + i));
+					__m512d vd = _mm512_cvtps_pd(vf);
+					__m512d cd = _mm512_loadu_pd(ctf + i);
+					__m256 r = _mm512_cvtpd_ps(_mm512_mul_pd(vd, _mm512_mul_pd(cd, cd)));
+					_mm256_storeu_ps(corr + i, _mm256_mul_ps(r, v_sc2));
+				}
+			}
+			else
+			{
+				for (; i + 8 <= n; i += 8)
+				{
+					__m256 vf = _mm512_cvtpd_ps(_mm512_loadu_pd(minv + i));
+					__m512d vd = _mm512_cvtps_pd(vf);
+					__m512d cd = _mm512_loadu_pd(ctf + i);
+					_mm256_storeu_ps(corr + i, _mm512_cvtpd_ps(_mm512_mul_pd(vd, _mm512_mul_pd(cd, cd))));
+				}
+			}
+		}
+		else
+		{
+			if (do_scale)
+			{
+				for (; i + 8 <= n; i += 8)
+				{
+					__m512d cd = _mm512_loadu_pd(ctf + i);
+					__m256 r = _mm512_cvtpd_ps(_mm512_mul_pd(v_cc_d, _mm512_mul_pd(cd, cd)));
+					_mm256_storeu_ps(corr + i, _mm256_mul_ps(r, v_sc2));
+				}
+			}
+			else
+			{
+				for (; i + 8 <= n; i += 8)
+				{
+					__m512d cd = _mm512_loadu_pd(ctf + i);
+					_mm256_storeu_ps(corr + i, _mm512_cvtpd_ps(_mm512_mul_pd(v_cc_d, _mm512_mul_pd(cd, cd))));
+				}
+			}
+		}
+	}
+	else
+	{
+		if (!do_cc)
+		{
+			if (do_scale)
+			{
+				for (; i + 8 <= n; i += 8)
+					_mm256_storeu_ps(corr + i, _mm256_mul_ps(_mm512_cvtpd_ps(_mm512_loadu_pd(minv + i)), v_sc2));
+			}
+			else
+			{
+				for (; i + 8 <= n; i += 8)
+					_mm256_storeu_ps(corr + i, _mm512_cvtpd_ps(_mm512_loadu_pd(minv + i)));
+			}
+		}
+		else
+		{
+			const __m256 v_out = do_scale ? _mm256_mul_ps(v_cc_f, v_sc2) : v_cc_f;
+			for (; i + 8 <= n; i += 8)
+				_mm256_storeu_ps(corr + i, v_out);
+		}
+	}
+	for (; i < n; i++)
+	{
+		float v = do_cc ? cc_f : (float)minv[i];
+		if (do_ctf) v = (float)((double)v * (ctf[i] * ctf[i]));
+		if (do_scale) v *= sc2;
+		corr[i] = v;
+	}
+}
+#endif
+
+void build_corr_img(float *corr, const double *minv, const double *ctf, size_t n,
+                    bool do_cc, double sqrt_xi2, bool do_ctf, bool do_scale, float myscale)
+{
+#if defined(__x86_64__) && defined(__GNUC__)
+	if (__builtin_cpu_supports("avx512f"))
+	{
+		build_corr_img_avx512(corr, minv, ctf, n, do_cc, sqrt_xi2, do_ctf, do_scale, myscale);
+		return;
+	}
+#endif
+	const float cc_f = do_cc ? (float)(1.0 / (sqrt_xi2 * sqrt_xi2)) : 0.0f;
+	const float sc2 = myscale * myscale;
+	for (size_t i = 0; i < n; i++)
+	{
+		float v = do_cc ? cc_f : (float)minv[i];
+		if (do_ctf) v = (float)((double)v * (ctf[i] * ctf[i]));
+		if (do_scale) v *= sc2;
+		corr[i] = v;
+	}
+}
+
 }
