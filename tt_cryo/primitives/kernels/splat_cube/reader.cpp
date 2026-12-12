@@ -282,6 +282,173 @@ inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_
     }
     return n;
 }
+// Helper for double-buffered image row reads on a single half-plane (a0, a1, strict).
+// run(page, x0, n, k, slot) starts the read of n pixels of that row from x0 as source k in buffer slot (0 or 1);
+// sync() waits for all pending reads.
+template <class RunSlot, class Sync>
+inline uint32_t plane_half_db(uint32_t* v, const uint32_t* h, const int64_t* a0, const int64_t* a1, bool strict,
+                              uint32_t T, uint32_t sh, uint32_t wsum_lo, uint32_t wsum_hi,
+                              const int32_t* lo, uint32_t S, int32_t r, const int32_t* xm,
+                              int32_t ym, int32_t dy, RunSlot&& run, Sync&& sync) {
+    const int32_t C = (int32_t)S - 1;
+    const int32_t y_lo = ym - dy < -r ? -r : ym - dy;
+    const int32_t y_hi = ym + dy + 1 > r ? r : ym + dy + 1;
+    if (y_lo > y_hi) return 0;
+
+    auto find_row = [&](int32_t& y, int32_t& x0, int32_t& x1) -> bool {
+        for (; y <= y_hi; ++y) {
+            if (row(a0, a1, h + 12, h + 15, strict, lo, C, y, xm[y < 0 ? -y : y], x0, x1)) return true;
+        }
+        return false;
+    };
+
+    int32_t y_scan = y_lo, x0_c = 0, x1_c = 0;
+    if (!find_row(y_scan, x0_c, x1_c)) return 0;
+    int32_t y_c = y_scan++;
+    uint32_t len_c = (uint32_t)(x1_c - x0_c + 1);
+    uint32_t slot = 0;
+    const uint32_t* s_c[TM];
+    const uint32_t* w_c = nullptr;
+    {
+        const uint32_t yr = (uint32_t)(y_c + r);
+        for (uint32_t k = 0; k < T; ++k) s_c[k] = run(h[21 + 2 * k] + yr, (uint32_t)x0_c, len_c, k, slot);
+        w_c = run(h[19] + yr, (uint32_t)x0_c, len_c, T, slot);
+    }
+
+    uint32_t n = 0;
+    for (;;) {
+        sync();
+        int32_t x0_n = 0, x1_n = 0, y_n = 0;
+        uint32_t len_n = 0;
+        const uint32_t* s_n[TM];
+        const uint32_t* w_n = nullptr;
+        const bool has_next = find_row(y_scan, x0_n, x1_n);
+        if (has_next) {
+            y_n = y_scan++;
+            len_n = (uint32_t)(x1_n - x0_n + 1);
+            const uint32_t nslot = slot ^ 1u;
+            const uint32_t yr = (uint32_t)(y_n + r);
+            for (uint32_t k = 0; k < T; ++k) s_n[k] = run(h[21 + 2 * k] + yr, (uint32_t)x0_n, len_n, k, nslot);
+            w_n = run(h[19] + yr, (uint32_t)x0_n, len_n, T, nslot);
+        }
+
+        int64_t X0 = a0[0] * x0_c + a1[0] * y_c;
+        int64_t X1 = a0[1] * x0_c + a1[1] * y_c;
+        int64_t X2 = a0[2] * x0_c + a1[2] * y_c;
+        if (T == 1) {
+            const uint32_t hk = h[22];
+            const uint32_t* s0 = s_c[0];
+            for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
+                if ((int32_t)w_c[2 * i] <= 0) continue;
+                uint32_t acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, p[10];
+                const int64_t re = fix(s0[2 * i]), im = fix(s0[2 * i + 1]);
+                add96(acc, hk, (uint32_t)re, (uint32_t)(re >> 32));
+                add96(acc + 3, hk, (uint32_t)im, (uint32_t)(im >> 32));
+                const int64_t fw = fix(w_c[2 * i]);
+                add96(acc + 6, hk, (uint32_t)fw, (uint32_t)(fw >> 32));
+                const int64_t f0 = rnd(acc, sh);
+                const int64_t f1 = strict ? -rnd(acc + 3, sh) : rnd(acc + 3, sh);
+                const int64_t f2 = rnd(acc + 6, sh);
+                const uint32_t c0 = (uint32_t)((int32_t)(X0 >> 40) - lo[0]);
+                const uint32_t c1 = (uint32_t)((int32_t)(X1 >> 40) - lo[1]);
+                const uint32_t c2 = (uint32_t)((int32_t)(X2 >> 40) - lo[2]);
+                p[0] = (c2 * S + c1) * S + c0;
+                p[1] = (uint32_t)(((X0 & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
+                p[2] = (uint32_t)(((X1 & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
+                p[3] = (uint32_t)(((X2 & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
+                p[4] = (uint32_t)f0; p[5] = (uint32_t)(f0 >> 32);
+                p[6] = (uint32_t)f1; p[7] = (uint32_t)(f1 >> 32);
+                p[8] = (uint32_t)f2; p[9] = (uint32_t)(f2 >> 32);
+                pixel(v, p, S);
+                ++n;
+            }
+        } else {
+            for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
+                if ((int32_t)w_c[2 * i] <= 0) continue;
+                uint32_t acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, p[10];
+                for (uint32_t k = 0; k < T; ++k) {
+                    const uint32_t hk = h[22 + 2 * k];
+                    const int64_t re = fix(s_c[k][2 * i]), im = fix(s_c[k][2 * i + 1]);
+                    add96(acc, hk, (uint32_t)re, (uint32_t)(re >> 32));
+                    add96(acc + 3, hk, (uint32_t)im, (uint32_t)(im >> 32));
+                }
+                const int64_t fw = fix(w_c[2 * i]);
+                const uint32_t fw_lo = (uint32_t)fw, fw_hi = (uint32_t)(fw >> 32);
+                add96(acc + 6, wsum_lo, fw_lo, fw_hi);
+                if (wsum_hi) {
+                    const uint64_t hi_lo = (uint64_t)wsum_hi * fw_lo;
+                    const int64_t hi_mid = (int64_t)(uint64_t)wsum_hi * (int32_t)fw_hi + (int64_t)(hi_lo >> 32);
+                    const uint32_t t1 = (uint32_t)hi_lo, t2 = (uint32_t)hi_mid;
+                    const uint32_t a1_ = acc[7] + t1;
+                    acc[7] = a1_;
+                    acc[8] += t2 + (a1_ < t1);
+                }
+                const int64_t f0 = rnd(acc, sh);
+                const int64_t f1 = strict ? -rnd(acc + 3, sh) : rnd(acc + 3, sh);
+                const int64_t f2 = rnd(acc + 6, sh);
+                const uint32_t c0 = (uint32_t)((int32_t)(X0 >> 40) - lo[0]);
+                const uint32_t c1 = (uint32_t)((int32_t)(X1 >> 40) - lo[1]);
+                const uint32_t c2 = (uint32_t)((int32_t)(X2 >> 40) - lo[2]);
+                p[0] = (c2 * S + c1) * S + c0;
+                p[1] = (uint32_t)(((X0 & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
+                p[2] = (uint32_t)(((X1 & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
+                p[3] = (uint32_t)(((X2 & ((1ll << 40) - 1)) + (1 << 9)) >> 10);
+                p[4] = (uint32_t)f0; p[5] = (uint32_t)(f0 >> 32);
+                p[6] = (uint32_t)f1; p[7] = (uint32_t)(f1 >> 32);
+                p[8] = (uint32_t)f2; p[9] = (uint32_t)(f2 >> 32);
+                pixel(v, p, S);
+                ++n;
+            }
+        }
+        if (!has_next) break;
+        y_c = y_n; x0_c = x0_n; x1_c = x1_n; len_c = len_n;
+        for (uint32_t k = 0; k < T; ++k) s_c[k] = s_n[k];
+        w_c = w_n;
+        slot ^= 1u;
+    }
+    return n;
+}
+
+// Fused orientation pair (half-plane 2*p and its mirror 2*p+1) from a single header h (2*p):
+// halves DRAM header reads + barriers and culls the non-intersecting half-plane via xc projection.
+template <class RunSlot, class Sync>
+inline uint32_t plane_pair_db(uint32_t* v, const uint32_t* h, bool do_mirror, const int32_t* lo, uint32_t S, int32_t r,
+                              const int32_t* xm, RunSlot&& run, Sync&& sync) {
+    int64_t a0[3], a1[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        a0[i] = (int64_t)(((uint64_t)h[2 * i + 1] << 32) | h[2 * i]);
+        a1[i] = (int64_t)(((uint64_t)h[2 * i + 7] << 32) | h[2 * i + 6]);
+    }
+    const int32_t C = (int32_t)S - 1;
+    const int32_t dy = 7 * C / 16 + 2;
+    int64_t xc = 0, yc = 0;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const int64_t c2 = (int64_t)(2 * lo[i] + C);
+        xc += a0[i] * c2;
+        yc += a1[i] * c2;
+    }
+    const int32_t xm_p = (int32_t)(xc >> 43), ym_p = (int32_t)(yc >> 43);
+    const int32_t xm_m = (int32_t)((-xc) >> 43), ym_m = (int32_t)((-yc) >> 43);
+    const bool hit_p = (xm_p + dy + 2 >= 0) && (xm_p - dy - 2 <= r) && (ym_p + dy + 2 >= -r) && (ym_p - dy - 2 <= r);
+    const bool hit_m = do_mirror && (xm_m + dy + 2 >= 0) && (xm_m - dy - 2 <= r) && (ym_m + dy + 2 >= -r) && (ym_m - dy - 2 <= r);
+    if (!hit_p && !hit_m) return 0;
+
+    const uint32_t T = h[20] & 0xff, sh = 31 + (h[20] >> 8);
+    uint64_t wsum = 0;
+    for (uint32_t k = 0; k < T; ++k) wsum += h[22 + 2 * k];
+    const uint32_t wsum_lo = (uint32_t)wsum, wsum_hi = (uint32_t)(wsum >> 32);
+
+    uint32_t n = 0;
+    if (hit_p) {
+        n += plane_half_db(v, h, a0, a1, (h[18] & 1) != 0, T, sh, wsum_lo, wsum_hi, lo, S, r, xm, ym_p, dy, run, sync);
+    }
+    if (hit_m) {
+        int64_t na0[3] = {-a0[0], -a0[1], -a0[2]};
+        int64_t na1[3] = {-a1[0], -a1[1], -a1[2]};
+        n += plane_half_db(v, h, na0, na1, true, T, sh, wsum_lo, wsum_hi, lo, S, r, xm, ym_m, dy, run, sync);
+    }
+    return n;
+}
 }  // namespace splat_cube
 
 #ifndef SPLAT_CUBE_HOST
@@ -365,21 +532,37 @@ void kernel_main() {
         const int32_t* deal = reinterpret_cast<const int32_t*>(lo_) + 4 * first;
         int32_t xm[R + 1];
         splat_cube::circle(R, xm);
+        constexpr uint32_t PSLOT = (splat_cube::TM + 1) * SB;
+        constexpr uint32_t HBYTES = splat_cube::HW * 4;
         for (uint32_t i = 0; i < n; ++i, deal += 4) {
             const uint32_t c = (uint32_t)deal[0];
             const int32_t* lo = deal + 1;
             load(c);
-            for (uint32_t o = 0; o < nh; o += 2) {
-                if (!splat_cube::near(nrm + 3 * (o >> 1), lo, S - 1)) continue;
-                for (uint32_t h_idx = o; h_idx < o + 2 && h_idx < nh; ++h_idx) {
-                    noc_async_read_page(h_idx, sh, lh);
-                    noc_async_read_barrier();
-                    splat_cube::plane(v, reinterpret_cast<const uint32_t*>(lh), lo, S, R, xm, [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k) {
-                        const uint32_t off = x0 * 8, al = off & ~63u, at = lp + k * SB;   // DRAM reads start on a 64-byte boundary
+            uint32_t cur_o = 0;
+            while (cur_o < nh && !splat_cube::near(nrm + 3 * (cur_o >> 1), lo, S - 1)) cur_o += 2;
+            uint32_t hbuf = 0;
+            if (cur_o < nh) {
+                noc_async_read_page(cur_o, sh, lh);
+            }
+            while (cur_o < nh) {
+                noc_async_read_barrier();
+                uint32_t next_o = cur_o + 2;
+                while (next_o < nh && !splat_cube::near(nrm + 3 * (next_o >> 1), lo, S - 1)) next_o += 2;
+                const uint32_t cur_lh = lh + hbuf * HBYTES;
+                const uint32_t next_hbuf = hbuf ^ 1u;
+                if (next_o < nh) {
+                    noc_async_read_page(next_o, sh, lh + next_hbuf * HBYTES);
+                }
+                splat_cube::plane_pair_db(
+                    v, reinterpret_cast<const uint32_t*>(cur_lh), (cur_o + 1 < nh), lo, S, R, xm,
+                    [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k, uint32_t slot) {
+                        const uint32_t off = x0 * 8, al = off & ~63u, at = lp + slot * PSLOT + k * SB;
                         noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * 8);
                         return reinterpret_cast<const uint32_t*>(at) + (off - al) / 4;
-                    }, [] { noc_async_read_barrier(); });
-                }
+                    },
+                    [] { noc_async_read_barrier(); });
+                cur_o = next_o;
+                hbuf = next_hbuf;
             }
             store(c);
         }

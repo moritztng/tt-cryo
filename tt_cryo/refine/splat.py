@@ -250,7 +250,7 @@ class Chip:
 
         self._cbs = [_cb(3, self.O * 12), _cb(4, ob)]
         for p in range(self.procs):
-            self._cbs += [_cb(5 * p, self.S**3 * 36), _cb(5 * p + 1, (TM + 1) * row), _cb(5 * p + 2, HW * 4)]
+            self._cbs += [_cb(5 * p, self.S**3 * 36), _cb(5 * p + 1, 2 * (TM + 1) * row), _cb(5 * p + 2, 2 * HW * 4)]
         self._ob = ob
         self._base_acc = (
             list(ttnn.TensorAccessorArgs(self.vol).get_compile_time_args()),
