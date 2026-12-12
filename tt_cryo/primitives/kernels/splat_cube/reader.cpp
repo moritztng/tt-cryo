@@ -449,6 +449,268 @@ inline uint32_t plane_pair_db(uint32_t* v, const uint32_t* h, bool do_mirror, co
     }
     return n;
 }
+
+// ---- Fast 64-bit accumulator path (ACC64=1): int64_t sums in units of 2^-32 (v in 2^-18, corner weight g in Q14) ----
+// Eliminates 96-bit add96 + 64-bit corner-weight multiplies on RV32IM and shrinks L1/DRAM cubes by 33% (24 B vs 36 B/voxel).
+inline int64_t fix18(uint32_t b) {
+    const int32_t e = (int32_t)((b >> 23) & 0xff), s = (e ? e : 1) - 132;
+    const uint32_t m = (b & 0x7fffff) | (e ? 0x800000 : 0);
+    if (s <= 0) {
+        const int32_t ns = -s;
+        if (ns > 24) return 0;
+        const uint32_t q = ns ? ((m + (1u << (ns - 1))) >> ns) : m;
+        return (b >> 31) ? -(int64_t)(int32_t)q : (int64_t)(int32_t)q;
+    }
+    const int64_t q = (int64_t)m << s;
+    return (b >> 31) ? -q : q;
+}
+
+inline int64_t mul_u17_i64(uint32_t g, int64_t v) {
+    const int32_t lo = (int32_t)v;
+    if ((int64_t)lo == v) return (int64_t)(int32_t)g * (int64_t)lo;
+    return (int64_t)g * v;
+}
+
+inline void pixel64(int64_t* v, uint32_t idx, uint32_t fx, uint32_t fy, uint32_t fz,
+                    int64_t r, int64_t im, int64_t w, uint32_t S) {
+    const uint32_t one = 1u << 14;
+    const uint32_t fx0 = one - fx, fy0 = one - fy, fz0 = one - fz;
+    int64_t* q = v + 3 * idx;
+    const uint32_t sy = 3 * S, sz = 3 * S * S;
+    const int32_t r32 = (int32_t)r, i32 = (int32_t)im, w32 = (int32_t)w;
+    const bool small = ((int64_t)r32 == r) & ((int64_t)i32 == im) & ((int64_t)w32 == w);
+    if (small) {
+        for (uint32_t dz = 0; dz < 2; ++dz) {
+            const uint32_t fzv = dz ? fz : fz0;
+            int64_t* qz = q + dz * sz;
+            for (uint32_t dy = 0; dy < 2; ++dy) {
+                const uint32_t zy = (fzv * (dy ? fy : fy0) + (1u << 13)) >> 14;
+                int64_t* c = qz + dy * sy;
+                const uint32_t g0 = (zy * fx0 + (1u << 13)) >> 14;
+                const uint32_t g1 = zy - g0;
+                if (g0) {
+                    const int64_t g0s = (int64_t)(int32_t)g0;
+                    c[0] += g0s * (int64_t)r32;
+                    c[1] += g0s * (int64_t)i32;
+                    c[2] += g0s * (int64_t)w32;
+                }
+                if (g1) {
+                    const int64_t g1s = (int64_t)(int32_t)g1;
+                    c[3] += g1s * (int64_t)r32;
+                    c[4] += g1s * (int64_t)i32;
+                    c[5] += g1s * (int64_t)w32;
+                }
+            }
+        }
+    } else {
+        for (uint32_t dz = 0; dz < 2; ++dz) {
+            const uint32_t fzv = dz ? fz : fz0;
+            int64_t* qz = q + dz * sz;
+            for (uint32_t dy = 0; dy < 2; ++dy) {
+                const uint32_t zy = (fzv * (dy ? fy : fy0) + (1u << 13)) >> 14;
+                int64_t* c = qz + dy * sy;
+                const uint32_t g0 = (zy * fx0 + (1u << 13)) >> 14;
+                const uint32_t g1 = zy - g0;
+                if (g0) {
+                    const int64_t g0s = (int64_t)g0;
+                    c[0] += g0s * r;
+                    c[1] += g0s * im;
+                    c[2] += g0s * w;
+                }
+                if (g1) {
+                    const int64_t g1s = (int64_t)g1;
+                    c[3] += g1s * r;
+                    c[4] += g1s * im;
+                    c[5] += g1s * w;
+                }
+            }
+        }
+    }
+}
+
+inline uint64_t flt64_f64(int64_t x) {
+    if (x == 0) return 0;
+    const uint64_t sign = (x < 0) ? (1ull << 63) : 0;
+    const uint64_t u = (x < 0) ? ((uint64_t)(-(x + 1)) + 1ull) : (uint64_t)x;
+    const uint32_t hi = (uint32_t)(u >> 32), lo = (uint32_t)u;
+    const int32_t p = hi ? (63 - __builtin_clz(hi)) : (31 - __builtin_clz(lo));
+    int32_t e = p - 32 + 1023;
+    uint64_t m;
+    if (p <= 52) {
+        m = u << (52 - p);
+    } else {
+        const uint32_t sh = (uint32_t)(p - 52);
+        m = u >> sh;
+        const uint64_t rem = u & (((uint64_t)1 << sh) - 1ull), half = (uint64_t)1 << (sh - 1);
+        if (rem > half || (rem == half && (m & 1ull))) ++m;
+        if (m >> 53) { m >>= 1; ++e; }
+    }
+    return sign | ((uint64_t)e << 52) | (m & (((uint64_t)1 << 52) - 1ull));
+}
+
+inline uint32_t flt64_f32(int64_t x) {
+    if (x == 0) return 0;
+    const uint32_t sign = (x < 0) ? (1u << 31) : 0;
+    const uint64_t u = (x < 0) ? ((uint64_t)(-(x + 1)) + 1ull) : (uint64_t)x;
+    const uint32_t hi = (uint32_t)(u >> 32), lo = (uint32_t)u;
+    const int32_t p = hi ? (63 - __builtin_clz(hi)) : (31 - __builtin_clz(lo));
+    int32_t e = p + 95;
+    uint32_t m;
+    if (p <= 23) {
+        m = (uint32_t)(u << (23 - p));
+    } else {
+        const uint32_t sh = (uint32_t)(p - 23);
+        m = (uint32_t)(u >> sh);
+        const uint64_t rem = u & (((uint64_t)1 << sh) - 1ull), half = (uint64_t)1 << (sh - 1);
+        if (rem > half || (rem == half && (m & 1u))) ++m;
+        if (m >> 24) { m >>= 1; ++e; }
+    }
+    return sign | ((uint32_t)e << 23) | (m & 0x7fffffu);
+}
+
+template <class RunSlot, class Sync>
+inline uint32_t plane_half_db64(int64_t* v, const uint32_t* h, const int64_t* a0, const int64_t* a1, bool strict,
+                                uint32_t T, uint32_t sh16, int64_t wsum16, const int32_t* lo, uint32_t S, int32_t r,
+                                const int32_t* xm, int32_t ym, int32_t dy, RunSlot&& run, Sync&& sync) {
+    const int32_t C = (int32_t)S - 1;
+    const int32_t y_lo = ym - dy < -r ? -r : ym - dy;
+    const int32_t y_hi = ym + dy + 1 > r ? r : ym + dy + 1;
+    if (y_lo > y_hi) return 0;
+
+    auto find_row = [&](int32_t& y, int32_t& x0, int32_t& x1) -> bool {
+        for (; y <= y_hi; ++y) {
+            if (row(a0, a1, h + 12, h + 15, strict, lo, C, y, xm[y < 0 ? -y : y], x0, x1)) return true;
+        }
+        return false;
+    };
+
+    int32_t y_scan = y_lo, x0_c = 0, x1_c = 0;
+    if (!find_row(y_scan, x0_c, x1_c)) return 0;
+    int32_t y_c = y_scan++;
+    uint32_t len_c = (uint32_t)(x1_c - x0_c + 1);
+    uint32_t slot = 0;
+    const uint32_t* s_c[TM];
+    const uint32_t* w_c = nullptr;
+    {
+        const uint32_t yr = (uint32_t)(y_c + r);
+        for (uint32_t k = 0; k < T; ++k) s_c[k] = run(h[21 + 2 * k] + yr, (uint32_t)x0_c, len_c, k, slot);
+        w_c = run(h[19] + yr, (uint32_t)x0_c, len_c, T, slot);
+    }
+
+    const int64_t half = (int64_t)1 << (sh16 - 1);
+    uint32_t hk16[TM];
+    for (uint32_t k = 0; k < T; ++k) hk16[k] = (h[22 + 2 * k] + (1u << 15)) >> 16;
+
+    uint32_t n = 0;
+    for (;;) {
+        sync();
+        int32_t x0_n = 0, x1_n = 0, y_n = 0;
+        uint32_t len_n = 0;
+        const uint32_t* s_n[TM];
+        const uint32_t* w_n = nullptr;
+        const bool has_next = find_row(y_scan, x0_n, x1_n);
+        if (has_next) {
+            y_n = y_scan++;
+            len_n = (uint32_t)(x1_n - x0_n + 1);
+            const uint32_t nslot = slot ^ 1u;
+            const uint32_t yr = (uint32_t)(y_n + r);
+            for (uint32_t k = 0; k < T; ++k) s_n[k] = run(h[21 + 2 * k] + yr, (uint32_t)x0_n, len_n, k, nslot);
+            w_n = run(h[19] + yr, (uint32_t)x0_n, len_n, T, nslot);
+        }
+
+        int64_t X0 = a0[0] * x0_c + a1[0] * y_c;
+        int64_t X1 = a0[1] * x0_c + a1[1] * y_c;
+        int64_t X2 = a0[2] * x0_c + a1[2] * y_c;
+        if (T == 1) {
+            const uint32_t hk = hk16[0];
+            const uint32_t* s0 = s_c[0];
+            for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
+                if ((int32_t)w_c[2 * i] <= 0) continue;
+                const int64_t f0 = (mul_u17_i64(hk, fix18(s0[2 * i])) + half) >> sh16;
+                int64_t f1 = (mul_u17_i64(hk, fix18(s0[2 * i + 1])) + half) >> sh16;
+                if (strict) f1 = -f1;
+                const int64_t f2 = (mul_u17_i64(hk, fix18(w_c[2 * i])) + half) >> sh16;
+                const uint32_t c0 = (uint32_t)((int32_t)(X0 >> 40) - lo[0]);
+                const uint32_t c1 = (uint32_t)((int32_t)(X1 >> 40) - lo[1]);
+                const uint32_t c2 = (uint32_t)((int32_t)(X2 >> 40) - lo[2]);
+                const uint32_t idx = (c2 * S + c1) * S + c0;
+                const uint32_t fx = (uint32_t)(((X0 & ((1ll << 40) - 1)) + (1ll << 25)) >> 26);
+                const uint32_t fy = (uint32_t)(((X1 & ((1ll << 40) - 1)) + (1ll << 25)) >> 26);
+                const uint32_t fz = (uint32_t)(((X2 & ((1ll << 40) - 1)) + (1ll << 25)) >> 26);
+                pixel64(v, idx, fx, fy, fz, f0, f1, f2, S);
+                ++n;
+            }
+        } else {
+            for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
+                if ((int32_t)w_c[2 * i] <= 0) continue;
+                int64_t ar = 0, ai = 0;
+                for (uint32_t k = 0; k < T; ++k) {
+                    const uint32_t hk = hk16[k];
+                    ar += mul_u17_i64(hk, fix18(s_c[k][2 * i]));
+                    ai += mul_u17_i64(hk, fix18(s_c[k][2 * i + 1]));
+                }
+                const int64_t f0 = (ar + half) >> sh16;
+                int64_t f1 = (ai + half) >> sh16;
+                if (strict) f1 = -f1;
+                const int64_t f2 = (fix18(w_c[2 * i]) * wsum16 + half) >> sh16;
+                const uint32_t c0 = (uint32_t)((int32_t)(X0 >> 40) - lo[0]);
+                const uint32_t c1 = (uint32_t)((int32_t)(X1 >> 40) - lo[1]);
+                const uint32_t c2 = (uint32_t)((int32_t)(X2 >> 40) - lo[2]);
+                const uint32_t idx = (c2 * S + c1) * S + c0;
+                const uint32_t fx = (uint32_t)(((X0 & ((1ll << 40) - 1)) + (1ll << 25)) >> 26);
+                const uint32_t fy = (uint32_t)(((X1 & ((1ll << 40) - 1)) + (1ll << 25)) >> 26);
+                const uint32_t fz = (uint32_t)(((X2 & ((1ll << 40) - 1)) + (1ll << 25)) >> 26);
+                pixel64(v, idx, fx, fy, fz, f0, f1, f2, S);
+                ++n;
+            }
+        }
+        if (!has_next) break;
+        y_c = y_n; x0_c = x0_n; x1_c = x1_n; len_c = len_n;
+        for (uint32_t k = 0; k < T; ++k) s_c[k] = s_n[k];
+        w_c = w_n;
+        slot ^= 1u;
+    }
+    return n;
+}
+
+template <class RunSlot, class Sync>
+inline uint32_t plane_pair_db64(int64_t* v, const uint32_t* h, bool do_mirror, const int32_t* lo, uint32_t S, int32_t r,
+                                const int32_t* xm, RunSlot&& run, Sync&& sync) {
+    int64_t a0[3], a1[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        a0[i] = (int64_t)(((uint64_t)h[2 * i + 1] << 32) | h[2 * i]);
+        a1[i] = (int64_t)(((uint64_t)h[2 * i + 7] << 32) | h[2 * i + 6]);
+    }
+    const int32_t C = (int32_t)S - 1;
+    const int32_t dy = 7 * C / 16 + 2;
+    int64_t xc = 0, yc = 0;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const int64_t c2 = (int64_t)(2 * lo[i] + C);
+        xc += a0[i] * c2;
+        yc += a1[i] * c2;
+    }
+    const int32_t xm_p = (int32_t)(xc >> 43), ym_p = (int32_t)(yc >> 43);
+    const int32_t xm_m = (int32_t)((-xc) >> 43), ym_m = (int32_t)((-yc) >> 43);
+    const bool hit_p = (xm_p + dy + 2 >= 0) && (xm_p - dy - 2 <= r) && (ym_p + dy + 2 >= -r) && (ym_p - dy - 2 <= r);
+    const bool hit_m = do_mirror && (xm_m + dy + 2 >= 0) && (xm_m - dy - 2 <= r) && (ym_m + dy + 2 >= -r) && (ym_m - dy - 2 <= r);
+    if (!hit_p && !hit_m) return 0;
+
+    const uint32_t T = h[20] & 0xff, sh16 = 15 + (h[20] >> 8);
+    uint64_t wsum = 0;
+    for (uint32_t k = 0; k < T; ++k) wsum += h[22 + 2 * k];
+    const int64_t wsum16 = (int64_t)((wsum + (1ull << 15)) >> 16);
+
+    uint32_t n = 0;
+    if (hit_p) {
+        n += plane_half_db64(v, h, a0, a1, (h[18] & 1) != 0, T, sh16, wsum16, lo, S, r, xm, ym_p, dy, run, sync);
+    }
+    if (hit_m) {
+        int64_t na0[3] = {-a0[0], -a0[1], -a0[2]};
+        int64_t na1[3] = {-a1[0], -a1[1], -a1[2]};
+        n += plane_half_db64(v, h, na0, na1, true, T, sh16, wsum16, lo, S, r, xm, ym_m, dy, run, sync);
+    }
+    return n;
+}
 }  // namespace splat_cube
 
 #ifndef SPLAT_CUBE_HOST
@@ -468,7 +730,8 @@ void kernel_main() {
     // Q: this processor's first buffer. Both dataflow processors of a tile run this kernel, each on its own cube
     // (Q = 0 and 5) and its own share of the deal; the normals and the deal are one copy that both of them load.
     constexpr uint32_t Q = get_compile_time_arg_val(base + 6);
-    constexpr uint32_t CB = S * S * S * 36, FB = MODE == 4 ? S * S * S * 12 : S * S * S * 24, PB = (MODE == 3 || MODE == 4) ? FB : MODE == 2 ? (R + 1) * 8 : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
+    constexpr uint32_t ACC64 = get_compile_time_arg_val(base + 7);
+    constexpr uint32_t CB = ACC64 ? (S * S * S * 24) : (S * S * S * 36), FB = MODE == 4 ? S * S * S * 12 : S * S * S * 24, PB = (MODE == 3 || MODE == 4) ? FB : MODE == 2 ? (R + 1) * 8 : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
     cb_reserve_back(cb_c, 1); cb_reserve_back(cb_p, 1);
@@ -498,14 +761,28 @@ void kernel_main() {
         for (uint32_t i = 0; i < n; ++i, deal += 4) {
             const uint32_t c = (uint32_t)deal[0];
             load(c);
-            if constexpr (MODE == 4) {
-                for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to j
-                    v[j] = splat_cube::flt32(v + 3 * j);
+            if constexpr (ACC64) {
+                int64_t* v64 = reinterpret_cast<int64_t*>(lc);
+                if constexpr (MODE == 4) {
+                    for (uint32_t j = 0; j < S * S * S * 3; ++j) {
+                        v[j] = splat_cube::flt64_f32(v64[j]);
+                    }
+                } else {
+                    for (uint32_t j = 0; j < S * S * S * 3; ++j) {
+                        const uint64_t f = splat_cube::flt64_f64(v64[j]);
+                        v[2 * j] = (uint32_t)f; v[2 * j + 1] = (uint32_t)(f >> 32);
+                    }
                 }
             } else {
-                for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to 2 j..
-                    const uint64_t f = splat_cube::flt(v + 3 * j);
-                    v[2 * j] = (uint32_t)f; v[2 * j + 1] = (uint32_t)(f >> 32);
+                if constexpr (MODE == 4) {
+                    for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to j
+                        v[j] = splat_cube::flt32(v + 3 * j);
+                    }
+                } else {
+                    for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to 2 j..
+                        const uint64_t f = splat_cube::flt(v + 3 * j);
+                        v[2 * j] = (uint32_t)f; v[2 * j + 1] = (uint32_t)(f >> 32);
+                    }
                 }
             }
             for (uint32_t o = 0; o < FB; o += CHUNK) noc_async_write(lc + o, sp.get_noc_addr(c, o), FB - o < CHUNK ? FB - o : CHUNK);
@@ -553,14 +830,25 @@ void kernel_main() {
                 if (next_o < nh) {
                     noc_async_read_page(next_o, sh, lh + next_hbuf * HBYTES);
                 }
-                splat_cube::plane_pair_db(
-                    v, reinterpret_cast<const uint32_t*>(cur_lh), (cur_o + 1 < nh), lo, S, R, xm,
-                    [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k, uint32_t slot) {
-                        const uint32_t off = x0 * 8, al = off & ~63u, at = lp + slot * PSLOT + k * SB;
-                        noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * 8);
-                        return reinterpret_cast<const uint32_t*>(at) + (off - al) / 4;
-                    },
-                    [] { noc_async_read_barrier(); });
+                if constexpr (ACC64) {
+                    splat_cube::plane_pair_db64(
+                        reinterpret_cast<int64_t*>(lc), reinterpret_cast<const uint32_t*>(cur_lh), (cur_o + 1 < nh), lo, S, R, xm,
+                        [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k, uint32_t slot) {
+                            const uint32_t off = x0 * 8, al = off & ~63u, at = lp + slot * PSLOT + k * SB;
+                            noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * 8);
+                            return reinterpret_cast<const uint32_t*>(at) + (off - al) / 4;
+                        },
+                        [] { noc_async_read_barrier(); });
+                } else {
+                    splat_cube::plane_pair_db(
+                        v, reinterpret_cast<const uint32_t*>(cur_lh), (cur_o + 1 < nh), lo, S, R, xm,
+                        [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k, uint32_t slot) {
+                            const uint32_t off = x0 * 8, al = off & ~63u, at = lp + slot * PSLOT + k * SB;
+                            noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * 8);
+                            return reinterpret_cast<const uint32_t*>(at) + (off - al) / 4;
+                        },
+                        [] { noc_async_read_barrier(); });
+                }
                 cur_o = next_o;
                 hbuf = next_hbuf;
             }

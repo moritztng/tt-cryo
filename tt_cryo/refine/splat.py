@@ -208,12 +208,16 @@ class Chip:
     stays in the chip's DRAM from batch to batch; a batch holds up to `planes` planes (nplanes()) and `images` images
     (fewer cost no rebuild)."""
 
-    def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024, procs=2):
+    def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024, procs=2, acc64=None):
         import ttnn
         from tt_cryo.primitives import core_split
 
         from ..primitives.kdir import kernel_dir
         self.ttnn, self.dev, self.r, self.pf, self.C, self.S, self.O, self.I = ttnn, dev, r, pf, C, C + 1, planes, images
+        if acc64 is None:
+            acc64 = os.environ.get("TT_RELION_SPLAT_ACC64", "0") == "1"
+        self.acc64 = bool(acc64)
+        self._vw = 6 if self.acc64 else 9                   # uint32 words per voxel (24 B vs 36 B)
         g = dev.compute_with_storage_grid_size()
         ncores, self.grid, cg1, cg2, _, _ = core_split.split_work_to_cores(g, g.x * g.y, 0)
         self.cores = [(x, y) for group in (cg1, cg2) for cr in group.ranges()
@@ -224,10 +228,10 @@ class Chip:
         tab, self.share, _ = deal(self.org, ncores * procs, C)
         self.tab = self._put(tab.reshape(1, -1))
         try:
-            self.vol = ttnn.zeros((len(self.org), self.S**3 * 9), dtype=ttnn.int32,
+            self.vol = ttnn.zeros((len(self.org), self.S**3 * self._vw), dtype=ttnn.int32,
                                   layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
         except Exception:
-            self.vol = self._put(np.zeros((len(self.org), self.S**3 * 9), np.uint32))
+            self.vol = self._put(np.zeros((len(self.org), self.S**3 * self._vw), np.uint32))
         self.out = None
         self.head, self.norm = self._put(np.zeros((2 * planes, HW), np.uint32)), self._put(np.zeros((1, planes * 3), np.uint32))
         self._hdr = np.zeros((2 * planes, HW), np.uint32)
@@ -250,7 +254,7 @@ class Chip:
 
         self._cbs = [_cb(3, self.O * 12), _cb(4, ob)]
         for p in range(self.procs):
-            self._cbs += [_cb(5 * p, self.S**3 * 36), _cb(5 * p + 1, 2 * (TM + 1) * row), _cb(5 * p + 2, 2 * HW * 4)]
+            self._cbs += [_cb(5 * p, self.S**3 * self._vw * 4), _cb(5 * p + 1, 2 * (TM + 1) * row), _cb(5 * p + 2, 2 * HW * 4)]
         self._ob = ob
         self._base_acc = (
             list(ttnn.TensorAccessorArgs(self.vol).get_compile_time_args()),
@@ -297,7 +301,7 @@ class Chip:
                 rt[x][y] = [first, n, nh]
             return ttnn.KernelDescriptor(
                 kernel_source=self.src, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=self.grid,
-                compile_time_args=args + [self.S, 8, mode, self.r, self.O * 12, ob, 5 * p], runtime_args=rt,
+                compile_time_args=args + [self.S, 8, mode, self.r, self.O * 12, ob, 5 * p, int(self.acc64)], runtime_args=rt,
                 common_runtime_args=common,
                 config=self._cfg_descs[p])
 
