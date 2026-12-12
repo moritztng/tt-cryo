@@ -250,6 +250,8 @@ class Chip:
         self._pred = {}                                     # (mode, r, pf) -> recent per-unit durations for SYNC_SLEEP
         self.slept_s = 0.0
         self.sync_spin_s = 0.0
+        self._inflight = None
+        self._async = os.environ.get("TT_RELION_SPLAT_ASYNC", "1") not in ("", "0")
         pbytes = 4 if self.bf16 else 8
         row = ((self.r + 1) * pbytes + 127) & ~63           # a source's row in L1 (reader.cpp SB); a plane reads TM + 1 at once
         ob = int(self.tab.shape[-1]) * 4
@@ -271,8 +273,59 @@ class Chip:
         self._sec_acc_cache = {}
         self._cfg_descs = (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
 
+    def flush(self):
+        """Wait for any in-flight async splat batch on CQ-0 and release its temporary device buffers."""
+        inf = getattr(self, "_inflight", None)
+        if inf is None:
+            return
+        self._inflight = None
+        ev, img_t, t0, nh = inf
+        try:
+            sync_sleep = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0"))
+            pred_key = (2, self.r, self.pf)
+            per = max(int(nh), 1)
+            slept = 0.0
+            if sync_sleep > 0.0:
+                p = self._pred.get(pred_key)
+                if p:
+                    q = float(os.environ.get("TT_RELION_SYNC_QUANTILE", "0"))
+                    sp = sorted(p)
+                    est = sp[min(len(sp) - 1, max(0, int(q * (len(sp) - 1))))] if q > 0.0 else sp[0]
+                    d = t0 + sync_sleep * est * per - time.perf_counter()
+                    if d > 0.0003:
+                        d = min(d, 4.0)
+                        time.sleep(d)
+                        slept = d
+                        self.slept_s += d
+            t_sync = time.perf_counter()
+            if ev is not None:
+                self.ttnn.event_synchronize(ev)
+            else:
+                self.ttnn.synchronize_device(self.dev)
+            t1 = time.perf_counter()
+            self.sync_spin_s += t1 - t_sync
+            dt = t1 - t0
+            if sync_sleep > 0.0:
+                p = self._pred.setdefault(pred_key, None)
+                if p is None:
+                    self._pred[pred_key] = []
+                elif slept > 0.0 and (t1 - t_sync) < 0.0005:
+                    if p:
+                        p.append(min(p) * 0.98)
+                        p[:] = p[-8:]
+                elif dt < 10.0 and (not p or (dt / per) < 4.0 * max(p)):
+                    p.append(dt / per)
+                    p[:] = p[-8:]
+        finally:
+            if img_t is not None:
+                try:
+                    self.ttnn.deallocate(img_t)
+                except Exception:
+                    pass
+
     def close(self):
         """Explicitly release device DRAM buffers before re-creating a larger volume or closing the device."""
+        self.flush()
         for attr in ("vol", "out", "tab", "head", "norm"):
             t = getattr(self, attr, None)
             if t is not None:
@@ -288,7 +341,7 @@ class Chip:
         return ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(a).view(np.int32)), dtype=ttnn.int32,
                                layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
 
-    def _run(self, mode, nh, second):
+    def _enqueue(self, mode, nh, second):
         ttnn = self.ttnn
         io = [self.vol, second, self.head, self.norm, self.tab]
         ob = self._ob
@@ -311,8 +364,12 @@ class Chip:
                 common_runtime_args=common,
                 config=self._cfg_descs[p])
 
-        t0 = time.perf_counter()
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel(p) for p in range(self.procs)], semaphores=[], cbs=self._cbs))
+
+    def _run(self, mode, nh, second):
+        ttnn = self.ttnn
+        t0 = time.perf_counter()
+        self._enqueue(mode, nh, second)
         sync_sleep = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0"))
         pred_key = (mode, self.r, self.pf)
         per = max(int(nh), 1) if mode == 2 else 1
@@ -376,6 +433,7 @@ class Chip:
                 img_u32 = pack_f32_to_bf16_u32(rows).reshape(n * R, W)
         else:
             img_u32 = np.ascontiguousarray(rows, np.float32).reshape(n * R, W * 2).view(np.uint32)
+        self.flush()
         old_head, old_norm = self.head, self.norm
         self.head, self.norm, img_t = self._put(hdr), self._put(nrm), self._put(img_u32)
         if old_head is not None:
@@ -383,18 +441,25 @@ class Chip:
         if old_norm is not None:
             self.ttnn.deallocate(old_norm)
         t1 = time.perf_counter()
-        try:
-            self._run(2, nh_new, img_t)
-        finally:
-            self.ttnn.deallocate(img_t)
+        if self._async:
+            self._enqueue(2, nh_new, img_t)
+            ev = self.ttnn.record_event(self.dev, 0)
+            self._inflight = (ev, img_t, t1, nh_new)
+        else:
+            try:
+                self._run(2, nh_new, img_t)
+            finally:
+                self.ttnn.deallocate(img_t)
         self.t = (t1 - t0, time.perf_counter() - t1)
 
     def words(self):
         """The integer sums as they are on the chip, uint32 [cubes, S^3 * 9] (Host.sums)."""
+        self.flush()
         return np.ascontiguousarray(self.ttnn.to_torch(self.vol).numpy()).view(np.uint32).reshape(len(self.org), -1)
 
     def read_cubes(self):
         """Compact cube sums float64 [n_cubes, S^3 * 3]; the resident sums are zero afterwards."""
+        self.flush()
         out = self.ttnn.allocate_tensor_on_device(
             self.ttnn.Shape([len(self.org), self.S**3 * 6]),
             self.ttnn.int32, self.ttnn.ROW_MAJOR_LAYOUT, self.dev, self.ttnn.DRAM_MEMORY_CONFIG,
@@ -410,6 +475,7 @@ class Chip:
 
     def read_cubes_f32(self):
         """Compact cube sums float32 [n_cubes, S^3 * 3]; halves D2H vs float64; resident sums zero afterwards."""
+        self.flush()
         out = self.ttnn.allocate_tensor_on_device(
             self.ttnn.Shape([len(self.org), self.S**3 * 3]),
             self.ttnn.int32, self.ttnn.ROW_MAJOR_LAYOUT, self.dev, self.ttnn.DRAM_MEMORY_CONFIG,

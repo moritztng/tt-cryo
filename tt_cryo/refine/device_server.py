@@ -624,6 +624,8 @@ def main():
             pr, own, nsh, nrow = req.get("prior"), req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
             buf, sizes, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out) = _d2_views(req, shm, np)
             if req.get("model_sent"):
+                if spl is not None and hasattr(spl, "flush"):
+                    spl.flush()
                 if spl is not None and nvox * 64 > 6 * (1 << 30):
                     if hasattr(spl, "close"):
                         spl.close()
