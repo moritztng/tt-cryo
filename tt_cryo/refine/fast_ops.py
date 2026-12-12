@@ -1416,25 +1416,68 @@ int own_window_cut_scatter_c(
     return 0;
 }
 
-void gather_img3_c(const float *xr, const float *xi, const float *w,
-                   const int32_t *keep, float *out_xr, float *out_xi, float *out_w,
-                   int N, int src_P, int dst_P, float corr_scale) {
+void gather_img3_c(const float * __restrict__ xr, const float * __restrict__ xi, const float * __restrict__ w,
+                   const int32_t * __restrict__ keep, float * __restrict__ out_xr, float * __restrict__ out_xi,
+                   float * __restrict__ out_w, int N, int src_P, int dst_P, float corr_scale) {
+    const int scale_one = (corr_scale == 1.0f);
+#if defined(__AVX512F__)
+    const __m512 vscale = _mm512_set1_ps(corr_scale);
+    const __m512i vstep16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+#elif defined(__AVX2__)
+    const __m256 vscale8 = _mm256_set1_ps(corr_scale);
+#endif
     for (int i = 0; i < N; i++) {
-        const float *sr = xr + (size_t)i * src_P;
-        const float *si = xi + (size_t)i * src_P;
-        const float *sw = w  + (size_t)i * src_P;
-        float *dr = out_xr + (size_t)i * dst_P;
-        float *di = out_xi + (size_t)i * dst_P;
-        float *dw = out_w  + (size_t)i * dst_P;
-        if (corr_scale == 1.0f) {
-            for (int j = 0; j < dst_P; j++) {
+        const float * __restrict__ sr = xr + (size_t)i * src_P;
+        const float * __restrict__ si = xi + (size_t)i * src_P;
+        const float * __restrict__ sw = w  + (size_t)i * src_P;
+        float * __restrict__ dr = out_xr + (size_t)i * dst_P;
+        float * __restrict__ di = out_xi + (size_t)i * dst_P;
+        float * __restrict__ dw = out_w  + (size_t)i * dst_P;
+        int j = 0;
+#if defined(__AVX512F__)
+        for (; j + 16 <= dst_P; j += 16) {
+            __m512i vk = _mm512_loadu_si512((const void *)(keep + j));
+            const int k0 = keep[j];
+            __m512 vr, vi, vw;
+            if (_mm512_cmpeq_epi32_mask(vk, _mm512_add_epi32(_mm512_set1_epi32(k0), vstep16)) == 0xFFFFu) {
+                vr = _mm512_loadu_ps(sr + k0);
+                vi = _mm512_loadu_ps(si + k0);
+                vw = _mm512_loadu_ps(sw + k0);
+            } else {
+                vr = _mm512_i32gather_ps(vk, sr, 4);
+                vi = _mm512_i32gather_ps(vk, si, 4);
+                vw = _mm512_i32gather_ps(vk, sw, 4);
+            }
+            if (!scale_one) {
+                vw = _mm512_mul_ps(vw, vscale);
+            }
+            _mm512_storeu_ps(dr + j, vr);
+            _mm512_storeu_ps(di + j, vi);
+            _mm512_storeu_ps(dw + j, vw);
+        }
+#elif defined(__AVX2__)
+        for (; j + 8 <= dst_P; j += 8) {
+            __m256i vk = _mm256_loadu_si256((const __m256i *)(keep + j));
+            __m256 vr = _mm256_i32gather_ps(sr, vk, 4);
+            __m256 vi = _mm256_i32gather_ps(si, vk, 4);
+            __m256 vw = _mm256_i32gather_ps(sw, vk, 4);
+            if (!scale_one) {
+                vw = _mm256_mul_ps(vw, vscale8);
+            }
+            _mm256_storeu_ps(dr + j, vr);
+            _mm256_storeu_ps(di + j, vi);
+            _mm256_storeu_ps(dw + j, vw);
+        }
+#endif
+        if (scale_one) {
+            for (; j < dst_P; j++) {
                 int k = keep[j];
                 dr[j] = sr[k];
                 di[j] = si[k];
                 dw[j] = sw[k];
             }
         } else {
-            for (int j = 0; j < dst_P; j++) {
+            for (; j < dst_P; j++) {
                 int k = keep[j];
                 dr[j] = sr[k];
                 di[j] = si[k];
