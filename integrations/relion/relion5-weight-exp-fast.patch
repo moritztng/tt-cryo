@@ -1,11 +1,96 @@
 diff --git a/src/acc/cpu/cpu_kernels/helper.h b/src/acc/cpu/cpu_kernels/helper.h
 --- a/src/acc/cpu/cpu_kernels/helper.h
 +++ b/src/acc/cpu/cpu_kernels/helper.h
-@@ -25,19 +25,79 @@
+@@ -13,6 +13,69 @@
+ namespace CpuKernels
+ {
+ 
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++#include <immintrin.h>
++#pragma GCC push_options
++#pragma GCC target("avx512f,avx512bw,avx512vl")
++static __attribute__((noinline)) void tt_weights_exponent_coarse_f32_avx512(
++		float *g_weights,
++		const float *g_pdf_orientation,
++		const bool *g_pdf_orientation_zeros,
++		const float *g_pdf_offset,
++		const bool *g_pdf_offset_zeros,
++		float g_min_diff2,
++		unsigned long nr_coarse_trans,
++		size_t max_idx)
++{
++	const float lowest = std::numeric_limits<float>::lowest();
++	const __m512 vlowest = _mm512_set1_ps(lowest);
++	const __m512 vmin = _mm512_set1_ps(g_min_diff2);
++	size_t idx = 0;
++	for (unsigned long iorient = 0; idx < max_idx; iorient++)
++	{
++		const size_t rem = max_idx - idx;
++		const unsigned long n_tr = (rem < (size_t)nr_coarse_trans) ? (unsigned long)rem : nr_coarse_trans;
++		float *w = g_weights + idx;
++		if (g_pdf_orientation_zeros[iorient])
++		{
++			unsigned long itrans = 0;
++			for (; itrans + 16 <= n_tr; itrans += 16)
++				_mm512_storeu_ps(w + itrans, vlowest);
++			for (; itrans < n_tr; itrans++)
++				w[itrans] = lowest;
++		}
++		else
++		{
++			const float pdf_o = g_pdf_orientation[iorient];
++			const __m512 vpdf_o = _mm512_set1_ps(pdf_o);
++			unsigned long itrans = 0;
++			for (; itrans + 16 <= n_tr; itrans += 16)
++			{
++				__m512 vdiff2 = _mm512_loadu_ps(w + itrans);
++				__m512 voff = _mm512_loadu_ps(g_pdf_offset + itrans);
++				__m128i vz = _mm_loadu_si128((const __m128i *)(g_pdf_offset_zeros + itrans));
++				__mmask16 m_z = _mm_test_epi8_mask(vz, vz);
++				__mmask16 m_lt = _mm512_cmp_ps_mask(vdiff2, vmin, _CMP_LT_OQ);
++				__mmask16 m_ok = (__mmask16)(~(m_lt | m_z));
++				__m512 vbase = _mm512_add_ps(_mm512_add_ps(vpdf_o, voff), vmin);
++				__m512 vres = _mm512_mask_sub_ps(vlowest, m_ok, vbase, vdiff2);
++				_mm512_storeu_ps(w + itrans, vres);
++			}
++			for (; itrans < n_tr; itrans++)
++			{
++				const float diff2 = w[itrans];
++				if (diff2 < g_min_diff2 || g_pdf_offset_zeros[itrans])
++					w[itrans] = lowest;
++				else
++					w[itrans] = pdf_o + g_pdf_offset[itrans] + g_min_diff2 - diff2;
++			}
++		}
++		idx += n_tr;
++	}
++}
++#pragma GCC pop_options
++#endif
++
+ template<typename T>
+ void weights_exponent_coarse(
+ 		T *g_pdf_orientation,
+@@ -25,19 +88,94 @@
  		unsigned long  nr_coarse_trans,
  		size_t max_idx)
  {
 -	for (size_t idx = 0; idx < max_idx; idx++)
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++	if (sizeof(T) == sizeof(float) && max_idx >= 16 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl"))
++	{
++		tt_weights_exponent_coarse_f32_avx512(
++			(float *)g_weights,
++			(const float *)g_pdf_orientation,
++			g_pdf_orientation_zeros,
++			(const float *)g_pdf_offset,
++			g_pdf_offset_zeros,
++			(float)g_min_diff2,
++			nr_coarse_trans,
++			max_idx);
++		return;
++	}
++#endif
 +	const T lowest = std::numeric_limits<T>::lowest();
 +	size_t idx = 0;
 +	for (unsigned long iorient = 0; idx < max_idx; iorient++)
@@ -89,7 +174,7 @@ diff --git a/src/acc/cpu/cpu_kernels/helper.h b/src/acc/cpu/cpu_kernels/helper.h
  
  template<typename T>
  void exponentiate(
-@@ -45,6 +67,13 @@
+@@ -45,6 +183,13 @@
  		T add,
  		size_t size)
  {
@@ -106,9 +191,117 @@ diff --git a/src/acc/cpu/cpu_kernels/helper.h b/src/acc/cpu/cpu_kernels/helper.h
 diff --git a/src/acc/cpu/cpu_kernels/helper.cpp b/src/acc/cpu/cpu_kernels/helper.cpp
 --- a/src/acc/cpu/cpu_kernels/helper.cpp
 +++ b/src/acc/cpu/cpu_kernels/helper.cpp
-@@ -40,22 +40,46 @@
+@@ -20,6 +20,82 @@
+ namespace CpuKernels
+ {
+ 
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++#include <immintrin.h>
++#pragma GCC push_options
++#pragma GCC target("avx512f")
++static __attribute__((noinline)) void tt_exponentiate_weights_fine_f32_avx512(
++		const float *g_pdf_orientation,
++		const bool *g_pdf_orientation_zeros,
++		const float *g_pdf_offset,
++		const bool *g_pdf_offset_zeros,
++		float *g_weights,
++		float min_diff2,
++		unsigned long oversamples_trans,
++		const unsigned long *d_rot_id,
++		const unsigned long *d_trans_idx,
++		const unsigned long *d_job_idx,
++		const unsigned long *d_job_num,
++		long int job_num)
++{
++	const float lowest = std::numeric_limits<float>::lowest();
++	const __m512 vlowest = _mm512_set1_ps(lowest);
++	const __m512 vmin = _mm512_set1_ps(min_diff2);
++	for (long int jobid = 0; jobid < job_num; jobid++)
++	{
++		long int pos = d_job_idx[jobid];
++		long int ix = d_rot_id[pos];
++		long int iy = d_trans_idx[pos];
++		long int in = d_job_num[jobid];
++		float *w = g_weights + pos;
++		if (g_pdf_orientation_zeros[ix])
++		{
++			long int itrans = 0;
++			for (; itrans + 16 <= in; itrans += 16)
++				_mm512_storeu_ps(w + itrans, vlowest);
++			if (itrans < in)
++			{
++				__mmask16 m = (__mmask16)((1u << (in - itrans)) - 1u);
++				_mm512_mask_storeu_ps(w + itrans, m, vlowest);
++			}
++			continue;
++		}
++		const float pdf_ori = g_pdf_orientation[ix];
++		long int c_itrans = iy / (long int)oversamples_trans;
++		long int rem = (long int)oversamples_trans - (iy % (long int)oversamples_trans);
++		long int itrans = 0;
++		while (itrans < in)
++		{
++			long int chunk = in - itrans;
++			if (chunk > rem) chunk = rem;
++			float *wc = w + itrans;
++			if (g_pdf_offset_zeros[c_itrans])
++			{
++				long int k = 0;
++				for (; k + 16 <= chunk; k += 16)
++					_mm512_storeu_ps(wc + k, vlowest);
++				if (k < chunk)
++				{
++					__mmask16 m = (__mmask16)((1u << (chunk - k)) - 1u);
++					_mm512_mask_storeu_ps(wc + k, m, vlowest);
++				}
++			}
++			else
++			{
++				const float base = (pdf_ori + g_pdf_offset[c_itrans]) + min_diff2;
++				const __m512 vbase = _mm512_set1_ps(base);
++				long int k = 0;
++				for (; k + 16 <= chunk; k += 16)
++				{
++					__m512 vv = _mm512_loadu_ps(wc + k);
++					__mmask16 m_ok = _mm512_cmp_ps_mask(vv, vmin, _CMP_GE_OQ);
++					__m512 vres = _mm512_mask_sub_ps(vlowest, m_ok, vbase, vv);
++					_mm512_storeu_ps(wc + k, vres);
++				}
++				if (k < chunk)
++				{
++					__mmask16 m = (__mmask16)((1u << (chunk - k)) - 1u);
++					__m512 vv = _mm512_maskz_loadu_ps(m, wc + k);
++					__mmask16 m_ok = _mm512_mask_cmp_ps_mask(m, vv, vmin, _CMP_GE_OQ);
++					__m512 vres = _mm512_mask_sub_ps(vlowest, m_ok, vbase, vv);
++					_mm512_mask_storeu_ps(wc + k, m, vres);
++				}
++			}
++			itrans += chunk;
++			c_itrans++;
++			rem = (long int)oversamples_trans;
++		}
++	}
++}
++#pragma GCC pop_options
++#endif
++
+ /*
+  * This draft of a kernel assumes input that has jobs which have a single orientation and sequential translations within each job.
+  *
+@@ -40,22 +116,58 @@
  		long int job_num)
  {
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++	if (job_num > 0 && __builtin_cpu_supports("avx512f"))
++	{
++		tt_exponentiate_weights_fine_f32_avx512(
++			g_pdf_orientation, g_pdf_orientation_zeros,
++			g_pdf_offset, g_pdf_offset_zeros,
++			g_weights, min_diff2, oversamples_trans,
++			d_rot_id, d_trans_idx, d_job_idx, d_job_num, job_num);
++		return;
++	}
++#endif
 +	const XFLOAT lowest = std::numeric_limits<XFLOAT>::lowest();
  	for (long int jobid=0; jobid<job_num; jobid++)
  	{
