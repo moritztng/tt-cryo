@@ -2564,7 +2564,7 @@ def native_d2_chips():
 
 def native_d2_static(mdl_mv, geom, image_size):
     """What every batch of a group (one model, one image geometry) sends alike, for the bridge's own d2, as
-    _resident_d2 would make it: (model [key, X, Y, Z, initY, initZ, maxR2, pf, nvox], x [Pk], y [Pk], keep int32 [Pk]
+    _resident_d2 would make it: (model JSON [key, X, Y, Z, initY, initZ, maxR2, pf, nvox], x [Pk], y [Pk], keep int32 [Pk]
     or None (all pixels), inv int32 (pixels outside keep), ires float32 [Pk] or None, neg int32 (pixels in no shell),
     shells, img (0 f32, 1 bf16, 2 fp16), rows_f32, cap), or None while the pixel set is not known yet. inv and neg are
     indices into the full image: a batch that weights one of them goes the Python way (which widens keep, or drops
@@ -2592,8 +2592,8 @@ def native_d2_static(mdl_mv, geom, image_size):
     i32 = lambda a: None if a is None else np.ascontiguousarray(a, np.int32)  # noqa: E731
     img = 1 if _SHM_BF16 else 2 if _SHM_FP16 else 0
     rows_f32 = bool(_SHELL_F32 and (not _native_wavg_fused or _native_wavg_fused_f32))
-    return (model, np.ascontiguousarray(xk, np.float32), np.ascontiguousarray(yk, np.float32), i32(keep), i32(inv),
-            ires, i32(neg), nsh, img, int(rows_f32), _CAND_CAP)
+    return (json.dumps(model, separators=(",", ":")), np.ascontiguousarray(xk, np.float32),
+            np.ascontiguousarray(yk, np.float32), i32(keep), i32(inv), ires, i32(neg), nsh, img, int(rows_f32), _CAND_CAP)
 
 
 def native_d2_claim(full):
@@ -2607,6 +2607,11 @@ def native_d2_claim(full):
         s.t_sent = time.time()
     _tl.__dict__.pop("t_res", None)     # the bridge books its own lead gap (native_d2_done)
     return _srv.index(s)
+
+
+def native_d2_back(i):
+    """The bridge gives chip i back without a batch (the chip did not hold the model: the batch comes this way)."""
+    _done(_srv[i])
 
 
 def native_d2_done(i, n, fine, lead_s, rt_s, copy_s, lead_gap_s):

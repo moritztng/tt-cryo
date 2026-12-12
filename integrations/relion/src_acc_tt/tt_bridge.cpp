@@ -15,6 +15,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <string>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -220,6 +227,13 @@ namespace
 		bool led = false;
 		int running = 0;                        // batches cut and not yet home: the group stays
 		double t_open = 0.;                     // the last cut: the wait for partners runs from here
+		// TT_RELION_NATIVE_D2: relion.native_d2_static for this group (st 0 not asked, 1 usable, -1 ask again)
+		int st = 0, img = 0;
+		std::string model;
+		std::vector<float> x, y, ires;
+		std::vector<int32_t> keep, inv, neg;
+		long nsh = 0, cap = 0;
+		bool rows_f32 = false;
 	};
 
 	struct Queue
@@ -591,6 +605,411 @@ namespace
 		fine_out = fine;
 	}
 
+
+	// ---- The bridge's own d2 (TT_RELION_NATIVE_D2=1, relion.native_d2_*) ----
+	// A batch of particles on their own orientation sets (coarse candidates, or fine blocks with their shell rows) goes
+	// to the chip from here, over a connection of the bridge's own to the chip's listen server, written from the packed
+	// batch straight into a shared segment. The interpreter only books the chip and takes it back.
+	struct D2Chip
+	{
+		int fd = -1;
+		std::mutex wmu, tmu;
+		std::condition_variable tcv;
+		unsigned long sent = 0, got = 0;        // requests written / replies read: replies come in that order
+		struct Seg { std::string name; char *p = nullptr; size_t sz = 0; bool busy = false, used = false; } seg[2];
+		std::vector<std::string> drop;          // segments replaced: the server holds them until told
+		std::string rbuf;
+	};
+	struct D2
+	{
+		int on = -1;                            // -1 not set up yet, 0 off, 1 on
+		std::mutex mu;
+		PyObject *chips = nullptr, *stat = nullptr, *claim = nullptr, *done = nullptr, *back = nullptr;
+		std::vector<std::unique_ptr<D2Chip>> c;
+		std::atomic<unsigned long> gen{0};
+		double window = 0.;
+	};
+	D2 &D = *new D2;
+
+	bool d2Up()
+	{
+		if (D.on >= 0) return D.on == 1;
+		std::lock_guard<std::mutex> lock(D.mu);
+		if (D.on >= 0) return D.on == 1;
+		D.on = 0;
+		if (D.chips == nullptr) return false;
+		PyGILState_STATE gil = PyGILState_Ensure();
+		PyObject *res = PyObject_CallObject(D.chips, nullptr);
+		std::vector<std::string> paths;
+		if (res != nullptr && PyList_Check(res))
+			for (Py_ssize_t i = 0; i < PyList_GET_SIZE(res); i++)
+				if (const char *s = PyUnicode_AsUTF8(PyList_GET_ITEM(res, i))) paths.emplace_back(s);
+		if (res == nullptr) PyErr_Print();
+		Py_XDECREF(res);
+		PyGILState_Release(gil);
+		if (paths.empty()) return false;
+		for (const std::string &p : paths)
+		{
+			auto c = std::make_unique<D2Chip>();
+			c->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+			sockaddr_un a{};
+			a.sun_family = AF_UNIX;
+			std::strncpy(a.sun_path, p.c_str(), sizeof(a.sun_path) - 1);
+			if (c->fd < 0 || connect(c->fd, (sockaddr*)&a, sizeof(a)) != 0)
+			{
+				std::fprintf(stderr, "TTBridge: native d2 cannot reach %s, the batches go through relion.py\n", p.c_str());
+				for (auto &d : D.c) close(d->fd);
+				D.c.clear();
+				if (c->fd >= 0) close(c->fd);
+				return false;
+			}
+			D.c.push_back(std::move(c));
+		}
+		const char *win = std::getenv("TT_RELION_CAND_WINDOW");
+		D.window = std::atof(win ? win : "0");
+		D.on = 1;
+		std::fprintf(stderr, "TTBridge: native d2 on (%zu chips)\n", D.c.size());
+		return true;
+	}
+
+	template <class T>
+	bool d2Vec(PyObject *o, std::vector<T> &v)
+	{
+		v.clear();
+		if (o == Py_None) return true;
+		Py_buffer b;
+		if (PyObject_GetBuffer(o, &b, PyBUF_C_CONTIGUOUS) != 0) return false;
+		const bool ok = b.itemsize == (Py_ssize_t)sizeof(T);
+		if (ok) v.assign((const T*)b.buf, (const T*)b.buf + b.len / (Py_ssize_t)sizeof(T));
+		PyBuffer_Release(&b);
+		return ok;
+	}
+
+	// relion.native_d2_static for the group, with the interpreter lock taken here.
+	void d2Static(Group &g, const float *mdl)
+	{
+		PyGILState_STATE gil = PyGILState_Ensure();
+		PyObject *mv = PyMemoryView_FromMemory((char*)mdl, g.nvox * 2 * 4, PyBUF_READ);
+		PyObject *res = mv ? PyObject_CallFunction(D.stat, "O(iiiiiiifii)l", mv, g.geom[0], g.geom[1], g.geom[2],
+			g.geom[3], g.geom[4], g.geom[5], g.geom[6], (double)g.pf, g.geom[7], g.geom[8], g.image_size) : nullptr;
+		g.st = -1;
+		PyObject *m, *x, *y, *k, *iv, *ir, *ng;
+		long nsh = 0, cap = 0;
+		int img = 0, rf = 0;
+		if (res != nullptr && res != Py_None
+		    && PyArg_ParseTuple(res, "OOOOOOOliil", &m, &x, &y, &k, &iv, &ir, &ng, &nsh, &img, &rf, &cap)
+		    && PyUnicode_Check(m) && d2Vec(x, g.x) && d2Vec(y, g.y) && d2Vec(k, g.keep) && d2Vec(iv, g.inv)
+		    && d2Vec(ir, g.ires) && d2Vec(ng, g.neg))
+		{
+			g.model = PyUnicode_AsUTF8(m);
+			g.nsh = nsh; g.img = img; g.rows_f32 = rf != 0; g.cap = cap;
+			g.st = 1;
+		}
+		if (PyErr_Occurred()) PyErr_Print();
+		Py_XDECREF(res);
+		Py_XDECREF(mv);
+		PyGILState_Release(gil);
+	}
+
+	bool d2Hits(const std::vector<float> &w, long n, long S, const std::vector<int32_t> &px)
+	{
+		for (long i = 0; i < n; i++)
+			for (int32_t p : px)
+				if (w[(size_t)(i * S + p)] != 0.f) return true;
+		return false;
+	}
+
+	// Whether this packed batch goes the bridge's own way: particles on their own sets (as relion._use_own_counts
+	// with TT_RELION_OWN_DIRECT), float32 images, and no weighted pixel outside the group's set.
+	bool d2Eligible(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2],
+	                bool same, long fine)
+	{
+		if (D.on == 0 || same || g.multi2d || !d2Up()) return false;
+		const long n = (long)b.size();
+		for (long i = 0; i < n; i++)
+			if (cnt[1][(size_t)i] > 512) return false;
+		if (g.st != 1) d2Static(g, b[0]->mdl);
+		if (g.st != 1 || g.img != 0) return false;
+		if (!g.inv.empty() && d2Hits(buf[7], n, g.image_size, g.inv))
+		{
+			g.st = -1;                          // relion.py widens the set: ask again after this batch
+			return false;
+		}
+		if (!g.cand && fine == n && g.nsh > 0 && !g.neg.empty() && d2Hits(buf[7], n, g.image_size, g.neg))
+			return false;                       // no shell rows for this batch: relion.py keeps its fine items
+		return true;
+	}
+
+	int d2Claim(bool full)
+	{
+		PyGILState_STATE gil = PyGILState_Ensure();
+		PyObject *res = PyObject_CallFunction(D.claim, "i", (int)full);
+		long v = res ? PyLong_AsLong(res) : -1;
+		if (PyErr_Occurred()) { PyErr_Print(); v = -1; }
+		Py_XDECREF(res);
+		PyGILState_Release(gil);
+		return (int)v;
+	}
+
+	int claimWaitD2(std::unique_lock<std::mutex> &lk, bool full)
+	{
+		for (;;)
+		{
+			const unsigned long e = Q.epoch.load();
+			const int got = d2Claim(full);
+			if (got >= 0) return got;
+			lk.lock();
+			awaitChip(lk, got == -2 ? 0 : -1, e, []{ return false; });
+			lk.unlock();
+		}
+	}
+
+	bool d2Line(D2Chip &c, std::string &line)
+	{
+		for (;;)
+		{
+			const size_t nl = c.rbuf.find('\n');
+			if (nl != std::string::npos)
+			{
+				line.assign(c.rbuf, 0, nl);
+				c.rbuf.erase(0, nl + 1);
+				return true;
+			}
+			char tmp[4096];
+			const ssize_t r = recv(c.fd, tmp, sizeof(tmp), 0);
+			if (r <= 0) return false;
+			c.rbuf.append(tmp, (size_t)r);
+		}
+	}
+
+	bool d2Write(int fd, const std::string &s)
+	{
+		size_t off = 0;
+		while (off < s.size())
+		{
+			const ssize_t w = send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
+			if (w <= 0) return false;
+			off += (size_t)w;
+		}
+		return true;
+	}
+
+	// The batch on chip ci (booked at t_cl). False: the chip did not hold the model or the link failed, the chip is
+	// given back and the batch goes through relion.py.
+	bool d2Run(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2], long fine,
+	           int ci, double t_cl)
+	{
+		const double t0 = now();
+		D2Chip &c = *D.c[(size_t)ci];
+		const long n = (long)b.size(), S = g.image_size, Pk = (long)g.x.size();
+		const std::vector<long> &on = cnt[0], &tn = cnt[1];
+		const bool cand = g.cand, sh = !cand && fine == n && g.nsh > 0;
+		long O = 0, R = 0, nout = 0, nrow = 0;
+		for (long i = 0; i < n; i++) { O += on[(size_t)i]; R += tn[(size_t)i]; nout += tn[(size_t)i] * on[(size_t)i]; nrow += (tn[(size_t)i] + 1) * on[(size_t)i]; }
+		nrow = sh ? nrow * g.nsh : 0;
+		const long img = n * Pk;
+		const long out_words = cand ? 3 * g.cap + 2 * n : nout + (nrow ? (g.rows_f32 ? nrow : 1 + 2 * nrow) : 0);
+		const long in_words = 9 * O + 2 * Pk + 3 * img + 3 * R + (cand ? O + R : sh ? Pk : 0);
+		const size_t need = 4 * (size_t)(in_words + out_words);
+		if ((long)buf[0].size() != 9 * O || (long)buf[2].size() != R || (cand && ((long)buf[1].size() != O || (long)buf[4].size() != R)))
+			return false;                       // (never: packBatch's layout)
+		int k;
+		{
+			std::unique_lock<std::mutex> tl(c.tmu);
+			c.tcv.wait(tl, [&]{ return !c.seg[0].busy || !c.seg[1].busy; });
+			k = c.seg[0].busy ? 1 : 0;
+			c.seg[k].busy = true;
+		}
+		D2Chip::Seg &sg = c.seg[k];
+		auto give = [&](bool ok) {
+			{
+				std::lock_guard<std::mutex> tl(c.tmu);
+				sg.busy = false;
+			}
+			c.tcv.notify_all();
+			return ok;
+		};
+		if (sg.sz < need)
+		{
+			if (sg.p != nullptr)
+			{
+				munmap(sg.p, sg.sz);
+				if (sg.used) { std::lock_guard<std::mutex> wl(c.wmu); c.drop.push_back(sg.name); }
+				else shm_unlink(("/" + sg.name).c_str());
+			}
+			sg.p = nullptr;
+			sg.sz = need + need / 2;
+			sg.name = "tmx3d2_" + std::to_string(getpid()) + "_" + std::to_string(ci) + "_" + std::to_string(D.gen++);
+			const int fd = shm_open(("/" + sg.name).c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+			if (fd < 0 || ftruncate(fd, (off_t)sg.sz) != 0
+			    || (sg.p = (char*)mmap(nullptr, sg.sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED)
+			{
+				if (fd >= 0) { close(fd); shm_unlink(("/" + sg.name).c_str()); }
+				sg.p = nullptr; sg.sz = 0;
+				PyGILState_STATE gil = PyGILState_Ensure();
+				PyObject *r = PyObject_CallFunction(D.back, "i", ci);
+				if (r == nullptr) PyErr_Print();
+				Py_XDECREF(r);
+				PyGILState_Release(gil);
+				return give(false);
+			}
+			close(fd);
+			sg.used = false;
+		}
+		// eul | x | y | ir, ii, w * 0.5 on the kept pixels | tx | ty | particle | lo, lt or ires | out
+		float *p = (float*)sg.p;
+		long o = 0;
+		std::memcpy(p + o, buf[0].data(), 4 * (size_t)(9 * O)); o += 9 * O;
+		std::memcpy(p + o, g.x.data(), 4 * (size_t)Pk); o += Pk;
+		std::memcpy(p + o, g.y.data(), 4 * (size_t)Pk); o += Pk;
+		{
+			float *dr = p + o, *di = dr + img, *dw = di + img;
+			const int32_t *kp = g.keep.empty() ? nullptr : g.keep.data();
+			for (long i = 0; i < n; i++)
+			{
+				const float *sr = buf[5].data() + i * S, *si = buf[6].data() + i * S, *sw = buf[7].data() + i * S;
+				float *r_ = dr + i * Pk, *i_ = di + i * Pk, *w_ = dw + i * Pk;
+				if (kp == nullptr)
+					for (long j = 0; j < Pk; j++) { r_[j] = sr[j]; i_[j] = si[j]; w_[j] = sw[j] * 0.5f; }
+				else
+					for (long j = 0; j < Pk; j++) { const long q = kp[j]; r_[j] = sr[q]; i_[j] = si[q]; w_[j] = sw[q] * 0.5f; }
+			}
+			o += 3 * img;
+		}
+		std::memcpy(p + o, buf[2].data(), 4 * (size_t)R); o += R;
+		std::memcpy(p + o, buf[3].data(), 4 * (size_t)R); o += R;
+		for (long i = 0, r = 0; i < n; i++)
+			for (long t = 0; t < tn[(size_t)i]; t++) p[o + r++] = (float)i;
+		o += R;
+		if (cand)
+		{
+			std::memcpy(p + o, buf[1].data(), 4 * (size_t)O); o += O;
+			std::memcpy(p + o, buf[4].data(), 4 * (size_t)R); o += R;
+		}
+		else if (sh)
+		{
+			std::memcpy(p + o, g.ires.data(), 4 * (size_t)Pk); o += Pk;
+		}
+		std::string req = "{\"op\":\"d2\",\"shm\":\"" + sg.name + "\",\"dims\":[" + std::to_string(n) + "," + std::to_string(R)
+			+ "," + std::to_string(O) + "," + std::to_string(Pk) + "],\"model\":" + g.model + ",\"model_sent\":false,\"own\":[";
+		for (long i = 0; i < n; i++) req += (i ? "," : "") + std::to_string(on[(size_t)i]);
+		req += "],\"own_out\":" + std::to_string(nout);
+		if (cand)
+		{
+			char w[64];
+			std::snprintf(w, sizeof(w), "%.17g", D.window);
+			req += ",\"prior\":[" + std::string(w) + "," + std::to_string(g.cap) + "]";
+		}
+		else if (sh)
+			req += ",\"shells\":" + std::to_string(g.nsh) + ",\"rows_out\":" + std::to_string(nrow) + (g.rows_f32 ? ",\"rows_f32\":1" : "");
+		req += ",\"staged\":1";
+		const double t1 = now();
+		unsigned long my;
+		bool wrote;
+		{
+			std::lock_guard<std::mutex> wl(c.wmu);
+			if (!c.drop.empty())
+			{
+				req += ",\"drop\":[";
+				for (size_t i = 0; i < c.drop.size(); i++) req += (i ? ",\"" : "\"") + c.drop[i] + "\"";
+				req += "]";
+				c.drop.clear();
+			}
+			req += "}\n";
+			{
+				std::lock_guard<std::mutex> tl(c.tmu);
+				my = c.sent++;
+			}
+			wrote = d2Write(c.fd, req);
+			sg.used = true;
+		}
+		{
+			std::unique_lock<std::mutex> tl(c.tmu);
+			c.tcv.wait(tl, [&]{ return c.got == my; });
+		}
+		std::string line;
+		const bool got = wrote && d2Line(c, line);
+		{
+			std::lock_guard<std::mutex> tl(c.tmu);
+			c.got++;
+		}
+		c.tcv.notify_all();
+		const double t2 = now();
+		if (!got) std::fprintf(stderr, "TTBridge: native d2 lost chip %d's link\n", ci);
+		if (!got || line.compare(0, 2, "ok") != 0)
+		{
+			if (got && line != "miss") std::fprintf(stderr, "TTBridge: native d2 chip %d answered '%s'\n", ci, line.c_str());
+			PyGILState_STATE gil = PyGILState_Ensure();
+			PyObject *r = PyObject_CallFunction(D.back, "i", ci);
+			if (r == nullptr) PyErr_Print();
+			Py_XDECREF(r);
+			PyGILState_Release(gil);
+			return give(false);
+		}
+		const float *out = p + o;
+		if (cand)
+		{
+			long nc = -1;
+			char ovf[256] = {0};
+			std::sscanf(line.c_str(), "ok %ld %255s", &nc, ovf);
+			std::vector<double> best((size_t)n);
+			if (nc >= 0 && ovf[0])
+			{
+				const std::string nm = std::string("/") + ovf;
+				const int fd = shm_open(nm.c_str(), O_RDONLY, 0);
+				struct stat st{};
+				char *q = nullptr;
+				if (fd >= 0 && fstat(fd, &st) == 0)
+					q = (char*)mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+				if (fd >= 0) { shm_unlink(nm.c_str()); close(fd); }
+				if (q != nullptr && q != MAP_FAILED)
+				{
+					const float *f = (const float*)q;
+					std::memcpy(best.data(), f + ((3 * nc + 1) & ~1L), 8 * (size_t)n);
+					giveCands(b, n, (const int32_t*)f, (const int32_t*)(f + nc), f + 2 * nc, best.data(), nc);
+					munmap(q, (size_t)st.st_size);
+				}
+			}
+			else if (nc >= 0)
+			{
+				std::memcpy(best.data(), out + 3 * g.cap, 8 * (size_t)n);
+				giveCands(b, n, (const int32_t*)out, (const int32_t*)(out + g.cap), out + 2 * g.cap, best.data(), nc);
+			}
+		}
+		else
+		{
+			const float *blk = out;
+			const float *rf = out + nout;
+			const char *rd = (const char*)(p + ((o + nout + 1) & ~1L));
+			for (long i = 0; i < n; i++)
+			{
+				Item &it = *b[i];
+				Py_ssize_t shape[2] = {(Py_ssize_t)tn[(size_t)i], (Py_ssize_t)on[(size_t)i]};
+				Py_ssize_t strides[2] = {(Py_ssize_t)(4 * on[(size_t)i]), 4};
+				Py_buffer v{};
+				v.buf = (void*)blk; v.itemsize = 4; v.ndim = 2; v.shape = shape; v.strides = strides;
+				v.len = (Py_ssize_t)(4 * tn[(size_t)i] * on[(size_t)i]);
+				it.ok = giveDense(it, v);
+				blk += tn[(size_t)i] * on[(size_t)i];
+				if (sh)
+				{
+					const long nel = on[(size_t)i] * (tn[(size_t)i] + 1) * g.nsh;
+					if (g.rows_f32) { it.rows_f32.assign(rf, rf + nel); it.rows.clear(); rf += nel; }
+					else { it.rows.resize((size_t)nel); std::memcpy(it.rows.data(), rd, 8 * (size_t)nel); it.rows_f32.clear(); rd += 8 * nel; }
+					it.shells = g.nsh;
+				}
+			}
+		}
+		give(true);
+		const double t3 = now();
+		PyGILState_STATE gil = PyGILState_Ensure();
+		PyObject *r = PyObject_CallFunction(D.done, "illdddd", ci, n, fine, t3 - t0, t2 - t1, (t1 - t0) + (t3 - t2), t1 - t_cl);
+		if (r == nullptr) PyErr_Print();
+		Py_XDECREF(r);
+		PyGILState_Release(gil);
+		return true;
+	}
+
 	void runBatch(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2],
 	              bool prepacked = false, bool pre_same = false, long pre_fine = 0)
 	{
@@ -858,10 +1277,15 @@ namespace
 				bool pre_same = false;
 				long pre_fine = 0;
 				packBatch(*g, b, buf, cnt, pre_same, pre_fine);
+				const bool nat = Q.chips && d2Eligible(*g, b, buf, cnt, pre_same, pre_fine);
+				int chip = -1;
+				double t_got = 0.;
 				if (Q.chips)
 				{
 					const double t_cl = now();
-					claimWait(lk, true);
+					if (nat) chip = claimWaitD2(lk, true);
+					else claimWait(lk, true);
+					t_got = now();
 					const double w_cl = now() - t_cl;
 					if (w_cl > 0.)
 					{
@@ -870,7 +1294,8 @@ namespace
 						lk.unlock();
 					}
 				}
-				runBatch(*g, b, buf, cnt, true, pre_same, pre_fine);
+				if (!(nat && d2Run(*g, b, buf, cnt, pre_fine, chip, t_got)))
+					runBatch(*g, b, buf, cnt, true, pre_same, pre_fine);
 			}
 			else if (!g->multi2d)
 			{
@@ -928,10 +1353,15 @@ namespace
 				bool pre_same = false;
 				long pre_fine = 0;
 				packBatch(*g, b, buf, cnt, pre_same, pre_fine);
+				const bool nat = Q.chips && d2Eligible(*g, b, buf, cnt, pre_same, pre_fine);
+				int chip = -1;
+				double t_got = 0.;
 				if (Q.chips)
 				{
 					const double t_cl = now();
-					claimWait(lk, was_full);
+					if (nat) chip = claimWaitD2(lk, was_full);
+					else claimWait(lk, was_full);
+					t_got = now();
 					const double w_cl = now() - t_cl;
 					if (w_cl > 0.)
 					{
@@ -940,7 +1370,8 @@ namespace
 						lk.unlock();
 					}
 				}
-				runBatch(*g, b, buf, cnt, true, pre_same, pre_fine);
+				if (!(nat && d2Run(*g, b, buf, cnt, pre_fine, chip, t_got)))
+					runBatch(*g, b, buf, cnt, true, pre_same, pre_fine);
 			}
 			else
 			{
@@ -1028,6 +1459,19 @@ namespace
 			if (const char *qw = std::getenv("TT_RELION_BATCH_QUIET_MS"); qw && qw[0])
 				Q.quiet = std::max(0.0, std::atof(qw) * 1e-3);
 			Q.claim = PyObject_GetAttrString(mod, "native_claim");
+			if (const char *nd = std::getenv("TT_RELION_NATIVE_D2"); nd && nd[0] && !(nd[0] == '0' && nd[1] == '\0'))
+			{
+				D.chips = PyObject_GetAttrString(mod, "native_d2_chips");
+				D.stat = PyObject_GetAttrString(mod, "native_d2_static");
+				D.claim = PyObject_GetAttrString(mod, "native_d2_claim");
+				D.done = PyObject_GetAttrString(mod, "native_d2_done");
+				D.back = PyObject_GetAttrString(mod, "native_d2_back");
+				if (!(D.chips && D.stat && D.claim && D.done && D.back))
+				{
+					PyErr_Clear();
+					D.chips = nullptr;
+				}
+			}
 			if (PyObject *k = PyCFunction_New(&kick_def, nullptr))
 			{
 				PyObject_SetAttrString(mod, "_bridge_kick", k);
