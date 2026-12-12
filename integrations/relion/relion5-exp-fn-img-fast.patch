@@ -1,0 +1,110 @@
+RELION 5 (relion5-exp-fn-img-fast): Replace O(N^2) std::istringstream + getline() loop in
+getFourierTransformsAndCtfs with an O(1) thread_local line-offset table keyed on (ptr, size, sig).
+
+With --pool 20 --j 192 (3,840 particles/chunk, ~250 KB exp_fn_img), the original loop copied the
+entire 250 KB string into a fresh std::istringstream and ran ~1,920 getline() calls per particle
+(~250 CPU-s/rank = ~2,000 CPU-s across 8 ranks in run84).
+
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -31,6 +31,65 @@
+ extern std::vector<FileName> tt_job_fn_img;
+ extern bool tt_read_threads;
+ 
++static inline uint64_t tt_fn_list_sig(const std::string &s)
++{
++	const size_t n = s.size();
++	const char *p = s.data();
++	uint64_t h = (uint64_t)n * 0x9e3779b97f4a7c15ULL;
++	const size_t offs[3] = { 0, (n > 128) ? (n / 2 - 32) : n, (n > 64) ? (n - 64) : n };
++	for (int k = 0; k < 3; k++)
++	{
++		const size_t off = offs[k];
++		if (off >= n) continue;
++		const size_t len = (n - off < 64) ? (n - off) : 64;
++		for (size_t i = 0; i < len; i++)
++		{
++			h ^= (uint8_t)p[off + i];
++			h *= 0x100000001b3ULL;
++		}
++	}
++	return h;
++}
++
++static inline void tt_getline_at(const std::string &src, int idx, FileName &out)
++{
++	struct LineCache {
++		const char *ptr = NULL;
++		size_t sz = 0;
++		uint64_t sig = 0;
++		std::vector<std::pair<size_t, size_t> > lines;
++	};
++	static thread_local LineCache cache;
++	const size_t sz = src.size();
++	const char *base = src.data();
++	const uint64_t sig = tt_fn_list_sig(src);
++	if (cache.ptr != base || cache.sz != sz || cache.sig != sig)
++	{
++		cache.ptr = base;
++		cache.sz = sz;
++		cache.sig = sig;
++		cache.lines.clear();
++		size_t pos = 0;
++		while (pos < sz)
++		{
++			const char *nl = static_cast<const char *>(std::memchr(base + pos, '\n', sz - pos));
++			if (!nl) { cache.lines.emplace_back(pos, sz - pos); break; }
++			const size_t end = (size_t)(nl - base);
++			cache.lines.emplace_back(pos, end - pos);
++			pos = end + 1;
++		}
++	}
++	if (idx >= 0 && (size_t)idx < cache.lines.size())
++	{
++		const std::pair<size_t, size_t> &ln = cache.lines[(size_t)idx];
++		out.assign(base + ln.first, ln.second);
++		return;
++	}
++	std::istringstream split(src);
++	for (int i = 0; i <= idx; i++)
++		getline(split, out);
++}
++
+ template <class MlClass>
+ void getFourierTransformsAndCtfs(long int part_id,
+ 		OptimisationParamters &op,
+@@ -266,9 +316,7 @@
+     Image<RFLOAT> img, rec_img;
+     if (!baseMLO->mydata.getImageNameOnScratch(part_id, fn_img))
+     {
+-        std::istringstream split(baseMLO->exp_fn_img);
+-        for (int i = 0; i <= op.metadata_offset; i++)
+-            getline(split, fn_img);
++        tt_getline_at(baseMLO->exp_fn_img, op.metadata_offset, fn_img);
+     }
+     sp.current_img = fn_img;
+ 
+@@ -359,10 +407,7 @@
+         if (baseMLO->has_converged && baseMLO->do_use_reconstruct_images)
+         {
+             FileName fn_recimg;
+-            std::istringstream split2(baseMLO->exp_fn_recimg);
+-            // Get the right line in the exp_fn_img string
+-            for (int i = 0; i <= op.metadata_offset; i++)
+-                getline(split2, fn_recimg);
++            tt_getline_at(baseMLO->exp_fn_recimg, op.metadata_offset, fn_recimg);
+             rec_img.read(fn_recimg);
+             rec_img().setXmippOrigin();
+         }
+@@ -1105,10 +1150,7 @@
+ 					FileName fn_ctf;
+ 					if (!baseMLO->mydata.getImageNameOnScratch(part_id, fn_ctf, true))
+ 					{
+-						std::istringstream split(baseMLO->exp_fn_ctf);
+-						// Get the right line in the exp_fn_img string
+-						for (int i = 0; i <= op.metadata_offset; i++)
+-							getline(split, fn_ctf);
++						tt_getline_at(baseMLO->exp_fn_ctf, op.metadata_offset, fn_ctf);
+ 					}
+ 					Ictf.read(fn_ctf);
+ 					CTOC(accMLO->timer,"CTFRead3D_disk");
