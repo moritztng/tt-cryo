@@ -1,12 +1,43 @@
 --- a/src/acc/acc_ml_optimiser_impl.h
 +++ b/src/acc/acc_ml_optimiser_impl.h
-@@ -2877,31 +2877,98 @@
+@@ -2852,54 +2852,141 @@
+ 	// Ready the "prior-containers" for all classes (remake every img_id)
+-	AccPtr<XFLOAT>  pdf_orientation       = ptrFactory.make<XFLOAT>((size_t)((sp.iclass_max-sp.iclass_min+1) * sp.nr_dir * sp.nr_psi));
+-	AccPtr<bool>    pdf_orientation_zeros = ptrFactory.make<bool>(pdf_orientation.getSize());
++	const size_t n_orient_pdfs = (size_t)((sp.iclass_max-sp.iclass_min+1) * sp.nr_dir * sp.nr_psi);
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++	AccPtr<XFLOAT>  pdf_orientation       = ptrFactory.make<XFLOAT>();
++	AccPtr<bool>    pdf_orientation_zeros = ptrFactory.make<bool>();
++#else
++	AccPtr<XFLOAT>  pdf_orientation       = ptrFactory.make<XFLOAT>(n_orient_pdfs);
++	AccPtr<bool>    pdf_orientation_zeros = ptrFactory.make<bool>(pdf_orientation.getSize());
++#endif
+ 	AccPtr<XFLOAT>  pdf_offset            = ptrFactory.make<XFLOAT>((size_t)((sp.iclass_max-sp.iclass_min+1)*sp.nr_trans));
+ 	AccPtr<bool>    pdf_offset_zeros      = ptrFactory.make<bool>(pdf_offset.getSize());
+ 
+ #if defined(_SYCL_ENABLED) && defined(USE_ONEDPL)
+ 	pdf_orientation.setStreamAccType(devAcc);
+ 	pdf_orientation_zeros.setStreamAccType(devAcc);
+ 
+ 	pdf_orientation.allAlloc();
+ 	pdf_orientation_zeros.allAlloc();
+ 
+ 	pdf_offset.setStreamAccType(devAcc);
+ 	pdf_offset_zeros.setStreamAccType(devAcc);
+-#else
++#elif defined(_CUDA_ENABLED) || defined(_HIP_ENABLED) || defined(_SYCL_ENABLED)
+ 	pdf_orientation.accAlloc();
+ 	pdf_orientation_zeros.accAlloc();
+ #endif
+ 	pdf_offset.allAlloc();
+ 	pdf_offset_zeros.allAlloc();
+ 
+ 	CUSTOM_ALLOCATOR_REGION_NAME("CASDTW_PDF");
  
  	// pdf_orientation is img_id-independent, so we keep it above img_id scope
  	CTIC(accMLO->timer,"get_orient_priors");
 -	AccPtr<RFLOAT> pdfs				= ptrFactory.make<RFLOAT>((size_t)((sp.iclass_max-sp.iclass_min+1) * sp.nr_dir * sp.nr_psi));
 -	pdfs.allAlloc();
-+	const size_t n_orient_pdfs = (size_t)((sp.iclass_max-sp.iclass_min+1) * sp.nr_dir * sp.nr_psi);
 +#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
 +	const bool orient_cacheable = baseMLO->do_skip_align || baseMLO->do_skip_rotate ||
 +			baseMLO->mymodel.orientational_prior_mode == NOPRIOR;
@@ -40,17 +71,39 @@
 +	    tl_op.pcls0 == pcls0 &&
 +	    tl_op.ori.size() == n_orient_pdfs && tl_op.zeros_u8.size() == n_orient_pdfs)
 +	{
-+		if (n_orient_pdfs > 0)
-+		{
-+			memcpy(&pdf_orientation[0], tl_op.ori.data(), n_orient_pdfs * sizeof(XFLOAT));
-+			static_assert(sizeof(bool) == sizeof(unsigned char), "bool must be 1 byte");
-+			memcpy(&pdf_orientation_zeros[0], tl_op.zeros_u8.data(), n_orient_pdfs);
-+		}
++		static_assert(sizeof(bool) == sizeof(unsigned char), "bool must be 1 byte");
++		pdf_orientation.setHostPtr(tl_op.ori.data());
++		pdf_orientation.setSize(n_orient_pdfs);
++		pdf_orientation.doFreeHost = false;
++		pdf_orientation_zeros.setHostPtr(reinterpret_cast<bool*>(tl_op.zeros_u8.data()));
++		pdf_orientation_zeros.setSize(n_orient_pdfs);
++		pdf_orientation_zeros.doFreeHost = false;
 +		orient_hit = true;
 +	}
 +	if (!orient_hit)
 +#endif
 +	{
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++		if (orient_cacheable)
++		{
++			static_assert(sizeof(bool) == sizeof(unsigned char), "bool must be 1 byte");
++			tl_op.ori.resize(n_orient_pdfs);
++			tl_op.zeros_u8.resize(n_orient_pdfs);
++			pdf_orientation.setHostPtr(tl_op.ori.data());
++			pdf_orientation.setSize(n_orient_pdfs);
++			pdf_orientation.doFreeHost = false;
++			pdf_orientation_zeros.setHostPtr(reinterpret_cast<bool*>(tl_op.zeros_u8.data()));
++			pdf_orientation_zeros.setSize(n_orient_pdfs);
++			pdf_orientation_zeros.doFreeHost = false;
++		}
++		else
++		{
++			pdf_orientation.setSize(n_orient_pdfs);
++			pdf_orientation.accAlloc();
++			pdf_orientation_zeros.setSize(n_orient_pdfs);
++			pdf_orientation_zeros.accAlloc();
++		}
++#endif
 +		AccPtr<RFLOAT> pdfs				= ptrFactory.make<RFLOAT>(n_orient_pdfs);
 +		pdfs.allAlloc();
  
@@ -96,13 +149,6 @@
 +#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
 +		if (orient_cacheable)
 +		{
-+			tl_op.ori.resize(n_orient_pdfs);
-+			tl_op.zeros_u8.resize(n_orient_pdfs);
-+			if (n_orient_pdfs > 0)
-+			{
-+				memcpy(tl_op.ori.data(), &pdf_orientation[0], n_orient_pdfs * sizeof(XFLOAT));
-+				memcpy(tl_op.zeros_u8.data(), &pdf_orientation_zeros[0], n_orient_pdfs);
-+			}
 +			tl_op.iter = baseMLO->iter;
 +			tl_op.mode = baseMLO->mymodel.orientational_prior_mode;
 +			tl_op.skip = skip_flag;
