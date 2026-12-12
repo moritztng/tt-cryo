@@ -9,7 +9,7 @@
 +#endif
  struct TTCoarsePlan
  {
-@@ -188,35 +191,89 @@
+@@ -188,35 +191,100 @@
  	TTCoarsePlan::Scalars tt_scalars;
 -	std::vector<char> tt_live;
 -	std::vector<RFLOAT> tt_left;
@@ -98,6 +98,16 @@
 -			iorientclasses.freeIfSet();
 -			iorientclasses.setSize(orientation_num);
 -			iorientclasses.hostAlloc();
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++			iorientclasses.freeIfSet();
++			iorientclasses.setSize(orientation_num);
++			iorientclasses.setHostPtr(const_cast<long unsigned*>(tt_plan->iorientclasses.data()));
++			iorientclasses.doFreeHost = false;
++			eulers.freeIfSet();
++			eulers.setSize(orientation_num * 9);
++			eulers.setHostPtr(const_cast<XFLOAT*>(tt_plan->eulers.data()));
++			eulers.doFreeHost = false;
++#else
 +			if (iorientclasses.getHostPtr() == NULL || iorientclasses.getSize() != orientation_num)
 +			{
 +				iorientclasses.freeIfSet();
@@ -117,4 +127,5 @@
 +			}
  			memcpy(~eulers, tt_plan->eulers.data(), orientation_num * 9 * sizeof(XFLOAT));
  			eulers.deviceAlloc();
++#endif
  			return;
