@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 
+import numpy as np
 import ttnn
 from tt_cryo.primitives import core_split
 from ..primitives.kdir import kernel_dir
