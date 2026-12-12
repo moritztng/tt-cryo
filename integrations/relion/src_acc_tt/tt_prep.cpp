@@ -2209,8 +2209,9 @@ static inline void store_16_complex_f64_signed(__m512 vr, __m512 vi, __m512d vsc
 }
 
 template <typename R>
-static void shift_bg_nocenter_impl(const R *img, int n, float norm, int dx, int dy,
-                                   const Tables &t, float *shifted, float &bg_out)
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static void shift_bg_nocenter_avx512(const R * __restrict__ img, int n, float norm, int dx, int dy,
+                                     const Tables &t, float * __restrict__ shifted, float &bg_out)
 {
 	if (dx >= n || dx <= -n || dy >= n || dy <= -n)
 	{
@@ -2226,7 +2227,79 @@ static void shift_bg_nocenter_impl(const R *img, int n, float norm, int dx, int 
 	const float *w = t.weight.data();
 	const int16_t *ol = t.outer_l.data(), *il = t.inner_l.data(), *ir = t.inner_r.data(), *or_ = t.outer_r.data();
 	const int len = x1 - x0;
-	const bool avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma");
+	const __m512 vnorm = _mm512_set1_ps(norm);
+	double sum = 0.0;
+	for (int y = y0; y < y1; y++)
+	{
+		const int ry = y + dy;
+		const R *s = img + (size_t)y * n;
+		float *sr = shifted + (size_t)ry * n;
+		if (dx > 0) std::memset(sr, 0, sizeof(float) * (size_t)dx);
+		else if (dx < 0) std::memset(sr + (n + dx), 0, sizeof(float) * (size_t)(-dx));
+		float *d = sr + dx;
+		if (sizeof(R) == sizeof(float))
+		{
+			const float *sf = reinterpret_cast<const float *>(s);
+			if (norm != 1.0f)
+			{
+				int x = x0;
+				for (; x + 16 <= x1; x += 16)
+					_mm512_storeu_ps(d + x, _mm512_mul_ps(_mm512_loadu_ps(sf + x), vnorm));
+				for (; x < x1; x++) d[x] = sf[x] * norm;
+			}
+			else
+				std::memcpy(d + x0, sf + x0, sizeof(float) * (size_t)len);
+		}
+		else
+		{
+			const double *sd = reinterpret_cast<const double *>(s);
+			const __m256 vnorm256 = _mm256_set1_ps(norm);
+			int x = x0;
+			if (norm != 1.0f)
+			{
+				for (; x + 8 <= x1; x += 8)
+					_mm256_storeu_ps(d + x, _mm256_mul_ps(_mm512_cvtpd_ps(_mm512_loadu_pd(sd + x)), vnorm256));
+				for (; x < x1; x++) d[x] = (float)sd[x] * norm;
+			}
+			else
+			{
+				for (; x + 8 <= x1; x += 8)
+					_mm256_storeu_ps(d + x, _mm512_cvtpd_ps(_mm512_loadu_pd(sd + x)));
+				for (; x < x1; x++) d[x] = (float)sd[x];
+			}
+		}
+		const int a = ol[ry], b = il[ry], c = ir[ry], e = or_[ry];
+		const float *wy = w + (size_t)ry * n;
+		if (a > 0) sum += sum_f32_to_f64_avx512(sr, a);
+		if (b > a) sum += dot_f32_to_f64_avx512(wy + a, sr + a, b - a);
+		if (e > c) sum += dot_f32_to_f64_avx512(wy + c, sr + c, e - c);
+		if (n > e) sum += sum_f32_to_f64_avx512(sr + e, n - e);
+	}
+	bg_out = (float)(sum / t.weight_sum);
+}
+
+template <typename R>
+static void shift_bg_nocenter_impl(const R *img, int n, float norm, int dx, int dy,
+                                   const Tables &t, float *shifted, float &bg_out)
+{
+	if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("fma"))
+	{
+		shift_bg_nocenter_avx512(img, n, norm, dx, dy, t, shifted, bg_out);
+		return;
+	}
+	if (dx >= n || dx <= -n || dy >= n || dy <= -n)
+	{
+		std::memset(shifted, 0, sizeof(float) * (size_t)n * n);
+		bg_out = 0.0f;
+		return;
+	}
+	const int x0 = dx < 0 ? -dx : 0, x1 = dx > 0 ? n - dx : n;
+	const int y0 = dy < 0 ? -dy : 0, y1 = dy > 0 ? n - dy : n;
+	const int dst_y0 = y0 + dy, dst_y1 = y1 + dy;
+	if (dst_y0 > 0) std::memset(shifted, 0, sizeof(float) * (size_t)dst_y0 * n);
+	if (dst_y1 < n) std::memset(shifted + (size_t)dst_y1 * n, 0, sizeof(float) * (size_t)(n - dst_y1) * n);
+	const float *w = t.weight.data();
+	const int len = x1 - x0;
 	double sum = 0.0;
 	for (int y = y0; y < y1; y++)
 	{
@@ -2248,19 +2321,7 @@ static void shift_bg_nocenter_impl(const R *img, int n, float norm, int dx, int 
 			#pragma omp simd
 			for (int x = x0; x < x1; x++) d[x] = (float)s[x];
 		}
-		const int a = ol[ry], b = il[ry], c = ir[ry], e = or_[ry];
-		const float *wy = w + (size_t)ry * n;
-		if (avx512)
-		{
-			if (a > 0) sum += sum_f32_to_f64_avx512(sr, a);
-			if (b > a) sum += dot_f32_to_f64_avx512(wy + a, sr + a, b - a);
-			if (e > c) sum += dot_f32_to_f64_avx512(wy + c, sr + c, e - c);
-			if (n > e) sum += sum_f32_to_f64_avx512(sr + e, n - e);
-		}
-		else
-		{
-			sum += dot_f32_to_f64(wy, sr, n);
-		}
+		sum += dot_f32_to_f64(w + (size_t)ry * n, sr, n);
 	}
 	bg_out = (float)(sum / t.weight_sum);
 }
@@ -2502,28 +2563,38 @@ void shift_bg_nocenter(const double *img, int n, float norm, int dx, int dy,
 	shift_bg_nocenter_impl(img, n, norm, dx, dy, t, shifted, bg_out);
 }
 
-void mask_inplace_nocenter(const Tables &t, float bg, float *shifted)
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static void mask_inplace_nocenter_avx512(const Tables &t, float bg, float * __restrict__ shifted)
 {
 	const int n = t.n;
 	const float *w = t.weight.data();
 	const int16_t *ol = t.outer_l.data(), *il = t.inner_l.data(), *ir = t.inner_r.data(), *or_ = t.outer_r.data();
-	const bool avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma");
 	for (int y = 0; y < n; y++)
 	{
 		float *sr = shifted + (size_t)y * n;
 		const float *wy = w + (size_t)y * n;
 		const int a = ol[y], b = il[y], c = ir[y], e = or_[y];
-		if (avx512)
-		{
-			if (a > 0) fill_f32_avx512(sr, a, bg);
-			if (b > a) mask_span_inplace_avx512(sr + a, wy + a, bg, b - a);
-			if (e > c) mask_span_inplace_avx512(sr + c, wy + c, bg, e - c);
-			if (n > e) fill_f32_avx512(sr + e, n - e, bg);
-		}
-		else
-		{
-			for (int x = 0; x < n; x++) sr[x] = sr[x] + wy[x] * (bg - sr[x]);
-		}
+		if (a > 0) fill_f32_avx512(sr, a, bg);
+		if (b > a) mask_span_inplace_avx512(sr + a, wy + a, bg, b - a);
+		if (e > c) mask_span_inplace_avx512(sr + c, wy + c, bg, e - c);
+		if (n > e) fill_f32_avx512(sr + e, n - e, bg);
+	}
+}
+
+void mask_inplace_nocenter(const Tables &t, float bg, float *shifted)
+{
+	if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("fma"))
+	{
+		mask_inplace_nocenter_avx512(t, bg, shifted);
+		return;
+	}
+	const int n = t.n;
+	const float *w = t.weight.data();
+	for (int y = 0; y < n; y++)
+	{
+		float *sr = shifted + (size_t)y * n;
+		const float *wy = w + (size_t)y * n;
+		for (int x = 0; x < n; x++) sr[x] = sr[x] + wy[x] * (bg - sr[x]);
 	}
 }
 
