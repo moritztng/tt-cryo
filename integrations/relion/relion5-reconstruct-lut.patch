@@ -11,26 +11,34 @@ diff --git a/src/backprojector.cpp b/src/backprojector.cpp
  {
  	const int padhdim = pad_size / 2;
  	if (ref_dim == 2)
-@@ -1493,13 +1494,39 @@
+@@ -1493,27 +1494,65 @@
  	transformer.setReal(Mconv);
  	transformer.inverseFourierTransform();
  
 -	const RFLOAT normftblob = tab_ftblob(0.);
 -	const RFLOAT inv_scale = (RFLOAT)1. / (ori_size * padding_factor);
 -	const RFLOAT mask_lim = (RFLOAT)1. / ((RFLOAT)2. * padding_factor);
+-	const RFLOAT r_lim = (mask_lim / inv_scale) + (RFLOAT)1e-6;
+-	const RFLOAT r_lim2 = r_lim * r_lim;
  	const long int zdim = (long int)ZSIZE(Mconv);
  	const long int ydim = (long int)YSIZE(Mconv);
  	const long int xdim = (long int)XSIZE(Mconv);
  
++	const RFLOAT normftblob = tab_ftblob(0.);
++	const RFLOAT inv_scale = (RFLOAT)1. / (ori_size * padding_factor);
++	const RFLOAT mask_lim = (RFLOAT)1. / ((RFLOAT)2. * padding_factor);
++	const RFLOAT r_lim = (mask_lim / inv_scale) + (RFLOAT)1e-6;
++	const RFLOAT r_lim2 = r_lim * r_lim;
++
 +	std::vector<RFLOAT> local_lut;
 +	const RFLOAT *lut = blob_lut;
++	long int max_r2_lut = 0;
 +	if (lut == NULL)
 +	{
 +		const long int max_abs = (long int)(pad_size - padhdim);
-+		const long int max_r2_lut = (ref_dim == 2 ? 2L : 3L) * max_abs * max_abs;
-+		const RFLOAT normftblob = tab_ftblob(0.);
-+		const RFLOAT inv_scale = (RFLOAT)1. / (ori_size * padding_factor);
-+		const RFLOAT mask_lim = (RFLOAT)1. / ((RFLOAT)2. * padding_factor);
++		max_r2_lut = do_mask
++			? ((long int)ceil(r_lim2) + 2)
++			: ((ref_dim == 2 ? 2L : 3L) * max_abs * max_abs);
 +		local_lut.resize((size_t)(max_r2_lut + 1));
 +		#pragma omp parallel for schedule(static) num_threads(r_thr) if(max_r2_lut >= 4096)
 +		for (long int r2 = 0; r2 <= max_r2_lut; r2++)
@@ -43,30 +51,71 @@ diff --git a/src/backprojector.cpp b/src/backprojector.cpp
 +		lut = local_lut.data();
 +	}
 +
-+	std::vector<long int> jp2((size_t)xdim);
-+	for (long int j = 0; j < xdim; j++)
++	std::vector<long int> jp2;
++	if (!(do_mask && xdim == (long int)pad_size))
 +	{
-+		const int jp = (j < padhdim) ? (int)j : (int)j - pad_size;
-+		jp2[(size_t)j] = (long int)jp * jp;
++		jp2.resize((size_t)xdim);
++		for (long int j = 0; j < xdim; j++)
++		{
++			const int jp = (j < padhdim) ? (int)j : (int)j - pad_size;
++			jp2[(size_t)j] = (long int)jp * jp;
++		}
 +	}
-+	const long int *jp2_p = jp2.data();
++	const long int *jp2_p = jp2.empty() ? NULL : jp2.data();
 +
  	#pragma omp parallel for schedule(static) num_threads(r_thr) if(MULTIDIM_SIZE(Mconv) >= ((size_t)1 << 18))
  	for (long int k = 0; k < zdim; k++)
  	{
-@@ -1511,14 +1538,7 @@
+ 		const int kp = (k < padhdim) ? (int)k : (int)k - pad_size;
+ 		const long int kp2 = (long int)kp * kp;
+ 		for (long int i = 0; i < ydim; i++)
+ 		{
+ 			const int ip = (i < padhdim) ? (int)i : (int)i - pad_size;
  			const long int kip2 = kp2 + (long int)ip * ip;
  			RFLOAT *row = &DIRECT_A3D_ELEM(Mconv, k, i, 0);
- 			for (long int j = 0; j < xdim; j++)
--			{
--				const int jp = (j < padhdim) ? (int)j : (int)j - pad_size;
--				const RFLOAT rval = sqrt((RFLOAT)(kip2 + (long int)jp * jp)) * inv_scale;
--				if (do_mask && rval > mask_lim)
--					row[j] = 0.;
--				else
--					row[j] *= (tab_ftblob(rval) / normftblob);
--			}
-+				row[j] *= lut[kip2 + jp2_p[j]];
+ 			if (do_mask && (RFLOAT)kip2 > r_lim2)
+ 			{
+ 				memset(row, 0, (size_t)xdim * sizeof(RFLOAT));
+ 				continue;
+ 			}
+ 			if (do_mask && xdim == (long int)pad_size)
+ 			{
+ 				int jmax = (int)floor(sqrt(r_lim2 - (RFLOAT)kip2)) + 1;
+ 				if (jmax > padhdim) jmax = padhdim;
+ 				for (long int j = 0; j < jmax; j++)
+ 				{
+-					const RFLOAT rval = sqrt((RFLOAT)(kip2 + j * j)) * inv_scale;
+-					if (rval > mask_lim) row[j] = 0.;
+-					else row[j] *= (tab_ftblob(rval) / normftblob);
++					const long int r2 = kip2 + j * j;
++					row[j] = (blob_lut != NULL || r2 <= max_r2_lut) ? (row[j] * lut[r2]) : (RFLOAT)0.;
+ 				}
+ 				const long int mid_end = (long int)pad_size - jmax;
+ 				if (mid_end > jmax)
+ 					memset(row + jmax, 0, (size_t)(mid_end - jmax) * sizeof(RFLOAT));
+ 				for (long int j = mid_end; j < xdim; j++)
+ 				{
+ 					const int jp = (int)j - pad_size;
+-					const RFLOAT rval = sqrt((RFLOAT)(kip2 + (long int)jp * jp)) * inv_scale;
+-					if (rval > mask_lim) row[j] = 0.;
+-					else row[j] *= (tab_ftblob(rval) / normftblob);
++					const long int r2 = kip2 + (long int)jp * jp;
++					row[j] = (blob_lut != NULL || r2 <= max_r2_lut) ? (row[j] * lut[r2]) : (RFLOAT)0.;
+ 				}
+ 			}
+ 			else
+ 			{
+ 				for (long int j = 0; j < xdim; j++)
+-				{
+-					const int jp = (j < padhdim) ? (int)j : (int)j - pad_size;
+-					const RFLOAT rval = sqrt((RFLOAT)(kip2 + (long int)jp * jp)) * inv_scale;
+-					if (do_mask && rval > mask_lim)
+-						row[j] = 0.;
+-					else
+-						row[j] *= (tab_ftblob(rval) / normftblob);
+-				}
++					row[j] *= lut[kip2 + jp2_p[j]];
+ 			}
  		}
  	}
  
