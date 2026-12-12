@@ -2860,17 +2860,56 @@ static double forward_360_window_f64_centered_avx512(
 		if (need_power)
 		{
 			const int nx = (x0 + 16 <= IX) ? 16 : (IX - x0);
+			const double rem2 = 180.5 * 180.5 - (double)x0 * (double)x0;
+			int y_max = (rem2 > 0.0) ? (int)std::floor(std::sqrt(rem2)) : 0;
+			if (y_max > N / 2 - 1) y_max = N / 2 - 1;
 			if (nx == 16)
 			{
 				alignas(64) double pb[16];
-				for (int y = 0; y < N; y++)
+				// y = 0 (always within radius for x0 <= 160), and y = 180 only for x0 == 0 (s < 181 for x = 1..13)
+				const int single_rows[2] = {0, N / 2};
+				const int n_single = (x0 == 0) ? 2 : 1;
+				for (int si = 0; si < n_single; si++)
 				{
+					const int y = single_rows[si];
 					__m512d r0 = _mm512_cvtps_pd(_mm512_castps512_ps256(ar[y]));
 					__m512d i0 = _mm512_cvtps_pd(_mm512_castps512_ps256(ai[y]));
-					__m512d p0 = _mm512_add_pd(_mm512_mul_pd(r0, r0), _mm512_mul_pd(i0, i0));
+					__m512d p0 = _mm512_fmadd_pd(r0, r0, _mm512_mul_pd(i0, i0));
 					__m512d r1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(ar[y], 1));
 					__m512d i1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(ai[y], 1));
-					__m512d p1 = _mm512_add_pd(_mm512_mul_pd(r1, r1), _mm512_mul_pd(i1, i1));
+					__m512d p1 = _mm512_fmadd_pd(r1, r1, _mm512_mul_pd(i1, i1));
+					_mm512_store_pd(pb, p0);
+					_mm512_store_pd(pb + 8, p1);
+					const uint16_t *sh = shell + y * IX + x0;
+					for (int j = 0; j < 16; j += 4)
+					{
+						pacc0[sh[j + 0]] += pb[j + 0];
+						pacc1[sh[j + 1]] += pb[j + 1];
+						pacc2[sh[j + 2]] += pb[j + 2];
+						pacc3[sh[j + 3]] += pb[j + 3];
+					}
+				}
+				// Pair y and N - y: shell[y, x] == shell[N - y, x] for all x > 0 (and x == 0 masked out for N - y)
+				const __mmask8 m0 = (x0 == 0) ? (__mmask8)0xFE : (__mmask8)0xFF;
+				for (int y = 1; y <= y_max; y++)
+				{
+					const int ny = N - y;
+					__m512d r0 = _mm512_cvtps_pd(_mm512_castps512_ps256(ar[y]));
+					__m512d i0 = _mm512_cvtps_pd(_mm512_castps512_ps256(ai[y]));
+					__m512d p0 = _mm512_fmadd_pd(r0, r0, _mm512_mul_pd(i0, i0));
+					__m512d nr0 = _mm512_cvtps_pd(_mm512_castps512_ps256(ar[ny]));
+					__m512d ni0 = _mm512_cvtps_pd(_mm512_castps512_ps256(ai[ny]));
+					__m512d np0 = _mm512_fmadd_pd(nr0, nr0, _mm512_mul_pd(ni0, ni0));
+					p0 = _mm512_mask_add_pd(p0, m0, p0, np0);
+
+					__m512d r1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(ar[y], 1));
+					__m512d i1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(ai[y], 1));
+					__m512d p1 = _mm512_fmadd_pd(r1, r1, _mm512_mul_pd(i1, i1));
+					__m512d nr1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(ar[ny], 1));
+					__m512d ni1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(ai[ny], 1));
+					__m512d np1 = _mm512_fmadd_pd(nr1, nr1, _mm512_mul_pd(ni1, ni1));
+					p1 = _mm512_add_pd(p1, np1);
+
 					_mm512_store_pd(pb, p0);
 					_mm512_store_pd(pb + 8, p1);
 					const uint16_t *sh = shell + y * IX + x0;
@@ -2885,16 +2924,29 @@ static double forward_360_window_f64_centered_avx512(
 			}
 			else
 			{
-				alignas(64) float rb[16], ib[16];
-				for (int y = 0; y < N; y++)
+				alignas(64) float rb[16], ib[16], nrb[16], nib[16];
+				// y = 0
+				_mm512_store_ps(rb, ar[0]);
+				_mm512_store_ps(ib, ai[0]);
+				const uint16_t *sh0 = shell + x0;
+				for (int j = 0; j < nx; j++)
 				{
+					const double re = (double)rb[j], im = (double)ib[j];
+					pacc0[sh0[j]] += re * re + im * im;
+				}
+				for (int y = 1; y <= y_max; y++)
+				{
+					const int ny = N - y;
 					_mm512_store_ps(rb, ar[y]);
 					_mm512_store_ps(ib, ai[y]);
+					_mm512_store_ps(nrb, ar[ny]);
+					_mm512_store_ps(nib, ai[ny]);
 					const uint16_t *sh = shell + y * IX + x0;
 					for (int j = 0; j < nx; j++)
 					{
 						const double re = (double)rb[j], im = (double)ib[j];
-						pacc0[sh[j]] += re * re + im * im;
+						const double nre = (double)nrb[j], nim = (double)nib[j];
+						pacc0[sh[j]] += (re * re + im * im) + (nre * nre + nim * nim);
 					}
 				}
 			}
