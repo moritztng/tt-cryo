@@ -484,8 +484,14 @@ def main():
         shm = segs[name]
         if req.get("op") in ("splat", "splat_read"):
             from tt_cryo.refine import splat
+            prev_spl = spl
+            def _carry(old, new):
+                if old is not None and new is not None and old is not new and hasattr(new, "slept_s"):
+                    for _a in ("slept_s", "sync_spin_s", "prep_s", "put_s", "enq_s", "read_s"):
+                        setattr(new, _a, getattr(new, _a, 0.0) + getattr(old, _a, 0.0))
+                return new
             try:
-                spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
+                spl = _carry(prev_spl, splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap)))
             except RuntimeError as e:
                 if "Out of Memory" not in str(e):
                     raise
@@ -814,7 +820,10 @@ def main():
     if spl_n:
         extra = ""
         if spl is not None and hasattr(spl, "slept_s"):
-            extra = " slept_s=%.3f spin_s=%.3f" % (spl.slept_s, spl.sync_spin_s)
+            extra = " slept_s=%.3f spin_s=%.3f prep_s=%.3f put_s=%.3f enq_s=%.3f read_s=%.3f" % (
+                spl.slept_s, spl.sync_spin_s,
+                getattr(spl, "prep_s", 0.0), getattr(spl, "put_s", 0.0),
+                getattr(spl, "enq_s", 0.0), getattr(spl, "read_s", 0.0))
         print("TTSPLATS chip=%s calls=%d s=%.3f%s" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), spl_n, spl_s, extra), file=sys.stderr, flush=True)
     if spl is not None and hasattr(spl, "close"):
         spl.close()
