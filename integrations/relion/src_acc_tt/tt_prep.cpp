@@ -1953,6 +1953,176 @@ void trans2_pack(const double *fimg_reim, const double *ctf,
 	}
 }
 
+#if defined(__x86_64__) && defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC target("avx512f")
+static void fast_sort_hist_f32_avx512(
+	const float *uptr, size_t n,
+	uint32_t *cnt, double *bsum,
+	size_t &filtered_size, float &max_val, size_t &max_idx)
+{
+	const __m512 vzero = _mm512_setzero_ps();
+	max_val = uptr[0];
+	max_idx = 0;
+	__m512 vmax = _mm512_set1_ps(max_val);
+	size_t fsz = 0;
+	const size_t n16 = n & ~(size_t)15;
+	size_t i = 0;
+	for (; i < n16; i += 16)
+	{
+		__m512 vv = _mm512_loadu_ps(uptr + i);
+		__mmask16 m_pos = _mm512_cmp_ps_mask(vv, vzero, _CMP_GT_OQ);
+		__mmask16 m_gt = _mm512_cmp_ps_mask(vv, vmax, _CMP_GT_OQ);
+		if (__builtin_expect(m_gt != 0, 0))
+		{
+			uint32_t mg = (uint32_t)m_gt;
+			while (mg)
+			{
+				int lane = __builtin_ctz(mg);
+				mg &= mg - 1;
+				float v = uptr[i + (size_t)lane];
+				if (v > max_val) { max_val = v; max_idx = i + (size_t)lane; }
+			}
+			vmax = _mm512_set1_ps(max_val);
+		}
+		if (m_pos)
+		{
+			uint32_t mp = (uint32_t)m_pos;
+			fsz += (size_t)__builtin_popcount(mp);
+			while (mp)
+			{
+				int lane = __builtin_ctz(mp);
+				mp &= mp - 1;
+				float v = uptr[i + (size_t)lane];
+				uint32_t bits;
+				std::memcpy(&bits, &v, 4);
+				uint32_t b = bits >> 20;
+				cnt[b]++;
+				bsum[b] += (double)v;
+			}
+		}
+	}
+	for (; i < n; ++i)
+	{
+		float v = uptr[i];
+		if (v > max_val) { max_val = v; max_idx = i; }
+		if (v > 0.0f)
+		{
+			uint32_t bits;
+			std::memcpy(&bits, &v, 4);
+			uint32_t b = bits >> 20;
+			cnt[b]++;
+			bsum[b] += (double)v;
+			fsz++;
+		}
+	}
+	filtered_size = fsz;
+}
+
+static size_t fast_sort_collect_f32_avx512(
+	const float *uptr, size_t n, uint32_t sb, float *out)
+{
+	const __m512i vsb = _mm512_set1_epi32((int)sb);
+	const __m512 vzero = _mm512_setzero_ps();
+	const size_t n16 = n & ~(size_t)15;
+	size_t k = 0;
+	if (sb > 0)
+	{
+		for (size_t i = 0; i < n16; i += 16)
+		{
+			__m512i vi = _mm512_loadu_si512((const __m512i *)(uptr + i));
+			__mmask16 m = _mm512_cmpeq_epi32_mask(_mm512_srli_epi32(vi, 20), vsb);
+			if (__builtin_expect(m != 0, 0))
+			{
+				_mm512_mask_compressstoreu_ps(out + k, m, _mm512_castsi512_ps(vi));
+				k += (size_t)__builtin_popcount((uint32_t)m);
+			}
+		}
+	}
+	else
+	{
+		for (size_t i = 0; i < n16; i += 16)
+		{
+			__m512 vv = _mm512_loadu_ps(uptr + i);
+			__m512i vi = _mm512_castps_si512(vv);
+			__mmask16 m = _mm512_cmp_ps_mask(vv, vzero, _CMP_GT_OQ)
+			            & _mm512_cmpeq_epi32_mask(_mm512_srli_epi32(vi, 20), vsb);
+			if (__builtin_expect(m != 0, 0))
+			{
+				_mm512_mask_compressstoreu_ps(out + k, m, vv);
+				k += (size_t)__builtin_popcount((uint32_t)m);
+			}
+		}
+	}
+	for (size_t i = n16; i < n; ++i)
+	{
+		float v = uptr[i];
+		if (v > 0.0f)
+		{
+			uint32_t bits;
+			std::memcpy(&bits, &v, 4);
+			if ((bits >> 20) == sb) out[k++] = v;
+		}
+	}
+	return k;
+}
+#pragma GCC pop_options
+#endif
+
+void fast_sort_hist_f32(const float *uptr, size_t n,
+                        uint32_t *cnt, double *bsum,
+                        size_t &filtered_size, float &max_val, size_t &max_idx)
+{
+	if (n == 0) { filtered_size = 0; max_val = 0.0f; max_idx = 0; return; }
+#if defined(__x86_64__) && defined(__GNUC__)
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	if (has_avx512)
+	{
+		fast_sort_hist_f32_avx512(uptr, n, cnt, bsum, filtered_size, max_val, max_idx);
+		return;
+	}
+#endif
+	size_t fsz = 0;
+	max_val = uptr[0];
+	max_idx = 0;
+	for (size_t i = 0; i < n; ++i)
+	{
+		float v = uptr[i];
+		if (v > max_val) { max_val = v; max_idx = i; }
+		if (v > 0.0f)
+		{
+			uint32_t bits;
+			std::memcpy(&bits, &v, 4);
+			uint32_t b = bits >> 20;
+			cnt[b]++;
+			bsum[b] += (double)v;
+			fsz++;
+		}
+	}
+	filtered_size = fsz;
+}
+
+size_t fast_sort_collect_f32(const float *uptr, size_t n, uint32_t sb, float *out)
+{
+#if defined(__x86_64__) && defined(__GNUC__)
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	if (has_avx512)
+		return fast_sort_collect_f32_avx512(uptr, n, sb, out);
+#endif
+	size_t k = 0;
+	for (size_t i = 0; i < n; ++i)
+	{
+		float v = uptr[i];
+		if (v > 0.0f)
+		{
+			uint32_t bits;
+			std::memcpy(&bits, &v, 4);
+			if ((bits >> 20) == sb) out[k++] = v;
+		}
+	}
+	return k;
+}
+
 void trans3_deinterleave(const double *dm_reim, const double *dn_reim,
                          float *dst_re, float *dst_im,
                          float *dst_nre, float *dst_nim, size_t n)
