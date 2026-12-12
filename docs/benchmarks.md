@@ -45,6 +45,17 @@ For coupled multi-rank refinement (`EMPIAR-10028 Refine3D`), full 32-chip Galaxy
 
 **Why 8x RTX PRO 6000 Blackwell S leads EMPIAR-10028 `Refine3D` (`747.1 s` uncapped / `838.8 s` 64T vs `1,338 s` Galaxy and `1,776.4 s` 8x H200):** RELION 5's CUDA kernels run in FP32 (`CUDA-ACC=single`), where each RTX PRO 6000 Blackwell GPU brings 24,064 CUDA cores at 2.36 GHz (~2x H200's FP32 throughput) plus 1,792 GB/s GDDR7 and 96 GB VRAM. Pinning the 8x RTX PRO 6000 S host to 64 threads (matching Galaxy's 32C/64T EPYC 9354P) adds only `+50.6 s` (`+6.4%`, `838.8 s` vs `788.2 s` same-box 256T control on dual EPYC 9535), confirming that GPU FP32 throughput, not host CPU thread count, drives most of the lead. Galaxy `full18` (`1,338 s`) ran with chips busy 67.2% of the wall time before Wave 25's 2-CQ D2H pipelining, bit-exact FP32 `shift_combine` kernel, and host fast-path patches were ported to Galaxy.
 
+## Workstation vs Workstation: EMPIAR-10028 `Refine3D` (4-chip QuietBox vs 1x RTX PRO 6000 Blackwell S)
+
+Full 105,247-particle, box-360 `Refine3D` under the same RELION 5.0 `7f45a711` protocol and CPU speed patches on both sides, timed end to end with `relion_postprocess` masked FSC.
+
+| System | Setup | Wall time (27 it) | Raw | Perf/$ | Masked resolution | Clock |
+|---|---|---|---|---|---|---|
+| 4-chip Blackhole QuietBox ($15,000), EPYC 8124P 16c/32t | 5 ranks (1 chip per worker), `--j 32 --pool 100` | **4,895 s** (1h 21m 35s) | **1.35x** | **1.58x** | **3.259 A** | AICLK min 1,343 MHz across all 4 chips, 0 samples under 1,200 |
+| 1x RTX PRO 6000 Blackwell S workstation (~$17,500), Threadripper PRO 9955WX | best fair config | 6,614 s (1h 50m 14s) | 1.00x | 1.00x | 3.259 A | SM 2,302 to 2,422 MHz, 0 throttling |
+
+The QuietBox averaged 15.3 active host cores vs 18.2 on the NVIDIA workstation, so the result holds CPU-matched. All three FSC parity gates pass against the GPU reference seeds. Raw JSON: [`results/relion_qb_4chip.json`](../results/relion_qb_4chip.json) and [`benchmarks/rtxpro6000/results_rtxpro6000_1x_refine3d.json`](../benchmarks/rtxpro6000/results_rtxpro6000_1x_refine3d.json).
+
 ## Summary: Single-Card / Workstation (1x Blackhole vs 1x NVIDIA RTX PRO 6000 Blackwell S)
 
 Paired under strict identical end-to-end timing boundaries (CPU array in to CPU array out) and matched pricing tiers: **Card vs Card** (1x Blackhole P150 `~$1,400` vs 1x RTX PRO 6000 Blackwell S `$12,500` anchor, `$10k-$16.7k` band) and **Workstation vs Workstation** (4-chip QuietBox 2 `$15,000` vs 1x RTX PRO 6000 complete workstation `$17,500`). Across every stage, 1x Blackhole P150 delivers **2.06x to 11.13x per dollar** vs 1x RTX PRO 6000 S even against custom on-GPU PyTorch optimizations and `-Serial 1` batch mode, while beating 1x RTX PRO 6000 S raw on `ClassRanker B=64` (`1.25x`), `Box-256 fp32` 2D FFT (`1.14x`), `MotionCor3` CLI (`1.24x-1.54x`), and all stock upstream neural pipelines (`2.70x-5.20x`).

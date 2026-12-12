@@ -1,0 +1,44 @@
+{
+  "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D (4-chip Blackhole QuietBox)",
+  "date_utc": "2026-12-12",
+  "host": "Tenstorrent QuietBox, 4x Blackhole P150a, AMD EPYC 8124P 16c/32t, 503 GiB RAM",
+  "price_usd": 15000,
+  "code_sha": "26074bb",
+  "relion": "5.0 7f45a711 + src/acc/tt + CPU speed patches",
+  "run": {
+    "mpi_ranks": 5,
+    "chips_per_worker_rank": 1,
+    "threads_per_rank": 32,
+    "pool": 100,
+    "batch_wait_ms": 2,
+    "stage_due": 1,
+    "rc": 0,
+    "iterations": 27,
+    "wall_s": 4895,
+    "e_step_s": 4494,
+    "m_step_s": 27,
+    "cpu_user_s": 71713.03,
+    "cpu_sys_s": 3313.59,
+    "avg_active_cpu_cores": 15.33,
+    "max_rss_gb": 71.5,
+    "nan_count": 0,
+    "oom_count": 0,
+    "masked_resolution_A": 3.25946,
+    "unmasked_resolution_A": 3.9541,
+    "fsc_gates_pass": true,
+    "aiclk_min_mhz": 1343,
+    "aiclk_under_1200": 0,
+    "aiclk_samples": 19224
+  },
+  "reference_1x_rtx_pro_6000_blackwell_s": {
+    "price_usd": 17500,
+    "wall_s": 6614,
+    "masked_resolution_A": 3.25946,
+    "avg_active_cpu_cores": 18.21,
+    "json": "benchmarks/rtxpro6000/results_rtxpro6000_1x_refine3d.json"
+  },
+  "comparison": {
+    "raw_speedup": 1.351,
+    "perf_per_dollar": 1.576
+  }
+}
