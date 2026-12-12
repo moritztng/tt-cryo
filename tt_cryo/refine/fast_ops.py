@@ -1002,56 +1002,109 @@ int64_t window_cut_idx_count_c(int n_chunks,
                                const float *const *vv_ptrs,
                                const int64_t *lens,
                                const int64_t *O_arr,
-                               const int64_t *row_of, int64_t rows,
-                               const double *plt, const int64_t *pn,
+                               const int64_t * __restrict__ row_of, int64_t rows,
+                               const double * __restrict__ plt, const int64_t * __restrict__ pn,
                                int64_t R, int64_t N, double window,
-                               double *best, int64_t *row_cnt) {
+                               double * __restrict__ best, int64_t * __restrict__ row_cnt) {
     for (int64_t p = 0; p < N; p++) best[p] = INFINITY;
     memset(row_cnt, 0, (size_t)R * sizeof(int64_t));
-    for (int c = 0; c < n_chunks; c++) {
-        const int64_t *idx = idx_ptrs[c];
-        const float *vv = vv_ptrs[c];
-        int64_t len = lens[c];
-        uint64_t O_c = (uint64_t)O_arr[c];
-        if (O_c == 0) continue;
-        double inv_O = 1.0 / (double)O_c;
-        for (int64_t i = 0; i < len; i++) {
-            int64_t u_s = idx[i];
-            if (u_s < 0) return -1;
-            int64_t r_dev = _fast_div_idx((uint64_t)u_s, O_c, inv_O);
-            if (r_dev < 0 || r_dev >= rows) return -1;
-            int64_t r = row_of[r_dev];
-            if (r < 0 || r >= R) return -1;
-            double v = 2.0 * (double)vv[i] + plt[r];
-            int64_t p = pn[r];
-            if (v < best[p]) best[p] = v;
+    size_t n_rows = (size_t)(rows > 0 ? rows : 1);
+    double *plt_dev = (double *)malloc(n_rows * sizeof(double));
+    int64_t *pn_dev = (int64_t *)malloc(n_rows * sizeof(int64_t));
+    double *bp_dev = (double *)malloc(n_rows * sizeof(double));
+    int64_t *rc_dev = (int64_t *)calloc(n_rows, sizeof(int64_t));
+    if (!plt_dev || !pn_dev || !bp_dev || !rc_dev) {
+        free(plt_dev); free(pn_dev); free(bp_dev); free(rc_dev);
+        return -1;
+    }
+    for (int64_t r_dev = 0; r_dev < rows; r_dev++) {
+        int64_t r = row_of[r_dev];
+        if (r >= 0 && r < R) {
+            plt_dev[r_dev] = plt[r];
+            pn_dev[r_dev] = pn[r];
+        } else {
+            plt_dev[r_dev] = 0.0;
+            pn_dev[r_dev] = -1;
         }
     }
-    for (int64_t p = 0; p < N; p++) {
-        if (!isfinite(best[p])) return -2;
-    }
-    int64_t total = 0;
-    double *bp_r = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
-    if (!bp_r) return -1;
-    for (int64_t r = 0; r < R; r++) bp_r[r] = best[pn[r]];
     for (int c = 0; c < n_chunks; c++) {
         const int64_t * __restrict__ idx = idx_ptrs[c];
         const float * __restrict__ vv = vv_ptrs[c];
         int64_t len = lens[c];
         uint64_t O_c = (uint64_t)O_arr[c];
         if (O_c == 0) continue;
-        double inv_O = 1.0 / (double)O_c;
-        for (int64_t i = 0; i < len; i++) {
-            int64_t r_dev = _fast_div_idx((uint64_t)idx[i], O_c, inv_O);
-            int64_t r = row_of[r_dev];
-            double dl = 2.0 * (double)vv[i] + plt[r] - bp_r[r];
-            if (dl < window) {
-                row_cnt[r]++;
-                total++;
+        if ((O_c & (O_c - 1)) == 0) {
+            int shift = __builtin_ctzll(O_c);
+            for (int64_t i = 0; i < len; i++) {
+                int64_t u_s = idx[i];
+                if (u_s < 0) { free(plt_dev); free(pn_dev); free(bp_dev); free(rc_dev); return -1; }
+                int64_t r_dev = (int64_t)((uint64_t)u_s >> shift);
+                if (r_dev < 0 || r_dev >= rows) { free(plt_dev); free(pn_dev); free(bp_dev); free(rc_dev); return -1; }
+                int64_t p = pn_dev[r_dev];
+                if (p < 0) { free(plt_dev); free(pn_dev); free(bp_dev); free(rc_dev); return -1; }
+                double v = 2.0 * (double)vv[i] + plt_dev[r_dev];
+                if (v < best[p]) best[p] = v;
+            }
+        } else {
+            double inv_O = 1.0 / (double)O_c;
+            for (int64_t i = 0; i < len; i++) {
+                int64_t u_s = idx[i];
+                if (u_s < 0) { free(plt_dev); free(pn_dev); free(bp_dev); free(rc_dev); return -1; }
+                int64_t r_dev = _fast_div_idx((uint64_t)u_s, O_c, inv_O);
+                if (r_dev < 0 || r_dev >= rows) { free(plt_dev); free(pn_dev); free(bp_dev); free(rc_dev); return -1; }
+                int64_t p = pn_dev[r_dev];
+                if (p < 0) { free(plt_dev); free(pn_dev); free(bp_dev); free(rc_dev); return -1; }
+                double v = 2.0 * (double)vv[i] + plt_dev[r_dev];
+                if (v < best[p]) best[p] = v;
             }
         }
     }
-    free(bp_r);
+    for (int64_t p = 0; p < N; p++) {
+        if (!isfinite(best[p])) {
+            free(plt_dev); free(pn_dev); free(bp_dev); free(rc_dev);
+            return -2;
+        }
+    }
+    for (int64_t r_dev = 0; r_dev < rows; r_dev++) {
+        int64_t p = pn_dev[r_dev];
+        bp_dev[r_dev] = (p >= 0) ? best[p] : 0.0;
+    }
+    int64_t total = 0;
+    for (int c = 0; c < n_chunks; c++) {
+        const int64_t * __restrict__ idx = idx_ptrs[c];
+        const float * __restrict__ vv = vv_ptrs[c];
+        int64_t len = lens[c];
+        uint64_t O_c = (uint64_t)O_arr[c];
+        if (O_c == 0) continue;
+        if ((O_c & (O_c - 1)) == 0) {
+            int shift = __builtin_ctzll(O_c);
+            for (int64_t i = 0; i < len; i++) {
+                int64_t r_dev = (int64_t)((uint64_t)idx[i] >> shift);
+                double dl = 2.0 * (double)vv[i] + plt_dev[r_dev] - bp_dev[r_dev];
+                if (dl < window) {
+                    rc_dev[r_dev]++;
+                    total++;
+                }
+            }
+        } else {
+            double inv_O = 1.0 / (double)O_c;
+            for (int64_t i = 0; i < len; i++) {
+                int64_t r_dev = _fast_div_idx((uint64_t)idx[i], O_c, inv_O);
+                double dl = 2.0 * (double)vv[i] + plt_dev[r_dev] - bp_dev[r_dev];
+                if (dl < window) {
+                    rc_dev[r_dev]++;
+                    total++;
+                }
+            }
+        }
+    }
+    for (int64_t r_dev = 0; r_dev < rows; r_dev++) {
+        if (rc_dev[r_dev] > 0) row_cnt[row_of[r_dev]] += rc_dev[r_dev];
+    }
+    free(plt_dev);
+    free(pn_dev);
+    free(bp_dev);
+    free(rc_dev);
     return total;
 }
 
@@ -1061,19 +1114,20 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
                                   const int64_t *lens,
                                   const int64_t *O_arr,
                                   const int64_t *o0_arr,
-                                  const int64_t *row_of, int64_t rows,
-                                  const double *plt, const int64_t *pn,
+                                  const int64_t * __restrict__ row_of, int64_t rows,
+                                  const double * __restrict__ plt, const int64_t * __restrict__ pn,
                                   int64_t R, double window,
-                                  const double *best, const int64_t *row_cnt,
-                                  int32_t *out_rr, int32_t *out_oo, float *out_dl) {
-    (void)rows;
+                                  const double * __restrict__ best, const int64_t * __restrict__ row_cnt,
+                                  int32_t * __restrict__ out_rr, int32_t * __restrict__ out_oo, float * __restrict__ out_dl) {
+    size_t n_rows = (size_t)(rows > 0 ? rows : 1);
     int64_t *off = (int64_t *)malloc((size_t)(R + 1) * sizeof(int64_t));
     int64_t *cur = (int64_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int64_t));
     uint8_t *sorted = (uint8_t *)malloc((size_t)(R > 0 ? R : 1));
     int32_t *last_o = (int32_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int32_t));
-    double *bp_r = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
-    if (!off || !cur || !sorted || !last_o || !bp_r) {
-        free(off); free(cur); free(sorted); free(last_o); free(bp_r);
+    double *plt_dev = (double *)malloc(n_rows * sizeof(double));
+    double *bp_dev = (double *)malloc(n_rows * sizeof(double));
+    if (!off || !cur || !sorted || !last_o || !plt_dev || !bp_dev) {
+        free(off); free(cur); free(sorted); free(last_o); free(plt_dev); free(bp_dev);
         return -1;
     }
     off[0] = 0;
@@ -1084,8 +1138,17 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
         cur[r] = off[r];
         sorted[r] = 1;
         last_o[r] = INT32_MIN;
-        bp_r[r] = best[pn[r]];
         if (cnt > max_cnt) max_cnt = cnt;
+    }
+    for (int64_t r_dev = 0; r_dev < rows; r_dev++) {
+        int64_t r = row_of[r_dev];
+        if (r >= 0 && r < R) {
+            plt_dev[r_dev] = plt[r];
+            bp_dev[r_dev] = best[pn[r]];
+        } else {
+            plt_dev[r_dev] = 0.0;
+            bp_dev[r_dev] = 0.0;
+        }
     }
     for (int c = 0; c < n_chunks; c++) {
         const int64_t * __restrict__ idx = idx_ptrs[c];
@@ -1094,20 +1157,40 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
         uint64_t O_c = (uint64_t)O_arr[c];
         int64_t o0_c = o0_arr[c];
         if (O_c == 0) continue;
-        double inv_O = 1.0 / (double)O_c;
-        for (int64_t i = 0; i < len; i++) {
-            uint64_t u = (uint64_t)idx[i];
-            int64_t r_dev = _fast_div_idx(u, O_c, inv_O);
-            int64_t r = row_of[r_dev];
-            double dl = 2.0 * (double)vv[i] + plt[r] - bp_r[r];
-            if (dl < window) {
-                int64_t pos = cur[r]++;
-                int32_t o32 = (int32_t)((int64_t)(u - (uint64_t)r_dev * O_c) + o0_c);
-                out_rr[pos] = (int32_t)r;
-                out_oo[pos] = o32;
-                out_dl[pos] = (float)dl;
-                if (o32 < last_o[r]) sorted[r] = 0;
-                last_o[r] = o32;
+        if ((O_c & (O_c - 1)) == 0) {
+            int shift = __builtin_ctzll(O_c);
+            uint64_t mask = O_c - 1;
+            for (int64_t i = 0; i < len; i++) {
+                uint64_t u = (uint64_t)idx[i];
+                int64_t r_dev = (int64_t)(u >> shift);
+                double dl = 2.0 * (double)vv[i] + plt_dev[r_dev] - bp_dev[r_dev];
+                if (dl < window) {
+                    int64_t r = row_of[r_dev];
+                    int64_t pos = cur[r]++;
+                    int32_t o32 = (int32_t)((int64_t)(u & mask) + o0_c);
+                    out_rr[pos] = (int32_t)r;
+                    out_oo[pos] = o32;
+                    out_dl[pos] = (float)dl;
+                    if (o32 < last_o[r]) sorted[r] = 0;
+                    last_o[r] = o32;
+                }
+            }
+        } else {
+            double inv_O = 1.0 / (double)O_c;
+            for (int64_t i = 0; i < len; i++) {
+                uint64_t u = (uint64_t)idx[i];
+                int64_t r_dev = _fast_div_idx(u, O_c, inv_O);
+                double dl = 2.0 * (double)vv[i] + plt_dev[r_dev] - bp_dev[r_dev];
+                if (dl < window) {
+                    int64_t r = row_of[r_dev];
+                    int64_t pos = cur[r]++;
+                    int32_t o32 = (int32_t)((int64_t)(u - (uint64_t)r_dev * O_c) + o0_c);
+                    out_rr[pos] = (int32_t)r;
+                    out_oo[pos] = o32;
+                    out_dl[pos] = (float)dl;
+                    if (o32 < last_o[r]) sorted[r] = 0;
+                    last_o[r] = o32;
+                }
             }
         }
     }
@@ -1116,7 +1199,7 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
         float *tmp_d = (float *)malloc((size_t)max_cnt * sizeof(float));
         if (!tmp_o || !tmp_d) {
             free(tmp_o); free(tmp_d);
-            free(off); free(cur); free(sorted); free(last_o); free(bp_r);
+            free(off); free(cur); free(sorted); free(last_o); free(plt_dev); free(bp_dev);
             return -1;
         }
         for (int64_t r = 0; r < R; r++) {
@@ -1132,7 +1215,8 @@ int window_cut_idx_scatter_sort_c(int n_chunks,
     free(cur);
     free(sorted);
     free(last_o);
-    free(bp_r);
+    free(plt_dev);
+    free(bp_dev);
     return 0;
 }
 
