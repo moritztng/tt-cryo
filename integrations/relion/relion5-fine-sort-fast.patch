@@ -1,0 +1,212 @@
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -4072,55 +4072,168 @@
+ 			devAcc->waitAll();
+ #endif
+             size_t weightSize = PassWeights.weights.getSize();
+-            AccPtr<XFLOAT> sorted =         ptrFactory.make<XFLOAT>((size_t)weightSize);
+-            AccPtr<XFLOAT> cumulative_sum = ptrFactory.make<XFLOAT>((size_t)weightSize);
++#ifdef ALTCPU
++            static const bool tt_fast_sort_fine = []{
++                const char *e = std::getenv("TT_RELION_FAST_SORT");
++                return !(e && e[0] == '0' && e[1] == '\0');
++            }();
++            if (tt_fast_sort_fine && sizeof(XFLOAT) == 4 && baseMLO->adaptive_oversampling != 0 && weightSize > 0)
++            {
++                const float *uptr = reinterpret_cast<const float *>(PassWeights.weights.getHostPtr());
++                uint32_t cnt[2048];
++                double bsum[2048];
++                std::memset(cnt, 0, sizeof(cnt));
++                std::memset(bsum, 0, sizeof(bsum));
++                size_t filteredSize = 0;
++                float max_val = uptr[0];
++                size_t max_idx = 0;
++#ifdef _TT_ENABLED
++                TTPrep::fast_sort_hist_f32(uptr, weightSize, cnt, bsum, filteredSize, max_val, max_idx);
++#else
++                for (size_t i = 0; i < weightSize; ++i)
++                {
++                    float v = uptr[i];
++                    if (v > max_val) { max_val = v; max_idx = i; }
++                    if (v > 0.0f)
++                    {
++                        uint32_t bits;
++                        std::memcpy(&bits, &v, 4);
++                        uint32_t b = bits >> 20;
++                        cnt[b]++;
++                        bsum[b] += (double)v;
++                        filteredSize++;
++                    }
++                }
++#endif
++                double total_sum = 0.0;
++                for (int b = 0; b < 2048; ++b) total_sum += bsum[b];
++                op.sum_weight = (XFLOAT)total_sum;
++                CTOC(accMLO->timer,"sort");
++
++                if (op.sum_weight == 0)
++                {
++                    std::cerr << std::endl;
++                    std::cerr << " fn_img= " << sp.current_img << std::endl;
++                    std::cerr << " op.part_id= " << op.part_id << std::endl;
++                    std::cerr << " op.min_diff2= " << op.min_diff2 << std::endl;
++                    int group_id = baseMLO->mydata.getGroupId(op.part_id);
++                    std::cerr << " group_id= " << group_id << std::endl;
++                    int optics_group = baseMLO->mydata.getOpticsGroup(op.part_id);
++                    std::cerr << " optics_group= " << optics_group << std::endl;
++                    std::cerr << " ml_model.scale_correction[group_id]= " << baseMLO->mymodel.scale_correction[group_id] << std::endl;
++                    std::cerr << " exp_significant_weight= " << op.significant_weight << std::endl;
++                    std::cerr << " exp_max_weight= " << op.max_weight << std::endl;
++                    std::cerr << " ml_model.sigma2_noise[optics_group]= " << baseMLO->mymodel.sigma2_noise[optics_group] << std::endl;
++                    CRITICAL(ERRSUMWEIGHTZERO); //"op.sum_weight[img_id]==0"
++                }
++
++                double threshold = (double)((1 - baseMLO->adaptive_fraction) * op.sum_weight);
++                int star_b = -1;
++                double run_sum = 0.0;
++                for (int b = 0; b < 2048; ++b)
++                {
++                    if (cnt[b] == 0) continue;
++                    if (run_sum + bsum[b] > threshold)
++                    {
++                        star_b = b;
++                        break;
++                    }
++                    run_sum += bsum[b];
++                }
++
++                if (star_b >= 0)
++                {
++                    thread_local std::vector<float> tls_bkt;
++#ifdef _TT_ENABLED
++                    tls_bkt.resize(cnt[star_b]);
++                    tls_bkt.resize(TTPrep::fast_sort_collect_f32(uptr, weightSize, (uint32_t)star_b, tls_bkt.data()));
++#else
++                    tls_bkt.clear();
++                    tls_bkt.reserve(cnt[star_b]);
++                    const uint32_t sb = (uint32_t)star_b;
++                    for (size_t i = 0; i < weightSize; ++i)
++                    {
++                        float v = uptr[i];
++                        if (v > 0.0f)
++                        {
++                            uint32_t bits;
++                            std::memcpy(&bits, &v, 4);
++                            if ((bits >> 20) == sb) tls_bkt.push_back(v);
++                        }
++                    }
++#endif
++                    std::sort(tls_bkt.begin(), tls_bkt.end());
++                    double acc = run_sum;
++                    size_t j = 0;
++                    for (; j < tls_bkt.size(); ++j)
++                    {
++                        acc += (double)tls_bkt[j];
++                        if (acc > threshold) break;
++                    }
++                    if (j >= tls_bkt.size()) j = tls_bkt.size() - 1;
++                    my_significant_weight = (XFLOAT)tls_bkt[j];
++                }
++                else
++                {
++                    my_significant_weight = (XFLOAT)max_val;
++                }
++
++                op.max_index.fineIdx = PassWeights.ihidden_overs[max_idx];
++                op.max_weight = (XFLOAT)max_val;
++            }
++            else
++#endif
++            {
++                AccPtr<XFLOAT> sorted =         ptrFactory.make<XFLOAT>((size_t)weightSize);
++                AccPtr<XFLOAT> cumulative_sum = ptrFactory.make<XFLOAT>((size_t)weightSize);
+ #if defined(_SYCL_ENABLED) && defined(USE_ONEDPL)
+-			sorted.setStreamAccType(devAcc);
+-			cumulative_sum.setStreamAccType(devAcc);
++                sorted.setStreamAccType(devAcc);
++                cumulative_sum.setStreamAccType(devAcc);
+ #endif
+ 
+-            CUSTOM_ALLOCATOR_REGION_NAME("CASDTW_FINE");
++                CUSTOM_ALLOCATOR_REGION_NAME("CASDTW_FINE");
+ 
+-            sorted.accAlloc();
+-            cumulative_sum.accAlloc();
++                sorted.accAlloc();
++                cumulative_sum.accAlloc();
+ 
+-            AccUtilities::sortOnDevice<XFLOAT>(PassWeights.weights, sorted);
+-            AccUtilities::scanOnDevice<XFLOAT>(sorted, cumulative_sum);
+-            CTOC(accMLO->timer,"sort");
++                AccUtilities::sortOnDevice<XFLOAT>(PassWeights.weights, sorted);
++                AccUtilities::scanOnDevice<XFLOAT>(sorted, cumulative_sum);
++                CTOC(accMLO->timer,"sort");
+ 
+-            if(baseMLO->adaptive_oversampling!=0)
+-            {
+-                op.sum_weight = cumulative_sum.getAccValueAt(cumulative_sum.getSize() - 1);
+-
+-                if (op.sum_weight==0)
++                if(baseMLO->adaptive_oversampling!=0)
+                 {
+-                    std::cerr << std::endl;
+-                    std::cerr << " fn_img= " << sp.current_img << std::endl;
+-                    std::cerr << " op.part_id= " << op.part_id << std::endl;
+-                    std::cerr << " op.min_diff2= " << op.min_diff2 << std::endl;
+-                    int group_id = baseMLO->mydata.getGroupId(op.part_id);
+-                    std::cerr << " group_id= " << group_id << std::endl;
+-                    int optics_group = baseMLO->mydata.getOpticsGroup(op.part_id);
+-                    std::cerr << " optics_group= " << optics_group << std::endl;
+-                    std::cerr << " ml_model.scale_correction[group_id]= " << baseMLO->mymodel.scale_correction[group_id] << std::endl;
+-                    std::cerr << " exp_significant_weight= " << op.significant_weight << std::endl;
+-                    std::cerr << " exp_max_weight= " << op.max_weight << std::endl;
+-                    std::cerr << " ml_model.sigma2_noise[optics_group]= " << baseMLO->mymodel.sigma2_noise[optics_group] << std::endl;
+-                    CRITICAL(ERRSUMWEIGHTZERO); //"op.sum_weight[img_id]==0"
++                    op.sum_weight = cumulative_sum.getAccValueAt(cumulative_sum.getSize() - 1);
++
++                    if (op.sum_weight==0)
++                    {
++                        std::cerr << std::endl;
++                        std::cerr << " fn_img= " << sp.current_img << std::endl;
++                        std::cerr << " op.part_id= " << op.part_id << std::endl;
++                        std::cerr << " op.min_diff2= " << op.min_diff2 << std::endl;
++                        int group_id = baseMLO->mydata.getGroupId(op.part_id);
++                        std::cerr << " group_id= " << group_id << std::endl;
++                        int optics_group = baseMLO->mydata.getOpticsGroup(op.part_id);
++                        std::cerr << " optics_group= " << optics_group << std::endl;
++                        std::cerr << " ml_model.scale_correction[group_id]= " << baseMLO->mymodel.scale_correction[group_id] << std::endl;
++                        std::cerr << " exp_significant_weight= " << op.significant_weight << std::endl;
++                        std::cerr << " exp_max_weight= " << op.max_weight << std::endl;
++                        std::cerr << " ml_model.sigma2_noise[optics_group]= " << baseMLO->mymodel.sigma2_noise[optics_group] << std::endl;
++                        CRITICAL(ERRSUMWEIGHTZERO); //"op.sum_weight[img_id]==0"
++                    }
++
++                    size_t thresholdIdx = findThresholdIdxInCumulativeSum<XFLOAT>(cumulative_sum, (1 - baseMLO->adaptive_fraction) * op.sum_weight);
++                    my_significant_weight = sorted.getAccValueAt(thresholdIdx);
++
++                    CTIC(accMLO->timer,"getArgMaxOnDevice");
++                    std::pair<size_t, XFLOAT> max_pair = AccUtilities::getArgMaxOnDevice<XFLOAT>(PassWeights.weights);
++                    CTOC(accMLO->timer,"getArgMaxOnDevice");
++                    op.max_index.fineIdx = PassWeights.ihidden_overs[max_pair.first];
++                    op.max_weight = max_pair.second;
+                 }
+-
+-                size_t thresholdIdx = findThresholdIdxInCumulativeSum<XFLOAT>(cumulative_sum, (1 - baseMLO->adaptive_fraction) * op.sum_weight);
+-                my_significant_weight = sorted.getAccValueAt(thresholdIdx);
+-
+-                CTIC(accMLO->timer,"getArgMaxOnDevice");
+-                std::pair<size_t, XFLOAT> max_pair = AccUtilities::getArgMaxOnDevice<XFLOAT>(PassWeights.weights);
+-                CTOC(accMLO->timer,"getArgMaxOnDevice");
+-                op.max_index.fineIdx = PassWeights.ihidden_overs[max_pair.first];
+-                op.max_weight = max_pair.second;
+-            }
+-            else
+-            {
+-                my_significant_weight = sorted.getAccValueAt(0);
++                else
++                {
++                    my_significant_weight = sorted.getAccValueAt(0);
++                }
+             }
+         }
+         CTOC(accMLO->timer,"sumweight1");
