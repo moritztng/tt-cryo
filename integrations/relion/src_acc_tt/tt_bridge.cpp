@@ -228,7 +228,8 @@ namespace
 		std::condition_variable cv;             // the lead threads: a batch may be due, a chip may be free
 		std::vector<std::unique_ptr<Group>> groups;
 		long batch = 0, rows = 0, own_rows = 0, min_ori = 0;
-		double wait = 0.;
+		double wait = 0., idle_wait = -1.;
+		int in_flight = 0, num_chips = 1;
 		bool chips = false;
 		PyObject *claim = nullptr, *run = nullptr, *run_multi2d = nullptr;
 		double w_queue = 0., w_chip = 0., w_wake = 0.;
@@ -780,9 +781,11 @@ namespace
 			for (auto &gp : Q.groups)
 			{
 				if (gp->led || gp->q.empty()) continue;
-				const double gw = (wait_scale && gp->image_size >= 20000)
+				double gw = (wait_scale && gp->image_size >= 20000)
 					? std::min(0.200, Q.wait * (double)gp->image_size / 12000.0)
 					: Q.wait;
+				if (Q.idle_wait >= 0. && Q.in_flight < Q.num_chips && Q.idle_wait < gw)
+					gw = Q.idle_wait;
 				const double due = std::max(gp->q.front()->t_in, gp->t_open) + gw;
 				if (due <= t || take(*gp).second) { g = gp.get(); break; }
 				if (wake == 0. || due < wake) wake = due;
@@ -807,6 +810,7 @@ namespace
 				for (Item *it : b) Q.w_queue += t_cut - it->t_in;
 				g->led = false;
 				g->running++;
+				Q.in_flight++;
 				g->t_open = t_cut;
 				if (!g->q.empty()) Q.cv.notify_all();
 				lk.unlock();
@@ -817,6 +821,75 @@ namespace
 				{
 					const double t_cl = now();
 					while (!claim(true, false))
+					{
+						lk.lock();
+						Q.cv.wait_for(lk, std::chrono::milliseconds(2));
+						lk.unlock();
+					}
+					const double w_cl = now() - t_cl;
+					if (w_cl > 0.)
+					{
+						lk.lock();
+						Q.w_chip += w_cl;
+						lk.unlock();
+					}
+				}
+				runBatch(*g, b, buf, cnt, true, pre_same, pre_fine);
+			}
+			else if (!g->multi2d)
+			{
+				// Non-full due batch: peek until a chip is free (or batch becomes full), then pop and
+				// pack buf[0..7] BEFORE claiming the chip so the chip does not sit idle during the copy.
+				bool was_full = false;
+				if (Q.chips)
+				{
+					bool waited = false;
+					int graces = 0;
+					for (;;)
+					{
+						const bool full = take(*g).second;
+						if (full) { was_full = true; break; }
+						const bool grace = waited && graces < 3 && (long)g->q.size() < std::max<long>(2, Q.batch / 4);
+						lk.unlock();
+						const bool got = claim(false, true);
+						lk.lock();
+						if (!got)
+						{
+							waited = true;
+							Q.cv.wait_for(lk, std::chrono::milliseconds(2));
+						}
+						else if (grace)
+						{
+							graces++;
+							const double end = now() + std::min(Q.wait, 0.025);
+							while (!take(*g).second && now() < end)
+								Q.cv.wait_for(lk, std::chrono::duration<double>(end - now()));
+						}
+						else
+							break;
+					}
+				}
+				const auto tk1 = take(*g);
+				const long n = tk1.first;
+				was_full = was_full || tk1.second;
+				b.assign(g->q.begin(), g->q.begin() + n);
+				g->q.erase(g->q.begin(), g->q.begin() + n);
+				const double t_cut = now();
+				Q.w_chip += t_cut - t_col;
+				for (Item *it : b) Q.w_queue += t_cut - it->t_in;
+				g->led = false;
+				g->running++;
+				Q.in_flight++;
+				g->t_open = t_cut;
+				if (!g->q.empty()) Q.cv.notify_all();
+				lk.unlock();
+				bool pre_same = false;
+				long pre_fine = 0;
+				packBatch(*g, b, buf, cnt, pre_same, pre_fine);
+				if (Q.chips)
+				{
+					const double t_cl = now();
+					while (!claim(was_full, false))
 					{
 						lk.lock();
 						Q.cv.wait_for(lk, std::chrono::milliseconds(2));
@@ -869,6 +942,7 @@ namespace
 				for (Item *it : b) Q.w_queue += t_cut - it->t_in;
 				g->led = false;
 				g->running++;
+				Q.in_flight++;
 				g->t_open = t_cut;
 				if (!g->q.empty()) Q.cv.notify_all();   // the next batch collects while this one runs
 				lk.unlock();
@@ -876,6 +950,7 @@ namespace
 			}
 			lk.lock();
 			g->running--;
+			Q.in_flight--;
 			const double t_out = now();
 			for (Item *it : b)
 			{
@@ -907,6 +982,9 @@ namespace
 			if (nt > 0 && Q.batch > nt)
 				Q.batch = nt;
 			Q.chips = chips != 0;
+			Q.num_chips = std::max<int>(1, (int)((threads - 2) / 2));
+			if (const char *iw = std::getenv("TT_RELION_IDLE_WAIT_MS"); iw && iw[0])
+				Q.idle_wait = std::max(0.0, std::atof(iw) * 1e-3);
 			Q.claim = PyObject_GetAttrString(mod, "native_claim");
 			Q.run = PyObject_GetAttrString(mod, "native_batch");
 			Q.run_multi2d = PyObject_GetAttrString(mod, "native_batch_multi2d");
