@@ -228,7 +228,8 @@ namespace
 		std::condition_variable cv;             // the lead threads: a batch may be due, a chip may be free
 		std::vector<std::unique_ptr<Group>> groups;
 		long batch = 0, rows = 0, own_rows = 0, min_ori = 0;
-		double wait = 0.;
+		long num_chips = 0, in_flight = 0, idle_min = 0;
+		double wait = 0., idle_wait = -1.;
 		bool chips = false;
 		PyObject *claim = nullptr, *run = nullptr, *run_multi2d = nullptr;
 		double w_queue = 0., w_chip = 0., w_wake = 0.;
@@ -755,14 +756,17 @@ namespace
 			Group *g = nullptr;
 			double wake = 0.;
 			const double t = now();
+			const bool chip_idle = Q.chips && Q.num_chips > 0 && Q.in_flight < Q.num_chips;
 			for (auto &gp : Q.groups)
 			{
 				if (gp->led || gp->q.empty()) continue;
-				const double gw = (wait_scale && gp->image_size >= 20000)
+				const double base_w = (wait_scale && gp->image_size >= 20000)
 					? std::min(0.200, Q.wait * (double)gp->image_size / 12000.0)
 					: Q.wait;
+				const double gw = (chip_idle && Q.idle_wait >= 0.) ? std::min(base_w, Q.idle_wait) : base_w;
 				const double due = std::max(gp->q.front()->t_in, gp->t_open) + gw;
-				if (due <= t || take(*gp).second) { g = gp.get(); break; }
+				const bool idle_ready = chip_idle && Q.idle_min > 0 && (long)gp->q.size() >= Q.idle_min;
+				if (due <= t || idle_ready || take(*gp).second) { g = gp.get(); break; }
 				if (wake == 0. || due < wake) wake = due;
 			}
 			if (g == nullptr)
@@ -808,12 +812,14 @@ namespace
 			for (Item *it : b) Q.w_queue += t_cut - it->t_in;
 			g->led = false;
 			g->running++;
+			Q.in_flight++;
 			g->t_open = t_cut;
 			if (!g->q.empty()) Q.cv.notify_all();   // the next batch collects while this one runs
 			lk.unlock();
 			runBatch(*g, b, buf, cnt);
 			lk.lock();
 			g->running--;
+			Q.in_flight--;
 			const double t_out = now();
 			for (Item *it : b)
 			{
@@ -845,6 +851,11 @@ namespace
 			if (nt > 0 && Q.batch > nt)
 				Q.batch = nt;
 			Q.chips = chips != 0;
+			Q.num_chips = std::max<long>(1, (threads - 2) / 2);
+			if (const char *im = std::getenv("TT_RELION_IDLE_MIN_BATCH"))
+				Q.idle_min = std::max<long>(0, std::atol(im));
+			if (const char *iw = std::getenv("TT_RELION_IDLE_WAIT_MS"))
+				Q.idle_wait = std::max(0.0, std::atof(iw) * 1e-3);
 			Q.claim = PyObject_GetAttrString(mod, "native_claim");
 			Q.run = PyObject_GetAttrString(mod, "native_batch");
 			Q.run_multi2d = PyObject_GetAttrString(mod, "native_batch_multi2d");
@@ -909,7 +920,10 @@ namespace
 		}
 		it.mdl = mdl;
 		g->q.push_back(&it);
-		if (g->q.size() == 1 || take(*g).second) Q.cv.notify_all();
+		if (g->q.size() == 1
+		    || (Q.chips && Q.idle_min > 0 && (long)g->q.size() == Q.idle_min && Q.in_flight < Q.num_chips)
+		    || take(*g).second)
+			Q.cv.notify_all();
 		it.cv.wait(lk, [&] { return it.done; });
 		Q.w_wake += now() - it.t_out;
 	}
