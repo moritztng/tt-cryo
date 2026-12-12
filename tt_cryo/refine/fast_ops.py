@@ -2249,26 +2249,79 @@ void direct_pages_par_c(const int64_t * __restrict__ ids, int n_ids,
                         float * __restrict__ par_f) {
     const int stride = 4 * W + 16;
     const double tp = 6.283185307179586476925286766559;
-    double max_cx = 0.0, max_cy = 0.0;
+    float max_cx_f = 0.0f, max_cy_f = 0.0f;
+#if defined(__AVX512F__)
+    const __m512 vabs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    __m512 vmax_x = _mm512_setzero_ps();
+    __m512 vmax_y = _mm512_setzero_ps();
+#elif defined(__AVX2__)
+    const __m256 vabs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 vmax_x = _mm256_setzero_ps();
+    __m256 vmax_y = _mm256_setzero_ps();
+#endif
     for (int j = 0; j < n_ids; j++) {
         const int64_t i = ids[j];
         const int64_t base = r0[i] + s0;
         int64_t k = r0[i + 1] - r0[i] - s0;
         if (k > W) k = W;
         if (k < 0) k = 0;
-        for (int64_t t = 0; t < k; t++) {
-            const double ax = fabs((double)tx[base + t]);
-            const double ay = fabs((double)ty[base + t]);
-            if (ax > max_cx) max_cx = ax;
-            if (ay > max_cy) max_cy = ay;
+        const float * __restrict__ txp = tx + base;
+        const float * __restrict__ typ = ty + base;
+        int64_t t = 0;
+#if defined(__AVX512F__)
+        for (; t + 16 <= k; t += 16) {
+            vmax_x = _mm512_max_ps(vmax_x, _mm512_and_ps(_mm512_loadu_ps(txp + t), vabs_mask));
+            vmax_y = _mm512_max_ps(vmax_y, _mm512_and_ps(_mm512_loadu_ps(typ + t), vabs_mask));
+        }
+#elif defined(__AVX2__)
+        for (; t + 8 <= k; t += 8) {
+            vmax_x = _mm256_max_ps(vmax_x, _mm256_and_ps(_mm256_loadu_ps(txp + t), vabs_mask));
+            vmax_y = _mm256_max_ps(vmax_y, _mm256_and_ps(_mm256_loadu_ps(typ + t), vabs_mask));
+        }
+#endif
+        for (; t < k; t++) {
+            const float ax = fabsf(txp[t]);
+            const float ay = fabsf(typ[t]);
+            if (ax > max_cx_f) max_cx_f = ax;
+            if (ay > max_cy_f) max_cy_f = ay;
         }
     }
+#if defined(__AVX512F__)
+    {
+        const float rx = _mm512_reduce_max_ps(vmax_x);
+        const float ry = _mm512_reduce_max_ps(vmax_y);
+        if (rx > max_cx_f) max_cx_f = rx;
+        if (ry > max_cy_f) max_cy_f = ry;
+    }
+#elif defined(__AVX2__)
+    {
+        float bx[8], by[8];
+        _mm256_storeu_ps(bx, vmax_x);
+        _mm256_storeu_ps(by, vmax_y);
+        for (int u = 0; u < 8; u++) {
+            if (bx[u] > max_cx_f) max_cx_f = bx[u];
+            if (by[u] > max_cy_f) max_cy_f = by[u];
+        }
+    }
+#endif
+    const double max_cx = (double)max_cx_f;
+    const double max_cy = (double)max_cy_f;
     const double q = ldexp(1.0, 23 - (int)ceil(log2((max_cx * xm + max_cy * ym) / tp + 1.0)));
+    const double inv_q = 1.0 / q; /* exact because q is a power of 2 */
     memset(par_f, 0, (size_t)n * (size_t)stride * sizeof(float));
     uint32_t *par_u = (uint32_t *)par_f;
     for (int j = 0; j < n; j++) {
         par_u[(size_t)j * (size_t)stride + (size_t)(4 * W)] = 0xFFFFFFFFu;
     }
+#if defined(__AVX512F__)
+    const __m512d vtp = _mm512_set1_pd(tp);
+    const __m512d vq = _mm512_set1_pd(q);
+    const __m512d vinv_q = _mm512_set1_pd(inv_q);
+#elif defined(__AVX2__)
+    const __m256d vtp = _mm256_set1_pd(tp);
+    const __m256d vq = _mm256_set1_pd(q);
+    const __m256d vinv_q = _mm256_set1_pd(inv_q);
+#endif
     for (int j = 0; j < n_ids; j++) {
         const int64_t i = ids[j];
         const int64_t base = r0[i] + s0;
@@ -2276,12 +2329,62 @@ void direct_pages_par_c(const int64_t * __restrict__ ids, int n_ids,
         int64_t k = rem;
         if (k > W) k = W;
         if (k < 0) k = 0;
-        float *row = par_f + (size_t)j * (size_t)stride;
-        for (int64_t t = 0; t < k; t++) {
-            const double vx = (double)tx[base + t];
-            const double vy = (double)ty[base + t];
-            const double a = rint(vx / tp * q) / q;
-            const double b = rint(vy / tp * q) / q;
+        const float * __restrict__ txp = tx + base;
+        const float * __restrict__ typ = ty + base;
+        float * __restrict__ row = par_f + (size_t)j * (size_t)stride;
+        int64_t t = 0;
+#if defined(__AVX512F__)
+        for (; t + 8 <= k; t += 8) {
+            __m512d vx = _mm512_cvtps_pd(_mm256_loadu_ps(txp + t));
+            __m512d vy = _mm512_cvtps_pd(_mm256_loadu_ps(typ + t));
+            __m512d a = _mm512_mul_pd(_mm512_roundscale_pd(_mm512_mul_pd(_mm512_div_pd(vx, vtp), vq), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), vinv_q);
+            __m512d b = _mm512_mul_pd(_mm512_roundscale_pd(_mm512_mul_pd(_mm512_div_pd(vy, vtp), vq), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), vinv_q);
+            __m512d rx = _mm512_sub_pd(vx, _mm512_mul_pd(vtp, a));
+            __m512d ry = _mm512_sub_pd(vy, _mm512_mul_pd(vtp, b));
+            __m256 fa = _mm512_cvtpd_ps(a);
+            __m256 fb = _mm512_cvtpd_ps(b);
+            __m256 frx = _mm512_cvtpd_ps(rx);
+            __m256 fry = _mm512_cvtpd_ps(ry);
+            __m256 ab_lo = _mm256_unpacklo_ps(fa, fb);
+            __m256 ab_hi = _mm256_unpackhi_ps(fa, fb);
+            __m256 r_lo = _mm256_unpacklo_ps(frx, fry);
+            __m256 r_hi = _mm256_unpackhi_ps(frx, fry);
+            __m256 o0 = _mm256_shuffle_ps(ab_lo, r_lo, 0x44); /* t=0,1 in lo128; t=4,5 in hi128 */
+            __m256 o1 = _mm256_shuffle_ps(ab_lo, r_lo, 0xEE); /* t=1,5 */
+            __m256 o2 = _mm256_shuffle_ps(ab_hi, r_hi, 0x44); /* t=2,6 */
+            __m256 o3 = _mm256_shuffle_ps(ab_hi, r_hi, 0xEE); /* t=3,7 */
+            _mm256_storeu_ps(row + 4 * t + 0,  _mm256_permute2f128_ps(o0, o1, 0x20));
+            _mm256_storeu_ps(row + 4 * t + 8,  _mm256_permute2f128_ps(o2, o3, 0x20));
+            _mm256_storeu_ps(row + 4 * t + 16, _mm256_permute2f128_ps(o0, o1, 0x31));
+            _mm256_storeu_ps(row + 4 * t + 24, _mm256_permute2f128_ps(o2, o3, 0x31));
+        }
+#elif defined(__AVX2__)
+        for (; t + 4 <= k; t += 4) {
+            __m256d vx = _mm256_cvtps_pd(_mm_loadu_ps(txp + t));
+            __m256d vy = _mm256_cvtps_pd(_mm_loadu_ps(typ + t));
+            __m256d a = _mm256_mul_pd(_mm256_round_pd(_mm256_mul_pd(_mm256_div_pd(vx, vtp), vq), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), vinv_q);
+            __m256d b = _mm256_mul_pd(_mm256_round_pd(_mm256_mul_pd(_mm256_div_pd(vy, vtp), vq), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), vinv_q);
+            __m256d rx = _mm256_sub_pd(vx, _mm256_mul_pd(vtp, a));
+            __m256d ry = _mm256_sub_pd(vy, _mm256_mul_pd(vtp, b));
+            __m128 fa = _mm256_cvtpd_ps(a);
+            __m128 fb = _mm256_cvtpd_ps(b);
+            __m128 frx = _mm256_cvtpd_ps(rx);
+            __m128 fry = _mm256_cvtpd_ps(ry);
+            __m128 ab_lo = _mm_unpacklo_ps(fa, fb);
+            __m128 ab_hi = _mm_unpackhi_ps(fa, fb);
+            __m128 r_lo = _mm_unpacklo_ps(frx, fry);
+            __m128 r_hi = _mm_unpackhi_ps(frx, fry);
+            _mm_storeu_ps(row + 4 * t + 0,  _mm_shuffle_ps(ab_lo, r_lo, 0x44));
+            _mm_storeu_ps(row + 4 * t + 4,  _mm_shuffle_ps(ab_lo, r_lo, 0xEE));
+            _mm_storeu_ps(row + 4 * t + 8,  _mm_shuffle_ps(ab_hi, r_hi, 0x44));
+            _mm_storeu_ps(row + 4 * t + 12, _mm_shuffle_ps(ab_hi, r_hi, 0xEE));
+        }
+#endif
+        for (; t < k; t++) {
+            const double vx = (double)txp[t];
+            const double vy = (double)typ[t];
+            const double a = rint(vx / tp * q) * inv_q;
+            const double b = rint(vy / tp * q) * inv_q;
             row[4 * t + 0] = (float)a;
             row[4 * t + 1] = (float)b;
             row[4 * t + 2] = (float)(vx - tp * a);
@@ -2296,10 +2399,23 @@ void direct_pages_par_c(const int64_t * __restrict__ ids, int n_ids,
 void pack_rot_c(const float * __restrict__ eul, const int64_t * __restrict__ on_sel,
                 int n_ids, float pf, int is_2d, float * __restrict__ rot) {
     size_t idx = 0;
+#if defined(__AVX2__)
+    const __m256 vpf = _mm256_set1_ps(pf);
+    const __m256i vperm_2d = _mm256_setr_epi32(0, 1, 3, 4, 0, 0, 0, 0);
+    const __m256i vperm_3d = _mm256_setr_epi32(0, 1, 3, 4, 6, 7, 0, 0);
+#endif
     if (is_2d) {
         for (int p = 0; p < n_ids; p++) {
             const float fp = (float)p;
             const int64_t cnt = on_sel[p];
+#if defined(__AVX2__)
+            const __m256 vtail = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, fp, 0.0f);
+            for (int64_t k = 0; k < cnt; k++, idx++) {
+                __m256 ve = _mm256_loadu_ps(eul + idx * 9);
+                __m256 vr = _mm256_mul_ps(_mm256_permutevar8x32_ps(ve, vperm_2d), vpf);
+                _mm256_storeu_ps(rot + idx * 8, _mm256_blend_ps(vr, vtail, 0xF0));
+            }
+#else
             for (int64_t k = 0; k < cnt; k++, idx++) {
                 const float *e = eul + idx * 9;
                 float *r = rot + idx * 8;
@@ -2312,11 +2428,20 @@ void pack_rot_c(const float * __restrict__ eul, const int64_t * __restrict__ on_
                 r[6] = fp;
                 r[7] = 0.0f;
             }
+#endif
         }
     } else {
         for (int p = 0; p < n_ids; p++) {
             const float fp = (float)p;
             const int64_t cnt = on_sel[p];
+#if defined(__AVX2__)
+            const __m256 vtail = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, fp, 0.0f);
+            for (int64_t k = 0; k < cnt; k++, idx++) {
+                __m256 ve = _mm256_loadu_ps(eul + idx * 9);
+                __m256 vr = _mm256_mul_ps(_mm256_permutevar8x32_ps(ve, vperm_3d), vpf);
+                _mm256_storeu_ps(rot + idx * 8, _mm256_blend_ps(vr, vtail, 0xC0));
+            }
+#else
             for (int64_t k = 0; k < cnt; k++, idx++) {
                 const float *e = eul + idx * 9;
                 float *r = rot + idx * 8;
@@ -2329,6 +2454,7 @@ void pack_rot_c(const float * __restrict__ eul, const int64_t * __restrict__ on_
                 r[6] = fp;
                 r[7] = 0.0f;
             }
+#endif
         }
     }
 }
