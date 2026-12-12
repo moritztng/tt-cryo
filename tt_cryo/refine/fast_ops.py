@@ -3037,6 +3037,34 @@ int splat_planes_c(const float * __restrict__ eul, int O, double pf,
     return p;
 }
 
+void pack_f32_to_bf16_u32_c(const float * __restrict__ src, uint32_t * __restrict__ dst, long n_pairs) {
+    const uint32_t * __restrict__ us = (const uint32_t *)src;
+    long i = 0;
+#if defined(__AVX512BF16__) && defined(__AVX512F__)
+    for (; i + 16 <= n_pairs; i += 16) {
+        __m512 lo = _mm512_loadu_ps(src + 2 * i);
+        __m512 hi = _mm512_loadu_ps(src + 2 * i + 16);
+        __m512bh bh = _mm512_cvtne2ps_pbh(hi, lo);
+        _mm512_storeu_si512((__m512i *)(dst + i), (__m512i)bh);
+    }
+#elif defined(__AVX512F__)
+    const __m512i v7fff = _mm512_set1_epi32(0x7fff);
+    const __m512i vone = _mm512_set1_epi32(1);
+    for (; i + 8 <= n_pairs; i += 8) {
+        __m512i u = _mm512_loadu_si512((const __m512i *)(us + 2 * i));
+        __m512i r = _mm512_add_epi32(u, _mm512_add_epi32(v7fff, _mm512_and_si512(_mm512_srli_epi32(u, 16), vone)));
+        __m256i h = _mm512_cvtepi32_epi16(_mm512_srli_epi32(r, 16));
+        _mm256_storeu_si256((__m256i *)(dst + i), h);
+    }
+#endif
+    for (; i < n_pairs; i++) {
+        uint32_t u0 = us[2 * i], u1 = us[2 * i + 1];
+        u0 += 0x7fffu + ((u0 >> 16) & 1u);
+        u1 += 0x7fffu + ((u1 >> 16) & 1u);
+        dst[i] = (u0 >> 16) | (u1 & 0xffff0000u);
+    }
+}
+
 int any_nonzero_cols_f32_c(const float *a, int N, int P, const int32_t *cols, int n_cols) {
     for (int i = 0; i < N; i++) {
         const float *row = a + (size_t)i * (size_t)P;
@@ -3255,6 +3283,8 @@ def _load_lib():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
         ]
         lib.splat_planes_c.restype = ctypes.c_int
+        lib.pack_f32_to_bf16_u32_c.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
+        lib.pack_f32_to_bf16_u32_c.restype = None
         lib.any_nonzero_cols_f32_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
         ]
@@ -3908,3 +3938,20 @@ def any_nonzero_cols_fast(arr, cols_i32) -> bool:
         return bool(lib.any_nonzero_cols_f32_c(arr.ctypes.data, int(arr.shape[0]), int(arr.shape[1]), c.ctypes.data, int(c.size)))
     return bool(arr[:, cols_i32].any())
 
+
+
+def pack_f32_to_bf16_u32(src, dst=None):
+    """Pack float32 [..., 2] pairs into uint32 [...] (low16=bf16(x0), high16=bf16(x1))."""
+    a = np.ascontiguousarray(src, dtype=np.float32)
+    n_pairs = a.size // 2
+    out_shape = a.shape[:-1]
+    out = np.empty(out_shape, dtype=np.uint32) if dst is None else dst
+    lib = _load_lib()
+    if lib is not None and out.dtype == np.uint32 and out.flags["C_CONTIGUOUS"]:
+        lib.pack_f32_to_bf16_u32_c(a.ctypes.data, out.ctypes.data, int(n_pairs))
+        return out
+    u = a.view(np.uint32).reshape(-1, 2)
+    u0 = u[:, 0] + np.uint32(0x7fff) + ((u[:, 0] >> np.uint32(16)) & np.uint32(1))
+    u1 = u[:, 1] + np.uint32(0x7fff) + ((u[:, 1] >> np.uint32(16)) & np.uint32(1))
+    out.reshape(-1)[:] = (u0 >> np.uint32(16)) | (u1 & np.uint32(0xffff0000))
+    return out
