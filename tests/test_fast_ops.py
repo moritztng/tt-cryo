@@ -485,3 +485,63 @@ def test_shift_operands_reim_fast_parity():
                         np.testing.assert_allclose(M[:, cre:cre + cnt], mv_ref, rtol=1e-6, atol=0.0)
                         np.testing.assert_allclose(M[:, cim:cim + cnt], mv_ref, rtol=1e-6, atol=0.0)
 
+
+def test_shift_operands_kchip_fast_parity():
+    from tt_cryo.refine.fast_ops import shift_operands_kchip_fast
+
+    rng = np.random.default_rng(20261212)
+    N, P, W = 7, 173, 64
+    NC = (P + W - 1) // W
+    nb = 10
+    K = 2 * NC * W
+    xr = rng.normal(size=(N, P)).astype(np.float32)
+    xi = rng.normal(size=(N, P)).astype(np.float32)
+    w = rng.uniform(0.1, 3.0, size=(N, P)).astype(np.float32)
+    sel = np.array([5, 0, 3, 6, 1], dtype=np.int64)
+    s_full = rng.uniform(0.5, 1.5, size=K).astype(np.float32)
+    s2_full = rng.uniform(0.5, 1.5, size=K).astype(np.float32)
+
+    xr_s = xr[sel].astype(np.float64)
+    xi_s = xi[sel].astype(np.float64)
+    w_s = w[sel].astype(np.float64)
+    nx_ref = (w_s * (xr_s * xr_s + xi_s * xi_s)).sum(axis=1)
+    wr_ref = (w_s * xr_s).astype(np.float32)
+    wi_ref = (w_s * xi_s).astype(np.float32)
+
+    for use_s in (True, False):
+        for use_s2 in (True, False):
+            for need_m in (False, True):
+                U, V, M, A2, nx = shift_operands_kchip_fast(
+                    xr, xi, w, sel, NC, W, nb, need_m=need_m,
+                    s=s_full if use_s else None, s2=s2_full if use_s2 else None,
+                )
+                assert U.shape == (nb, K) and V.shape == (nb, K) and A2.shape == (nb, K)
+                assert (M is None) == (not need_m)
+                assert np.all(U[len(sel):] == 0.0)
+                assert np.all(V[len(sel):] == 0.0)
+                assert np.all(A2[len(sel):] == 0.0)
+                np.testing.assert_allclose(nx, nx_ref, rtol=1e-13, atol=1e-13)
+                for c in range(NC):
+                    p0 = c * W
+                    cnt = max(0, min(W, P - p0))
+                    cre, cim = c * 2 * W, c * 2 * W + W
+                    sr = s_full[cre:cre + cnt] if use_s else np.float32(1.0)
+                    si = s_full[cim:cim + cnt] if use_s else np.float32(1.0)
+                    s2r = s2_full[cre:cre + cnt] if use_s2 else np.float32(1.0)
+                    s2i = s2_full[cim:cim + cnt] if use_s2 else np.float32(1.0)
+                    np.testing.assert_allclose(U[:len(sel), cre:cre + cnt], wr_ref[:, p0:p0 + cnt] * sr, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(U[:len(sel), cim:cim + cnt], wi_ref[:, p0:p0 + cnt] * si, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(V[:len(sel), cre:cre + cnt], (-wi_ref[:, p0:p0 + cnt]) * sr, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(V[:len(sel), cim:cim + cnt], wr_ref[:, p0:p0 + cnt] * si, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(A2[:len(sel), cre:cre + cnt], w[sel, p0:p0 + cnt] * s2r, rtol=1e-6, atol=0.0)
+                    np.testing.assert_allclose(A2[:len(sel), cim:cim + cnt], w[sel, p0:p0 + cnt] * s2i, rtol=1e-6, atol=0.0)
+                    if cnt < W:
+                        assert np.all(U[:len(sel), cre + cnt:cre + W] == 0.0)
+                        assert np.all(V[:len(sel), cre + cnt:cre + W] == 0.0)
+                        assert np.all(A2[:len(sel), cre + cnt:cre + W] == 0.0)
+                    if need_m:
+                        mv_ref = np.hypot(wr_ref[:, p0:p0 + cnt], wi_ref[:, p0:p0 + cnt])
+                        np.testing.assert_allclose(M[:, cre:cre + cnt], mv_ref, rtol=1e-6, atol=0.0)
+                        np.testing.assert_allclose(M[:, cim:cim + cnt], mv_ref, rtol=1e-6, atol=0.0)
+
+
