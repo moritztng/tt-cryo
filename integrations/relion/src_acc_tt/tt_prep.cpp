@@ -843,15 +843,126 @@ static void f32_to_f64_avx2(const float *src, double *dst, size_t n, double mult
 	for (; i < n; i++) dst[i] = (double)src[i] * mult;
 }
 
-static void f64_to_f16_scaled(const double *src, uint16_t *dst, size_t n, float &scale_out)
+__attribute__((target("avx512f")))
+static double max_abs_f64_avx512(const double *src, size_t n)
 {
-	static const bool has_avx512_f16 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("f16c");
-	static const bool has_avx2_f16 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
-	double mx = 0.0;
-	for (size_t i = 0; i < n; i++)
+	__m512d v0 = _mm512_setzero_pd(), v1 = _mm512_setzero_pd();
+	__m512d v2 = _mm512_setzero_pd(), v3 = _mm512_setzero_pd();
+	size_t i = 0;
+	for (; i + 32 <= n; i += 32)
+	{
+		v0 = _mm512_max_pd(_mm512_abs_pd(_mm512_loadu_pd(src + i)),      v0);
+		v1 = _mm512_max_pd(_mm512_abs_pd(_mm512_loadu_pd(src + i + 8)),  v1);
+		v2 = _mm512_max_pd(_mm512_abs_pd(_mm512_loadu_pd(src + i + 16)), v2);
+		v3 = _mm512_max_pd(_mm512_abs_pd(_mm512_loadu_pd(src + i + 24)), v3);
+	}
+	v0 = _mm512_max_pd(_mm512_max_pd(v0, v1), _mm512_max_pd(v2, v3));
+	for (; i + 8 <= n; i += 8)
+		v0 = _mm512_max_pd(_mm512_abs_pd(_mm512_loadu_pd(src + i)), v0);
+	double mx = _mm512_reduce_max_pd(v0);
+	for (; i < n; i++)
 	{
 		const double a = std::fabs(src[i]);
 		if (a > mx) mx = a;
+	}
+	return mx;
+}
+
+__attribute__((target("avx2")))
+static double max_abs_f64_avx2(const double *src, size_t n)
+{
+	const __m256d sign = _mm256_set1_pd(-0.0);
+	__m256d v0 = _mm256_setzero_pd(), v1 = _mm256_setzero_pd();
+	size_t i = 0;
+	for (; i + 8 <= n; i += 8)
+	{
+		v0 = _mm256_max_pd(_mm256_andnot_pd(sign, _mm256_loadu_pd(src + i)),     v0);
+		v1 = _mm256_max_pd(_mm256_andnot_pd(sign, _mm256_loadu_pd(src + i + 4)), v1);
+	}
+	v0 = _mm256_max_pd(v0, v1);
+	for (; i + 4 <= n; i += 4)
+		v0 = _mm256_max_pd(_mm256_andnot_pd(sign, _mm256_loadu_pd(src + i)), v0);
+	double tmp[4];
+	_mm256_storeu_pd(tmp, v0);
+	double mx = tmp[0];
+	if (tmp[1] > mx) mx = tmp[1];
+	if (tmp[2] > mx) mx = tmp[2];
+	if (tmp[3] > mx) mx = tmp[3];
+	for (; i < n; i++)
+	{
+		const double a = std::fabs(src[i]);
+		if (a > mx) mx = a;
+	}
+	return mx;
+}
+
+__attribute__((target("avx512f")))
+static float max_abs_f32_avx512(const float *src, size_t n)
+{
+	__m512 v0 = _mm512_setzero_ps(), v1 = _mm512_setzero_ps();
+	__m512 v2 = _mm512_setzero_ps(), v3 = _mm512_setzero_ps();
+	size_t i = 0;
+	for (; i + 64 <= n; i += 64)
+	{
+		v0 = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(src + i)),      v0);
+		v1 = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(src + i + 16)), v1);
+		v2 = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(src + i + 32)), v2);
+		v3 = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(src + i + 48)), v3);
+	}
+	v0 = _mm512_max_ps(_mm512_max_ps(v0, v1), _mm512_max_ps(v2, v3));
+	for (; i + 16 <= n; i += 16)
+		v0 = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(src + i)), v0);
+	float mx = _mm512_reduce_max_ps(v0);
+	for (; i < n; i++)
+	{
+		const float a = std::fabs(src[i]);
+		if (a > mx) mx = a;
+	}
+	return mx;
+}
+
+__attribute__((target("avx2")))
+static float max_abs_f32_avx2(const float *src, size_t n)
+{
+	const __m256 sign = _mm256_set1_ps(-0.0f);
+	__m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+	size_t i = 0;
+	for (; i + 16 <= n; i += 16)
+	{
+		v0 = _mm256_max_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(src + i)),     v0);
+		v1 = _mm256_max_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(src + i + 8)), v1);
+	}
+	v0 = _mm256_max_ps(v0, v1);
+	for (; i + 8 <= n; i += 8)
+		v0 = _mm256_max_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(src + i)), v0);
+	float tmp[8];
+	_mm256_storeu_ps(tmp, v0);
+	float mx = tmp[0];
+	for (int k = 1; k < 8; k++) if (tmp[k] > mx) mx = tmp[k];
+	for (; i < n; i++)
+	{
+		const float a = std::fabs(src[i]);
+		if (a > mx) mx = a;
+	}
+	return mx;
+}
+
+static void f64_to_f16_scaled(const double *src, uint16_t *dst, size_t n, float &scale_out)
+{
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	static const bool has_avx2 = __builtin_cpu_supports("avx2");
+	static const bool has_avx512_f16 = has_avx512 && __builtin_cpu_supports("f16c");
+	static const bool has_avx2_f16 = has_avx2 && __builtin_cpu_supports("f16c");
+	double mx = 0.0;
+	if (has_avx512) mx = max_abs_f64_avx512(src, n);
+	else if (has_avx2) mx = max_abs_f64_avx2(src, n);
+	else
+	{
+		for (size_t i = 0; i < n; i++)
+		{
+			const double a = std::fabs(src[i]);
+			if (a > mx) mx = a;
+		}
 	}
 	if (mx <= 0.0 || !std::isfinite(mx))
 	{
@@ -868,13 +979,20 @@ static void f64_to_f16_scaled(const double *src, uint16_t *dst, size_t n, float 
 
 static void f32_to_f16_scaled(const float *src, uint16_t *dst, size_t n, float post_scale, float &scale_out)
 {
-	static const bool has_avx512_f16 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("f16c");
-	static const bool has_avx2_f16 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	static const bool has_avx2 = __builtin_cpu_supports("avx2");
+	static const bool has_avx512_f16 = has_avx512 && __builtin_cpu_supports("f16c");
+	static const bool has_avx2_f16 = has_avx2 && __builtin_cpu_supports("f16c");
 	float mx = 0.0f;
-	for (size_t i = 0; i < n; i++)
+	if (has_avx512) mx = max_abs_f32_avx512(src, n);
+	else if (has_avx2) mx = max_abs_f32_avx2(src, n);
+	else
 	{
-		const float a = std::fabs(src[i]);
-		if (a > mx) mx = a;
+		for (size_t i = 0; i < n; i++)
+		{
+			const float a = std::fabs(src[i]);
+			if (a > mx) mx = a;
+		}
 	}
 	if (mx <= 0.0f || !std::isfinite(mx))
 	{
