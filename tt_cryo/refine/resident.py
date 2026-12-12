@@ -112,6 +112,8 @@ MULTI2D_HIFI4 = int(os.environ.get("TT_RELION_MULTI2D_HIFI4", "1"))
 HIFI4_LAYOUT = os.environ.get("TT_RELION_HIFI4_LAYOUT", "1") not in ("", "0")
 RBLK = 512      # oz_fused row block
 OBLK = 256      # oz_fused column block
+# share of free DRAM a held reference set may take (a global set that fits is projected once per model)
+REF_FRAC = float(os.environ.get("TT_RELION_REF_FRAC", "0.3333"))
 OCH = max(OBLK, int(os.environ.get("TT_RELION_OCH", "4096")) // OBLK * OBLK)
 OCH_HIFI4 = max(OBLK, int(os.environ.get("TT_RELION_OCH_HIFI4", "12288")) // OBLK * OBLK)
 SHIFT_FUSED = os.environ.get("TT_RELION_SHIFT_FUSED", "1") not in ("", "0")     # orientations per product. Each chunk is
@@ -1734,7 +1736,7 @@ class Resident:
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
         half_b2 = bool(hifi4 == 1 and self.dev is not None)
         ref_bytes_pre = ((6 if half_b2 else 8) * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
-        omax_pre = max(OBLK, self.free // 3 // ref_bytes_pre // OBLK * OBLK) if self.free else len(eul)
+        omax_pre = max(OBLK, int(self.free * REF_FRAC) // ref_bytes_pre // OBLK * OBLK) if self.free else len(eul)
         held_pre = bool(ref_key is not None and len(eul) <= omax_pre and self.ref_key == (ref_key, n, n2, hifi4) and self.bal is not None)
         need_m = not (hifi4 and held_pre)
         bal_hint = self.bal if (hifi4 == 1 and held_pre) else None
@@ -1765,7 +1767,7 @@ class Resident:
         # projected, scored and dropped a piece at a time, each piece with its own balance, and never held.
         rkey = (ref_key, n, n2, hifi4) if ref_key is not None else None
         ref_bytes = ((6 if half_b2 else 8) * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
-        omax = max(OBLK, self.free // 3 // ref_bytes // OBLK * OBLK)
+        omax = max(OBLK, int(self.free * REF_FRAC) // ref_bytes // OBLK * OBLK)
         if len(eul) > omax:
             rkey = None
         held = rkey is not None and rkey == self.ref_key
@@ -2132,7 +2134,7 @@ class Resident:
         n, n2 = (self.nc, self.nc2) if prior is not None else (self.n, self.n2)
         rkey = (ref_key, n, n2, hifi4) if ref_key is not None else None
         ref_bytes = (2 * 4 * self.K) if hifi4 == 1 else (4 * self.K + 2 * n2 * self.Kp if hifi4 == 2 else 2 * (n + n2) * self.Kp)
-        omax = max(OBLK, self.free // 3 // ref_bytes // OBLK * OBLK)
+        omax = max(OBLK, int(self.free * REF_FRAC) // ref_bytes // OBLK * OBLK)
         can_cache = rkey is not None and O <= omax
         saved = (self.refs, self.bal, self.ref_key)
         if can_cache:
