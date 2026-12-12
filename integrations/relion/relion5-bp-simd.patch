@@ -9,7 +9,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 
 --- a/src/acc/cpu/cpu_kernels/BP.h
 +++ b/src/acc/cpu/cpu_kernels/BP.h
-@@ -9,6 +9,217 @@
+@@ -9,6 +9,231 @@
  #include "src/acc/acc_backprojector.h"
  #include "src/acc/cpu/cpu_kernels/helper.h"
  
@@ -100,6 +100,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +	const __m512 v_idx0 = _mm512_setr_ps(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
 +	const __m512 v_zero = _mm512_setzero_ps();
 +	const __m512i v_sgn = _mm512_set1_epi32((int)0x80000000u);
++	const __m512i v_prev_idx = _mm512_setr_epi32(0,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14);
 +	const __m512 v_pf = _mm512_set1_ps(padding_factor);
 +	const __m512 v_maxr2 = _mm512_set1_ps((XFLOAT)max_r2_vol);
 +	const __m512i v_initz = _mm512_set1_epi32(defer->init_z);
@@ -192,27 +193,40 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +			__m512i vsi = _mm512_srai_epi32(_mm512_sub_epi32(_mm512_cvttps_epi32(_mm512_floor_ps(vzp)), v_initz), 3);
 +			alignas(64) int32_t asi[16];
 +			_mm512_store_si512(asi, vsi);
-+			if (live == (uint16_t)0xFFFF && (neg == 0 || neg == (uint16_t)0xFFFF) && asi[0] == asi[15]) {
-+				AccSplatPixel *dp = sl[asi[0]].alloc16();
-+				tt_store16_aos6_avx512(dp, vxp, vyp, vzp, vreal, vimag, vfw);
++			if (live == (uint16_t)0xFFFF) {
++				__m512i vsi_prev = _mm512_permutexvar_epi32(v_prev_idx, vsi);
++				uint32_t diff = (uint32_t)_mm512_cmpneq_epi32_mask(vsi, vsi_prev);
++				if (diff == 0) {
++					AccSplatPixel *dp = sl[asi[0]].alloc16();
++					tt_store16_aos6_avx512(dp, vxp, vyp, vzp, vreal, vimag, vfw);
++				} else {
++					alignas(64) AccSplatPixel tmp[16];
++					tt_store16_aos6_avx512(tmp, vxp, vyp, vzp, vreal, vimag, vfw);
++					int start = 0;
++					while (diff) {
++						int end = __builtin_ctz(diff);
++						diff &= diff - 1;
++						int run = end - start;
++						AccSplatPixel *dp = sl[asi[start]].allocN((size_t)run);
++						std::memcpy(dp, tmp + start, (size_t)run * sizeof(AccSplatPixel));
++						start = end;
++					}
++					int run = 16 - start;
++					AccSplatPixel *dp = sl[asi[start]].allocN((size_t)run);
++					std::memcpy(dp, tmp + start, (size_t)run * sizeof(AccSplatPixel));
++				}
 +				row_added += 16;
 +				continue;
 +			}
 +			alignas(64) XFLOAT axp[16], ayp[16], azp[16], are[16], aim[16], afw[16];
 +			_mm512_store_ps(axp, vxp); _mm512_store_ps(ayp, vyp); _mm512_store_ps(azp, vzp);
 +			_mm512_store_ps(are, vreal); _mm512_store_ps(aim, vimag); _mm512_store_ps(afw, vfw);
-+			if (live == (uint16_t)0xFFFF) {
-+				for (int k = 0; k < 16; k++)
-+					sl[asi[k]].push_back({axp[k], ayp[k], azp[k], are[k], aim[k], afw[k]});
-+				row_added += 16;
-+			} else {
-+				uint32_t m = live;
-+				while (m) {
-+					int k = __builtin_ctz(m); m &= m - 1;
-+					sl[asi[k]].push_back({axp[k], ayp[k], azp[k], are[k], aim[k], afw[k]});
-+				}
-+				row_added += (size_t)__builtin_popcount((uint32_t)live);
++			uint32_t m = live;
++			while (m) {
++				int k = __builtin_ctz(m); m &= m - 1;
++				sl[asi[k]].push_back({axp[k], ayp[k], azp[k], are[k], aim[k], afw[k]});
 +			}
++			row_added += (size_t)__builtin_popcount((uint32_t)live);
 +		}
 +		defer->n += row_added;
 +		if (bp_defer && defer->n >= (1u << 18)) {
@@ -386,7 +400,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
                               unsigned long  orientation_num,
 --- a/src/acc/acc_backprojector.h
 +++ b/src/acc/acc_backprojector.h
-@@ -56,7 +56,29 @@
+@@ -56,7 +56,30 @@
  	// volume is locked in slabs of SLAB planes: a flusher holds the slab it applies and the next one, walks up
  	// through the volume, and the flushers follow each other two slabs apart.
  	enum { SLAB = 8 };
@@ -413,6 +427,7 @@ Applies on top of relion5-sums-z + relion5-splat-sse:
 +		void grow(size_t need) { size_t nc = cap ? cap * 2 : 512; while (nc < need) nc *= 2; buf = (AccSplatPixel *)std::realloc(buf, nc * sizeof(AccSplatPixel)); cap = nc; }
 +		inline void push_back(const AccSplatPixel &p) { if (__builtin_expect(sz == cap, 0)) grow(sz + 1); buf[sz++] = p; }
 +		inline AccSplatPixel *alloc16() { if (__builtin_expect(sz + 16 > cap, 0)) grow(sz + 16); AccSplatPixel *p = buf + sz; sz += 16; return p; }
++		inline AccSplatPixel *allocN(size_t n) { if (__builtin_expect(sz + n > cap, 0)) grow(sz + n); AccSplatPixel *p = buf + sz; sz += n; return p; }
 +	};
  	// One kernel call's log: a list per slab, n pixels in all.
  	struct Lists
