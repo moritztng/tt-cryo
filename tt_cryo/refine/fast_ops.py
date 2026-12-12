@@ -682,40 +682,66 @@ int64_t window_cut_count_c(int n_chunks,
                            const int64_t *const *rr_ptrs,
                            const float *const *vv_ptrs,
                            const int64_t *lens,
-                           const double *plt, const int64_t *pn,
+                           const double * __restrict__ plt, const int64_t * __restrict__ pn,
                            int64_t R, int64_t N, double window,
-                           double *best, int64_t *row_cnt) {
+                           double * __restrict__ best, int64_t * __restrict__ row_cnt) {
     for (int64_t p = 0; p < N; p++) best[p] = INFINITY;
     memset(row_cnt, 0, (size_t)R * sizeof(int64_t));
+    float *rmin = (float *)malloc((size_t)(R > 0 ? R : 1) * sizeof(float));
+    double *bp_row = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
+    float *hi_f = (float *)malloc((size_t)(R > 0 ? R : 1) * sizeof(float));
+    if (!rmin || !bp_row || !hi_f) {
+        free(rmin); free(bp_row); free(hi_f);
+        return -1;
+    }
+    for (int64_t r = 0; r < R; r++) rmin[r] = INFINITY;
     for (int c = 0; c < n_chunks; c++) {
-        const int64_t *rr = rr_ptrs[c];
-        const float *vv = vv_ptrs[c];
+        const int64_t * __restrict__ rr = rr_ptrs[c];
+        const float * __restrict__ vv = vv_ptrs[c];
         int64_t len = lens[c];
         for (int64_t i = 0; i < len; i++) {
             int64_t r = rr[i];
-            if (r < 0 || r >= R) return -1;
-            double v = 2.0 * (double)vv[i] + plt[r];
+            if ((uint64_t)r >= (uint64_t)R) { free(rmin); free(bp_row); free(hi_f); return -1; }
+            float v = vv[i];
+            if (v < rmin[r]) rmin[r] = v;
+        }
+    }
+    for (int64_t r = 0; r < R; r++) {
+        if (isfinite(rmin[r])) {
+            double v = 2.0 * (double)rmin[r] + plt[r];
             int64_t p = pn[r];
             if (v < best[p]) best[p] = v;
         }
     }
     for (int64_t p = 0; p < N; p++) {
-        if (!isfinite(best[p])) return -2;
+        if (!isfinite(best[p])) { free(rmin); free(bp_row); free(hi_f); return -2; }
+    }
+    for (int64_t r = 0; r < R; r++) {
+        double bp = best[pn[r]];
+        bp_row[r] = bp;
+        double thr = 0.5 * (window + bp - plt[r]);
+        hi_f[r] = nextafterf((float)thr, INFINITY);
     }
     int64_t total = 0;
     for (int c = 0; c < n_chunks; c++) {
-        const int64_t *rr = rr_ptrs[c];
-        const float *vv = vv_ptrs[c];
+        const int64_t * __restrict__ rr = rr_ptrs[c];
+        const float * __restrict__ vv = vv_ptrs[c];
         int64_t len = lens[c];
         for (int64_t i = 0; i < len; i++) {
             int64_t r = rr[i];
-            double dl = 2.0 * (double)vv[i] + plt[r] - best[pn[r]];
-            if (dl < window) {
-                row_cnt[r]++;
-                total++;
+            float vf = vv[i];
+            if (vf <= hi_f[r]) {
+                double dl = 2.0 * (double)vf + plt[r] - bp_row[r];
+                if (dl < window) {
+                    row_cnt[r]++;
+                    total++;
+                }
             }
         }
     }
+    free(rmin);
+    free(bp_row);
+    free(hi_f);
     return total;
 }
 
@@ -922,16 +948,18 @@ int window_cut_scatter_sort_c(int n_chunks,
                               const int64_t *const *oo_ptrs,
                               const float *const *vv_ptrs,
                               const int64_t *lens,
-                              const double *plt, const int64_t *pn,
+                              const double * __restrict__ plt, const int64_t * __restrict__ pn,
                               int64_t R, double window,
-                              const double *best, const int64_t *row_cnt,
-                              int32_t *out_rr, int32_t *out_oo, float *out_dl) {
+                              const double * __restrict__ best, const int64_t * __restrict__ row_cnt,
+                              int32_t * __restrict__ out_rr, int32_t * __restrict__ out_oo, float * __restrict__ out_dl) {
     int64_t *off = (int64_t *)malloc((size_t)(R + 1) * sizeof(int64_t));
     int64_t *cur = (int64_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int64_t));
     uint8_t *sorted = (uint8_t *)malloc((size_t)(R > 0 ? R : 1));
     int32_t *last_o = (int32_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int32_t));
-    if (!off || !cur || !sorted || !last_o) {
-        free(off); free(cur); free(sorted); free(last_o);
+    double *bp_row = (double *)malloc((size_t)(R > 0 ? R : 1) * sizeof(double));
+    float *hi_f = (float *)malloc((size_t)(R > 0 ? R : 1) * sizeof(float));
+    if (!off || !cur || !sorted || !last_o || !bp_row || !hi_f) {
+        free(off); free(cur); free(sorted); free(last_o); free(bp_row); free(hi_f);
         return -1;
     }
     off[0] = 0;
@@ -942,24 +970,30 @@ int window_cut_scatter_sort_c(int n_chunks,
         cur[r] = off[r];
         sorted[r] = 1;
         last_o[r] = INT32_MIN;
+        double bp = best[pn[r]];
+        bp_row[r] = bp;
+        hi_f[r] = nextafterf((float)(0.5 * (window + bp - plt[r])), INFINITY);
         if (cnt > max_cnt) max_cnt = cnt;
     }
     for (int c = 0; c < n_chunks; c++) {
-        const int64_t *rr = rr_ptrs[c];
-        const int64_t *oo = oo_ptrs[c];
-        const float *vv = vv_ptrs[c];
+        const int64_t * __restrict__ rr = rr_ptrs[c];
+        const int64_t * __restrict__ oo = oo_ptrs[c];
+        const float * __restrict__ vv = vv_ptrs[c];
         int64_t len = lens[c];
         for (int64_t i = 0; i < len; i++) {
             int64_t r = rr[i];
-            double dl = 2.0 * (double)vv[i] + plt[r] - best[pn[r]];
-            if (dl < window) {
-                int64_t pos = cur[r]++;
-                int32_t o32 = (int32_t)oo[i];
-                out_rr[pos] = (int32_t)r;
-                out_oo[pos] = o32;
-                out_dl[pos] = (float)dl;
-                if (o32 < last_o[r]) sorted[r] = 0;
-                last_o[r] = o32;
+            float vf = vv[i];
+            if (vf <= hi_f[r]) {
+                double dl = 2.0 * (double)vf + plt[r] - bp_row[r];
+                if (dl < window) {
+                    int64_t pos = cur[r]++;
+                    int32_t o32 = (int32_t)oo[i];
+                    out_rr[pos] = (int32_t)r;
+                    out_oo[pos] = o32;
+                    out_dl[pos] = (float)dl;
+                    if (o32 < last_o[r]) sorted[r] = 0;
+                    last_o[r] = o32;
+                }
             }
         }
     }
@@ -968,7 +1002,7 @@ int window_cut_scatter_sort_c(int n_chunks,
         float *tmp_d = (float *)malloc((size_t)max_cnt * sizeof(float));
         if (!tmp_o || !tmp_d) {
             free(tmp_o); free(tmp_d);
-            free(off); free(cur); free(sorted); free(last_o);
+            free(off); free(cur); free(sorted); free(last_o); free(bp_row); free(hi_f);
             return -1;
         }
         for (int64_t r = 0; r < R; r++) {
@@ -984,6 +1018,8 @@ int window_cut_scatter_sort_c(int n_chunks,
     free(cur);
     free(sorted);
     free(last_o);
+    free(bp_row);
+    free(hi_f);
     return 0;
 }
 
@@ -2445,7 +2481,17 @@ static inline void _splat_add_one_f64_f64(double * __restrict__ out, const doubl
         for (int dy = ay; dy < by; dy++) {
             double * __restrict__ oy_ptr = oz_ptr + (size_t)(y0 + dy) * stride_y + (size_t)ox * 3;
             const double * __restrict__ cy_ptr = cz_ptr + (size_t)dy * row_elems;
-            for (int k = 0; k < n; k++) oy_ptr[k] += cy_ptr[k];
+            int k = 0;
+#if defined(__AVX512F__)
+            for (; k + 8 <= n; k += 8) {
+                _mm512_storeu_pd(oy_ptr + k, _mm512_add_pd(_mm512_loadu_pd(oy_ptr + k), _mm512_loadu_pd(cy_ptr + k)));
+            }
+#elif defined(__AVX2__)
+            for (; k + 4 <= n; k += 4) {
+                _mm256_storeu_pd(oy_ptr + k, _mm256_add_pd(_mm256_loadu_pd(oy_ptr + k), _mm256_loadu_pd(cy_ptr + k)));
+            }
+#endif
+            for (; k < n; k++) oy_ptr[k] += cy_ptr[k];
         }
     }
 }
@@ -2510,7 +2556,19 @@ static inline void _splat_add_one_f32_f64(float * __restrict__ out, const double
         for (int dy = ay; dy < by; dy++) {
             float * __restrict__ oy_ptr = oz_ptr + (size_t)(y0 + dy) * stride_y + (size_t)ox * 3;
             const double * __restrict__ cy_ptr = cz_ptr + (size_t)dy * row_elems;
-            for (int k = 0; k < n; k++) oy_ptr[k] += (float)cy_ptr[k];
+            int k = 0;
+#if defined(__AVX512F__)
+            for (; k + 8 <= n; k += 8) {
+                __m256 cv = _mm512_cvtpd_ps(_mm512_loadu_pd(cy_ptr + k));
+                _mm256_storeu_ps(oy_ptr + k, _mm256_add_ps(_mm256_loadu_ps(oy_ptr + k), cv));
+            }
+#elif defined(__AVX2__)
+            for (; k + 4 <= n; k += 4) {
+                __m128 cv = _mm256_cvtpd_ps(_mm256_loadu_pd(cy_ptr + k));
+                _mm_storeu_ps(oy_ptr + k, _mm_add_ps(_mm_loadu_ps(oy_ptr + k), cv));
+            }
+#endif
+            for (; k < n; k++) oy_ptr[k] += (float)cy_ptr[k];
         }
     }
 }
@@ -2575,7 +2633,18 @@ static inline void _splat_add_one_f32_f32(float * __restrict__ out, const float 
         for (int dy = ay; dy < by; dy++) {
             float * __restrict__ oy_ptr = oz_ptr + (size_t)(y0 + dy) * stride_y + (size_t)ox * 3;
             const float * __restrict__ cy_ptr = cz_ptr + (size_t)dy * row_elems;
-            for (int k = 0; k < n; k++) oy_ptr[k] += cy_ptr[k];
+            int k = 0;
+#if defined(__AVX512F__)
+            for (; k + 16 <= n; k += 16) {
+                _mm512_storeu_ps(oy_ptr + k, _mm512_add_ps(_mm512_loadu_ps(oy_ptr + k), _mm512_loadu_ps(cy_ptr + k)));
+            }
+#endif
+#if defined(__AVX2__)
+            for (; k + 8 <= n; k += 8) {
+                _mm256_storeu_ps(oy_ptr + k, _mm256_add_ps(_mm256_loadu_ps(oy_ptr + k), _mm256_loadu_ps(cy_ptr + k)));
+            }
+#endif
+            for (; k < n; k++) oy_ptr[k] += cy_ptr[k];
         }
     }
 }
