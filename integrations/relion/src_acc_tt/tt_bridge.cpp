@@ -838,8 +838,12 @@ namespace
 			}
 			else if (!g->multi2d)
 			{
-				// Non-full due batch: peek until a chip is free (or batch becomes full), then pop and
-				// pack buf[0..7] BEFORE claiming the chip so the chip does not sit idle during the copy.
+				// Non-full due batch: peek until a chip is free (or batch becomes full / reaches stage_min),
+				// then pop and pack buf[0..7] BEFORE claiming the chip so the chip does not sit idle during the copy.
+				static const long stage_min = []{
+					const char *e = std::getenv("TT_RELION_STAGE_MIN");
+					return (e && std::atol(e) > 0) ? std::atol(e) : 0;
+				}();
 				bool was_full = false;
 				if (Q.chips)
 				{
@@ -847,7 +851,7 @@ namespace
 					int graces = 0;
 					for (;;)
 					{
-						const bool full = take(*g).second;
+						const bool full = take(*g).second || (stage_min > 0 && (long)g->q.size() >= stage_min);
 						if (full) { was_full = true; break; }
 						const bool grace = waited && graces < 3 && (long)g->q.size() < std::max<long>(2, Q.batch / 4);
 						lk.unlock();
