@@ -428,3 +428,60 @@ def test_unpack_shells_f32_f32_bit_exact():
     assert np.array_equal(d2_f32.view(np.uint32), d2_f64.view(np.uint32))
     assert np.array_equal(rows_f32.astype(np.float64).view(np.uint64), rows_f64.view(np.uint64))
 
+
+def test_shift_operands_reim_fast_parity():
+    from tt_cryo.refine.fast_ops import shift_operands_reim_fast
+
+    rng = np.random.default_rng(42)
+    N, P, NC, W, nb = 9, 1307, 2, 1024, 16
+    xr = rng.standard_normal((N, P)).astype(np.float32)
+    xi = rng.standard_normal((N, P)).astype(np.float32)
+    w = rng.uniform(0.05, 3.0, (N, P)).astype(np.float32)
+    sel = np.array([0, 2, 2, 5, 8, 1], dtype=np.int64)
+    s2_half = rng.uniform(0.2, 2.5, (NC * W,)).astype(np.float32)
+    s2_full = rng.uniform(0.2, 2.5, (2 * NC * W,)).astype(np.float32)
+
+    for need_m in (False, True):
+        for half_a2 in (True, False):
+            for use_s2 in (False, True):
+                s2 = (s2_half if half_a2 else s2_full) if use_s2 else None
+                U, M, A2, nx = shift_operands_reim_fast(
+                    xr, xi, w, sel, NC, W, nb, need_m=need_m, s2=s2, half_a2=half_a2
+                )
+                assert U.shape == (nb, 2 * NC * W)
+                assert A2.shape == (nb, NC * W if half_a2 else 2 * NC * W)
+                assert (M is None) == (not need_m)
+                assert np.all(U[len(sel):] == 0.0)
+                assert np.all(A2[len(sel):] == 0.0)
+
+                xr_s = xr[sel].astype(np.float64)
+                xi_s = xi[sel].astype(np.float64)
+                w_s = w[sel].astype(np.float64)
+                nx_ref = (w_s * (xr_s * xr_s + xi_s * xi_s)).sum(axis=1)
+                np.testing.assert_allclose(nx, nx_ref, rtol=1e-13, atol=1e-13)
+
+                wr_ref = (w_s * xr_s).astype(np.float32)
+                wi_ref = (w_s * xi_s).astype(np.float32)
+                for c in range(NC):
+                    p0 = c * W
+                    cnt = max(0, min(W, P - p0))
+                    cre, cim = c * 2 * W, c * 2 * W + W
+                    np.testing.assert_array_equal(U[:len(sel), cre:cre + cnt], wr_ref[:, p0:p0 + cnt])
+                    np.testing.assert_array_equal(U[:len(sel), cim:cim + cnt], wi_ref[:, p0:p0 + cnt])
+                    if cnt < W:
+                        assert np.all(U[:len(sel), cre + cnt:cre + W] == 0.0)
+                        assert np.all(U[:len(sel), cim + cnt:cim + W] == 0.0)
+                    if half_a2:
+                        ch = c * W
+                        a2_ref = w[sel, p0:p0 + cnt] * (s2[ch:ch + cnt] if use_s2 else np.float32(1.0))
+                        np.testing.assert_array_equal(A2[:len(sel), ch:ch + cnt], a2_ref)
+                    else:
+                        a2r_ref = w[sel, p0:p0 + cnt] * (s2[cre:cre + cnt] if use_s2 else np.float32(1.0))
+                        a2i_ref = w[sel, p0:p0 + cnt] * (s2[cim:cim + cnt] if use_s2 else np.float32(1.0))
+                        np.testing.assert_array_equal(A2[:len(sel), cre:cre + cnt], a2r_ref)
+                        np.testing.assert_array_equal(A2[:len(sel), cim:cim + cnt], a2i_ref)
+                    if need_m:
+                        mv_ref = np.hypot(wr_ref[:, p0:p0 + cnt], wi_ref[:, p0:p0 + cnt])
+                        np.testing.assert_allclose(M[:, cre:cre + cnt], mv_ref, rtol=1e-6, atol=0.0)
+                        np.testing.assert_allclose(M[:, cim:cim + cnt], mv_ref, rtol=1e-6, atol=0.0)
+
