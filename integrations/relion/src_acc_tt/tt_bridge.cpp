@@ -233,6 +233,7 @@ namespace
 		bool chips = false;
 		PyObject *claim = nullptr, *run = nullptr, *run_multi2d = nullptr;
 		double w_queue = 0., w_chip = 0., w_wake = 0.;
+		std::atomic<unsigned long> epoch{0};    // chips given back (relion._done kicks it): a waiting leader wakes on it
 	};
 	Queue &Q = *new Queue;                      // never destroyed: its threads outlive main
 	std::atomic<int> g_native{-1};              // -1 not asked yet, 0 off, 1 on
@@ -345,16 +346,49 @@ namespace
 		return {n, full};
 	}
 
-	bool claim(bool full, bool peek)
+	// native_claim: 1 a chip is booked (or, peek, would be), -1 none now, ask again soon, 0 none until a chip is
+	// given back (relion._done kicks Q.epoch then), so the leader sleeps on Q.cv and stays out of the interpreter.
+	int claim(bool full, bool peek)
 	{
 		PyGILState_STATE gil = PyGILState_Ensure();
 		PyObject *res = PyObject_CallFunction(Q.claim, "ii", (int)full, (int)peek);
-		const bool got = res != nullptr && PyObject_IsTrue(res) == 1;
+		const int got = res == nullptr ? -1 : PyObject_IsTrue(res) == 1 ? 1 : PyBool_Check(res) ? -1 : 0;
 		if (res == nullptr) PyErr_Print();
 		Py_XDECREF(res);
 		PyGILState_Release(gil);
 		return got;
 	}
+
+	// Waits with lk held (and gives it back held) after a claim that got nothing: until a chip is given back, or
+	// stop() says the batch should be looked at again. A 0 answer needs no polling; the 20 ms cap only bounds a kick
+	// that slipped in between the epoch read and the wait.
+	template <class Stop>
+	void awaitChip(std::unique_lock<std::mutex> &lk, int got, unsigned long e, Stop stop)
+	{
+		if (got < 0) Q.cv.wait_for(lk, std::chrono::milliseconds(2));
+		else Q.cv.wait_for(lk, std::chrono::milliseconds(20), [&]{ return Q.epoch.load() != e || stop(); });
+	}
+
+	void claimWait(std::unique_lock<std::mutex> &lk, bool full)
+	{
+		for (;;)
+		{
+			const unsigned long e = Q.epoch.load();
+			const int got = claim(full, false);
+			if (got > 0) return;
+			lk.lock();
+			awaitChip(lk, got, e, []{ return false; });
+			lk.unlock();
+		}
+	}
+
+	PyObject *kick(PyObject *, PyObject *)
+	{
+		Q.epoch.fetch_add(1);
+		Q.cv.notify_all();
+		Py_RETURN_NONE;
+	}
+	PyMethodDef kick_def = {"_bridge_kick", (PyCFunction)kick, METH_NOARGS, "a chip was given back"};
 
 	// One particle's answer from its float32 [tn, on] block.
 	bool giveDense(Item &it, const Py_buffer &b)
@@ -821,12 +855,7 @@ namespace
 				if (Q.chips)
 				{
 					const double t_cl = now();
-					while (!claim(true, false))
-					{
-						lk.lock();
-						Q.cv.wait_for(lk, std::chrono::milliseconds(2));
-						lk.unlock();
-					}
+					claimWait(lk, true);
 					const double w_cl = now() - t_cl;
 					if (w_cl > 0.)
 					{
@@ -855,13 +884,15 @@ namespace
 						const bool full = take(*g).second || (stage_min > 0 && (long)g->q.size() >= stage_min);
 						if (full) { was_full = true; break; }
 						const bool grace = waited && graces < 3 && (long)g->q.size() < std::max<long>(2, Q.batch / 4);
+						const unsigned long e = Q.epoch.load();
 						lk.unlock();
-						const bool got = claim(false, true);
+						const int got = claim(false, true);
 						lk.lock();
-						if (!got)
+						if (got <= 0)
 						{
 							waited = true;
-							Q.cv.wait_for(lk, std::chrono::milliseconds(2));
+							awaitChip(lk, got, e, [&]{ return take(*g).second
+								|| (stage_min > 0 && (long)g->q.size() >= stage_min); });
 						}
 						else if (grace)
 						{
@@ -894,12 +925,7 @@ namespace
 				if (Q.chips)
 				{
 					const double t_cl = now();
-					while (!claim(was_full, false))
-					{
-						lk.lock();
-						Q.cv.wait_for(lk, std::chrono::milliseconds(2));
-						lk.unlock();
-					}
+					claimWait(lk, was_full);
 					const double w_cl = now() - t_cl;
 					if (w_cl > 0.)
 					{
@@ -921,7 +947,7 @@ namespace
 						const bool full = take(*g).second;
 						const bool grace = waited && graces < 3 && !full && (long)g->q.size() < std::max<long>(2, Q.batch / 4);
 						lk.unlock();
-						const bool got = claim(full, grace);
+						const bool got = claim(full, grace) > 0;
 						lk.lock();
 						if (!got)
 						{
@@ -996,6 +1022,11 @@ namespace
 			if (const char *qw = std::getenv("TT_RELION_BATCH_QUIET_MS"); qw && qw[0])
 				Q.quiet = std::max(0.0, std::atof(qw) * 1e-3);
 			Q.claim = PyObject_GetAttrString(mod, "native_claim");
+			if (PyObject *k = PyCFunction_New(&kick_def, nullptr))
+			{
+				PyObject_SetAttrString(mod, "_bridge_kick", k);
+				Py_DECREF(k);
+			}
 			Q.run = PyObject_GetAttrString(mod, "native_batch");
 			Q.run_multi2d = PyObject_GetAttrString(mod, "native_batch_multi2d");
 			if (Q.run_multi2d == nullptr) PyErr_Clear();

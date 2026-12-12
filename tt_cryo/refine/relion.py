@@ -926,6 +926,7 @@ class _Guest(_Server):
 _GUEST_IDLE = (float(os.environ.get("TT_RELION_GUEST_MS", "100")) / 1e3
                if os.environ.get("TT_RELION_GUEST", "0") not in ("", "0") else 0.0)
 _guests = None       # the job's other chips
+_bridge_kick = None  # set by tt_bridge.cpp: wakes its leaders waiting for a chip
 
 
 def _guest():
@@ -1069,7 +1070,8 @@ def _reserve(s):
 
 
 def _done(s):
-    """The chip is given back: its batch is home (or never left)."""
+    """The chip is given back: its batch is home (or never left). The bridge's leaders that native_claim sent to
+    sleep (answer 0) wake on _bridge_kick."""
     _tl.__dict__.pop("t_res", None)
     if _STAGE:
         with _gcv:
@@ -1081,6 +1083,8 @@ def _done(s):
             _gcv.notify_all()
     else:
         _free.put(s)
+    if _bridge_kick is not None:
+        _bridge_kick()
 
 
 _SPLAT_BATCH = int(os.environ.get("TT_RELION_SPLAT_CHIP_BATCH", "2048"))         # planes a chip takes in one batch (splat.nplanes), and half as many images
@@ -2532,8 +2536,13 @@ def native_claim(full, peek):
         _done(_server())                # starts the rank's servers
     with _gcv:
         s = _idle(_STAGE_DUE or bool(full))
-        if s is None or peek:
-            return s is not None
+        if s is None:
+            # 0: every chip runs this rank's batches, so the next chance is one coming home (_done kicks the bridge).
+            # False: a guest or an exclusive op (splat) is in the way, whose end the bridge does not hear of: ask again.
+            return False if (_bridge_kick is None or _GUEST_IDLE
+                             or any(getattr(v, "_alone_busy", False) for v in _srv)) else 0
+        if peek:
+            return True
         _reserve(s)
     _tl.reserved = s
     return True
