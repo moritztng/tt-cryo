@@ -2,7 +2,92 @@ diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_
 index 4672b1b7..def8aed1 100644
 --- a/src/acc/acc_helper_functions_impl.h
 +++ b/src/acc/acc_helper_functions_impl.h
-@@ -59,7 +59,14 @@ long int makeJobsForDiff2Fine(
+@@ -50,16 +50,99 @@ long int makeJobsForDiff2Fine(
+ 
+ 	dataMask.jobOrigin[k]=0;
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++	const long int tt_nr_os_t = sp.nr_oversampled_trans;
++	const long int tt_nt = sp.itrans_max - sp.itrans_min + 1;
++	if (op.tt_cand && tt_nr_os_t > 0 && tt_nt > 0
++		&& (long unsigned)tt_nt * (long unsigned)tt_nr_os_t == (long unsigned)translation_num
++		&& ihiddens.size() == (size_t)translation_num && iover_transes.size() == (size_t)translation_num)
++	{
++		const long int nr_dir_psi = sp.nr_dir * sp.nr_psi;
++		const long int *sig_beg = op.tt_sig_idx.data();
++		const long int *sig_end = sig_beg + op.tt_sig_idx.size();
++		long int prev_ioc = -1;
++		const long int *sig_lo = sig_beg, *sig_hi = sig_beg;
++		for (long unsigned i = 0; i < orientation_num; i++)
++		{
++			dataMask.jobExtent[k] = 0;
++			long int tk = 0;
++			const long int iover_rot = FineProjectionData.iover_rots[i];
++			const long int ioc = FineProjectionData.iorientclasses[i];
++			const long int ihidden_base = ioc * sp.nr_trans;
++			if (ioc != prev_ioc)
++			{
++				const long int *search_from = (ioc > prev_ioc) ? sig_hi : sig_beg;
++				sig_lo = std::lower_bound(search_from, sig_end, ihidden_base);
++				sig_hi = sig_lo;
++				const long int ihidden_lim = ihidden_base + tt_nt;
++				while (sig_hi < sig_end && *sig_hi < ihidden_lim) ++sig_hi;
++				prev_ioc = ioc;
++			}
++			if (sig_lo < sig_hi)
++			{
++				const long int rot_id_i = ioc % nr_dir_psi;
++				long int prev_itrans = -2;
++				for (const long int *p = sig_lo; p < sig_hi; ++p)
++				{
++					const long int sig_idx = *p;
++					const long int itrans = sig_idx - ihidden_base;
++					if (itrans == prev_itrans) continue;
++					if (tk != 0 && itrans != prev_itrans + 1)
++					{
++						tk = 0;
++						k++;
++						dataMask.jobOrigin[k] = w;
++						dataMask.jobExtent[k] = 0;
++					}
++					prev_itrans = itrans;
++					const long unsigned j_base = (long unsigned)itrans * (long unsigned)tt_nr_os_t;
++					const long int ih_ov_base = (sig_idx * nr_over_orient + iover_rot) * nr_over_trans;
++					for (long int iover_trans = 0; iover_trans < tt_nr_os_t; iover_trans++)
++					{
++						FPW.rot_id[w_base + w] = rot_id_i;
++						FPW.rot_idx[w_base + w] = i;
++						FPW.trans_idx[w_base + w] = j_base + (long unsigned)iover_trans;
++						FPW.ihidden_overs[w_base + w] = ih_ov_base + iover_trans;
++						if (tk >= chunk)
++						{
++							tk = 0;
++							k++;
++							dataMask.jobOrigin[k] = w;
++							dataMask.jobExtent[k] = 0;
++						}
++						tk++;
++						dataMask.jobExtent[k]++;
++						w++;
++					}
++				}
++				if (tk > 0)
++				{
++					k++;
++					dataMask.jobOrigin[k] = w;
++					dataMask.jobExtent[k] = 0;
++				}
++			}
++		}
++	}
++	else
++#endif
+ 	for (long unsigned i = 0; i < orientation_num; i++)
+ 	{
+ 		dataMask.jobExtent[k]=0;
+ 		long int tk=0;
+ 		long int iover_rot = FineProjectionData.iover_rots[i];
+ 		for (long unsigned j = 0; j < translation_num; j++)
+ 		{
  			long int iover_trans = iover_transes[j];
  			long int ihidden = FineProjectionData.iorientclasses[i] * sp.nr_trans + ihiddens[j];
  
