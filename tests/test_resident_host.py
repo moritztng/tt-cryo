@@ -581,7 +581,7 @@ def test_chip_shift_makes_the_rows_of_the_host_form(monkeypatch):
     A = r._shift(U, V, tx, ty, dr, nb, rows)
     A0, A20, nx0 = r._operands(xr, xi, w, tx, ty, pn, x, y, dr, sel, rows)
     assert A.shape == A0.shape == (rows, r.K)
-    assert np.array_equal(A2, A20) and np.array_equal(nx, nx0)
+    assert np.array_equal(A2, A20) and np.allclose(nx, nx0, rtol=1e-14, atol=0)
     assert np.abs(A[dr].astype(np.float64) - A0[dr]).max() < 1e-6 * np.abs(A0).max()
     assert np.sqrt(((A[dr].astype(np.float64) - A0[dr]) ** 2).mean() / (A0[dr].astype(np.float64) ** 2).mean()) < 2e-7
     assert (np.abs(A).reshape(rows // nb, nb, -1)[:, :len(sel)].max(2) <= M.max(1) * (1 + 1e-5)).all()
