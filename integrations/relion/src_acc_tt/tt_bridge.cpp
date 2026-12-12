@@ -243,9 +243,68 @@ namespace
 		return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 	}
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+	__attribute__((target("avx512f,avx512dq"), noinline))
+	uint64_t hashFloats_avx512(const float *p, long n, uint64_t h)
+	{
+		const __m512i mul = _mm512_set1_epi64((long long)0x9E3779B97F4A7C15ull);
+		__m512i acc = _mm512_set_epi64(
+			(long long)(h ^ 0x100000001b3ull), (long long)(h ^ 0x200000001b3ull),
+			(long long)(h ^ 0x300000001b3ull), (long long)(h ^ 0x400000001b3ull),
+			(long long)(h ^ 0x500000001b3ull), (long long)(h ^ 0x600000001b3ull),
+			(long long)(h ^ 0x700000001b3ull), (long long)h);
+		long i = 0;
+		for (; i + 16 <= n; i += 16)
+		{
+			__m512i v = _mm512_loadu_si512((const void *)(p + i));
+			acc = _mm512_xor_si512(acc, v);
+			acc = _mm512_mullo_epi64(acc, mul);
+			acc = _mm512_xor_si512(acc, _mm512_srli_epi64(acc, 29));
+		}
+		uint64_t lanes[8];
+		_mm512_storeu_si512((void *)lanes, acc);
+		for (int k = 0; k < 8; k++)
+		{
+			h = (h ^ lanes[k]) * 0x9E3779B97F4A7C15ull;
+			h ^= h >> 29;
+		}
+		for (; i < n; i++)
+		{
+			uint32_t v;
+			std::memcpy(&v, p + i, 4);
+			h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+			h ^= h >> 29;
+		}
+		return h;
+	}
+#endif
+
 	uint64_t hashFloats(const float *p, long n, uint64_t h)
 	{
-		for (long i = 0; i < n; i++)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+		static const bool has_avx512dq =
+			__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq");
+		if (has_avx512dq && n >= 16)
+			return hashFloats_avx512(p, n, h);
+#endif
+		long i = 0;
+		uint64_t h0 = h, h1 = h ^ 0x100000001b3ull, h2 = h ^ 0x200000001b3ull, h3 = h ^ 0x300000001b3ull;
+		for (; i + 8 <= n; i += 8)
+		{
+			uint64_t v0, v1, v2, v3;
+			std::memcpy(&v0, p + i, 8);
+			std::memcpy(&v1, p + i + 2, 8);
+			std::memcpy(&v2, p + i + 4, 8);
+			std::memcpy(&v3, p + i + 6, 8);
+			h0 = (h0 ^ v0) * 0x9E3779B97F4A7C15ull; h0 ^= h0 >> 29;
+			h1 = (h1 ^ v1) * 0x9E3779B97F4A7C15ull; h1 ^= h1 >> 29;
+			h2 = (h2 ^ v2) * 0x9E3779B97F4A7C15ull; h2 ^= h2 >> 29;
+			h3 = (h3 ^ v3) * 0x9E3779B97F4A7C15ull; h3 ^= h3 >> 29;
+		}
+		h = (h0 ^ h1) * 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+		h = (h ^ h2) * 0x9E3779B97F4A7C15ull;  h ^= h >> 29;
+		h = (h ^ h3) * 0x9E3779B97F4A7C15ull;  h ^= h >> 29;
+		for (; i < n; i++)
 		{
 			uint32_t v;
 			std::memcpy(&v, p + i, 4);
