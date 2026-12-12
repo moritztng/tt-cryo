@@ -501,7 +501,7 @@ def main():
                 if res is not None and hasattr(res, "evict_all"):
                     res.evict_all(keep_active=True)
                 try:
-                    spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
+                    spl = _carry(prev_spl, splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap)))
                 except RuntimeError as e2:
                     if "Out of Memory" not in str(e2):
                         raise
@@ -511,7 +511,7 @@ def main():
                     if res is not None and hasattr(res, "evict_all"):
                         res.evict_all(keep_active=False)
                     try:
-                        spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
+                        spl = _carry(prev_spl, splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap)))
                     except RuntimeError as e3:
                         if "Out of Memory" not in str(e3):
                             raise

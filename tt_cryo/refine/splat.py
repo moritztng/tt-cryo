@@ -147,7 +147,19 @@ def serve(vol, req, mem, make):
             hdr[:] = (0, 0)
         else:
             hdr[:] = (vol.C, len(vol.org))
-            if req.get("f32"):
+            if req.get("bf16_read"):
+                n_u16 = (vol.S**3 * 3 + 1) & ~1
+                out = np.ndarray((len(vol.org), n_u16), np.uint16, mem, 16)
+                if hasattr(vol, "read_cubes_bf16"):
+                    out[:] = vol.read_cubes_bf16()
+                else:
+                    f32 = vol.read_cubes().astype(np.float32)
+                    u32 = f32.view(np.uint32)
+                    bf = ((u32 + np.uint32(0x7fff) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+                    out[:, :vol.S**3 * 3] = bf
+                    if n_u16 > vol.S**3 * 3:
+                        out[:, vol.S**3 * 3:] = 0
+            elif req.get("f32"):
                 out = np.ndarray((len(vol.org), vol.S**3 * 3), np.float32, mem, 16)
                 if hasattr(vol, "read_cubes_f32"):
                     out[:] = vol.read_cubes_f32()
@@ -499,6 +511,25 @@ class Chip:
                 arr = np.ascontiguousarray(arr)
             self.read_s += time.perf_counter() - t_r0
             return arr.view(np.float32).reshape(len(self.org), -1)
+        finally:
+            self.ttnn.deallocate(out)
+
+    def read_cubes_bf16(self):
+        """Compact cube sums bfloat16 uint16 [n_cubes, (S^3 * 3 + 1) & ~1]; 2x smaller D2H than f32; resident sums zero afterwards."""
+        self.flush()
+        n_u32 = (self.S**3 * 3 + 1) // 2
+        out = self.ttnn.allocate_tensor_on_device(
+            self.ttnn.Shape([len(self.org), n_u32]),
+            self.ttnn.int32, self.ttnn.ROW_MAJOR_LAYOUT, self.dev, self.ttnn.DRAM_MEMORY_CONFIG,
+        )
+        try:
+            t_r0 = time.perf_counter()
+            self._run(5, 0, out)
+            arr = self.ttnn.to_torch(out).numpy()
+            if not arr.flags.c_contiguous:
+                arr = np.ascontiguousarray(arr)
+            self.read_s += time.perf_counter() - t_r0
+            return arr.view(np.uint16).reshape(len(self.org), n_u32 * 2)
         finally:
             self.ttnn.deallocate(out)
 
