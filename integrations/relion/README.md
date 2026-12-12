@@ -59,6 +59,20 @@ array instead of a texture object. `TT=ON` without `ALTCPU=ON` is a configure-ti
 
 Needs Python development headers (`python3-dev`).
 
+### Host-speed patches: the measured Galaxy build
+
+Many `relion5-*.patch` files after `relion5-tt.patch` make RELION's own host work faster (back-projection,
+reconstruction, FFT windowing, image reads, MRC writes, MPI sums) so that the host keeps up with 32 chips.
+The binary behind the 32-chip Galaxy Refine3D numbers in `results/relion_galaxy_32chip.json` (697.85 s and
+699.26 s, both passing the FSC gates) was not built from an ordered list of these files. Its tree was patched in
+place over many passes, and several patches were cut against intermediate states, so no order of the files
+reproduces it. `trees/galaxy-host-opt-7f45a711.patch` is that whole tree as one diff against RELION `7f45a711`
+(5.0.1-17), checked to reproduce it file for file. `perf/rlx/build_relion_galaxy.sh <relion repo> <out>` applies
+it, copies `src_acc_tt/`, and builds `refine_mpi` with the measured flags (Release, `-O3`, `ALTCPU=ON`, `TT=ON`,
+`-march=native -DTT_BP_AVX512`). Build it on the machine that runs it: `-march=native` targets that CPU. The
+individual patch files stay as the documentation of each change; `perf/rlx/build_relion.sh` is the older
+ordered series.
+
 ## Run
 
 ```sh
