@@ -274,7 +274,7 @@ index c29c240..cb988b0 100644
  		// Correct images and CTFs by Multiplicity, if required, and store it
  		if ( NZYXSIZE(FstMulti) > 0 )
  		{
-@@ -1009,6 +1182,404 @@ void getFourierTransformsAndCtfs(long int part_id,
+@@ -1009,6 +1182,429 @@ void getFourierTransformsAndCtfs(long int part_id,
  	GATHERGPUTIMINGS(accMLO->timer);
  }
  
@@ -542,18 +542,41 @@ index c29c240..cb988b0 100644
 +		}
 +		else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
 +		{
++			const size_t base = iclass * nr_orient;
++			const size_t nr_psi = sp.nr_psi;
++			const size_t on = plan.orientation_num;
 +			size_t last_idir = (size_t)-1;
++			size_t cur_lo = 0, cur_hi = 0;
++			double last_pdf = -1.0;
 +			float last_v = 0.f;
-+			for (size_t i = 0; i < plan.orientation_num; i++)
++			float *lo_p = lo.data();
++			for (size_t i = 0; i < on; i++)
 +			{
-+				size_t idir = (plan.iorientclasses[i] - iclass * nr_orient) / sp.nr_psi;
-+				if (idir != last_idir)
++				size_t rel = (size_t)plan.iorientclasses[i] - base;
++				if (rel < cur_lo || rel >= cur_hi)
 +				{
++					size_t idir;
++					if (last_idir != (size_t)-1 && rel >= cur_hi && rel < cur_hi + nr_psi)
++					{
++						idir = last_idir + 1;
++						cur_lo = cur_hi;
++						cur_hi += nr_psi;
++					}
++					else
++					{
++						idir = rel / nr_psi;
++						cur_lo = idir * nr_psi;
++						cur_hi = cur_lo + nr_psi;
++					}
 +					last_idir = idir;
 +					RFLOAT pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[iclass], idir);
-+					last_v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++					if (pdf != last_pdf)
++					{
++						last_pdf = pdf;
++						last_v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++					}
 +				}
-+				lo[i] = last_v;
++				lo_p[i] = last_v;
 +			}
 +		}
 +		else
@@ -594,6 +617,8 @@ index c29c240..cb988b0 100644
 +				(long)plan.orientation_num, (long)translation_num, (long)image_size);
 +		if (n < 0)
 +			return false;
++		c_idx.reserve(c_idx.size() + (size_t)n);
++		c_e.reserve(c_e.size() + (size_t)n);
 +		for (long k = 0; k < n; k++)
 +		{
 +			size_t i = idx[k] / translation_num, itrans = idx[k] % translation_num;
