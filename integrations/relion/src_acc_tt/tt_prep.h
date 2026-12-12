@@ -226,6 +226,10 @@ void cache_store_img_f64_full(long part_id, int dx, int dy, int n,
                               const double *fnomask_full_f64,
                               const float *fouriers_full_f32, float scale,
                               const double *power_full_f64);
+void cache_store_img_f64_both(long part_id, int dx, int dy, int n,
+                              const double *fnomask_full_f64,
+                              const double *fimg_full_f64,
+                              const double *power_full_f64);
 bool cache_lookup_ctf(long part_id, int ydim, int xdim, double *ctf_out);
 void cache_store_ctf(long part_id, int ydim, int xdim, const double *ctf_in);
 
