@@ -1278,26 +1278,107 @@ void shift_operands_reim_c(const float *xr, const float *xi, const float *w,
                     a2p[l] = wxp[l] * s2c[l];
                 }
             } else {
-                for (int l = 0; l < cnt; l++) {
-                    const double wd = (double)wx[p0 + l];
-                    const double xr_d = (double)rx[p0 + l];
-                    const double xi_d = (double)ix[p0 + l];
+                const float *wxp = wx + p0;
+                const float *rxp = rx + p0;
+                const float *ixp = ix + p0;
+                float *ure = u_row + cre;
+                float *uim = u_row + cim;
+                float *a2h = half_a2 ? (a2_row + ch) : NULL;
+                float *a2r = half_a2 ? NULL : (a2_row + cre);
+                float *a2i = half_a2 ? NULL : (a2_row + cim);
+                float *mre = m_row ? (m_row + cre) : NULL;
+                float *mim = m_row ? (m_row + cim) : NULL;
+                const float *s2h = (half_a2 && s2_half_opt) ? (s2_half_opt + ch) : NULL;
+                const float *s2r = (!half_a2 && s2_half_opt) ? (s2_half_opt + cre) : NULL;
+                const float *s2i = (!half_a2 && s2_half_opt) ? (s2_half_opt + cim) : NULL;
+                int l = 0;
+#ifdef __AVX512F__
+                __m512d vnx = _mm512_setzero_pd();
+                for (; l + 8 <= cnt; l += 8) {
+                    __m256 vw_f = _mm256_loadu_ps(wxp + l);
+                    __m512d vwd = _mm512_cvtps_pd(vw_f);
+                    __m512d vxr = _mm512_cvtps_pd(_mm256_loadu_ps(rxp + l));
+                    __m512d vxi = _mm512_cvtps_pd(_mm256_loadu_ps(ixp + l));
+                    __m512d sq = _mm512_add_pd(_mm512_mul_pd(vxr, vxr), _mm512_mul_pd(vxi, vxi));
+                    vnx = _mm512_add_pd(vnx, _mm512_mul_pd(vwd, sq));
+                    __m256 vwr = _mm512_cvtpd_ps(_mm512_mul_pd(vwd, vxr));
+                    __m256 vwi = _mm512_cvtpd_ps(_mm512_mul_pd(vwd, vxi));
+                    _mm256_storeu_ps(ure + l, vwr);
+                    _mm256_storeu_ps(uim + l, vwi);
+                    if (half_a2) {
+                        __m256 va2 = s2h ? _mm256_mul_ps(vw_f, _mm256_loadu_ps(s2h + l)) : vw_f;
+                        _mm256_storeu_ps(a2h + l, va2);
+                    } else {
+                        __m256 va2r = s2r ? _mm256_mul_ps(vw_f, _mm256_loadu_ps(s2r + l)) : vw_f;
+                        __m256 va2i = s2i ? _mm256_mul_ps(vw_f, _mm256_loadu_ps(s2i + l)) : vw_f;
+                        _mm256_storeu_ps(a2r + l, va2r);
+                        _mm256_storeu_ps(a2i + l, va2i);
+                    }
+                    if (mre != NULL) {
+                        __m512d wrd = _mm512_cvtps_pd(vwr);
+                        __m512d wid = _mm512_cvtps_pd(vwi);
+                        __m256 vmv = _mm512_cvtpd_ps(_mm512_sqrt_pd(_mm512_add_pd(_mm512_mul_pd(wrd, wrd),
+                                                                                  _mm512_mul_pd(wid, wid))));
+                        _mm256_storeu_ps(mre + l, vmv);
+                        _mm256_storeu_ps(mim + l, vmv);
+                    }
+                }
+                nx += _mm512_reduce_add_pd(vnx);
+#elif defined(__AVX2__)
+                __m256d vnx = _mm256_setzero_pd();
+                for (; l + 4 <= cnt; l += 4) {
+                    __m128 vw_f = _mm_loadu_ps(wxp + l);
+                    __m256d vwd = _mm256_cvtps_pd(vw_f);
+                    __m256d vxr = _mm256_cvtps_pd(_mm_loadu_ps(rxp + l));
+                    __m256d vxi = _mm256_cvtps_pd(_mm_loadu_ps(ixp + l));
+                    __m256d sq = _mm256_add_pd(_mm256_mul_pd(vxr, vxr), _mm256_mul_pd(vxi, vxi));
+                    vnx = _mm256_add_pd(vnx, _mm256_mul_pd(vwd, sq));
+                    __m128 vwr = _mm256_cvtpd_ps(_mm256_mul_pd(vwd, vxr));
+                    __m128 vwi = _mm256_cvtpd_ps(_mm256_mul_pd(vwd, vxi));
+                    _mm_storeu_ps(ure + l, vwr);
+                    _mm_storeu_ps(uim + l, vwi);
+                    if (half_a2) {
+                        __m128 va2 = s2h ? _mm_mul_ps(vw_f, _mm_loadu_ps(s2h + l)) : vw_f;
+                        _mm_storeu_ps(a2h + l, va2);
+                    } else {
+                        __m128 va2r = s2r ? _mm_mul_ps(vw_f, _mm_loadu_ps(s2r + l)) : vw_f;
+                        __m128 va2i = s2i ? _mm_mul_ps(vw_f, _mm_loadu_ps(s2i + l)) : vw_f;
+                        _mm_storeu_ps(a2r + l, va2r);
+                        _mm_storeu_ps(a2i + l, va2i);
+                    }
+                    if (mre != NULL) {
+                        __m256d wrd = _mm256_cvtps_pd(vwr);
+                        __m256d wid = _mm256_cvtps_pd(vwi);
+                        __m128 vmv = _mm256_cvtpd_ps(_mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(wrd, wrd),
+                                                                                 _mm256_mul_pd(wid, wid))));
+                        _mm_storeu_ps(mre + l, vmv);
+                        _mm_storeu_ps(mim + l, vmv);
+                    }
+                }
+                double tmp_nx[4];
+                _mm256_storeu_pd(tmp_nx, vnx);
+                nx += (tmp_nx[0] + tmp_nx[1]) + (tmp_nx[2] + tmp_nx[3]);
+#endif
+                for (; l < cnt; l++) {
+                    const double wd = (double)wxp[l];
+                    const double xr_d = (double)rxp[l];
+                    const double xi_d = (double)ixp[l];
                     nx += wd * (xr_d * xr_d + xi_d * xi_d);
                     const float wr = (float)(wd * xr_d);
                     const float wi = (float)(wd * xi_d);
-                    const float wv = wx[p0 + l];
-                    u_row[cre + l] = wr;
-                    u_row[cim + l] = wi;
+                    const float wv = wxp[l];
+                    ure[l] = wr;
+                    uim[l] = wi;
                     if (half_a2) {
-                        a2_row[ch + l] = s2_half_opt ? (wv * s2_half_opt[ch + l]) : wv;
+                        a2h[l] = s2h ? (wv * s2h[l]) : wv;
                     } else {
-                        a2_row[cre + l] = s2_half_opt ? (wv * s2_half_opt[cre + l]) : wv;
-                        a2_row[cim + l] = s2_half_opt ? (wv * s2_half_opt[cim + l]) : wv;
+                        a2r[l] = s2r ? (wv * s2r[l]) : wv;
+                        a2i[l] = s2i ? (wv * s2i[l]) : wv;
                     }
-                    if (m_row != NULL) {
+                    if (mre != NULL) {
                         const float mv = hypotf(wr, wi);
-                        m_row[cre + l] = mv;
-                        m_row[cim + l] = mv;
+                        mre[l] = mv;
+                        mim[l] = mv;
                     }
                 }
             }
