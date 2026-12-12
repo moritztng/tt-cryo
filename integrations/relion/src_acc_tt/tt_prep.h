@@ -238,6 +238,13 @@ void trans3_deinterleave(const double *dm_reim, const double *dn_reim,
                          float *dst_re, float *dst_im,
                          float *dst_nre, float *dst_nim, size_t n);
 
+// Vectorized 2048-bucket histogram + argmax and bucket-collect helpers for
+// convertAllSquaredDifferencesToWeights (tt_fast_sort).
+void fast_sort_hist_f32(const float *uptr, size_t n,
+                        uint32_t *cnt, double *bsum,
+                        size_t &filtered_size, float &max_val, size_t &max_idx);
+size_t fast_sort_collect_f32(const float *uptr, size_t n, uint32_t sb, float *out);
+
 }
 
 #endif

@@ -918,7 +918,7 @@ index c29c240..cb988b0 100644
  #ifdef TIMING
  	if (op.part_id == baseMLO->exp_my_first_part_id)
  	{
-@@ -2224,6 +2942,165 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
+@@ -2224,6 +2942,179 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
                          offset,
                          ipart_length);
  
@@ -939,6 +939,9 @@ index c29c240..cb988b0 100644
 +                    size_t filteredSize = 0;
 +                    float max_val = uptr[0];
 +                    size_t max_idx = 0;
++#ifdef _TT_ENABLED
++                    TTPrep::fast_sort_hist_f32(uptr, (size_t)ipart_length, cnt, bsum, filteredSize, max_val, max_idx);
++#else
 +                    for (unsigned long i = 0; i < ipart_length; ++i)
 +                    {
 +                        float v = uptr[i];
@@ -953,6 +956,7 @@ index c29c240..cb988b0 100644
 +                            filteredSize++;
 +                        }
 +                    }
++#endif
 +                    if (filteredSize == 0)
 +                    {
 +                        std::cerr << std::endl;
@@ -985,6 +989,10 @@ index c29c240..cb988b0 100644
 +                    size_t thresholdIdx = 0;
 +                    if (star_b >= 0)
 +                    {
++#ifdef _TT_ENABLED
++                        tls_bkt.resize(cnt[star_b]);
++                        tls_bkt.resize(TTPrep::fast_sort_collect_f32(uptr, (size_t)ipart_length, (uint32_t)star_b, tls_bkt.data()));
++#else
 +                        tls_bkt.clear();
 +                        tls_bkt.reserve(cnt[star_b]);
 +                        const uint32_t sb = (uint32_t)star_b;
@@ -998,6 +1006,7 @@ index c29c240..cb988b0 100644
 +                                if ((bits >> 20) == sb) tls_bkt.push_back(v);
 +                            }
 +                        }
++#endif
 +                        std::sort(tls_bkt.begin(), tls_bkt.end());
 +                        double acc = run_sum;
 +                        size_t j = 0;
@@ -1051,6 +1060,10 @@ index c29c240..cb988b0 100644
 +                        {
 +                            if (pcnt + cnt[b] > thresholdIdx)
 +                            {
++#ifdef _TT_ENABLED
++                                tls_bkt.resize(cnt[b]);
++                                tls_bkt.resize(TTPrep::fast_sort_collect_f32(uptr, (size_t)ipart_length, (uint32_t)b, tls_bkt.data()));
++#else
 +                                tls_bkt.clear();
 +                                tls_bkt.reserve(cnt[b]);
 +                                const uint32_t sb = (uint32_t)b;
@@ -1064,6 +1077,7 @@ index c29c240..cb988b0 100644
 +                                        if ((bits >> 20) == sb) tls_bkt.push_back(v);
 +                                    }
 +                                }
++#endif
 +                                size_t k = thresholdIdx - pcnt;
 +                                std::nth_element(tls_bkt.begin(), tls_bkt.begin() + k, tls_bkt.end());
 +                                significant_weight = (XFLOAT)tls_bkt[k];
