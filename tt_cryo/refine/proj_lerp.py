@@ -1030,7 +1030,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
                 cbs += [cb(CB_FOLD, u32, 256 * NG, 1)] if fold == 1 else []
                 cbs += [cb(CB_FOLD, u32, 8 * SP, T), cb(CB_MAP, u32, _PAGE, 1)] if fold == 2 else []
                 cbs += [cb(CB_FOLD, u32, 4 * SP, T + 2), cb(CB_MAP, u32, _PAGE, 1)] if fold == 3 else []
-            cbs += [cb(CB_FOLD, u32, 4 * SP, T + 4), cb(CB_MAP, u32, _PAGE, 1)] if fold == 5 else []
+                cbs += [cb(CB_FOLD, u32, 4 * SP, T + 4), cb(CB_MAP, u32, _PAGE, 1)] if fold == 5 else []
                 cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
         src = lambda n: str(ROT_BLK16_DIR / n)  # noqa: E731
