@@ -23,18 +23,63 @@ _C_SRC = r"""
 #include <immintrin.h>
 #endif
 
-void direct_operands_c(const float *xr, const float *xi, const float *w,
-                       const int32_t *pix, const int32_t *dst_flat,
-                       float *out, int N, int P, int n_pix, int stride) {
+void direct_operands_c(const float * __restrict__ xr, const float * __restrict__ xi, const float * __restrict__ w,
+                       const int32_t * __restrict__ pix, const int32_t * __restrict__ dst_flat,
+                       float * __restrict__ out, int N, int P, int n_pix, int stride) {
     memset(out, 0, (size_t)N * (size_t)stride * sizeof(float));
     if (pix == NULL) {
         #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
         for (int i = 0; i < N; i++) {
-            const float *rx = xr + (size_t)i * P;
-            const float *ix = xi + (size_t)i * P;
-            const float *wx = w  + (size_t)i * P;
-            float *o = out + (size_t)i * stride;
-            for (int j = 0; j < n_pix; j++) {
+            const float * __restrict__ rx = xr + (size_t)i * P;
+            const float * __restrict__ ix = xi + (size_t)i * P;
+            const float * __restrict__ wx = w  + (size_t)i * P;
+            float * __restrict__ o = out + (size_t)i * stride;
+            int j = 0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+            const __m256i vstep = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            for (; j + 8 <= n_pix; j += 8) {
+                __m512d gd = _mm512_sqrt_pd(_mm512_cvtps_pd(_mm256_loadu_ps(wx + j)));
+                __m256 fg  = _mm512_cvtpd_ps(gd);
+                __m256 fgr = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(_mm256_loadu_ps(rx + j))));
+                __m256 fgi = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(_mm256_loadu_ps(ix + j))));
+                __m256i vd = _mm256_loadu_si256((const __m256i *)(dst_flat + j));
+                const int d0 = dst_flat[j];
+                if (_mm256_cmpeq_epi32_mask(vd, _mm256_add_epi32(_mm256_set1_epi32(d0), vstep)) == 0xFF) {
+                    _mm256_storeu_ps(o + d0,      fg);
+                    _mm256_storeu_ps(o + d0 + 32, fgr);
+                    _mm256_storeu_ps(o + d0 + 64, fgi);
+                } else {
+                    float tg[8], tgr[8], tgi[8];
+                    _mm256_storeu_ps(tg, fg);
+                    _mm256_storeu_ps(tgr, fgr);
+                    _mm256_storeu_ps(tgi, fgi);
+                    for (int k = 0; k < 8; k++) {
+                        int d = dst_flat[j + k];
+                        o[d]      = tg[k];
+                        o[d + 32] = tgr[k];
+                        o[d + 64] = tgi[k];
+                    }
+                }
+            }
+#elif defined(__AVX2__)
+            for (; j + 4 <= n_pix; j += 4) {
+                __m256d gd = _mm256_sqrt_pd(_mm256_cvtps_pd(_mm_loadu_ps(wx + j)));
+                __m128 fg  = _mm256_cvtpd_ps(gd);
+                __m128 fgr = _mm256_cvtpd_ps(_mm256_mul_pd(gd, _mm256_cvtps_pd(_mm_loadu_ps(rx + j))));
+                __m128 fgi = _mm256_cvtpd_ps(_mm256_mul_pd(gd, _mm256_cvtps_pd(_mm_loadu_ps(ix + j))));
+                float tg[4], tgr[4], tgi[4];
+                _mm_storeu_ps(tg, fg);
+                _mm_storeu_ps(tgr, fgr);
+                _mm_storeu_ps(tgi, fgi);
+                for (int k = 0; k < 4; k++) {
+                    int d = dst_flat[j + k];
+                    o[d]      = tg[k];
+                    o[d + 32] = tgr[k];
+                    o[d + 64] = tgi[k];
+                }
+            }
+#endif
+            for (; j < n_pix; j++) {
                 double g = sqrt((double)wx[j]);
                 int d = dst_flat[j];
                 o[d]      = (float)g;
@@ -45,11 +90,72 @@ void direct_operands_c(const float *xr, const float *xi, const float *w,
     } else {
         #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
         for (int i = 0; i < N; i++) {
-            const float *rx = xr + (size_t)i * P;
-            const float *ix = xi + (size_t)i * P;
-            const float *wx = w  + (size_t)i * P;
-            float *o = out + (size_t)i * stride;
-            for (int j = 0; j < n_pix; j++) {
+            const float * __restrict__ rx = xr + (size_t)i * P;
+            const float * __restrict__ ix = xi + (size_t)i * P;
+            const float * __restrict__ wx = w  + (size_t)i * P;
+            float * __restrict__ o = out + (size_t)i * stride;
+            int j = 0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+            const __m256i vstep = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            for (; j + 8 <= n_pix; j += 8) {
+                __m256i vp = _mm256_loadu_si256((const __m256i *)(pix + j));
+                const int p0 = pix[j];
+                __m256 fw, fr, fi;
+                if (_mm256_cmpeq_epi32_mask(vp, _mm256_add_epi32(_mm256_set1_epi32(p0), vstep)) == 0xFF) {
+                    fw = _mm256_loadu_ps(wx + p0);
+                    fr = _mm256_loadu_ps(rx + p0);
+                    fi = _mm256_loadu_ps(ix + p0);
+                } else {
+                    fw = _mm256_i32gather_ps(wx, vp, 4);
+                    fr = _mm256_i32gather_ps(rx, vp, 4);
+                    fi = _mm256_i32gather_ps(ix, vp, 4);
+                }
+                __m512d gd = _mm512_sqrt_pd(_mm512_cvtps_pd(fw));
+                __m256 fg  = _mm512_cvtpd_ps(gd);
+                __m256 fgr = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fr)));
+                __m256 fgi = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fi)));
+                __m256i vd = _mm256_loadu_si256((const __m256i *)(dst_flat + j));
+                const int d0 = dst_flat[j];
+                if (_mm256_cmpeq_epi32_mask(vd, _mm256_add_epi32(_mm256_set1_epi32(d0), vstep)) == 0xFF) {
+                    _mm256_storeu_ps(o + d0,      fg);
+                    _mm256_storeu_ps(o + d0 + 32, fgr);
+                    _mm256_storeu_ps(o + d0 + 64, fgi);
+                } else {
+                    float tg[8], tgr[8], tgi[8];
+                    _mm256_storeu_ps(tg, fg);
+                    _mm256_storeu_ps(tgr, fgr);
+                    _mm256_storeu_ps(tgi, fgi);
+                    for (int k = 0; k < 8; k++) {
+                        int d = dst_flat[j + k];
+                        o[d]      = tg[k];
+                        o[d + 32] = tgr[k];
+                        o[d + 64] = tgi[k];
+                    }
+                }
+            }
+#elif defined(__AVX2__)
+            for (; j + 4 <= n_pix; j += 4) {
+                __m128i vp = _mm_loadu_si128((const __m128i *)(pix + j));
+                __m128 fw = _mm_i32gather_ps(wx, vp, 4);
+                __m128 fr = _mm_i32gather_ps(rx, vp, 4);
+                __m128 fi = _mm_i32gather_ps(ix, vp, 4);
+                __m256d gd = _mm256_sqrt_pd(_mm256_cvtps_pd(fw));
+                __m128 fg  = _mm256_cvtpd_ps(gd);
+                __m128 fgr = _mm256_cvtpd_ps(_mm256_mul_pd(gd, _mm256_cvtps_pd(fr)));
+                __m128 fgi = _mm256_cvtpd_ps(_mm256_mul_pd(gd, _mm256_cvtps_pd(fi)));
+                float tg[4], tgr[4], tgi[4];
+                _mm_storeu_ps(tg, fg);
+                _mm_storeu_ps(tgr, fgr);
+                _mm_storeu_ps(tgi, fgi);
+                for (int k = 0; k < 4; k++) {
+                    int d = dst_flat[j + k];
+                    o[d]      = tg[k];
+                    o[d + 32] = tgr[k];
+                    o[d + 64] = tgi[k];
+                }
+            }
+#endif
+            for (; j < n_pix; j++) {
                 int p = pix[j];
                 double g = sqrt((double)wx[p]);
                 int d = dst_flat[j];
@@ -1909,19 +2015,60 @@ void unpack_fused_d2_c(const float * __restrict__ src, int src_stride,
         int64_t k = nt_i - (int64_t)s0;
         if (k > max_k) k = max_k;
         if (k > 0 && on_i > 0) {
-            const float *sp = src + off_p * (int64_t)src_stride;
-            float *dp = out_d2 + d2_off_sel[p] + (int64_t)s0 * on_i;
-            const int B = 16;
-            for (int64_t o0 = 0; o0 < on_i; o0 += B) {
-                const int64_t oe = (o0 + B < on_i) ? (o0 + B) : on_i;
-                for (int64_t t0 = 0; t0 < k; t0 += B) {
-                    const int64_t te = (t0 + B < k) ? (t0 + B) : k;
-                    for (int64_t t = t0; t < te; t++) {
-                        float *drow = dp + t * on_i;
-                        for (int64_t o = o0; o < oe; o++) {
-                            drow[o] = sp[o * (int64_t)src_stride + t];
-                        }
+            const float * __restrict__ sp = src + off_p * (int64_t)src_stride;
+            float * __restrict__ dp = out_d2 + d2_off_sel[p] + (int64_t)s0 * on_i;
+            int64_t o0 = 0;
+#if defined(__AVX2__)
+            for (; o0 + 8 <= on_i; o0 += 8) {
+                int64_t t0 = 0;
+                for (; t0 + 8 <= k; t0 += 8) {
+                    const float *sbase = sp + o0 * (int64_t)src_stride + t0;
+                    __m256 r0 = _mm256_loadu_ps(sbase + 0 * (int64_t)src_stride);
+                    __m256 r1 = _mm256_loadu_ps(sbase + 1 * (int64_t)src_stride);
+                    __m256 r2 = _mm256_loadu_ps(sbase + 2 * (int64_t)src_stride);
+                    __m256 r3 = _mm256_loadu_ps(sbase + 3 * (int64_t)src_stride);
+                    __m256 r4 = _mm256_loadu_ps(sbase + 4 * (int64_t)src_stride);
+                    __m256 r5 = _mm256_loadu_ps(sbase + 5 * (int64_t)src_stride);
+                    __m256 r6 = _mm256_loadu_ps(sbase + 6 * (int64_t)src_stride);
+                    __m256 r7 = _mm256_loadu_ps(sbase + 7 * (int64_t)src_stride);
+                    __m256 t_0 = _mm256_unpacklo_ps(r0, r1);
+                    __m256 t_1 = _mm256_unpackhi_ps(r0, r1);
+                    __m256 t_2 = _mm256_unpacklo_ps(r2, r3);
+                    __m256 t_3 = _mm256_unpackhi_ps(r2, r3);
+                    __m256 t_4 = _mm256_unpacklo_ps(r4, r5);
+                    __m256 t_5 = _mm256_unpackhi_ps(r4, r5);
+                    __m256 t_6 = _mm256_unpacklo_ps(r6, r7);
+                    __m256 t_7 = _mm256_unpackhi_ps(r6, r7);
+                    __m256 s_0 = _mm256_shuffle_ps(t_0, t_2, _MM_SHUFFLE(1, 0, 1, 0));
+                    __m256 s_1 = _mm256_shuffle_ps(t_0, t_2, _MM_SHUFFLE(3, 2, 3, 2));
+                    __m256 s_2 = _mm256_shuffle_ps(t_1, t_3, _MM_SHUFFLE(1, 0, 1, 0));
+                    __m256 s_3 = _mm256_shuffle_ps(t_1, t_3, _MM_SHUFFLE(3, 2, 3, 2));
+                    __m256 s_4 = _mm256_shuffle_ps(t_4, t_6, _MM_SHUFFLE(1, 0, 1, 0));
+                    __m256 s_5 = _mm256_shuffle_ps(t_4, t_6, _MM_SHUFFLE(3, 2, 3, 2));
+                    __m256 s_6 = _mm256_shuffle_ps(t_5, t_7, _MM_SHUFFLE(1, 0, 1, 0));
+                    __m256 s_7 = _mm256_shuffle_ps(t_5, t_7, _MM_SHUFFLE(3, 2, 3, 2));
+                    float *dbase = dp + t0 * on_i + o0;
+                    _mm256_storeu_ps(dbase + 0 * on_i, _mm256_permute2f128_ps(s_0, s_4, 0x20));
+                    _mm256_storeu_ps(dbase + 1 * on_i, _mm256_permute2f128_ps(s_1, s_5, 0x20));
+                    _mm256_storeu_ps(dbase + 2 * on_i, _mm256_permute2f128_ps(s_2, s_6, 0x20));
+                    _mm256_storeu_ps(dbase + 3 * on_i, _mm256_permute2f128_ps(s_3, s_7, 0x20));
+                    _mm256_storeu_ps(dbase + 4 * on_i, _mm256_permute2f128_ps(s_0, s_4, 0x31));
+                    _mm256_storeu_ps(dbase + 5 * on_i, _mm256_permute2f128_ps(s_1, s_5, 0x31));
+                    _mm256_storeu_ps(dbase + 6 * on_i, _mm256_permute2f128_ps(s_2, s_6, 0x31));
+                    _mm256_storeu_ps(dbase + 7 * on_i, _mm256_permute2f128_ps(s_3, s_7, 0x31));
+                }
+                for (int64_t t = t0; t < k; t++) {
+                    float *drow = dp + t * on_i + o0;
+                    for (int64_t o = 0; o < 8; o++) {
+                        drow[o] = sp[(o0 + o) * (int64_t)src_stride + t];
                     }
+                }
+            }
+#endif
+            for (; o0 < on_i; o0++) {
+                const float *srow = sp + o0 * (int64_t)src_stride;
+                for (int64_t t = 0; t < k; t++) {
+                    dp[t * on_i + o0] = srow[t];
                 }
             }
         }
