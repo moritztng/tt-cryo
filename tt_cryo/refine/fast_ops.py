@@ -2248,6 +2248,320 @@ void gather_img3_c(const float * __restrict__ xr, const float * __restrict__ xi,
     }
 }
 
+static inline uint16_t f32_to_bf16_scalar(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+}
+
+static inline float bf16_to_f32_scalar(uint16_t h) {
+    uint32_t u = ((uint32_t)h) << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+#if defined(__AVX512F__)
+static inline __m256i f32x16_to_bf16_avx512(__m512 v) {
+    __m512i u = _mm512_castps_si512(v);
+    __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    __m512i bias = _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb);
+    __m512i r = _mm512_srli_epi32(_mm512_add_epi32(u, bias), 16);
+    return _mm512_cvtepi32_epi16(r);
+}
+#endif
+
+void gather_img3_bf16_c(const float * __restrict__ xr, const float * __restrict__ xi, const float * __restrict__ w,
+                        const int32_t * __restrict__ keep, uint16_t * __restrict__ out_xr, uint16_t * __restrict__ out_xi,
+                        uint16_t * __restrict__ out_w, int N, int src_P, int dst_P, float corr_scale) {
+    const int scale_one = (corr_scale == 1.0f);
+#if defined(__AVX512F__)
+    const __m512 vscale = _mm512_set1_ps(corr_scale);
+    const __m512i vstep16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+#endif
+    for (int i = 0; i < N; i++) {
+        const float * __restrict__ sr = xr + (size_t)i * src_P;
+        const float * __restrict__ si = xi + (size_t)i * src_P;
+        const float * __restrict__ sw = w  + (size_t)i * src_P;
+        uint16_t * __restrict__ dr = out_xr + (size_t)i * dst_P;
+        uint16_t * __restrict__ di = out_xi + (size_t)i * dst_P;
+        uint16_t * __restrict__ dw = out_w  + (size_t)i * dst_P;
+        int j = 0;
+        if (keep == NULL) {
+#if defined(__AVX512F__)
+            for (; j + 16 <= dst_P; j += 16) {
+                __m512 vr = _mm512_loadu_ps(sr + j);
+                __m512 vi = _mm512_loadu_ps(si + j);
+                __m512 vw = _mm512_loadu_ps(sw + j);
+                if (!scale_one) vw = _mm512_mul_ps(vw, vscale);
+                _mm256_storeu_si256((__m256i *)(dr + j), f32x16_to_bf16_avx512(vr));
+                _mm256_storeu_si256((__m256i *)(di + j), f32x16_to_bf16_avx512(vi));
+                _mm256_storeu_si256((__m256i *)(dw + j), f32x16_to_bf16_avx512(vw));
+            }
+#endif
+            for (; j < dst_P; j++) {
+                dr[j] = f32_to_bf16_scalar(sr[j]);
+                di[j] = f32_to_bf16_scalar(si[j]);
+                dw[j] = f32_to_bf16_scalar(scale_one ? sw[j] : sw[j] * corr_scale);
+            }
+        } else {
+#if defined(__AVX512F__)
+            for (; j + 16 <= dst_P; j += 16) {
+                __m512i vk = _mm512_loadu_si512((const void *)(keep + j));
+                const int k0 = keep[j];
+                __m512 vr, vi, vw;
+                if (_mm512_cmpeq_epi32_mask(vk, _mm512_add_epi32(_mm512_set1_epi32(k0), vstep16)) == 0xFFFFu) {
+                    vr = _mm512_loadu_ps(sr + k0);
+                    vi = _mm512_loadu_ps(si + k0);
+                    vw = _mm512_loadu_ps(sw + k0);
+                } else {
+                    vr = _mm512_i32gather_ps(vk, sr, 4);
+                    vi = _mm512_i32gather_ps(vk, si, 4);
+                    vw = _mm512_i32gather_ps(vk, sw, 4);
+                }
+                if (!scale_one) vw = _mm512_mul_ps(vw, vscale);
+                _mm256_storeu_si256((__m256i *)(dr + j), f32x16_to_bf16_avx512(vr));
+                _mm256_storeu_si256((__m256i *)(di + j), f32x16_to_bf16_avx512(vi));
+                _mm256_storeu_si256((__m256i *)(dw + j), f32x16_to_bf16_avx512(vw));
+            }
+#endif
+            for (; j < dst_P; j++) {
+                int k = keep[j];
+                dr[j] = f32_to_bf16_scalar(sr[k]);
+                di[j] = f32_to_bf16_scalar(si[k]);
+                dw[j] = f32_to_bf16_scalar(scale_one ? sw[k] : sw[k] * corr_scale);
+            }
+        }
+    }
+}
+
+void direct_operands_rm_bf16_c(const uint16_t * __restrict__ xr, const uint16_t * __restrict__ xi, const uint16_t * __restrict__ w,
+                               const int32_t * __restrict__ pix, const int32_t * __restrict__ dst_rm,
+                               float * __restrict__ out, int N, int N_pad, int P, int n_pix, int NC, int prezeroed) {
+    const size_t pstride = (size_t)NC * 3072;
+    if (pix == NULL) {
+        #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)P >= 32768)
+        for (int i = 0; i < N; i++) {
+            const uint16_t * __restrict__ rx = xr + (size_t)i * P;
+            const uint16_t * __restrict__ ix = xi + (size_t)i * P;
+            const uint16_t * __restrict__ wx = w  + (size_t)i * P;
+            float * __restrict__ o = out + (size_t)i * pstride;
+            for (int c = 0; c < NC; c++) {
+                int j0 = c * 1024;
+                int rem = P - j0;
+                int cnt = rem > 1024 ? 1024 : (rem > 0 ? rem : 0);
+                float * __restrict__ og  = o + (size_t)c * 3072;
+                float * __restrict__ or_ = og + 1024;
+                float * __restrict__ oi_ = og + 2048;
+                int l = 0;
+#if defined(__AVX512F__)
+                for (; l + 8 <= cnt; l += 8) {
+                    __m256 fw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(wx + j0 + l))), 16));
+                    __m256 fr = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(rx + j0 + l))), 16));
+                    __m256 fi = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ix + j0 + l))), 16));
+                    __m512d gd = _mm512_sqrt_pd(_mm512_cvtps_pd(fw));
+                    _mm256_storeu_ps(og  + l, _mm512_cvtpd_ps(gd));
+                    _mm256_storeu_ps(or_ + l, _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fr))));
+                    _mm256_storeu_ps(oi_ + l, _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fi))));
+                }
+#endif
+                for (; l < cnt; l++) {
+                    double g = sqrt((double)bf16_to_f32_scalar(wx[j0 + l]));
+                    og[l]  = (float)g;
+                    or_[l] = (float)(g * (double)bf16_to_f32_scalar(rx[j0 + l]));
+                    oi_[l] = (float)(g * (double)bf16_to_f32_scalar(ix[j0 + l]));
+                }
+                if (!prezeroed && cnt < 1024) {
+                    size_t z = (size_t)(1024 - cnt) * sizeof(float);
+                    memset(og  + cnt, 0, z);
+                    memset(or_ + cnt, 0, z);
+                    memset(oi_ + cnt, 0, z);
+                }
+            }
+        }
+        if (N_pad > N) {
+            memset(out + (size_t)N * pstride, 0, (size_t)(N_pad - N) * pstride * sizeof(float));
+        }
+    } else {
+        #pragma omp parallel for schedule(static) if(N >= 4 && (size_t)N * (size_t)n_pix >= 32768)
+        for (int i = 0; i < N; i++) {
+            const uint16_t * __restrict__ rx = xr + (size_t)i * P;
+            const uint16_t * __restrict__ ix = xi + (size_t)i * P;
+            const uint16_t * __restrict__ wx = w  + (size_t)i * P;
+            float * __restrict__ o = out + (size_t)i * pstride;
+            if (!prezeroed) {
+                memset(o, 0, (size_t)pstride * sizeof(float));
+            }
+            int j = 0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+            const __m256i vstep = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            for (; j + 8 <= n_pix; j += 8) {
+                __m256i vp = _mm256_loadu_si256((const __m256i *)(pix + j));
+                const int p0 = pix[j];
+                __m256 fw, fr, fi;
+                if (_mm256_cmpeq_epi32_mask(vp, _mm256_add_epi32(_mm256_set1_epi32(p0), vstep)) == 0xFF) {
+                    fw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(wx + p0))), 16));
+                    fr = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(rx + p0))), 16));
+                    fi = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ix + p0))), 16));
+                } else {
+                    uint16_t tw[8], tr[8], ti[8];
+                    for (int k = 0; k < 8; k++) {
+                        int pk = pix[j + k];
+                        tw[k] = wx[pk]; tr[k] = rx[pk]; ti[k] = ix[pk];
+                    }
+                    fw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tw)), 16));
+                    fr = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tr)), 16));
+                    fi = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)ti)), 16));
+                }
+                __m512d gd = _mm512_sqrt_pd(_mm512_cvtps_pd(fw));
+                __m256 fg = _mm512_cvtpd_ps(gd);
+                __m256 fgr = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fr)));
+                __m256 fgi = _mm512_cvtpd_ps(_mm512_mul_pd(gd, _mm512_cvtps_pd(fi)));
+                __m256i vd = _mm256_loadu_si256((const __m256i *)(dst_rm + j));
+                const int d0 = dst_rm[j];
+                if (_mm256_cmpeq_epi32_mask(vd, _mm256_add_epi32(_mm256_set1_epi32(d0), vstep)) == 0xFF) {
+                    _mm256_storeu_ps(o + d0,        fg);
+                    _mm256_storeu_ps(o + d0 + 1024, fgr);
+                    _mm256_storeu_ps(o + d0 + 2048, fgi);
+                } else {
+                    float tg[8], tgr[8], tgi[8];
+                    _mm256_storeu_ps(tg, fg);
+                    _mm256_storeu_ps(tgr, fgr);
+                    _mm256_storeu_ps(tgi, fgi);
+                    for (int k = 0; k < 8; k++) {
+                        int d = dst_rm[j + k];
+                        o[d]        = tg[k];
+                        o[d + 1024] = tgr[k];
+                        o[d + 2048] = tgi[k];
+                    }
+                }
+            }
+#endif
+            for (; j < n_pix; j++) {
+                int p = pix[j];
+                int d = dst_rm[j];
+                double g = sqrt((double)bf16_to_f32_scalar(wx[p]));
+                o[d]        = (float)g;
+                o[d + 1024] = (float)(g * (double)bf16_to_f32_scalar(rx[p]));
+                o[d + 2048] = (float)(g * (double)bf16_to_f32_scalar(ix[p]));
+            }
+        }
+        if (N_pad > N) {
+            memset(out + (size_t)N * pstride, 0, (size_t)(N_pad - N) * pstride * sizeof(float));
+        }
+    }
+}
+
+void shift_operands_reim_bf16_c(const uint16_t *xr, const uint16_t *xi, const uint16_t *w,
+                                const int64_t *sel, int n_sel, int P, int NC, int W, int nb,
+                                const float *s2_half_opt, int half_a2,
+                                float *U_out, float *A2_out, float *M_out, double *nx_out) {
+    const size_t KH = (size_t)NC * (size_t)W;
+    const size_t K  = 2 * KH;
+    const size_t A2_STRIDE = half_a2 ? KH : K;
+    #pragma omp parallel for schedule(static) if(n_sel >= 2 && (size_t)n_sel * (size_t)P >= 32768)
+    for (int r = 0; r < n_sel; r++) {
+        const int64_t im = sel[r];
+        const uint16_t *rx = xr + (size_t)im * (size_t)P;
+        const uint16_t *ix = xi + (size_t)im * (size_t)P;
+        const uint16_t *wx = w  + (size_t)im * (size_t)P;
+        float *u_row  = U_out  + (size_t)r * K;
+        float *a2_row = A2_out + (size_t)r * A2_STRIDE;
+        float *m_row  = M_out ? (M_out + (size_t)r * K) : NULL;
+        double nx = 0.0;
+        for (int c = 0; c < NC; c++) {
+            const int p0 = c * W;
+            int cnt = P - p0;
+            if (cnt > W) cnt = W;
+            if (cnt < 0) cnt = 0;
+            const size_t ch  = (size_t)c * (size_t)W;
+            const size_t cre = (size_t)c * (size_t)(2 * W);
+            const size_t cim = cre + (size_t)W;
+            if (half_a2 && s2_half_opt != NULL && m_row == NULL) {
+                const float *s2c = s2_half_opt + ch;
+                const uint16_t *wxp = wx + p0;
+                const uint16_t *rxp = rx + p0;
+                const uint16_t *ixp = ix + p0;
+                float *ure = u_row + cre;
+                float *uim = u_row + cim;
+                float *a2p = a2_row + ch;
+                int l = 0;
+#ifdef __AVX512F__
+                __m512d vnx = _mm512_setzero_pd();
+                for (; l + 8 <= cnt; l += 8) {
+                    __m256 vw_f = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(wxp + l))), 16));
+                    __m256 vr_f = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(rxp + l))), 16));
+                    __m256 vi_f = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ixp + l))), 16));
+                    __m512d vwd = _mm512_cvtps_pd(vw_f);
+                    __m512d vxr = _mm512_cvtps_pd(vr_f);
+                    __m512d vxi = _mm512_cvtps_pd(vi_f);
+                    __m512d sq = _mm512_add_pd(_mm512_mul_pd(vxr, vxr), _mm512_mul_pd(vxi, vxi));
+                    vnx = _mm512_add_pd(vnx, _mm512_mul_pd(vwd, sq));
+                    _mm256_storeu_ps(ure + l, _mm512_cvtpd_ps(_mm512_mul_pd(vwd, vxr)));
+                    _mm256_storeu_ps(uim + l, _mm512_cvtpd_ps(_mm512_mul_pd(vwd, vxi)));
+                    _mm256_storeu_ps(a2p + l, _mm256_mul_ps(vw_f, _mm256_loadu_ps(s2c + l)));
+                }
+                nx += _mm512_reduce_add_pd(vnx);
+#endif
+                for (; l < cnt; l++) {
+                    double wd = (double)bf16_to_f32_scalar(wxp[l]);
+                    double rd = (double)bf16_to_f32_scalar(rxp[l]);
+                    double id = (double)bf16_to_f32_scalar(ixp[l]);
+                    nx += wd * (rd * rd + id * id);
+                    ure[l] = (float)(wd * rd);
+                    uim[l] = (float)(wd * id);
+                    a2p[l] = (float)wd * s2c[l];
+                }
+            } else {
+                for (int l = 0; l < cnt; l++) {
+                    double wd = (double)bf16_to_f32_scalar(wx[p0 + l]);
+                    double rd = (double)bf16_to_f32_scalar(rx[p0 + l]);
+                    double id = (double)bf16_to_f32_scalar(ix[p0 + l]);
+                    nx += wd * (rd * rd + id * id);
+                    float ur = (float)(wd * rd);
+                    float ui = (float)(wd * id);
+                    u_row[cre + l] = ur;
+                    u_row[cim + l] = ui;
+                    if (m_row != NULL) {
+                        float mag = hypotf(ur, ui);
+                        m_row[cre + l] = mag;
+                        m_row[cim + l] = mag;
+                    }
+                    float wf = (float)wd;
+                    if (half_a2) {
+                        a2_row[ch + l] = s2_half_opt ? (wf * s2_half_opt[ch + l]) : wf;
+                    } else {
+                        float val = s2_half_opt ? (wf * s2_half_opt[ch + l]) : wf;
+                        a2_row[cre + l] = val;
+                        a2_row[cim + l] = val;
+                    }
+                }
+            }
+            if (cnt < W) {
+                const size_t z = (size_t)(W - cnt) * sizeof(float);
+                memset(u_row + cre + cnt, 0, z);
+                memset(u_row + cim + cnt, 0, z);
+                if (m_row != NULL) {
+                    memset(m_row + cre + cnt, 0, z);
+                    memset(m_row + cim + cnt, 0, z);
+                }
+                if (half_a2) {
+                    memset(a2_row + ch + cnt, 0, z);
+                } else {
+                    memset(a2_row + cre + cnt, 0, z);
+                    memset(a2_row + cim + cnt, 0, z);
+                }
+            }
+        }
+        nx_out[r] = nx;
+    }
+    if (nb > n_sel) {
+        memset(U_out + (size_t)n_sel * K, 0, (size_t)(nb - n_sel) * K * sizeof(float));
+        memset(A2_out + (size_t)n_sel * A2_STRIDE, 0, (size_t)(nb - n_sel) * A2_STRIDE * sizeof(float));
+    }
+}
+
 void direct_pages_par_c(const int64_t * __restrict__ ids, int n_ids,
                         const int64_t * __restrict__ r0,
                         const float * __restrict__ tx, const float * __restrict__ ty,
@@ -3630,6 +3944,21 @@ def _load_lib():
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
         ]
         lib.gather_img3_c.restype = None
+        lib.gather_img3_bf16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+        ]
+        lib.gather_img3_bf16_c.restype = None
+        lib.direct_operands_rm_bf16_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 6
+        lib.direct_operands_rm_bf16_c.restype = None
+        lib.shift_operands_reim_bf16_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.shift_operands_reim_bf16_c.restype = None
         lib.direct_pages_par_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p,
@@ -3740,9 +4069,11 @@ def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0, out=N
     lib = _load_lib()
     if lib is None:
         return None
-    xr_c = np.ascontiguousarray(xr, dtype=np.float32)
-    xi_c = np.ascontiguousarray(xi, dtype=np.float32)
-    w_c = np.ascontiguousarray(w, dtype=np.float32)
+    is_bf16 = (xr.dtype == np.uint16 and xi.dtype == np.uint16 and w.dtype == np.uint16)
+    dt = np.uint16 if is_bf16 else np.float32
+    xr_c = np.ascontiguousarray(xr, dtype=dt)
+    xi_c = np.ascontiguousarray(xi, dtype=dt)
+    w_c = np.ascontiguousarray(w, dtype=dt)
     N, P = xr_c.shape
     N_pad = max(N, int(n_pad))
     if out is None:
@@ -3751,7 +4082,8 @@ def direct_operands_rm_fast(xr, xi, w, NC, dst_rm=None, pix=None, n_pad=0, out=N
     pix_ptr = None if pix is None else pix.ctypes.data
     dst_ptr = None if dst_rm is None else dst_rm.ctypes.data
     n_pix = 0 if dst_rm is None else len(dst_rm)
-    lib.direct_operands_rm_c(
+    fn = lib.direct_operands_rm_bf16_c if is_bf16 else lib.direct_operands_rm_c
+    fn(
         xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
         pix_ptr, dst_ptr, out.ctypes.data,
         N, N_pad, P, n_pix, NC, int(bool(prezeroed)),
@@ -4154,9 +4486,11 @@ def shift_operands_reim_fast(xr, xi, w, sel, NC: int, W: int, nb: int, need_m: b
     lib = _load_lib()
     if lib is None:
         return None
-    xr_c = np.ascontiguousarray(xr, dtype=np.float32)
-    xi_c = np.ascontiguousarray(xi, dtype=np.float32)
-    w_c = np.ascontiguousarray(w, dtype=np.float32)
+    is_bf16 = (xr.dtype == np.uint16 and xi.dtype == np.uint16 and w.dtype == np.uint16)
+    dt = np.uint16 if is_bf16 else np.float32
+    xr_c = np.ascontiguousarray(xr, dtype=dt)
+    xi_c = np.ascontiguousarray(xi, dtype=dt)
+    w_c = np.ascontiguousarray(w, dtype=dt)
     sel_c = np.ascontiguousarray(sel, dtype=np.int64)
     n_sel = int(sel_c.shape[0])
     P = int(xr_c.shape[1])
@@ -4167,7 +4501,8 @@ def shift_operands_reim_fast(xr, xi, w, sel, NC: int, W: int, nb: int, need_m: b
     M_out = np.empty((n_sel, K), dtype=np.float32) if need_m else None
     nx_out = np.empty(n_sel, dtype=np.float64)
     s2_c = np.ascontiguousarray(s2, dtype=np.float32) if s2 is not None else None
-    lib.shift_operands_reim_c(
+    fn = lib.shift_operands_reim_bf16_c if is_bf16 else lib.shift_operands_reim_c
+    fn(
         xr_c.ctypes.data, xi_c.ctypes.data, w_c.ctypes.data,
         sel_c.ctypes.data, n_sel, P, int(NC), int(W), int(nb),
         s2_c.ctypes.data if s2_c is not None else 0,
@@ -4222,6 +4557,27 @@ def gather_img3_fast(xr, xi, w, keep_i32, out_xr, out_xi, out_w, corr_scale: flo
     lib.gather_img3_c(
         xr.ctypes.data, xi.ctypes.data, w.ctypes.data,
         keep_i32.ctypes.data, out_xr.ctypes.data, out_xi.ctypes.data, out_w.ctypes.data,
+        N, src_P, dst_P, float(corr_scale),
+    )
+    return True
+
+
+def gather_img3_bf16_fast(xr, xi, w, keep_i32, out_xr_u16, out_xi_u16, out_w_u16, corr_scale: float = 1.0) -> bool:
+    """Gather (or copy if keep_i32 is None) xr, xi, w [N, src_P] fp32 into uint16 BF16 out_* [N, dst_P] with fused corr_scale."""
+    lib = _load_lib()
+    if lib is None:
+        return False
+    if not (xr.flags["C_CONTIGUOUS"] and xi.flags["C_CONTIGUOUS"] and w.flags["C_CONTIGUOUS"]
+            and xr.dtype == np.float32 and xi.dtype == np.float32 and w.dtype == np.float32
+            and out_xr_u16.flags["C_CONTIGUOUS"] and out_xi_u16.flags["C_CONTIGUOUS"] and out_w_u16.flags["C_CONTIGUOUS"]
+            and out_xr_u16.dtype == np.uint16 and out_xi_u16.dtype == np.uint16 and out_w_u16.dtype == np.uint16):
+        return False
+    N, src_P = int(xr.shape[0]), int(xr.shape[1])
+    dst_P = src_P if keep_i32 is None else int(keep_i32.shape[0])
+    lib.gather_img3_bf16_c(
+        xr.ctypes.data, xi.ctypes.data, w.ctypes.data,
+        0 if keep_i32 is None else keep_i32.ctypes.data,
+        out_xr_u16.ctypes.data, out_xi_u16.ctypes.data, out_w_u16.ctypes.data,
         N, src_P, dst_P, float(corr_scale),
     )
     return True

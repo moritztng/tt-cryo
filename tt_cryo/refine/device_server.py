@@ -268,7 +268,11 @@ def _d2_views(req, shm, np):
     # and of the offset prior [R] after pn, and room for cap candidates (row int32, orientation int32, delta
     # float32) and the particles' best values [N] float64; the reply is "ok <n>", n = -1 when cap is too small.
     pr = req.get("prior")
-    sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, N * P, N * P, N * P, R, R, R]
+    img_bf16 = bool(req.get("img_bf16"))
+    img_sz = N * P
+    img_words = (3 * img_sz + 1) // 2 if img_bf16 else 3 * img_sz
+    sizes = ([2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, img_words, R, R, R] if img_bf16 else
+             [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, img_sz, img_sz, img_sz, R, R, R])
     # "own": [on_1 .. on_N]: every particle against its own orientations (Resident.d2_own). eul then holds the
     # sets one after the other, O their sum, and the reply the particles' [T_i, on_i] blocks one after the other;
     # "own_out" is the length of that.
@@ -282,8 +286,12 @@ def _d2_views(req, shm, np):
     buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
     parts = []
     pos = 0
-    for sz in sizes:
-        parts.append(buf[pos:pos + sz])
+    for idx, sz in enumerate(sizes):
+        if img_bf16 and idx == 4:
+            u16 = buf[pos:pos + sz].view(np.uint16)
+            parts.extend((u16[0:img_sz], u16[img_sz:2 * img_sz], u16[2 * img_sz:3 * img_sz]))
+        else:
+            parts.append(buf[pos:pos + sz])
         pos += sz
     return buf, sizes, parts
 

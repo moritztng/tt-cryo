@@ -441,7 +441,9 @@ class _Server:
                 nrow = int(((nt + 1) * own_arr).sum()) * shells[1]
                 rows_f32 = bool(_SHELL_F32 and (not _native_wavg_fused or _native_wavg_fused_f32))
             img_sz = N * P
-            in_floats = sum(a.size for a in head_parts) + 3 * img_sz + sum(a.size for a in tail_parts)
+            img_bf16 = bool(_SHM_BF16)
+            img_words = (3 * img_sz + 1) // 2 if img_bf16 else 3 * img_sz
+            in_floats = sum(a.size for a in head_parts) + img_words + sum(a.size for a in tail_parts)
             row_words = nrow if rows_f32 else (1 + 2 * nrow)
             need = 4 * (in_floats + ((R * O if own is None else nout) if prior is None else 3 * cap + 2 * N)
                         + (row_words if nrow else 0))
@@ -455,7 +457,28 @@ class _Server:
             for a in head_parts:
                 buf[o:o + a.size] = a.reshape(-1)
                 o += a.size
-            if keep is not None:
+            if img_bf16:
+                from tt_cryo.refine import fast_ops
+                u16 = buf[o:o + img_words].view(np.uint16)
+                keep_i32 = None if keep is None else (keep if keep.dtype == np.int32 else np.ascontiguousarray(keep, dtype=np.int32))
+                if fast_ops.gather_img3_bf16_fast(xr, xi, w, keep_i32,
+                                                  u16[0:img_sz], u16[img_sz:2 * img_sz],
+                                                  u16[2 * img_sz:3 * img_sz], corr_scale):
+                    o += img_words
+                else:
+                    def _to_bf16(a):
+                        u = np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)
+                        return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16).reshape(-1)
+                    ir_s = xr if keep is None else np.take(xr, keep, axis=1)
+                    ii_s = xi if keep is None else np.take(xi, keep, axis=1)
+                    w_s = w if keep is None else np.take(w, keep, axis=1)
+                    if corr_scale != 1.0:
+                        w_s = w_s * corr_scale
+                    u16[0:img_sz] = _to_bf16(ir_s)
+                    u16[img_sz:2 * img_sz] = _to_bf16(ii_s)
+                    u16[2 * img_sz:3 * img_sz] = _to_bf16(w_s)
+                    o += img_words
+            elif keep is not None:
                 from tt_cryo.refine import fast_ops
                 keep_i32 = keep if keep.dtype == np.int32 else np.ascontiguousarray(keep, dtype=np.int32)
                 if fast_ops.gather_img3_fast(xr, xi, w, keep_i32,
@@ -489,6 +512,8 @@ class _Server:
             req = {"op": "d2", "shm": shm_name, "dims": [N, R, O, P],
                    "model": model, "model_sent": send,
                    "client": self.c}
+            if img_bf16:
+                req["img_bf16"] = 1
             if ref_key is not None:
                 req["ref_key"] = ref_key
             if prior is not None:
@@ -1822,6 +1847,7 @@ def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None, ref0=None):
 # A particle whose fine pass does not carry them (_wavg_fused) goes the TT_RELION_WAVG way, or to RELION's kernel.
 _WAVG_FUSED = int(os.environ.get("TT_RELION_WAVG_FUSED", "") or 0)
 _SHELL_F32 = os.environ.get("TT_RELION_SHELL_F32", "1") not in ("", "0")
+_SHM_BF16 = os.environ.get("TT_RELION_SHM_BF16", "0") not in ("", "0")
 _native_wavg_fused = False  # set True by tt_bridge.cpp when it consumes (res, rows) natively
 _native_wavg_fused_f32 = False  # set True by tt_bridge.cpp when it accepts float32 rows natively
 _fine_grid = {}      # (image_size, imgX, imgY) -> (ires [P], shells), pre-populated or from first wavg call
