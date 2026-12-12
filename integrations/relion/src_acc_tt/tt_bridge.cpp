@@ -20,6 +20,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 // One interpreter per process. RELION runs one MPI rank per card, so one interpreter per card.
 //
@@ -1216,6 +1219,193 @@ namespace {
 // Pure C++ implementation of relion.py:_wavg_fused + wavg_shells output packing.
 // Runs on the particle thread with zero Python GIL acquisition, zero locks, and reused thread_local buffers.
 // Returns true if the particle's fine-pass shell rows satisfied every validity check and outputs were written.
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx512f")))
+bool wavg_pixel_pass_avx512(
+		long P, long S,
+		const int * __restrict__ ires,
+		const float * __restrict__ ctfs,
+		const float * __restrict__ Fimg_real,
+		const float * __restrict__ Fimg_imag,
+		const float * __restrict__ kf_c,
+		const float * __restrict__ kf_ir,
+		const float * __restrict__ kf_ii,
+		bool refs_are_ctf_corrected, double g_const,
+		int * __restrict__ first_p, int * __restrict__ second_p,
+		int * __restrict__ cnt_p, double * __restrict__ half_p,
+		double * __restrict__ x2_sh_p, double * __restrict__ x2_dead_p,
+		bool &has_origin)
+{
+	double max_re = 0.0, max_im = 0.0, max_err_re = 0.0, max_err_im = 0.0;
+	auto do_scalar = [&](long p) -> bool {
+		const int s = ires[p];
+		if (s < 0) return true;
+		if (s >= S) return false;
+		if (first_p[s] < 0) first_p[s] = (int)p;
+		else if (second_p[s] < 0) second_p[s] = (int)p;
+		const double gp = refs_are_ctf_corrected ? (double)ctfs[p] : g_const;
+		const double rep = (double)Fimg_real[p], imp = (double)Fimg_imag[p];
+		const double cp = (double)kf_c[p];
+		const double x2p = rep * rep + imp * imp;
+		x2_sh_p[s] += x2p;
+		bool live = std::fabs(gp) > 1e-8;
+		if (p == 0 && live && cp == 0.0) { has_origin = true; live = false; }
+		if (live) {
+			if (cp <= 0.0) return false;
+			const double are = std::fabs(rep), aim = std::fabs(imp);
+			if (are > max_re) max_re = are;
+			if (aim > max_im) max_im = aim;
+			const double ere = std::fabs((double)kf_ir[p] * gp - rep);
+			const double eim = std::fabs((double)kf_ii[p] * gp - imp);
+			if (ere > max_err_re) max_err_re = ere;
+			if (eim > max_err_im) max_err_im = eim;
+			const double two_gp2 = 2.0 * gp * gp;
+			if (cnt_p[s] == 0) { half_p[s] = cp / two_gp2; cnt_p[s] = 1; }
+			else if (std::fabs(cp - half_p[s] * two_gp2) > 2e-5 * cp) return false;
+		} else {
+			if (!(p == 0 && has_origin)) {
+				if (cp != 0.0) return false;
+				x2_dead_p[s] += x2p;
+			}
+		}
+		return true;
+	};
+
+	if (P > 0 && !do_scalar(0)) return false;
+
+	const __m512d vzero = _mm512_setzero_pd();
+	const __m512d veps = _mm512_set1_pd(1e-8);
+	const __m512d vtwo = _mm512_set1_pd(2.0);
+	const __m512d vg_const = _mm512_set1_pd(g_const);
+	const __m256i vSm1 = _mm256_set1_epi32((int)S - 1);
+	const __m256i vzero32 = _mm256_setzero_si256();
+
+	__m512d vmax_re = _mm512_set1_pd(max_re);
+	__m512d vmax_im = _mm512_set1_pd(max_im);
+	__m512d vmax_err_re = _mm512_set1_pd(max_err_re);
+	__m512d vmax_err_im = _mm512_set1_pd(max_err_im);
+
+	long p = 1;
+	for (; p + 8 <= P; p += 8) {
+		__m256i vs = _mm256_loadu_si256((const __m256i *)(ires + p));
+		__m256i vge = _mm256_cmpgt_epi32(vs, vSm1);
+		if (!_mm256_testz_si256(vge, vge)) return false;
+		__m256i vneg = _mm256_cmpgt_epi32(vzero32, vs);
+		int neg_bits = _mm256_movemask_ps(_mm256_castsi256_ps(vneg));
+		__mmask8 valid_m = (unsigned char)(~neg_bits);
+		if (!valid_m) continue;
+
+		__m512d vgp = refs_are_ctf_corrected ? _mm512_cvtps_pd(_mm256_loadu_ps(ctfs + p)) : vg_const;
+		__m512d vrep = _mm512_cvtps_pd(_mm256_loadu_ps(Fimg_real + p));
+		__m512d vimp = _mm512_cvtps_pd(_mm256_loadu_ps(Fimg_imag + p));
+		__m512d vcp  = _mm512_cvtps_pd(_mm256_loadu_ps(kf_c + p));
+		__m512d vx2  = _mm512_fmadd_pd(vrep, vrep, _mm512_mul_pd(vimp, vimp));
+
+		__m512d vagp = _mm512_abs_pd(vgp);
+		__mmask8 live_m = _mm512_mask_cmp_pd_mask(valid_m, vagp, veps, _CMP_GT_OQ);
+		__mmask8 dead_m = valid_m & (~live_m);
+
+		if (live_m) {
+			if (_mm512_mask_cmp_pd_mask(live_m, vcp, vzero, _CMP_LE_OQ)) return false;
+			vmax_re = _mm512_mask_max_pd(vmax_re, live_m, vmax_re, _mm512_abs_pd(vrep));
+			vmax_im = _mm512_mask_max_pd(vmax_im, live_m, vmax_im, _mm512_abs_pd(vimp));
+
+			__m512d vkir = _mm512_cvtps_pd(_mm256_loadu_ps(kf_ir + p));
+			__m512d vkii = _mm512_cvtps_pd(_mm256_loadu_ps(kf_ii + p));
+			vmax_err_re = _mm512_mask_max_pd(vmax_err_re, live_m, vmax_err_re, _mm512_abs_pd(_mm512_fmsub_pd(vkir, vgp, vrep)));
+			vmax_err_im = _mm512_mask_max_pd(vmax_err_im, live_m, vmax_err_im, _mm512_abs_pd(_mm512_fmsub_pd(vkii, vgp, vimp)));
+		}
+		if (dead_m) {
+			if (_mm512_mask_cmp_pd_mask(dead_m, vcp, vzero, _CMP_NEQ_UQ)) return false;
+		}
+
+		__m512d vtwo_gp2 = _mm512_mul_pd(vtwo, _mm512_mul_pd(vgp, vgp));
+		alignas(64) double x2_arr[8], cp_arr[8], tgp2_arr[8];
+		_mm512_store_pd(x2_arr, vx2);
+		if (live_m) {
+			_mm512_store_pd(cp_arr, vcp);
+			_mm512_store_pd(tgp2_arr, vtwo_gp2);
+		}
+		unsigned m = valid_m;
+		while (m) {
+			int k = __builtin_ctz(m);
+			m &= m - 1;
+			const int s = ires[p + k];
+			if (first_p[s] < 0) first_p[s] = (int)(p + k);
+			else if (second_p[s] < 0) second_p[s] = (int)(p + k);
+			x2_sh_p[s] += x2_arr[k];
+			if ((live_m >> k) & 1) {
+				if (cnt_p[s] == 0) { half_p[s] = cp_arr[k] / tgp2_arr[k]; cnt_p[s] = 1; }
+				else if (std::fabs(cp_arr[k] - half_p[s] * tgp2_arr[k]) > 2e-5 * cp_arr[k]) return false;
+			} else {
+				x2_dead_p[s] += x2_arr[k];
+			}
+		}
+	}
+	max_re = _mm512_reduce_max_pd(vmax_re);
+	max_im = _mm512_reduce_max_pd(vmax_im);
+	max_err_re = _mm512_reduce_max_pd(vmax_err_re);
+	max_err_im = _mm512_reduce_max_pd(vmax_err_im);
+	for (; p < P; p++) {
+		if (!do_scalar(p)) return false;
+	}
+	if (max_err_re > 1e-5 * max_re || max_err_im > 1e-5 * max_im) return false;
+	return true;
+}
+
+__attribute__((target("avx512f")))
+void wavg_accum_f32_avx512(double * __restrict__ dst, const float * __restrict__ src, double w, long S)
+{
+	__m512d vw = _mm512_set1_pd(w);
+	long s = 0;
+	for (; s + 8 <= S; s += 8) {
+		__m512d vd = _mm512_loadu_pd(dst + s);
+		__m512d vs = _mm512_cvtps_pd(_mm256_loadu_ps(src + s));
+		_mm512_storeu_pd(dst + s, _mm512_fmadd_pd(vw, vs, vd));
+	}
+	for (; s < S; s++) dst[s] += w * (double)src[s];
+}
+
+__attribute__((target("avx512f")))
+void wavg_accum_f64_avx512(double * __restrict__ dst, const double * __restrict__ src, double w, long S)
+{
+	__m512d vw = _mm512_set1_pd(w);
+	long s = 0;
+	for (; s + 8 <= S; s += 8) {
+		__m512d vd = _mm512_loadu_pd(dst + s);
+		__m512d vs = _mm512_loadu_pd(src + s);
+		_mm512_storeu_pd(dst + s, _mm512_fmadd_pd(vw, vs, vd));
+	}
+	for (; s < S; s++) dst[s] += w * src[s];
+}
+
+__attribute__((target("avx2,fma")))
+void wavg_accum_f32_avx2(double * __restrict__ dst, const float * __restrict__ src, double w, long S)
+{
+	__m256d vw = _mm256_set1_pd(w);
+	long s = 0;
+	for (; s + 4 <= S; s += 4) {
+		__m256d vd = _mm256_loadu_pd(dst + s);
+		__m256d vs = _mm256_cvtps_pd(_mm_loadu_ps(src + s));
+		_mm256_storeu_pd(dst + s, _mm256_fmadd_pd(vw, vs, vd));
+	}
+	for (; s < S; s++) dst[s] += w * (double)src[s];
+}
+
+__attribute__((target("avx2,fma")))
+void wavg_accum_f64_avx2(double * __restrict__ dst, const double * __restrict__ src, double w, long S)
+{
+	__m256d vw = _mm256_set1_pd(w);
+	long s = 0;
+	for (; s + 4 <= S; s += 4) {
+		__m256d vd = _mm256_loadu_pd(dst + s);
+		__m256d vs = _mm256_loadu_pd(src + s);
+		_mm256_storeu_pd(dst + s, _mm256_fmadd_pd(vw, vs, vd));
+	}
+	for (; s < S; s++) dst[s] += w * src[s];
+}
+#endif
+
 bool wavgFusedNative(
 		const KeptFine &kf,
 		const float *mdlComplex,
@@ -1313,7 +1503,6 @@ bool wavgFusedNative(
 
 	const double g_const = (double)(float)part_scale;
 	bool has_origin = false;
-	double max_re = 0.0, max_im = 0.0, max_err_re = 0.0, max_err_im = 0.0;
 	const float * __restrict__ kf_ir = kf.ir.data();
 	const float * __restrict__ kf_ii = kf.ii.data();
 	const float * __restrict__ kf_c = kf.corr.data();
@@ -1324,59 +1513,75 @@ bool wavgFusedNative(
 	double * __restrict__ x2_sh_p = sc.x2_sh.data();
 	double * __restrict__ x2_dead_p = sc.x2_dead.data();
 
-	for (long p = 0; p < P; p++)
+#if defined(__x86_64__) || defined(_M_X64)
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	static const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+	if (has_avx512)
 	{
-		const int s = ires[p];
-		if (s < 0) continue;
-		if (s >= S) return false;
-		if (first_p[s] < 0) first_p[s] = (int)p;
-		else if (second_p[s] < 0) second_p[s] = (int)p;
-
-		const double gp = refs_are_ctf_corrected ? (double)ctfs[p] : g_const;
-		const double rep = (double)Fimg_real[p], imp = (double)Fimg_imag[p];
-		const double cp = (double)kf_c[p];
-		const double x2p = rep * rep + imp * imp;
-		x2_sh_p[s] += x2p;
-
-		bool live = std::fabs(gp) > 1e-8;
-		if (p == 0 && live && cp == 0.0)
-		{
-			has_origin = true;
-			live = false;
-		}
-		if (live)
-		{
-			if (cp <= 0.0) return false;
-			const double are = std::fabs(rep), aim = std::fabs(imp);
-			if (are > max_re) max_re = are;
-			if (aim > max_im) max_im = aim;
-			const double ere = std::fabs((double)kf_ir[p] * gp - rep);
-			const double eim = std::fabs((double)kf_ii[p] * gp - imp);
-			if (ere > max_err_re) max_err_re = ere;
-			if (eim > max_err_im) max_err_im = eim;
-			const double two_gp2 = 2.0 * gp * gp;
-			if (cnt_p[s] == 0)
-			{
-				half_p[s] = cp / two_gp2;
-				cnt_p[s] = 1;
-			}
-			else if (std::fabs(cp - half_p[s] * two_gp2) > 2e-5 * cp)
-			{
-				return false;
-			}
-		}
-		else
-		{
-			if (!(p == 0 && has_origin))
-			{
-				if (cp != 0.0) return false;
-				x2_dead_p[s] += x2p;
-			}
-		}
+		if (!wavg_pixel_pass_avx512(P, S, ires, ctfs, Fimg_real, Fimg_imag,
+		                            kf_c, kf_ir, kf_ii, refs_are_ctf_corrected, g_const,
+		                            first_p, second_p, cnt_p, half_p, x2_sh_p, x2_dead_p,
+		                            has_origin))
+			return false;
 	}
+	else
+#endif
+	{
+		double max_re = 0.0, max_im = 0.0, max_err_re = 0.0, max_err_im = 0.0;
+		for (long p = 0; p < P; p++)
+		{
+			const int s = ires[p];
+			if (s < 0) continue;
+			if (s >= S) return false;
+			if (first_p[s] < 0) first_p[s] = (int)p;
+			else if (second_p[s] < 0) second_p[s] = (int)p;
 
-	if (max_err_re > 1e-5 * max_re || max_err_im > 1e-5 * max_im)
-		return false;
+			const double gp = refs_are_ctf_corrected ? (double)ctfs[p] : g_const;
+			const double rep = (double)Fimg_real[p], imp = (double)Fimg_imag[p];
+			const double cp = (double)kf_c[p];
+			const double x2p = rep * rep + imp * imp;
+			x2_sh_p[s] += x2p;
+
+			bool live = std::fabs(gp) > 1e-8;
+			if (p == 0 && live && cp == 0.0)
+			{
+				has_origin = true;
+				live = false;
+			}
+			if (live)
+			{
+				if (cp <= 0.0) return false;
+				const double are = std::fabs(rep), aim = std::fabs(imp);
+				if (are > max_re) max_re = are;
+				if (aim > max_im) max_im = aim;
+				const double ere = std::fabs((double)kf_ir[p] * gp - rep);
+				const double eim = std::fabs((double)kf_ii[p] * gp - imp);
+				if (ere > max_err_re) max_err_re = ere;
+				if (eim > max_err_im) max_err_im = eim;
+				const double two_gp2 = 2.0 * gp * gp;
+				if (cnt_p[s] == 0)
+				{
+					half_p[s] = cp / two_gp2;
+					cnt_p[s] = 1;
+				}
+				else if (std::fabs(cp - half_p[s] * two_gp2) > 2e-5 * cp)
+				{
+					return false;
+				}
+			}
+			else
+			{
+				if (!(p == 0 && has_origin))
+				{
+					if (cp != 0.0) return false;
+					x2_dead_p[s] += x2p;
+				}
+			}
+		}
+
+		if (max_err_re > 1e-5 * max_re || max_err_im > 1e-5 * max_im)
+			return false;
+	}
 	for (long s = 0; s < S; s++)
 	{
 		if (cnt_p[s] == 0)
@@ -1402,13 +1607,27 @@ bool wavgFusedNative(
 				const double wv = wfo[j];
 				if (wv == 0.0) continue;
 				const float * __restrict__ r = ro + j * S;
-				#pragma omp simd
-				for (long s = 0; s < S; s++) parts_p[s] += wv * (double)r[s];
+#if defined(__x86_64__) || defined(_M_X64)
+				if (has_avx512) wavg_accum_f32_avx512(parts_p, r, wv, S);
+				else if (has_avx2) wavg_accum_f32_avx2(parts_p, r, wv, S);
+				else
+#endif
+				{
+					#pragma omp simd
+					for (long s = 0; s < S; s++) parts_p[s] += wv * (double)r[s];
+				}
 			}
 			const double wo = sc.w_o_sum[(size_t)o];
 			const float * __restrict__ rz = ro + Tf * S;
-			#pragma omp simd
-			for (long s = 0; s < S; s++) aa_p[s] += wo * (double)rz[s];
+#if defined(__x86_64__) || defined(_M_X64)
+			if (has_avx512) wavg_accum_f32_avx512(aa_p, rz, wo, S);
+			else if (has_avx2) wavg_accum_f32_avx2(aa_p, rz, wo, S);
+			else
+#endif
+			{
+				#pragma omp simd
+				for (long s = 0; s < S; s++) aa_p[s] += wo * (double)rz[s];
+			}
 		}
 	}
 	else
@@ -1424,13 +1643,27 @@ bool wavgFusedNative(
 				const double wv = wfo[j];
 				if (wv == 0.0) continue;
 				const double * __restrict__ r = ro + j * S;
-				#pragma omp simd
-				for (long s = 0; s < S; s++) parts_p[s] += wv * r[s];
+#if defined(__x86_64__) || defined(_M_X64)
+				if (has_avx512) wavg_accum_f64_avx512(parts_p, r, wv, S);
+				else if (has_avx2) wavg_accum_f64_avx2(parts_p, r, wv, S);
+				else
+#endif
+				{
+					#pragma omp simd
+					for (long s = 0; s < S; s++) parts_p[s] += wv * r[s];
+				}
 			}
 			const double wo = sc.w_o_sum[(size_t)o];
 			const double * __restrict__ rz = ro + Tf * S;
-			#pragma omp simd
-			for (long s = 0; s < S; s++) aa_p[s] += wo * rz[s];
+#if defined(__x86_64__) || defined(_M_X64)
+			if (has_avx512) wavg_accum_f64_avx512(aa_p, rz, wo, S);
+			else if (has_avx2) wavg_accum_f64_avx2(aa_p, rz, wo, S);
+			else
+#endif
+			{
+				#pragma omp simd
+				for (long s = 0; s < S; s++) aa_p[s] += wo * rz[s];
+			}
 		}
 	}
 	for (long s = 0; s < S; s++)
