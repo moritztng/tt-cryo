@@ -2461,22 +2461,50 @@ static void fft180_16_avx512(__m512 *ar, __m512 *ai, __m512 *br, __m512 *bi)
 			fft_bfly5(br[i0], bi[i0], x1r, x1i, x2r, x2i, x3r, x3i, x4r, x4i,
 			          ar[o], ai[o], ar[o + 4], ai[o + 4], ar[o + 8], ai[o + 8], ar[o + 12], ai[o + 12], ar[o + 16], ai[o + 16]);
 		}
-	for (int l = 0; l < 3; l++)
-		for (int k = 0; k < 20; k++)
-		{
-			int i0 = k + 20 * l;
-			__m512 x1r, x1i, x2r, x2i;
-			fft_cmul(ar[i0 + 60],  ai[i0 + 60],  g_fft360_tab.w180_3a_re[0][k], g_fft360_tab.w180_3a_im[0][k], x1r, x1i);
-			fft_cmul(ar[i0 + 120], ai[i0 + 120], g_fft360_tab.w180_3a_re[1][k], g_fft360_tab.w180_3a_im[1][k], x2r, x2i);
-			int o = k + 60 * l;
-			fft_bfly3(ar[i0], ai[i0], x1r, x1i, x2r, x2i, br[o], bi[o], br[o + 20], bi[o + 20], br[o + 40], bi[o + 40]);
-		}
-	for (int k = 0; k < 60; k++)
+	// Fused Stage 3 + Stage 4 (in-place 9-point block per k, eliminates br/bi L2 round-trip)
+	for (int k = 0; k < 20; k++)
 	{
-		__m512 x1r, x1i, x2r, x2i;
-		fft_cmul(br[k + 60],  bi[k + 60],  g_fft360_tab.w180_3b_re[0][k], g_fft360_tab.w180_3b_im[0][k], x1r, x1i);
-		fft_cmul(br[k + 120], bi[k + 120], g_fft360_tab.w180_3b_re[1][k], g_fft360_tab.w180_3b_im[1][k], x2r, x2i);
-		fft_bfly3(br[k], bi[k], x1r, x1i, x2r, x2i, ar[k], ai[k], ar[k + 60], ai[k + 60], ar[k + 120], ai[k + 120]);
+		const float w0r = g_fft360_tab.w180_3a_re[0][k], w0i = g_fft360_tab.w180_3a_im[0][k];
+		const float w1r = g_fft360_tab.w180_3a_re[1][k], w1i = g_fft360_tab.w180_3a_im[1][k];
+		__m512 b00r, b00i, b10r, b10i, b20r, b20i;
+		__m512 b01r, b01i, b11r, b11i, b21r, b21i;
+		__m512 b02r, b02i, b12r, b12i, b22r, b22i;
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(ar[k + 60],  ai[k + 60],  w0r, w0i, x1r, x1i);
+			fft_cmul(ar[k + 120], ai[k + 120], w1r, w1i, x2r, x2i);
+			fft_bfly3(ar[k], ai[k], x1r, x1i, x2r, x2i, b00r, b00i, b10r, b10i, b20r, b20i);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(ar[k + 80],  ai[k + 80],  w0r, w0i, x1r, x1i);
+			fft_cmul(ar[k + 140], ai[k + 140], w1r, w1i, x2r, x2i);
+			fft_bfly3(ar[k + 20], ai[k + 20], x1r, x1i, x2r, x2i, b01r, b01i, b11r, b11i, b21r, b21i);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(ar[k + 100], ai[k + 100], w0r, w0i, x1r, x1i);
+			fft_cmul(ar[k + 160], ai[k + 160], w1r, w1i, x2r, x2i);
+			fft_bfly3(ar[k + 40], ai[k + 40], x1r, x1i, x2r, x2i, b02r, b02i, b12r, b12i, b22r, b22i);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(b01r, b01i, g_fft360_tab.w180_3b_re[0][k], g_fft360_tab.w180_3b_im[0][k], x1r, x1i);
+			fft_cmul(b02r, b02i, g_fft360_tab.w180_3b_re[1][k], g_fft360_tab.w180_3b_im[1][k], x2r, x2i);
+			fft_bfly3(b00r, b00i, x1r, x1i, x2r, x2i, ar[k], ai[k], ar[k + 60], ai[k + 60], ar[k + 120], ai[k + 120]);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(b11r, b11i, g_fft360_tab.w180_3b_re[0][k + 20], g_fft360_tab.w180_3b_im[0][k + 20], x1r, x1i);
+			fft_cmul(b12r, b12i, g_fft360_tab.w180_3b_re[1][k + 20], g_fft360_tab.w180_3b_im[1][k + 20], x2r, x2i);
+			fft_bfly3(b10r, b10i, x1r, x1i, x2r, x2i, ar[k + 20], ai[k + 20], ar[k + 80], ai[k + 80], ar[k + 140], ai[k + 140]);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(b21r, b21i, g_fft360_tab.w180_3b_re[0][k + 40], g_fft360_tab.w180_3b_im[0][k + 40], x1r, x1i);
+			fft_cmul(b22r, b22i, g_fft360_tab.w180_3b_re[1][k + 40], g_fft360_tab.w180_3b_im[1][k + 40], x2r, x2i);
+			fft_bfly3(b20r, b20i, x1r, x1i, x2r, x2i, ar[k + 40], ai[k + 40], ar[k + 100], ai[k + 100], ar[k + 160], ai[k + 160]);
+		}
 	}
 }
 
@@ -2535,22 +2563,50 @@ static void fft360_16_avx512(__m512 *ar, __m512 *ai, __m512 *br, __m512 *bi)
 			fft_bfly5(br[i0], bi[i0], x1r, x1i, x2r, x2i, x3r, x3i, x4r, x4i,
 			          ar[o], ai[o], ar[o + 8], ai[o + 8], ar[o + 16], ai[o + 16], ar[o + 24], ai[o + 24], ar[o + 32], ai[o + 32]);
 		}
-	for (int l = 0; l < 3; l++)
-		for (int k = 0; k < 40; k++)
-		{
-			int i0 = k + 40 * l;
-			__m512 x1r, x1i, x2r, x2i;
-			fft_cmul(ar[i0 + 120], ai[i0 + 120], g_fft360_tab.w360_3a_re[0][k], g_fft360_tab.w360_3a_im[0][k], x1r, x1i);
-			fft_cmul(ar[i0 + 240], ai[i0 + 240], g_fft360_tab.w360_3a_re[1][k], g_fft360_tab.w360_3a_im[1][k], x2r, x2i);
-			int o = k + 120 * l;
-			fft_bfly3(ar[i0], ai[i0], x1r, x1i, x2r, x2i, br[o], bi[o], br[o + 40], bi[o + 40], br[o + 80], bi[o + 80]);
-		}
-	for (int k = 0; k < 120; k++)
+	// Fused Stage 3 + Stage 4 (in-place 9-point block per k, eliminates br/bi L2 round-trip)
+	for (int k = 0; k < 40; k++)
 	{
-		__m512 x1r, x1i, x2r, x2i;
-		fft_cmul(br[k + 120], bi[k + 120], g_fft360_tab.w360_3b_re[0][k], g_fft360_tab.w360_3b_im[0][k], x1r, x1i);
-		fft_cmul(br[k + 240], bi[k + 240], g_fft360_tab.w360_3b_re[1][k], g_fft360_tab.w360_3b_im[1][k], x2r, x2i);
-		fft_bfly3(br[k], bi[k], x1r, x1i, x2r, x2i, ar[k], ai[k], ar[k + 120], ai[k + 120], ar[k + 240], ai[k + 240]);
+		const float w0r = g_fft360_tab.w360_3a_re[0][k], w0i = g_fft360_tab.w360_3a_im[0][k];
+		const float w1r = g_fft360_tab.w360_3a_re[1][k], w1i = g_fft360_tab.w360_3a_im[1][k];
+		__m512 b00r, b00i, b10r, b10i, b20r, b20i;
+		__m512 b01r, b01i, b11r, b11i, b21r, b21i;
+		__m512 b02r, b02i, b12r, b12i, b22r, b22i;
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(ar[k + 120], ai[k + 120], w0r, w0i, x1r, x1i);
+			fft_cmul(ar[k + 240], ai[k + 240], w1r, w1i, x2r, x2i);
+			fft_bfly3(ar[k], ai[k], x1r, x1i, x2r, x2i, b00r, b00i, b10r, b10i, b20r, b20i);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(ar[k + 160], ai[k + 160], w0r, w0i, x1r, x1i);
+			fft_cmul(ar[k + 280], ai[k + 280], w1r, w1i, x2r, x2i);
+			fft_bfly3(ar[k + 40], ai[k + 40], x1r, x1i, x2r, x2i, b01r, b01i, b11r, b11i, b21r, b21i);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(ar[k + 200], ai[k + 200], w0r, w0i, x1r, x1i);
+			fft_cmul(ar[k + 320], ai[k + 320], w1r, w1i, x2r, x2i);
+			fft_bfly3(ar[k + 80], ai[k + 80], x1r, x1i, x2r, x2i, b02r, b02i, b12r, b12i, b22r, b22i);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(b01r, b01i, g_fft360_tab.w360_3b_re[0][k], g_fft360_tab.w360_3b_im[0][k], x1r, x1i);
+			fft_cmul(b02r, b02i, g_fft360_tab.w360_3b_re[1][k], g_fft360_tab.w360_3b_im[1][k], x2r, x2i);
+			fft_bfly3(b00r, b00i, x1r, x1i, x2r, x2i, ar[k], ai[k], ar[k + 120], ai[k + 120], ar[k + 240], ai[k + 240]);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(b11r, b11i, g_fft360_tab.w360_3b_re[0][k + 40], g_fft360_tab.w360_3b_im[0][k + 40], x1r, x1i);
+			fft_cmul(b12r, b12i, g_fft360_tab.w360_3b_re[1][k + 40], g_fft360_tab.w360_3b_im[1][k + 40], x2r, x2i);
+			fft_bfly3(b10r, b10i, x1r, x1i, x2r, x2i, ar[k + 40], ai[k + 40], ar[k + 160], ai[k + 160], ar[k + 280], ai[k + 280]);
+		}
+		{
+			__m512 x1r, x1i, x2r, x2i;
+			fft_cmul(b21r, b21i, g_fft360_tab.w360_3b_re[0][k + 80], g_fft360_tab.w360_3b_im[0][k + 80], x1r, x1i);
+			fft_cmul(b22r, b22i, g_fft360_tab.w360_3b_re[1][k + 80], g_fft360_tab.w360_3b_im[1][k + 80], x2r, x2i);
+			fft_bfly3(b20r, b20i, x1r, x1i, x2r, x2i, ar[k + 80], ai[k + 80], ar[k + 200], ai[k + 200], ar[k + 320], ai[k + 320]);
+		}
 	}
 }
 
@@ -2750,11 +2806,18 @@ static double forward_360_window_f64_centered_avx512(
 		fft180_16_avx512(ar, ai, br, bi);
 		_mm512_store_ps(tmp_re + 0, _mm512_add_ps(ar[0], ai[0]));
 		_mm512_store_ps(tmp_im + 0, _mm512_setzero_ps());
-		_mm512_store_ps(tmp_re + 180 * 16, _mm512_sub_ps(ar[0], ai[0]));
-		_mm512_store_ps(tmp_im + 180 * 16, _mm512_setzero_ps());
-		_mm512_store_ps(tmp_re + 90 * 16, ar[90]);
-		_mm512_store_ps(tmp_im + 90 * 16, _mm512_sub_ps(_mm512_setzero_ps(), ai[90]));
-		for (int k = 1; k < 90; k++)
+		if (cols > 180)
+		{
+			_mm512_store_ps(tmp_re + 180 * 16, _mm512_sub_ps(ar[0], ai[0]));
+			_mm512_store_ps(tmp_im + 180 * 16, _mm512_setzero_ps());
+		}
+		if (cols > 90)
+		{
+			_mm512_store_ps(tmp_re + 90 * 16, ar[90]);
+			_mm512_store_ps(tmp_im + 90 * 16, _mm512_sub_ps(_mm512_setzero_ps(), ai[90]));
+		}
+		const int kmax = (cols < 90) ? cols : 90;
+		for (int k = 1; k < kmax; k++)
 		{
 			__m512 z1r = ar[k], z1i = ai[k], z2r = ar[180 - k], z2i = ai[180 - k];
 			__m512 er = _mm512_mul_ps(half, _mm512_add_ps(z1r, z2r));
@@ -2765,8 +2828,11 @@ static double forward_360_window_f64_centered_avx512(
 			fft_cmul(or_, oi, g_fft360_tab.wr2c_re[k], g_fft360_tab.wr2c_im[k], tr, ti);
 			_mm512_store_ps(tmp_re + k * 16, _mm512_add_ps(er, tr));
 			_mm512_store_ps(tmp_im + k * 16, _mm512_add_ps(ei, ti));
-			_mm512_store_ps(tmp_re + (180 - k) * 16, _mm512_sub_ps(er, tr));
-			_mm512_store_ps(tmp_im + (180 - k) * 16, _mm512_sub_ps(ti, ei));
+			if (180 - k < cols)
+			{
+				_mm512_store_ps(tmp_re + (180 - k) * 16, _mm512_sub_ps(er, tr));
+				_mm512_store_ps(tmp_im + (180 - k) * 16, _mm512_sub_ps(ti, ei));
+			}
 		}
 		if (ny == 16)
 		{
