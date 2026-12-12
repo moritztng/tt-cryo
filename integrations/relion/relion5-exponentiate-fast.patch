@@ -1,0 +1,81 @@
+--- a/src/acc/cpu/cpu_kernels/helper.h
++++ b/src/acc/cpu/cpu_kernels/helper.h
+@@ -40,12 +40,78 @@
+ }
+ 
+ 
++#if defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++#include <immintrin.h>
++
++__attribute__((target("avx512f")))
++static inline void tt_exponentiate_f32_avx512(
++		float *g_array,
++		float add,
++		size_t size)
++{
++	const __m512 vadd = _mm512_set1_ps(add);
++	const __m512 vneg88 = _mm512_set1_ps(-88.f);
++	const __m512 vzero = _mm512_setzero_ps();
++	const __m512 v_inv_ln2 = _mm512_set1_ps(1.44269504088896341f);
++	const __m512 v_ln2_hi = _mm512_set1_ps(0.693145751953125f);
++	const __m512 v_ln2_lo = _mm512_set1_ps(1.428606765330187045e-6f);
++	const __m512 c5 = _mm512_set1_ps(1.38888889e-3f);
++	const __m512 c4 = _mm512_set1_ps(8.33333333e-3f);
++	const __m512 c3 = _mm512_set1_ps(4.16666667e-2f);
++	const __m512 c2 = _mm512_set1_ps(1.66666667e-1f);
++	const __m512 c1 = _mm512_set1_ps(5.00000000e-1f);
++	const __m512 vone = _mm512_set1_ps(1.0f);
++
++	size_t idx = 0;
++	for (; idx + 16 <= size; idx += 16)
++	{
++		__m512 va = _mm512_add_ps(_mm512_loadu_ps(g_array + idx), vadd);
++		__mmask16 m = _mm512_cmp_ps_mask(va, vneg88, _CMP_GE_OQ);
++		if (!m)
++		{
++			_mm512_storeu_ps(g_array + idx, vzero);
++			continue;
++		}
++		__m512 x = _mm512_maskz_mov_ps(m, va);
++		__m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, v_inv_ln2),
++		                                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
++		__m512 r = _mm512_fnmadd_ps(n, v_ln2_hi, x);
++		r = _mm512_fnmadd_ps(n, v_ln2_lo, r);
++		__m512 p = _mm512_fmadd_ps(c5, r, c4);
++		p = _mm512_fmadd_ps(p, r, c3);
++		p = _mm512_fmadd_ps(p, r, c2);
++		p = _mm512_fmadd_ps(p, r, c1);
++		p = _mm512_fmadd_ps(p, r, vone);
++		p = _mm512_fmadd_ps(p, r, vone);
++		__m512 res = _mm512_maskz_scalef_ps(m, p, n);
++		_mm512_storeu_ps(g_array + idx, res);
++	}
++	for (; idx < size; idx++)
++	{
++		float a = g_array[idx] + add;
++		g_array[idx] = (a < -88.f) ? 0.f : expf(a);
++	}
++}
++#endif
++
+ template<typename T>
+ void exponentiate(
+ 		T *g_array,
+ 		T add,
+ 		size_t size)
+ {
++#if defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++	if (sizeof(T) == sizeof(float))
++	{
++		static const bool has_avx512f = __builtin_cpu_supports("avx512f");
++		if (has_avx512f)
++		{
++			tt_exponentiate_f32_avx512(reinterpret_cast<float *>(g_array),
++			                           static_cast<float>(add), size);
++			return;
++		}
++	}
++#endif
+ 	for (size_t idx = 0; idx < size; idx++)
+ 	{
+ 		T a = g_array[idx] + add;

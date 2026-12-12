@@ -1,0 +1,208 @@
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+index 0000000..1111111 100644
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -458,7 +458,7 @@
+                 if (radius < 0)
+                     radius = ((RFLOAT)n)/2.;
+                 const TTPrep::Tables &tables = TTPrep::tables(n, radius, (XFLOAT) baseMLO->width_mask_edge);
+-                const bool do_store = TTPrep::cache_enabled() && img_id == 0 && sizeof(RFLOAT) == sizeof(double);
++                const bool do_store = TTPrep::cache_enabled() && img_id == 0 && sizeof(RFLOAT) == sizeof(double) && TTPrep::cache_can_store(part_id, n);
+                 const XFLOAT shift_nc = do_store ? (XFLOAT)1.0 : normcorr_val;
+                 const XFLOAT scale = (XFLOAT)1/((XFLOAT)(n * n));
+                 TTPrep::Work &work = TTPrep::work(n);
+@@ -2346,27 +2346,66 @@
+ 		XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : 1;
+ 
+ 		int exp_current_image_size = (baseMLO->strict_highres_exp > 0.) ? baseMLO->image_coarse_size[optics_group] : baseMLO->image_current_size[optics_group];
+-		MultidimArray<Complex > Fimg, Fimg_nomask;
+-		windowFourierTransform(op.Fimg[img_id], Fimg, exp_current_image_size);
+-
+-		for (unsigned long i = 0; i < image_size; i ++)
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++		const MultidimArray<Complex > &src_m2 = op.Fimg[img_id];
++		const long int cur_x2 = (long int)exp_current_image_size / 2 + 1;
++		const bool direct_2d_t2 = !accMLO->dataIs3D && ZSIZE(src_m2) == 1
++			&& (long int)exp_current_image_size <= YSIZE(src_m2) && cur_x2 <= XSIZE(src_m2)
++			&& sizeof(RFLOAT) == sizeof(double) && sizeof(Complex) == 2 * sizeof(double)
++			&& (unsigned long)((long int)exp_current_image_size * cur_x2) == image_size;
++		if (direct_2d_t2)
+ 		{
+-			XFLOAT pixel_correction = 1.0/scale_correction;
+-			if (baseMLO->do_ctf_correction && fabs(op.local_Fctf[img_id].data[i]) > 1e-8)
++			const XFLOAT inv_scale = (XFLOAT)1.0 / scale_correction;
++			const bool do_ctf_div = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++			const double *ctf_ptr = do_ctf_div ? (const double *)op.local_Fctf[img_id].data : nullptr;
++			const long int old_y = YSIZE(src_m2), old_x = XSIZE(src_m2);
++			const double *dm = (const double *)src_m2.data;
++			XFLOAT *dst_re = &Fimg_[img_re_offset];
++			XFLOAT *dst_im = &Fimg_[img_im_offset];
++			if (old_y == (long int)exp_current_image_size && old_x == cur_x2)
+ 			{
+-				// if ctf[i]==0, pix_corr[i] becomes NaN.
+-				// However, corr_img[i]==0, so pix-diff in kernel==0.
+-				// This is ok since originally, pix-diff==Img.real^2 + Img.imag^2,
+-				// which is ori-indep, and we subtract min_diff form ALL orients.
+-
+-				if (baseMLO->refs_are_ctf_corrected)
++				TTPrep::trans2_pack(dm, ctf_ptr, dst_re, dst_im, (size_t)image_size, inv_scale, do_ctf_div);
++			}
++			else
++			{
++				const long int top_rows = (long int)exp_current_image_size / 2;
++				for (long int y = 0; y < top_rows; y++)
+ 				{
+-					pixel_correction /= op.local_Fctf[img_id].data[i];
++					const long int base = y * cur_x2;
++					TTPrep::trans2_pack(dm + 2L * y * old_x, do_ctf_div ? ctf_ptr + base : nullptr,
++						dst_re + base, dst_im + base, (size_t)cur_x2, inv_scale, do_ctf_div);
++				}
++				for (long int y = top_rows; y < (long int)exp_current_image_size; y++)
++				{
++					const long int sy = y - (long int)exp_current_image_size + old_y;
++					const long int base = y * cur_x2;
++					TTPrep::trans2_pack(dm + 2L * sy * old_x, do_ctf_div ? ctf_ptr + base : nullptr,
++						dst_re + base, dst_im + base, (size_t)cur_x2, inv_scale, do_ctf_div);
+ 				}
+ 			}
+-
+-			Fimg_[img_re_offset+i] = Fimg.data[i].real * pixel_correction;
+-			Fimg_[img_im_offset+i] = Fimg.data[i].imag * pixel_correction;
++		}
++		else
++#endif
++		{
++			MultidimArray<Complex > Fimg;
++			windowFourierTransform(op.Fimg[img_id], Fimg, exp_current_image_size);
++
++			const XFLOAT inv_scale = (XFLOAT)1.0 / scale_correction;
++			const bool do_ctf_div = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++			for (unsigned long i = 0; i < image_size; i ++)
++			{
++				XFLOAT pixel_correction = inv_scale;
++				if (do_ctf_div && fabs(op.local_Fctf[img_id].data[i]) > 1e-8)
++				{
++					// if ctf[i]==0, pix_corr[i] becomes NaN.
++					// However, corr_img[i]==0, so pix-diff in kernel==0.
++					// This is ok since originally, pix-diff==Img.real^2 + Img.imag^2,
++					// which is ori-indep, and we subtract min_diff form ALL orients.
++					pixel_correction /= op.local_Fctf[img_id].data[i];
++				}
++				Fimg_[img_re_offset+i] = Fimg.data[i].real * pixel_correction;
++				Fimg_[img_im_offset+i] = Fimg.data[i].imag * pixel_correction;
++			}
+ 		}
+ 
+ 		CTOC(accMLO->timer,"translation_2");
+@@ -3871,6 +3910,31 @@
+ 				XFLOAT *dst_im = &Fimgs[im_offset];
+ 				XFLOAT *dst_nre = &Fimgs[re_nomask_offset];
+ 				XFLOAT *dst_nim = &Fimgs[im_nomask_offset];
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++				if (sizeof(RFLOAT) == sizeof(double) && sizeof(Complex) == 2 * sizeof(double))
++				{
++					if (old_y == cur_dim && old_x == cur_x)
++					{
++						TTPrep::trans3_deinterleave((const double *)dm, (const double *)dn, dst_re, dst_im, dst_nre, dst_nim, (size_t)image_size);
++					}
++					else
++					{
++						const long int top_rows = cur_dim / 2;
++						for (long int y = 0; y < top_rows; y++)
++						{
++							const long int base = y * cur_x;
++							TTPrep::trans3_deinterleave((const double *)(dm + y * old_x), (const double *)(dn + y * old_x), dst_re + base, dst_im + base, dst_nre + base, dst_nim + base, (size_t)cur_x);
++						}
++						for (long int y = top_rows; y < cur_dim; y++)
++						{
++							const long int sy = y - cur_dim + old_y;
++							const long int base = y * cur_x;
++							TTPrep::trans3_deinterleave((const double *)(dm + sy * old_x), (const double *)(dn + sy * old_x), dst_re + base, dst_im + base, dst_nre + base, dst_nim + base, (size_t)cur_x);
++						}
++					}
++				}
++				else
++#endif
+ 				if (old_y == cur_dim && old_x == cur_x)
+ 				{
+ 					for (unsigned long i = 0; i < image_size; i++)
+diff --git a/src/acc/cpu/cpu_kernels/BP.h b/src/acc/cpu/cpu_kernels/BP.h
+index 0000000..1111111 100644
+--- a/src/acc/cpu/cpu_kernels/BP.h
++++ b/src/acc/cpu/cpu_kernels/BP.h
+@@ -754,37 +754,59 @@
+ 		// times the gain. An orientation is its matrix and the (image, weight / weight_norm) of its significant
+ 		// translations: its weighted image, sum_t w_t A_t and (sum_t w_t) W, is formed on the chip.
+ 		const size_t rw = (size_t)img_x * 2, iw = (size_t)(2 * img_y_half + 1) * rw;
+-		std::vector<int> slot(trans_num, 0), wimg, cnt, timg;
++		thread_local std::vector<int> slot, live_t, wimg, cnt, timg;
++		thread_local std::vector<XFLOAT> rows, eul, tw;
++		slot.assign(trans_num, 0);
++		live_t.clear();
+ 		int nt = 0;
+-		for (unsigned long t = 0; t < trans_num; t++) if (live_trans[t]) slot[t] = ++nt;
+-		std::vector<XFLOAT> rows((size_t)(1 + nt) * iw, (XFLOAT) 0.0), eul, tw;
++		for (unsigned long t = 0; t < trans_num; t++)
++		{
++			if (live_trans[t]) { slot[t] = ++nt; live_t.push_back((int)t); }
++		}
++		const size_t need_rows = (size_t)(1 + nt) * iw;
++		if (rows.size() < need_rows) rows.resize(need_rows);
++		// Row y = -img_y_half (at = 0) is not visited for even img_y; zero row 0 of every image plane.
++		for (int p_idx = 0; p_idx <= nt; p_idx++)
++			memset(&rows[(size_t)p_idx * iw], 0, rw * sizeof(XFLOAT));
++		XFLOAT re_g[img_x], im_g[img_x];
+ 		for (int iy = 0; iy < img_y; iy++) {
+ 			const int y = iy > img_y_half ? iy - img_y : iy;
+-			const int xmax = sqrt((XFLOAT)(img_y_half_2 - y * y));
++			const int xmax = xmax_y[iy];
+ 			const size_t pixel = (size_t)iy * img_x, at = (size_t)(y + img_y_half) * rw;
+-			XFLOAT gain[img_x];
++			XFLOAT *wrow = &rows[at];
+ 			for (int x = 0; x < xmax; x++) {
+-				gain[x] = CTF_PREMULTIPLIED ? g_Minvsigma2s[pixel + x] : g_ctfs[pixel + x] * g_Minvsigma2s[pixel + x];
+-				const XFLOAT w = gain[x] * g_ctfs[pixel + x];
+-				rows[at + 2 * x] = w > (XFLOAT) 0.0 ? w : (XFLOAT) 0.0;
++				const XFLOAT g = CTF_PREMULTIPLIED ? g_Minvsigma2s[pixel + x] : g_ctfs[pixel + x] * g_Minvsigma2s[pixel + x];
++				const XFLOAT w = g * g_ctfs[pixel + x];
++				wrow[2 * x] = w > (XFLOAT) 0.0 ? w : (XFLOAT) 0.0;
++				wrow[2 * x + 1] = (XFLOAT) 0.0;
++				re_g[x] = g_img_real[pixel + x] * g;
++				im_g[x] = g_img_imag[pixel + x] * g;
+ 			}
+-			for (unsigned long t = 0; t < trans_num; t++) {
+-				if (!live_trans[t]) continue;
++			if ((size_t)(2 * xmax) < rw)
++				memset(wrow + 2 * xmax, 0, (rw - (size_t)(2 * xmax)) * sizeof(XFLOAT));
++			for (int ti = 0; ti < nt; ti++) {
++				const unsigned long t = (unsigned long)live_t[ti];
+ 				const XFLOAT cy = cos_y[t][y < 0 ? -y : y], sy = y < 0 ? -sin_y[t][-y] : sin_y[t][y];
+-				XFLOAT *a = &rows[(size_t)slot[t] * iw + at];
++				const XFLOAT *sx = &sin_x[t][0], *cx = &cos_x[t][0];
++				XFLOAT *a = &rows[(size_t)(ti + 1) * iw + at];
++				#pragma omp simd
+ 				for (int x = 0; x < xmax; x++) {
+-					const XFLOAT ss = sin_x[t][x] * cy + cos_x[t][x] * sy, cc = cos_x[t][x] * cy - sin_x[t][x] * sy;
+-					const XFLOAT re = g_img_real[pixel + x], im = g_img_imag[pixel + x];
+-					a[2 * x] = (cc * re - ss * im) * gain[x];
+-					a[2 * x + 1] = (cc * im + ss * re) * gain[x];
++					const XFLOAT ss = sx[x] * cy + cx[x] * sy;
++					const XFLOAT cc = cx[x] * cy - sx[x] * sy;
++					a[2 * x] = cc * re_g[x] - ss * im_g[x];
++					a[2 * x + 1] = cc * im_g[x] + ss * re_g[x];
+ 				}
++				if ((size_t)(2 * xmax) < rw)
++					memset(a + 2 * xmax, 0, (rw - (size_t)(2 * xmax)) * sizeof(XFLOAT));
+ 			}
+ 		}
++		wimg.clear(); cnt.clear(); timg.clear(); eul.clear(); tw.clear();
+ 		AccSplatChip::Batch p;
+ 		for (unsigned long img = 0; img < imageCount; img++) {
+ 			if (!live_image[img]) continue;
+ 			int c = 0;
+-			for (unsigned long t = 0; t < trans_num; t++) {
++			for (int ti = 0; ti < nt; ti++) {
++				const unsigned long t = (unsigned long)live_t[ti];
+ 				const XFLOAT w = g_weights[img * trans_num + t];
+ 				if (w < significant_weight) continue;
+ 				timg.push_back(slot[t]); tw.push_back(w * weight_norm_inverse); c++;

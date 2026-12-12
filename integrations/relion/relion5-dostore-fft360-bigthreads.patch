@@ -1,0 +1,2170 @@
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+index c29c2401..40e5c4ea 100644
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -1,13 +1,36 @@
+ static omp_lock_t global_mutex;
+ 
++#ifdef _TT_ENABLED
++#include <algorithm>
++#include <cstring>
++#include <limits>
++#include <vector>
++#include "src/acc/tt/tt_bridge.h"
++#endif
++
+ #ifdef _SYCL_ENABLED
+ #include "src/acc/sycl/sycl_virtual_dev.h"
+ using deviceStream_t = virtualSYCL*;
+ #endif
+ 
++#ifdef _TT_ENABLED
++#include "src/acc/tt/tt_prep.h"
++// A CTF whose phase coefficients can be read, for TTPrep::ctf. plain(): nothing but those coefficients
++// enters CTF::getCTF (no magnification matrix, no even Zernike offset, no dose weighting).
++struct TTPrepCtf : public CTF
++{
++	bool plain() const { return dose < 0. && (obsModel == 0 || (!obsModel->hasEvenZernike && !obsModel->hasMagMatrices)); }
++	TTPrep::Ctf coefficients() const { TTPrep::Ctf c = {K1, K2, K3, K4, K5, Axx, Axy, Ayy, scale}; return c; }
++};
++#endif
++
+ // ----------------------------------------------------------------------------
+ // -------------------- getFourierTransformsAndCtfs ---------------------------
+ // ----------------------------------------------------------------------------
++// relion5-read-threads (ml_optimiser.cpp): the job's image names, read by the thread that takes the particle
++extern std::vector<FileName> tt_job_fn_img;
++extern bool tt_read_threads;
++
+ template <class MlClass>
+ void getFourierTransformsAndCtfs(long int part_id,
+ 		OptimisationParamters &op,
+@@ -249,15 +272,58 @@ void getFourierTransformsAndCtfs(long int part_id,
+     }
+     sp.current_img = fn_img;
+ 
++#ifdef _TT_ENABLED
++    // TT: tt_case is the case src/acc/tt/tt_prep.h covers. When its image was preread into RAM (tt_img), the
++    // fast path reads the stored single-precision image itself: the double-precision copy RELION makes here,
++    // one allocation of the whole box per particle, would only be converted straight back.
++    bool tt_case = false;
++    const MultidimArray<float> *tt_img = NULL;
++#ifndef ACC_DOUBLE_PRECISION
++    tt_case = TTPrep::enabled() && !accMLO->dataIs3D && !op.is_tomo && baseMLO->do_zero_mask
++        && !baseMLO->do_helical_refine && !(baseMLO->mymodel.ref_dim == 2 && baseMLO->helical_tube_outer_diameter > 0.)
++        && !(baseMLO->has_converged && baseMLO->do_use_reconstruct_images);
++    if (tt_case && baseMLO->do_parallel_disc_io && baseMLO->do_preread_images)
++    {
++        const MultidimArray<float> &stored = baseMLO->mydata.particles[part_id].img;
++        if (NSIZE(stored) == 1 && ZSIZE(stored) == 1 && XSIZE(stored) == YSIZE(stored) && XSIZE(stored) % 2 == 0
++            && XSIZE(stored) == baseMLO->image_full_size[optics_group])
++            tt_img = &stored;
++    }
++#endif
++#endif
++    bool tt_cache_hit = false;
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++    if (tt_case && TTPrep::cache_enabled() && sizeof(RFLOAT) == sizeof(double)
++        && baseMLO->image_full_size[optics_group] % 2 == 0)
++    {
++        double dummy_xi2 = 0.0;
++        tt_cache_hit = TTPrep::cache_lookup_img_f64(
++            part_id, (int)XX(my_old_offset), (int)YY(my_old_offset),
++            baseMLO->image_current_size[optics_group], baseMLO->image_full_size[optics_group],
++            1.0f, nullptr, nullptr, nullptr, dummy_xi2);
++    }
++#endif
++    const float *tt_raw_img = NULL;
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++    if (tt_case && !tt_img && !tt_cache_hit && TTPrep::raw_shm_enabled()
++        && baseMLO->image_full_size[optics_group] % 2 == 0)
++    {
++        tt_raw_img = TTPrep::raw_shm_get(part_id, baseMLO->image_full_size[optics_group]);
++    }
++#endif
+     CTIC(accMLO->timer,"readData");
+     // Get the image and recimg data
+-    if (baseMLO->do_parallel_disc_io)
++    if (!tt_cache_hit && !tt_raw_img && baseMLO->do_parallel_disc_io)
+     {
+ 
+         // If all followers had preread images into RAM: get those now
+         if (baseMLO->do_preread_images)
+         {
+ 
++#ifdef _TT_ENABLED
++            if (!tt_img)
++            {
++#endif
+             img().reshape(baseMLO->mydata.particles[part_id].img);
+             CTIC(accMLO->timer,"ParaReadPrereadImages");
+             FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(baseMLO->mydata.particles[part_id].img)
+@@ -265,6 +331,9 @@ void getFourierTransformsAndCtfs(long int part_id,
+                 DIRECT_MULTIDIM_ELEM(img(), n) = (RFLOAT)DIRECT_MULTIDIM_ELEM(baseMLO->mydata.particles[part_id].img, n);
+             }
+             CTOC(accMLO->timer,"ParaReadPrereadImages");
++#ifdef _TT_ENABLED
++            }
++#endif
+         }
+         else
+         {
+@@ -275,6 +344,11 @@ void getFourierTransformsAndCtfs(long int part_id,
+                 img().setXmippOrigin();
+                 CTOC(accMLO->timer,"ParaRead3DImages");
+             }
++            else if (tt_read_threads)
++            {
++                img.read(tt_job_fn_img[op.metadata_offset]);
++                img().setXmippOrigin();
++            }
+             else
+             {
+                 CTIC(accMLO->timer,"ParaRead2DImages");
+@@ -293,7 +367,7 @@ void getFourierTransformsAndCtfs(long int part_id,
+             rec_img().setXmippOrigin();
+         }
+     }
+-    else
++    else if (!tt_cache_hit && !tt_raw_img)
+     {
+         // Unpack the image from the imagedata
+         if (accMLO->dataIs3D || op.is_tomo) REPORT_ERROR("BUG: STA should always use parallel disc IO");
+@@ -323,6 +397,14 @@ void getFourierTransformsAndCtfs(long int part_id,
+ 
+     }
+     CTOC(accMLO->timer,"readData");
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++    if (tt_case && !tt_img && !tt_cache_hit && !tt_raw_img && TTPrep::raw_shm_enabled()
++        && ZSIZE(img()) == 1 && XSIZE(img()) == YSIZE(img())
++        && XSIZE(img()) == baseMLO->image_full_size[optics_group])
++    {
++        TTPrep::raw_shm_put(part_id, XSIZE(img()), img().data);
++    }
++#endif
+ 
+     MultidimArray<RFLOAT> wholestack;
+     if (op.is_tomo) wholestack=img();
+@@ -330,9 +412,10 @@ void getFourierTransformsAndCtfs(long int part_id,
+     for (int img_id = 0; img_id < sp.nr_images; img_id++)
+ 	{
+ 		CTIC(accMLO->timer,"init");
+-		MultidimArray<Complex > Fimg;
++		MultidimArray<Complex > &Fimg = op.Fimg.at(img_id);
+ 		MultidimArray<Complex > Faux;
+-		MultidimArray<RFLOAT> Fctf, FstMulti;
++		MultidimArray<RFLOAT> &Fctf = op.Fctf.at(img_id);
++		MultidimArray<RFLOAT> FstMulti;
+ 
+         // For 2D stacks in subtomogram averaging:
+         if (op.is_tomo)
+@@ -347,10 +430,250 @@ void getFourierTransformsAndCtfs(long int part_id,
+ 		size_t current_size_x = baseMLO->image_current_size[optics_group] / 2 + 1;
+ 		size_t current_size_y = baseMLO->image_current_size[optics_group];
+ 		size_t current_size_z = (accMLO->dataIs3D) ? baseMLO->image_current_size[optics_group] : 1;
++#ifdef _TT_ENABLED
++		if (!tt_img && !tt_cache_hit && !tt_raw_img)   // the fast path has its own plans
++#endif
+ 		accMLO->transformer1.setSize(img().xdim,img().ydim,img().zdim);
++#if !defined _TT_ENABLED || defined ACC_DOUBLE_PRECISION
+ 		Fimg.initZeros(current_size_z, current_size_y, current_size_x);
++#endif
+ 
+ 		// ------------------------------------------------------------------------------------------
++        // For multibodies: have the mask radius equal to maximum radius within body mask plus the translational offset search range
++        RFLOAT my_mask_radius = (baseMLO->mymodel.nr_bodies > 1 ) ?
++            (baseMLO->mymodel.max_radius_mask_bodies[ibody] + baseMLO->sampling.offset_range) / my_pixel_size :
++            baseMLO->particle_diameter / (2. * my_pixel_size);
++
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++        // TT: the common case (2D, even square box, zero mask) with the per-particle setup taken out, see
++        // src/acc/tt/tt_prep.h. Same shift, mask, FFTs, window and power sums; everything else runs RELION's code below.
++        const bool tt_prep = tt_cache_hit || tt_raw_img || tt_img || (tt_case && ZSIZE(img()) == 1 && XSIZE(img()) == YSIZE(img())
++            && XSIZE(img()) % 2 == 0 && XSIZE(img()) == baseMLO->image_full_size[optics_group]);
++        if (tt_prep)
++        {
++            CTIC(accMLO->timer,"ttPrep");
++            const int n = (tt_cache_hit || tt_raw_img) ? baseMLO->image_full_size[optics_group] : (tt_img ? XSIZE(*tt_img) : XSIZE(img()));
++            const int cur = baseMLO->image_current_size[optics_group];
++            const XFLOAT normcorr_val = baseMLO->do_norm_correction ? (XFLOAT)(baseMLO->mymodel.avg_norm_correction / normcorr) : 1;
++            const int dx = (int) XX(my_old_offset), dy = (int) YY(my_old_offset);
++            Fimg.resize(current_size_z, current_size_y, current_size_x);
++            MultidimArray<Complex> &Fnomask = op.Fimg_nomask.at(img_id);
++            Fnomask.resize(current_size_z, current_size_y, current_size_x);
++            bool used_cache = false;
++            if (tt_cache_hit)
++            {
++                if (cur < n) op.power_img.at(img_id).resize(n/2 + 1);
++                double hxi2 = 0.0;
++                used_cache = TTPrep::cache_lookup_img_f64(
++                    part_id, dx, dy, cur, n, normcorr_val,
++                    (double*)Fnomask.data, (double*)Fimg.data,
++                    (cur < n) ? op.power_img.at(img_id).data : nullptr, hxi2);
++                if (used_cache) op.highres_Xi2_img.at(img_id) = hxi2;
++            }
++            if (!used_cache)
++            {
++                XFLOAT radius = (XFLOAT) my_mask_radius;
++                if (radius < 0)
++                    radius = ((RFLOAT)n)/2.;
++                const TTPrep::Tables &tables = TTPrep::tables(n, radius, (XFLOAT) baseMLO->width_mask_edge);
++                const bool do_store = TTPrep::cache_enabled() && img_id == 0 && sizeof(RFLOAT) == sizeof(double) && TTPrep::cache_can_store(part_id, n);
++                const XFLOAT shift_nc = do_store ? (XFLOAT)1.0 : normcorr_val;
++                const XFLOAT scale = (XFLOAT)1/((XFLOAT)(n * n));
++                TTPrep::Work &work = TTPrep::work(n);
++                float *shifted = work.shifted;
++                const float *fouriers = work.freq;
++                if (do_store)
++                {
++#if defined(__x86_64__)
++                    if (n == 360 && sizeof(RFLOAT) == sizeof(double) && TTPrep::has_fft360_avx512())
++                    {
++                        static thread_local MultidimArray<Complex> Fnomask_full, Fimg_full;
++                        static thread_local std::vector<double> power_full;
++                        const int ix = n / 2 + 1, ox = cur / 2 + 1;
++                        Fnomask_full.resize(1, n, ix);
++                        Fimg_full.resize(1, n, ix);
++                        float bg = 0.0f;
++                        if (tt_raw_img)
++                            TTPrep::shift_bg_nocenter(tt_raw_img, n, 1.0f, dx, dy, tables, shifted, bg);
++                        else if (tt_img)
++                            TTPrep::shift_bg_nocenter(tt_img->data, n, 1.0f, dx, dy, tables, shifted, bg);
++                        else
++                            TTPrep::shift_bg_nocenter(img().data, n, 1.0f, dx, dy, tables, shifted, bg);
++
++                        TTPrep::forward_360_window_f64_centered(tables, shifted, n, scale, (double*)Fnomask_full.data, false, 0, nullptr);
++                        baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fnomask_full);
++                        baseMLO->mydata.obsModel.divideByMtf(optics_group, Fnomask_full);
++
++                        TTPrep::mask_inplace_nocenter(tables, bg, shifted);
++                        power_full.resize(ix);
++                        double hxi2 = TTPrep::forward_360_window_f64_centered(
++                            tables, shifted, n, scale, (double*)Fimg_full.data, true, ox, power_full.data());
++
++                        TTPrep::cache_store_img_f64_both(
++                            part_id, dx, dy, n,
++                            (const double*)Fnomask_full.data, (const double*)Fimg_full.data, power_full.data());
++
++                        const double nc = (double)normcorr_val;
++                        const double *src_fn = (const double*)Fnomask_full.data;
++                        const double *src_fi = (const double*)Fimg_full.data;
++                        double *dst_fn = (double*)Fnomask.data;
++                        double *dst_fi = (double*)Fimg.data;
++                        const size_t cnt = 2UL * (size_t)ox;
++                        for (int i = 0; i < cur; i++)
++                        {
++                            const size_t srow = 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
++                            const size_t drow = 2UL * (size_t)i * (size_t)ox;
++                            #pragma omp simd
++                            for (size_t j = 0; j < cnt; j++)
++                            {
++                                dst_fn[drow + j] = src_fn[srow + j] * nc;
++                                dst_fi[drow + j] = src_fi[srow + j] * nc;
++                            }
++                        }
++                        op.highres_Xi2_img.at(img_id) = 0.;
++                        if (cur < n)
++                        {
++                            op.power_img.at(img_id).resize(ix);
++                            const double nc2 = nc * nc;
++                            double *pw = op.power_img.at(img_id).data;
++                            for (int i = 0; i < ix; i++) pw[i] = power_full[i] * nc2;
++                            op.highres_Xi2_img.at(img_id) = hxi2 * nc2;
++                        }
++                    }
++                    else
++#endif
++                    {
++                    if (tt_raw_img)
++                        TTPrep::shift(tt_raw_img, n, shift_nc, dx, dy, shifted);
++                    else if (tt_img)
++                        TTPrep::shift(tt_img->data, n, shift_nc, dx, dy, shifted);
++                    else
++                        TTPrep::shift(img().data, n, shift_nc, dx, dy, shifted);
++                    static thread_local MultidimArray<Complex> Fnomask_full;
++                    static thread_local std::vector<double> power_full;
++                    const int ix = n / 2 + 1, ox = cur / 2 + 1;
++                    Fnomask_full.resize(1, n, ix);
++                    TTPrep::center(shifted, n, work.real);
++                    TTPrep::forward(tables, work.real, work.freq, ix);
++                    TTPrep::window(fouriers, n, n, scale, Fnomask_full.data);
++                    baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fnomask_full);
++                    baseMLO->mydata.obsModel.divideByMtf(optics_group, Fnomask_full);
++
++                    TTPrep::mask_center(tables, shifted, work.real);
++                    TTPrep::forward(tables, work.real, work.freq, ix);
++                    power_full.resize(ix);
++                    double hxi2 = TTPrep::power(tables, fouriers, scale, ox, power_full.data());
++
++                    TTPrep::cache_store_img_f64_full(
++                        part_id, dx, dy, n,
++                        (const double*)Fnomask_full.data, fouriers, scale, power_full.data());
++
++                    const double nc = (double)normcorr_val;
++                    const double *src_fn = (const double*)Fnomask_full.data;
++                    double *dst_fn = (double*)Fnomask.data;
++                    for (int i = 0; i < cur; i++)
++                    {
++                        const size_t srow = 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
++                        const size_t drow = 2UL * (size_t)i * (size_t)ox;
++                        for (size_t j = 0; j < 2UL * (size_t)ox; j++) dst_fn[drow + j] = src_fn[srow + j] * nc;
++                    }
++                    TTPrep::window(fouriers, n, cur, scale * normcorr_val, Fimg.data);
++                    op.highres_Xi2_img.at(img_id) = 0.;
++                    if (cur < n)
++                    {
++                        op.power_img.at(img_id).resize(ix);
++                        const double nc2 = nc * nc;
++                        double *pw = op.power_img.at(img_id).data;
++                        for (int i = 0; i < ix; i++) pw[i] = power_full[i] * nc2;
++                        op.highres_Xi2_img.at(img_id) = hxi2 * nc2;
++                    }
++                    }
++                }
++                else
++                {
++#if defined(__x86_64__)
++                    if (n == 360 && sizeof(RFLOAT) == sizeof(double) && TTPrep::has_fft360_avx512())
++                    {
++                        float bg = 0.0f;
++                        if (tt_raw_img)
++                            TTPrep::shift_bg_nocenter(tt_raw_img, n, normcorr_val, dx, dy, tables, shifted, bg);
++                        else if (tt_img)
++                            TTPrep::shift_bg_nocenter(tt_img->data, n, normcorr_val, dx, dy, tables, shifted, bg);
++                        else
++                            TTPrep::shift_bg_nocenter(img().data, n, normcorr_val, dx, dy, tables, shifted, bg);
++
++                        TTPrep::forward_360_window_f64_centered(tables, shifted, cur, scale, (double*)Fnomask.data, false, 0, nullptr);
++                        baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fnomask);
++                        baseMLO->mydata.obsModel.divideByMtf(optics_group, Fnomask);
++
++                        TTPrep::mask_inplace_nocenter(tables, bg, shifted);
++                        op.highres_Xi2_img.at(img_id) = 0.;
++                        bool power_hit = false;
++                        if (cur < n)
++                        {
++                            op.power_img.at(img_id).resize(n/2 + 1);
++                            power_hit = TTPrep::power_cache_lookup(part_id, dx, dy, tables, normcorr_val, cur/2 + 1,
++                                                                   op.power_img.at(img_id).data, op.highres_Xi2_img.at(img_id));
++                        }
++                        const bool need_power = (cur < n && !power_hit);
++                        double hxi2 = TTPrep::forward_360_window_f64_centered(
++                            tables, shifted, cur, scale, (double*)Fimg.data,
++                            need_power, cur/2 + 1, need_power ? op.power_img.at(img_id).data : nullptr);
++                        if (need_power)
++                        {
++                            op.highres_Xi2_img.at(img_id) = hxi2;
++                            TTPrep::power_cache_store(part_id, dx, dy, tables, normcorr_val, op.power_img.at(img_id).data);
++                        }
++                    }
++                    else
++#endif
++                    {
++                    float bg = 0.0f;
++                    if (tt_raw_img)
++                        TTPrep::shift_center_bg(tt_raw_img, n, normcorr_val, dx, dy, tables, shifted, work.real, bg);
++                    else if (tt_img)
++                        TTPrep::shift_center_bg(tt_img->data, n, normcorr_val, dx, dy, tables, shifted, work.real, bg);
++                    else
++                        TTPrep::shift_center_bg(img().data, n, normcorr_val, dx, dy, tables, shifted, work.real, bg);
++
++                    // The unmasked transform, for the reconstruction
++                    TTPrep::forward(tables, work.real, work.freq, cur/2 + 1);
++                    if (sizeof(RFLOAT) == sizeof(double))
++                        TTPrep::window_f64(fouriers, n, cur, scale, (double*)Fnomask.data);
++                    else
++                        TTPrep::window(fouriers, n, cur, scale, Fnomask.data);
++                    baseMLO->mydata.obsModel.demodulatePhase(optics_group, Fnomask);
++                    baseMLO->mydata.obsModel.divideByMtf(optics_group, Fnomask);
++
++                    // The masked transform, for alignment and classification, and its power per shell
++                    TTPrep::mask_center_with_bg(tables, shifted, bg, work.real);
++                    op.highres_Xi2_img.at(img_id) = 0.;
++                    bool power_hit = false;
++                    if (cur < n)
++                    {
++                        op.power_img.at(img_id).resize(n/2 + 1);
++                        power_hit = TTPrep::power_cache_lookup(part_id, dx, dy, tables, normcorr_val, cur/2 + 1,
++                                                               op.power_img.at(img_id).data, op.highres_Xi2_img.at(img_id));
++                    }
++                    TTPrep::forward(tables, work.real, work.freq, (cur < n && !power_hit) ? (n/2 + 1) : (cur/2 + 1));
++                    if (sizeof(RFLOAT) == sizeof(double))
++                        TTPrep::window_f64(fouriers, n, cur, scale, (double*)Fimg.data);
++                    else
++                        TTPrep::window(fouriers, n, cur, scale, Fimg.data);
++                    if (cur < n && !power_hit)
++                    {
++                        op.highres_Xi2_img.at(img_id) = TTPrep::power(tables, fouriers, scale, cur/2 + 1, op.power_img.at(img_id).data);
++                        TTPrep::power_cache_store(part_id, dx, dy, tables, normcorr_val, op.power_img.at(img_id).data);
++                    }
++                    }
++                }
++            }
++            CTOC(accMLO->timer,"ttPrep");
++        }
++        else
++        {
++            Fimg.initZeros(current_size_z, current_size_y, current_size_x);
++#endif
+ #ifdef _HIP_ENABLED
+         CTIC(hipMLO->timer,"makeNoiseMask");
+ #else
+@@ -546,11 +869,6 @@ void getFourierTransformsAndCtfs(long int part_id,
+         MultidimArray<RFLOAT> Mnoise;
+         bool is_helical_segment = (baseMLO->do_helical_refine) || ((baseMLO->mymodel.ref_dim == 2) && (baseMLO->helical_tube_outer_diameter > 0.));
+ 
+-        // For multibodies: have the mask radius equal to maximum radius within body mask plus the translational offset search range
+-        RFLOAT my_mask_radius = (baseMLO->mymodel.nr_bodies > 1 ) ?
+-            (baseMLO->mymodel.max_radius_mask_bodies[ibody] + baseMLO->sampling.offset_range) / my_pixel_size :
+-            baseMLO->particle_diameter / (2. * my_pixel_size);
+-
+         // ------------------------------------------------------------------------------------------
+         
+         // We are now done with the unmasked image used for reconstruction.
+@@ -769,6 +1087,9 @@ void getFourierTransformsAndCtfs(long int part_id,
+ 			op.highres_Xi2_img.at(img_id) = 0.;
+ 		}
+ 		CTOC(accMLO->timer,"powerClass");
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++        } // not tt_prep
++#endif
+ 
+ 		Fctf.resize(Fimg);
+ 		// Now calculate the actual CTF
+@@ -811,7 +1132,11 @@ void getFourierTransformsAndCtfs(long int part_id,
+ 			else
+ 			{
+ 				CTIC(accMLO->timer,"CTFRead2D");
++#ifdef _TT_ENABLED
++				TTPrepCtf ctf;
++#else
+ 				CTF ctf;
++#endif
+ 
+                 if (op.is_tomo)
+                     ctf.setValuesByGroup(
+@@ -834,6 +1159,21 @@ void getFourierTransformsAndCtfs(long int part_id,
+                         DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_CTF_PHASE_SHIFT),
+                         -1.);
+ 
++#ifdef _TT_ENABLED
++				// TT: the same image, a row at a time (src/acc/tt/tt_prep.h)
++				if (TTPrep::enabled() && sizeof(RFLOAT) == sizeof(double) && !baseMLO->do_ctf_padding && ctf.plain() && ZSIZE(Fctf) == 1)
++				{
++					if (!(TTPrep::cache_enabled() && img_id == 0 && TTPrep::cache_lookup_ctf(part_id, YSIZE(Fctf), XSIZE(Fctf), (double*) Fctf.data)))
++					{
++						TTPrep::ctf(ctf.coefficients(), (RFLOAT)baseMLO->image_full_size[optics_group] * my_pixel_size,
++						            (RFLOAT)baseMLO->image_full_size[optics_group] * my_pixel_size, baseMLO->ctf_phase_flipped,
++						            baseMLO->only_flip_phases, baseMLO->intact_ctf_first_peak, true, YSIZE(Fctf), XSIZE(Fctf), (double*) Fctf.data);
++						if (TTPrep::cache_enabled() && img_id == 0)
++							TTPrep::cache_store_ctf(part_id, YSIZE(Fctf), XSIZE(Fctf), (const double*) Fctf.data);
++					}
++				}
++				else
++#endif
+ 				ctf.getFftwImage(Fctf, baseMLO->image_full_size[optics_group], baseMLO->image_full_size[optics_group], my_pixel_size,
+                                                  baseMLO->ctf_phase_flipped, baseMLO->only_flip_phases, baseMLO->intact_ctf_first_peak, true, baseMLO->do_ctf_padding);
+ 
+@@ -860,9 +1200,59 @@ void getFourierTransformsAndCtfs(long int part_id,
+ 		baseMLO->mydata.obsModel.divideByMtf(optics_group, Fimg);
+ 		CTOC(accMLO->timer,"selfApplyBeamTilt");
+ 
+-		// Store Fimg and Fctf
+-		op.Fimg.at(img_id) = Fimg;
+-		op.Fctf.at(img_id) = Fctf;
++		// Fimg and Fctf are bound directly to op.Fimg.at(img_id) and op.Fctf.at(img_id) above.
++#ifdef _TT_ENABLED
++		// TT_RELION_RECORD_PREP only: this particle's inputs and the five outputs, whichever path made them.
++		{
++			TTPrep::Record rec(part_id);
++			if (rec && !accMLO->dataIs3D && !op.is_tomo)
++			{
++				const char *R = sizeof(RFLOAT) == 8 ? "f8" : "f4", *C = sizeof(RFLOAT) == 8 ? "c16" : "c8";
++				rec.put("norm", baseMLO->do_norm_correction ? (XFLOAT)(baseMLO->mymodel.avg_norm_correction / normcorr) : 1);
++				rec.put("dx", (int) XX(my_old_offset));
++				rec.put("dy", (int) YY(my_old_offset));
++				rec.put("radius", my_mask_radius);
++				rec.put("edge", baseMLO->width_mask_edge);
++				rec.put("zero_mask", baseMLO->do_zero_mask);
++				rec.put("current_size", baseMLO->image_current_size[optics_group]);
++				rec.put("angpix", my_pixel_size);
++				rec.put("ctf_correction", baseMLO->do_ctf_correction);
++				rec.put("ctf_premultiplied", ctf_premultiplied);
++				rec.put("ctf_phase_flipped", baseMLO->ctf_phase_flipped);
++				rec.put("ctf_only_flip_phases", baseMLO->only_flip_phases);
++				rec.put("ctf_intact_first_peak", baseMLO->intact_ctf_first_peak);
++				rec.put("ctf_padding", baseMLO->do_ctf_padding);
++				CTF ctf;
++				ctf.setValuesByGroup(
++					&(baseMLO->mydata).obsModel, optics_group,
++					DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_CTF_DEFOCUS_U),
++					DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_CTF_DEFOCUS_V),
++					DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_CTF_DEFOCUS_ANGLE),
++					DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_CTF_BFACTOR),
++					DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_CTF_KFACTOR),
++					DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_CTF_PHASE_SHIFT),
++					-1.);
++				rec.put("ctf_kV", ctf.kV);
++				rec.put("ctf_Cs", ctf.Cs);
++				rec.put("ctf_Q0", ctf.Q0);
++				rec.put("ctf_defU", ctf.DeltafU);
++				rec.put("ctf_defV", ctf.DeltafV);
++				rec.put("ctf_angle", ctf.azimuthal_angle);
++				rec.put("ctf_Bfac", ctf.Bfac);
++				rec.put("ctf_scale", ctf.scale);
++				rec.put("ctf_phase_shift", ctf.phase_shift);
++				if (tt_img)
++					rec.put("img", "f4", tt_img->data, sizeof(float), YSIZE(*tt_img), XSIZE(*tt_img));
++				else
++					rec.put("img", R, img().data, sizeof(RFLOAT), YSIZE(img()), XSIZE(img()));
++				rec.put("Fimg", C, op.Fimg.at(img_id).data, sizeof(Complex), YSIZE(Fimg), XSIZE(Fimg));
++				rec.put("Fimg_nomask", C, op.Fimg_nomask.at(img_id).data, sizeof(Complex), YSIZE(Fimg), XSIZE(Fimg));
++				rec.put("Fctf", R, op.Fctf.at(img_id).data, sizeof(RFLOAT), YSIZE(Fctf), XSIZE(Fctf));
++				rec.put("power", R, op.power_img.at(img_id).data, sizeof(RFLOAT), 1, XSIZE(op.power_img.at(img_id)));
++				rec.put("highres_Xi2", op.highres_Xi2_img.at(img_id));
++			}
++		}
++#endif
+ 
+ 		// Correct images and CTFs by Multiplicity, if required, and store it
+ 		if ( NZYXSIZE(FstMulti) > 0 )
+@@ -1009,6 +1399,515 @@ void getFourierTransformsAndCtfs(long int part_id,
+ 	GATHERGPUTIMINGS(accMLO->timer);
+ }
+ 
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++// ----------------------------------------------------------------------------
++// ------------- the coarse pass in candidate form (Tenstorrent) --------------
++// ----------------------------------------------------------------------------
++// RELION's coarse pass fills a dense orientation x translation block of squared differences, turns
++// every entry into a weight and keeps the few that carry adaptive_fraction of the sum. Here the
++// device is handed the log priors with the particle and returns only the samples whose
++// diff2 - log(pdf_orientation) - log(pdf_offset) lies within a window of the particle's best. A
++// sample outside a window of 40 weighs under exp(-40) of the best one: it cannot be significant
++// and cannot move the fp32 sum. ttCandidatesToSignificant then runs RELION's own rule on the list.
++
++template <class MlClass>
++inline bool ttCanUseCand(
++		const OptimisationParamters &op,
++		const SamplingParameters &sp,
++		const MlOptimiser *baseMLO,
++		const MlClass *accMLO,
++		bool do_CC,
++		long unsigned translation_num)
++{
++	return !do_CC && sp.nr_images == 1 && baseMLO->adaptive_oversampling > 0 && baseMLO->mymodel.nr_bodies == 1
++			&& !accMLO->dataIs3D && !accMLO->shiftsIs3D && !baseMLO->do_helical_refine && !op.is_tomo
++			&& sp.itrans_min == 0 && sp.idir_min == 0 && sp.ipsi_min == 0
++			&& translation_num == (long unsigned)sp.nr_trans && TTBridge::candOn();
++}
++
++// Returns false with op.tt_cand unset when the bridge declines any class; the caller then runs
++// the dense kernels as before.
++template <class MlClass>
++bool ttCoarseCandidates(
++		OptimisationParamters &op,
++		SamplingParameters &sp,
++		MlOptimiser *baseMLO,
++		MlClass *accMLO,
++		std::vector< AccProjectorPlan > &projectorPlans,
++		XFLOAT *trans_x, XFLOAT *trans_y,
++		XFLOAT *Fimg_real, XFLOAT *Fimg_imag, XFLOAT *corr_img,
++		long unsigned translation_num, long unsigned image_size, unsigned long img_id)
++{
++	static thread_local std::vector<unsigned long> idx;
++	static thread_local std::vector<float> val, lo, lt;
++	const long cap = 1 << 18;
++	idx.resize(cap);
++	val.resize(cap);
++	lt.resize(translation_num);
++
++	// the offset prior, as convertAllSquaredDifferencesToWeights builds pdf_offset
++	RFLOAT sigma2_x, sigma2_y;
++	if (baseMLO->offset_range_x > 0.)
++	{
++		sigma2_x = (baseMLO->offset_range_x * baseMLO->offset_range_x) / 9.;
++		sigma2_y = (baseMLO->offset_range_y * baseMLO->offset_range_y) / 9.;
++	}
++	else
++		sigma2_x = sigma2_y = baseMLO->mymodel.sigma2_offset;
++	const RFLOAT my_pixel_size = baseMLO->mydata.getImagePixelSize(op.part_id);
++	const size_t nr_orient = sp.nr_dir * sp.nr_psi;
++
++	std::vector<size_t> c_idx;
++	std::vector<double> c_e;
++	double d2min = std::numeric_limits<double>::max();
++	const double cand_win = TTBridge::candWindow();
++	if (baseMLO->mymodel.ref_dim == 2 && sp.iclass_max > sp.iclass_min && cand_win > 0.)
++	{
++		std::vector<const float*> m_ptrs, e_ptrs;
++		std::vector<long> o_nums;
++		std::vector<unsigned long> active_cls;
++		std::vector<std::vector<float>> lo_all, lt_all;
++		int mX = 0, mY = 0, mInitY = 0, mMaxR = 0, mMaxR2 = 0, mImgX = 0, mImgY = 0;
++		float mPf = 0.f;
++		long total_on = 0;
++		bool geom_ok = true;
++		for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
++		{
++			AccProjectorPlan &plan = projectorPlans[iclass*sp.nr_images + img_id];
++			if (plan.orientation_num == 0)
++				continue;
++			RFLOAT myprior_x = XX(baseMLO->mymodel.prior_offset_class[iclass]);
++			RFLOAT myprior_y = YY(baseMLO->mymodel.prior_offset_class[iclass]);
++			std::vector<float> lt_c(translation_num);
++			for (unsigned long itrans = 0; itrans < translation_num; itrans++)
++			{
++				RFLOAT offset_x = XX(op.old_offset) + baseMLO->sampling.translations_x[itrans];
++				RFLOAT offset_y = YY(op.old_offset) + baseMLO->sampling.translations_y[itrans];
++				double tdiff2 = (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * sigma2_x);
++				tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * sigma2_y);
++				tdiff2 *= my_pixel_size * my_pixel_size;
++				lt_c[itrans] = (sigma2_x < 0.0001) ? 0.f : (float)(-tdiff2);
++			}
++			std::vector<float> lo_c(plan.orientation_num);
++			if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
++			{
++				RFLOAT pdf = baseMLO->mymodel.pdf_class[iclass];
++				float v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++				std::fill(lo_c.begin(), lo_c.end(), v);
++			}
++			else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
++			{
++				size_t last_idir = (size_t)-1;
++				float last_v = 0.f;
++				for (size_t i = 0; i < plan.orientation_num; i++)
++				{
++					size_t idir = (plan.iorientclasses[i] - iclass * nr_orient) / sp.nr_psi;
++					if (idir != last_idir)
++					{
++						last_idir = idir;
++						RFLOAT pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[iclass], idir);
++						last_v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++					}
++					lo_c[i] = last_v;
++				}
++			}
++			else
++			{
++				for (size_t i = 0; i < plan.orientation_num; i++)
++				{
++					size_t iorient = plan.iorientclasses[i] - iclass * nr_orient;
++					size_t idir = iorient / sp.nr_psi, ipsi = iorient % sp.nr_psi;
++					RFLOAT pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
++					lo_c[i] = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++				}
++			}
++			bool any_fin = false;
++			for (size_t i = 0; i < lo_c.size(); i++)
++				if (std::isfinite(lo_c[i])) { any_fin = true; break; }
++			if (!any_fin)
++				continue;
++			AccProjectorKernel projKernel = AccProjectorKernel::makeKernel(
++					accMLO->bundle->projectors[iclass],
++					op.local_Minvsigma2.xdim,
++					op.local_Minvsigma2.ydim,
++					op.local_Minvsigma2.zdim,
++					op.local_Minvsigma2.xdim-1);
++			int curY = projKernel.mdlXY / projKernel.mdlX;
++			if (projKernel.mdlZ != 0) { geom_ok = false; break; }
++			if (m_ptrs.empty())
++			{
++				mX = projKernel.mdlX; mY = curY; mInitY = projKernel.mdlInitY;
++				mMaxR = projKernel.maxR; mMaxR2 = projKernel.maxR2_padded;
++				mPf = projKernel.padding_factor; mImgX = projKernel.imgX; mImgY = projKernel.imgY;
++			}
++			else if (projKernel.mdlX != mX || curY != mY || projKernel.mdlInitY != mInitY
++					|| projKernel.maxR != mMaxR || projKernel.maxR2_padded != mMaxR2
++					|| projKernel.padding_factor != mPf || projKernel.imgX != mImgX || projKernel.imgY != mImgY)
++			{
++				geom_ok = false;
++				break;
++			}
++			m_ptrs.push_back((const float*)projKernel.mdlComplex);
++			e_ptrs.push_back(~plan.eulers);
++			o_nums.push_back((long)plan.orientation_num);
++			active_cls.push_back(iclass);
++			lo_all.push_back(std::move(lo_c));
++			lt_all.push_back(std::move(lt_c));
++			total_on += (long)plan.orientation_num;
++		}
++		if (geom_ok && m_ptrs.size() > 1 && total_on > 0)
++		{
++			static thread_local std::vector<float> d2_all;
++			d2_all.resize((size_t)total_on * translation_num);
++			if (TTBridge::diff2CoarseMulti2D(
++					m_ptrs.data(), (long)m_ptrs.size(),
++					mX, mY, mInitY, mMaxR, mMaxR2, mPf, mImgX, mImgY,
++					e_ptrs.data(), o_nums.data(), trans_x, trans_y,
++					Fimg_real, Fimg_imag, corr_img, d2_all.data(),
++					(long)translation_num, (long)image_size))
++			{
++				double global_best = std::numeric_limits<double>::infinity();
++				long o_base = 0;
++				for (size_t c = 0; c < active_cls.size(); c++)
++				{
++					const long oc = o_nums[c];
++					const float *loc = lo_all[c].data();
++					const float *ltc = lt_all[c].data();
++					for (long i = 0; i < oc; i++)
++					{
++						const double loi = (double)loc[i];
++						if (!std::isfinite(loi)) continue;
++						const float *row = d2_all.data() + (size_t)(o_base + i) * translation_num;
++						for (unsigned long itrans = 0; itrans < translation_num; itrans++)
++						{
++							double e = (double)row[itrans] + loi + (double)ltc[itrans];
++							if (e < global_best) global_best = e;
++						}
++					}
++					o_base += oc;
++				}
++				if (std::isfinite(global_best))
++				{
++					o_base = 0;
++					for (size_t c = 0; c < active_cls.size(); c++)
++					{
++						AccProjectorPlan &plan = projectorPlans[active_cls[c]*sp.nr_images + img_id];
++						const long oc = o_nums[c];
++						const float *loc = lo_all[c].data();
++						const float *ltc = lt_all[c].data();
++						for (long i = 0; i < oc; i++)
++						{
++							const double loi = (double)loc[i];
++							if (!std::isfinite(loi)) continue;
++							const float *row = d2_all.data() + (size_t)(o_base + i) * translation_num;
++							for (unsigned long itrans = 0; itrans < translation_num; itrans++)
++							{
++								double d2v = (double)row[itrans];
++								double e = d2v + loi + (double)ltc[itrans];
++								if (e - global_best < cand_win)
++								{
++									c_idx.push_back(plan.iorientclasses[i] * translation_num + itrans);
++									c_e.push_back(e);
++									if (d2v < d2min) d2min = d2v;
++								}
++							}
++						}
++						o_base += oc;
++					}
++					if (!c_idx.empty())
++					{
++						op.tt_cand_idx.swap(c_idx);
++						op.tt_cand_e.swap(c_e);
++						op.tt_min_diff2 = d2min + op.highres_Xi2_img[img_id] / 2.;
++						op.tt_cand = true;
++						return true;
++					}
++				}
++			}
++		}
++	}
++	for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
++	{
++		AccProjectorPlan &plan = projectorPlans[iclass*sp.nr_images + img_id];
++		if (plan.orientation_num == 0)
++			continue;
++
++		RFLOAT myprior_x, myprior_y;
++		if (baseMLO->mymodel.ref_dim == 2)
++		{
++			myprior_x = XX(baseMLO->mymodel.prior_offset_class[iclass]);
++			myprior_y = YY(baseMLO->mymodel.prior_offset_class[iclass]);
++		}
++		else
++		{
++			myprior_x = XX(op.prior);
++			myprior_y = YY(op.prior);
++		}
++		for (unsigned long itrans = 0; itrans < translation_num; itrans++)
++		{
++			RFLOAT offset_x = XX(op.old_offset) + baseMLO->sampling.translations_x[itrans];
++			RFLOAT offset_y = YY(op.old_offset) + baseMLO->sampling.translations_y[itrans];
++			double tdiff2 = (offset_x - myprior_x) * (offset_x - myprior_x) / (-2. * sigma2_x);
++			tdiff2 += (offset_y - myprior_y) * (offset_y - myprior_y) / (-2. * sigma2_y);
++			tdiff2 *= my_pixel_size * my_pixel_size;
++			lt[itrans] = (sigma2_x < 0.0001) ? 0.f : (float)(-tdiff2);     // a flat prior when sigma is zero
++		}
++
++		// the orientation prior, as AccProjectorPlan::setup and the weight conversion read it
++		const float *lo_ptr = NULL;
++		bool any_fin_lo = false;
++		if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
++		{
++			lo.resize(plan.orientation_num);
++			RFLOAT pdf = baseMLO->mymodel.pdf_class[iclass];
++			float v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++			std::fill(lo.begin(), lo.end(), v);
++			lo_ptr = lo.data();
++			any_fin_lo = std::isfinite(v) && !lo.empty();
++		}
++		else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
++		{
++			struct CoarsePdfCache {
++				int iter = -1;
++				unsigned long iclass = (unsigned long)-1;
++				const void *pdf_data = NULL;
++				size_t ndir = 0;
++				std::vector<float> neg_log_pdf;
++				// Full per-orientation lo cache when coarseProjectionPlans is shared (not on-the-fly)
++				const void *iorient_data = NULL;
++				size_t ori_num = 0;
++				size_t nr_psi = 0;
++				size_t nr_orient = 0;
++				std::vector<float> lo_full;
++				bool any_fin = false;
++			};
++			static thread_local CoarsePdfCache pcache;
++			const MultidimArray<RFLOAT> &pdf_arr = baseMLO->mymodel.pdf_direction[iclass];
++			const size_t ndir = (size_t)NZYXSIZE(pdf_arr);
++			if (pcache.iter != baseMLO->iter || pcache.iclass != iclass
++			    || pcache.pdf_data != (const void *)pdf_arr.data || pcache.ndir != ndir)
++			{
++				pcache.iter = baseMLO->iter;
++				pcache.iclass = iclass;
++				pcache.pdf_data = (const void *)pdf_arr.data;
++				pcache.ndir = ndir;
++				pcache.neg_log_pdf.resize(ndir);
++				for (size_t d = 0; d < ndir; d++)
++				{
++					RFLOAT pdf = DIRECT_MULTIDIM_ELEM(pdf_arr, d);
++					pcache.neg_log_pdf[d] = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++				}
++				pcache.iorient_data = NULL;
++			}
++			if (!accMLO->generateProjectionPlanOnTheFly)
++			{
++				const void *iop = (const void *)plan.iorientclasses.getHostPtr();
++				if (pcache.iorient_data != iop || pcache.ori_num != plan.orientation_num
++				    || pcache.nr_psi != (size_t)sp.nr_psi || pcache.nr_orient != nr_orient)
++				{
++					pcache.iorient_data = iop;
++					pcache.ori_num = plan.orientation_num;
++					pcache.nr_psi = (size_t)sp.nr_psi;
++					pcache.nr_orient = nr_orient;
++					pcache.lo_full.resize(plan.orientation_num);
++					bool af = false;
++					const size_t cbase = iclass * nr_orient;
++					for (size_t i = 0; i < plan.orientation_num; i++)
++					{
++						size_t idir = (plan.iorientclasses[i] - cbase) / sp.nr_psi;
++						float v = pcache.neg_log_pdf[idir];
++						pcache.lo_full[i] = v;
++						if (!af && std::isfinite(v)) af = true;
++					}
++					pcache.any_fin = af;
++				}
++				lo_ptr = pcache.lo_full.data();
++				any_fin_lo = pcache.any_fin;
++			}
++			else
++			{
++				lo.resize(plan.orientation_num);
++				const size_t cbase = iclass * nr_orient;
++				for (size_t i = 0; i < plan.orientation_num; i++)
++				{
++					size_t idir = (plan.iorientclasses[i] - cbase) / sp.nr_psi;
++					float v = pcache.neg_log_pdf[idir];
++					lo[i] = v;
++					if (!any_fin_lo && std::isfinite(v)) any_fin_lo = true;
++				}
++				lo_ptr = lo.data();
++			}
++		}
++		else
++		{
++			lo.resize(plan.orientation_num);
++			for (size_t i = 0; i < plan.orientation_num; i++)
++			{
++				size_t iorient = plan.iorientclasses[i] - iclass * nr_orient;
++				size_t idir = iorient / sp.nr_psi, ipsi = iorient % sp.nr_psi;
++				RFLOAT pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
++				float v = (pdf > 0.) ? (float)(-log(pdf)) : std::numeric_limits<float>::infinity();
++				lo[i] = v;
++				if (!any_fin_lo && std::isfinite(v)) any_fin_lo = true;
++			}
++			lo_ptr = lo.data();
++		}
++
++		if (!any_fin_lo)
++			continue;
++
++		AccProjectorKernel projKernel = AccProjectorKernel::makeKernel(
++				accMLO->bundle->projectors[iclass],
++				op.local_Minvsigma2.xdim,
++				op.local_Minvsigma2.ydim,
++				op.local_Minvsigma2.zdim,
++				op.local_Minvsigma2.xdim-1);
++
++		double best = 0.;
++		long n = TTBridge::diff2CoarseCand(
++				(const float*)projKernel.mdlComplex,
++				projKernel.mdlX, projKernel.mdlXY / projKernel.mdlX, projKernel.mdlZ,
++				projKernel.mdlInitY, projKernel.mdlInitZ,
++				projKernel.maxR, projKernel.maxR2_padded, projKernel.padding_factor,
++				projKernel.imgX, projKernel.imgY,
++				~plan.eulers, trans_x, trans_y,
++				Fimg_real, Fimg_imag, corr_img,
++				lo_ptr, lt.data(),
++				idx.data(), val.data(), cap, &best,
++				(long)plan.orientation_num, (long)translation_num, (long)image_size);
++		if (n < 0)
++			return false;
++		c_idx.reserve(c_idx.size() + (size_t)n);
++		c_e.reserve(c_e.size() + (size_t)n);
++		for (long k = 0; k < n; k++)
++		{
++			size_t i = idx[k] / translation_num, itrans = idx[k] % translation_num;
++			double e = (double)val[k] + best;
++			c_idx.push_back(plan.iorientclasses[i] * translation_num + itrans);
++			c_e.push_back(e);
++			d2min = std::min(d2min, e - (double)lo_ptr[i] - (double)lt[itrans]);
++		}
++	}
++	if (c_idx.empty())
++		return false;
++	op.tt_cand_idx.swap(c_idx);
++	op.tt_cand_e.swap(c_e);
++	op.tt_min_diff2 = d2min + op.highres_Xi2_img[img_id] / 2.;
++	op.tt_cand = true;
++	return true;
++}
++
++// Pass 0 of convertAllSquaredDifferencesToWeights on the candidate list: the same exponent, sort,
++// cumulative sum and threshold as the dense code, over the samples that can carry weight.
++inline void ttCandidatesToSignificant(
++		OptimisationParamters &op,
++		SamplingParameters &sp,
++		MlOptimiser *baseMLO)
++{
++	const size_t n = op.tt_cand_idx.size();
++	op.sum_weight = 1.;
++	op.max_weight = (RFLOAT)-1.;
++	op.significant_weight = 0.;
++	op.tt_sig_idx.clear();
++
++	size_t kbest = 0;
++	for (size_t k = 1; k < n; k++)
++		if (op.tt_cand_e[k] < op.tt_cand_e[kbest])
++			kbest = k;
++
++	// the best sample gets exp(50), as kernel_exponentiate( ..., 50 - weights_max) gives it
++	static thread_local std::vector<XFLOAT> w, sorted, radix_tmp;
++	w.resize(n);
++	sorted.clear();
++	if (sorted.capacity() < n) sorted.reserve(n);
++	const double ebest = op.tt_cand_e[kbest];
++	for (size_t k = 0; k < n; k++)
++	{
++		XFLOAT a = (XFLOAT)(50. - (op.tt_cand_e[k] - ebest));
++		XFLOAT wk = (a < -88.f) ? (XFLOAT)0. : exp(a);
++		w[k] = wk;
++		if (wk > (XFLOAT)0.)
++			sorted.push_back(wk);
++	}
++	const size_t filteredSize = sorted.size();
++	if (sizeof(XFLOAT) == sizeof(float) && filteredSize > 256)
++	{
++		// All elements are positive IEEE-754 floats: uint32 bit order equals float order (O(n) LSD radix sort).
++		radix_tmp.resize(filteredSize);
++		uint32_t *src = reinterpret_cast<uint32_t *>(sorted.data());
++		uint32_t *dst = reinterpret_cast<uint32_t *>(radix_tmp.data());
++		size_t cnt[4][256] = {};
++		for (size_t i = 0; i < filteredSize; i++)
++		{
++			uint32_t u = src[i];
++			cnt[0][u & 0xffu]++;
++			cnt[1][(u >> 8) & 0xffu]++;
++			cnt[2][(u >> 16) & 0xffu]++;
++			cnt[3][(u >> 24) & 0xffu]++;
++		}
++		for (int pass = 0; pass < 4; pass++)
++		{
++			size_t *c = cnt[pass];
++			bool trivial = false;
++			size_t off = 0;
++			for (int b = 0; b < 256; b++)
++			{
++				size_t k = c[b];
++				if (k == filteredSize) { trivial = true; break; }
++				c[b] = off;
++				off += k;
++			}
++			if (trivial) continue;
++			const int shift = pass * 8;
++			for (size_t i = 0; i < filteredSize; i++)
++			{
++				uint32_t u = src[i];
++				dst[c[(u >> shift) & 0xffu]++] = u;
++			}
++			std::swap(src, dst);
++		}
++		if (src != reinterpret_cast<uint32_t *>(sorted.data()))
++			sorted.swap(radix_tmp);
++	}
++	else
++	{
++		std::sort(sorted.begin(), sorted.end());
++	}
++	XFLOAT sum = (XFLOAT)0.;
++	for (size_t i = 0; i < filteredSize; i++)
++		sum += sorted[i];
++	op.sum_weight = sum;
++
++	const XFLOAT threshold = (XFLOAT)((1 - baseMLO->adaptive_fraction) * op.sum_weight);
++	size_t thresholdIdx = 0;
++	XFLOAT csum = (filteredSize > 0) ? sorted[0] : (XFLOAT)0.;
++	for (size_t i = 0; i + 1 < filteredSize; i++)
++	{
++		XFLOAT next = csum + sorted[i + 1];
++		if (csum <= threshold && threshold < next)
++			thresholdIdx = i + 1;
++		csum = next;
++	}
++	long int my_nr_significant_coarse_samples = filteredSize - thresholdIdx;
++	if (baseMLO->maximum_significants > 0 &&
++			my_nr_significant_coarse_samples > baseMLO->maximum_significants)
++	{
++		my_nr_significant_coarse_samples = baseMLO->maximum_significants;
++		thresholdIdx = filteredSize - my_nr_significant_coarse_samples;
++	}
++	const XFLOAT significant_weight = sorted[thresholdIdx];
++
++	op.max_index.coarseIdx = op.tt_cand_idx[kbest] - sp.nr_dir * sp.nr_psi * sp.nr_trans * sp.iclass_min;
++	op.max_weight = w[kbest];
++	DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_NR_SIGN) = (RFLOAT) my_nr_significant_coarse_samples;
++	op.tt_sig_idx.reserve(my_nr_significant_coarse_samples);
++	for (size_t k = 0; k < n; k++)
++		if (w[k] >= significant_weight)
++			op.tt_sig_idx.push_back((long int)op.tt_cand_idx[k]);
++	std::sort(op.tt_sig_idx.begin(), op.tt_sig_idx.end());
++}
++#endif
++
+ // ----------------------------------------------------------------------------
+ // ------------------ getAllSquaredDifferencesCoarse --------------------------
+ // ----------------------------------------------------------------------------
+@@ -1142,27 +2041,36 @@ void getAllSquaredDifferencesCoarse(
+ 	else
+         projectorPlans = accMLO->bundle->coarseProjectionPlans;
+ 
++    bool do_CC = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
++    long unsigned translation_num((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
++
+ 	// Loop only from sp.iclass_min to sp.iclass_max to deal with seed generation in first iteration
+ 	size_t allWeights_size(0);
+ 	for (int exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
+ 		allWeights_size += projectorPlans[exp_iclass*sp.nr_images + 0].orientation_num * sp.nr_trans*sp.nr_oversampled_trans;
+ 
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++	const bool tt_try_cand = ttCanUseCand(op, sp, baseMLO, accMLO, do_CC, translation_num);
++	op.tt_cand = false;
++	op.tt_sig_idx.clear();
++	AccPtr<XFLOAT> allWeights = ptrFactory.make<XFLOAT>(tt_try_cand ? (size_t)0 : allWeights_size);
++	if (!tt_try_cand)
++#else
+ 	AccPtr<XFLOAT> allWeights = ptrFactory.make<XFLOAT>(allWeights_size);
+-
++#endif
++	{
+ #ifdef _SYCL_ENABLED
+-	allWeights.setStreamAccType(devAcc);
++		allWeights.setStreamAccType(devAcc);
+  #ifdef USE_ONEDPL
+-	allWeights.accAlloc();
++		allWeights.accAlloc();
+  #else
+-	allWeights.allAlloc();
++		allWeights.allAlloc();
+  #endif
+ #else
+-	allWeights.accAlloc();
++		allWeights.accAlloc();
+ #endif
+-	deviceInitValue<XFLOAT>(allWeights, 0);  // Make sure entire array initialized
+-
+-    bool do_CC = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
+-    long unsigned translation_num((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
++		deviceInitValue<XFLOAT>(allWeights, 0);  // Make sure entire array initialized
++	}
+ 
+     unsigned long image_size = op.local_Minvsigma2.nzyxdim;
+ 
+@@ -1245,26 +2153,62 @@ void getAllSquaredDifferencesCoarse(
+ 
+ 		int exp_current_image_size = (baseMLO->strict_highres_exp > 0.|| baseMLO->adaptive_oversampling > 0) ?
+ 				baseMLO->image_coarse_size[optics_group] : baseMLO->image_current_size[optics_group];
+-		MultidimArray<Complex > Fimg;
+-		windowFourierTransform(op.Fimg[img_id], Fimg, exp_current_image_size);
+-
+-		for (unsigned long i = 0; i < image_size; i ++)
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++		const MultidimArray<Complex > &src_m1 = op.Fimg[img_id];
++		const long int cur_x1 = (long int)exp_current_image_size / 2 + 1;
++		const bool direct_2d_t1 = !accMLO->dataIs3D && ZSIZE(src_m1) == 1
++			&& (long int)exp_current_image_size <= YSIZE(src_m1) && cur_x1 <= XSIZE(src_m1)
++			&& sizeof(RFLOAT) == sizeof(double) && sizeof(Complex) == 2 * sizeof(double)
++			&& (unsigned long)((long int)exp_current_image_size * cur_x1) == image_size;
++		if (direct_2d_t1)
+ 		{
+-			XFLOAT pixel_correction = 1.0/scale_correction;
+-			if (baseMLO->do_ctf_correction && fabs(op.local_Fctf[img_id].data[i]) > 1e-8)
++			const XFLOAT inv_scale = (XFLOAT)1.0 / scale_correction;
++			const bool do_ctf_div = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++			const double *ctf_ptr = do_ctf_div ? (const double *)op.local_Fctf[img_id].data : nullptr;
++			const long int old_y = YSIZE(src_m1), old_x = XSIZE(src_m1);
++			const double *dm = (const double *)src_m1.data;
++			XFLOAT *dst_re = &Fimg_[img_re_offset];
++			XFLOAT *dst_im = &Fimg_[img_im_offset];
++			if (old_y == (long int)exp_current_image_size && old_x == cur_x1)
++			{
++				TTPrep::trans2_pack(dm, ctf_ptr, dst_re, dst_im, (size_t)image_size, inv_scale, do_ctf_div);
++			}
++			else
+ 			{
+-				// if ctf[i]==0, pix_corr[i] becomes NaN.
+-				// However, corr_img[i]==0, so pix-diff in kernel==0.
+-				// This is ok since originally, pix-diff==Img.real^2 + Img.imag^2,
+-				// which is ori-indep, and we subtract min_diff form ALL orients.
++				const long int top_rows = (long int)exp_current_image_size / 2;
++				for (long int y = 0; y < top_rows; y++)
++				{
++					const long int base = y * cur_x1;
++					TTPrep::trans2_pack(dm + 2L * y * old_x, do_ctf_div ? ctf_ptr + base : nullptr,
++						dst_re + base, dst_im + base, (size_t)cur_x1, inv_scale, do_ctf_div);
++				}
++				for (long int y = top_rows; y < (long int)exp_current_image_size; y++)
++				{
++					const long int sy = y - (long int)exp_current_image_size + old_y;
++					const long int base = y * cur_x1;
++					TTPrep::trans2_pack(dm + 2L * sy * old_x, do_ctf_div ? ctf_ptr + base : nullptr,
++						dst_re + base, dst_im + base, (size_t)cur_x1, inv_scale, do_ctf_div);
++				}
++			}
++		}
++		else
++#endif
++		{
++			MultidimArray<Complex > Fimg;
++			windowFourierTransform(op.Fimg[img_id], Fimg, exp_current_image_size);
+ 
+-				if (baseMLO->refs_are_ctf_corrected)
++			const XFLOAT inv_scale = (XFLOAT)1.0 / scale_correction;
++			const bool do_ctf_div = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++			for (unsigned long i = 0; i < image_size; i ++)
++			{
++				XFLOAT pixel_correction = inv_scale;
++				if (do_ctf_div && fabs(op.local_Fctf[img_id].data[i]) > 1e-8)
+ 				{
+ 					pixel_correction /= op.local_Fctf[img_id].data[i];
+ 				}
++				Fimg_[img_re_offset+i] = Fimg.data[i].real * pixel_correction;
++				Fimg_[img_im_offset+i] = Fimg.data[i].imag * pixel_correction;
+ 			}
+-			Fimg_[img_re_offset+i] = Fimg.data[i].real * pixel_correction;
+-			Fimg_[img_im_offset+i] = Fimg.data[i].imag * pixel_correction;
+ 		}
+ 
+ 		trans_xyz.cpToDevice();
+@@ -1285,7 +2229,11 @@ void getAllSquaredDifferencesCoarse(
+ 		corr_img.cpToDevice();
+ 
+         // do_CC does not seem Xi2 in the input allWeights!
+-        if (!do_CC)
++        if (!do_CC
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++                && !tt_try_cand
++#endif
++           )
+         {
+             AccUtilities::add<XFLOAT>(
+                 BLOCK_SIZE,
+@@ -1311,6 +2259,128 @@ void getAllSquaredDifferencesCoarse(
+ 		devAcc->waitAll();
+     #endif
+ 
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++		// Candidate form: the device applies the priors and returns the samples that can carry weight.
++		// Only where the dense block has no other reader: one image, a fine pass to follow, no CC.
++		op.tt_cand = false;
++		if (tt_try_cand)
++			ttCoarseCandidates<MlClass>(op, sp, baseMLO, accMLO, projectorPlans,
++					&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset],
++					&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset], ~corr_img,
++					translation_num, image_size, img_id);
++		if (!op.tt_cand && tt_try_cand)
++		{
++			if (Mweight.getSize() == 0)
++			{
++				unsigned long weightsPerPart(baseMLO->mymodel.nr_classes * sp.nr_dir * sp.nr_psi * sp.nr_trans * sp.nr_oversampled_rot * sp.nr_oversampled_trans);
++				op.Mweight.resizeNoCp(1,1,1, weightsPerPart);
++				Mweight.setSize(weightsPerPart);
++				Mweight.setHostPtr(op.Mweight.data);
++				Mweight.deviceAlloc();
++				deviceInitValue<XFLOAT>(Mweight, std::numeric_limits<XFLOAT>::lowest());
++				Mweight.streamSync();
++			}
++			if (allWeights.getSize() == 0)
++			{
++				allWeights.setSize(allWeights_size);
++				allWeights.accAlloc();
++				deviceInitValue<XFLOAT>(allWeights, 0);
++				if (!do_CC)
++					AccUtilities::add<XFLOAT>(
++						BLOCK_SIZE,
++						allWeights.getStream(),
++						(XFLOAT*)~allWeights,
++						(XFLOAT) (op.highres_Xi2_img[img_id] / 2.),
++						allWeights.getSize()
++					);
++			}
++		}
++		bool tt_dense_multi2d = false;
++		if (!op.tt_cand && !do_CC && !accMLO->dataIs3D && baseMLO->mymodel.ref_dim == 2 && baseMLO->mymodel.nr_bodies <= 1 && sp.iclass_max > sp.iclass_min)
++		{
++			std::vector<const float*> m_ptrs, e_ptrs;
++			std::vector<long> o_nums;
++			std::vector<unsigned long> active_cls;
++			std::vector<size_t> w_pos;
++			int mX = 0, mY = 0, mInitY = 0, mMaxR = 0, mMaxR2 = 0, mImgX = 0, mImgY = 0;
++			float mPf = 0.f;
++			long total_on = 0;
++			bool geom_ok = true;
++			size_t cur_pos = 0;
++			for (unsigned long iclass = sp.iclass_min; iclass <= sp.iclass_max; iclass++)
++			{
++				AccProjectorPlan &plan = projectorPlans[iclass*sp.nr_images + img_id];
++				if (plan.orientation_num == 0)
++					continue;
++				AccProjectorKernel projKernel = AccProjectorKernel::makeKernel(
++						accMLO->bundle->projectors[iclass],
++						op.local_Minvsigma2.xdim,
++						op.local_Minvsigma2.ydim,
++						op.local_Minvsigma2.zdim,
++						op.local_Minvsigma2.xdim-1);
++				int curY = projKernel.mdlXY / projKernel.mdlX;
++				if (projKernel.mdlZ != 0) { geom_ok = false; break; }
++				if (m_ptrs.empty())
++				{
++					mX = projKernel.mdlX; mY = curY; mInitY = projKernel.mdlInitY;
++					mMaxR = projKernel.maxR; mMaxR2 = projKernel.maxR2_padded;
++					mPf = projKernel.padding_factor; mImgX = projKernel.imgX; mImgY = projKernel.imgY;
++				}
++				else if (projKernel.mdlX != mX || curY != mY || projKernel.mdlInitY != mInitY
++						|| projKernel.maxR != mMaxR || projKernel.maxR2_padded != mMaxR2
++						|| projKernel.padding_factor != mPf || projKernel.imgX != mImgX || projKernel.imgY != mImgY)
++				{
++					geom_ok = false;
++					break;
++				}
++				m_ptrs.push_back((const float*)projKernel.mdlComplex);
++				e_ptrs.push_back(~plan.eulers);
++				o_nums.push_back((long)plan.orientation_num);
++				active_cls.push_back(iclass);
++				w_pos.push_back(cur_pos);
++				total_on += (long)plan.orientation_num;
++				cur_pos += plan.orientation_num * translation_num;
++			}
++			if (geom_ok && m_ptrs.size() > 1 && total_on > 0)
++			{
++				static thread_local std::vector<float> d2_all;
++				d2_all.resize((size_t)total_on * translation_num);
++				if (TTBridge::diff2CoarseMulti2D(
++						m_ptrs.data(), (long)m_ptrs.size(),
++						mX, mY, mInitY, mMaxR, mMaxR2, mPf, mImgX, mImgY,
++						e_ptrs.data(), o_nums.data(),
++						&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset],
++						&(~Fimg_)[img_re_offset], &(~Fimg_)[img_im_offset], ~corr_img,
++						d2_all.data(), (long)translation_num, (long)image_size))
++				{
++					long o_base = 0;
++					for (size_t c = 0; c < active_cls.size(); c++)
++					{
++						const unsigned long iclass = active_cls[c];
++						const size_t n_el = (size_t)o_nums[c] * translation_num;
++						XFLOAT *dst = &(~allWeights)[w_pos[c]];
++						const float *src = d2_all.data() + (size_t)o_base * translation_num;
++						for (size_t k = 0; k < n_el; k++)
++							dst[k] += (XFLOAT)src[k];
++#if !defined(_SYCL_ENABLED) || defined(USE_ONEDPL)
++						if (img_id == sp.nr_images - 1)
++							mapAllWeightsToMweights(
++								~projectorPlans[iclass*sp.nr_images + img_id].iorientclasses,
++								&(~allWeights)[w_pos[c]],
++								&(~Mweight)[0],
++								projectorPlans[iclass*sp.nr_images + img_id].orientation_num,
++								translation_num,
++								accMLO->classStreams[iclass]
++							);
++#endif
++						o_base += o_nums[c];
++					}
++					tt_dense_multi2d = true;
++				}
++			}
++		}
++		if (!op.tt_cand && !tt_dense_multi2d)
++#endif
+ 		for (unsigned long iclass = sp.iclass_min, allWeights_pos=0; iclass <= sp.iclass_max; iclass++)
+ 		{
+ 			int iproj;
+@@ -1325,6 +2395,11 @@ void getAllSquaredDifferencesCoarse(
+ 						op.local_Minvsigma2.ydim,
+ 						op.local_Minvsigma2.zdim,
+ 						op.local_Minvsigma2.xdim-1);
++#ifdef ALTCPU
++				// relion5-cc-ref: the coarse cross-correlation reads the reference rows of a search without orientation priors
++				if (do_CC && baseMLO->mymodel.orientational_prior_mode == NOPRIOR && baseMLO->mymodel.nr_bodies == 1 && !op.is_tomo)
++					projKernel.refs = accMLO->bundle->projectors[iproj].refs;
++#endif
+ 
+                 runDiff2KernelCoarse(
+ 						projKernel,
+@@ -1403,6 +2478,11 @@ void getAllSquaredDifferencesCoarse(
+ 
+ #if defined(_SYCL_ENABLED) && ! defined(USE_ONEDPL)
+ 	allWeights.setAccType(accCPU);
++#endif
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++    if (op.tt_cand)
++        op.min_diff2 = op.tt_min_diff2;
++    else
+ #endif
+     op.min_diff2 = AccUtilities::getMinOnDevice<XFLOAT>(allWeights);
+     //std::cerr << " min_diff2 coarse= " << op.min_diff2 << std::endl;
+@@ -1494,19 +2574,42 @@ void getAllSquaredDifferencesFine(
+ 		// the current allocation and then re-allocate the then determined (smaller) volume
+ 
+ 
+-		MultidimArray<Complex > Fref;
+-		Fref.resize(op.local_Minvsigma2);
+-
+ 		/*====================================
+ 				Generate Translations
+ 		======================================*/
+ 
+ 		CTIC(accMLO->timer,"translation_2");
+ 
+-		std::vector<RFLOAT> oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
++		const bool can_cache_t2 = !op.is_tomo && !((baseMLO->do_helical_refine) && (!baseMLO->ignore_helical_symmetry));
++		struct TTTrans2Cache {
++			int iter = -1, optics_group = -1, adaptive_os = -1, full_size = -1;
++			long int itrans_min = -1, itrans_max = -1;
++			unsigned long trans_num = 0;
++			RFLOAT pixel_size = -1.0;
++			bool shifts3d = false;
++			std::vector<XFLOAT> xyz;
++		};
++		thread_local TTTrans2Cache t2_cache;
++		if (can_cache_t2
++			&& t2_cache.iter == baseMLO->iter
++			&& t2_cache.optics_group == optics_group
++			&& t2_cache.adaptive_os == baseMLO->adaptive_oversampling
++			&& t2_cache.full_size == baseMLO->image_full_size[optics_group]
++			&& t2_cache.itrans_min == sp.itrans_min
++			&& t2_cache.itrans_max == sp.itrans_max
++			&& t2_cache.trans_num == translation_num
++			&& t2_cache.pixel_size == my_pixel_size
++			&& t2_cache.shifts3d == accMLO->shiftsIs3D
++			&& t2_cache.xyz.size() == (size_t)translation_num * 3)
++		{
++			memcpy(&trans_xyz[0], t2_cache.xyz.data(), (size_t)translation_num * 3 * sizeof(XFLOAT));
++		}
++		else
++		{
++			std::vector<RFLOAT> oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
+ 
+-		int j = 0;
+-		for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
++			int j = 0;
++			for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
+ 		{
+ 			baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size, oversampled_translations_x,
+ 					oversampled_translations_y, oversampled_translations_z,
+@@ -1552,31 +2655,84 @@ void getAllSquaredDifferencesFine(
+ 				j ++;
+ 			}
+ 		}
++			if (can_cache_t2)
++			{
++				t2_cache.iter = baseMLO->iter;
++				t2_cache.optics_group = optics_group;
++				t2_cache.adaptive_os = baseMLO->adaptive_oversampling;
++				t2_cache.full_size = baseMLO->image_full_size[optics_group];
++				t2_cache.itrans_min = sp.itrans_min;
++				t2_cache.itrans_max = sp.itrans_max;
++				t2_cache.trans_num = translation_num;
++				t2_cache.pixel_size = my_pixel_size;
++				t2_cache.shifts3d = accMLO->shiftsIs3D;
++				t2_cache.xyz.assign(&trans_xyz[0], &trans_xyz[0] + (size_t)translation_num * 3);
++			}
++		}
+ 
+ 		XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : 1;
+ 
+ 		int exp_current_image_size = (baseMLO->strict_highres_exp > 0.) ? baseMLO->image_coarse_size[optics_group] : baseMLO->image_current_size[optics_group];
+-		MultidimArray<Complex > Fimg, Fimg_nomask;
+-		windowFourierTransform(op.Fimg[img_id], Fimg, exp_current_image_size);
+-
+-		for (unsigned long i = 0; i < image_size; i ++)
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++		const MultidimArray<Complex > &src_m2 = op.Fimg[img_id];
++		const long int cur_x2 = (long int)exp_current_image_size / 2 + 1;
++		const bool direct_2d_t2 = !accMLO->dataIs3D && ZSIZE(src_m2) == 1
++			&& (long int)exp_current_image_size <= YSIZE(src_m2) && cur_x2 <= XSIZE(src_m2)
++			&& sizeof(RFLOAT) == sizeof(double) && sizeof(Complex) == 2 * sizeof(double)
++			&& (unsigned long)((long int)exp_current_image_size * cur_x2) == image_size;
++		if (direct_2d_t2)
+ 		{
+-			XFLOAT pixel_correction = 1.0/scale_correction;
+-			if (baseMLO->do_ctf_correction && fabs(op.local_Fctf[img_id].data[i]) > 1e-8)
++			const XFLOAT inv_scale = (XFLOAT)1.0 / scale_correction;
++			const bool do_ctf_div = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++			const double *ctf_ptr = do_ctf_div ? (const double *)op.local_Fctf[img_id].data : nullptr;
++			const long int old_y = YSIZE(src_m2), old_x = XSIZE(src_m2);
++			const double *dm = (const double *)src_m2.data;
++			XFLOAT *dst_re = &Fimg_[img_re_offset];
++			XFLOAT *dst_im = &Fimg_[img_im_offset];
++			if (old_y == (long int)exp_current_image_size && old_x == cur_x2)
+ 			{
+-				// if ctf[i]==0, pix_corr[i] becomes NaN.
+-				// However, corr_img[i]==0, so pix-diff in kernel==0.
+-				// This is ok since originally, pix-diff==Img.real^2 + Img.imag^2,
+-				// which is ori-indep, and we subtract min_diff form ALL orients.
++				TTPrep::trans2_pack(dm, ctf_ptr, dst_re, dst_im, (size_t)image_size, inv_scale, do_ctf_div);
++			}
++			else
++			{
++				const long int top_rows = (long int)exp_current_image_size / 2;
++				for (long int y = 0; y < top_rows; y++)
++				{
++					const long int base = y * cur_x2;
++					TTPrep::trans2_pack(dm + 2L * y * old_x, do_ctf_div ? ctf_ptr + base : nullptr,
++						dst_re + base, dst_im + base, (size_t)cur_x2, inv_scale, do_ctf_div);
++				}
++				for (long int y = top_rows; y < (long int)exp_current_image_size; y++)
++				{
++					const long int sy = y - (long int)exp_current_image_size + old_y;
++					const long int base = y * cur_x2;
++					TTPrep::trans2_pack(dm + 2L * sy * old_x, do_ctf_div ? ctf_ptr + base : nullptr,
++						dst_re + base, dst_im + base, (size_t)cur_x2, inv_scale, do_ctf_div);
++				}
++			}
++		}
++		else
++#endif
++		{
++			MultidimArray<Complex > Fimg;
++			windowFourierTransform(op.Fimg[img_id], Fimg, exp_current_image_size);
+ 
+-				if (baseMLO->refs_are_ctf_corrected)
++			const XFLOAT inv_scale = (XFLOAT)1.0 / scale_correction;
++			const bool do_ctf_div = baseMLO->do_ctf_correction && baseMLO->refs_are_ctf_corrected;
++			for (unsigned long i = 0; i < image_size; i ++)
++			{
++				XFLOAT pixel_correction = inv_scale;
++				if (do_ctf_div && fabs(op.local_Fctf[img_id].data[i]) > 1e-8)
+ 				{
++					// if ctf[i]==0, pix_corr[i] becomes NaN.
++					// However, corr_img[i]==0, so pix-diff in kernel==0.
++					// This is ok since originally, pix-diff==Img.real^2 + Img.imag^2,
++					// which is ori-indep, and we subtract min_diff form ALL orients.
+ 					pixel_correction /= op.local_Fctf[img_id].data[i];
+ 				}
++				Fimg_[img_re_offset+i] = Fimg.data[i].real * pixel_correction;
++				Fimg_[img_im_offset+i] = Fimg.data[i].imag * pixel_correction;
+ 			}
+-
+-			Fimg_[img_re_offset+i] = Fimg.data[i].real * pixel_correction;
+-			Fimg_[img_im_offset+i] = Fimg.data[i].imag * pixel_correction;
+ 		}
+ 
+ 		CTOC(accMLO->timer,"translation_2");
+@@ -1637,7 +2793,9 @@ void getAllSquaredDifferencesFine(
+                     FPCMasks[exp_iclass].firstPos = newDataSize;
+ 
+                 long unsigned ihidden(0);
+-                std::vector< long unsigned > iover_transes, ihiddens;
++                thread_local std::vector< long unsigned > iover_transes, ihiddens;
++                iover_transes.clear(); ihiddens.clear();
++                iover_transes.reserve(translation_num); ihiddens.reserve(translation_num);
+ 
+                 for (long int itrans = sp.itrans_min; itrans <= sp.itrans_max; itrans++, ihidden++)
+                 {
+@@ -1904,6 +3062,13 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
+ 											AccPtrFactory ptrFactory,
+ 											int ibody)
+ {
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++	if (exp_ipass == 0 && op.tt_cand)
++	{
++		ttCandidatesToSignificant(op, sp, baseMLO);
++		return;
++	}
++#endif
+ #ifdef TIMING
+ 	if (op.part_id == baseMLO->exp_my_first_part_id)
+ 	{
+@@ -1954,31 +3119,98 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
+ 
+ 	// pdf_orientation is img_id-independent, so we keep it above img_id scope
+ 	CTIC(accMLO->timer,"get_orient_priors");
+-	AccPtr<RFLOAT> pdfs				= ptrFactory.make<RFLOAT>((size_t)((sp.iclass_max-sp.iclass_min+1) * sp.nr_dir * sp.nr_psi));
+-	pdfs.allAlloc();
++	const size_t n_orient_pdfs = (size_t)((sp.iclass_max-sp.iclass_min+1) * sp.nr_dir * sp.nr_psi);
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++	const bool orient_cacheable = baseMLO->do_skip_align || baseMLO->do_skip_rotate ||
++			baseMLO->mymodel.orientational_prior_mode == NOPRIOR;
++	bool orient_hit = false;
++	struct TTOrientPriorCache {
++		int iter = -1;
++		int mode = -1;
++		bool skip = false;
++		unsigned long ic0 = 0, ic1 = 0, id0 = 0, id1 = 0, ip0 = 0, ip1 = 0;
++		const RFLOAT *pdir0 = nullptr;
++		long int pdir0_n = 0;
++		RFLOAT pdir0_first = 0., pdir0_last = 0., pcls0 = 0.;
++		std::vector<XFLOAT> ori;
++		std::vector<unsigned char> zeros_u8;
++	};
++	static thread_local TTOrientPriorCache tl_op;
++	const bool skip_flag = baseMLO->do_skip_align || baseMLO->do_skip_rotate;
++	const RFLOAT *pdir0 = (!skip_flag && orient_cacheable) ? baseMLO->mymodel.pdf_direction[sp.iclass_min].data : nullptr;
++	const long int pdir0_n = (!skip_flag && orient_cacheable) ? baseMLO->mymodel.pdf_direction[sp.iclass_min].nzyxdim : 0;
++	const RFLOAT pdir0_first = (pdir0 && pdir0_n > 0) ? pdir0[0] : (RFLOAT)0.;
++	const RFLOAT pdir0_last = (pdir0 && pdir0_n > 0) ? pdir0[pdir0_n - 1] : (RFLOAT)0.;
++	const RFLOAT pcls0 = baseMLO->mymodel.pdf_class[sp.iclass_min];
++	if (orient_cacheable &&
++	    tl_op.iter == baseMLO->iter && tl_op.mode == baseMLO->mymodel.orientational_prior_mode &&
++	    tl_op.skip == skip_flag &&
++	    tl_op.ic0 == sp.iclass_min && tl_op.ic1 == sp.iclass_max &&
++	    tl_op.id0 == sp.idir_min && tl_op.id1 == sp.idir_max &&
++	    tl_op.ip0 == sp.ipsi_min && tl_op.ip1 == sp.ipsi_max &&
++	    tl_op.pdir0 == pdir0 && tl_op.pdir0_n == pdir0_n &&
++	    tl_op.pdir0_first == pdir0_first && tl_op.pdir0_last == pdir0_last &&
++	    tl_op.pcls0 == pcls0 &&
++	    tl_op.ori.size() == n_orient_pdfs && tl_op.zeros_u8.size() == n_orient_pdfs)
++	{
++		if (n_orient_pdfs > 0)
++		{
++			memcpy(&pdf_orientation[0], tl_op.ori.data(), n_orient_pdfs * sizeof(XFLOAT));
++			static_assert(sizeof(bool) == sizeof(unsigned char), "bool must be 1 byte");
++			memcpy(&pdf_orientation_zeros[0], tl_op.zeros_u8.data(), n_orient_pdfs);
++		}
++		orient_hit = true;
++	}
++	if (!orient_hit)
++#endif
++	{
++		AccPtr<RFLOAT> pdfs				= ptrFactory.make<RFLOAT>(n_orient_pdfs);
++		pdfs.allAlloc();
+ 
+-	for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
+-		for (unsigned long idir = sp.idir_min, iorientclass = (exp_iclass-sp.iclass_min) * sp.nr_dir * sp.nr_psi; idir <=sp.idir_max; idir++)
+-			for (unsigned long ipsi = sp.ipsi_min; ipsi <= sp.ipsi_max; ipsi++, iorientclass++)
+-			{
+-				RFLOAT pdf(0);
++		for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
++			for (unsigned long idir = sp.idir_min, iorientclass = (exp_iclass-sp.iclass_min) * sp.nr_dir * sp.nr_psi; idir <=sp.idir_max; idir++)
++				for (unsigned long ipsi = sp.ipsi_min; ipsi <= sp.ipsi_max; ipsi++, iorientclass++)
++				{
++					RFLOAT pdf(0);
+ 
+-				if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
+-					pdf = baseMLO->mymodel.pdf_class[exp_iclass];
+-				else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
+-					pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[exp_iclass], idir);
+-				else
+-					pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
++					if (baseMLO->do_skip_align || baseMLO->do_skip_rotate)
++						pdf = baseMLO->mymodel.pdf_class[exp_iclass];
++					else if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR)
++						pdf = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[exp_iclass], idir);
++					else
++						pdf = op.directions_prior[idir] * op.psi_prior[ipsi];
+ 
+-				pdfs[iorientclass] = pdf;
+-			}
++					pdfs[iorientclass] = pdf;
++				}
+ 
+-	pdfs.cpToDevice();
+-	AccUtilities::initOrientations(pdfs, pdf_orientation, pdf_orientation_zeros);
++		pdfs.cpToDevice();
++		AccUtilities::initOrientations(pdfs, pdf_orientation, pdf_orientation_zeros);
+ #if defined(_SYCL_ENABLED) && defined(USE_ONEDPL)
+-	pdf_orientation.cpToDevice();
+-	pdf_orientation_zeros.cpToDevice();
++		pdf_orientation.cpToDevice();
++		pdf_orientation_zeros.cpToDevice();
++#endif
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++		if (orient_cacheable)
++		{
++			tl_op.ori.resize(n_orient_pdfs);
++			tl_op.zeros_u8.resize(n_orient_pdfs);
++			if (n_orient_pdfs > 0)
++			{
++				memcpy(tl_op.ori.data(), &pdf_orientation[0], n_orient_pdfs * sizeof(XFLOAT));
++				memcpy(tl_op.zeros_u8.data(), &pdf_orientation_zeros[0], n_orient_pdfs);
++			}
++			tl_op.iter = baseMLO->iter;
++			tl_op.mode = baseMLO->mymodel.orientational_prior_mode;
++			tl_op.skip = skip_flag;
++			tl_op.ic0 = sp.iclass_min; tl_op.ic1 = sp.iclass_max;
++			tl_op.id0 = sp.idir_min; tl_op.id1 = sp.idir_max;
++			tl_op.ip0 = sp.ipsi_min; tl_op.ip1 = sp.ipsi_max;
++			tl_op.pdir0 = pdir0; tl_op.pdir0_n = pdir0_n;
++			tl_op.pdir0_first = pdir0_first; tl_op.pdir0_last = pdir0_last;
++			tl_op.pcls0 = pcls0;
++		}
+ #endif
++	}
+ 	CTOC(accMLO->timer,"get_orient_priors");
+ 
+ 	if(exp_ipass==0 || baseMLO->adaptive_oversampling!=0)
+@@ -2548,6 +3780,9 @@ void convertAllSquaredDifferencesToWeights(unsigned exp_ipass,
+ }
+ 
+ // ----------------------------------------------------------------------------
++#ifdef _TT_ENABLED
++#include "src/acc/tt/tt_sums_record.h"
++#endif
+ // -------------------------- storeWeightedSums -------------------------------
+ // ----------------------------------------------------------------------------
+ template<class MlClass>
+@@ -2601,13 +3836,12 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+ 
+ 	// Make local copies of weighted sums (except BPrefs, which are too big)
+ 	// so that there are not too many mutex locks below
+-	std::vector<MultidimArray<RFLOAT> > thr_wsum_pdf_direction;
++	std::vector<std::vector<std::pair<long int, RFLOAT> > > thr_wsum_pdf_direction;
+ 	std::vector<RFLOAT> thr_wsum_norm_correction, thr_wsum_pdf_class, thr_wsum_prior_offsetx_class, thr_wsum_prior_offsety_class;
+ 	RFLOAT thr_wsum_sigma2_offset, thr_sumw_group;
+-	MultidimArray<RFLOAT> thr_metadata, zeroArray;
+-	// wsum_pdf_direction is a 1D-array (of length sampling.NrDirections()) for each class
+-	zeroArray.initZeros(baseMLO->sampling.NrDirections());
+-	thr_wsum_pdf_direction.resize(baseMLO->mymodel.nr_classes * baseMLO->mymodel.nr_bodies, zeroArray);
++	MultidimArray<RFLOAT> thr_metadata;
++	// Sparse per-particle direction weights avoid O(NrDirections) alloc/zero/copy and critical-section dense adds.
++	thr_wsum_pdf_direction.resize(baseMLO->mymodel.nr_classes * baseMLO->mymodel.nr_bodies);
+ 	// sumw_group is a RFLOAT for each group
+ 	thr_sumw_group= 0.;
+ 	// wsum_pdf_class is a RFLOAT for each class
+@@ -2838,7 +4072,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+ 
+             // store partials according to indices of the relevant dimension
+             unsigned ithr_wsum_pdf_direction = baseMLO->mymodel.nr_bodies > 1 ? ibody : iclass;
+-            DIRECT_MULTIDIM_ELEM(thr_wsum_pdf_direction[ithr_wsum_pdf_direction], mydir) += p_weights[n];
++            thr_wsum_pdf_direction[ithr_wsum_pdf_direction].emplace_back(mydir, p_weights[n]);
+             thr_sumw_group                                                               += p_weights[n];
+             thr_wsum_pdf_class[iclass]                                                   += p_weights[n];
+ 
+@@ -3023,10 +4257,26 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+ 
+ 			CTIC(accMLO->timer,"translation_3");
+ 
++			const long int cur_dim = baseMLO->image_current_size[optics_group];
++			const long int cur_x = cur_dim / 2 + 1;
++			const MultidimArray<Complex > &src_m = op.Fimg[img_id];
++			const MultidimArray<Complex > &src_n = op.Fimg_nomask[img_id];
++			const bool direct_2d = !accMLO->dataIs3D && ZSIZE(src_m) == 1 && ZSIZE(src_n) == 1
++				&& YSIZE(src_m) == YSIZE(src_n) && XSIZE(src_m) == XSIZE(src_n)
++				&& cur_dim <= YSIZE(src_m) && cur_x <= XSIZE(src_m);
++
+ 			MultidimArray<Complex > Fimg, Fimg_nonmask;
+-			windowFourierTransform(op.Fimg[img_id], Fimg, baseMLO->image_current_size[optics_group]); //TODO PO isen't this already done in getFourierTransformsAndCtfs?
+-			windowFourierTransform(op.Fimg_nomask[img_id], Fimg_nonmask, baseMLO->image_current_size[optics_group]);
+-			unsigned long image_size = Fimg.nzyxdim;
++			unsigned long image_size;
++			if (direct_2d)
++			{
++				image_size = (unsigned long)cur_dim * (unsigned long)cur_x;
++			}
++			else
++			{
++				windowFourierTransform(op.Fimg[img_id], Fimg, cur_dim);
++				windowFourierTransform(op.Fimg_nomask[img_id], Fimg_nonmask, cur_dim);
++				image_size = Fimg.nzyxdim;
++			}
+ 
+ 			size_t re_offset = 0*(size_t)image_size;
+ 			size_t im_offset = 1*(size_t)image_size;
+@@ -3039,12 +4289,92 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+ #endif
+ 			Fimgs.allAlloc();
+ 
+-			for (unsigned long i = 0; i < image_size; i ++)
++			if (direct_2d)
+ 			{
+-				Fimgs[re_offset+i] = Fimg.data[i].real;
+-				Fimgs[im_offset+i] = Fimg.data[i].imag;
+-				Fimgs[re_nomask_offset+i] = Fimg_nonmask.data[i].real;
+-				Fimgs[im_nomask_offset+i] = Fimg_nonmask.data[i].imag;
++				const long int old_y = YSIZE(src_m);
++				const long int old_x = XSIZE(src_m);
++				const Complex *dm = src_m.data;
++				const Complex *dn = src_n.data;
++				XFLOAT *dst_re = &Fimgs[re_offset];
++				XFLOAT *dst_im = &Fimgs[im_offset];
++				XFLOAT *dst_nre = &Fimgs[re_nomask_offset];
++				XFLOAT *dst_nim = &Fimgs[im_nomask_offset];
++#if defined _TT_ENABLED && !defined ACC_DOUBLE_PRECISION
++				if (sizeof(RFLOAT) == sizeof(double) && sizeof(Complex) == 2 * sizeof(double))
++				{
++					if (old_y == cur_dim && old_x == cur_x)
++					{
++						TTPrep::trans3_deinterleave((const double *)dm, (const double *)dn, dst_re, dst_im, dst_nre, dst_nim, (size_t)image_size);
++					}
++					else
++					{
++						const long int top_rows = cur_dim / 2;
++						for (long int y = 0; y < top_rows; y++)
++						{
++							const long int base = y * cur_x;
++							TTPrep::trans3_deinterleave((const double *)(dm + y * old_x), (const double *)(dn + y * old_x), dst_re + base, dst_im + base, dst_nre + base, dst_nim + base, (size_t)cur_x);
++						}
++						for (long int y = top_rows; y < cur_dim; y++)
++						{
++							const long int sy = y - cur_dim + old_y;
++							const long int base = y * cur_x;
++							TTPrep::trans3_deinterleave((const double *)(dm + sy * old_x), (const double *)(dn + sy * old_x), dst_re + base, dst_im + base, dst_nre + base, dst_nim + base, (size_t)cur_x);
++						}
++					}
++				}
++				else
++#endif
++				if (old_y == cur_dim && old_x == cur_x)
++				{
++					for (unsigned long i = 0; i < image_size; i++)
++					{
++						dst_re[i] = dm[i].real;
++						dst_im[i] = dm[i].imag;
++						dst_nre[i] = dn[i].real;
++						dst_nim[i] = dn[i].imag;
++					}
++				}
++				else
++				{
++					const long int top_rows = cur_dim / 2; // 0 .. cur_dim/2 - 1 (positive freqs)
++					for (long int y = 0; y < top_rows; y++)
++					{
++						const Complex *rm = dm + y * old_x;
++						const Complex *rn = dn + y * old_x;
++						const long int base = y * cur_x;
++						for (long int x = 0; x < cur_x; x++)
++						{
++							dst_re[base + x] = rm[x].real;
++							dst_im[base + x] = rm[x].imag;
++							dst_nre[base + x] = rn[x].real;
++							dst_nim[base + x] = rn[x].imag;
++						}
++					}
++					for (long int y = top_rows; y < cur_dim; y++)
++					{
++						const long int sy = y - cur_dim + old_y;
++						const Complex *rm = dm + sy * old_x;
++						const Complex *rn = dn + sy * old_x;
++						const long int base = y * cur_x;
++						for (long int x = 0; x < cur_x; x++)
++						{
++							dst_re[base + x] = rm[x].real;
++							dst_im[base + x] = rm[x].imag;
++							dst_nre[base + x] = rn[x].real;
++							dst_nim[base + x] = rn[x].imag;
++						}
++					}
++				}
++			}
++			else
++			{
++				for (unsigned long i = 0; i < image_size; i ++)
++				{
++					Fimgs[re_offset+i] = Fimg.data[i].real;
++					Fimgs[im_offset+i] = Fimg.data[i].imag;
++					Fimgs[re_nomask_offset+i] = Fimg_nonmask.data[i].real;
++					Fimgs[im_nomask_offset+i] = Fimg_nonmask.data[i].imag;
++				}
+ 			}
+ 
+ 			Fimgs.cpToDevice();
+@@ -3293,7 +4623,34 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+ 						op.local_Minvsigma2.ydim,
+ 						op.local_Minvsigma2.zdim,
+ 						op.local_Minvsigma2.xdim-1);
++#ifdef ALTCPU
++				// without orientation priors every particle draws from one grid of rotation matrices
++				if (baseMLO->mymodel.orientational_prior_mode == NOPRIOR && baseMLO->mymodel.nr_bodies == 1 && !op.is_tomo)
++					projKernel.refs = accMLO->bundle->projectors[iproj].refs;
++#endif
+ 
++				CTIC(accMLO->timer,"wavg");
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++				// TT_RELION_WAVG=1: the three sums come from a chip as shell sums, laid into the per-pixel arrays so
++				// that the fold over Mresol_fine below reads them unchanged. One class only (the parts array is shared
++				// by the classes and the bridge overwrites it); declined (false) runs the kernel.
++				if (!(sp.iclass_min == sp.iclass_max && projKernel.mdlZ != 0 && !accMLO->dataIs3D &&
++				      TTBridge::wavgShells(
++						(const float*)projKernel.mdlComplex,
++						projKernel.mdlX, projKernel.mdlXY / projKernel.mdlX, projKernel.mdlZ,
++						projKernel.mdlInitY, projKernel.mdlInitZ,
++						projKernel.maxR, projKernel.maxR2_padded, projKernel.padding_factor,
++						projKernel.imgX, projKernel.imgY,
++						~eulers[iclass],
++						&(~trans_xyz)[trans_x_offset], &(~trans_xyz)[trans_y_offset],
++						&(~Fimgs)[re_offset], &(~Fimgs)[im_offset],
++						&(~sorted_weights)[classPos], ~ctfs, baseMLO->Mresol_fine[optics_group].data,
++						&(~wdiff2s)[sum_offset], &(~wdiff2s)[XA_offset+AAXA_pos], &(~wdiff2s)[AA_offset+AAXA_pos],
++						(double)(XFLOAT) op.significant_weight, (double)(XFLOAT) op.sum_weight, (double) part_scale,
++						baseMLO->refs_are_ctf_corrected,
++						(long)orientation_num, (long)translation_num, (long)image_size,
++						(long)(baseMLO->image_current_size[optics_group] / 2 + 1))))
++#endif
+ 				runWavgKernel(
+ 						projKernel,
+ 						~eulers[iclass],
+@@ -3319,6 +4676,7 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+ 						ctf_premultiplied,
+ 						accMLO->dataIs3D,
+ 						accMLO->classStreams[iclass]);
++				CTOC(accMLO->timer,"wavg");
+ 
+ 				AAXA_pos += image_size;
+ 				classPos += orientation_num*translation_num;
+@@ -3417,7 +4775,9 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+ 					accMLO->dataIs3D,
+ 					(baseMLO->do_grad),
+ 					ctf_premultiplied,
+-					accMLO->classStreams[iclass]);
++					accMLO->classStreams[iclass],
++					// without orientation priors every particle draws from one grid of rotation matrices
++					baseMLO->mymodel.orientational_prior_mode == NOPRIOR && baseMLO->mymodel.nr_bodies == 1 && !op.is_tomo);
+ 
+ 				CTOC(accMLO->timer,"backproject");
+ 
+@@ -3556,15 +4916,59 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+ 
+         // Calculate DLL for each particle
+         RFLOAT logsigma2 = 0.;
+-        RFLOAT remap_image_sizes = (baseMLO->mymodel.ori_size * baseMLO->mymodel.pixel_size) / (my_image_size * my_pixel_size);
+-        FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(baseMLO->Mresol_fine[optics_group])
+         {
+-            int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[optics_group], n);
+-            int ires_remapped = ROUND(remap_image_sizes * ires);
+-            // Note there is no sqrt in the normalisation term because of the 2-dimensionality of the complex-plane
+-            // Also exclude origin from logsigma2, as this will not be considered in the P-calculations
+-            if (ires > 0 && ires_remapped < XSIZE(baseMLO->mymodel.sigma2_noise[optics_group]))
+-                logsigma2 += sp.nr_images * log( 2. * PI * DIRECT_A1D_ELEM(baseMLO->mymodel.sigma2_noise[optics_group], ires_remapped));
++            const MultidimArray<int> &mres = baseMLO->Mresol_fine[optics_group];
++            const MultidimArray<RFLOAT> &s2n = baseMLO->mymodel.sigma2_noise[optics_group];
++            const RFLOAT remap_image_sizes = (baseMLO->mymodel.ori_size * baseMLO->mymodel.pixel_size) / (my_image_size * my_pixel_size);
++            const long int s2n_x = XSIZE(s2n);
++            const RFLOAT s2n_0 = s2n_x > 0 ? DIRECT_A1D_ELEM(s2n, 0) : (RFLOAT)0.;
++            const RFLOAT s2n_m = s2n_x > 1 ? DIRECT_A1D_ELEM(s2n, s2n_x / 2) : (RFLOAT)0.;
++            const RFLOAT s2n_e = s2n_x > 0 ? DIRECT_A1D_ELEM(s2n, s2n_x - 1) : (RFLOAT)0.;
++            struct TTLogSigma2Cache {
++                int iter = -1;
++                int optics_group = -1;
++                unsigned long nr_images = 0;
++                const int *mres_ptr = nullptr;
++                long int mres_n = 0;
++                const RFLOAT *s2n_ptr = nullptr;
++                long int s2n_x = 0;
++                RFLOAT remap = 0.;
++                RFLOAT s2n_0 = 0., s2n_m = 0., s2n_e = 0.;
++                RFLOAT val = 0.;
++            };
++            static thread_local TTLogSigma2Cache tl_ls2;
++            if (tl_ls2.iter == baseMLO->iter && tl_ls2.optics_group == optics_group &&
++                tl_ls2.nr_images == sp.nr_images && tl_ls2.mres_ptr == mres.data &&
++                tl_ls2.mres_n == mres.nzyxdim && tl_ls2.s2n_ptr == s2n.data &&
++                tl_ls2.s2n_x == s2n_x && tl_ls2.remap == remap_image_sizes &&
++                tl_ls2.s2n_0 == s2n_0 && tl_ls2.s2n_m == s2n_m && tl_ls2.s2n_e == s2n_e)
++            {
++                logsigma2 = tl_ls2.val;
++            }
++            else
++            {
++                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(mres)
++                {
++                    int ires = DIRECT_MULTIDIM_ELEM(mres, n);
++                    int ires_remapped = ROUND(remap_image_sizes * ires);
++                    // Note there is no sqrt in the normalisation term because of the 2-dimensionality of the complex-plane
++                    // Also exclude origin from logsigma2, as this will not be considered in the P-calculations
++                    if (ires > 0 && ires_remapped < s2n_x)
++                        logsigma2 += sp.nr_images * log( 2. * PI * DIRECT_A1D_ELEM(s2n, ires_remapped));
++                }
++                tl_ls2.iter = baseMLO->iter;
++                tl_ls2.optics_group = optics_group;
++                tl_ls2.nr_images = sp.nr_images;
++                tl_ls2.mres_ptr = mres.data;
++                tl_ls2.mres_n = mres.nzyxdim;
++                tl_ls2.s2n_ptr = s2n.data;
++                tl_ls2.s2n_x = s2n_x;
++                tl_ls2.remap = remap_image_sizes;
++                tl_ls2.s2n_0 = s2n_0;
++                tl_ls2.s2n_m = s2n_m;
++                tl_ls2.s2n_e = s2n_e;
++                tl_ls2.val = logsigma2;
++            }
+         }
+ 
+         RFLOAT dLL;
+@@ -3581,6 +4985,28 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+         thr_sum_Pmax += DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PMAX);
+ 
+ 
++#ifdef _TT_ENABLED
++		// TT_RELION_RECORD_SUMS only: this particle's sums before they are added to wsum_model.
++		if (TTSumsRecord::active()) {
++			std::vector<RFLOAT> rec_pdf_dir(baseMLO->sampling.NrDirections(), (RFLOAT)0.);
++			for (const auto &kv : thr_wsum_pdf_direction[0])
++				rec_pdf_dir[kv.first] += kv.second;
++			TTSumsRecord::particle(
++				(long)op.part_id, baseMLO->image_full_size[optics_group], baseMLO->image_current_size[optics_group],
++				(double)op.sum_weight, (double)op.significant_weight, (double)op.min_diff2,
++				XX(op.old_offset), YY(op.old_offset), XX(op.prior), YY(op.prior),
++				baseMLO->Mresol_fine[optics_group].data, (long)baseMLO->Mresol_fine[optics_group].nzyxdim,
++				baseMLO->mymodel.data_vs_prior_class[0].data, (long)baseMLO->mymodel.data_vs_prior_class[0].nzyxdim,
++				&FinePassWeights.weights[0], &FinePassWeights.rot_id[0], &FinePassWeights.rot_idx[0],
++				&FinePassWeights.trans_idx[0], &FinePassWeights.ihidden_overs[0], (long)FinePassWeights.weights.getSize(),
++				thr_wsum_sigma2_noise.data, (long)thr_wsum_sigma2_noise.nzyxdim,
++				rec_pdf_dir.data(), (long)rec_pdf_dir.size(),
++				(double)exp_wsum_norm_correction, (double)exp_wsum_scale_correction_XA, (double)exp_wsum_scale_correction_AA,
++				(double)thr_wsum_sigma2_offset, (double)thr_sumw_group, (double)dLL,
++				(double)DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_NORM),
++				(double)DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PMAX));
++		}
++#endif
+ 		// Now, inside a global_mutex, update the other weighted sums among all threads
+ 		#pragma omp critical(AccMLO_global)
+         {
+@@ -3643,8 +5069,11 @@ void storeWeightedSums(OptimisationParamters &op, SamplingParameters &sp,
+             }
+ 
+             for (int n = 0; n < baseMLO->mymodel.nr_classes * baseMLO->mymodel.nr_bodies; n++) {
+-                if (!(baseMLO->do_skip_align || baseMLO->do_skip_rotate))
+-                    baseMLO->wsum_model.pdf_direction[n] += thr_wsum_pdf_direction[n];
++                if (!(baseMLO->do_skip_align || baseMLO->do_skip_rotate)) {
++                    RFLOAT *dst = baseMLO->wsum_model.pdf_direction[n].data;
++                    for (const auto &kv : thr_wsum_pdf_direction[n])
++                        dst[kv.first] += kv.second;
++                }
+             }
+ 
+             baseMLO->wsum_model.sigma2_offset += thr_wsum_sigma2_offset;
+@@ -3836,20 +5265,26 @@ baseMLO->timer.toc(baseMLO->TIMING_ESP_DIFF2_B);
+ 			{
+ 				unsigned long weightsPerPart(baseMLO->mymodel.nr_classes * sp.nr_dir * sp.nr_psi * sp.nr_trans * sp.nr_oversampled_rot * sp.nr_oversampled_trans);
+ 
+-				op.Mweight.resizeNoCp(1,1,1, weightsPerPart);
+-
+ 				AccPtr<XFLOAT> Mweight = ptrFactory.make<XFLOAT>();
+ 
+-				Mweight.setSize(weightsPerPart);
+-				Mweight.setHostPtr(op.Mweight.data);
++#if defined(_TT_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
++				bool tt_do_CC = (baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc;
++				long unsigned tt_trans_num((sp.itrans_max - sp.itrans_min + 1) * sp.nr_oversampled_trans);
++				if (!ttCanUseCand(op, sp, baseMLO, myInstance, tt_do_CC, tt_trans_num))
++#endif
++				{
++					op.Mweight.resizeNoCp(1,1,1, weightsPerPart);
++					Mweight.setSize(weightsPerPart);
++					Mweight.setHostPtr(op.Mweight.data);
+ #if defined(_SYCL_ENABLED) && defined(USE_ONEDPL)
+-				Mweight.setStreamAccType(myInstance->getSyclDevice());
++					Mweight.setStreamAccType(myInstance->getSyclDevice());
+ #endif
+-				Mweight.deviceAlloc();
+-				deviceInitValue<XFLOAT>(Mweight, std::numeric_limits<XFLOAT>::lowest());
+-                // SHWS 7July2022: not entirely sure about how this works, but as I'm adding to the diff2 for loop over all img_id, this can no longer be a large negative value...
+-                //deviceInitValue<XFLOAT>(Mweight, 0.);
+-				Mweight.streamSync();
++					Mweight.deviceAlloc();
++					deviceInitValue<XFLOAT>(Mweight, std::numeric_limits<XFLOAT>::lowest());
++					// SHWS 7July2022: not entirely sure about how this works, but as I'm adding to the diff2 for loop over all img_id, this can no longer be a large negative value...
++					//deviceInitValue<XFLOAT>(Mweight, 0.);
++					Mweight.streamSync();
++				}
+ 
+ 				CTIC(timer,"getAllSquaredDifferencesCoarse");
+ 				getAllSquaredDifferencesCoarse<MlClass>(ipass, op, sp, baseMLO, myInstance, Mweight, ptrFactory, ibody);
+diff --git a/src/fftw.cpp b/src/fftw.cpp
+index 1a7ce755..6a461539 100644
+--- a/src/fftw.cpp
++++ b/src/fftw.cpp
+@@ -45,6 +45,32 @@
+ 
+ #include "src/macros.h"
+ #include "src/fftw.h"
++
++#include <cstdlib>
++#include <thread>
++
++static int big_array_threads = 1;
++void setBigArrayThreads(int nr_threads)
++{
++	int cap = 0;
++	bool env_set = false;
++	if (const char *env = getenv("TT_RELION_BIG_THREADS")) {
++		cap = atoi(env);
++		env_set = cap > 0;
++	}
++	if (cap <= 0) {
++		unsigned hw = std::thread::hardware_concurrency();
++		cap = hw > 0 ? std::max(1, (int)(hw / 2)) : nr_threads;
++	}
++	big_array_threads = env_set ? cap : std::max(1, std::min(nr_threads, cap));
++}
++int bigArrayThreads() { return big_array_threads; }
++
++#ifdef RELION_SINGLE_PRECISION
++#define FFTW_(name) fftwf_ ## name
++#else
++#define FFTW_(name) fftw_ ## name
++#endif
+ #include "src/args.h"
+ #include <string.h>
+ #include <math.h>
+@@ -68,7 +94,7 @@
+ 
+ // Constructors and destructors --------------------------------------------
+ FourierTransformer::FourierTransformer():
+-		plans_are_set(false)
++		plans_are_set(false), slabs(false)
+ {
+ 	init();
+ 
+@@ -86,7 +112,7 @@ FourierTransformer::~FourierTransformer()
+ }
+ 
+ FourierTransformer::FourierTransformer(const FourierTransformer& op) :
+-		plans_are_set(false)
++		plans_are_set(false), slabs(false)
+ {
+ 	// Clear current object
+ 	clear();
+@@ -146,6 +172,12 @@ void FourierTransformer::destroyPlans()
+ 			fftw_destroy_plan(fPlanForward);
+ 			fftw_destroy_plan(fPlanBackward);
+ #endif
++			if (slabs)
++			{
++				FFTW_(destroy_plan)(fPlanSlabsZ[0]);
++				FFTW_(destroy_plan)(fPlanSlabsZ[1]);
++				slabs = false;
++			}
+ 			plans_are_set = false;
+ 		}
+ 	}
+@@ -215,19 +247,39 @@ void FourierTransformer::setReal(MultidimArray<RFLOAT> &input, bool force_new_pl
+ 
+ 		#pragma omp critical(FourierTransformer_fftw_plan)
+ 		{
++			FFTW_(complex) *fourier = (FFTW_(complex)*) MULTIDIM_ARRAY(fFourier);
++			RFLOAT *real = MULTIDIM_ARRAY(*fReal);
++			// Slabs need every z slice aligned like the first one, or FFTW's SIMD plans do not apply to it.
++			slabs = ndim == 3 && bigArrayThreads() > 1 && MULTIDIM_SIZE(input) >= ((size_t)1 << 22) &&
++			        FFTW_(alignment_of)(real + YXSIZE(input)) == FFTW_(alignment_of)(real) &&
++			        FFTW_(alignment_of)((RFLOAT*)(fourier + YXSIZE(fFourier))) == FFTW_(alignment_of)((RFLOAT*)fourier) &&
++			        FFTW_(alignment_of)((RFLOAT*)(fourier + XSIZE(fFourier))) == FFTW_(alignment_of)((RFLOAT*)fourier);
++			if (slabs)
++			{
++				FFTW_(iodim) z = {N[0], (int)YXSIZE(fFourier), (int)YXSIZE(fFourier)}, x = {(int)XSIZE(fFourier), 1, 1};
++				fPlanForward = FFTW_(plan_dft_r2c_2d)(N[1], N[2], real, fourier, FFTW_ESTIMATE);
++				fPlanBackward = FFTW_(plan_dft_c2r_2d)(N[1], N[2], fourier, real, FFTW_ESTIMATE);
++				fPlanSlabsZ[0] = FFTW_(plan_guru_dft)(1, &z, 1, &x, fourier, fourier, FFTW_FORWARD, FFTW_ESTIMATE);
++				fPlanSlabsZ[1] = FFTW_(plan_guru_dft)(1, &z, 1, &x, fourier, fourier, FFTW_BACKWARD, FFTW_ESTIMATE);
++				if (fPlanSlabsZ[0] == NULL || fPlanSlabsZ[1] == NULL)
++					REPORT_ERROR("FFTW plans cannot be created");
++			}
++			else
++			{
+ #ifdef RELION_SINGLE_PRECISION
+-			fPlanForward = fftwf_plan_dft_r2c(ndim, N, MULTIDIM_ARRAY(*fReal),
+-							  (fftwf_complex*) MULTIDIM_ARRAY(fFourier), FFTW_ESTIMATE);
+-			fPlanBackward = fftwf_plan_dft_c2r(ndim, N,
+-							   (fftwf_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal),
+-							   FFTW_ESTIMATE);
++				fPlanForward = fftwf_plan_dft_r2c(ndim, N, MULTIDIM_ARRAY(*fReal),
++								  (fftwf_complex*) MULTIDIM_ARRAY(fFourier), FFTW_ESTIMATE);
++				fPlanBackward = fftwf_plan_dft_c2r(ndim, N,
++								   (fftwf_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal),
++								   FFTW_ESTIMATE);
+ #else
+-			fPlanForward = fftw_plan_dft_r2c(ndim, N, MULTIDIM_ARRAY(*fReal),
+-							 (fftw_complex*) MULTIDIM_ARRAY(fFourier), FFTW_ESTIMATE);
+-			fPlanBackward = fftw_plan_dft_c2r(ndim, N,
+-							  (fftw_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal),
+-							  FFTW_ESTIMATE);
++				fPlanForward = fftw_plan_dft_r2c(ndim, N, MULTIDIM_ARRAY(*fReal),
++								 (fftw_complex*) MULTIDIM_ARRAY(fFourier), FFTW_ESTIMATE);
++				fPlanBackward = fftw_plan_dft_c2r(ndim, N,
++								  (fftw_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal),
++								  FFTW_ESTIMATE);
+ #endif
++			}
+ 		}	
+ 		RCTOC(TIMING_FFTW_PLAN);
+ 
+@@ -335,13 +387,18 @@ void FourierTransformer::Transform(int sign)
+ 	if (sign == FFTW_FORWARD)
+ 	{
+ 		RCTIC(TIMING_FFTW_EXECUTE);
+-#ifdef RELION_SINGLE_PRECISION
+-		fftwf_execute_dft_r2c(fPlanForward,MULTIDIM_ARRAY(*fReal),
+-				(fftwf_complex*) MULTIDIM_ARRAY(fFourier));
+-#else
+-		fftw_execute_dft_r2c(fPlanForward,MULTIDIM_ARRAY(*fReal),
+-				(fftw_complex*) MULTIDIM_ARRAY(fFourier));
+-#endif
++		if (slabs)
++		{
++			FFTW_(complex) *fourier = (FFTW_(complex)*) MULTIDIM_ARRAY(fFourier);
++			#pragma omp parallel for num_threads(bigArrayThreads())
++			for (long int k = 0; k < ZSIZE(*fReal); k++)
++				FFTW_(execute_dft_r2c)(fPlanForward, MULTIDIM_ARRAY(*fReal) + k * YXSIZE(*fReal), fourier + k * YXSIZE(fFourier));
++			#pragma omp parallel for num_threads(bigArrayThreads())
++			for (long int i = 0; i < YSIZE(fFourier); i++)
++				FFTW_(execute_dft)(fPlanSlabsZ[0], fourier + i * XSIZE(fFourier), fourier + i * XSIZE(fFourier));
++		}
++		else
++			FFTW_(execute_dft_r2c)(fPlanForward, MULTIDIM_ARRAY(*fReal), (FFTW_(complex)*) MULTIDIM_ARRAY(fFourier));
+ 		RCTOC(TIMING_FFTW_EXECUTE);
+ 
+ 		// Normalisation of the transform
+@@ -354,6 +411,7 @@ void FourierTransformer::Transform(int sign)
+ 			REPORT_ERROR("No complex nor real data defined");
+ 
+ 		RCTIC(TIMING_FFTW_NORMALISE);
++		PARALLEL_IF_BIG(MULTIDIM_SIZE(fFourier))
+ 		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(fFourier)
+ 			DIRECT_MULTIDIM_ELEM(fFourier,n) /= size;
+ 		RCTOC(TIMING_FFTW_NORMALISE);
+@@ -361,13 +419,18 @@ void FourierTransformer::Transform(int sign)
+ 	else if (sign == FFTW_BACKWARD)
+ 	{
+ 		RCTIC(TIMING_FFTW_EXECUTE);
+-#ifdef RELION_SINGLE_PRECISION
+-		fftwf_execute_dft_c2r(fPlanBackward,
+-				(fftwf_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal));
+-#else
+-		fftw_execute_dft_c2r(fPlanBackward,
+-				(fftw_complex*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal));
+-#endif
++		if (slabs)
++		{
++			FFTW_(complex) *fourier = (FFTW_(complex)*) MULTIDIM_ARRAY(fFourier);
++			#pragma omp parallel for num_threads(bigArrayThreads())
++			for (long int i = 0; i < YSIZE(fFourier); i++)
++				FFTW_(execute_dft)(fPlanSlabsZ[1], fourier + i * XSIZE(fFourier), fourier + i * XSIZE(fFourier));
++			#pragma omp parallel for num_threads(bigArrayThreads())
++			for (long int k = 0; k < ZSIZE(*fReal); k++)
++				FFTW_(execute_dft_c2r)(fPlanBackward, fourier + k * YXSIZE(fFourier), MULTIDIM_ARRAY(*fReal) + k * YXSIZE(*fReal));
++		}
++		else
++			FFTW_(execute_dft_c2r)(fPlanBackward, (FFTW_(complex)*) MULTIDIM_ARRAY(fFourier), MULTIDIM_ARRAY(*fReal));
+ 		RCTOC(TIMING_FFTW_EXECUTE);
+ 	}
+ }

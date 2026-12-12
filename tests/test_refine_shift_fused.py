@@ -36,7 +36,7 @@ def test_fast_ops_shift_operands_reim_and_kchip_parity():
         assert np.array_equal(U1, U2)
         assert np.array_equal(M1, M2)
         assert np.array_equal(A21, A22)
-        assert np.allclose(nx1, nx2, rtol=0.0, atol=1e-12)
+        assert np.allclose(nx1, nx2, rtol=1e-14, atol=1e-12)   # fp64 sums in two orders: ulps apart
 
         # Reference numpy check for U, V, A2, nx
         w64 = w.astype(np.float64)

@@ -1,0 +1,279 @@
+--- a/src/projector.cpp
++++ b/src/projector.cpp
+@@ -141,110 +141,192 @@
+ 	const unsigned long int size = (unsigned long int)N * N * N;
+ 	const bool do_fourier_mask = (fourier_mask != NULL);
+ 
+-	Complex *T1 = (Complex*)malloc(sizeof(Complex) * n * n * Kx), *T2 = (Complex*)malloc(sizeof(Complex) * n * M * Kx);
+-	RFLOAT *rin = (RFLOAT*)REFFT(malloc)(sizeof(RFLOAT) * N);
+-	REFFT(complex) *pin = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
+-	REFFT(complex) *pout = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
+-	if (T1 == NULL || T2 == NULL || rin == NULL || pin == NULL || pout == NULL)
+-		REPORT_ERROR("prunedTransform: out of memory");
+-	REFFT(plan) px, pc;
++	// Cache 1D FFTW plans by N (typically one N for the whole run).
++	static int cached_N = 0;
++	static REFFT(plan) cached_px = NULL;
++	static REFFT(plan) cached_pc = NULL;
++	REFFT(plan) px = NULL, pc = NULL;
+ 	#pragma omp critical(FourierTransformer_fftw_plan)
+ 	{
+-		px = REFFT(plan_dft_r2c_1d)(N, rin, pout, FFTW_ESTIMATE);
+-		pc = REFFT(plan_dft_1d)(N, pin, pout, FFTW_FORWARD, FFTW_ESTIMATE);
++		if (cached_N == N && cached_px != NULL && cached_pc != NULL)
++		{
++			px = cached_px;
++			pc = cached_pc;
++		}
++		else
++		{
++			if (cached_px != NULL) REFFT(destroy_plan)(cached_px);
++			if (cached_pc != NULL) REFFT(destroy_plan)(cached_pc);
++			RFLOAT *rin = (RFLOAT*)REFFT(malloc)(sizeof(RFLOAT) * N);
++			REFFT(complex) *pin = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
++			REFFT(complex) *pout = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
++			if (rin == NULL || pin == NULL || pout == NULL)
++				REPORT_ERROR("prunedTransform: out of memory");
++			cached_px = REFFT(plan_dft_r2c_1d)(N, rin, pout, FFTW_ESTIMATE);
++			cached_pc = REFFT(plan_dft_1d)(N, pin, pout, FFTW_FORWARD, FFTW_ESTIMATE);
++			cached_N = N;
++			REFFT(free)(rin); REFFT(free)(pin); REFFT(free)(pout);
++			px = cached_px;
++			pc = cached_pc;
++		}
+ 	}
+ 
++	// Active (mi, jb) blocks within max_r2, BJ=8 (128 B = 2 cache lines).
++	const int BJ = 8;
++	const long int njb = (Kx + BJ - 1) / BJ;
++	std::vector<int> block_id((size_t)M * (size_t)njb, -1);
++	std::vector<std::pair<int, int> > active_blocks;
++	active_blocks.reserve((size_t)M * (size_t)njb);
++	for (int mi = 0; mi < M; mi++)
++	{
++		const int ip2 = freq[mi] * freq[mi];
++		for (int jb = 0; jb < njb; jb++)
++		{
++			const int j0 = jb * BJ;
++			if (ip2 + j0 * j0 <= max_r2)
++			{
++				block_id[(size_t)mi * (size_t)njb + (size_t)jb] = (int)active_blocks.size();
++				active_blocks.push_back(std::make_pair(mi, jb));
++			}
++		}
++	}
++	const long int n_blocks = (long int)active_blocks.size();
++
++	// Reuse persistent T2 buffer across iterations to avoid GB-scale page faults and TLB shootdowns.
++	static Complex *T2_buf = NULL;
++	static size_t T2_cap = 0;
++	const size_t T2_need = (size_t)n_blocks * (size_t)n * (size_t)BJ;
++	if (T2_need > T2_cap)
++	{
++		free(T2_buf);
++		T2_buf = (Complex*)malloc(sizeof(Complex) * T2_need);
++		if (T2_buf == NULL)
++		{
++			T2_cap = 0;
++			REPORT_ERROR("prunedTransform: out of memory");
++		}
++		T2_cap = T2_need;
++	}
++	Complex *T2 = T2_buf;
++
++	std::vector<int> ires_lut((size_t)max_r2 + 1);
++	for (int r2 = 0; r2 <= max_r2; r2++)
++		ires_lut[(size_t)r2] = ROUND(sqrt((RFLOAT)r2) / padding_factor);
++
+ 	int r_thr = bigArrayThreads() / 2;
+ 	if (r_thr < 1) r_thr = 1;
++	const int n_ps = (int)XSIZE(power_spectrum);
++	const RFLOAT *vol_ptr = MULTIDIM_ARRAY(vol);
++	const long int z0 = STARTINGZ(data), y0 = STARTINGY(data);
++	const size_t data_x = (size_t)XSIZE(data);
++	const size_t data_y = (size_t)YSIZE(data);
++	const size_t z_stride = data_y * data_x;
++	Complex *data_ptr = MULTIDIM_ARRAY(data);
++
+ 	#pragma omp parallel num_threads(r_thr)
+ 	{
+ 		RFLOAT *in = (RFLOAT*)REFFT(malloc)(sizeof(RFLOAT) * N);
+ 		REFFT(complex) *a = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
+ 		REFFT(complex) *b = (REFFT(complex)*)REFFT(malloc)(sizeof(REFFT(complex)) * N);
++		Complex *Xbuf = (Complex*)malloc(sizeof(Complex) * (size_t)n * (size_t)Kx);
++		Complex *Ybuf = (Complex*)malloc(sizeof(Complex) * (size_t)M * (size_t)BJ);
+ 		memset(in, 0, sizeof(RFLOAT) * N);
+ 		memset(a, 0, sizeof(REFFT(complex)) * N);
+ 
+-		#pragma omp for
+-		for (long int zy = 0; zy < n * n; zy++)
+-		{
+-			memcpy(in + off, MULTIDIM_ARRAY(vol) + zy * n, sizeof(RFLOAT) * n);
+-			REFFT(execute_dft_r2c)(px, in, b);
+-			memcpy(T1 + zy * Kx, b, sizeof(Complex) * Kx);
+-		}
+-
+-		#pragma omp for collapse(2)
++		// Pass 1+2 fused: X-FFT + Y-FFT per z slice (eliminates T1 completely).
++		#pragma omp for schedule(static)
+ 		for (long int z = 0; z < n; z++)
+-		for (long int j = 0; j < Kx; j++)
+ 		{
++			const RFLOAT *vslice = vol_ptr + (size_t)z * (size_t)n * (size_t)n;
+ 			for (long int y = 0; y < n; y++)
+-				memcpy(a + off + y, T1 + (z * n + y) * Kx + j, sizeof(Complex));
+-			REFFT(execute_dft)(pc, a, b);
+-			for (long int mi = 0; mi < M; mi++)
+-				memcpy(T2 + (z * M + mi) * Kx + j, b + idx[mi], sizeof(Complex));
+-		}
+-
+-		#pragma omp for collapse(2) schedule(dynamic, 64)
+-		for (long int mi = 0; mi < M; mi++)
+-		for (long int j = 0; j < Kx; j++)
+-		{
+-			const int ip = freq[mi], jp = j;
+-			if (ip * ip + jp * jp > max_r2)
+-				continue;
+-			for (long int z = 0; z < n; z++)
+-				memcpy(a + off + z, T2 + (z * M + mi) * Kx + j, sizeof(Complex));
+-			REFFT(execute_dft)(pc, a, b);
+-			for (long int mk = 0; mk < M; mk++)
+ 			{
+-				const int kp = freq[mk];
+-				if (kp * kp + ip * ip + jp * jp > max_r2)
+-					continue;
+-				// As the stock path: normalise, centre by sign, then weight and scale
+-				Complex v(b[idx[mk]][0], b[idx[mk]][1]);
+-				v /= size;
+-				if (((idx[mk] ^ idx[mi] ^ jp) & 1) != 0)
+-					v *= -1;
+-				RFLOAT weight = 1.;
+-				if (do_fourier_mask) weight = FFTW_ELEM(*fourier_mask, ROUND(kp/padding_factor), ROUND(ip/padding_factor), ROUND(jp/padding_factor));
+-				A3D_ELEM(data, kp, ip, jp) = weight * v * normfft;
++				memcpy(in + off, vslice + (size_t)y * (size_t)n, sizeof(RFLOAT) * n);
++				REFFT(execute_dft_r2c)(px, in, b);
++				memcpy(Xbuf + (size_t)y * (size_t)Kx, b, sizeof(Complex) * Kx);
++			}
++			for (long int jb = 0; jb < njb; jb++)
++			{
++				const long int j0 = jb * BJ;
++				const int jw = (j0 + BJ <= Kx) ? BJ : (int)(Kx - j0);
++				for (int jj = 0; jj < jw; jj++)
++				{
++					const long int j = j0 + jj;
++					for (long int y = 0; y < n; y++)
++					{
++						a[off + y][0] = Xbuf[(size_t)y * (size_t)Kx + (size_t)j].real;
++						a[off + y][1] = Xbuf[(size_t)y * (size_t)Kx + (size_t)j].imag;
++					}
++					REFFT(execute_dft)(pc, a, b);
++					for (long int mi = 0; mi < M; mi++)
++					{
++						Ybuf[(size_t)mi * BJ + jj].real = b[idx[mi]][0];
++						Ybuf[(size_t)mi * BJ + jj].imag = b[idx[mi]][1];
++					}
++				}
++				for (long int mi = 0; mi < M; mi++)
++				{
++					const int bid = block_id[(size_t)mi * (size_t)njb + (size_t)jb];
++					if (bid >= 0)
++						memcpy(T2 + ((size_t)bid * (size_t)n + (size_t)z) * BJ, Ybuf + (size_t)mi * BJ, sizeof(Complex) * jw);
++				}
+ 			}
+ 		}
+-		REFFT(free)(in); REFFT(free)(a); REFFT(free)(b);
+-	}
+-	#pragma omp critical(FourierTransformer_fftw_plan)
+-	{
+-		REFFT(destroy_plan)(px);
+-		REFFT(destroy_plan)(pc);
+-	}
+-	REFFT(free)(rin); REFFT(free)(pin); REFFT(free)(pout);
+-	free(T1); free(T2);
+ 
+-	// Power spectrum and high-pass filter, parallelized with thread-local shell accumulators
+-	const int n_ps = (int)XSIZE(power_spectrum);
+-	#pragma omp parallel num_threads(r_thr)
+-	{
++		// Pass 3 + fused power spectrum and high-pass filter from contiguous T2 blocks.
+ 		std::vector<RFLOAT> ps_l(n_ps, (RFLOAT)0);
+ 		std::vector<RFLOAT> cnt_l(n_ps, (RFLOAT)0);
+-		#pragma omp for schedule(static)
+-		for (long int mk = 0; mk < M; mk++)
++		#pragma omp for schedule(dynamic, 16)
++		for (long int bid = 0; bid < n_blocks; bid++)
+ 		{
+-			const int kp = freq[mk];
+-			const int k2 = kp * kp;
+-			for (long int mi = 0; mi < M; mi++)
++			const int mi = active_blocks[(size_t)bid].first;
++			const int jb = active_blocks[(size_t)bid].second;
++			const int ip = freq[mi];
++			const int ip2 = ip * ip;
++			const int im = idx[mi];
++			const long int j0 = (long int)jb * BJ;
++			int jw = (j0 + BJ <= Kx) ? BJ : (int)(Kx - j0);
++			while (jw > 0 && ip2 + (int)((j0 + jw - 1) * (j0 + jw - 1)) > max_r2) jw--;
++			const Complex *src = T2 + (size_t)bid * (size_t)n * BJ;
++
++			for (int jj = 0; jj < jw; jj++)
++			{
++				for (long int z = 0; z < n; z++)
++				{
++					a[off + z][0] = src[(size_t)z * BJ + jj].real;
++					a[off + z][1] = src[(size_t)z * BJ + jj].imag;
++				}
++				REFFT(execute_dft)(pc, a, b);
++				for (long int mk = 0; mk < M; mk++)
++				{
++					Ybuf[(size_t)mk * BJ + jj].real = b[idx[mk]][0];
++					Ybuf[(size_t)mk * BJ + jj].imag = b[idx[mk]][1];
++				}
++			}
++			const size_t y_off = (size_t)(ip - y0) * data_x + (size_t)j0;
++			for (long int mk = 0; mk < M; mk++)
+ 			{
+-				const int ip = freq[mi];
+-				const int ki2 = k2 + ip * ip;
+-				if (ki2 > max_r2) continue;
+-				for (long int j = 0; j < Kx; j++)
++				const int kp = freq[mk];
++				const int ki2 = kp * kp + ip2;
++				if (ki2 + (int)(j0 * j0) > max_r2) continue;
++				const int km = idx[mk] ^ im;
++				Complex *dst = data_ptr + (size_t)(kp - z0) * z_stride + y_off;
++				const Complex *zb = Ybuf + (size_t)mk * BJ;
++				for (int jj = 0; jj < jw; jj++)
+ 				{
+-					const int r2 = ki2 + (int)(j * j);
++					const int jp = (int)(j0 + jj);
++					const int r2 = ki2 + jp * jp;
+ 					if (r2 > max_r2) break;
++					Complex v = zb[jj];
++					v /= size;
++					if (((km ^ jp) & 1) != 0)
++						v *= -1;
+ 					RFLOAT weight = 1.;
+-					if (do_fourier_mask) weight = FFTW_ELEM(*fourier_mask, ROUND(kp/padding_factor), ROUND(ip/padding_factor), ROUND(j/padding_factor));
+-					int ires = ROUND( sqrt((RFLOAT)r2) / padding_factor );
+-					ps_l[ires] += norm(A3D_ELEM(data, kp, ip, j)) / 2.;
++					if (do_fourier_mask) weight = FFTW_ELEM(*fourier_mask, ROUND(kp/padding_factor), ROUND(ip/padding_factor), ROUND(jp/padding_factor));
++					Complex val = weight * v * normfft;
++					const int ires = ires_lut[(size_t)r2];
++					ps_l[ires] += norm(val) / 2.;
+ 					cnt_l[ires] += weight;
+-					if (r2 <= min_r2)
+-						A3D_ELEM(data, kp, ip, j) = 0;
++					dst[jj] = (r2 <= min_r2) ? Complex(0., 0.) : val;
+ 				}
+ 			}
+ 		}
+@@ -254,6 +336,8 @@
+ 			DIRECT_A1D_ELEM(power_spectrum, s) += ps_l[s];
+ 			DIRECT_A1D_ELEM(counter, s) += cnt_l[s];
+ 		}
++		free(Xbuf); free(Ybuf);
++		REFFT(free)(in); REFFT(free)(a); REFFT(free)(b);
+ 	}
+ }
+ 

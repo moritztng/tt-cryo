@@ -1,0 +1,222 @@
+diff --git a/src/ml_model.cpp b/src/ml_model.cpp
+index d847ab77..209c21fc 100644
+--- a/src/ml_model.cpp
++++ b/src/ml_model.cpp
+@@ -19,6 +19,17 @@
+  ***************************************************************************/
+ 
+ #include "src/ml_model.h"
++#include <thread>
++#include <memory>
++
++namespace {
++struct TtAsyncMrcWriter {
++	std::thread th;
++	void join() { if (th.joinable()) th.join(); }
++	~TtAsyncMrcWriter() { join(); }
++};
++static TtAsyncMrcWriter g_tt_async_mrc_writer;
++} // namespace
+ 
+ #define MOM2_INIT_CONSTANT 1
+ 
+@@ -536,8 +547,6 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
+ 		// Set correct voxel size in the header
+ 		for (int iclass = 0; iclass < nr_classes_bodies; iclass++)
+ 		{
+-			img() = Iref[iclass];
+-			img.setSamplingRateInHeader(pixel_size);
+ 			if (nr_bodies > 1)
+ 			{
+ 				fn_tmp.compose(fn_out+"_body", iclass+1, "mrc", 3);
+@@ -548,7 +557,25 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
+ 			else
+ 				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
+ 
+-			img.write(fn_tmp);
++			static const bool use_async_mrc = !(getenv("TT_RELION_ASYNC_MRC_WRITE") != NULL && atoi(getenv("TT_RELION_ASYNC_MRC_WRITE")) == 0);
++			if (use_async_mrc && fn_tmp.find("_it") != std::string::npos)
++			{
++				g_tt_async_mrc_writer.join();
++				auto img_copy = std::make_shared<Image<RFLOAT>>();
++				(*img_copy)() = Iref[iclass];
++				img_copy->setSamplingRateInHeader(pixel_size);
++				FileName fn_async = fn_tmp;
++				g_tt_async_mrc_writer.th = std::thread([img_copy, fn_async]() {
++					img_copy->write(fn_async);
++				});
++			}
++			else
++			{
++				g_tt_async_mrc_writer.join();
++				img().alias(Iref[iclass]);
++				img.setSamplingRateInHeader(pixel_size);
++				img.write(fn_tmp);
++			}
+ 		}
+ 
+ 		if (do_grad)
+@@ -1505,10 +1532,10 @@ void MlModel::writeBildFileBodies(FileName fn_bild)
+ 
+ 
+ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads, RFLOAT strict_lowres_exp,
+-		   const MultidimArray<RFLOAT> *fourier_mask)
++		   const MultidimArray<RFLOAT> *fourier_mask, bool do_transform)
+ {
+ 
+-	bool do_heavy(true);
++	bool do_heavy(do_transform);
+ 
+ 	int min_ires = -1;
+ 	if (strict_lowres_exp > 0)
+@@ -1523,32 +1550,44 @@ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads,
+ 	for (int iclass = 0; iclass < PPref.size(); iclass++)
+ 	{
+ 
++		if(PPrefRank.size() > 1)
++			do_heavy = PPrefRank[iclass];
++
+ 		MultidimArray<RFLOAT> Irefp;
++		MultidimArray<RFLOAT> *Iref_use = &Irefp;
+ 		if (nr_bodies > 1)
+ 		{
+ 			// ibody deals with overlapping bodies here, as iclass can be larger than nr_bodies when bodies overlap,
+ 			// but there are only nr_bodies Iref; ibody is the number of the original body (max nr_bodies)
+ 			int ibody = pointer_body_overlap_inv[iclass];
+-			Irefp = Iref[ibody] * masks_bodies[iclass];
+-			// Place each body with its center-of-mass in the center of the box
+-			selfTranslate(Irefp, -com_bodies[ibody], DONT_WRAP);
++			if (do_heavy)
++			{
++				Irefp = Iref[ibody] * masks_bodies[iclass];
++				// Place each body with its center-of-mass in the center of the box
++				selfTranslate(Irefp, -com_bodies[ibody], DONT_WRAP);
++			}
++			else
++			{
++				Iref_use = &Iref[ibody];
++			}
+ 		}
+-		else
++		else if (do_heavy)
+ 		{
+ 			Irefp = Iref[iclass];
+ 		}
+-
+-		if(PPrefRank.size() > 1)
+-			do_heavy = PPrefRank[iclass];
++		else
++		{
++			Iref_use = &Iref[iclass];
++		}
+ 
+ 		if (update_tau2_spectra && iclass < nr_classes * nr_bodies)
+ 		{
+-			PPref[iclass].computeFourierTransformMap(Irefp, tau2_class[iclass], current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
++			PPref[iclass].computeFourierTransformMap(*Iref_use, tau2_class[iclass], current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
+ 		}
+ 		else
+ 		{
+ 			MultidimArray<RFLOAT> dummy;
+-			PPref[iclass].computeFourierTransformMap(Irefp, dummy, current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
++			PPref[iclass].computeFourierTransformMap(*Iref_use, dummy, current_size, nr_threads, true, do_heavy, min_ires, fourier_mask, do_gpu);
+ 		}
+ 	}
+ 
+@@ -1791,7 +1830,7 @@ void MlWsumModel::initialise(MlModel &_model, FileName fn_sym, bool asymmetric_p
+ 
+ }
+ 
+-void MlWsumModel::initZeros()
++void MlWsumModel::initZeros(bool zero_bpref)
+ {
+ 
+ 	LL = 0.;
+@@ -1806,7 +1845,10 @@ void MlWsumModel::initZeros()
+ 
+ 	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
+ 	{
+-		BPref[iclass].initZeros(current_size);
++		if (zero_bpref)
++			BPref[iclass].initZeros(current_size);
++		else
++			BPref[iclass].initialiseDataAndWeight(current_size);
+ 		if (pseudo_halfsets)
+ 			BPref[iclass + nr_classes].initZeros(current_size);
+ 
+@@ -1839,7 +1881,7 @@ void MlWsumModel::initZeros()
+ 
+ }
+ 
+-unsigned long long MlWsumModel::getPackSize()
++unsigned long long MlWsumModel::getPackSize(bool with_volumes)
+ {
+ 	unsigned long long packed_size = 0;
+ 	int spectral_size = (ori_size / 2) + 1;
+@@ -1856,8 +1898,11 @@ unsigned long long MlWsumModel::getPackSize()
+ 
+ 	// for all class-related stuff
+ 	// data is complex: multiply by two!
++	if (with_volumes)
++	{
+ 	packed_size += nr_classes * nr_bodies * 2 * (unsigned long long) BPref[0].getSize(); // BPref.data
+ 	packed_size += nr_classes * nr_bodies * (unsigned long long) BPref[0].getSize(); // BPref.weight
++	}
+ 	packed_size += nr_classes * nr_bodies * (unsigned long long) nr_directions; // pdf_directions
+ 
+ 	// for pdf_class
+@@ -1878,9 +1923,9 @@ unsigned long long MlWsumModel::getPackSize()
+ #define MAX_PACK_SIZE 67101000
+ #endif
+ 
+-void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
++void MlWsumModel::pack(MultidimArray<RFLOAT> &packed, bool with_volumes)
+ {
+-	unsigned long long packed_size = getPackSize();
++	unsigned long long packed_size = getPackSize(with_volumes);
+ 
+ 	// Get memory for the packed array
+ 	packed.clear();
+@@ -1926,6 +1971,8 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+ 	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
+ 	{
+ 
++		if (with_volumes)
++		{
+ 		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
+ 		{
+ 			DIRECT_MULTIDIM_ELEM(packed, idx++) = (DIRECT_MULTIDIM_ELEM(BPref[iclass].data, n)).real;
+@@ -1938,6 +1985,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+ 			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n);
+ 		}
+ 		BPref[iclass].weight.clear();
++		}
+ 		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(pdf_direction[iclass])
+ 		{
+ 			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], n);
+@@ -1966,7 +2014,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+ 	}
+ 
+ }
+-void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
++void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed, bool with_volumes)
+ {
+ 
+ 	unsigned long long idx = 0;
+@@ -2008,6 +2056,8 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
+ 
+ 	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
+ 	{
++		if (with_volumes)
++		{
+ 		BPref[iclass].initialiseDataAndWeight(current_size);
+ 		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
+ 		{
+@@ -2018,6 +2068,7 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
+ 		{
+ 			DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n) = DIRECT_MULTIDIM_ELEM(packed, idx++);
+ 		}
++		}
+ 		pdf_direction[iclass].resize(nr_directions);
+ 		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(pdf_direction[iclass])
+ 		{

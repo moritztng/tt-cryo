@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import sys
 import queue
@@ -206,7 +207,7 @@ class _Server:
         self.lhs_key = None                 # key of the lhs this server's chip holds
         self.model_key = None               # most recently used model key (resident diff2)
         self.held_models = set()            # model keys currently cached on this chip
-        self.c = {"calls": 0, "bytes": 0, "rt_s": 0.0, "copy_s": 0.0}   # echoed into the server's exit line
+        self.c = {"calls": 0, "bytes": 0, "rt_s": 0.0, "copy_s": 0.0, "lock_s": 0.0}   # echoed into the server's exit line
         # staged hand-over (TT_RELION_STAGE): two requests may be with the server at once, each in a segment of its own
         self.segs, self.busy, self.drop = {}, [False, False], []
         self.sent = self.got = 0            # staged requests written / replies read: replies come in that order
@@ -325,11 +326,14 @@ class _Server:
         from multiprocessing import resource_tracker, shared_memory
         shm = self.shm if k is None else self.segs.get(k)
         if shm is None or shm.size < need:
+            prev_sz = shm.size if shm is not None else 0
             if shm is not None:
                 if k is not None:
                     self.drop.append(shm.name)      # the server holds every staged segment until told
                 shm.close()
-            shm = shared_memory.SharedMemory(create=True, size=need)
+            alloc_sz = max(need, (prev_sz * 3) // 2 if prev_sz else (4 * 1024 * 1024))
+            alloc_sz = (alloc_sz + 65535) & ~65535
+            shm = shared_memory.SharedMemory(create=True, size=alloc_sz)
             resource_tracker.unregister(shm._name, "shared_memory")
             if k is None:
                 self.shm = shm
@@ -379,7 +383,8 @@ class _Server:
         return out
 
 
-    def d2(self, mdl_mv, model, eul, x, y, xr, xi, w, tx, ty, pn, ref_key, prior=None, own=None, shells=None):
+    def d2(self, mdl_mv, model, eul, x, y, xr, xi, w, tx, ty, pn, ref_key, prior=None, own=None, shells=None,
+           keep=None, corr_scale=1.0):
         """Resident diff2 on this chip (device_server "d2"): float32 [R, O], row r = particle pn[r] at translation
         (tx[r], ty[r]). model = [key, X, Y, Z, initY, initZ, maxR2, pf, nvox]; the volume is shipped only when this
         chip does not hold that key.
@@ -398,13 +403,15 @@ class _Server:
         # Staged: the request is written while the chip may still run the batch before it, into the slot's own
         # segment; the server reads it the moment it has answered that one. The lock covers the writing only, and
         # the replies are read in the order the requests were written.
-        k, held = None, True
+        k, lock_held = None, True
+        t_lk0 = time.time()
         self.lock.acquire()
+        lock_wait = time.time() - t_lk0
         try:
-            held = getattr(self, "held_models", None)
-            if held is None:
-                held = self.held_models = ({self.model_key} if self.model_key is not None else set())
-            send = model[0] not in held
+            held_models = getattr(self, "held_models", None)
+            if held_models is None:
+                held_models = self.held_models = ({self.model_key} if self.model_key is not None else set())
+            send = model[0] not in held_models
             if _STAGE:
                 if send:
                     # Keep large one-time model uploads on slot 0 so slot 1 never grows to hold a 1.4 GB volume.
@@ -417,37 +424,139 @@ class _Server:
                     with self.turn:
                         k = self.busy.index(False)
                         self.busy[k] = True
-            parts = ([np.frombuffer(mdl_mv, dtype=np.float32)] if send else []) + [eul, x, y, xr, xi, w, tx, ty, pn]
+            head_parts = ([np.frombuffer(mdl_mv, dtype=np.float32)] if send else []) + [eul, x, y]
+            tail_parts = [tx, ty, pn]
             if prior is not None:
                 cap = int(prior[3])
-                parts += [np.asarray(prior[0], np.float32), np.asarray(prior[1], np.float32)]
+                tail_parts += [np.asarray(prior[0], np.float32), np.asarray(prior[1], np.float32)]
+            own_arr = None
             if own is not None:
-                nt = np.bincount(pn.astype(np.int64), minlength=N)
-                nout = int((nt * np.asarray(own)).sum())
+                own_arr = np.asarray(own, np.int64)
+                pn_i64 = pn if pn.dtype == np.int64 else pn.astype(np.int64)
+                nt = np.bincount(pn_i64, minlength=N)
+                nout = int((nt * own_arr).sum())
             nrow = 0
+            rows_f32 = False
             if shells is not None:
-                parts.append(shells[0])
-                nrow = int(((nt + 1) * np.asarray(own)).sum()) * shells[1]      # float64, on an even word after the blocks
-            need = 4 * (sum(a.size for a in parts) + ((R * O if own is None else nout) if prior is None else 3 * cap + 2 * N)
-                        + (1 + 2 * nrow if nrow else 0))
+                tail_parts.append(shells[0])
+                nrow = int(((nt + 1) * own_arr).sum()) * shells[1]
+                rows_f32 = bool(_SHELL_F32 and (not _native_wavg_fused or _native_wavg_fused_f32))
+            img_sz = N * P
+            img_bf16 = bool(_SHM_BF16)
+            img_fp16 = bool(_SHM_FP16) and not img_bf16
+            img_scale = 1.0
+            img_words = (3 * img_sz + 1) // 2 if img_bf16 else (2 * img_sz if img_fp16 else 3 * img_sz)
+            in_floats = sum(a.size for a in head_parts) + img_words + sum(a.size for a in tail_parts)
+            row_words = nrow if rows_f32 else (1 + 2 * nrow)
+            need = 4 * (in_floats + ((R * O if own is None else nout) if prior is None else 3 * cap + 2 * N)
+                        + (row_words if nrow else 0))
             t0 = time.time()
             buf = self._segment(need, k)
+            shm_name = (self.shm if k is None else self.segs[k]).name
+            if k is not None and not send:
+                self.lock.release()
+                lock_held = False
             o = 0
-            for a in parts:
+            for a in head_parts:
+                buf[o:o + a.size] = a.reshape(-1)
+                o += a.size
+            if img_bf16:
+                from tt_cryo.refine import fast_ops
+                u16 = buf[o:o + img_words].view(np.uint16)
+                keep_i32 = None if keep is None else (keep if keep.dtype == np.int32 else np.ascontiguousarray(keep, dtype=np.int32))
+                if fast_ops.gather_img3_bf16_fast(xr, xi, w, keep_i32,
+                                                  u16[0:img_sz], u16[img_sz:2 * img_sz],
+                                                  u16[2 * img_sz:3 * img_sz], corr_scale):
+                    o += img_words
+                else:
+                    def _to_bf16(a):
+                        u = np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)
+                        return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16).reshape(-1)
+                    ir_s = xr if keep is None else np.take(xr, keep, axis=1)
+                    ii_s = xi if keep is None else np.take(xi, keep, axis=1)
+                    w_s = w if keep is None else np.take(w, keep, axis=1)
+                    if corr_scale != 1.0:
+                        w_s = w_s * corr_scale
+                    u16[0:img_sz] = _to_bf16(ir_s)
+                    u16[img_sz:2 * img_sz] = _to_bf16(ii_s)
+                    u16[2 * img_sz:3 * img_sz] = _to_bf16(w_s)
+                    o += img_words
+            elif img_fp16:
+                from tt_cryo.refine import fast_ops
+                f16 = buf[o:o + img_sz].view(np.float16)
+                w_out = buf[o + img_sz:o + 2 * img_sz]
+                keep_i32 = None if keep is None else (keep if keep.dtype == np.int32 else np.ascontiguousarray(keep, dtype=np.int32))
+                amax = fast_ops.gather_img3_fp16_fast(xr, xi, w, keep_i32, f16[0:img_sz], f16[img_sz:2 * img_sz],
+                                                      w_out, corr_scale)
+                if amax is not None and amax > _FP16_SAFE:
+                    # Past float16's range: send the batch scaled by an exact power of two and let the server undo it.
+                    img_scale = _fp16_scale(amax)
+                    fast_ops.gather_img3_fp16_fast(xr, xi, w, keep_i32, f16[0:img_sz], f16[img_sz:2 * img_sz],
+                                                   w_out, corr_scale, 1.0 / img_scale)
+                elif amax is None:
+                    ir_s = xr if keep is None else np.take(xr, keep, axis=1)
+                    ii_s = xi if keep is None else np.take(xi, keep, axis=1)
+                    w_s = w if keep is None else np.take(w, keep, axis=1)
+                    if corr_scale != 1.0:
+                        w_s = w_s * corr_scale
+                    amax = max(float(np.abs(ir_s).max(initial=0.0)), float(np.abs(ii_s).max(initial=0.0)))
+                    if amax > _FP16_SAFE:
+                        img_scale = _fp16_scale(amax)
+                        ir_s, ii_s = ir_s / img_scale, ii_s / img_scale
+                    f16[0:img_sz] = ir_s.astype(np.float16).reshape(-1)
+                    f16[img_sz:2 * img_sz] = ii_s.astype(np.float16).reshape(-1)
+                    w_out[:] = w_s.reshape(-1)
+                o += img_words
+            elif keep is not None:
+                from tt_cryo.refine import fast_ops
+                keep_i32 = keep if keep.dtype == np.int32 else np.ascontiguousarray(keep, dtype=np.int32)
+                if fast_ops.gather_img3_fast(xr, xi, w, keep_i32,
+                                             buf[o:o + img_sz], buf[o + img_sz:o + 2 * img_sz],
+                                             buf[o + 2 * img_sz:o + 3 * img_sz], corr_scale):
+                    o += 3 * img_sz
+                else:
+                    np.take(xr, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P)); o += img_sz
+                    np.take(xi, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P)); o += img_sz
+                    np.take(w, keep, axis=1, out=buf[o:o + img_sz].reshape(N, P))
+                    if corr_scale != 1.0:
+                        buf[o:o + img_sz] *= corr_scale
+                    o += img_sz
+            else:
+                buf[o:o + img_sz] = xr.reshape(-1); o += img_sz
+                buf[o:o + img_sz] = xi.reshape(-1); o += img_sz
+                if corr_scale != 1.0:
+                    np.multiply(w.reshape(-1), corr_scale, out=buf[o:o + img_sz])
+                else:
+                    buf[o:o + img_sz] = w.reshape(-1)
+                o += img_sz
+            for a in tail_parts:
                 buf[o:o + a.size] = a.reshape(-1)
                 o += a.size
             t1 = time.time()
-            req = {"op": "d2", "shm": (self.shm if k is None else self.segs[k]).name, "dims": [N, R, O, P],
+            if not lock_held:
+                t_lk1 = time.time()
+                self.lock.acquire()
+                lock_wait += time.time() - t_lk1
+                lock_held = True
+            req = {"op": "d2", "shm": shm_name, "dims": [N, R, O, P],
                    "model": model, "model_sent": send,
                    "client": self.c}
+            if img_bf16:
+                req["img_bf16"] = 1
+            elif img_fp16:
+                req["img_fp16"] = 1
+                if img_scale != 1.0:
+                    req["img_scale"] = img_scale
             if ref_key is not None:
                 req["ref_key"] = ref_key
             if prior is not None:
                 req["prior"] = [float(prior[2]), cap]
             if own is not None:
-                req["own"], req["own_out"] = [int(v) for v in own], nout
+                req["own"], req["own_out"] = (own if isinstance(own, list) else [int(v) for v in own]), nout
             if nrow:
                 req["shells"], req["rows_out"] = int(shells[1]), nrow
+                if rows_f32:
+                    req["rows_f32"] = 1
             if k is not None:
                 req["staged"] = 1
                 if self.drop:
@@ -461,7 +570,7 @@ class _Server:
             if k is not None:
                 my, self.sent = self.sent, self.sent + 1
                 self.lock.release()
-                held = False
+                lock_held = False
                 with self.turn:
                     while self.got != my:
                         self.turn.wait()
@@ -480,14 +589,30 @@ class _Server:
             if ans[:1] != ["ok"]:
                 raise RuntimeError("device server died, rc=%s" % self.p.poll())
             t2 = time.time()
-            if own is not None:
-                cut = np.cumsum(nt * np.asarray(own))[:-1]
-                out = [b.reshape(t_, -1) for b, t_ in zip(np.split(buf[o:o + nout].copy(), cut), nt)]
+            if own is not None and prior is None:
+                own_list = own if isinstance(own, list) else [int(v) for v in own]
+                nt_list = nt.tolist()
+                flat = buf[o:o + nout].copy()
+                out = []
+                pos = 0
+                for t_, n_ in zip(nt_list, own_list):
+                    sz = t_ * n_
+                    out.append(flat[pos:pos + sz].reshape(t_, n_))
+                    pos += sz
                 if nrow:
-                    at = (o + nout + 1) & ~1
-                    cut = np.cumsum((nt + 1) * np.asarray(own) * shells[1])[:-1]
-                    out = (out, [b.reshape(n_, t_ + 1, -1) for b, n_, t_ in
-                                 zip(np.split(buf[at:at + 2 * nrow].view(np.float64).copy(), cut), own, nt)])
+                    if rows_f32:
+                        rbuf = buf[o + nout:o + nout + nrow].copy()
+                    else:
+                        at = (o + nout + 1) & ~1
+                        rbuf = buf[at:at + 2 * nrow].view(np.float64).copy()
+                    sh_s = shells[1]
+                    rows_out = []
+                    pos = 0
+                    for t_, n_ in zip(nt_list, own_list):
+                        sz = n_ * (t_ + 1) * sh_s
+                        rows_out.append(rbuf[pos:pos + sz].reshape(n_, t_ + 1, sh_s))
+                        pos += sz
+                    out = (out, rows_out)
             elif prior is None:
                 out = buf[o:o + R * O].reshape(R, O).copy()
             elif int(ans[1]) < 0:
@@ -516,8 +641,9 @@ class _Server:
                 c["bytes"] += need
                 c["rt_s"] = round(c["rt_s"] + t2 - t1, 4)
                 c["copy_s"] = round(c["copy_s"] + t1 - t0 + time.time() - t2, 4)
+                c["lock_s"] = round(c.get("lock_s", 0.0) + lock_wait, 4)
         finally:
-            if held:
+            if lock_held:
                 self.lock.release()
             if k is not None:
                 with self.turn:
@@ -681,21 +807,66 @@ class _Server:
         """A batch of the back-projection into this chip's resident volume (device_server "splat"): arrays as
         splat.Host.batch takes them (eul, wimg, cnt, timg, tw, rows), cap / icap the planes and images a chip holds
         at once."""
-        from tt_cryo.refine import splat
+        from tt_cryo.refine import fast_ops, splat
         dims = (len(arrays[0]), len(arrays[3]), len(arrays[5]), r)
+        bf16 = os.environ.get("TT_RELION_SPLAT_BF16", "0") not in ("", "0")
 
         def fill(mem):
-            for v, a in zip(splat.views(mem, *dims), arrays):
-                v[:] = a
+            vs = splat.views(mem, *dims, bf16=bf16)
+            for i, (v, a) in enumerate(zip(vs, arrays)):
+                if bf16 and i == 5:
+                    fast_ops.pack_f32_to_bf16_u32(a, v)
+                else:
+                    v[:] = a
 
         with self.lock:
-            self._alone({"op": "splat", "dims": [*dims, pf, cap, icap]}, 4 * splat.words(*dims), fill)
+            self.splat_rp = (int(r), int(pf))
+            req = {"op": "splat", "dims": [*dims, pf, cap, icap]}
+            if bf16:
+                req["bf16"] = 1
+            self._alone(req, 4 * splat.words(*dims, bf16=bf16), fill)
 
     def splat_read(self, shape, init):
         """This chip's back-projection volume, float64 [Z, Y, X, 3] in RELION's layout; the chip starts again from zero."""
         with self.lock:
             mem = self._alone({"op": "splat_read", "dims": [*shape, *init]}, 8 * 3 * int(np.prod(shape)), lambda mem: None)
             return np.ndarray((*shape, 3), np.float64, mem).copy()
+
+    def splat_read_into(self, out, shape, init, out_lock):
+        """Read compact cubes directly from shm and accumulate into out [Z, Y, X, 3] (float32 or float64)."""
+        from tt_cryo.refine import fast_ops, splat
+        rp = getattr(self, "splat_rp", None)
+        if rp is None:
+            return
+        r, pf = rp
+        use_f32 = (out.dtype == np.float32)
+        use_bf16 = use_f32 and os.environ.get("TT_RELION_SPLAT_READ_BF16", "0") not in ("", "0")
+        elem_bytes = 2 if use_bf16 else (4 if use_f32 else 8)
+        org_def = splat.cubes(r, pf, splat.CUBE)
+        def _cube_stride(c_val):
+            n_el = ((c_val + 1) ** 3) * 3
+            return (n_el + 1) & ~1 if use_bf16 else n_el
+        need = 16 + elem_bytes * len(org_def) * _cube_stride(splat.CUBE)
+        if r <= 32:
+            need = max(need, 16 + elem_bytes * len(splat.cubes(r, pf, 8)) * _cube_stride(8))
+        req = {"op": "splat_read", "dims": [*shape, *init], "compact": 1}
+        if use_bf16:
+            req["bf16_read"] = 1
+        elif use_f32:
+            req["f32"] = 1
+        with self.lock:
+            mem = self._alone(req, need, lambda mem: None)
+            C, n_cubes = (int(v) for v in np.ndarray((2,), np.int64, mem))
+            if n_cubes <= 0:
+                return
+            S = C + 1
+            org = org_def if C == splat.CUBE else splat.cubes(r, pf, C)
+            if use_bf16:
+                sums = np.ndarray((n_cubes, (S**3 * 3 + 1) & ~1), np.uint16, mem, 16)
+            else:
+                sums = np.ndarray((n_cubes, S**3 * 3), np.float32 if use_f32 else np.float64, mem, 16)
+            with out_lock:
+                fast_ops.splat_add_cubes_fast(out, sums, org, shape, init, S)
 
 
 class _ModelMiss(Exception):
@@ -886,8 +1057,12 @@ def _idle(full=False, guests=True):
     """Staged hand-over, under _glock: a chip with nothing on it, or, for a full batch, one that runs a batch and has
     none waiting behind it (that batch is then with the server before the chip is free). Ties go to the chip whose
     running batch started earliest (finishes soonest). With every chip of the rank running, an idle chip of another
-    rank comes before the place behind a running batch (_guest)."""
-    s = min(_srv, key=lambda v: (v.inflight, getattr(v, "t_sent", 0.0)))
+    rank comes before the place behind a running batch (_guest). Chips running an exclusive op (_alone_busy, e.g.
+    splat) are skipped so d2 batches do not block behind self.lock."""
+    avail = [v for v in _srv if not getattr(v, "_alone_busy", False)]
+    if not avail:
+        return _guest() if (_GUEST_IDLE and guests) else None
+    s = min(avail, key=lambda v: (v.inflight, getattr(v, "t_sent", 0.0)))
     if s.inflight and _GUEST_IDLE and guests:
         s = _guest() or s
     return s if s.inflight == 0 or (full and s.inflight == 1) else None
@@ -931,21 +1106,57 @@ def splat_batch(eul, wimg, cnt, timg, tw, rows, O, K, n, r, pf):
     from tt_cryo.refine import splat
     arrays = [np.frombuffer(b, dtype, int(np.prod(shape))).reshape(shape) for b, (_, dtype, shape) in zip((eul, wimg, cnt, timg, tw, rows), splat.fields(O, K, n, r))]
     s = _server()
+    with _gcv:
+        s._alone_busy = True
     try:
         s.splat(arrays, r, int(pf), _SPLAT_BATCH, _SPLAT_BATCH // 2)
         s.splats = True
     finally:
+        with _gcv:
+            s._alone_busy = False
+            _gcv.notify_all()
         _done(s)
 
 
 def splat_volume(out_mv, Z, Y, X, init_z, init_y):
-    """Adds the volumes of this rank's chips to out, float64 [Z, Y, X, 3] (voxel (x, y, z) at [z - init_z, y - init_y,
-    x]; real, imag, weight). The chips start again from zero."""
-    out = np.frombuffer(out_mv, np.float64, Z * Y * X * 3).reshape(Z, Y, X, 3)
-    for s in _srv:
-        if getattr(s, "splats", False):
+    """Adds the volumes of this rank's chips to out, [Z, Y, X, 3] float32 or float64 (voxel (x, y, z) at
+    [z - init_z, y - init_y, x]; real, imag, weight). The chips start again from zero."""
+    dt = np.float32 if out_mv.nbytes == Z * Y * X * 3 * 4 else np.float64
+    out = np.frombuffer(out_mv, dt, Z * Y * X * 3).reshape(Z, Y, X, 3)
+    active = [s for s in _srv if getattr(s, "splats", False)]
+    if not active:
+        return
+    out_lock = threading.Lock()
+    if len(active) == 1:
+        s = active[0]
+        if hasattr(s, "splat_read_into") and getattr(s, "splat_rp", None) is not None:
+            s.splat_read_into(out, (Z, Y, X), (init_z, init_y), out_lock)
+        else:
             out += s.splat_read((Z, Y, X), (init_z, init_y))
-            s.splats = False
+        s.splats = False
+        return
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    def _read_one(s, dst=out):
+        if hasattr(s, "splat_read_into") and getattr(s, "splat_rp", None) is not None:
+            s.splat_read_into(dst, (Z, Y, X), (init_z, init_y), out_lock)
+        else:
+            vol = s.splat_read((Z, Y, X), (init_z, init_y))
+            with out_lock:
+                dst += vol
+    use_compact = all(hasattr(s, "splat_read_into") and getattr(s, "splat_rp", None) is not None for s in active)
+    env_w = os.environ.get("TT_RELION_SPLAT_READ_WORKERS", "")
+    if env_w and int(env_w) > 0:
+        n_workers = min(len(active), int(env_w))
+    elif use_compact:
+        vol_bytes = Z * Y * X * (12 if dt == np.float32 else 24)
+        n_workers = min(len(active), 2) if vol_bytes > (1 << 30) else len(active)
+    else:
+        n_workers = 1 if (Z * Y * X * 24 > (1 << 30)) else len(active)
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = {pool.submit(_read_one, s): s for s in active}
+        for fut in as_completed(futs):
+            fut.result()
+            futs[fut].splats = False
 
 
 def _matmul(lhs, rhs, lhs_key=None, sum0=False):
@@ -1039,21 +1250,65 @@ _PIX_DROP = os.environ.get("TT_RELION_PIX_DROP", "1") not in ("", "0")
 _support_of = {}        # pixel grid -> bool [P], the pixels some particle has weighted. It only grows.
 
 
+_pix_coords_cache = {}
+_pix_id_set = set()
+_shells_cache = {}
+_mkey_cache = [None, None]
+
+
+def _pixel_coords(image_size, imgX, imgY, maxR):
+    """Cached (x, y, xy_hex) float32 Fourier pixel coordinates for a given image grid."""
+    key = (int(image_size), int(imgX), int(imgY), int(maxR))
+    ent = _pix_coords_cache.get(key)
+    if ent is not None:
+        return ent
+    import hashlib
+    pix = np.arange(image_size, dtype=np.int64)
+    x = (pix % imgX).astype(np.float32)
+    yi = pix // imgX
+    y = np.where(yi > maxR, yi - imgY, yi).astype(np.float32)
+    xy_hex = hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16]
+    ent = (x, y, xy_hex)
+    _pix_id_set.add((id(x), id(y)))
+    _pix_coords_cache[key] = ent
+    return ent
+
+
 def _support(x, y, corr):
     """-> the indices of the pixels to hand over (ascending), or None for all of them. One set per pixel grid: a
     batch that weights a pixel outside it widens it, so the chip sees few distinct sets and never a wrong one."""
     if not _PIX_DROP:
         return None
+    pkey = (id(x), id(y))
+    key = pkey if pkey in _pix_id_set else (x.size, hash(x.tobytes()), hash(y.tobytes()))
+    ent = _support_of.get(key)
+    if ent is not None:
+        keep, keep_idx, inv_idx = ent
+        if inv_idx.size == 0:
+            return None
+        from tt_cryo.refine import fast_ops
+        c2 = np.asarray(corr, np.float32).reshape(-1, x.size)
+        if not fast_ops.any_nonzero_cols_fast(c2, inv_idx):
+            return keep_idx
     nz = np.asarray(corr).reshape(-1, x.size).any(axis=0)
-    key = (x.size, hash(x.tobytes()), hash(y.tobytes()))
     with _lock:
-        keep = _support_of.get(key)
+        ent = _support_of.get(key)
+        keep = None if ent is None else ent[0]
         if keep is None or nz[~keep].any():
-            keep = _support_of[key] = nz if keep is None else keep | nz
-    return None if keep.all() or not keep.any() else np.flatnonzero(keep)
+            keep = nz if keep is None else keep | nz
+            if keep.all() or not keep.any():
+                keep_idx, inv_idx = None, np.empty(0, np.int32)
+            else:
+                keep_idx = np.flatnonzero(keep).astype(np.int32)
+                inv_idx = np.flatnonzero(~keep).astype(np.int32)
+            _support_of[key] = (keep, keep_idx, inv_idx)
+        else:
+            keep_idx = ent[1]
+    return keep_idx
 
 
 _eul_seen = [None, None]
+_xy_keep_cache = {}
 
 
 def _eul_hex(eul):
@@ -1074,35 +1329,64 @@ def _resident_d2(mdl_mv, eul, x, y, img_r, img_i, corr, tx, ty, pn, geom, shared
     import hashlib
     mdlX, mdlY, mdlZ = geom[:3]
     nvox = mdlX * mdlY * (mdlZ if mdlZ > 0 else 1)
-    model = [hashlib.sha256(repr(_model_key(mdl_mv, geom)).encode()).hexdigest(), *geom, nvox]
+    mkey = _model_key(mdl_mv, geom)
+    if _mkey_cache[0] == mkey:
+        mhex = _mkey_cache[1]
+    else:
+        mhex = hashlib.sha256(repr(mkey).encode()).hexdigest()
+        _mkey_cache[:] = [mkey, mhex]
+    model = [mhex, *geom, nvox]
     f32 = lambda a: np.asarray(a, np.float32)  # noqa: E731
     keep = _support(x, y, corr)
-    if keep is not None:
-        x, y = x[keep], y[keep]
-        img_r, img_i, corr = (np.asarray(a).reshape(-1, a.shape[-1])[:, keep] for a in (img_r, img_i, corr))
+    img_r = f32(img_r).reshape(-1, x.size)
+    img_i = f32(img_i).reshape(-1, x.size)
+    corr_2d = f32(corr).reshape(-1, x.size)
+    xyk = (id(x), id(y), None if keep is None else id(keep))
+    xy_ent = _xy_keep_cache.get(xyk)
+    if xy_ent is None:
+        xk, yk = (x, y) if keep is None else (x[keep], y[keep])
+        xy_hex = hashlib.sha256(xk.tobytes() + yk.tobytes()).hexdigest()[:16]
+        if len(_xy_keep_cache) >= 64:
+            _xy_keep_cache.clear()
+        xy_ent = _xy_keep_cache[xyk] = (xk, yk, xy_hex)
+    x, y, xy_hex = xy_ent
     rows = shells is not None
     if rows:
-        ires = shells[0] if keep is None else shells[0][keep]
-        shells = None if np.asarray(corr)[:, ires < 0].any() else (f32(ires), shells[1])
-    args = (mdl_mv, model, eul, x, y, f32(img_r), f32(img_i), f32(corr) * 0.5, f32(tx), f32(ty), f32(pn),
-            "%s.%s.%d.%s.%d" % (model[0], _eul_hex(eul), x.size,
-                                hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16], geom[5]) if shared else None,
-            None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP), own) + ((shells,) if shells is not None else ())
+        skey = (id(shells[0]), None if keep is None else id(keep))
+        sent = _shells_cache.get(skey)
+        if sent is None:
+            ires = shells[0] if keep is None else shells[0][keep]
+            neg_local = np.flatnonzero(ires < 0)
+            neg_orig = (neg_local if keep is None else keep[neg_local]).astype(np.int32)
+            sent = _shells_cache[skey] = (f32(ires), neg_orig)
+        ires_f32, neg_orig = sent
+        from tt_cryo.refine import fast_ops
+        shells = None if (neg_orig.size > 0 and fast_ops.any_nonzero_cols_fast(corr_2d, neg_orig)) else (ires_f32, shells[1])
+    ref_key = ("%s.%s.%d.%s.%d" % (model[0], _eul_hex(eul), x.size, xy_hex, geom[5]) if shared else None)
+    prior_arg = None if prior is None else (f32(prior[0]), f32(prior[1]), float(prior[2]), _CAND_CAP)
+    tail = (f32(tx), f32(ty), pn, ref_key, prior_arg, own) + ((shells,) if shells is not None else ())
     wrap = (lambda got: (got, None)) if rows and shells is None else (lambda got: got)
     s = _server()
+    def _call(srv):
+        if isinstance(srv, _Server):
+            return srv.d2(mdl_mv, model, eul, x, y, img_r, img_i, corr_2d, *tail, keep=keep, corr_scale=0.5)
+        ir_s = img_r if keep is None else img_r[:, keep]
+        ii_s = img_i if keep is None else img_i[:, keep]
+        c_s = (corr_2d if keep is None else corr_2d[:, keep]) * 0.5
+        return srv.d2(mdl_mv, model, eul, x, y, ir_s, ii_s, c_s, *tail)
     try:
         if getattr(s, "guest", False):
             try:
                 if model[0] not in s.held_models:
                     raise _NotHeld
-                return wrap(s.d2(*args))
+                return wrap(_call(s))
             except _NotHeld:        # the model changed since the chip was picked: one of the rank's own
                 _done(s)
                 s = _server(own=True)
         try:
-            return wrap(s.d2(*args))
+            return wrap(_call(s))
         except _ModelMiss:
-            return wrap(s.d2(*args))
+            return wrap(_call(s))
     finally:
         _done(s)
 
@@ -1595,7 +1879,17 @@ def _wavg_fused(fine, w, g, ires, shells, re, im, tx, ty, why=None, ref0=None):
 # (TT_RELION_OWN_DIRECT only) and the wavg sums are made from them on the host: no wavg request, no second projection.
 # A particle whose fine pass does not carry them (_wavg_fused) goes the TT_RELION_WAVG way, or to RELION's kernel.
 _WAVG_FUSED = int(os.environ.get("TT_RELION_WAVG_FUSED", "") or 0)
+_SHELL_F32 = os.environ.get("TT_RELION_SHELL_F32", "1") not in ("", "0")
+_SHM_BF16 = os.environ.get("TT_RELION_SHM_BF16", "0") not in ("", "0")
+_SHM_FP16 = os.environ.get("TT_RELION_SHM_FP16", "0") not in ("", "0")
+_FP16_SAFE = 65504.0    # float16's largest finite value
+
+
+def _fp16_scale(amax):
+    """The power of two that brings amax to at most 2**15, so a scaled float16 copy is finite and exact to undo."""
+    return 2.0 ** max(0, math.ceil(math.log2(amax / 32768.0)))
 _native_wavg_fused = False  # set True by tt_bridge.cpp when it consumes (res, rows) natively
+_native_wavg_fused_f32 = False  # set True by tt_bridge.cpp when it accepts float32 rows natively
 _fine_grid = {}      # (image_size, imgX, imgY) -> (ires [P], shells), pre-populated or from first wavg call
 
 
@@ -1733,24 +2027,26 @@ def diff2_coarse_batch(mdl, eul, tx, ty, pn, img_r, img_i, corr,
     one product of [R, 2P] by [2P, O]; |ref|^2_w is one product of [N, P] by [P, O]; |shift|^2_w is a row
     norm. Entry for entry this equals N calls of diff2_coarse, which tests/test_batch.py checks.
     """
-    t = _torch()
     image_size = img_r.shape[1]
     pn = np.asarray(pn, np.int64)
+    rows_of = pn
+    if _RESIDENT and _BACKEND == "ttnn":
+        eul_np = np.ascontiguousarray(eul, dtype=np.float32).reshape(-1, 9)
+        x_np, y_np, _ = _pixel_coords(image_size, imgX, imgY, maxR)
+        args = (mdl, eul_np, x_np, y_np, img_r, img_i, corr, tx, ty, pn,
+                (mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR2_padded, padding_factor))
+        if own is not None:
+            return _resident_d2(*args, shared=False, prior=prior, own=own, shells=shells)
+        got = _resident_d2(*args, shared=shared, prior=prior)
+        if got is None:                         # more candidates than the segment holds: the dense matrix, cut here
+            got = _window(_resident_d2(*args, shared=shared), prior[0], prior[1], pn, len(img_r), prior[2])
+        return got
+    t = _torch()
     eul = t.from_numpy(np.ascontiguousarray(eul, dtype=np.float32).reshape(-1, 9))
     pix = t.arange(image_size, dtype=t.int64)
     x = (pix % imgX).to(t.float32)
     yi = pix // imgX
     y = t.where(yi > maxR, yi - imgY, yi).to(t.float32)
-    rows_of = pn
-    if _RESIDENT and _BACKEND == "ttnn":
-        args = (mdl, eul.numpy(), x.numpy(), y.numpy(), img_r, img_i, corr, tx, ty, pn,
-                (mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR2_padded, padding_factor))
-        if own is not None:
-            return _resident_d2(*args, shared=False, own=own, shells=shells)
-        got = _resident_d2(*args, shared=shared, prior=prior)
-        if got is None:                         # more candidates than the segment holds: the dense matrix, cut here
-            got = _window(_resident_d2(*args, shared=shared), prior[0], prior[1], pn, len(img_r), prior[2])
-        return got
     ref_r, ref_i, ref_a2, ref_key = _shared_refs(t, mdl, eul, x, y,
                                 (mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR2_padded, padding_factor), shared)
     pn = t.from_numpy(pn)
@@ -1855,6 +2151,7 @@ _TILE_ROWS = 512
 # so any non-zero TT_RELION_OWN_FORM sends every batch of own sets there.
 _OWN_FORM = int(os.environ.get("TT_RELION_OWN_FORM", "0") or "0")
 _OWN_DIRECT = os.environ.get("TT_RELION_OWN_DIRECT", "") not in ("", "0")
+_OWN_CAND = os.environ.get("TT_RELION_OWN_CAND", "1") not in ("", "0")
 
 
 def _use_own(batch, same):
@@ -2066,6 +2363,7 @@ def _batch_line():
           f"rank_cpu_s={time.process_time():.1f} bridge_cpu_s={_cpu['C']:.1f}+{_cpu['F']:.1f} "
           f"lead_s={_stats['lead_s']:.1f} share_s={_stats['share_s']:.1f} "
           f"copy_s={sum(s_.c.get('copy_s', 0) for s_ in _srv):.1f} "
+          f"lock_s={sum(s_.c.get('lock_s', 0) for s_ in _srv):.1f} "
           f"rt_s={sum(s_.c.get('rt_s', 0) for s_ in _srv):.1f} "
           f"lead_cpu_s={_stats['lead_cpu_s']:.1f} "
           f"wait_s={_waits['stand']:.1f}+{_waits['queue']:.1f}+{_waits['chip']:.1f}+{_waits['wake']:.1f} "
@@ -2162,12 +2460,12 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                     same = _shared(batch)
                     st = lambda k: np.stack([b[k] for b in batch])  # noqa: E731
                     cat = lambda k: np.concatenate([b[k] for b in batch])  # noqa: E731
-                    cand = prior is not None and same        # own orientation sets: the window is cut per block here
                     own = _use_own(batch, same)
+                    cand = (prior is not None) and (same or (own and _OWN_CAND))
                     res = diff2_coarse_batch(mdl_mv, batch[0]["eul"] if same else cat("eul"), cat("tx"), cat("ty"),
                                              np.repeat(np.arange(len(batch)), [b["tx"].size for b in batch]),
                                              st("ir"), st("ii"), st("w"), *geom, shared=same,
-                                             prior=(batch[0]["lo"], cat("lt"), prior[2]) if cand else None,
+                                             prior=(batch[0]["lo"] if same else cat("lo"), cat("lt"), prior[2]) if cand else None,
                                              own=[len(b["eul"]) for b in batch] if own else None,
                                              **({"shells": shells} if own and shells is not None else {}))
                     if own and shells is not None:
@@ -2258,6 +2556,25 @@ def native_claim(full, peek):
     return True
 
 
+def _use_own_counts(on, tn, same):
+    """Fast equivalent of _use_own(batch, same) using on/tn int64 arrays directly (no per-particle dicts)."""
+    if not _OWN_FORM or same or not _RESIDENT or _BACKEND != "ttnn":
+        return False
+    if int(tn.max()) > 512:
+        return False
+    if _OWN_FORM == 1 or _OWN_DIRECT:
+        return True
+    if len(tn) < 2:
+        return False
+    o_sum = int(on.sum())
+    if o_sum < _OWN_FORM:
+        return False
+    o_max = int(on.max())
+    on_pad = -(-o_max // 32) * 32
+    on_pad = on_pad if on_pad <= 256 else -(-on_pad // 256) * 256
+    return on_pad <= 1024 and len(tn) * on_pad <= 2 * o_sum
+
+
 def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv, lt_mv, tn_mv, ir_mv, ii_mv, w_mv,
                  fine, waits):
     """One batch the bridge cut and stacked. on [N] and tn [N]: orientations and translations each particle brought;
@@ -2271,51 +2588,59 @@ def native_batch(mdl_mv, geom, window, same, eul_mv, lo_mv, on_mv, tx_mv, ty_mv,
         f32 = lambda mv: np.frombuffer(mv, dtype=np.float32)  # noqa: E731
         on, tn = (np.frombuffer(mv, dtype=np.int64) for mv in (on_mv, tn_mv))
         n = len(tn)
-        cuts_t, cuts_o = np.concatenate([[0], np.cumsum(tn)]), np.concatenate([[0], np.cumsum(on)])
         tx, ty = f32(tx_mv), f32(ty_mv)
         if same:
             eul, lo, eh = _orient(eul_mv, int(on[0]), None if window is None else f32(lo_mv))
-            batch = [{"eul": eul, "eh": eh, "tx": tx[a:b]} for a, b in zip(cuts_t, cuts_t[1:])]
-            same = _shared(batch)
+            if n == 1 and int(on[0]) <= 1024 and _OWN_DIRECT and _use_own_counts(on, tn, False):
+                same = any(e[2] == eh for e in _sets["kept"])
+            else:
+                same = True
         else:
-            eul = f32(eul_mv).reshape(-1, 9).copy()
+            eul = f32(eul_mv).reshape(-1, 9)
             lo = None if window is None else f32(lo_mv)
-            batch = [{"eul": eul[a:b], "eh": i, "tx": tx[c:d]}
-                     for i, (a, b, c, d) in enumerate(zip(cuts_o, cuts_o[1:], cuts_t, cuts_t[1:]))]
         lt = None if window is None else f32(lt_mv)
-        cand = window is not None and same
-        own = _use_own(batch, same)
+        own = _use_own_counts(on, tn, same)
+        cand = (window is not None) and (same or (own and _OWN_CAND))
         ir, ii, w = (f32(mv).reshape(n, -1) for mv in (ir_mv, ii_mv, w_mv))
         # a batch of fine calls on their own sets: the shell rows for the particles' wavg come with it (_wavg_fused)
         grid = _get_fine_grid(ir.shape[1], geom[8], geom[9]) if _WAVG_FUSED and _OWN_DIRECT and own and fine == n else None
-        res = diff2_coarse_batch(mdl_mv, eul, tx, ty, np.repeat(np.arange(n), tn), ir, ii, w, *geom, shared=same,
+        res = diff2_coarse_batch(mdl_mv, eul, tx, ty, np.repeat(np.arange(n, dtype=np.int64), tn), ir, ii, w, *geom,
+                                 shared=same,
                                  prior=(lo, lt, window) if cand else None,
-                                 own=[int(v) for v in on] if own else None, **({"shells": grid} if grid is not None else {}))
+                                 own=on.tolist() if own else None, **({"shells": grid} if grid is not None else {}))
         native_rows = None
         if grid is not None:
             res, rows = res
             if _native_wavg_fused and rows is not None and not cand and window is None:
                 native_rows = rows
             else:
-                _keep_fine([{"eul": b["eul"], "tx": b["tx"].copy(), "ty": ty[c:d].copy(), "ir": ir[i].copy(), "ii": ii[i].copy(),
-                             "w": w[i].copy(), "rows": r}
-                            for i, (b, r, c, d) in enumerate(zip(batch, rows or (), cuts_t, cuts_t[1:]))])
+                cuts_t = np.concatenate([[0], np.cumsum(tn)])
+                cuts_o = np.concatenate([[0], np.cumsum(on)])
+                _keep_fine([{"eul": (eul if same else eul[a:b]).copy(), "tx": tx[c:d].copy(), "ty": ty[c:d].copy(),
+                             "ir": ir[i].copy(), "ii": ii[i].copy(), "w": w[i].copy(), "rows": r}
+                            for i, (a, b, c, d, r) in enumerate(zip(cuts_o, cuts_o[1:], cuts_t, cuts_t[1:], rows or ()))])
         t_back = time.time()
         if not cand:
-            if own:
-                res = list(res)
-            elif same:
-                res = [res[a:b] for a, b in zip(cuts_t, cuts_t[1:])]
+            if own and window is None:
+                if not isinstance(res, list):
+                    res = list(res)
             else:
-                res = [res[a:b, c:d] for a, b, c, d in zip(cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
-            if window is not None:      # own sets: the window is cut per block here
-                ws = [_window(r, lo if len(on) == 1 else lo[c:d], lt[a:b], np.zeros(b - a, np.int64), 1, window)
-                      for r, a, b, c, d in zip(res, cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
-                res = (np.concatenate([w_[0] + np.int32(a) for w_, a in zip(ws, cuts_t)]),
-                       np.concatenate([w_[1] for w_ in ws]), np.concatenate([w_[2] for w_ in ws]),
-                       np.concatenate([w_[3] for w_ in ws]))
-            else:
-                res = [np.asarray(r, np.float32) for r in res]
+                cuts_t = np.concatenate([[0], np.cumsum(tn)])
+                cuts_o = np.concatenate([[0], np.cumsum(on)])
+                if own:
+                    res = list(res)
+                elif same:
+                    res = [res[a:b] for a, b in zip(cuts_t, cuts_t[1:])]
+                else:
+                    res = [res[a:b, c:d] for a, b, c, d in zip(cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
+                if window is not None:      # own sets: the window is cut per block here
+                    ws = [_window(r, lo if len(on) == 1 else lo[c:d], lt[a:b], np.zeros(b - a, np.int64), 1, window)
+                          for r, a, b, c, d in zip(res, cuts_t, cuts_t[1:], cuts_o, cuts_o[1:])]
+                    res = (np.concatenate([w_[0] + np.int32(a) for w_, a in zip(ws, cuts_t)]),
+                           np.concatenate([w_[1] for w_ in ws]), np.concatenate([w_[2] for w_ in ws]),
+                           np.concatenate([w_[3] for w_ in ws]))
+                else:
+                    res = [np.asarray(r, np.float32) for r in res]
         if window is not None:
             res = (np.ascontiguousarray(res[0], np.int32), np.ascontiguousarray(res[1], np.int32),
                    np.ascontiguousarray(res[2], np.float32), np.ascontiguousarray(res[3], np.float64))

@@ -1,0 +1,196 @@
+diff --git a/src/healpix_sampling.cpp b/src/healpix_sampling.cpp
+--- a/src/healpix_sampling.cpp
++++ b/src/healpix_sampling.cpp
+@@ -2130,8 +2130,15 @@
+ 	else
+ 	{
+ 		// Set up oversampled grid for 3D sampling
+-		Healpix_Base HealPixOver(oversampling_order + healpix_order, NEST);
+-		int fact = HealPixOver.Nside()/healpix_base.Nside();
++		const int over_order = oversampling_order + healpix_order;
++		static thread_local int tl_over_order = -1;
++		static thread_local Healpix_Base tl_hp_over(0, NEST);
++		if (tl_over_order != over_order)
++		{
++			tl_hp_over = Healpix_Base(over_order, NEST);
++			tl_over_order = over_order;
++		}
++		int fact = tl_hp_over.Nside()/healpix_base.Nside();
+ 		int x, y, face;
+ 		RFLOAT rot, tilt;
+ 		// Get x, y and face for the original, coarse grid
+@@ -2142,10 +2149,10 @@
+ 		{
+ 			for (int i = fact * x; i < fact * (x+1); ++i)
+ 			{
+-				long int overpix = HealPixOver.xyf2nest(i, j, face);
++				long int overpix = tl_hp_over.xyf2nest(i, j, face);
+                                 // this one always has to be double (also for SINGLE_PRECISION CALCULATIONS) for call to external library
+ 				double zz, phi;
+-				HealPixOver.pix2ang_z_phi(overpix, zz, phi);
++				tl_hp_over.pix2ang_z_phi(overpix, zz, phi);
+ 				rot = RAD2DEG(phi);
+ 				tilt = ACOSD(zz);
+ 
+@@ -2162,23 +2169,91 @@
+ 	if (ABS(random_perturbation) > 0.)
+ 	{
+ 		RFLOAT myperturb = random_perturbation * getAngularSampling();
+-		for (int iover = 0; iover < my_rot.size(); iover++)
++		if (is_3D)
+ 		{
+-			if (is_3D)
++			// A(rot, tilt, psi) * R = R_z(psi) * (A(rot, tilt, 0) * R), so rot/tilt
++			// and the base psi offset depend only on (rot, tilt) and R, not on psi.
++			static thread_local RFLOAT tl_perturb = 0.;
++			static thread_local bool tl_perturb_valid = false;
++			static thread_local RFLOAT tl_R[9];
++			if (!tl_perturb_valid || tl_perturb != myperturb)
+ 			{
+-				Matrix2D<RFLOAT> A(3,3), R(3,3);
+-				Euler_angles2matrix(my_rot[iover],
+-									my_tilt[iover],
+-									my_psi[iover],
+-									A);
+-				Euler_angles2matrix(myperturb, myperturb, myperturb, R);
+-				A = A * R;
+-				Euler_matrix2angles(A,
+-									my_rot[iover],
+-									my_tilt[iover],
+-									my_psi[iover]);
++				const RFLOAT p = DEG2RAD(myperturb);
++				const RFLOAT c = cos(p), s = sin(p);
++				const RFLOAT cc = c * c, cs = c * s, sc = s * c, ss = s * s;
++				tl_R[0] =  c * cc - s * s;
++				tl_R[1] =  c * cs + s * c;
++				tl_R[2] = -c * s;
++				tl_R[3] = -s * cc - c * s;
++				tl_R[4] = -s * cs + c * c;
++				tl_R[5] =  s * s;
++				tl_R[6] =  sc;
++				tl_R[7] =  ss;
++				tl_R[8] =  c;
++				tl_perturb = myperturb;
++				tl_perturb_valid = true;
+ 			}
+-			else
++			const RFLOAT R0 = tl_R[0], R1 = tl_R[1], R2 = tl_R[2];
++			const RFLOAT R3 = tl_R[3], R4 = tl_R[4], R5 = tl_R[5];
++			const RFLOAT R6 = tl_R[6], R7 = tl_R[7], R8 = tl_R[8];
++			RFLOAT prev_rot = (RFLOAT)1e30, prev_tilt = (RFLOAT)1e30;
++			RFLOAT out_rot = 0., out_tilt = 0., gamma0_deg = 0.;
++			const size_t n_over = my_rot.size();
++			for (size_t iover = 0; iover < n_over; iover++)
++			{
++				const RFLOAT rot = my_rot[iover];
++				const RFLOAT tilt = my_tilt[iover];
++				if (rot != prev_rot || tilt != prev_tilt)
++				{
++					prev_rot = rot;
++					prev_tilt = tilt;
++					const RFLOAT a = DEG2RAD(rot);
++					const RFLOAT b = DEG2RAD(tilt);
++					const RFLOAT ca = cos(a), sa = sin(a);
++					const RFLOAT cb = cos(b), sb = sin(b);
++					const RFLOAT cc = cb * ca, cs = cb * sa;
++					const RFLOAT sc = sb * ca, ss = sb * sa;
++					const RFLOAT c6 = sc * R0 + ss * R3 + cb * R6;
++					const RFLOAT c7 = sc * R1 + ss * R4 + cb * R7;
++					const RFLOAT c8 = sc * R2 + ss * R5 + cb * R8;
++					const RFLOAT c2 = cc * R2 + cs * R5 - sb * R8;
++					const RFLOAT c5 = -sa * R2 + ca * R5;
++					const RFLOAT abs_sb = sqrt(c2 * c2 + c5 * c5);
++					if (abs_sb > 16 * FLT_EPSILON)
++					{
++						out_rot = RAD2DEG(atan2(c7, c6));
++						out_tilt = RAD2DEG(atan2(abs_sb, c8));
++						gamma0_deg = RAD2DEG(atan2(c5, -c2));
++					}
++					else
++					{
++						const RFLOAT c0 = cc * R0 + cs * R3 - sb * R6;
++						const RFLOAT c3 = -sa * R0 + ca * R3;
++						if (SGN(c8) > 0)
++						{
++							out_rot = 0.;
++							out_tilt = 0.;
++							gamma0_deg = RAD2DEG(atan2(-c3, c0));
++						}
++						else
++						{
++							out_rot = 0.;
++							out_tilt = RAD2DEG(PI);
++							gamma0_deg = RAD2DEG(atan2(c3, -c0));
++						}
++					}
++				}
++				RFLOAT g = gamma0_deg + my_psi[iover];
++				if (g > (RFLOAT)180. || g <= (RFLOAT)-180.)
++					g -= (RFLOAT)360. * std::floor((g + (RFLOAT)180.) / (RFLOAT)360.);
++				my_rot[iover] = out_rot;
++				my_tilt[iover] = out_tilt;
++				my_psi[iover] = g;
++			}
++		}
++		else
++		{
++			for (size_t iover = 0; iover < my_psi.size(); iover++)
+ 			{
+ 				my_psi[iover] += myperturb;
+ 			}
+diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_impl.h
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -418,21 +418,48 @@
+ 	{
+ 		const long int orient_base = (long int)iclass * sp.nr_dir * sp.nr_psi;
+ 		const long int orient_end = orient_base + sp.nr_dir * sp.nr_psi;
++		const bool all_trans = (sp.itrans_min == 0 && sp.itrans_max == sp.nr_trans - 1);
++		const long int h_lo = orient_base * sp.nr_trans;
++		const long int h_hi = orient_end * sp.nr_trans;
++		const size_t n_sig = op.tt_sig_idx.size();
++		// Pre-reserve ProjectionData vectors to avoid repeated reallocations.
++		const size_t est_orients = (n_sig < 128) ? n_sig : 128;
++		const size_t est_cap = ProjectionData.rots.size() + est_orients * (size_t)sp.nr_oversampled_rot;
++		if (ProjectionData.rots.capacity() < est_cap)
++		{
++			ProjectionData.rots.reserve(est_cap);
++			ProjectionData.tilts.reserve(est_cap);
++			ProjectionData.psis.reserve(est_cap);
++			ProjectionData.iorientclasses.reserve(est_cap);
++			ProjectionData.iover_rots.reserve(est_cap);
++		}
+ 		long int prev_iorientclass = -1;
+-		for (size_t k = 0; k < op.tt_sig_idx.size(); k++)
++		long int next_orient_ihidden = h_lo;
++		for (size_t k = 0; k < n_sig; k++)
+ 		{
+ 			long int ihidden = op.tt_sig_idx[k];
++			if (all_trans)
++			{
++				if (ihidden < next_orient_ihidden)
++					continue;
++				if (ihidden >= h_hi)
++					break;
++			}
+ 			long int iorientclass = ihidden / sp.nr_trans;
+ 			if (iorientclass < orient_base || iorientclass >= orient_end)
+ 				continue;
+-			long int itrans = ihidden - iorientclass * sp.nr_trans;
+-			if (itrans < sp.itrans_min || itrans > sp.itrans_max)
+-				continue;
++			if (!all_trans)
++			{
++				long int itrans = ihidden - iorientclass * sp.nr_trans;
++				if (itrans < sp.itrans_min || itrans > sp.itrans_max)
++					continue;
++			}
+ 			if (iorientclass == prev_iorientclass)
+ 				continue;
++			next_orient_ihidden = (iorientclass + 1) * sp.nr_trans;
+ 			long int iorient = iorientclass - orient_base;
+ 			long int idir = iorient / sp.nr_psi;
+ 			long int ipsi = iorient % sp.nr_psi;
+ 			if (idir > sp.idir_max || ipsi > sp.ipsi_max)
+ 				continue;
+ 			prev_iorientclass = iorientclass;

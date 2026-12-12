@@ -1,0 +1,353 @@
+diff --git a/src/mask.cpp b/src/mask.cpp
+--- a/src/mask.cpp
++++ b/src/mask.cpp
+@@ -40,84 +40,316 @@
+ #endif
+ // Mask out corners outside sphere (replace by average value)
+ // Apply a soft mask (raised cosine with cosine_width pixels width)
++#if defined(__x86_64__) && defined(__GNUC__)
++#include <immintrin.h>
++#pragma GCC push_options
++#pragma GCC target("avx512f")
++#pragma GCC optimize("fp-contract=off")
++static inline double tt_softmask_sum_f64_avx512(const double *p, long int n)
++{
++	__m512d s0 = _mm512_setzero_pd();
++	__m512d s1 = _mm512_setzero_pd();
++	long int j = 0;
++	for (; j + 16 <= n; j += 16)
++	{
++		s0 = _mm512_add_pd(s0, _mm512_loadu_pd(p + j));
++		s1 = _mm512_add_pd(s1, _mm512_loadu_pd(p + j + 8));
++	}
++	s0 = _mm512_add_pd(s0, s1);
++	for (; j + 8 <= n; j += 8)
++		s0 = _mm512_add_pd(s0, _mm512_loadu_pd(p + j));
++	double s = _mm512_reduce_add_pd(s0);
++	for (; j < n; j++)
++		s += p[j];
++	return s;
++}
++
++static inline void tt_softmask_fill_f64_avx512(double *p, long int n, double v)
++{
++	__m512d vv = _mm512_set1_pd(v);
++	long int j = 0;
++	for (; j + 16 <= n; j += 16)
++	{
++		_mm512_storeu_pd(p + j, vv);
++		_mm512_storeu_pd(p + j + 8, vv);
++	}
++	for (; j + 8 <= n; j += 8)
++		_mm512_storeu_pd(p + j, vv);
++	for (; j < n; j++)
++		p[j] = v;
++}
++#pragma GCC pop_options
++#endif
++
+ void softMaskOutsideMap(MultidimArray<RFLOAT> &vol, RFLOAT radius, RFLOAT cosine_width, MultidimArray<RFLOAT> *Mnoise)
+ {
+ 
+ 	vol.setXmippOrigin();
+-	RFLOAT r, radius_p, raisedcos, sum_bg = 0., sum = 0.;
++	RFLOAT radius_p, sum_bg = 0., sum = 0.;
+ 	if (radius < 0)
+ 		radius = (RFLOAT)XSIZE(vol)/2.;
+ 	radius_p = radius + cosine_width;
+ 	const RFLOAT radius2 = radius * radius;
+ 	const RFLOAT radius_p2 = radius_p * radius_p;
+ 
++	const long int kz0 = STARTINGZ(vol), nz = ZSIZE(vol);
++	const long int y0 = STARTINGY(vol), yF = FINISHINGY(vol);
++	const long int x0 = STARTINGX(vol), xF = FINISHINGX(vol);
++	const long int nx = xF - x0 + 1;
++
++	const long int r2_lo = (long int)ceil(radius2);
++	const long int r2_hi = (long int)floor(radius_p2);
++	const long int lut_len = (cosine_width > 0 && r2_hi >= r2_lo) ? (r2_hi - r2_lo + 1) : 0;
++	const bool use_fast = (cosine_width > 0 && radius >= 0 && lut_len >= 0 && lut_len <= (1L << 20));
++	std::vector<RFLOAT> rc_lut;
++	if (use_fast && lut_len > 0)
++	{
++		rc_lut.resize((size_t)lut_len);
++		for (long int r2 = r2_lo; r2 <= r2_hi; r2++)
++		{
++			const RFLOAT r = sqrt((RFLOAT)r2);
++			rc_lut[(size_t)(r2 - r2_lo)] = (RFLOAT)0.5 + (RFLOAT)0.5 * cos(PI * (radius_p - r) / cosine_width);
++		}
++	}
++	const RFLOAT *rc_p = rc_lut.empty() ? NULL : rc_lut.data();
++#if defined(__x86_64__) && defined(__GNUC__)
++	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
++#endif
+ 
+ 	if (Mnoise == NULL)
+ 	{
+ 		// Calculate average background value (per-slice reduction in k order: bit-identical to serial)
+-		const long int kz0 = STARTINGZ(vol), nz = ZSIZE(vol);
+-		const long int y0 = STARTINGY(vol), yF = FINISHINGY(vol);
+-		const long int x0 = STARTINGX(vol), xF = FINISHINGX(vol);
+ 		std::vector<RFLOAT> sk(nz, 0.), sbk(nz, 0.);
+ 		PARALLEL_IF_BIG(MULTIDIM_SIZE(vol))
+ 		for (long int kz = 0; kz < nz; kz++)
+ 		{
+ 			const long int k = kz0 + kz;
+ 			RFLOAT ls = 0., lsb = 0.;
+ 			const long int k2 = k * k;
+ 			for (long int i = y0; i <= yF; i++)
+ 			{
+ 				const long int ki2 = k2 + i * i;
+-			for (long int j = x0; j <= xF; j++)
+-			{
+-				const RFLOAT r2 = (RFLOAT)(ki2 + j * j);
+-				if (r2 < radius2)
+-					continue;
+-				else if (r2 > radius_p2)
++				const RFLOAT *row = &A3D_ELEM(vol, k, i, x0);
++				if (use_fast)
+ 				{
+-					ls  += 1.;
+-					lsb += A3D_ELEM(vol, k, i, j);
++					if ((RFLOAT)ki2 > radius_p2)
++					{
++						ls += (RFLOAT)nx;
++#if defined(__x86_64__) && defined(__GNUC__)
++						if (has_avx512 && sizeof(RFLOAT) == sizeof(double))
++							lsb += (RFLOAT)tt_softmask_sum_f64_avx512((const double *)row, nx);
++						else
++#endif
++						{
++							for (long int jj = 0; jj < nx; jj++) lsb += row[jj];
++						}
++						continue;
++					}
++					long int j_out = (long int)sqrt(radius_p2 - (RFLOAT)ki2);
++					while ((RFLOAT)(ki2 + (j_out + 1) * (j_out + 1)) <= radius_p2) j_out++;
++					while (j_out >= 0 && (RFLOAT)(ki2 + j_out * j_out) > radius_p2) j_out--;
++					long int j_in = 0;
++					if ((RFLOAT)ki2 < radius2)
++					{
++						j_in = (long int)sqrt(radius2 - (RFLOAT)ki2);
++						while ((RFLOAT)(ki2 + j_in * j_in) < radius2) j_in++;
++						while (j_in > 0 && (RFLOAT)(ki2 + (j_in - 1) * (j_in - 1)) >= radius2) j_in--;
++					}
++					const long int le = (xF < -j_out - 1) ? xF : (-j_out - 1);
++					if (le >= x0)
++					{
++						const long int cnt = le - x0 + 1;
++						ls += (RFLOAT)cnt;
++#if defined(__x86_64__) && defined(__GNUC__)
++						if (has_avx512 && sizeof(RFLOAT) == sizeof(double))
++							lsb += (RFLOAT)tt_softmask_sum_f64_avx512((const double *)row, cnt);
++						else
++#endif
++						{
++							for (long int jj = 0; jj < cnt; jj++) lsb += row[jj];
++						}
++					}
++					const long int ls0 = (x0 > -j_out) ? x0 : -j_out;
++					const long int ls1 = (xF < -j_in) ? xF : -j_in;
++					for (long int j = ls0; j <= ls1; j++)
++					{
++						const RFLOAT rc = rc_p[ki2 + j * j - r2_lo];
++						ls += rc;
++						lsb += rc * row[j - x0];
++					}
++					const long int rs0 = (x0 > ((j_in == 0) ? 1L : j_in)) ? x0 : ((j_in == 0) ? 1L : j_in);
++					const long int rs1 = (xF < j_out) ? xF : j_out;
++					for (long int j = rs0; j <= rs1; j++)
++					{
++						const RFLOAT rc = rc_p[ki2 + j * j - r2_lo];
++						ls += rc;
++						lsb += rc * row[j - x0];
++					}
++					const long int rb = (x0 > j_out + 1) ? x0 : (j_out + 1);
++					if (rb <= xF)
++					{
++						const long int cnt = xF - rb + 1;
++						ls += (RFLOAT)cnt;
++#if defined(__x86_64__) && defined(__GNUC__)
++						if (has_avx512 && sizeof(RFLOAT) == sizeof(double))
++							lsb += (RFLOAT)tt_softmask_sum_f64_avx512((const double *)(row + (rb - x0)), cnt);
++						else
++#endif
++						{
++							for (long int jj = rb - x0; jj < nx; jj++) lsb += row[jj];
++						}
++					}
+ 				}
+ 				else
+ 				{
+-					RFLOAT r = sqrt(r2);
+-					RFLOAT rc = 0.5 + 0.5 * cos(PI * (radius_p - r) / cosine_width );
+-					ls  += rc;
+-					lsb += rc * A3D_ELEM(vol, k, i, j);
++					for (long int j = x0; j <= xF; j++)
++					{
++						const RFLOAT r2 = (RFLOAT)(ki2 + j * j);
++						if (r2 < radius2)
++							continue;
++						else if (r2 > radius_p2)
++						{
++							ls  += 1.;
++							lsb += row[j - x0];
++						}
++						else
++						{
++							RFLOAT r = sqrt(r2);
++							RFLOAT rc = 0.5 + 0.5 * cos(PI * (radius_p - r) / cosine_width );
++							ls  += rc;
++							lsb += rc * row[j - x0];
++						}
++					}
+ 				}
+ 			}
+-			}
+ 			sk[kz] = ls;
+ 			sbk[kz] = lsb;
+ 		}
+ 		for (long int kz = 0; kz < nz; kz++)
+ 		{
+ 			sum    += sk[kz];
+ 			sum_bg += sbk[kz];
+ 		}
+ 		sum_bg /= sum;
+ 	}
+ 
+ 	// Apply noisy or average background value
+-	PARALLEL_IF_BIG(MULTIDIM_SIZE(vol))
+-	FOR_ALL_ELEMENTS_IN_ARRAY3D(vol)
++	if (use_fast)
+ 	{
+-		const RFLOAT r2 = (RFLOAT)(k*k + i*i + j*j);
+-		if (r2 < radius2)
++		PARALLEL_IF_BIG(MULTIDIM_SIZE(vol))
++		for (long int kz = 0; kz < nz; kz++)
+ 		{
+-			continue;
+-		}
+-		else if (r2 > radius_p2)
+-		{
+-			A3D_ELEM(vol, k, i, j) = (Mnoise == NULL) ? sum_bg : A3D_ELEM(*Mnoise, k, i, j);
+-		}
+-		else
+-		{
+-			RFLOAT r = sqrt(r2);
+-			RFLOAT raisedcos = 0.5 + 0.5 * cos(PI * (radius_p - r) / cosine_width );
+-			RFLOAT add = (Mnoise == NULL) ?  sum_bg : A3D_ELEM(*Mnoise, k, i, j);
+-			A3D_ELEM(vol, k, i, j) = (1 - raisedcos) * A3D_ELEM(vol, k, i, j) + raisedcos * add;
++			const long int k = kz0 + kz;
++			const long int k2 = k * k;
++			for (long int i = y0; i <= yF; i++)
++			{
++				const long int ki2 = k2 + i * i;
++				RFLOAT *row = &A3D_ELEM(vol, k, i, x0);
++				const RFLOAT *nrow = (Mnoise == NULL) ? NULL : &A3D_ELEM(*Mnoise, k, i, x0);
++				if ((RFLOAT)ki2 > radius_p2)
++				{
++					if (nrow != NULL)
++						memcpy(row, nrow, (size_t)nx * sizeof(RFLOAT));
++					else
++					{
++#if defined(__x86_64__) && defined(__GNUC__)
++						if (has_avx512 && sizeof(RFLOAT) == sizeof(double))
++							tt_softmask_fill_f64_avx512((double *)row, nx, (double)sum_bg);
++						else
++#endif
++						{
++							for (long int jj = 0; jj < nx; jj++) row[jj] = sum_bg;
++						}
++					}
++					continue;
++				}
++				long int j_out = (long int)sqrt(radius_p2 - (RFLOAT)ki2);
++				while ((RFLOAT)(ki2 + (j_out + 1) * (j_out + 1)) <= radius_p2) j_out++;
++				while (j_out >= 0 && (RFLOAT)(ki2 + j_out * j_out) > radius_p2) j_out--;
++				long int j_in = 0;
++				if ((RFLOAT)ki2 < radius2)
++				{
++					j_in = (long int)sqrt(radius2 - (RFLOAT)ki2);
++					while ((RFLOAT)(ki2 + j_in * j_in) < radius2) j_in++;
++					while (j_in > 0 && (RFLOAT)(ki2 + (j_in - 1) * (j_in - 1)) >= radius2) j_in--;
++				}
++				const long int le = (xF < -j_out - 1) ? xF : (-j_out - 1);
++				if (le >= x0)
++				{
++					const long int cnt = le - x0 + 1;
++					if (nrow != NULL)
++						memcpy(row, nrow, (size_t)cnt * sizeof(RFLOAT));
++					else
++					{
++#if defined(__x86_64__) && defined(__GNUC__)
++						if (has_avx512 && sizeof(RFLOAT) == sizeof(double))
++							tt_softmask_fill_f64_avx512((double *)row, cnt, (double)sum_bg);
++						else
++#endif
++						{
++							for (long int jj = 0; jj < cnt; jj++) row[jj] = sum_bg;
++						}
++					}
++				}
++				const long int ls0 = (x0 > -j_out) ? x0 : -j_out;
++				const long int ls1 = (xF < -j_in) ? xF : -j_in;
++				for (long int j = ls0; j <= ls1; j++)
++				{
++					const RFLOAT rc = rc_p[ki2 + j * j - r2_lo];
++					const RFLOAT add = (nrow == NULL) ? sum_bg : nrow[j - x0];
++					row[j - x0] = ((RFLOAT)1. - rc) * row[j - x0] + rc * add;
++				}
++				const long int rs0 = (x0 > ((j_in == 0) ? 1L : j_in)) ? x0 : ((j_in == 0) ? 1L : j_in);
++				const long int rs1 = (xF < j_out) ? xF : j_out;
++				for (long int j = rs0; j <= rs1; j++)
++				{
++					const RFLOAT rc = rc_p[ki2 + j * j - r2_lo];
++					const RFLOAT add = (nrow == NULL) ? sum_bg : nrow[j - x0];
++					row[j - x0] = ((RFLOAT)1. - rc) * row[j - x0] + rc * add;
++				}
++				const long int rb = (x0 > j_out + 1) ? x0 : (j_out + 1);
++				if (rb <= xF)
++				{
++					const long int cnt = xF - rb + 1;
++					if (nrow != NULL)
++						memcpy(row + (rb - x0), nrow + (rb - x0), (size_t)cnt * sizeof(RFLOAT));
++					else
++					{
++#if defined(__x86_64__) && defined(__GNUC__)
++						if (has_avx512 && sizeof(RFLOAT) == sizeof(double))
++							tt_softmask_fill_f64_avx512((double *)(row + (rb - x0)), cnt, (double)sum_bg);
++						else
++#endif
++						{
++							for (long int jj = rb - x0; jj < nx; jj++) row[jj] = sum_bg;
++						}
++					}
++				}
++			}
+ 		}
+ 	}
++	else
++	{
++		PARALLEL_IF_BIG(MULTIDIM_SIZE(vol))
++		FOR_ALL_ELEMENTS_IN_ARRAY3D(vol)
++		{
++			const RFLOAT r2 = (RFLOAT)(k*k + i*i + j*j);
++			if (r2 < radius2)
++			{
++				continue;
++			}
++			else if (r2 > radius_p2)
++			{
++				A3D_ELEM(vol, k, i, j) = (Mnoise == NULL) ? sum_bg : A3D_ELEM(*Mnoise, k, i, j);
++			}
++			else
++			{
++				RFLOAT r = sqrt(r2);
++				RFLOAT raisedcos = 0.5 + 0.5 * cos(PI * (radius_p - r) / cosine_width );
++				RFLOAT add = (Mnoise == NULL) ?  sum_bg : A3D_ELEM(*Mnoise, k, i, j);
++				A3D_ELEM(vol, k, i, j) = (1 - raisedcos) * A3D_ELEM(vol, k, i, j) + raisedcos * add;
++			}
++		}
++	}
+ 
+ }

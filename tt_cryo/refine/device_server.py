@@ -37,6 +37,12 @@ import socket
 import sys
 import time
 
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("GOMP_SPINCOUNT", "0")
+_SRV_THREADS = os.environ.get("TT_RELION_SERVER_THREADS", "1")
+for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ[_k] = _SRV_THREADS
+
 
 def guest_paths(chip):
     """The socket guests connect to and the state file they read (and flock while they use the chip): float64
@@ -262,17 +268,45 @@ def _d2_views(req, shm, np):
     # and of the offset prior [R] after pn, and room for cap candidates (row int32, orientation int32, delta
     # float32) and the particles' best values [N] float64; the reply is "ok <n>", n = -1 when cap is too small.
     pr = req.get("prior")
-    sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, N * P, N * P, N * P, R, R, R]
+    img_bf16 = bool(req.get("img_bf16"))
+    img_fp16 = bool(req.get("img_fp16")) and not img_bf16
+    img_sz = N * P
+    if img_bf16:
+        img_words = (3 * img_sz + 1) // 2
+        sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, img_words, R, R, R]
+    elif img_fp16:
+        sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, img_sz, img_sz, R, R, R]
+    else:
+        sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, img_sz, img_sz, img_sz, R, R, R]
     # "own": [on_1 .. on_N]: every particle against its own orientations (Resident.d2_own). eul then holds the
     # sets one after the other, O their sum, and the reply the particles' [T_i, on_i] blocks one after the other;
     # "own_out" is the length of that.
     # "shells": S with "own": each pixel's shell [P] follows pn, and after the blocks, on an even word, come
     # the sums by shell as float64, "rows_out" of them ([on_i, T_i + 1, S] per particle).
     own, nsh, nrow = req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
+    rows_f32 = bool(req.get("rows_f32"))
     sizes += [P] if nsh else []
-    sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [(int(req["own_out"]) if own else R * O) + (1 + 2 * nrow if nsh else 0)]
+    row_words = nrow if rows_f32 else (1 + 2 * nrow)
+    sizes += [O, R, 3 * int(pr[1]) + 2 * N] if pr else [(int(req["own_out"]) if own else R * O) + (row_words if nsh else 0)]
     buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
-    return buf, sizes, np.split(buf, np.cumsum(sizes)[:-1])
+    parts = []
+    pos = 0
+    for idx, sz in enumerate(sizes):
+        if img_bf16 and idx == 4:
+            u16 = buf[pos:pos + sz].view(np.uint16)
+            parts.extend((u16[0:img_sz], u16[img_sz:2 * img_sz], u16[2 * img_sz:3 * img_sz]))
+        elif img_fp16 and idx == 4:
+            f16 = buf[pos:pos + sz].view(np.float16)
+            sc = req.get("img_scale")
+            if sc:      # a batch past float16's range came scaled by a power of two: undo it in fp32 (exact)
+                parts.extend((f16[0:img_sz].astype(np.float32) * np.float32(sc),
+                              f16[img_sz:2 * img_sz].astype(np.float32) * np.float32(sc)))
+            else:
+                parts.extend((f16[0:img_sz], f16[img_sz:2 * img_sz]))
+        else:
+            parts.append(buf[pos:pos + sz])
+        pos += sz
+    return buf, sizes, parts
 
 
 def _d2_multi2d_views(req, shm, np):
@@ -281,7 +315,12 @@ def _d2_multi2d_views(req, shm, np):
     nvox = req["geom"][5]
     sizes = [2 * K * nvox if req.get("models_sent") else 0, 9 * O, P, P, N * P, N * P, N * P, R, R, R, R * O]
     buf = np.ndarray((sum(sizes),), np.float32, shm.buf)
-    return buf, sizes, np.split(buf, np.cumsum(sizes)[:-1])
+    parts = []
+    pos = 0
+    for sz in sizes:
+        parts.append(buf[pos:pos + sz])
+        pos += sz
+    return buf, sizes, parts
 
 
 def _pix_key(P, x, y, cache, np):
@@ -295,7 +334,19 @@ def _pix_key(P, x, y, cache, np):
     return key
 
 
-def _ahead(res, ahead, segs, np, pix_cache, peek_fn=None):
+def _ires_i64(P, ires, cache, np):
+    """Cache float32 -> int64 shell-index conversion across batches with identical pixel layout."""
+    hit = cache.get(P)
+    if hit is not None and np.array_equal(ires, hit[0]):
+        return hit[1]
+    i64 = ires.astype(np.int64)
+    if len(cache) >= 8:
+        cache.clear()
+    cache[P] = (ires.copy(), i64)
+    return i64
+
+
+def _ahead(res, ahead, segs, np, pix_cache, ires_cache=None, peek_fn=None):
     """Resident.hook (TT_RELION_OVERLAP), while the chip runs a phase of this request: when the next request has
     arrived and is a d2 of the own form on the held model, make its host operands now (ahead)."""
     if peek_fn is not None:
@@ -304,11 +355,12 @@ def _ahead(res, ahead, segs, np, pix_cache, peek_fn=None):
         line = STDIN.peek()
     if line is None or segs is None or line == ahead[0]:
         return
-    ahead[:] = line, None
+    ahead[:] = line, None, None
     try:
         r = json.loads(line)
     except ValueError:
         return
+    ahead[2] = r
     if (r.get("op") != "d2" or not (r.get("own") or r.get("prior")) or r.get("model_sent") or not r.get("staged")
             or r["model"][0] != res.model_key):
         return
@@ -321,7 +373,8 @@ def _ahead(res, ahead, segs, np, pix_cache, peek_fn=None):
     _, _, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *_rest) = _d2_views(r, segs[name], np)
     args = _pix_key(P, x, y, pix_cache, np), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P)
     nsh = int(r.get("shells", 0))
-    ahead[1] = (res.prep_own_shells(*args, x, y, _rest[0].astype(np.int64), nsh) if (r.get("own") and nsh) else
+    ir = _ires_i64(P, _rest[0], ires_cache, np) if (r.get("own") and nsh and ires_cache is not None) else (_rest[0].astype(np.int64) if (r.get("own") and nsh) else None)
+    ahead[1] = (res.prep_own_shells(*args, x, y, ir, nsh) if (r.get("own") and nsh) else
                 res.prep_own(*args, x, y) if r.get("own") else
                 res.prep_d2(*args, tx, ty, pn.astype(np.int64), x, y, ref_key=r.get("ref_key"),
                             has_prior=bool(r.get("prior"))))
@@ -334,7 +387,7 @@ def _tune_glibc_malloc():
         libc = ctypes.CDLL("libc.so.6")
         libc.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
         libc.mallopt.restype = ctypes.c_int
-        libc.mallopt(-3, 128 * 1024 * 1024)  # M_MMAP_THRESHOLD = 128 MB
+        libc.mallopt(-3, 1024 * 1024 * 1024) # M_MMAP_THRESHOLD = 1 GB (keeps 752MB splat read_cubes_f32 on heap)
         libc.mallopt(-1, -1)                 # M_TRIM_THRESHOLD = disabled
     except Exception:
         pass
@@ -364,6 +417,11 @@ def main():
 
     import numpy as np
     import torch
+    try:
+        torch.set_num_threads(max(1, int(_SRV_THREADS)))
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
 
     slots = int(os.environ.get("TT_RELION_OPEN_SLOTS", "4"))
     cid = os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0]
@@ -384,8 +442,9 @@ def main():
     else:
         dev = open_device_2cq(device_id=0)
     guest_mode = os.environ.get("TT_RELION_GUEST", "0") not in ("", "0")
-    ahead = [None, None]                # TT_RELION_OVERLAP: the request line whose host operands are made, and they
+    ahead = [None, None, None]          # TT_RELION_OVERLAP: [line, pre, parsed_req] for the next request
     pix_cache = {}                      # P -> (pkey, x_copy, y_copy) to avoid per-batch tobytes() copies
+    ires_cache = {}                     # P -> (ires_f32_copy, ires_i64) to avoid per-batch int64 conversions
     res = None                          # the resident diff2 state of this chip
     if os.environ.get("TT_RELION_RESIDENT", "") not in ("", "0"):
         from tt_cryo.refine.resident import Resident
@@ -418,12 +477,20 @@ def main():
         if res is not None and res.hook is None and not guest_mode:
             from tt_cryo.refine import resident
             if resident.OVERLAP:
-                res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, peek_fn=listen_peek)
-        req = json.loads(line)
+                res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, ires_cache, peek_fn=listen_peek)
+        req = ahead[2] if (ahead[0] == line and ahead[2] is not None) else json.loads(line)
         t0 = time.time()
         if cpu0 is None:
             cpu0 = time.process_time()
         name = req["shm"].lstrip("/")
+        if res is not None and getattr(res, "_pending_rpc", None) is not None:
+            is_pipe_d2_own = (
+                req.get("op") == "d2" and bool(req.get("own")) and not req.get("prior")
+                and not req.get("model_sent") and not guest and bool(req.get("staged"))
+                and req["model"][0] == res.model_key and not req.get("drop")
+            )
+            if not is_pipe_d2_own:
+                res.flush_pending()
         if name not in segs:
             if not req.get("staged"):   # a client with one segment at a time: it is done with the one before
                 for s_ in segs.values():
@@ -438,7 +505,42 @@ def main():
         shm = segs[name]
         if req.get("op") in ("splat", "splat_read"):
             from tt_cryo.refine import splat
-            spl = splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap))
+            prev_spl = spl
+            def _carry(old, new):
+                if old is not None and new is not None and old is not new and hasattr(new, "slept_s"):
+                    for _a in ("slept_s", "sync_spin_s", "prep_s", "put_s", "enq_s", "read_s", "init_s"):
+                        setattr(new, _a, getattr(new, _a, 0.0) + getattr(old, _a, 0.0))
+                return new
+            try:
+                spl = _carry(prev_spl, splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap)))
+            except RuntimeError as e:
+                if "Out of Memory" not in str(e):
+                    raise
+                if spl is not None and hasattr(spl, "close"):
+                    spl.close()
+                    spl = None
+                if res is not None and hasattr(res, "evict_all"):
+                    res.evict_all(keep_active=True)
+                try:
+                    spl = _carry(prev_spl, splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap)))
+                except RuntimeError as e2:
+                    if "Out of Memory" not in str(e2):
+                        raise
+                    if spl is not None and hasattr(spl, "close"):
+                        spl.close()
+                        spl = None
+                    if res is not None and hasattr(res, "evict_all"):
+                        res.evict_all(keep_active=False)
+                    try:
+                        spl = _carry(prev_spl, splat.serve(spl, req, shm.buf, lambda r, pf, cap, icap: splat.Chip(dev, r, pf, planes=cap, images=icap)))
+                    except RuntimeError as e3:
+                        if "Out of Memory" not in str(e3):
+                            raise
+                        if spl is not None and hasattr(spl, "close"):
+                            spl.close()
+                            spl = None
+                        say("no\n")
+                        continue
             spl_n, spl_s = spl_n + 1, spl_s + time.time() - t0
             mm += time.time() - t0        # the chip is busy with it: counted in busy_s
             if batchlog:
@@ -463,7 +565,7 @@ def main():
             x, y, ires, eul, w, xr, xi, g, tx, ty, d = wavg_wire.unpack(buf, P, shells, on, nt)
             res.set_radius(req["maxR2"])
             import zlib
-            ir = ires.astype(np.int64)
+            ir = _ires_i64(P, ires, ires_cache, np)
             key = (P, shells, zlib.crc32(ires.tobytes()), zlib.crc32(x.tobytes() + y.tobytes()))
             t1, c1 = time.time(), time.process_time()
             got = res.wavg_shells(key, x, y, ir, shells, eul, np.array(on), w, xr, xi, g, tx, ty)
@@ -491,7 +593,7 @@ def main():
                 res = Resident(dev, n, n2, nc, nc2)
                 from tt_cryo.refine import resident
                 if resident.OVERLAP and not guest_mode:
-                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, peek_fn=listen_peek)
+                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, ires_cache, peek_fn=listen_peek)
             ref_key = req.get("ref_key")
             if not req.get("models_sent") and not res.has_multi2d(ref_key):
                 say("miss\n")
@@ -543,13 +645,33 @@ def main():
                 res = Resident(dev, n, n2, nc, nc2)
                 from tt_cryo.refine import resident
                 if resident.OVERLAP and not guest_mode:
-                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, peek_fn=listen_peek)
+                    res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, ires_cache, peek_fn=listen_peek)
             N, R, O, P = req["dims"]
             key, X, Y, Z, initY, initZ, maxR2, pf, nvox = req["model"]
             pr, own, nsh, nrow = req.get("prior"), req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
             buf, sizes, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out) = _d2_views(req, shm, np)
             if req.get("model_sent"):
-                res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
+                if spl is not None and hasattr(spl, "flush"):
+                    spl.flush()
+                if spl is not None and nvox * 64 > 6 * (1 << 30):
+                    if hasattr(spl, "close"):
+                        spl.close()
+                    spl = None
+                    if hasattr(res, "evict_all"):
+                        res.evict_all()
+                    ttnn.synchronize_device(dev)
+                try:
+                    res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
+                except RuntimeError as exc:
+                    if "Out of Memory" not in str(exc) or spl is None:
+                        raise
+                    if hasattr(spl, "close"):
+                        spl.close()
+                    spl = None
+                    if hasattr(res, "evict_all"):
+                        res.evict_all()
+                    ttnn.synchronize_device(dev)
+                    res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
             elif key not in res.models:
                 del mdl, eul, x, y, xr, xi, w, tx, ty, pn, pri, out, buf
                 say("miss\n")
@@ -561,12 +683,17 @@ def main():
             t1 = time.time()
             ncand, ovf_name = None, None
             pre = ahead[1] if ahead[0] == line else None
-            ahead[:] = None, None
+            ahead[:] = None, None, None
             if pr:
                 cap = int(pr[1])
-                rr, oo, dl, best = res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
-                                          pn.astype(np.int64), x, y, req.get("ref_key"),
-                                          prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])), pre=pre)
+                if own:
+                    rr, oo, dl, best = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P),
+                                                  tx, ty, pn.astype(np.int64), x, y, pre=pre,
+                                                  prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])))
+                else:
+                    rr, oo, dl, best = res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
+                                              pn.astype(np.int64), x, y, req.get("ref_key"),
+                                              prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])), pre=pre)
                 ncand = len(rr)
                 if ncand <= cap:
                     out[:ncand].view(np.int32)[:] = rr
@@ -588,18 +715,48 @@ def main():
                     ovf_name = ovf.name
                     ovf.close()
             elif own:
+                from tt_cryo.refine.resident import DEFERRED_RPC
                 own_out = int(req["own_out"])
-                at = (sum(sizes[:-1]) + own_out + 1) & ~1
-                out_rows = buf[at:at + 2 * nrow].view(np.float64) if nsh else None
+                rows_f32 = bool(req.get("rows_f32"))
+                if nsh:
+                    if rows_f32:
+                        at = sum(sizes[:-1]) + own_out
+                        out_rows = buf[at:at + nrow]
+                    else:
+                        at = (sum(sizes[:-1]) + own_out + 1) & ~1
+                        out_rows = buf[at:at + 2 * nrow].view(np.float64)
+                else:
+                    out_rows = None
                 out_d2 = out[:own_out]
+                defer_rpc = None
+                if (not guest_mode and not guest and req.get("staged") and not batchlog
+                        and res.multi_cq and not (nsh and rows_f32 and out_rows is None)):
+                    def _can_defer(_peek=listen_peek):
+                        if _peek is not None:
+                            return _peek()[0] is not None
+                        return STDIN.peek() is not None
+                    _req_client = req.get("client", client)
+                    _keep_views = (buf, out_d2, out_rows)
+                    def _on_done(_say=say, _t0=t0, _t1=t1, _rc=_req_client, _kv=_keep_views):
+                        nonlocal up, mm, calls, client
+                        up += _t1 - _t0
+                        mm += time.time() - _t1
+                        client = _rc
+                        calls += 1
+                        _say("ok\n")
+                    defer_rpc = (_can_defer, _on_done)
                 got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                  pn.astype(np.int64), x, y,
-                                 **(dict(ires=pri[0].astype(np.int64), shells=nsh, pre=pre, out_rows=out_rows, out_d2=out_d2)
-                                    if nsh else dict(pre=pre, out_d2=out_d2)))
+                                 **(dict(ires=_ires_i64(P, pri[0], ires_cache, np), shells=nsh, pre=pre, out_rows=out_rows, out_d2=out_d2, defer_rpc=defer_rpc)
+                                    if nsh else dict(pre=pre, out_d2=out_d2, defer_rpc=defer_rpc)))
+                if got is DEFERRED_RPC:
+                    del mdl, eul, x, y, xr, xi, w, tx, ty, pn, pri, out, buf, out_rows, out_d2
+                    continue
                 if nsh:
                     got, rows = got
                     if rows is not None:
-                        out_rows[:] = np.concatenate([r.ravel() for r in rows])
+                        flat_r = np.concatenate([r.ravel() for r in rows])
+                        out_rows[:] = flat_r.astype(np.float32, copy=False) if rows_f32 else flat_r
                 del out_rows
                 if got is not None:
                     out_d2[:] = np.concatenate([b.ravel() for b in got])
@@ -676,11 +833,22 @@ def main():
         client = req.get("client", client)
         calls += 1
         say("ok\n")
+    if res is not None:
+        res.flush_pending()
     # The WALLMAP reads this (perf/rlx/wallmap.py). busy_s = up + mm + down; mm_s is the matmul alone,
     # synchronised; the client fields are the bridge's (round trip incl. the server, shm copies, bytes).
     # Print before close_device so teardown time is excluded from cpu_s and totals flush even if teardown hangs.
     if spl_n:
-        print("TTSPLATS chip=%s calls=%d s=%.3f" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), spl_n, spl_s), file=sys.stderr, flush=True)
+        extra = ""
+        if spl is not None and hasattr(spl, "slept_s"):
+            extra = " slept_s=%.3f spin_s=%.3f prep_s=%.3f put_s=%.3f enq_s=%.3f read_s=%.3f init_s=%.3f" % (
+                spl.slept_s, spl.sync_spin_s,
+                getattr(spl, "prep_s", 0.0), getattr(spl, "put_s", 0.0),
+                getattr(spl, "enq_s", 0.0), getattr(spl, "read_s", 0.0),
+                getattr(spl, "init_s", 0.0))
+        print("TTSPLATS chip=%s calls=%d s=%.3f%s" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), spl_n, spl_s, extra), file=sys.stderr, flush=True)
+    if spl is not None and hasattr(spl, "close"):
+        spl.close()
     if wavg_n:
         print("TTWAVG chip=%s calls=%d s=%.3f" % (os.environ.get("TT_VISIBLE_DEVICES", "?"), wavg_n, wavg_s), file=sys.stderr, flush=True)
     print("TTDEV chip=%s calls=%d busy_s=%.3f up_s=%.3f mm_s=%.3f down_s=%.3f life_s=%.3f client=%s"

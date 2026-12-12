@@ -36,8 +36,9 @@ def test_segment_name_goes_when_the_server_attaches():
     assert p.communicate()[1] == "" and p.returncode == 0
     assert s._segment(4 * 512).size == 512 and s.shm.name == name       # a smaller request reuses it
     del buf
-    big = s._segment(4 * 4096)                  # a larger one replaces it; the old one was already unlinked
-    assert s.shm.name != name and big.size == 4096
+    past = s.shm.size + 4                       # segments are reserved with headroom: ask past all of it
+    big = s._segment(past)                      # a larger one replaces it; the old one was already unlinked
+    assert s.shm.name != name and big.size == past // 4 and s.shm.size >= past
     del big
     os.unlink("/dev/shm/" + s.shm.name)         # this one never met a server
     s.shm.close()

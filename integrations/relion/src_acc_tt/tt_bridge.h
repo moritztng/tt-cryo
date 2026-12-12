@@ -137,6 +137,7 @@ namespace TTBridge
 	bool splatBatch(const float *eulers, const int *wimg, const int *cnt, const int *timg, const float *tw, const float *rows,
 			long O, long K, long n, int r, float padding_factor);
 	bool splatVolume(double *out, int Z, int Y, int X, int initZ, int initY);
+	bool splatVolume(float *out, int Z, int Y, int X, int initZ, int initY);
 
 	// Diagnostics: how many calls were handled on device and how many declined.
 	void report();

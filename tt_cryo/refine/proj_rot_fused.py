@@ -179,13 +179,13 @@ def get_fused_fold_sources(rot_dir: Path) -> tuple[str, str]:
         anchor_w1 + "    constexpr uint32_t cb_fin = 20, cb_fout = 21;\n",
         1,
     )
-    anchor_w2 = "    const auto so = TensorAccessor(\n        o_args, get_common_arg_val<uint32_t>(0), (FOLD == 2 || FOLD == 3) ? ROW : FOLD ? 256 * NG : PAGE);\n"
+    anchor_w2 = "    const auto so = TensorAccessor(\n        o_args, get_common_arg_val<uint32_t>(0), (FOLD == 2 || FOLD == 3 || FOLD == 5) ? ROW : FOLD ? 256 * NG : PAGE);\n"
     assert anchor_w2 in wsrc, "proj_rot writer.cpp anchor_w2 missing"
     wsrc = wsrc.replace(
         anchor_w2,
         "    const auto so = TensorAccessor(\n"
         "        o_args, get_common_arg_val<uint32_t>(0),\n"
-        "        (FOLD == 4) ? 64 * NG : (FOLD == 2 || FOLD == 3) ? ROW : FOLD ? 256 * NG : PAGE);\n",
+        "        (FOLD == 4) ? 64 * NG : (FOLD == 2 || FOLD == 3 || FOLD == 5) ? ROW : FOLD ? 256 * NG : PAGE);\n",
         1,
     )
     anchor_w3 = "        } else if constexpr (FOLD == 1) {\n"

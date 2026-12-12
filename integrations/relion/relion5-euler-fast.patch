@@ -1,0 +1,186 @@
+diff --git a/src/acc/acc_helper_functions_impl.h b/src/acc/acc_helper_functions_impl.h
+--- a/src/acc/acc_helper_functions_impl.h
++++ b/src/acc/acc_helper_functions_impl.h
+@@ -214,61 +214,135 @@ void generateEulerMatrices(
+ 		Matrix2D<RFLOAT> &L,
+ 		Matrix2D<RFLOAT> &R)
+ {
+-	RFLOAT alpha, beta, gamma;
+-    RFLOAT ca, sa, cb, sb, cg, sg;
+-    RFLOAT cc, cs, sc, ss;
+-
+-    Matrix2D<RFLOAT> A(3,3);
+-
+-    bool doL = (L.mdimx == 3 && L.mdimy == 3);
+-    bool doR = (R.mdimx == 3 && R.mdimy == 3);
+-
+-	for (long int i = 0; i < ProjectionData.rots.size(); i++)
++	const size_t n = ProjectionData.rots.size();
++	if (n == 0)
++		return;
++
++	const bool doL = (L.mdimx == 3 && L.mdimy == 3);
++	const bool doR = (R.mdimx == 3 && R.mdimy == 3);
++
++	RFLOAT l00 = 0, l01 = 0, l02 = 0, l10 = 0, l11 = 0, l12 = 0, l20 = 0, l21 = 0, l22 = 0;
++	RFLOAT r00 = 0, r01 = 0, r02 = 0, r10 = 0, r11 = 0, r12 = 0, r20 = 0, r21 = 0, r22 = 0;
++	if (doL)
++	{
++		l00 = L(0, 0); l01 = L(0, 1); l02 = L(0, 2);
++		l10 = L(1, 0); l11 = L(1, 1); l12 = L(1, 2);
++		l20 = L(2, 0); l21 = L(2, 1); l22 = L(2, 2);
++	}
++	if (doR)
++	{
++		r00 = R(0, 0); r01 = R(0, 1); r02 = R(0, 2);
++		r10 = R(1, 0); r11 = R(1, 1); r12 = R(1, 2);
++		r20 = R(2, 0); r21 = R(2, 1); r22 = R(2, 2);
++	}
++
++	const RFLOAT *rots = ProjectionData.rots.data();
++	const RFLOAT *tilts = ProjectionData.tilts.data();
++	const RFLOAT *psis = ProjectionData.psis.data();
++
++	RFLOAT prev_rot = 0, prev_tilt = 0;
++	RFLOAT ca = 0, sa = 0, cb = 0, sb = 0;
++	RFLOAT cc = 0, cs = 0, sc = 0, ss = 0;
++
++	for (size_t i = 0; i < n; i++)
+ 	{
+ 	    //TODO In a sense we're doing RAD2DEG just to do DEG2RAD here.
+ 	    //The only place the degree value is actually used is in the metadata assignment.
+-
+-	    alpha = DEG2RAD(ProjectionData.rots[i]);
+-	    beta  = DEG2RAD(ProjectionData.tilts[i]);
+-	    gamma = DEG2RAD(ProjectionData.psis[i]);
+-
++	    const RFLOAT rot_deg = rots[i];
++	    const RFLOAT tilt_deg = tilts[i];
++	    if (i == 0 || rot_deg != prev_rot || tilt_deg != prev_tilt)
++	    {
++	        prev_rot = rot_deg;
++	        prev_tilt = tilt_deg;
++	        const RFLOAT alpha = DEG2RAD(rot_deg);
++	        const RFLOAT beta  = DEG2RAD(tilt_deg);
++#ifdef RELION_SINGLE_PRECISION
++	        sincosf(alpha, &sa, &ca);
++	        sincosf(beta,  &sb, &cb);
++#else
++	        sincos(alpha, &sa, &ca);
++	        sincos(beta,  &sb, &cb);
++#endif
++	        cc = cb * ca;
++	        cs = cb * sa;
++	        sc = sb * ca;
++	        ss = sb * sa;
++	    }
++
++	    const RFLOAT gamma = DEG2RAD(psis[i]);
++	    RFLOAT cg, sg;
+ #ifdef RELION_SINGLE_PRECISION
+-	    sincosf(alpha, &sa, &ca);
+-	    sincosf(beta,  &sb, &cb);
+ 	    sincosf(gamma, &sg, &cg);
+ #else
+-	    sincos(alpha, &sa, &ca);
+-	    sincos(beta,  &sb, &cb);
+ 	    sincos(gamma, &sg, &cg);
+ #endif
+ 
+-	    cc = cb * ca;
+-	    cs = cb * sa;
+-	    sc = sb * ca;
+-	    ss = sb * sa;
+-
+-	    A(0, 0) =  cg * cc - sg * sa;
+-	    A(0, 1) =  cg * cs + sg * ca;
+-	    A(0, 2) = -cg * sb;
+-	    A(1, 0) = -sg * cc - cg * sa;
+-	    A(1, 1) = -sg * cs + cg * ca;
+-	    A(1, 2) = sg * sb;
+-	    A(2, 0) = sc;
+-	    A(2, 1) = ss;
+-	    A(2, 2) = cb;
+-
+-		if (doL)
+-			A = L * A;
+-
+-		if (doR)
+-			A = A * R;
+-
+-		if(inverse)
+-			A = A.inv();
+-
+-		for (int m = 0; m < 3; m ++)
+-			for (int n = 0; n < 3; n ++)
+-				eulers[9 * i + (m*3 + n)] = A(m, n);
++	    RFLOAT a00 =  cg * cc - sg * sa;
++	    RFLOAT a01 =  cg * cs + sg * ca;
++	    RFLOAT a02 = -cg * sb;
++	    RFLOAT a10 = -sg * cc - cg * sa;
++	    RFLOAT a11 = -sg * cs + cg * ca;
++	    RFLOAT a12 =  sg * sb;
++	    RFLOAT a20 = sc;
++	    RFLOAT a21 = ss;
++	    RFLOAT a22 = cb;
++
++	    if (doL)
++	    {
++	        const RFLOAT b00 = l00 * a00 + l01 * a10 + l02 * a20;
++	        const RFLOAT b01 = l00 * a01 + l01 * a11 + l02 * a21;
++	        const RFLOAT b02 = l00 * a02 + l01 * a12 + l02 * a22;
++	        const RFLOAT b10 = l10 * a00 + l11 * a10 + l12 * a20;
++	        const RFLOAT b11 = l10 * a01 + l11 * a11 + l12 * a21;
++	        const RFLOAT b12 = l10 * a02 + l11 * a12 + l12 * a22;
++	        const RFLOAT b20 = l20 * a00 + l21 * a10 + l22 * a20;
++	        const RFLOAT b21 = l20 * a01 + l21 * a11 + l22 * a21;
++	        const RFLOAT b22 = l20 * a02 + l21 * a12 + l22 * a22;
++	        a00 = b00; a01 = b01; a02 = b02;
++	        a10 = b10; a11 = b11; a12 = b12;
++	        a20 = b20; a21 = b21; a22 = b22;
++	    }
++
++	    if (doR)
++	    {
++	        const RFLOAT b00 = a00 * r00 + a01 * r10 + a02 * r20;
++	        const RFLOAT b01 = a00 * r01 + a01 * r11 + a02 * r21;
++	        const RFLOAT b02 = a00 * r02 + a01 * r12 + a02 * r22;
++	        const RFLOAT b10 = a10 * r00 + a11 * r10 + a12 * r20;
++	        const RFLOAT b11 = a10 * r01 + a11 * r11 + a12 * r21;
++	        const RFLOAT b12 = a10 * r02 + a11 * r12 + a12 * r22;
++	        const RFLOAT b20 = a20 * r00 + a21 * r10 + a22 * r20;
++	        const RFLOAT b21 = a20 * r01 + a21 * r11 + a22 * r21;
++	        const RFLOAT b22 = a20 * r02 + a21 * r12 + a22 * r22;
++	        a00 = b00; a01 = b01; a02 = b02;
++	        a10 = b10; a11 = b11; a12 = b12;
++	        a20 = b20; a21 = b21; a22 = b22;
++	    }
++
++	    if (inverse)
++	    {
++	        const RFLOAT c00 = a11 * a22 - a12 * a21;
++	        const RFLOAT c01 = a12 * a20 - a10 * a22;
++	        const RFLOAT c02 = a10 * a21 - a11 * a20;
++	        const RFLOAT det = a00 * c00 + a01 * c01 + a02 * c02;
++	        const RFLOAT inv_det = (RFLOAT)1.0 / det;
++	        const RFLOAT b00 = c00 * inv_det;
++	        const RFLOAT b01 = (a02 * a21 - a01 * a22) * inv_det;
++	        const RFLOAT b02 = (a01 * a12 - a02 * a11) * inv_det;
++	        const RFLOAT b10 = c01 * inv_det;
++	        const RFLOAT b11 = (a00 * a22 - a02 * a20) * inv_det;
++	        const RFLOAT b12 = (a02 * a10 - a00 * a12) * inv_det;
++	        const RFLOAT b20 = c02 * inv_det;
++	        const RFLOAT b21 = (a01 * a20 - a00 * a21) * inv_det;
++	        const RFLOAT b22 = (a00 * a11 - a01 * a10) * inv_det;
++	        a00 = b00; a01 = b01; a02 = b02;
++	        a10 = b10; a11 = b11; a12 = b12;
++	        a20 = b20; a21 = b21; a22 = b22;
++	    }
++
++	    XFLOAT *dst = eulers + 9 * i;
++	    dst[0] = (XFLOAT)a00; dst[1] = (XFLOAT)a01; dst[2] = (XFLOAT)a02;
++	    dst[3] = (XFLOAT)a10; dst[4] = (XFLOAT)a11; dst[5] = (XFLOAT)a12;
++	    dst[6] = (XFLOAT)a20; dst[7] = (XFLOAT)a21; dst[8] = (XFLOAT)a22;
+ 	}
+-
+ }

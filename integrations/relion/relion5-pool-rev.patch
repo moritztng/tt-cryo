@@ -1,0 +1,875 @@
+diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
+index c1805424..f6df2bce 100644
+--- a/src/ml_optimiser_mpi.cpp
++++ b/src/ml_optimiser_mpi.cpp
+@@ -18,6 +18,7 @@
+  * author citations must be preserved.
+  ***************************************************************************/
+ #include "src/ml_optimiser_mpi.h"
++#include "src/peer_memory.h"
+ #include "src/ml_optimiser.h"
+ #ifdef _CUDA_ENABLED
+ 	#include "src/acc/cuda/cuda_ml_optimiser.h"
+@@ -33,9 +34,154 @@
+ 	#include <tbb/tbb.h>
+ 	#include "src/acc/cpu/cpu_ml_optimiser.h"
+ #endif
++#ifdef _TT_ENABLED
++#include "src/acc/tt/tt_bridge.h"
++#endif
+ #include <stdio.h>
++#include <cstdint>
++#if defined(__x86_64__) && defined(__GNUC__)
++#include <immintrin.h>
++#pragma GCC push_options
++#pragma GCC target("avx512f")
++#pragma GCC optimize("fp-contract=off")
++static inline __m256 tt_csums_hi256_ps(__m512 v)
++{
++	return _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
++}
++static inline void tt_csums_stream512_as_128(double *dst, __m512d v)
++{
++	__m256d lo = _mm512_castpd512_pd256(v);
++	__m256d hi = _mm512_extractf64x4_pd(v, 1);
++	_mm_stream_pd(dst,     _mm256_castpd256_pd128(lo));
++	_mm_stream_pd(dst + 2, _mm256_extractf128_pd(lo, 1));
++	_mm_stream_pd(dst + 4, _mm256_castpd256_pd128(hi));
++	_mm_stream_pd(dst + 6, _mm256_extractf128_pd(hi, 1));
++}
++static void tt_deinterleave_csums_avx512(
++		const float * __restrict__ src,
++		Complex * __restrict__ bd,
++		double * __restrict__ bw,
++		size_t s, int c_thr)
++{
++	const __m512i idx_c0  = _mm512_setr_epi32(0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19, 21, 22);
++	const __m512i idx_c1  = _mm512_setr_epi32(8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 23, 24, 26, 27, 29, 30);
++	const __m512i idx_w01 = _mm512_setr_epi32(2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0);
++	const __m512i idx_w2  = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 19, 22, 25, 28, 31);
++	const bool use_nt = (s >= ((size_t)1 << 20));
++	#pragma omp parallel num_threads(c_thr) if(s >= ((size_t)1 << 20))
++	{
++		const int tid = omp_get_thread_num();
++		const int nt = omp_get_num_threads();
++		size_t n0 = (s * (size_t)tid) / (size_t)nt;
++		size_t n1 = (s * (size_t)(tid + 1)) / (size_t)nt;
++		if (tid > 0) n0 = (n0 + 15) & ~(size_t)15;
++		if (tid + 1 < nt) n1 = (n1 + 15) & ~(size_t)15;
++		if (n0 > s) n0 = s;
++		if (n1 > s) n1 = s;
++
++		size_t n = n0;
++		if (use_nt && n < n1 && (((uintptr_t)(bw + n) & 15) != 0))
++		{
++			const size_t o = n * 3;
++			bd[n].real = (double)src[o];
++			bd[n].imag = (double)src[o + 1];
++			bw[n] = (double)src[o + 2];
++			n++;
++		}
++		double *bd_d = (double *)bd;
++		const bool nt64 = use_nt && (((uintptr_t)(bd + n) & 63) == 0) && (((uintptr_t)(bw + n) & 63) == 0);
++		const bool nt16 = use_nt && (((uintptr_t)(bd + n) & 15) == 0) && (((uintptr_t)(bw + n) & 15) == 0);
++		if (nt64)
++		{
++			for (; n + 16 <= n1; n += 16)
++			{
++				const float *p = src + n * 3;
++				__m512 v0 = _mm512_loadu_ps(p);
++				__m512 v1 = _mm512_loadu_ps(p + 16);
++				__m512 v2 = _mm512_loadu_ps(p + 32);
++				__m512 c0 = _mm512_permutex2var_ps(v0, idx_c0, v1);
++				__m512 c1 = _mm512_permutex2var_ps(v1, idx_c1, v2);
++				__m512 w01 = _mm512_permutex2var_ps(v0, idx_w01, v1);
++				__m512 w = _mm512_permutex2var_ps(w01, idx_w2, v2);
++				_mm512_stream_pd(bd_d + n * 2,      _mm512_cvtps_pd(_mm512_castps512_ps256(c0)));
++				_mm512_stream_pd(bd_d + n * 2 + 8,  _mm512_cvtps_pd(tt_csums_hi256_ps(c0)));
++				_mm512_stream_pd(bd_d + n * 2 + 16, _mm512_cvtps_pd(_mm512_castps512_ps256(c1)));
++				_mm512_stream_pd(bd_d + n * 2 + 24, _mm512_cvtps_pd(tt_csums_hi256_ps(c1)));
++				_mm512_stream_pd(bw + n,            _mm512_cvtps_pd(_mm512_castps512_ps256(w)));
++				_mm512_stream_pd(bw + n + 8,        _mm512_cvtps_pd(tt_csums_hi256_ps(w)));
++			}
++			_mm_sfence();
++		}
++		else if (nt16)
++		{
++			for (; n + 16 <= n1; n += 16)
++			{
++				const float *p = src + n * 3;
++				__m512 v0 = _mm512_loadu_ps(p);
++				__m512 v1 = _mm512_loadu_ps(p + 16);
++				__m512 v2 = _mm512_loadu_ps(p + 32);
++				__m512 c0 = _mm512_permutex2var_ps(v0, idx_c0, v1);
++				__m512 c1 = _mm512_permutex2var_ps(v1, idx_c1, v2);
++				__m512 w01 = _mm512_permutex2var_ps(v0, idx_w01, v1);
++				__m512 w = _mm512_permutex2var_ps(w01, idx_w2, v2);
++				tt_csums_stream512_as_128(bd_d + n * 2,      _mm512_cvtps_pd(_mm512_castps512_ps256(c0)));
++				tt_csums_stream512_as_128(bd_d + n * 2 + 8,  _mm512_cvtps_pd(tt_csums_hi256_ps(c0)));
++				tt_csums_stream512_as_128(bd_d + n * 2 + 16, _mm512_cvtps_pd(_mm512_castps512_ps256(c1)));
++				tt_csums_stream512_as_128(bd_d + n * 2 + 24, _mm512_cvtps_pd(tt_csums_hi256_ps(c1)));
++				tt_csums_stream512_as_128(bw + n,            _mm512_cvtps_pd(_mm512_castps512_ps256(w)));
++				tt_csums_stream512_as_128(bw + n + 8,        _mm512_cvtps_pd(tt_csums_hi256_ps(w)));
++			}
++			_mm_sfence();
++		}
++		else
++		{
++			for (; n + 16 <= n1; n += 16)
++			{
++				const float *p = src + n * 3;
++				__m512 v0 = _mm512_loadu_ps(p);
++				__m512 v1 = _mm512_loadu_ps(p + 16);
++				__m512 v2 = _mm512_loadu_ps(p + 32);
++				__m512 c0 = _mm512_permutex2var_ps(v0, idx_c0, v1);
++				__m512 c1 = _mm512_permutex2var_ps(v1, idx_c1, v2);
++				__m512 w01 = _mm512_permutex2var_ps(v0, idx_w01, v1);
++				__m512 w = _mm512_permutex2var_ps(w01, idx_w2, v2);
++				_mm512_storeu_pd(bd_d + n * 2,      _mm512_cvtps_pd(_mm512_castps512_ps256(c0)));
++				_mm512_storeu_pd(bd_d + n * 2 + 8,  _mm512_cvtps_pd(tt_csums_hi256_ps(c0)));
++				_mm512_storeu_pd(bd_d + n * 2 + 16, _mm512_cvtps_pd(_mm512_castps512_ps256(c1)));
++				_mm512_storeu_pd(bd_d + n * 2 + 24, _mm512_cvtps_pd(tt_csums_hi256_ps(c1)));
++				_mm512_storeu_pd(bw + n,            _mm512_cvtps_pd(_mm512_castps512_ps256(w)));
++				_mm512_storeu_pd(bw + n + 8,        _mm512_cvtps_pd(tt_csums_hi256_ps(w)));
++			}
++		}
++		for (; n < n1; n++)
++		{
++			const size_t o = n * 3;
++			bd[n].real = (double)src[o];
++			bd[n].imag = (double)src[o + 1];
++			bw[n] = (double)src[o + 2];
++		}
++	}
++}
++#pragma GCC pop_options
++#endif
+ #include <stdlib.h>
+ 
++// relion5-iter-clock: TT_RELION_ITER_CLOCK=1 prints "TTIT <rank> <iteration> <phase> <epoch s>" on stderr when a phase of
++// the iteration ends on that rank (perf/rlx/iter/phases.py reads it). Nothing is printed or timed without it.
++#include <sys/time.h>
++static void ttit(int rank, int iter, const char *phase)
++{
++	static const bool on = getenv("TT_RELION_ITER_CLOCK") != NULL;
++	if (!on) return;
++	struct timeval tv;
++	gettimeofday(&tv, NULL);
++	fprintf(stderr, "TTIT %d %d %s %.3f\n", rank, iter, phase, tv.tv_sec + 1e-6 * tv.tv_usec);
++}
++#define TTIT(phase) ttit(node->rank, iter, phase)
++// "TTJ <rank> <iteration> <first> <last> <in s> <out s>" per job of a follower (same switch): when the job was in hand and when
++// expectationSomeParticles returned. With the TTC batch lines it splits a rank's idle chips into hand-out, drain and in-job.
++static double ttnow() { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec + 1e-6 * tv.tv_usec; }
++
+ //#define PRINT_GPU_MEM_INFO
+ //#define DEBUG
+ //#define DEBUG_MPIEXP2
+@@ -112,6 +258,10 @@ void MlOptimiserMpi::initialise()
+ 	}
+ 
+ 	grad_pseudo_halfsets = gradient_refine && !do_split_random_halves;
++#ifdef _TT_ENABLED
++	if (do_cpu && !node->isLeader())
++		TTBridge::prewarm(nr_threads);
++#endif
+ #if defined _CUDA_ENABLED || defined _HIP_ENABLED
+     /************************************************************************/
+ 	//Setup GPU related resources
+@@ -738,7 +888,8 @@ will still yield good performance and possibly a more stable execution. \n" << s
+ 
+ 	// And allow plans before expectation to run using allowed
+ 	// number of threads
+-	fftw_plan_with_nthreads(nr_threads);
++	setBigArrayThreads(nr_threads);
++	fftw_plan_with_nthreads(bigArrayThreads());
+ #endif
+ 
+ 	MlOptimiser::initialiseGeneral(node->rank);
+@@ -985,6 +1136,182 @@ void MlOptimiserMpi::initialiseWorkLoad()
+ #endif
+ }
+ 
++#ifdef USE_MPI_COLLECTIVE
++// relion5-peer-memory. With one reference per half set, the first follower of a half (rank 1, and rank 2 when the data are
++// split) is the only rank that reads the summed volumes: it does the FSC and the reconstruction. So it adds the other
++// followers' volumes to its own straight from their memory, and nothing is packed or sent back. Before the E-step the
++// followers of a half all transform the same reference: the first follower does it once and the others read the
++// result from its memory. That one transform is made by the second follower of the half, and no rank waits at the top
++// of an iteration: the first follower is still writing the last iteration's files then, and the others set up
++// meanwhile. TT_RELION_PEER_MEMORY=0 takes RELION's code for all of it.
++static bool peerSingle(const MlOptimiserMpi &o) // the same on every rank, the leader included
++{
++	static const bool on = !(getenv("TT_RELION_PEER_MEMORY") != NULL && atoi(getenv("TT_RELION_PEER_MEMORY")) == 0);
++	return on && o.mymodel.nr_classes * o.mymodel.nr_bodies == 1;
++}
++
++static bool peerMemory(const MlOptimiserMpi &o)
++{
++	return peerSingle(o) && o.mymodel.PPref.size() == 1;
++}
++
++// The follower that transforms the reference for its half: the second one where the half has two.
++static int peerSetupRoot(const MlOptimiserMpi &o)
++{
++	const int step = o.do_split_random_halves ? 2 : 1, first = (o.node->rank - 1) % step + 1;
++	return first + step < o.node->size ? first + step : first;
++}
++
++// The first follower of this rank's half (halves = true and the data are split) or of all followers. Its pid goes to
++// the others, which admit it to their memory.
++static int peerRoot(MlOptimiserMpi &o, bool halves = true)
++{
++	const bool split = halves && o.do_split_random_halves;
++	const int root = split ? 2 - o.node->rank % 2 : 1;
++	long pid = getpid();
++	o.node->relion_MPI_Bcast(&pid, 1, MPI_LONG, 0, split ? o.node->splitC : o.node->followerC);
++	if (o.node->rank != root) peerAllow(pid);
++	return root;
++}
++
++// One array of rank root against the same array of the ranks root + step, root + 2 step, ... up to last: summed into
++// root's (sum = true) or copied from root's to the others' (there root may be any of them). By MPI where the memory is
++// closed. The default ranks are the other followers of root's half.
++template <typename T>
++static void peerArray(MlOptimiserMpi &o, int root, MultidimArray<T> &array, bool sum, int step = 0, int last = 0)
++{
++	MPI_Status status;
++	const std::ptrdiff_t n = MULTIDIM_SIZE(array) * (sizeof(T) / sizeof(RFLOAT));
++	if (step == 0) step = o.do_split_random_halves ? 2 : 1;
++	if (last == 0) last = o.node->size - 1;
++	if (!sum)
++	{
++		// Copy: the others read root's array at the same time, each on its own threads
++		long at[3] = {(long)getpid(), (long)MULTIDIM_ARRAY(array), (long)n};
++		int direct;
++		if (o.node->rank == root)
++		{
++			const int first = (root - 1) % step + 1;
++			peerAllowAll(true);
++			for (int peer = first; peer <= last; peer += step)
++				if (peer != root) o.node->relion_MPI_Send(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD);
++			for (int peer = first; peer <= last; peer += step)
++			{
++				if (peer == root) continue;
++				o.node->relion_MPI_Recv(&direct, 1, MPI_INT, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
++				if (!direct) o.node->relion_MPI_Send(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD);
++			}
++			peerAllowAll(false);
++		}
++		else if (o.node->rank <= last && (o.node->rank - root) % step == 0)
++		{
++			o.node->relion_MPI_Recv(at, 3, MPI_LONG, root, MPITAG_PACK, MPI_COMM_WORLD, status);
++			if (at[2] != n) REPORT_ERROR("peerArray: the followers of a half hold arrays of different size");
++			direct = peerGet(at[0], MULTIDIM_ARRAY(array), (void *)at[1], n * sizeof(RFLOAT));
++			o.node->relion_MPI_Send(&direct, 1, MPI_INT, root, MPITAG_PACK, MPI_COMM_WORLD);
++			if (!direct) o.node->relion_MPI_Recv(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, root, MPITAG_PACK, MPI_COMM_WORLD, status);
++		}
++	}
++	else if (o.node->rank == root)
++	{
++		MultidimArray<RFLOAT> other;
++		for (int peer = root + step; peer <= last; peer += step)
++		{
++			long at[3]; // pid, address, values
++			o.node->relion_MPI_Recv(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
++			if (at[2] != n) REPORT_ERROR("peerArray: the followers of a half hold arrays of different size");
++			RFLOAT *mine = (RFLOAT *)MULTIDIM_ARRAY(array), *theirs = (RFLOAT *)at[1];
++			int direct = peerReadable(at[0], theirs);
++			if (direct) peerAdd(at[0], mine, theirs, n);
++			o.node->relion_MPI_Send(&direct, 1, MPI_INT, peer, MPITAG_PACK, MPI_COMM_WORLD);
++			if (!direct)
++			{
++				other.resize(n);
++				o.node->relion_MPI_Recv(MULTIDIM_ARRAY(other), n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
++				PARALLEL_IF_BIG(n)
++				for (std::ptrdiff_t i = 0; i < n; i++)
++					mine[i] += DIRECT_MULTIDIM_ELEM(other, i);
++			}
++		}
++	}
++	else if (o.node->rank <= last && (o.node->rank - root) % step == 0)
++	{
++		long at[3] = {(long)getpid(), (long)MULTIDIM_ARRAY(array), (long)n};
++		int direct;
++		o.node->relion_MPI_Send(at, 3, MPI_LONG, root, MPITAG_PACK, MPI_COMM_WORLD);
++		o.node->relion_MPI_Recv(&direct, 1, MPI_INT, root, MPITAG_PACK, MPI_COMM_WORLD, status);
++		if (!direct)
++			o.node->relion_MPI_Send(MULTIDIM_ARRAY(array), n, MY_MPI_DOUBLE, root, MPITAG_PACK, MPI_COMM_WORLD);
++	}
++}
++
++template <typename T>
++static size_t peerHash(const MultidimArray<T> &array)
++{
++	size_t h = 0;
++	const size_t *word = (const size_t *)MULTIDIM_ARRAY(array);
++	for (size_t i = 0; i < MULTIDIM_SIZE(array) * sizeof(T) / sizeof(size_t); i++)
++		h = h * 1099511628211UL ^ word[i];
++	return h;
++}
++#endif
++
++#if defined(__x86_64__) && defined(__GNUC__)
++#include <immintrin.h>
++#include <cstdint>
++#pragma GCC push_options
++#pragma GCC target("avx512f")
++#pragma GCC optimize("fp-contract=off")
++static void tt_copy_complex_f64_to_f32_avx512(
++		const double * __restrict__ src,
++		float * __restrict__ dst,
++		size_t n_complex,
++		int n_thr)
++{
++	const size_t nf = n_complex * 2;
++	const bool use_nt = (n_complex >= ((size_t)1 << 18)) && (((uintptr_t)dst & 63u) == 0);
++	#pragma omp parallel num_threads(n_thr) if(n_complex >= ((size_t)1 << 18))
++	{
++		const int tid = omp_get_thread_num();
++		const int nt = omp_get_num_threads();
++		size_t chunk = ((nf + (size_t)nt - 1) / (size_t)nt + 15) & ~(size_t)15;
++		size_t beg = (size_t)tid * chunk;
++		size_t end = beg + chunk;
++		if (end > nf) end = nf;
++		if (beg < end)
++		{
++			size_t i = beg;
++			const size_t n16 = beg + ((end - beg) & ~(size_t)15);
++			if (use_nt)
++			{
++				for (; i < n16; i += 16)
++				{
++					__m256 lo = _mm512_cvtpd_ps(_mm512_loadu_pd(src + i));
++					__m256 hi = _mm512_cvtpd_ps(_mm512_loadu_pd(src + i + 8));
++					__m512 v = _mm512_castpd_ps(_mm512_insertf64x4(
++						_mm512_castps_pd(_mm512_castps256_ps512(lo)), _mm256_castps_pd(hi), 1));
++					_mm512_stream_ps(dst + i, v);
++				}
++				_mm_sfence();
++			}
++			else
++			{
++				for (; i < n16; i += 16)
++				{
++					__m256 lo = _mm512_cvtpd_ps(_mm512_loadu_pd(src + i));
++					__m256 hi = _mm512_cvtpd_ps(_mm512_loadu_pd(src + i + 8));
++					__m512 v = _mm512_castpd_ps(_mm512_insertf64x4(
++						_mm512_castps_pd(_mm512_castps256_ps512(lo)), _mm256_castps_pd(hi), 1));
++					_mm512_storeu_ps(dst + i, v);
++				}
++			}
++			for (; i < end; i++) dst[i] = (float)src[i];
++		}
++	}
++}
++#pragma GCC pop_options
++#endif
++
+ void MlOptimiserMpi::expectation()
+ {
+ #ifdef TIMING
+@@ -1003,7 +1330,7 @@ void MlOptimiserMpi::expectation()
+ 
+ #ifdef MKLFFT
+ 	// Allow parallel FFTW execution
+-	fftw_plan_with_nthreads(nr_threads);
++	fftw_plan_with_nthreads(bigArrayThreads());
+ #endif
+ 
+ 	// Initialise some stuff
+@@ -1017,16 +1344,48 @@ void MlOptimiserMpi::expectation()
+ #endif
+ 	if (!node->isLeader())
+ 	{
++#ifdef USE_MPI_COLLECTIVE
++		if (peerMemory(*this))
++		{
++			// TT_RELION_PEER_CHECK=1: every follower also makes the transform itself and says whether it got the same bits
++			static const bool check = getenv("TT_RELION_PEER_CHECK") != NULL && atoi(getenv("TT_RELION_PEER_CHECK")) != 0;
++			const int root = peerSetupRoot(*this);
++#ifdef ALTCPU
++			const bool zero_bpref = !do_cpu;
++#else
++			const bool zero_bpref = true;
++#endif
++			MlOptimiser::expectationSetup(node->rank == root || check, zero_bpref);
++			TTIT("s_own");
++			const size_t own = check ? peerHash(mymodel.PPref[0].data) + peerHash(mymodel.tau2_class[0]) : 0;
++			peerArray(*this, root, mymodel.PPref[0].data, false);
++			if (!fix_tau) peerArray(*this, root, mymodel.tau2_class[0], false);
++			TTIT("s_ref");
++			if (check && node->rank != root)
++				fprintf(stderr, "TTPEER rank %d iteration %d reference transform %s\n", node->rank, iter,
++						own == peerHash(mymodel.PPref[0].data) + peerHash(mymodel.tau2_class[0]) ? "same" : "DIFFERS");
++		}
++		else
++#endif
+ 		MlOptimiser::expectationSetup();
+ 
+ 		mydata.MDimg.clear();
+ 
+ #if !defined(__APPLE__)
+-		malloc_trim(0);
++		// relion5-peer-memory: only the first trim of a run frees memory that stays freed (MDimg). The later ones walk the heap
++		// on every follower at once and the E-step faults the pages back in. TT_RELION_TRIM=1 keeps them all.
++		static const bool always = getenv("TT_RELION_TRIM") != NULL && atoi(getenv("TT_RELION_TRIM")) != 0;
++		static bool trimmed = false;
++		if (always || !trimmed || do_join_random_halves)
++		{
++			malloc_trim(0);
++			trimmed = true;
++		}
+ #endif
+ 	}
+ 
+ 	MPI_Barrier(MPI_COMM_WORLD);
++	TTIT("x_setup");
+ #ifdef TIMING
+ 	timer.toc(TIMING_EXP_1a);
+ #endif
+@@ -1075,6 +1434,7 @@ void MlOptimiserMpi::expectation()
+ 	}
+ #endif
+ 
++	TTIT("x_bcast");
+ #ifdef TIMING
+ 	timer.toc(TIMING_EXP_1);
+ 	timer.tic(TIMING_EXP_2);
+@@ -1087,6 +1447,7 @@ void MlOptimiserMpi::expectation()
+        (do_auto_refine || !do_grad || iter % 10 == 0 || iter == nr_iter || iter <= 1))
+ 		calculateExpectedAngularErrors(0, n_trials_acc - 1);
+ 
++	TTIT("x_acc");
+ #ifdef TIMING
+ 		timer.toc(TIMING_EXP_2);
+ 		timer.tic(TIMING_EXP_3);
+@@ -1145,6 +1506,7 @@ void MlOptimiserMpi::expectation()
+ 	// Follower 1 sends has_converged to everyone else (in particular the leader needs it!)
+ 	node->relion_MPI_Bcast(&has_converged, 1, MPI_INT, first_follower, MPI_COMM_WORLD);
+ 	node->relion_MPI_Bcast(&do_join_random_halves, 1, MPI_INT, first_follower, MPI_COMM_WORLD);
++	TTIT("x_sampling");
+ #ifdef TIMING
+ 	timer.toc(TIMING_EXP_3);
+ 	timer.tic(TIMING_EXP_4);
+@@ -1308,25 +1670,37 @@ void MlOptimiserMpi::expectation()
+ 			else
+ 				mdlXYZ = (size_t)mdlX*(size_t)mdlY*(size_t)mdlZ;
+ 
+-			try
+-			{
+-				mdlClassComplex[iclass] = new std::complex<XFLOAT>[mdlXYZ];
+-			}
+-			catch (std::bad_alloc& ba)
+-			{
++			mdlClassComplex[iclass] = (std::complex<XFLOAT> *)allocHugePages(mdlXYZ * sizeof(std::complex<XFLOAT>));
++			if (!mdlClassComplex[iclass])
+ 				CRITICAL(RAMERR);
+-			}
+ 
+ 			std::complex<XFLOAT> *pData = mdlClassComplex[iclass];
+ 
+-			// Copy results into complex number array
+-			for (size_t i = 0; i < mdlXYZ; i ++)
++			// Copy results into complex number array (elementwise, on the big-array threads)
++#if defined(__x86_64__) && defined(__GNUC__)
++			static const bool tt_mdlcopy_avx512 = __builtin_cpu_supports("avx512f");
++			if (tt_mdlcopy_avx512 &&
++			    sizeof(RFLOAT) == sizeof(double) && sizeof(XFLOAT) == sizeof(float) &&
++			    sizeof(Complex) == 2 * sizeof(double) && sizeof(std::complex<XFLOAT>) == 2 * sizeof(float))
+ 			{
+-				std::complex<XFLOAT> arrayval(
+-					(XFLOAT) mymodel.PPref[iclass].data.data[i].real,
+-					(XFLOAT) mymodel.PPref[iclass].data.data[i].imag
+-				);
+-				pData[i] = arrayval;
++				tt_copy_complex_f64_to_f32_avx512(
++					(const double *)mymodel.PPref[iclass].data.data,
++					(float *)pData,
++					mdlXYZ,
++					bigArrayThreads());
++			}
++			else
++#endif
++			{
++				PARALLEL_IF_BIG(mdlXYZ)
++				for (size_t i = 0; i < mdlXYZ; i ++)
++				{
++					std::complex<XFLOAT> arrayval(
++						(XFLOAT) mymodel.PPref[iclass].data.data[i].real,
++						(XFLOAT) mymodel.PPref[iclass].data.data[i].imag
++					);
++					pData[i] = arrayval;
++				}
+ 			}
+ 		}
+ 
+@@ -1342,6 +1716,7 @@ void MlOptimiserMpi::expectation()
+ 	fftw_plan_with_nthreads(1);
+ #endif
+ 
++	TTIT("x_bundle");
+ #ifdef TIMING
+ 	timer.toc(TIMING_EXP_4);
+ #endif
+@@ -1403,6 +1778,18 @@ void MlOptimiserMpi::expectation()
+ 
+ 			// SHWS10052021: reduce frequency of abort check 10-fold
+ 			long int icheck= 0;
++			// relion5-pool-even: a job is nr_pool = pool x threads particles, a quarter minute of one follower at --j 288, and
++			// followers take jobs first come, so a half set ends with some followers a whole job behind the others. Guided
++			// self-scheduling caps a job at left / (div * followers) (never under one particle a thread): the last jobs shrink
++			// smoothly so followers finish together. TT_RELION_POOL_EVEN=0: RELION's jobs; TT_RELION_POOL_DIV (default 2).
++			const bool tt_even = !(getenv("TT_RELION_POOL_EVEN") && atoi(getenv("TT_RELION_POOL_EVEN")) == 0);
++			const bool tt_rev = !(getenv("TT_RELION_POOL_REV") && atoi(getenv("TT_RELION_POOL_REV")) == 0);
++			const long int tt_div = (getenv("TT_RELION_POOL_DIV") && atoi(getenv("TT_RELION_POOL_DIV")) > 0) ? atoi(getenv("TT_RELION_POOL_DIV")) : 2;
++			auto tt_job = [&](long int left, long int followers) -> long int
++			{
++				if (!tt_even || followers <= 1) return nr_pool;
++				return XMIPP_MAX((long int)nr_threads, XMIPP_MIN((long int)nr_pool, (left + tt_div * followers - 1) / (tt_div * followers)));
++			};
+ 			while (nr_followers_done < node->size - 1)
+ 			{
+ 
+@@ -1452,15 +1839,33 @@ void MlOptimiserMpi::expectation()
+ 					{
+ 						my_nr_particles_done = nr_particles_done_halfset1;
+ 						nr_particles_todo = my_last_particle_halfset1 - my_first_particle_halfset1 + 1;
+-						JOB_FIRST = nr_particles_done_halfset1;
+-						JOB_LAST  = XMIPP_MIN(my_last_particle_halfset1, JOB_FIRST + nr_pool - 1);
++						const long int chunk = tt_job(nr_particles_todo - nr_particles_done_halfset1, node->size / 2);
++						if (tt_rev)
++						{
++							JOB_LAST  = my_last_particle_halfset1 - nr_particles_done_halfset1;
++							JOB_FIRST = XMIPP_MAX(my_first_particle_halfset1, JOB_LAST - chunk + 1);
++						}
++						else
++						{
++							JOB_FIRST = nr_particles_done_halfset1;
++							JOB_LAST  = XMIPP_MIN(my_last_particle_halfset1, JOB_FIRST + chunk - 1);
++						}
+ 					}
+ 					else
+ 					{
+ 						my_nr_particles_done = nr_particles_done_halfset2;
+ 						nr_particles_todo = my_last_particle_halfset2 - my_first_particle_halfset2 + 1;
+-						JOB_FIRST = mydata.numberOfParticles(1) + nr_particles_done_halfset2;
+-						JOB_LAST  = XMIPP_MIN(my_last_particle_halfset2, JOB_FIRST + nr_pool - 1);
++						const long int chunk = tt_job(nr_particles_todo - nr_particles_done_halfset2, (node->size - 1) / 2);
++						if (tt_rev)
++						{
++							JOB_LAST  = my_last_particle_halfset2 - nr_particles_done_halfset2;
++							JOB_FIRST = XMIPP_MAX(my_first_particle_halfset2, JOB_LAST - chunk + 1);
++						}
++						else
++						{
++							JOB_FIRST = mydata.numberOfParticles(1) + nr_particles_done_halfset2;
++							JOB_LAST  = XMIPP_MIN(my_last_particle_halfset2, JOB_FIRST + chunk - 1);
++						}
+ 					}
+ 				}
+ 				else
+@@ -1469,7 +1874,7 @@ void MlOptimiserMpi::expectation()
+ 					my_nr_particles_done = nr_particles_done;
+ 					nr_particles_todo =  my_last_particle - my_first_particle + 1;
+ 					JOB_FIRST = nr_particles_done;
+-					JOB_LAST  = XMIPP_MIN(my_last_particle, JOB_FIRST + nr_pool - 1);
++					JOB_LAST  = XMIPP_MIN(my_last_particle, JOB_FIRST + tt_job(nr_particles_todo - nr_particles_done, node->size - 1) - 1);
+ 				}
+ 
+ 				// Now send out a new job
+@@ -1677,7 +2082,13 @@ void MlOptimiserMpi::expectation()
+ 					timer.toc(TIMING_MPISLAVEWAIT2);
+ 					timer.tic(TIMING_MPISLAVEWORK);
+ #endif
+-					expectationSomeParticles(JOB_FIRST, JOB_LAST);
++					{ static int marked = -1; if (marked != iter) { marked = iter; TTIT("j_first"); } } // first job in hand
++					{
++						static const bool ttj = getenv("TT_RELION_ITER_CLOCK") != NULL;
++						const double tj = ttj ? ttnow() : 0.;
++						expectationSomeParticles(JOB_FIRST, JOB_LAST);
++						if (ttj) fprintf(stderr, "TTJ %d %d %ld %ld %.3f %.3f\n", node->rank, iter, (long)JOB_FIRST, (long)JOB_LAST, tj, ttnow());
++					}
+ #ifdef TIMING
+ 					timer.toc(TIMING_MPISLAVEWORK);
+ 					timer.tic(TIMING_MPISLAVEWAIT3);
+@@ -1695,6 +2106,7 @@ void MlOptimiserMpi::expectation()
+ 			}
+ //		TODO: define MPI_COMM_SLAVES!!!!	MPI_Barrier(node->MPI_COMM_SLAVES);
+ 
++			TTIT("x_jobs");
+ #if defined _CUDA_ENABLED || defined _HIP_ENABLED
+ 			if (do_gpu)
+ 			{
+@@ -1845,27 +2257,59 @@ void MlOptimiserMpi::expectation()
+ 
+ 					b->backprojectors[j].getMdlDataPtrs(reals, imags, weights);
+ 
+-					for (unsigned long n = 0; n < s; n++)
++					const int c_ranks = std::max(1, node->size - 1);
++					const int c_thr = std::max(1, std::min(reconThreads(), (reconThreads() * 2 + c_ranks - 1) / c_ranks));
++					Complex * __restrict__ bd = wsum_model.BPref[j].data.data;
++					RFLOAT * __restrict__ bw = wsum_model.BPref[j].weight.data;
++					if (imags == reals + 1 && weights == reals + 2)
++					{
++						const XFLOAT * __restrict__ src = reals;
++#if defined(__x86_64__) && defined(__GNUC__)
++						static const bool has_avx512 = __builtin_cpu_supports("avx512f");
++						if (has_avx512 && sizeof(XFLOAT) == sizeof(float) && sizeof(RFLOAT) == sizeof(double) && sizeof(Complex) == 2 * sizeof(double))
++						{
++							tt_deinterleave_csums_avx512((const float *)src, bd, (double *)bw, (size_t)s, c_thr);
++						}
++						else
++#endif
++						{
++							#pragma omp parallel for schedule(static) num_threads(c_thr) if((size_t)(s) >= ((size_t)1 << 20))
++							for (unsigned long n = 0; n < s; n++)
++							{
++								const size_t o = (size_t)n * 3;
++								bd[n].real = (RFLOAT) src[o];
++								bd[n].imag = (RFLOAT) src[o + 1];
++								bw[n] = (RFLOAT) src[o + 2];
++							}
++						}
++					}
++					else
+ 					{
+-						wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[n];
+-						wsum_model.BPref[j].data.data[n].imag += (RFLOAT) imags[n];
+-						wsum_model.BPref[j].weight.data[n] += (RFLOAT) weights[n];
++						#pragma omp parallel for schedule(static) num_threads(c_thr) if((size_t)(s) >= ((size_t)1 << 20))
++						for (unsigned long n = 0; n < s; n++)
++						{
++							bd[n].real = (RFLOAT) reals[3 * n];
++							bd[n].imag = (RFLOAT) imags[3 * n];
++							bw[n] = (RFLOAT) weights[3 * n];
++						}
+ 					}
+ 
+ 					b->backprojectors[j].clear();
+ 				}
++				TTIT("c_sums");
+ 
+ 				for (int j = 0; j < b->coarseProjectionPlans.size(); j++)
+ 					b->coarseProjectionPlans[j].clear();
+ 
+ 				delete b;
+ 				accDataBundles.clear();
++				TTIT("c_bundle");
+ 
+ 				// Now clean up
+ 				unsigned nr_classes = mymodel.nr_classes;
+ 				for (int iclass = 0; iclass < nr_classes; iclass++)
+ 				{
+-					delete [] mdlClassComplex[iclass];
++					free(mdlClassComplex[iclass]);
+ 				}
+ 				free(mdlClassComplex);
+ 
+@@ -1886,7 +2330,7 @@ void MlOptimiserMpi::expectation()
+ #ifdef  MKLFFT
+ 	// Allow parallel FFTW execution to continue now that we are outside the parallel
+ 	// portion of expectation
+-	fftw_plan_with_nthreads(nr_threads);
++	fftw_plan_with_nthreads(bigArrayThreads());
+ #endif
+ 
+ 	// Just make sure the temporary arrays are empty...
+@@ -1898,6 +2342,7 @@ void MlOptimiserMpi::expectation()
+ 		progress_bar(my_nr_particles);
+ 	}
+ 
++	TTIT("x_close");
+ #ifdef TIMING
+ 	// Measure how long I have to wait for the rest
+ 	timer.tic(TIMING_MPIWAIT);
+@@ -2048,8 +2493,9 @@ void MlOptimiserMpi::combineAllWeightedSums()
+ #ifdef USE_MPI_COLLECTIVE
+ 		if (!node->isLeader())
+ 		{
+-			// First all followers pack up their wsum_model
+-			wsum_model.pack(Mpack);
++			// First all followers pack up their wsum_model (relion5-peer-memory: without the volumes)
++			const bool peer = peerMemory(*this);
++			wsum_model.pack(Mpack, !peer);
+ 			Msum.initZeros(Mpack);
+ 
+ 			if (do_split_random_halves)
+@@ -2061,7 +2507,13 @@ void MlOptimiserMpi::combineAllWeightedSums()
+  #endif
+ 
+ 			Mpack.clear();
+-			wsum_model.unpack(Msum);
++			wsum_model.unpack(Msum, !peer);
++			if (peer)
++			{
++				const int root = peerRoot(*this);
++				peerArray(*this, root, wsum_model.BPref[0].data, true);
++				peerArray(*this, root, wsum_model.BPref[0].weight, true);
++			}
+ 		}
+ #else
+ 		// Loop over possibly multiple instances of Mpack of maximum size
+@@ -2255,28 +2707,38 @@ void MlOptimiserMpi::combineWeightedSumsTwoRandomHalves()
+ 	// The leader does not have a wsum_model!
+ 	if (!node->isLeader())
+ 	{
++		// relion5-peer-memory: at the last iteration (do_join_random_halves) rank 1 alone reconstructs, so the volumes
++		// stay out of the pack and rank 1 adds rank 2's to its own. With do_always_join_random_halves rank 2
++		// reconstructs from the joined sums as well: RELION's code.
++		const bool peer = peerMemory(*this) && do_join_random_halves;
+ 		if (node->rank == 1)
+ 		{
+ 			if (verb > 0) std::cout << " Combining two random halves ..."<< std::endl;
+-			wsum_model.pack(Mpack);
+-			Msum.resize(wsum_model.getPackSize());
++			wsum_model.pack(Mpack, !peer);
++			Msum.resize(wsum_model.getPackSize(!peer));
+ 			node->relion_MPI_Recv(MULTIDIM_ARRAY(Msum), MULTIDIM_SIZE(Msum), MY_MPI_DOUBLE, 2, MPITAG_PACK, MPI_COMM_WORLD, status);
+ 			Mpack += Msum;
+ 			Msum.clear();
+ 		}
+ 		else if (node->rank == 2)
+ 		{
+-			wsum_model.pack(Mpack);
++			wsum_model.pack(Mpack, !peer);
+ 			node->relion_MPI_Send(MULTIDIM_ARRAY(Mpack), MULTIDIM_SIZE(Mpack), MY_MPI_DOUBLE, 1, MPITAG_PACK, MPI_COMM_WORLD);
+ 		}
+ 		else
+-			Mpack.resize(wsum_model.getPackSize());
++			Mpack.resize(wsum_model.getPackSize(!peer));
+ 
+ 		// rank one sends Mpack to everyone else
+ 		node->relion_MPI_Bcast(MULTIDIM_ARRAY(Mpack), MULTIDIM_SIZE(Mpack), MY_MPI_DOUBLE, 0, node->followerC);
+ 
+ 		// Everyone unpacks the new Mpack
+-		wsum_model.unpack(Mpack);
++		wsum_model.unpack(Mpack, !peer);
++		if (peer)
++		{
++			const int root = peerRoot(*this, false);
++			peerArray(*this, root, wsum_model.BPref[0].data, true, 1, 2);
++			peerArray(*this, root, wsum_model.BPref[0].weight, true, 1, 2);
++		}
+ 	}
+ #else
+ 	int piece = 0;
+@@ -2481,7 +2943,7 @@ void MlOptimiserMpi::maximization()
+ 										mymodel.tau2_fudge_factor,
+ 										wsum_model.pdf_class[iclass],
+ 										minres_map,
+-										false);
++										getenv("TT_RELION_RECON_TIMES") != NULL); // rlx-iter2: RELION's own reconstruction timer on rank 1
+ 							}
+ 						}
+ 					}
+@@ -3430,18 +3892,24 @@ void MlOptimiserMpi::writeTemporaryDataAndWeightArrays()
+ 				if (mymodel.pdf_class[iclass] > 0.)
+ 				{
+ 					It().resize(wsum_model.BPref[ith_recons].data);
+-					FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(It())
+-					{
+-						DIRECT_MULTIDIM_ELEM(It(), n) = (DIRECT_MULTIDIM_ELEM(wsum_model.BPref[ith_recons].data, n)).real;
+-					}
++					const size_t sz = MULTIDIM_SIZE(It());
++					RFLOAT * const dst = MULTIDIM_ARRAY(It());
++					const Complex * const src = MULTIDIM_ARRAY(wsum_model.BPref[ith_recons].data);
++					int r_thr = reconThreads();
++					if (r_thr < 1) r_thr = 1;
++					#pragma omp parallel for schedule(static) num_threads(r_thr) if(sz >= ((size_t)1 << 18))
++					for (size_t n = 0; n < sz; n++)
++						dst[n] = src[n].real;
+ 					It.write(fn_tmp+"_data_real.mrc");
+-					FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(It())
++					#pragma omp parallel for schedule(static) num_threads(r_thr) if(sz >= ((size_t)1 << 18))
++					for (size_t n = 0; n < sz; n++)
++						dst[n] = src[n].imag;
++					It.write(fn_tmp+"_data_imag.mrc");
+ 					{
+-						DIRECT_MULTIDIM_ELEM(It(), n) = (DIRECT_MULTIDIM_ELEM(wsum_model.BPref[ith_recons].data, n)).imag;
++						Image<RFLOAT> Iw;
++						Iw().alias(wsum_model.BPref[ith_recons].weight);
++						Iw.write(fn_tmp+"_weight.mrc");
+ 					}
+-					It.write(fn_tmp+"_data_imag.mrc");
+-					It()=wsum_model.BPref[ith_recons].weight;
+-					It.write(fn_tmp+"_weight.mrc");
+ 				}
+ 			}
+ 		}
+@@ -3875,6 +4343,10 @@ void MlOptimiserMpi::iterate()
+ #endif
+ 
+ 		// Nobody can start the next iteration until everyone has finished
++		TTIT("top");
++#ifdef USE_MPI_COLLECTIVE
++		if (!peerSingle(*this))
++#endif
+ 		MPI_Barrier(MPI_COMM_WORLD);
+ 
+ 		if (gradient_refine && iter < 10)
+@@ -3925,7 +4397,9 @@ void MlOptimiserMpi::iterate()
+ 			std::cerr << " WARNING: skipping randomisation of particle order because random_seed equals zero..." << std::endl;
+ 		}
+ 
++		TTIT("pre");
+ 		expectation();
++		TTIT("exp");
+ #ifdef DEBUG
+ 		std::cerr << " finished expectation..." << std::endl;
+ #endif
+@@ -3960,6 +4434,7 @@ void MlOptimiserMpi::iterate()
+ #endif
+ 
+ 		MPI_Barrier(MPI_COMM_WORLD);
++		TTIT("combine");
+ 
+ 		// Sjors & Shaoda Apr 2015
+ 		// This function does enforceHermitianSymmetry, applyHelicalSymmetry and applyPointGroupSymmetry sequentially.
+@@ -3983,6 +4458,7 @@ void MlOptimiserMpi::iterate()
+ 			}
+ 		}
+ 		symmetriseReconstructions();
++		TTIT("sym");
+ 
+ 		if ( (verb > 0) && (node->isLeader()) && (fn_local_symmetry_masks.size() != 0) && (fn_local_symmetry_operators.size() != 0) )
+ 			std::cout << " Applying local symmetry in real space..." << std::endl;
+@@ -4091,6 +4567,7 @@ void MlOptimiserMpi::iterate()
+ 		timer.tic(TIMING_MAX);
+ #endif
+ 
++		TTIT("fsc");
+ 		maximization();
+ 
+ 		// Make sure all nodes have the same resolution, set the data_vs_prior array from half1 also for half2
+@@ -4120,6 +4597,7 @@ void MlOptimiserMpi::iterate()
+ #endif
+ 
+ 		MPI_Barrier(MPI_COMM_WORLD);
++		TTIT("max");
+ 
+ #ifdef TIMING
+ 		timer.tic(TIMING_ITER_HELICALREFINE);
+@@ -4162,12 +4640,14 @@ void MlOptimiserMpi::iterate()
+ #endif
+         if (do_solvent && !has_converged)
+         	solventFlatten();
++		TTIT("solv");
+ #ifdef TIMING
+         timer.toc(TIMING_SOLVFLAT);
+         timer.tic(TIMING_UPDATERES);
+ #endif
+         // Re-calculate the current resolution, do this before writing to get the correct values in the output files
+         updateCurrentResolution();
++		TTIT("res");
+ #ifdef TIMING
+         timer.toc(TIMING_UPDATERES);
+         timer.tic(TIMING_ITER_WRITE);
+@@ -4198,6 +4678,7 @@ void MlOptimiserMpi::iterate()
+ 		timer.toc(TIMING_ITER_WRITE);
+ #endif
+ 
++		TTIT("write");
+ 		if (do_auto_refine && has_converged)
+ 		{
+ 			if (verb > 0)

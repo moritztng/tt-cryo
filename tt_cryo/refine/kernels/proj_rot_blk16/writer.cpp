@@ -51,6 +51,11 @@ inline uint32_t u64_to_f32_m40(uint32_t lo, uint32_t hi) {
     }
     return ((msb + 87u) << 23) | (mant & 0x7fffffu);
 }
+inline uint32_t u64_to_bf16_m40(uint32_t lo, uint32_t hi) {
+    if ((lo | hi) == 0u) return 0u;
+    const uint32_t f = u64_to_f32_m40(lo, hi);
+    return (f + 0x7fffu + ((f >> 16) & 1u)) >> 16;
+}
 }  // namespace
 
 void kernel_main() {
@@ -71,7 +76,7 @@ void kernel_main() {
     const uint32_t SP = get_common_arg_val<uint32_t>(4);
     const uint32_t BX = get_common_arg_val<uint32_t>(5);
     const uint32_t BY = get_common_arg_val<uint32_t>(6);
-    const uint32_t ROW = (FOLD == 3) ? (4 * SP) : (8 * SP);
+    const uint32_t ROW = (FOLD == 3 || FOLD == 5) ? (4 * SP) : (8 * SP);
 
     const uint32_t stg_base = get_write_ptr(cb_stage) + 131072u;  // writer owns [32KB..64KB)
     const uint32_t* stg_p = reinterpret_cast<const uint32_t*>(stg_base);
@@ -88,16 +93,39 @@ void kernel_main() {
 
     uint32_t tag[256];
     for (uint32_t i = 0; i < 256; ++i) tag[i] = 0xffffffffu;
-    uint16_t pend_k[128];
-    uint16_t pend_loc[128];
+    uint8_t repl[128];
+    for (uint32_t i = 0; i < 128; ++i) repl[i] = 0u;
+    uint16_t loc_buf[512];
+    uint8_t pinned_slots[256];
 
-    const uint32_t* map = nullptr;
-    if constexpr (FOLD == 2 || FOLD == 3) {
+    uint32_t* rle = nullptr;
+    uint32_t n_rle = 0;
+    uint32_t n_mono_shells = 0;
+    bool rle_mono = false;
+    if constexpr (FOLD == 2 || FOLD == 3 || FOLD == 5) {
         const uint32_t ml1 = get_write_ptr(cb_map);
         noc_async_read_page(0, TensorAccessor(m_args, get_common_arg_val<uint32_t>(1), PAGE), ml1);
         noc_async_read_barrier();
         asm volatile("" ::: "memory");
-        map = reinterpret_cast<const uint32_t*>(ml1);
+        uint32_t* map = reinterpret_cast<uint32_t*>(ml1);
+        rle = map;
+        bool mono = true;
+        uint32_t cur = map[0], cnt = 1;
+        for (uint32_t k = 1; k < 1024; ++k) {
+            const uint32_t s = map[k];
+            if (s == cur) {
+                cnt++;
+            } else {
+                if (cur != n_rle) mono = false;
+                rle[n_rle++] = (cur << 16) | cnt;
+                cur = s;
+                cnt = 1;
+            }
+        }
+        if (cur != n_rle && cur != 0u) mono = false;
+        rle[n_rle++] = (cur << 16) | cnt;
+        rle_mono = mono;
+        n_mono_shells = (n_rle > 1 && (rle[n_rle - 1] >> 16) == 0u) ? (n_rle - 1) : n_rle;
     }
     const uint32_t o0 = get_arg_val<uint32_t>(0);
     const uint32_t T = DIRECT ? get_arg_val<uint32_t>(2) : 0;
@@ -106,10 +134,10 @@ void kernel_main() {
     const uint32_t n_runs = get_arg_val<uint32_t>(7);
     const auto so = TensorAccessor(
         o_args, get_common_arg_val<uint32_t>(0),
-        (FOLD == 4) ? 64 * NG : (FOLD == 2 || FOLD == 3) ? ROW : FOLD ? 256 * NG : PAGE);
+        (FOLD == 4) ? 64 * NG : (FOLD == 2 || FOLD == 3 || FOLD == 5) ? ROW : FOLD ? 256 * NG : PAGE);
 
     const auto emit_direct = [&](uint32_t o, uint32_t r_ni, uint32_t ng_r) {
-        if constexpr (FOLD == 2 || FOLD == 3) {
+        if constexpr (FOLD == 2 || FOLD == 3 || FOLD == 5) {
             const uint32_t fl1 = get_write_ptr(cb_fold);
             uint32_t* f = reinterpret_cast<uint32_t*>(fl1);
             for (uint32_t g = 0; g < ng_r; ++g) {
@@ -120,50 +148,133 @@ void kernel_main() {
                     cb_wait_front(cb_out, 1);
                     const uint32_t rd = get_read_ptr(cb_out);
                     asm volatile("" ::: "memory");
-                    const uint32_t* in_t = reinterpret_cast<const uint32_t*>(rd);
+                    const uint32_t* p = reinterpret_cast<const uint32_t*>(rd);
                     uint32_t bad = 0;
-                    uint32_t* a = (FOLD == 3) ? (f + T * SP) : (f + t * 2 * SP);
-                    const uint32_t acc_words = (FOLD == 3) ? (2 * (SP - 3)) : (2 * SP);
-                    for (uint32_t s = 0; s < acc_words; ++s) a[s] = 0;
-                    uint32_t cur_s = map[0] << 1;
-                    uint32_t slo = 0, shi = 0;
-                    for (uint32_t k = 0; k < 1024; ++k) {
-                        const uint32_t s = map[k] << 1;
-                        if (s != cur_s) {
-                            if (slo | shi) {
-                                const uint32_t l = a[cur_s] + slo;
-                                a[cur_s] = l;
-                                a[cur_s + 1] = a[cur_s + 1] + shi + (l < slo ? 1u : 0u);
-                                slo = 0;
-                                shi = 0;
+                    if constexpr (FOLD == 3 || FOLD == 5) {
+                        if (__builtin_expect(rle_mono, 1)) {
+                            uint32_t* out_row = f + t * SP;
+                            uint32_t tot_lo = 0, tot_hi = 0;
+                            uint32_t sh0_lo = 0, sh0_hi = 0;
+                            uint32_t pending_bf16 = 0;
+                            for (uint32_t r = 0; r < n_rle; ++r) {
+                                const uint32_t entry = rle[r];
+                                const uint32_t sh_idx = entry >> 16;
+                                uint32_t cnt = entry & 0xffffu;
+                                uint32_t slo = 0, shi = 0;
+                                do {
+                                    const uint32_t b = *p++;
+                                    if ((b << 1) != 0u) {
+                                        const uint32_t e = b >> 23;
+                                        if (__builtin_expect(e <= 139u, 1)) {
+                                            if (e >= 110u) {
+                                                const uint32_t m = (b & 0x7fffffu) | 0x800000u;
+                                                const uint32_t sh = e - 110u;
+                                                const uint32_t al = m << sh;
+                                                const uint32_t ah = sh > 8u ? (m >> (32u - sh)) : 0u;
+                                                slo += al;
+                                                shi += ah + (slo < al ? 1u : 0u);
+                                            } else if (e > 86u) {
+                                                const uint32_t m = (b & 0x7fffffu) | 0x800000u;
+                                                const uint32_t al = m >> (110u - e);
+                                                slo += al;
+                                                shi += (slo < al ? 1u : 0u);
+                                            }
+                                        } else {
+                                            bad = 1;
+                                        }
+                                    }
+                                } while (--cnt);
+                                if (r > 0u && sh_idx == 0u) {
+                                    if (slo | shi) {
+                                        tot_lo += slo;
+                                        tot_hi += shi + (tot_lo < slo ? 1u : 0u);
+                                        sh0_lo += slo;
+                                        sh0_hi += shi + (sh0_lo < slo ? 1u : 0u);
+                                        if constexpr (FOLD == 3) {
+                                            out_row[0] = u64_to_f32_m40(sh0_lo, sh0_hi);
+                                        } else {
+                                            const uint32_t b16 = u64_to_bf16_m40(sh0_lo, sh0_hi);
+                                            if (n_mono_shells == 1u) {
+                                                pending_bf16 = b16;
+                                            } else {
+                                                out_row[0] = (out_row[0] & 0xffff0000u) | b16;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    tot_lo += slo;
+                                    tot_hi += shi + (tot_lo < slo ? 1u : 0u);
+                                    if (sh_idx == 0u) {
+                                        sh0_lo = slo;
+                                        sh0_hi = shi;
+                                    }
+                                    if constexpr (FOLD == 3) {
+                                        out_row[sh_idx] = u64_to_f32_m40(slo, shi);
+                                    } else {
+                                        const uint32_t b16 = u64_to_bf16_m40(slo, shi);
+                                        if ((sh_idx & 1u) == 0u) {
+                                            pending_bf16 = b16;
+                                        } else {
+                                            out_row[sh_idx >> 1] = pending_bf16 | (b16 << 16);
+                                        }
+                                    }
+                                }
                             }
-                            cur_s = s;
-                        }
-                        const uint32_t b = in_t[k];
-                        if ((b << 1) == 0) continue;
-                        const uint32_t e = b >> 23;
-                        if (e > 139) {
-                            bad = 1;
+                            if constexpr (FOLD == 3) {
+                                for (uint32_t s = n_mono_shells; s < SP - 3u; ++s) out_row[s] = 0u;
+                            } else {
+                                uint32_t w_end = n_mono_shells >> 1;
+                                if (n_mono_shells & 1u) {
+                                    out_row[w_end++] = pending_bf16;
+                                }
+                                for (uint32_t w = w_end; w < SP - 3u; ++w) out_row[w] = 0u;
+                            }
+                            out_row[SP - 3] = tot_lo;
+                            out_row[SP - 2] = tot_hi;
+                            out_row[SP - 1] = bad;
+                            asm volatile("" ::: "memory");
+                            noc_async_write_page(u * T + t, so, fl1 + t * ROW);
+                            cb_pop_front(cb_out, 1);
                             continue;
                         }
-                        const uint32_t m = (b & 0x7fffffu) | 0x800000u;
-                        uint32_t al, ah = 0;
-                        if (e >= 110) {
-                            const uint32_t sh = e - 110;
-                            al = m << sh;
-                            ah = sh > 8 ? m >> (32 - sh) : 0;
-                        } else if (e > 86) {
-                            al = m >> (110 - e);
-                        } else {
-                            continue;
-                        }
-                        slo += al;
-                        shi += ah + (slo < al ? 1u : 0u);
                     }
-                    if (slo | shi) {
-                        const uint32_t l = a[cur_s] + slo;
-                        a[cur_s] = l;
-                        a[cur_s + 1] = a[cur_s + 1] + shi + (l < slo ? 1u : 0u);
+                    uint32_t* a = (FOLD == 3 || FOLD == 5) ? (f + T * SP) : (f + t * 2 * SP);
+                    const uint32_t n_sh_max = (FOLD == 5) ? (2u * (SP - 3u)) : (FOLD == 3) ? (SP - 3u) : SP;
+                    const uint32_t acc_words = 2u * n_sh_max;
+                    for (uint32_t s = 0; s < acc_words; ++s) a[s] = 0;
+                    for (uint32_t r = 0; r < n_rle; ++r) {
+                        const uint32_t entry = rle[r];
+                        const uint32_t cur_s = (entry >> 16) << 1;
+                        uint32_t cnt = entry & 0xffffu;
+                        uint32_t slo = 0, shi = 0;
+                        do {
+                            const uint32_t b = *p++;
+                            if ((b << 1) != 0u) {
+                                const uint32_t e = b >> 23;
+                                if (__builtin_expect(e <= 139u, 1)) {
+                                    if (e >= 110u) {
+                                        const uint32_t m = (b & 0x7fffffu) | 0x800000u;
+                                        const uint32_t sh = e - 110u;
+                                        const uint32_t al = m << sh;
+                                        const uint32_t ah = sh > 8u ? (m >> (32u - sh)) : 0u;
+                                        slo += al;
+                                        shi += ah + (slo < al ? 1u : 0u);
+                                    } else if (e > 86u) {
+                                        const uint32_t m = (b & 0x7fffffu) | 0x800000u;
+                                        const uint32_t al = m >> (110u - e);
+                                        slo += al;
+                                        shi += (slo < al ? 1u : 0u);
+                                    }
+                                } else {
+                                    bad = 1;
+                                }
+                            }
+                        } while (--cnt);
+                        if (slo | shi) {
+                            const uint32_t l = a[cur_s] + slo;
+                            a[cur_s] = l;
+                            a[cur_s + 1] = a[cur_s + 1] + shi + (l < slo ? 1u : 0u);
+                        }
                     }
                     if constexpr (FOLD == 3) {
                         uint32_t* out_row = f + t * SP;
@@ -174,6 +285,26 @@ void kernel_main() {
                             tot_lo += lo;
                             tot_hi += hi + (tot_lo < lo ? 1u : 0u);
                             out_row[s] = u64_to_f32_m40(lo, hi);
+                        }
+                        out_row[SP - 3] = tot_lo;
+                        out_row[SP - 2] = tot_hi;
+                        out_row[SP - 1] = bad;
+                    } else if constexpr (FOLD == 5) {
+                        uint32_t* out_row = f + t * SP;
+                        uint32_t tot_lo = 0, tot_hi = 0;
+                        const uint32_t n_pairs = SP - 3;
+                        for (uint32_t pr = 0; pr < n_pairs; ++pr) {
+                            const uint32_t s0 = 2 * pr;
+                            const uint32_t lo0 = a[2 * s0], hi0 = a[2 * s0 + 1];
+                            tot_lo += lo0;
+                            tot_hi += hi0 + (tot_lo < lo0 ? 1u : 0u);
+                            const uint32_t b0 = u64_to_bf16_m40(lo0, hi0);
+                            const uint32_t s1 = s0 + 1;
+                            const uint32_t lo1 = a[2 * s1], hi1 = a[2 * s1 + 1];
+                            tot_lo += lo1;
+                            tot_hi += hi1 + (tot_lo < lo1 ? 1u : 0u);
+                            const uint32_t b1 = u64_to_bf16_m40(lo1, hi1);
+                            out_row[pr] = b0 | (b1 << 16);
                         }
                         out_row[SP - 3] = tot_lo;
                         out_row[SP - 2] = tot_hi;
@@ -378,77 +509,112 @@ void kernel_main() {
                     uint32_t* v0 = reinterpret_cast<uint32_t*>(wr_v);
                     uint32_t* sc0 = reinterpret_cast<uint32_t*>(wr_sc);
 
-                    uint32_t n_pend = 0;
-                    uint32_t dirty[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                    const auto flush_pend = [&]() {
-                        if (!n_pend) return;
-                        noc_async_read_barrier();
-                        asm volatile("" ::: "memory");
-                        for (uint32_t i = 0; i < n_pend; ++i) {
-                            const uint32_t kk = pend_k[i];
-                            const uint32_t loc = pend_loc[i];
-                            const uint32_t sl = loc >> 7;
-                            const uint32_t of = loc & 127u;
-                            const uint32_t* blk = stg_p + (sl << 7);
-                            const uint32_t* c = blk + of;
-                            uint32_t* p = v0 + kk;
-                            p[0]    = c[0];  p[1024] = c[1];
-                            p[2048] = c[5];  p[3072] = c[6];
-                            p[4096] = c[25]; p[5120] = c[26];
-                            p[6144] = c[30]; p[7168] = c[31];
-                            sc0[kk] = blk[125];
+                    uint32_t n_pinned = 0;
+                    bool any_miss = false;
+                    uint32_t k_start = 512;
+                    uint32_t last_key = 0xffffffffu;
+                    uint32_t last_sl7 = 0u;
+                    const auto flush_range = [&](uint32_t k_end) {
+                        if (any_miss) {
+                            noc_async_read_barrier();
+                            asm volatile("" ::: "memory");
+                            any_miss = false;
                         }
-                        n_pend = 0;
-                        for (uint32_t d = 0; d < 8; ++d) dirty[d] = 0;
+                        for (uint32_t d = 0; d < n_pinned; ++d) tag[pinned_slots[d]] &= 0x7fffffffu;
+                        n_pinned = 0;
+                        uint32_t prev_bo = 0xffffffffu;
+                        uint32_t prev_sc = 0u;
+                        for (uint32_t i = k_start; i < k_end; ++i) {
+                            const uint32_t e = loc_buf[i - 512];
+                            if (__builtin_expect(e == 0xffffu, 0)) {
+                                sc0[i] = 0u;
+                                continue;
+                            }
+                            const uint32_t loc = e & 0x7fffu;
+                            const uint32_t bo = loc & ~127u;
+                            if (bo != prev_bo) {
+                                prev_bo = bo;
+                                prev_sc = stg_p[bo + 125u];
+                            }
+                            const uint32_t* c = stg_p + loc;
+                            const uint32_t c0 = c[0], c1 = c[1], c2 = c[5], c3 = c[6];
+                            const uint32_t c4 = c[25], c5 = c[26], c6 = c[30], c7 = c[31];
+                            uint32_t* p = v0 + i;
+                            *p = c0; p += 1024; *p = c1; p += 1024;
+                            *p = c2; p += 1024; *p = c3; p += 1024;
+                            *p = c4; p += 1024; *p = c5; p += 1024;
+                            *p = c6; p += 1024; *p = c7;
+                            sc0[i] = prev_sc | ((e & 0x8000u) << 16);
+                        }
+                        k_start = k_end;
+                        last_key = 0xffffffffu;
                     };
 
                     for (uint32_t k = 512; k < 1024; ++k) {
                         const uint32_t pk = in_p[k];
-                        if (pk == 0xffffffffu) {
-                            sc0[k] = 0u;
+                        if (__builtin_expect((int32_t)pk < 0, 0)) {
+                            loc_buf[k - 512] = 0xffffu;
                             continue;
                         }
-                        const uint32_t xi = pk & 0x3ffu;
-                        const uint32_t yi = (pk >> 10) & 0x3ffu;
-                        const uint32_t zi = (pk >> 20) & 0x3ffu;
-                        const uint32_t bx = xi >> 2;
-                        const uint32_t by = yi >> 2;
-                        const uint32_t bz = zi >> 2;
-                        const uint32_t key = (bz << 20) | (by << 10) | bx;
-                        const uint32_t slot = (bx ^ (by << 3) ^ (bz << 6)) & 255u;
-                        const uint32_t of = ((zi & 3u) * 5u + (yi & 3u)) * 5u + (xi & 3u);
-                        if (n_pend == 128u) flush_pend();
-                        const bool is_dirty = (dirty[slot >> 5] >> (slot & 31u)) & 1u;
-                        if (tag[slot] == key) {
-                            if (!is_dirty) {
-                                const uint32_t* blk = stg_p + (slot << 7);
-                                const uint32_t* c = blk + of;
-                                uint32_t* p = v0 + k;
-                                p[0]    = c[0];  p[1024] = c[1];
-                                p[2048] = c[5];  p[3072] = c[6];
-                                p[4096] = c[25]; p[5120] = c[26];
-                                p[6144] = c[30]; p[7168] = c[31];
-                                sc0[k] = blk[125];
-                            } else {
-                                pend_k[n_pend] = uint16_t(k);
-                                pend_loc[n_pend] = uint16_t((slot << 7) | of);
-                                ++n_pend;
+                        const uint32_t sign15 = (pk >> 15) & 0x8000u;
+                        const uint32_t of = pk & 127u;
+                        const uint32_t key = (pk >> 7) & 0x1fffffu;
+                        if (__builtin_expect(key == last_key, 1)) {
+                            loc_buf[k - 512] = uint16_t(last_sl7 | of | sign15);
+                            continue;
+                        }
+                        const uint32_t bx = key & 127u;
+                        const uint32_t by = (key >> 7) & 127u;
+                        const uint32_t bz = key >> 14;
+                        const uint32_t set = (bx ^ (by << 2) ^ (bz << 4) ^ (by >> 4) ^ (bz >> 3)) & 127u;
+                        const uint32_t s0 = set << 1;
+                        const uint32_t s1 = s0 | 1u;
+                        const uint32_t t0 = tag[s0];
+                        const uint32_t t1 = tag[s1];
+                        const uint32_t key_d = key | 0x80000000u;
+                        uint32_t sl;
+                        if ((t0 & 0x7fffffffu) == key) {
+                            sl = s0;
+                            if ((int32_t)t0 >= 0) {
+                                tag[s0] = key_d;
+                                pinned_slots[n_pinned++] = uint8_t(s0);
                             }
+                            repl[set] = 1u;
+                        } else if ((t1 & 0x7fffffffu) == key) {
+                            sl = s1;
+                            if ((int32_t)t1 >= 0) {
+                                tag[s1] = key_d;
+                                pinned_slots[n_pinned++] = uint8_t(s1);
+                            }
+                            repl[set] = 0u;
                         } else {
-                            if (is_dirty) flush_pend();
-                            tag[slot] = key;
+                            const bool d0 = (int32_t)t0 < 0;
+                            const bool d1 = (int32_t)t1 < 0;
+                            if (d0 && d1) {
+                                flush_range(k);
+                                sl = s0 + repl[set];
+                            } else if (d0) {
+                                sl = s1;
+                            } else if (d1) {
+                                sl = s0;
+                            } else {
+                                sl = s0 + repl[set];
+                            }
+                            repl[set] = uint8_t((sl & 1u) ^ 1u);
+                            tag[sl] = key_d;
+                            pinned_slots[n_pinned++] = uint8_t(sl);
                             const uint32_t blk_page = (bz * BY + by) * BX + bx;
                             const uint64_t addr = fast_bank
                                 ? (bank_base[blk_page & 7u] + ((uint64_t)(blk_page >> 3) << 9))
                                 : s_tab.get_noc_addr(blk_page);
-                            noc_async_read_one_packet(addr, stg_base + (slot << 9), BLK_BYTES);
-                            dirty[slot >> 5] |= (1u << (slot & 31u));
-                            pend_k[n_pend] = uint16_t(k);
-                            pend_loc[n_pend] = uint16_t((slot << 7) | of);
-                            ++n_pend;
+                            noc_async_read_one_packet(addr, stg_base + (sl << 9), BLK_BYTES);
+                            any_miss = true;
                         }
+                        last_key = key;
+                        last_sl7 = sl << 7;
+                        loc_buf[k - 512] = uint16_t(last_sl7 | of | sign15);
                     }
-                    flush_pend();
+                    if (k_start < 1024) flush_range(1024);
 
                     asm volatile("" ::: "memory");
                     *sem_done = seq;
