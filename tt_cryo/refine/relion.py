@@ -222,9 +222,9 @@ class _Server:
         if shared in ("0", "false", "no", "off"):
             return None, False
         world_size = int(os.environ.get("OMPI_COMM_WORLD_SIZE", os.environ.get("PMI_SIZE", "1")) or "1")
-        if shared != "1" and world_size <= 1:
+        if shared != "1" and world_size <= 1 and not _NATIVE_D2:
             return None, False
-        if os.environ.get("RLX_RANK_CHIPS", "").strip():
+        if os.environ.get("RLX_RANK_CHIPS", "").strip() and not _NATIVE_D2:
             return None, False
         cid = (self.chip or os.environ.get("TT_VISIBLE_DEVICES", "0")).split(",")[0].strip() or "0"
         job = (os.environ.get("OMPI_MCA_orte_ess_jobid")
@@ -2517,6 +2517,9 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
 # (results/global2). Same batch rule (_take), same chip rule (_idle), same kernels. Off with the diagnostics that wrap
 # the per-call entries, and with a bridge built before the hand-out (it never asks for native_config).
 _NATIVE = os.environ.get("TT_RELION_NATIVE", "1") != "0"
+# TT_RELION_NATIVE_D2=1: the bridge sends the batches of its own-set forms (coarse candidates, fine with shell rows) to
+# the chip itself, over a connection of its own to the chip's listen server; everything else still comes through here.
+_NATIVE_D2 = os.environ.get("TT_RELION_NATIVE_D2", "") not in ("", "0")
 
 
 def native_config():
@@ -2546,6 +2549,84 @@ def native_claim(full, peek):
         _reserve(s)
     _tl.reserved = s
     return True
+
+
+def native_d2_chips():
+    """TT_RELION_NATIVE_D2: the listen socket of each of this rank's chips in _srv order, for the bridge's own
+    connection, or None: the bridge sends nothing itself."""
+    if not (_NATIVE_D2 and _STAGE and _RESIDENT and _BACKEND == "ttnn"):
+        return None
+    if _free is None:
+        _done(_server())                # starts the rank's servers
+    paths = [getattr(s, "_sock_path", None) for s in _srv]
+    return paths if paths and all(paths) else None
+
+
+def native_d2_static(mdl_mv, geom, image_size):
+    """What every batch of a group (one model, one image geometry) sends alike, for the bridge's own d2, as
+    _resident_d2 would make it: (model [key, X, Y, Z, initY, initZ, maxR2, pf, nvox], x [Pk], y [Pk], keep int32 [Pk]
+    or None (all pixels), inv int32 (pixels outside keep), ires float32 [Pk] or None, neg int32 (pixels in no shell),
+    shells, img (0 f32, 1 bf16, 2 fp16), rows_f32, cap), or None while the pixel set is not known yet. inv and neg are
+    indices into the full image: a batch that weights one of them goes the Python way (which widens keep, or drops
+    the shell rows), and the bridge asks again. geom is native_batch's."""
+    import hashlib
+    mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR, maxR2, pf, imgX, imgY = geom
+    g7 = (mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR2, pf)
+    mhex = hashlib.sha256(repr(_model_key(mdl_mv, g7)).encode()).hexdigest()
+    model = [mhex, *g7, mdlX * mdlY * (mdlZ if mdlZ > 0 else 1)]
+    x, y, _ = _pixel_coords(image_size, imgX, imgY, maxR)
+    keep, inv = None, np.zeros(0, np.int32)
+    if _PIX_DROP:
+        ent = _support_of.get((id(x), id(y)))
+        if ent is None:
+            return None
+        keep, inv = (None, ent[2]) if ent[2].size == 0 else (ent[1], ent[2])     # as _support answers
+    grid = _get_fine_grid(image_size, imgX, imgY) if (_WAVG_FUSED and _OWN_DIRECT) else None
+    ires, neg, nsh = None, np.zeros(0, np.int32), 0
+    if grid is not None:
+        ires = grid[0] if keep is None else grid[0][keep]
+        neg_local = np.flatnonzero(ires < 0)
+        neg = (neg_local if keep is None else keep[neg_local]).astype(np.int32)
+        ires, nsh = np.ascontiguousarray(ires, np.float32), int(grid[1])
+    xk, yk = (x, y) if keep is None else (x[keep], y[keep])
+    i32 = lambda a: None if a is None else np.ascontiguousarray(a, np.int32)  # noqa: E731
+    img = 1 if _SHM_BF16 else 2 if _SHM_FP16 else 0
+    rows_f32 = bool(_SHELL_F32 and (not _native_wavg_fused or _native_wavg_fused_f32))
+    return (model, np.ascontiguousarray(xk, np.float32), np.ascontiguousarray(yk, np.float32), i32(keep), i32(inv),
+            ires, i32(neg), nsh, img, int(rows_f32), _CAND_CAP)
+
+
+def native_d2_claim(full):
+    """native_claim for a batch the bridge sends itself: the index in _srv of the chip booked, -1 none now (ask again
+    soon) or -2 none until a chip is given back (_bridge_kick)."""
+    with _gcv:
+        s = _idle(_STAGE_DUE or bool(full), guests=False)
+        if s is None:
+            return -1 if (_bridge_kick is None or any(getattr(v, "_alone_busy", False) for v in _srv)) else -2
+        _reserve(s)
+        s.t_sent = time.time()
+    _tl.__dict__.pop("t_res", None)     # the bridge books its own lead gap (native_d2_done)
+    return _srv.index(s)
+
+
+def native_d2_done(i, n, fine, lead_s, rt_s, copy_s, lead_gap_s):
+    """The bridge's batch of n particles (fine of them fine calls) on chip i is home: its counters go where
+    native_batch and _Server.d2 put theirs, so the rank's tt_relion line reads the same."""
+    s = _srv[i]
+    with s.turn:
+        c = s.c
+        c["calls"] += 1
+        c["rt_s"] = round(c["rt_s"] + rt_s, 4)
+        c["copy_s"] = round(c["copy_s"] + copy_s, 4)
+    with _cpu_lock:
+        _gaps["lead"] += lead_gap_s
+        _stats["batches"] = _stats.get("batches", 0) + 1
+        _stats["batched"] = _stats.get("batched", 0) + n
+        _stats["handled"] += n - fine
+        _stats["fine_handled"] += fine
+        _stats["lead_s"] = _stats.get("lead_s", 0.0) + lead_s
+        _batch_line()
+    _done(s)
 
 
 def _use_own_counts(on, tn, same):
