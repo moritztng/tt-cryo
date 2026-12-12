@@ -1,0 +1,351 @@
+diff --git a/src/backprojector.cpp b/src/backprojector.cpp
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -1203,35 +1203,104 @@
+ 	sigma2.initZeros(ori_size/2 + 1);
+ 	counter.initZeros(ori_size/2 + 1);
+ 	{
+ 		const long int ns = ori_size/2 + 1;
+ 		const long int kz0 = STARTINGZ(weight), nz = ZSIZE(weight);
+-		const long int y0 = STARTINGY(weight), yF = FINISHINGY(weight);
++		const long int y0 = STARTINGY(weight), ny = YSIZE(weight), yF = FINISHINGY(weight);
+-		const long int x0 = STARTINGX(weight), xF = FINISHINGX(weight);
++		const long int x0 = STARTINGX(weight), nx = XSIZE(weight), xF = FINISHINGX(weight);
+ 		std::vector<RFLOAT> s2k((size_t)nz * ns, 0.), cntk((size_t)nz * ns, 0.);
+-		PARALLEL_IF_BIG(MULTIDIM_SIZE(weight))
+-		for (long int kz = 0; kz < nz; kz++)
++		if (max_r2 > 0 && x0 >= 0)
+ 		{
+-			const long int k = kz0 + kz;
+-			RFLOAT *ls2 = &s2k[(size_t)kz * ns], *lcnt = &cntk[(size_t)kz * ns];
+-			for (long int i = y0; i <= yF; i++)
+-			for (long int j = x0; j <= xF; j++)
++			const int max_ires = ROUND(sqrt((RFLOAT)(max_r2 - 1)) / padding_factor);
++			std::vector<long int> r2_end((size_t)(max_ires + 1), (long int)max_r2);
++			for (int s = 0; s < max_ires; s++)
+ 			{
+-				const int r2 = k * k + i * i + j * j;
+-				if (r2 < max_r2)
++				const RFLOAT thresh = ((RFLOAT)s + (RFLOAT)0.5) * padding_factor;
++				long int r2 = (long int)ceil(thresh * thresh);
++				if (r2 < 0) r2 = 0;
++				while (r2 > 0 && ROUND(sqrt((RFLOAT)(r2 - 1)) / padding_factor) > s) r2--;
++				while (r2 < (long int)max_r2 && ROUND(sqrt((RFLOAT)r2) / padding_factor) <= s) r2++;
++				r2_end[(size_t)s] = r2;
++			}
++			const RFLOAT *wdata = weight.data;
++			PARALLEL_IF_BIG(MULTIDIM_SIZE(weight))
++			for (long int kz = 0; kz < nz; kz++)
++			{
++				const long int k = kz0 + kz;
++				const long int k2 = k * k;
++				if (k2 >= max_r2) continue;
++				RFLOAT *ls2 = &s2k[(size_t)kz * ns], *lcnt = &cntk[(size_t)kz * ns];
++				const RFLOAT *wslice = wdata + (size_t)kz * (size_t)ny * (size_t)nx;
++				for (long int iy = 0; iy < ny; iy++)
+ 				{
+-					int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
+-					RFLOAT invw = oversampling_correction * A3D_ELEM(weight, k, i, j);
+-					ls2[ires] += invw;
+-					lcnt[ires] += 1.;
++					const long int i = y0 + iy;
++					const long int kip2 = k2 + i * i;
++					if (kip2 >= max_r2) continue;
++					const long int rem = (long int)max_r2 - 1 - kip2;
++					long int jmax = (long int)sqrt((double)rem);
++					if (jmax > xF) jmax = xF;
++					while (jmax < xF && (jmax + 1) * (jmax + 1) <= rem) jmax++;
++					while (jmax >= x0 && jmax * jmax > rem) jmax--;
++					if (jmax < x0) continue;
++					const RFLOAT *wrow = wslice + (size_t)iy * (size_t)nx - x0;
++					int s = ROUND(sqrt((RFLOAT)(kip2 + x0 * x0)) / padding_factor);
++					long int s_end = r2_end[(size_t)s];
++					RFLOAT acc = (RFLOAT)0.;
++					long int cnt = 0;
++					for (long int j = x0; j <= jmax; j++)
++					{
++						const long int r2 = kip2 + j * j;
++						if (r2 >= s_end)
++						{
++							ls2[s] += acc;
++							lcnt[s] += (RFLOAT)cnt;
++							do { s++; } while (r2 >= r2_end[(size_t)s]);
++							s_end = r2_end[(size_t)s];
++							acc = (RFLOAT)0.;
++							cnt = 0;
++						}
++						acc += wrow[j];
++						cnt++;
++					}
++					ls2[s] += acc;
++					lcnt[s] += (RFLOAT)cnt;
+ 				}
+ 			}
++			for (long int kz = 0; kz < nz; kz++)
++				for (long int s = 0; s < ns; s++)
++				{
++					DIRECT_A1D_ELEM(sigma2, s) += s2k[(size_t)kz * ns + s];
++					DIRECT_A1D_ELEM(counter, s) += cntk[(size_t)kz * ns + s];
++				}
++			for (long int s = 0; s < ns; s++)
++				DIRECT_A1D_ELEM(sigma2, s) *= oversampling_correction;
+ 		}
+-		for (long int kz = 0; kz < nz; kz++)
+-			for (long int s = 0; s < ns; s++)
++		else
++		{
++			PARALLEL_IF_BIG(MULTIDIM_SIZE(weight))
++			for (long int kz = 0; kz < nz; kz++)
+ 			{
+-				DIRECT_A1D_ELEM(sigma2, s) += s2k[(size_t)kz * ns + s];
+-				DIRECT_A1D_ELEM(counter, s) += cntk[(size_t)kz * ns + s];
++				const long int k = kz0 + kz;
++				RFLOAT *ls2 = &s2k[(size_t)kz * ns], *lcnt = &cntk[(size_t)kz * ns];
++				for (long int i = y0; i <= yF; i++)
++				for (long int j = x0; j <= xF; j++)
++				{
++					const int r2 = k * k + i * i + j * j;
++					if (r2 < max_r2)
++					{
++						int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
++						RFLOAT invw = oversampling_correction * A3D_ELEM(weight, k, i, j);
++						ls2[ires] += invw;
++						lcnt[ires] += 1.;
++					}
++				}
+ 			}
++			for (long int kz = 0; kz < nz; kz++)
++				for (long int s = 0; s < ns; s++)
++				{
++					DIRECT_A1D_ELEM(sigma2, s) += s2k[(size_t)kz * ns + s];
++					DIRECT_A1D_ELEM(counter, s) += cntk[(size_t)kz * ns + s];
++				}
++		}
+ 	}
+ 
+ 	// Average (inverse of) sigma2 in reconstruction
+@@ -1288,78 +1348,176 @@
+ 	{
+ 		const long int ns = ori_size/2 + 1;
+ 		const long int kz0 = STARTINGZ(weight), nz = ZSIZE(weight);
+-		const long int y0 = STARTINGY(weight), yF = FINISHINGY(weight);
++		const long int y0 = STARTINGY(weight), ny = YSIZE(weight), yF = FINISHINGY(weight);
+-		const long int x0 = STARTINGX(weight), xF = FINISHINGX(weight);
++		const long int x0 = STARTINGX(weight), nx = XSIZE(weight), xF = FINISHINGX(weight);
+ 		std::vector<RFLOAT> dvpk(update_tau2_with_fsc ? 0 : (size_t)nz * ns, 0.);
+ 		std::vector<RFLOAT> fcovk((size_t)nz * ns, 0.), cntk((size_t)nz * ns, 0.);
+ 		int neg_tau2 = 0;
+-		PARALLEL_IF_BIG(MULTIDIM_SIZE(weight))
+-		for (long int kz = 0; kz < nz; kz++)
++		if (max_r2 > 0 && x0 >= 0)
+ 		{
+-			const long int k = kz0 + kz;
+-			RFLOAT *ldvp = update_tau2_with_fsc ? NULL : &dvpk[(size_t)kz * ns];
+-			RFLOAT *lfcov = &fcovk[(size_t)kz * ns], *lcnt = &cntk[(size_t)kz * ns];
+-			for (long int i = y0; i <= yF; i++)
+-			for (long int j = x0; j <= xF; j++)
++			const int max_ires = ROUND(sqrt((RFLOAT)(max_r2 - 1)) / padding_factor);
++			std::vector<long int> r2_end((size_t)(max_ires + 1), (long int)max_r2);
++			for (int s = 0; s < max_ires; s++)
+ 			{
+-				int r2 = k * k + i * i + j * j;
+-				if (r2 < max_r2)
++				const RFLOAT thresh = ((RFLOAT)s + (RFLOAT)0.5) * padding_factor;
++				long int r2 = (long int)ceil(thresh * thresh);
++				if (r2 < 0) r2 = 0;
++				while (r2 > 0 && ROUND(sqrt((RFLOAT)(r2 - 1)) / padding_factor) > s) r2--;
++				while (r2 < (long int)max_r2 && ROUND(sqrt((RFLOAT)r2) / padding_factor) <= s) r2++;
++				r2_end[(size_t)s] = r2;
++			}
++			std::vector<RFLOAT> invtau2_tab((size_t)(max_ires + 1), (RFLOAT)0.);
++			std::vector<unsigned char> tau2_zero((size_t)(max_ires + 1), 0);
++			const RFLOAT os_fudge = oversampling_correction * tau2_fudge;
++			for (int s = 0; s <= max_ires; s++)
++			{
++				const RFLOAT t = DIRECT_A1D_ELEM(tau2, s);
++				if (t > 0.)
+ 				{
+-					int ires = ROUND( sqrt((RFLOAT)r2) / padding_factor );
+-					RFLOAT invw = A3D_ELEM(weight, k, i, j);
+-
+-					RFLOAT invtau2;
+-					if (DIRECT_A1D_ELEM(tau2, ires) > 0.)
++					RFLOAT invtau2 = (RFLOAT)1. / (os_fudge * t);
++					if (correct_tau2_by_avgctf2 && DIRECT_A1D_ELEM(avgctf2, s) > 0.)
++						invtau2 *= (RFLOAT)1. / DIRECT_A1D_ELEM(avgctf2, s);
++					invtau2_tab[(size_t)s] = invtau2;
++				}
++				else if (t == 0.)
++				{
++					tau2_zero[(size_t)s] = 1;
++				}
++				else
++				{
++					neg_tau2 = 1;
++				}
++			}
++			const RFLOAT *wdata = weight.data;
++			if (!neg_tau2)
++			{
++				PARALLEL_IF_BIG(MULTIDIM_SIZE(weight))
++				for (long int kz = 0; kz < nz; kz++)
++				{
++					const long int k = kz0 + kz;
++					const long int k2 = k * k;
++					if (k2 >= max_r2) continue;
++					RFLOAT *ldvp = update_tau2_with_fsc ? NULL : &dvpk[(size_t)kz * ns];
++					RFLOAT *lfcov = &fcovk[(size_t)kz * ns], *lcnt = &cntk[(size_t)kz * ns];
++					const RFLOAT *wslice = wdata + (size_t)kz * (size_t)ny * (size_t)nx;
++					for (long int iy = 0; iy < ny; iy++)
+ 					{
+-						// Calculate inverse of tau2
+-						invtau2 = 1. / (oversampling_correction * tau2_fudge * DIRECT_A1D_ELEM(tau2, ires));
+-
+-						// Correct tau2 estimate by avgctf2 (for ctf_premultiplied images)
+-						if (correct_tau2_by_avgctf2 && DIRECT_A1D_ELEM(avgctf2, ires) > 0.)
+-							invtau2 *= 1. / DIRECT_A1D_ELEM(avgctf2, ires);
+-
+-					}
+-					else if (DIRECT_A1D_ELEM(tau2, ires) == 0.)
+-					{
+-						// If tau2 is zero, use small value instead
+-						invtau2 = 1./ ( 0.001 * invw);
+-					}
+-					else
+-					{
+-						#pragma omp atomic write
+-						neg_tau2 = 1;
+-						continue;
+-					}
+-
+-					// Keep track of spectral evidence-to-prior ratio and remaining noise in the reconstruction
+-					if (!update_tau2_with_fsc)
+-					{
+-						ldvp[ires] += invw / invtau2;
+-					}
+-
+-					// Keep track of the coverage in Fourier space
+-					if (invw / invtau2 >= 1.)
+-					{
+-						lfcov[ires] += 1.;
++						const long int i = y0 + iy;
++						const long int kip2 = k2 + i * i;
++						if (kip2 >= max_r2) continue;
++						const long int rem = (long int)max_r2 - 1 - kip2;
++						long int jmax = (long int)sqrt((double)rem);
++						if (jmax > xF) jmax = xF;
++						while (jmax < xF && (jmax + 1) * (jmax + 1) <= rem) jmax++;
++						while (jmax >= x0 && jmax * jmax > rem) jmax--;
++						if (jmax < x0) continue;
++						const RFLOAT *wrow = wslice + (size_t)iy * (size_t)nx - x0;
++						int s = ROUND(sqrt((RFLOAT)(kip2 + x0 * x0)) / padding_factor);
++						long int s_end = r2_end[(size_t)s];
++						RFLOAT thr = invtau2_tab[(size_t)s];
++						unsigned char tz = tau2_zero[(size_t)s];
++						long int fc = 0, cnt = 0;
++						RFLOAT dacc = (RFLOAT)0.;
++						for (long int j = x0; j <= jmax; j++)
++						{
++							const long int r2 = kip2 + j * j;
++							if (r2 >= s_end)
++							{
++								lfcov[s] += (RFLOAT)fc;
++								lcnt[s] += (RFLOAT)cnt;
++								if (!update_tau2_with_fsc) ldvp[s] += dacc;
++								do { s++; } while (r2 >= r2_end[(size_t)s]);
++								s_end = r2_end[(size_t)s];
++								thr = invtau2_tab[(size_t)s];
++								tz = tau2_zero[(size_t)s];
++								fc = 0;
++								cnt = 0;
++								dacc = (RFLOAT)0.;
++							}
++							const RFLOAT invw = wrow[j];
++							if (!tz)
++							{
++								fc += (invw >= thr);
++								if (!update_tau2_with_fsc) dacc += invw / thr;
++							}
++							else
++							{
++								const RFLOAT invtau2 = (RFLOAT)1. / ((RFLOAT)0.001 * invw);
++								fc += (invw / invtau2 >= (RFLOAT)1.);
++								if (!update_tau2_with_fsc) dacc += invw / invtau2;
++							}
++							cnt++;
++						}
++						lfcov[s] += (RFLOAT)fc;
++						lcnt[s] += (RFLOAT)cnt;
++						if (!update_tau2_with_fsc) ldvp[s] += dacc;
+ 					}
+-
+-					lcnt[ires] += 1.;
+ 				}
+ 			}
+ 		}
++		else
++		{
++			PARALLEL_IF_BIG(MULTIDIM_SIZE(weight))
++			for (long int kz = 0; kz < nz; kz++)
++			{
++				const long int k = kz0 + kz;
++				RFLOAT *ldvp = update_tau2_with_fsc ? NULL : &dvpk[(size_t)kz * ns];
++				RFLOAT *lfcov = &fcovk[(size_t)kz * ns], *lcnt = &cntk[(size_t)kz * ns];
++				for (long int i = y0; i <= yF; i++)
++				for (long int j = x0; j <= xF; j++)
++				{
++					int r2 = k * k + i * i + j * j;
++					if (r2 < max_r2)
++					{
++						int ires = ROUND( sqrt((RFLOAT)r2) / padding_factor );
++						RFLOAT invw = A3D_ELEM(weight, k, i, j);
++
++						RFLOAT invtau2;
++						if (DIRECT_A1D_ELEM(tau2, ires) > 0.)
++						{
++							invtau2 = 1. / (oversampling_correction * tau2_fudge * DIRECT_A1D_ELEM(tau2, ires));
++							if (correct_tau2_by_avgctf2 && DIRECT_A1D_ELEM(avgctf2, ires) > 0.)
++								invtau2 *= 1. / DIRECT_A1D_ELEM(avgctf2, ires);
++						}
++						else if (DIRECT_A1D_ELEM(tau2, ires) == 0.)
++						{
++							invtau2 = 1./ ( 0.001 * invw);
++						}
++						else
++						{
++							#pragma omp atomic write
++							neg_tau2 = 1;
++							continue;
++						}
++
++						if (!update_tau2_with_fsc)
++						{
++							ldvp[ires] += invw / invtau2;
++						}
++
++						if (invw / invtau2 >= 1.)
++						{
++							lfcov[ires] += 1.;
++						}
++
++						lcnt[ires] += 1.;
++					}
++				}
++			}
++		}
+ 		if (neg_tau2)
+ 		{
+ 			std::cerr << " sigma2= " << sigma2 << std::endl;
+ 			std::cerr << " fsc= " << fsc << std::endl;
+ 			std::cerr << " tau2= " << tau2 << std::endl;
+ 			REPORT_ERROR("ERROR BackProjector::reconstruct: Negative or zero values encountered for tau2 spectrum!");
+ 		}
+ 		for (long int kz = 0; kz < nz; kz++)
+ 			for (long int s = 0; s < ns; s++)
+ 			{
+ 				if (!update_tau2_with_fsc)
+ 					DIRECT_A1D_ELEM(data_vs_prior, s) += dvpk[(size_t)kz * ns + s];
+ 				DIRECT_A1D_ELEM(fourier_coverage, s) += fcovk[(size_t)kz * ns + s];
+ 				DIRECT_A1D_ELEM(counter, s) += cntk[(size_t)kz * ns + s];
+ 			}
+ 	}
