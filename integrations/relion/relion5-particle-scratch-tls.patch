@@ -1,0 +1,175 @@
+Reuse 64-byte-aligned thread_local scratch buffers for per-particle AccPtr temporaries on CPU builds.
+
+Eliminates per-particle posix_memalign/free (and 192-thread glibc arena/mmap contention) for
+Fimg_, trans_xyz, corr_img (Coarse & Fine) and trans_xyz, Fimgs, ctfs (storeWeightedSums).
+Since Coarse, Fine, and storeWeightedSums run sequentially on the same worker thread per particle,
+a single thread_local TTParticleScratch serves all three with zero extra peak RAM.
+
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -1412,6 +1412,43 @@
+ 	GTOC(accMLO->timer,"getFourierTransformsAndCtfs");
+ }
+ 
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++struct TTParticleScratch
++{
++	XFLOAT *fimg = nullptr;
++	size_t fimg_cap = 0;
++	XFLOAT *corr = nullptr;
++	size_t corr_cap = 0;
++	XFLOAT *txyz = nullptr;
++	size_t txyz_cap = 0;
++
++	static inline XFLOAT *ensure(XFLOAT *&ptr, size_t &cap, size_t need)
++	{
++		if (need > cap)
++		{
++			size_t ncap = cap ? cap : 1024;
++			while (ncap < need) ncap *= 2;
++			XFLOAT *p = nullptr;
++			if (posix_memalign(reinterpret_cast<void **>(&p), 64, ncap * sizeof(XFLOAT)) != 0)
++				throw std::bad_alloc();
++			std::free(ptr);
++			ptr = p;
++			cap = ncap;
++		}
++		return ptr;
++	}
++	XFLOAT *get_fimg(size_t n) { return ensure(fimg, fimg_cap, n); }
++	XFLOAT *get_corr(size_t n) { return ensure(corr, corr_cap, n); }
++	XFLOAT *get_txyz(size_t n) { return ensure(txyz, txyz_cap, n); }
++	~TTParticleScratch() { std::free(fimg); std::free(corr); std::free(txyz); }
++};
++static inline TTParticleScratch &ttParticleScratch()
++{
++	static thread_local TTParticleScratch s;
++	return s;
++}
++#endif
++
+ template <class MlClass>
+ void getAllSquaredDifferencesCoarse(
+ 		unsigned exp_ipass,
+@@ -1584,6 +1619,23 @@
+ 	size_t img_re_offset = 0*(size_t)image_size;
+ 	size_t img_im_offset = 1*(size_t)image_size;
+ 
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++	AccPtr<XFLOAT> Fimg_     = ptrFactory.make<XFLOAT>();
++	AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>();
++	AccPtr<XFLOAT> corr_img  = ptrFactory.make<XFLOAT>();
++	{
++		auto &sc = ttParticleScratch();
++		Fimg_.setHostPtr(sc.get_fimg((size_t)image_size * 2));
++		Fimg_.setSize((size_t)image_size * 2);
++		Fimg_.doFreeHost = false;
++		trans_xyz.setHostPtr(sc.get_txyz((size_t)translation_num * 3));
++		trans_xyz.setSize((size_t)translation_num * 3);
++		trans_xyz.doFreeHost = false;
++		corr_img.setHostPtr(sc.get_corr((size_t)image_size));
++		corr_img.setSize((size_t)image_size);
++		corr_img.doFreeHost = false;
++	}
++#else
+ 	AccPtr<XFLOAT> Fimg_ = ptrFactory.make<XFLOAT>((size_t)image_size*2);
+ 	AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>((size_t)translation_num*3);
+ 	AccPtr<XFLOAT> corr_img = ptrFactory.make<XFLOAT>((size_t)image_size);
+@@ -1596,6 +1646,7 @@
+ 	Fimg_.allAlloc();
+ 	trans_xyz.allAlloc();
+ 	corr_img.allAlloc();
++#endif
+ 
+     for (unsigned long img_id = 0; img_id < sp.nr_images; img_id++)
+ 	{
+@@ -1931,6 +1982,23 @@
+ 	size_t img_re_offset = 0*(size_t)image_size;
+ 	size_t img_im_offset = 1*(size_t)image_size;
+ 
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++	AccPtr<XFLOAT> Fimg_     = ptrFactory.make<XFLOAT>();
++	AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>();
++	AccPtr<XFLOAT> corr_img  = ptrFactory.make<XFLOAT>();
++	{
++		auto &sc = ttParticleScratch();
++		Fimg_.setHostPtr(sc.get_fimg((size_t)image_size * 2));
++		Fimg_.setSize((size_t)image_size * 2);
++		Fimg_.doFreeHost = false;
++		trans_xyz.setHostPtr(sc.get_txyz((size_t)translation_num * 3));
++		trans_xyz.setSize((size_t)translation_num * 3);
++		trans_xyz.doFreeHost = false;
++		corr_img.setHostPtr(sc.get_corr((size_t)image_size));
++		corr_img.setSize((size_t)image_size);
++		corr_img.doFreeHost = false;
++	}
++#else
+ 	AccPtr<XFLOAT> Fimg_     = ptrFactory.make<XFLOAT>((size_t)image_size*2);
+ 	AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>((size_t)translation_num*3);
+ 	AccPtr<XFLOAT> corr_img = ptrFactory.make<XFLOAT>((size_t)image_size);
+@@ -1943,6 +2009,7 @@
+ 	Fimg_.allAlloc();
+ 	trans_xyz.allAlloc();
+ 	corr_img.allAlloc();
++#endif
+ 
+     for (unsigned long img_id = 0; img_id < sp.nr_images; img_id++)
+ 	{
+@@ -3416,11 +3483,18 @@
+ 		size_t trans_y_offset = 1*(size_t)translation_num;
+ 		size_t trans_z_offset = 2*(size_t)translation_num;
+ 
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++		AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>();
++		trans_xyz.setHostPtr(ttParticleScratch().get_txyz((size_t)translation_num * 3));
++		trans_xyz.setSize((size_t)translation_num * 3);
++		trans_xyz.doFreeHost = false;
++#else
+ 		AccPtr<XFLOAT> trans_xyz = ptrFactory.make<XFLOAT>((size_t)translation_num*3);
+ #ifdef _SYCL_ENABLED
+ 		trans_xyz.setStreamAccType(devAcc);
+ #endif
+ 		trans_xyz.allAlloc();
++#endif
+ 
+         for (unsigned long img_id = 0; img_id < sp.nr_images; img_id++)
+ 		{
+@@ -3500,11 +3574,18 @@
+ 			size_t re_nomask_offset = 2*(size_t)image_size;
+ 			size_t im_nomask_offset = 3*(size_t)image_size;
+ 
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++			AccPtr<XFLOAT> Fimgs = ptrFactory.make<XFLOAT>();
++			Fimgs.setHostPtr(ttParticleScratch().get_fimg(4 * (size_t)image_size));
++			Fimgs.setSize(4 * (size_t)image_size);
++			Fimgs.doFreeHost = false;
++#else
+ 			AccPtr<XFLOAT> Fimgs = ptrFactory.make<XFLOAT>(4*(size_t)image_size);
+ #ifdef _SYCL_ENABLED
+ 			Fimgs.setStreamAccType(devAcc);
+ #endif
+ 			Fimgs.allAlloc();
++#endif
+ 
+ 			for (unsigned long i = 0; i < image_size; i ++)
+ 			{
+@@ -3545,11 +3626,18 @@
+ 				}
+ 			}
+ 
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++			AccPtr<XFLOAT> ctfs = ptrFactory.make<XFLOAT>();
++			ctfs.setHostPtr(ttParticleScratch().get_corr((size_t)image_size));
++			ctfs.setSize((size_t)image_size);
++			ctfs.doFreeHost = false;
++#else
+ 			AccPtr<XFLOAT> ctfs = ptrFactory.make<XFLOAT>((size_t)image_size);
+ #ifdef _SYCL_ENABLED
+ 			ctfs.setStreamAccType(devAcc);
+ #endif
+ 			ctfs.allAlloc();
++#endif
+ 
+ 			if (baseMLO->do_ctf_correction)
+ 			{
