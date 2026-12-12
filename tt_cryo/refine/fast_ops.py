@@ -215,7 +215,7 @@ int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const in
             acc += (size_t)on[i];
         }
         int err = 0;
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(8) reduction(|:err)
+        #pragma omp parallel for schedule(static) reduction(|:err) if(n_part >= 4 && acc * (size_t)n_img * (size_t)S >= 262144)
         for (int i = 0; i < n_part; i++) {
             const int64_t oi = on[i];
             const int64_t nii = ni[i];
@@ -242,13 +242,29 @@ int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const in
                     const uint64_t *p64 = (const uint64_t *)p32;
                     if (need_val) {
                         uint64_t tot = 0;
-                        for (int s = 0; s < sp; s++) tot += p64[s];
+                        int s = 0;
+#if defined(__AVX512F__)
+                        __m512i vtot = _mm512_setzero_si512();
+                        for (; s + 8 <= sp; s += 8) {
+                            vtot = _mm512_add_epi64(vtot, _mm512_loadu_si512((const void *)(p64 + s)));
+                        }
+                        tot = (uint64_t)_mm512_reduce_add_epi64(vtot);
+#endif
+                        for (; s < sp; s++) tot += p64[s];
                         double val = (double)tot * scale;
                         if (v_out != NULL) v_out[og * (size_t)n_img + (size_t)t] = val;
                         if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
                     }
                     if (need_row) {
-                        for (int s = 0; s < S; s++) rp[s] = (double)p64[s] * scale;
+                        int s = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                        const __m512d vscale = _mm512_set1_pd(scale);
+                        for (; s + 8 <= S; s += 8) {
+                            __m512i vu = _mm512_loadu_si512((const void *)(p64 + s));
+                            _mm512_storeu_pd(rp + s, _mm512_mul_pd(_mm512_cvtepu64_pd(vu), vscale));
+                        }
+#endif
+                        for (; s < S; s++) rp[s] = (double)p64[s] * scale;
                         rp += S;
                     }
                 }
@@ -285,13 +301,29 @@ int unpack_shells_c(const uint32_t *u32, int n_part, const int64_t *on, const in
                 const uint64_t *p64 = (const uint64_t *)p32;
                 if (need_val) {
                     uint64_t tot = 0;
-                    for (int s = 0; s < sp; s++) tot += p64[s];
+                    int s = 0;
+#if defined(__AVX512F__)
+                    __m512i vtot = _mm512_setzero_si512();
+                    for (; s + 8 <= sp; s += 8) {
+                        vtot = _mm512_add_epi64(vtot, _mm512_loadu_si512((const void *)(p64 + s)));
+                    }
+                    tot = (uint64_t)_mm512_reduce_add_epi64(vtot);
+#endif
+                    for (; s < sp; s++) tot += p64[s];
                     double val = (double)tot * scale;
                     if (v_out != NULL) v_out[o_global * (size_t)n_img + (size_t)t] = val;
                     if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
                 }
                 if (need_row) {
-                    for (int s = 0; s < S; s++) rp[s] = (double)p64[s] * scale;
+                    int s = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                    const __m512d vscale = _mm512_set1_pd(scale);
+                    for (; s + 8 <= S; s += 8) {
+                        __m512i vu = _mm512_loadu_si512((const void *)(p64 + s));
+                        _mm512_storeu_pd(rp + s, _mm512_mul_pd(_mm512_cvtepu64_pd(vu), vscale));
+                    }
+#endif
+                    for (; s < S; s++) rp[s] = (double)p64[s] * scale;
                     rp += S;
                 }
             }
