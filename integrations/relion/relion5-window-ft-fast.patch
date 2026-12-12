@@ -1,0 +1,92 @@
+--- a/src/fftw.h
++++ b/src/fftw.h
+@@ -843,32 +843,78 @@
+ 	switch (in.getDim())
+ 	{
+ 	case 1:
+-		out.initZeros(newhdim);
++		out.resizeNoCp(newhdim);
+ 		break;
+ 	case 2:
+-		out.initZeros(newdim, newhdim);
++		out.resizeNoCp(newdim, newhdim);
+ 		break;
+ 	case 3:
+-		out.initZeros(newdim, newdim, newhdim);
++		out.resizeNoCp(newdim, newdim, newhdim);
+ 		break;
+ 	default:
+ 		REPORT_ERROR("windowFourierTransform ERROR: dimension should be 1, 2 or 3!");
+ 	}
+-	if (newhdim > XSIZE(in))
++	const long int in_z = ZSIZE(in), in_y = YSIZE(in), in_x = XSIZE(in);
++	const long int out_z = ZSIZE(out), out_y = YSIZE(out);
++	T *const dst = out.data;
++	const T *const src = in.data;
++	if (newhdim > in_x)
+ 	{
+-		long int max_r2 = (XSIZE(in) -1) * (XSIZE(in) - 1);
+-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM_PARALLEL(in)
++		const long int max_r2 = (in_x - 1) * (in_x - 1);
++		PARALLEL_IF_BIG(MULTIDIM_SIZE(out))
++		for (long int k = 0; k < out_z; k++)
+ 		{
+-			// Make sure windowed FT has nothing in the corners, otherwise we end up with an asymmetric FT!
+-			if (kp*kp + ip*ip + jp*jp <= max_r2)
+-				FFTW_ELEM(out, kp, ip, jp) = FFTW_ELEM(in, kp, ip, jp);
++			const long int kp = (k < newhdim) ? k : k - out_z;
++			const bool kp_ok = (in_z == 1) ? (kp == 0)
++				: ((kp >= 0) ? (kp < in_x && kp < in_z) : (kp + in_z >= in_x));
++			const long int kp2 = kp * kp;
++			if (!kp_ok || kp2 > max_r2)
++			{
++				std::memset(dst + (size_t)k * (size_t)out_y * (size_t)newhdim, 0,
++				            (size_t)out_y * (size_t)newhdim * sizeof(T));
++				continue;
++			}
++			const long int ik = (kp < 0) ? (kp + in_z) : kp;
++			for (long int i = 0; i < out_y; i++)
++			{
++				T *const drow = dst + ((size_t)k * (size_t)out_y + (size_t)i) * (size_t)newhdim;
++				const long int ip = (i < newhdim) ? i : i - out_y;
++				const bool ip_ok = (in_y == 1) ? (ip == 0)
++					: ((ip >= 0) ? (ip < in_x && ip < in_y) : (ip + in_y >= in_x));
++				const long int r2_ki = kp2 + ip * ip;
++				if (!ip_ok || r2_ki > max_r2)
++				{
++					std::memset(drow, 0, (size_t)newhdim * sizeof(T));
++					continue;
++				}
++				const long int ii = (ip < 0) ? (ip + in_y) : ip;
++				const long int rem = max_r2 - r2_ki;
++				long int jlim = (long int)std::sqrt((double)rem);
++				while ((jlim + 1) * (jlim + 1) <= rem) ++jlim;
++				while (jlim * jlim > rem) --jlim;
++				const long int ncopy = (jlim + 1 < in_x) ? (jlim + 1) : in_x;
++				const T *const srow = src + ((size_t)ik * (size_t)in_y + (size_t)ii) * (size_t)in_x;
++				std::memcpy(drow, srow, (size_t)ncopy * sizeof(T));
++				if (ncopy < newhdim)
++					std::memset(drow + ncopy, 0, (size_t)(newhdim - ncopy) * sizeof(T));
++			}
+ 		}
+ 	}
+ 	else
+ 	{
+-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM_PARALLEL(out)
++		PARALLEL_IF_BIG(MULTIDIM_SIZE(out))
++		for (long int k = 0; k < out_z; k++)
+ 		{
+-			FFTW_ELEM(out, kp, ip, jp) = FFTW_ELEM(in, kp, ip, jp);
++			const long int kp = (k < newhdim) ? k : k - out_z;
++			const long int ik = (kp < 0) ? (kp + in_z) : kp;
++			for (long int i = 0; i < out_y; i++)
++			{
++				const long int ip = (i < newhdim) ? i : i - out_y;
++				const long int ii = (ip < 0) ? (ip + in_y) : ip;
++				std::memcpy(dst + ((size_t)k * (size_t)out_y + (size_t)i) * (size_t)newhdim,
++				            src + ((size_t)ik * (size_t)in_y + (size_t)ii) * (size_t)in_x,
++				            (size_t)newhdim * sizeof(T));
++			}
+ 		}
+ 	}
+ }
