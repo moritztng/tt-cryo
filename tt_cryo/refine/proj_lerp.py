@@ -236,6 +236,68 @@ def _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=8, c_proj=128)
     return core_runs
 
 
+
+_FULL_GRID_CACHE: dict[tuple[int, int], tuple] = {}
+_CORE_SPLIT_ARR_CACHE: dict[tuple[int, int, int], tuple] = {}
+
+
+def _get_full_grid(g):
+    key = (int(g.x), int(g.y))
+    v = _FULL_GRID_CACHE.get(key)
+    if v is None:
+        gx, gy = key
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+        coords = [(ci // gy, ci % gy) for ci in range(gx * gy)]
+        v = (grid, coords)
+        _FULL_GRID_CACHE[key] = v
+    return v
+
+
+def _get_core_split_arrays(g, O, cg1, w1, cg2, w2):
+    cs_key = (int(g.x), int(g.y), O)
+    v = _CORE_SPLIT_ARR_CACHE.get(cs_key)
+    if v is None:
+        cs_list = _CORE_SPLIT_CACHE.get(cs_key)
+        if cs_list is None:
+            cs_list = []
+            first = 0
+            for group, per in ((cg1, w1), (cg2, w2)):
+                for cr in group.ranges():
+                    for cx in range(cr.start.x, cr.end.x + 1):
+                        for cy in range(cr.start.y, cr.end.y + 1):
+                            cs_list.append((cx, cy, first, per))
+                            first += per
+            assert first == O
+            if len(_CORE_SPLIT_CACHE) >= 256:
+                _CORE_SPLIT_CACHE.clear()
+            _CORE_SPLIT_CACHE[cs_key] = cs_list
+        coords = [(cx, cy) for cx, cy, _, _ in cs_list]
+        fp = np.asarray([(first, per) for _, _, first, per in cs_list], dtype=np.int32)
+        if len(_CORE_SPLIT_ARR_CACHE) >= 256:
+            _CORE_SPLIT_ARR_CACHE.clear()
+        v = (cs_list, coords, fp)
+        _CORE_SPLIT_ARR_CACHE[cs_key] = v
+    return v
+
+
+def _compute_core_runs_fast(g, O, cg1, w1, cg2, w2, part_counts, part_ni, full_ni, max_runs, T, S, NG, GS, TL, grid, OB):
+    """Fast C path for core_runs -> (rt_rows_list, coords, grid, full_grid, OB) or None to fall back."""
+    from .fast_ops import core_split_weighted_rt_fast, core_split_unweighted_rt_fast
+    p_ends = np.cumsum(np.asarray(part_counts, dtype=np.int32), dtype=np.int32)
+    assert len(p_ends) > 0 and int(p_ends[-1]) == O
+    pni = None if part_ni is None else np.ascontiguousarray(part_ni, dtype=np.int32)
+    full_grid = O >= int(g.x) * int(g.y)
+    if pni is not None and pni.size > 0 and int(pni.min()) < int(pni.max()):
+        rt_arr = core_split_weighted_rt_fast(int(g.x), int(g.y), O, p_ends, pni, full_ni, max_runs, 128, T, S, NG, GS, TL)
+        if rt_arr is not None:
+            fgrid, coords = _get_full_grid(g)
+            return rt_arr.tolist(), coords, fgrid, True, OB
+    _, coords, fp = _get_core_split_arrays(g, O, cg1, w1, cg2, w2)
+    rt_arr = core_split_unweighted_rt_fast(fp, p_ends, pni, full_ni, max_runs, T, S, NG, GS, TL)
+    if rt_arr is not None:
+        return rt_arr.tolist(), coords, grid, full_grid, OB
+    return None, None, grid, full_grid, 1
+
 _PROJ_ROT_PLAN_CACHE: dict[tuple, tuple] = {}
 _PROJ_ROT_BLK16_PLAN_CACHE: dict[tuple, tuple] = {}
 _CORE_SPLIT_CACHE: dict[tuple, list[tuple[int, int, int, int]]] = {}
@@ -348,41 +410,12 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
     full_ni = NG * T
     want_runs = (OB > 1) or (T > 0 and part_counts is not None and part_ni is not None)
     full_grid = O >= int(g.x) * int(g.y)
+    fast_rt = None
+    fast_coords = None
     if want_runs:
-        p_ends = []
-        acc_n = 0
-        for c in part_counts:
-            acc_n += int(c)
-            p_ends.append(acc_n)
-        assert acc_n == O
-        if part_ni is not None and len(part_ni) > 0 and min(part_ni) < max(part_ni):
-            w_runs = _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=MAX_RUNS)
-            if w_runs is not None:
-                core_runs = w_runs
-                grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
-                full_grid = True
-        if not core_runs:
-            first = 0
-            ok_runs = True
-            for group, per in ((cg1, w1), (cg2, w2)):
-                for cr in group.ranges():
-                    for cx in range(cr.start.x, cr.end.x + 1):
-                        for cy in range(cr.start.y, cr.end.y + 1):
-                            runs, nis = _core_runs(first, per, p_ends, part_ni=part_ni, default_ni=full_ni)
-                            if len(runs) > MAX_RUNS:
-                                ok_runs = False
-                                OB = 1
-                                break
-                            core_runs.append((cx, cy, first, per, runs, nis))
-                            first += per
-                        if not ok_runs:
-                            break
-                    if not ok_runs:
-                        break
-                if not ok_runs:
-                    break
-            if not ok_runs:
-                core_runs = []
+        fast_rt, fast_coords, grid, full_grid, OB = _compute_core_runs_fast(
+            g, O, cg1, w1, cg2, w2, part_counts, part_ni, full_ni, MAX_RUNS, T, S, NG, GS, TL, grid, OB
+        )
 
     ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
     grid_sig = 0 if full_grid else O
@@ -440,12 +473,9 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
         _PROJ_ROT_PLAN_CACHE[plan_key] = plan
     grid, cbs, rct, wct, cct, r_src, w_src, c_src, cfg, sems = plan
     rt = ttnn.RuntimeArgs()
-    if core_runs:
-        zpad = tuple([0] * (MAX_RUNS - k) for k in range(MAX_RUNS + 1))
-        npad = tuple([full_ni] * (MAX_RUNS - k) for k in range(MAX_RUNS + 1))
-        for cx, cy, first, per, runs, nis in core_runs:
-            nr = len(runs)
-            rt[cx][cy] = [first, per, T, S, NG, GS, TL, nr] + runs + zpad[nr] + nis + npad[nr]
+    if fast_rt is not None:
+        for (cx, cy), row in zip(fast_coords, fast_rt):
+            rt[cx][cy] = row
     else:
         cs_key = (int(g.x), int(g.y), O)
         cs_list = _CORE_SPLIT_CACHE.get(cs_key)
@@ -953,41 +983,12 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     full_ni = NG * T
     want_runs = (OB > 1) or (T > 0 and part_counts is not None and part_ni is not None)
     full_grid = O >= int(g.x) * int(g.y)
+    fast_rt = None
+    fast_coords = None
     if want_runs:
-        p_ends = []
-        acc_n = 0
-        for c in part_counts:
-            acc_n += int(c)
-            p_ends.append(acc_n)
-        assert acc_n == O
-        if part_ni is not None and len(part_ni) > 0 and min(part_ni) < max(part_ni):
-            w_runs = _weighted_core_split(g, O, p_ends, part_ni, full_ni, max_runs=MAX_RUNS)
-            if w_runs is not None:
-                core_runs = w_runs
-                grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
-                full_grid = True
-        if not core_runs:
-            first = 0
-            ok_runs = True
-            for group, per in ((cg1, w1), (cg2, w2)):
-                for cr in group.ranges():
-                    for cx in range(cr.start.x, cr.end.x + 1):
-                        for cy in range(cr.start.y, cr.end.y + 1):
-                            runs, nis = _core_runs(first, per, p_ends, part_ni=part_ni, default_ni=full_ni)
-                            if len(runs) > MAX_RUNS:
-                                ok_runs = False
-                                OB = 1
-                                break
-                            core_runs.append((cx, cy, first, per, runs, nis))
-                            first += per
-                        if not ok_runs:
-                            break
-                    if not ok_runs:
-                        break
-                if not ok_runs:
-                    break
-            if not ok_runs:
-                core_runs = []
+        fast_rt, fast_coords, grid, full_grid, OB = _compute_core_runs_fast(
+            g, O, cg1, w1, cg2, w2, part_counts, part_ni, full_ni, MAX_RUNS, T, S, NG, GS, TL, grid, OB
+        )
 
     ca_pre = int(OB > 1 and cb_a_depth == 2 * NG * NA)
     grid_sig = 0 if full_grid else O
@@ -1047,12 +1048,9 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     grid, cbs, rct, wct, cct, r_src, w_src, c_src, cfg, sems = plan
 
     rt = ttnn.RuntimeArgs()
-    if core_runs:
-        zpad = tuple([0] * (MAX_RUNS - k) for k in range(MAX_RUNS + 1))
-        npad = tuple([full_ni] * (MAX_RUNS - k) for k in range(MAX_RUNS + 1))
-        for cx, cy, first, per, runs, nis in core_runs:
-            nr = len(runs)
-            rt[cx][cy] = [first, per, T, S, NG, GS, TL, nr] + runs + zpad[nr] + nis + npad[nr]
+    if fast_rt is not None:
+        for (cx, cy), row in zip(fast_coords, fast_rt):
+            rt[cx][cy] = row
     else:
         cs_key = (int(g.x), int(g.y), O)
         cs_list = _CORE_SPLIT_CACHE.get(cs_key)

@@ -106,6 +106,12 @@ void direct_operands_c(const float * __restrict__ xr, const float * __restrict__
                     fr = _mm256_loadu_ps(rx + p0);
                     fi = _mm256_loadu_ps(ix + p0);
                 } else {
+                    if (j + 24 <= n_pix) {
+                        int pf = pix[j + 16];
+                        _mm_prefetch((const char *)(wx + pf), _MM_HINT_T0);
+                        _mm_prefetch((const char *)(rx + pf), _MM_HINT_T0);
+                        _mm_prefetch((const char *)(ix + pf), _MM_HINT_T0);
+                    }
                     fw = _mm256_i32gather_ps(wx, vp, 4);
                     fr = _mm256_i32gather_ps(rx, vp, 4);
                     fi = _mm256_i32gather_ps(ix, vp, 4);
@@ -3065,6 +3071,132 @@ void pack_f32_to_bf16_u32_c(const float * __restrict__ src, uint32_t * __restric
     }
 }
 
+
+int core_split_weighted_rt_c(
+    int gx, int gy, int O,
+    const int32_t * __restrict__ p_ends, const int32_t * __restrict__ part_ni, int n_p,
+    int full_ni, int max_runs, int c_proj,
+    int T, int S, int NG, int GS, int TL,
+    int32_t * __restrict__ out_rt)
+{
+    const int ncores = gx * gy;
+    if (O < ncores || ncores <= 0 || n_p <= 0 || max_runs > 8) return 0;
+    double w_tot = 0.0;
+    int prev = 0;
+    for (int i = 0; i < n_p; i++) {
+        int c = p_ends[i] - prev;
+        w_tot += (double)c * (double)(c_proj + part_ni[i]);
+        prev = p_ends[i];
+    }
+    int pos = 0, p_idx = 0;
+    double w_done = 0.0;
+    for (int ci = 0; ci < ncores; ci++) {
+        int32_t *row = out_rt + (size_t)ci * 24;
+        int rem_cores = ncores - ci;
+        int nr = 0;
+        int runs[8], nis[8];
+        int end = pos;
+        if (rem_cores == 1) {
+            end = O;
+            int cur = pos;
+            while (cur < end && p_idx < n_p) {
+                int pe = p_ends[p_idx];
+                if (pe <= cur) { p_idx++; continue; }
+                int take = (end < pe ? end : pe) - cur;
+                if (nr >= max_runs) return 0;
+                runs[nr] = take;
+                nis[nr] = part_ni[p_idx];
+                nr++;
+                cur += take;
+                if (cur == pe) p_idx++;
+            }
+        } else {
+            double target_w = (w_tot - w_done) / (double)rem_cores;
+            int max_end = O - (rem_cores - 1);
+            double cur_w = 0.0;
+            while (end < max_end) {
+                while (p_idx < n_p && p_ends[p_idx] <= end) p_idx++;
+                double ow = (double)(c_proj + part_ni[p_idx]);
+                if (cur_w > 0.0 && cur_w + ow * 0.5 > target_w) break;
+                int pe = p_ends[p_idx];
+                int avail = (max_end < pe ? max_end : pe) - end;
+                double rem_w = target_w - cur_w;
+                int k;
+                if (cur_w == 0.0 && rem_w < 0.5 * ow) {
+                    k = 1;
+                } else {
+                    k = (int)(rem_w / ow + 0.5);
+                    if (k < 1) k = 1;
+                    while (k < avail && cur_w + (double)k * ow + ow * 0.5 <= target_w) k++;
+                    while (k > 1 && cur_w + (double)(k - 1) * ow + ow * 0.5 > target_w) k--;
+                }
+                if (k > avail) k = avail;
+                if (nr >= max_runs) return 0;
+                runs[nr] = k;
+                nis[nr] = part_ni[p_idx];
+                nr++;
+                cur_w += (double)k * ow;
+                end += k;
+                if (end < max_end && end < pe) break;
+            }
+            if (end == pos) {
+                while (p_idx < n_p && p_ends[p_idx] <= pos) p_idx++;
+                cur_w = (double)(c_proj + part_ni[p_idx]);
+                end = pos + 1;
+                if (nr >= max_runs) return 0;
+                runs[nr] = 1;
+                nis[nr] = part_ni[p_idx];
+                nr++;
+            }
+            w_done += cur_w;
+        }
+        row[0] = pos; row[1] = end - pos;
+        row[2] = T; row[3] = S; row[4] = NG; row[5] = GS; row[6] = TL; row[7] = nr;
+        for (int r = 0; r < nr; r++) { row[8 + r] = runs[r]; row[16 + r] = nis[r]; }
+        for (int r = nr; r < 8; r++) { row[8 + r] = 0; row[16 + r] = full_ni; }
+        pos = end;
+    }
+    return ncores;
+}
+
+int core_split_unweighted_rt_c(
+    const int32_t * __restrict__ cs_first_per, int ncores,
+    const int32_t * __restrict__ p_ends, const int32_t * __restrict__ part_ni, int n_p,
+    int full_ni, int max_runs,
+    int T, int S, int NG, int GS, int TL,
+    int32_t * __restrict__ out_rt)
+{
+    if (ncores <= 0 || n_p <= 0 || max_runs > 8) return 0;
+    int p_idx = 0;
+    for (int ci = 0; ci < ncores; ci++) {
+        int first = cs_first_per[2 * ci];
+        int per = cs_first_per[2 * ci + 1];
+        int32_t *row = out_rt + (size_t)ci * 24;
+        int pos = first, end = first + per;
+        while (p_idx > 0 && p_ends[p_idx - 1] > pos) p_idx--;
+        while (p_idx < n_p && p_ends[p_idx] <= pos) p_idx++;
+        int nr = 0;
+        int i = p_idx;
+        while (pos < end && i < n_p) {
+            int pe = p_ends[i];
+            int take = (end < pe ? end : pe) - pos;
+            if (take > 0) {
+                if (nr >= max_runs) return 0;
+                row[8 + nr] = take;
+                row[16 + nr] = part_ni ? part_ni[i] : full_ni;
+                nr++;
+                pos += take;
+            }
+            i++;
+        }
+        p_idx = (i > 0) ? (i - 1) : 0;
+        row[0] = first; row[1] = per;
+        row[2] = T; row[3] = S; row[4] = NG; row[5] = GS; row[6] = TL; row[7] = nr;
+        for (int r = nr; r < 8; r++) { row[8 + r] = 0; row[16 + r] = full_ni; }
+    }
+    return ncores;
+}
+
 int any_nonzero_cols_f32_c(const float *a, int N, int P, const int32_t *cols, int n_cols) {
     for (int i = 0; i < N; i++) {
         const float *row = a + (size_t)i * (size_t)P;
@@ -3289,6 +3421,22 @@ def _load_lib():
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
         ]
         lib.any_nonzero_cols_f32_c.restype = ctypes.c_int
+        lib.core_split_weighted_rt_c.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.core_split_weighted_rt_c.restype = ctypes.c_int
+        lib.core_split_unweighted_rt_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.core_split_unweighted_rt_c.restype = ctypes.c_int
         _LIB = lib
     except Exception:
         _LIB = None
@@ -3955,3 +4103,55 @@ def pack_f32_to_bf16_u32(src, dst=None):
     u1 = u[:, 1] + np.uint32(0x7fff) + ((u[:, 1] >> np.uint32(16)) & np.uint32(1))
     out.reshape(-1)[:] = (u0 >> np.uint32(16)) | (u1 & np.uint32(0xffff0000))
     return out
+
+
+_CORE_SPLIT_RT_BUF = None
+
+
+def core_split_weighted_rt_fast(gx: int, gy: int, O: int, p_ends_i32, part_ni_i32,
+                                full_ni: int, max_runs: int, c_proj: int,
+                                T: int, S: int, NG: int, GS: int, TL: int):
+    """C fast path for _weighted_core_split -> int32 [ncores, 24] runtime args (or None if > max_runs)."""
+    global _CORE_SPLIT_RT_BUF
+    lib = _load_lib()
+    if lib is None:
+        return None
+    ncores = gx * gy
+    if O < ncores or ncores <= 0:
+        return None
+    if _CORE_SPLIT_RT_BUF is None or _CORE_SPLIT_RT_BUF.shape[0] < ncores:
+        _CORE_SPLIT_RT_BUF = np.empty((max(ncores, 256), 24), dtype=np.int32)
+    out = _CORE_SPLIT_RT_BUF[:ncores]
+    rc = lib.core_split_weighted_rt_c(
+        gx, gy, O,
+        p_ends_i32.ctypes.data, part_ni_i32.ctypes.data, int(len(p_ends_i32)),
+        full_ni, max_runs, c_proj,
+        T, S, NG, GS, TL,
+        out.ctypes.data,
+    )
+    return out if rc == ncores else None
+
+
+def core_split_unweighted_rt_fast(cs_fp_i32, p_ends_i32, part_ni_i32,
+                                  full_ni: int, max_runs: int,
+                                  T: int, S: int, NG: int, GS: int, TL: int):
+    """C fast path for unweighted _core_runs across all cores -> int32 [ncores, 24] runtime args (or None)."""
+    global _CORE_SPLIT_RT_BUF
+    lib = _load_lib()
+    if lib is None:
+        return None
+    ncores = int(len(cs_fp_i32))
+    if ncores <= 0:
+        return None
+    if _CORE_SPLIT_RT_BUF is None or _CORE_SPLIT_RT_BUF.shape[0] < ncores:
+        _CORE_SPLIT_RT_BUF = np.empty((max(ncores, 256), 24), dtype=np.int32)
+    out = _CORE_SPLIT_RT_BUF[:ncores]
+    pni_ptr = 0 if part_ni_i32 is None else part_ni_i32.ctypes.data
+    rc = lib.core_split_unweighted_rt_c(
+        cs_fp_i32.ctypes.data, ncores,
+        p_ends_i32.ctypes.data, pni_ptr, int(len(p_ends_i32)),
+        full_ni, max_runs,
+        T, S, NG, GS, TL,
+        out.ctypes.data,
+    )
+    return out if rc == ncores else None
