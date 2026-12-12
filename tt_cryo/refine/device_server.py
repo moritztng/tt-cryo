@@ -366,7 +366,7 @@ def _tune_glibc_malloc():
         libc = ctypes.CDLL("libc.so.6")
         libc.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
         libc.mallopt.restype = ctypes.c_int
-        libc.mallopt(-3, 128 * 1024 * 1024)  # M_MMAP_THRESHOLD = 128 MB
+        libc.mallopt(-3, 1024 * 1024 * 1024) # M_MMAP_THRESHOLD = 1 GB (keeps 752MB splat read_cubes_f32 on heap)
         libc.mallopt(-1, -1)                 # M_TRIM_THRESHOLD = disabled
     except Exception:
         pass
