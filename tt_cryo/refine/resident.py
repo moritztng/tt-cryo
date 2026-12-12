@@ -255,15 +255,22 @@ def _corner_table(mdl, X, Y):
     return tb.view(np.float32).reshape(nvox, 16)
 
 
+_MODEL_PAGES_BUF = None
+
+
 def _model_pages(mdl, X, Y):
     """mdl float32 [nvox, 2] -> [M, 1024] for proj_lerp.corner_table: VP voxels a page, then zeros as far as the last
     voxel's corners reach and one page more (a core reads two pages per corner pair)."""
+    global _MODEL_PAGES_BUF
     nvox = len(mdl)
-    m = np.empty(((nvox + X * Y + X) // VP + 2, 2 * VP), np.float32)
-    flat = m.reshape(-1)
+    nrows = (nvox + X * Y + X) // VP + 2
+    need = nrows * 2 * VP
+    if _MODEL_PAGES_BUF is None or _MODEL_PAGES_BUF.size < need:
+        _MODEL_PAGES_BUF = np.empty(need, np.float32)
+    flat = _MODEL_PAGES_BUF[:need]
     flat[:2 * nvox] = np.asarray(mdl, np.float32).reshape(-1)
     flat[2 * nvox:] = 0.0
-    return m
+    return flat.reshape(nrows, 2 * VP)
 
 
 def _free(*ts):
