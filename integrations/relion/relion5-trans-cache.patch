@@ -1,0 +1,427 @@
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -2250,49 +2250,82 @@
+ 
+ 		CTIC(accMLO->timer,"translation_1");
+ 
+-		std::vector<RFLOAT> oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
++		const bool can_cache_t1 = !op.is_tomo && !((baseMLO->do_helical_refine) && (!baseMLO->ignore_helical_symmetry));
++		struct TTTrans1Cache {
++			int iter = -1, optics_group = -1, full_size = -1;
++			unsigned long trans_num = 0;
++			RFLOAT pixel_size = -1.0;
++			bool shifts3d = false;
++			std::vector<XFLOAT> xyz;
++		};
++		thread_local TTTrans1Cache t1_cache;
++		if (can_cache_t1
++			&& t1_cache.iter == baseMLO->iter
++			&& t1_cache.optics_group == optics_group
++			&& t1_cache.full_size == baseMLO->image_full_size[optics_group]
++			&& t1_cache.trans_num == translation_num
++			&& t1_cache.pixel_size == my_pixel_size
++			&& t1_cache.shifts3d == accMLO->shiftsIs3D
++			&& t1_cache.xyz.size() == (size_t)translation_num * 3)
++		{
++			memcpy(&trans_xyz[0], t1_cache.xyz.data(), (size_t)translation_num * 3 * sizeof(XFLOAT));
++		}
++		else
++		{
++			std::vector<RFLOAT> oversampled_translations_x, oversampled_translations_y, oversampled_translations_z;
+ 
+-		for (long int itrans = 0; itrans < translation_num; itrans++)
+-		{
+-			baseMLO->sampling.getTranslationsInPixel(itrans, 0, my_pixel_size, oversampled_translations_x,
+-					oversampled_translations_y, oversampled_translations_z,
+-					(baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry));
++			for (long int itrans = 0; itrans < translation_num; itrans++)
++			{
++				baseMLO->sampling.getTranslationsInPixel(itrans, 0, my_pixel_size, oversampled_translations_x,
++						oversampled_translations_y, oversampled_translations_z,
++						(baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry));
+ 
+-			RFLOAT xshift = 0., yshift = 0., zshift = 0.;
++				RFLOAT xshift = 0., yshift = 0., zshift = 0.;
+ 
+-			xshift = oversampled_translations_x[0];
+-			yshift = oversampled_translations_y[0];
+-			if (accMLO->shiftsIs3D)
+-				zshift = oversampled_translations_z[0];
++				xshift = oversampled_translations_x[0];
++				yshift = oversampled_translations_y[0];
++				if (accMLO->shiftsIs3D)
++					zshift = oversampled_translations_z[0];
+ 
+-            if (op.is_tomo)
+-            {
+-                // op.old_offset was not yet applied for subtomos!
+-                // For helices: op.old_offset is in HELICAL COORDS, not CART_COORDS!
+-                xshift += XX(op.old_offset);
+-                yshift += YY(op.old_offset);
+-                zshift += ZZ(op.old_offset);
+-            }
++				if (op.is_tomo)
++				{
++					// op.old_offset was not yet applied for subtomos!
++					// For helices: op.old_offset is in HELICAL COORDS, not CART_COORDS!
++					xshift += XX(op.old_offset);
++					yshift += YY(op.old_offset);
++					zshift += ZZ(op.old_offset);
++				}
+ 
+-            if ( (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry) )
+-			{
+-				RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
+-				RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
+-				RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata,op.metadata_offset, METADATA_PSI);
+-				transformCartesianAndHelicalCoords(xshift, yshift, zshift, xshift, yshift, zshift, rot_deg, tilt_deg, psi_deg,
+-                                                   (accMLO->shiftsIs3D) ? (3) : (2), HELICAL_TO_CART_COORDS);
++				if ( (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry) )
++				{
++					RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
++					RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
++					RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata,op.metadata_offset, METADATA_PSI);
++					transformCartesianAndHelicalCoords(xshift, yshift, zshift, xshift, yshift, zshift, rot_deg, tilt_deg, psi_deg,
++					                                   (accMLO->shiftsIs3D) ? (3) : (2), HELICAL_TO_CART_COORDS);
++				}
++
++				if (op.is_tomo)
++				{
++					baseMLO->mydata.getTranslationInTiltSeries(op.part_id, img_id,
++					                                           xshift, yshift, zshift,
++					                                           xshift, yshift, zshift);
++				}
++
++				trans_xyz[trans_x_offset+itrans] = -2 * PI * xshift / (double)baseMLO->image_full_size[optics_group];
++				trans_xyz[trans_y_offset+itrans] = -2 * PI * yshift / (double)baseMLO->image_full_size[optics_group];
++				trans_xyz[trans_z_offset+itrans] = -2 * PI * zshift / (double)baseMLO->image_full_size[optics_group];
+ 			}
+-
+-            if (op.is_tomo)
+-            {
+-                baseMLO->mydata.getTranslationInTiltSeries(op.part_id, img_id,
+-                                                           xshift, yshift, zshift,
+-                                                           xshift, yshift, zshift);
+-            }
+-
+-			trans_xyz[trans_x_offset+itrans] = -2 * PI * xshift / (double)baseMLO->image_full_size[optics_group];
+-			trans_xyz[trans_y_offset+itrans] = -2 * PI * yshift / (double)baseMLO->image_full_size[optics_group];
+-			trans_xyz[trans_z_offset+itrans] = -2 * PI * zshift / (double)baseMLO->image_full_size[optics_group];
++			if (can_cache_t1)
++			{
++				t1_cache.iter = baseMLO->iter;
++				t1_cache.optics_group = optics_group;
++				t1_cache.full_size = baseMLO->image_full_size[optics_group];
++				t1_cache.trans_num = translation_num;
++				t1_cache.pixel_size = my_pixel_size;
++				t1_cache.shifts3d = accMLO->shiftsIs3D;
++				t1_cache.xyz.assign(&trans_xyz[0], &trans_xyz[0] + (size_t)translation_num * 3);
++			}
+ 		}
+ 
+ 		XFLOAT scale_correction = baseMLO->do_scale_correction ? baseMLO->mymodel.scale_correction[group_id] : 1;
+@@ -4283,50 +4313,135 @@
+         ======================================================*/
+ 
+         //Pregenerate oversampled translation objects for kernel-call
+-        for (long int itrans = 0, iitrans = 0; itrans < sp.nr_trans; itrans++)
++        const bool can_cache_c2 = !((baseMLO->do_helical_refine) && (!baseMLO->ignore_helical_symmetry));
++        struct TTCollect2TransCache {
++            int iter = -1, adaptive_os = -1;
++            long int nr_trans = -1, nr_over = -1;
++            RFLOAT pixel_size = -1.0;
++            bool shifts3d = false;
++            std::vector<double> ox, oy, oz;
++        };
++        thread_local TTCollect2TransCache c2_cache;
++        if (can_cache_c2)
+         {
+-            baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size,
+-                    oversampled_translations_x, oversampled_translations_y, oversampled_translations_z,
+-                    (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry));
+-            for (long int iover_trans = 0; iover_trans < sp.nr_oversampled_trans; iover_trans++, iitrans++)
++            if (c2_cache.iter != baseMLO->iter
++                || c2_cache.adaptive_os != baseMLO->adaptive_oversampling
++                || c2_cache.nr_trans != sp.nr_trans
++                || c2_cache.nr_over != sp.nr_oversampled_trans
++                || c2_cache.pixel_size != my_pixel_size
++                || c2_cache.shifts3d != accMLO->shiftsIs3D
++                || (long int)c2_cache.ox.size() != nr_transes)
+             {
++                c2_cache.ox.resize((size_t)nr_transes);
++                c2_cache.oy.resize((size_t)nr_transes);
++                if (accMLO->shiftsIs3D)
++                    c2_cache.oz.resize((size_t)nr_transes);
++                else
++                    c2_cache.oz.clear();
++                for (long int itrans = 0, iitrans = 0; itrans < sp.nr_trans; itrans++)
++                {
++                    baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size,
++                            oversampled_translations_x, oversampled_translations_y, oversampled_translations_z,
++                            false);
++                    for (long int iover_trans = 0; iover_trans < sp.nr_oversampled_trans; iover_trans++, iitrans++)
++                    {
++                        c2_cache.ox[iitrans] = oversampled_translations_x[iover_trans];
++                        c2_cache.oy[iitrans] = oversampled_translations_y[iover_trans];
++                        if (accMLO->shiftsIs3D)
++                            c2_cache.oz[iitrans] = oversampled_translations_z[iover_trans];
++                    }
++                }
++                c2_cache.iter = baseMLO->iter;
++                c2_cache.adaptive_os = baseMLO->adaptive_oversampling;
++                c2_cache.nr_trans = sp.nr_trans;
++                c2_cache.nr_over = sp.nr_oversampled_trans;
++                c2_cache.pixel_size = my_pixel_size;
++                c2_cache.shifts3d = accMLO->shiftsIs3D;
++            }
++            XFLOAT *dst_x  = &oo_otrans[otrans_x + fake_class * nr_transes];
++            XFLOAT *dst_y  = &oo_otrans[otrans_y + fake_class * nr_transes];
++            XFLOAT *dst_r2 = &oo_otrans[otrans_x2y2z2 + fake_class * nr_transes];
++            const double *oxp = c2_cache.ox.data();
++            const double *oyp = c2_cache.oy.data();
++            if (!accMLO->shiftsIs3D)
++            {
++                for (long int iitrans = 0; iitrans < nr_transes; iitrans++)
++                {
++                    const double xshift = old_offset_x + oxp[iitrans];
++                    const double yshift = old_offset_y + oyp[iitrans];
++                    dst_x[iitrans] = xshift;
++                    dst_y[iitrans] = yshift;
++                    const double diffx = myprior_x - xshift;
++                    const double diffy = myprior_y - yshift;
++                    dst_r2[iitrans] = diffx * diffx + diffy * diffy;
++                }
++            }
++            else
++            {
++                XFLOAT *dst_z = &oo_otrans[otrans_z + fake_class * nr_transes];
++                const double *ozp = c2_cache.oz.data();
++                for (long int iitrans = 0; iitrans < nr_transes; iitrans++)
++                {
++                    const double xshift = old_offset_x + oxp[iitrans];
++                    const double yshift = old_offset_y + oyp[iitrans];
++                    const double zshift = old_offset_z + ozp[iitrans];
++                    dst_x[iitrans] = xshift;
++                    dst_y[iitrans] = yshift;
++                    dst_z[iitrans] = zshift;
++                    const double diffx = myprior_x - xshift;
++                    const double diffy = myprior_y - yshift;
++                    const double diffz = myprior_z - zshift;
++                    dst_r2[iitrans] = diffx * diffx + diffy * diffy + diffz * diffz;
++                }
++            }
++        }
++        else
++        {
++            for (long int itrans = 0, iitrans = 0; itrans < sp.nr_trans; itrans++)
++            {
++                baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size,
++                        oversampled_translations_x, oversampled_translations_y, oversampled_translations_z,
++                        (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry));
++                for (long int iover_trans = 0; iover_trans < sp.nr_oversampled_trans; iover_trans++, iitrans++)
++                {
+ 
+-                double zshift = 0.;
+-                double xshift = old_offset_x + oversampled_translations_x[iover_trans];
+-                double yshift = old_offset_y + oversampled_translations_y[iover_trans];
+-                if (accMLO->shiftsIs3D)
+-                    zshift = old_offset_z + oversampled_translations_z[iover_trans];
++                    double zshift = 0.;
++                    double xshift = old_offset_x + oversampled_translations_x[iover_trans];
++                    double yshift = old_offset_y + oversampled_translations_y[iover_trans];
++                    if (accMLO->shiftsIs3D)
++                        zshift = old_offset_z + oversampled_translations_z[iover_trans];
+ 
+-                oo_otrans[otrans_x+fake_class*nr_transes+iitrans] = xshift;
+-                oo_otrans[otrans_y+fake_class*nr_transes+iitrans] = yshift;
+-                if (accMLO->shiftsIs3D)
+-                    oo_otrans[otrans_z+fake_class*nr_transes+iitrans] = zshift;
++                    oo_otrans[otrans_x+fake_class*nr_transes+iitrans] = xshift;
++                    oo_otrans[otrans_y+fake_class*nr_transes+iitrans] = yshift;
++                    if (accMLO->shiftsIs3D)
++                        oo_otrans[otrans_z+fake_class*nr_transes+iitrans] = zshift;
+ 
+-                // Calculate the vector length of myprior
+-                RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
+-                if (accMLO->shiftsIs3D)
+-                    mypriors_len2 += myprior_z * myprior_z;
++                    // Calculate the vector length of myprior
++                    RFLOAT mypriors_len2 = myprior_x * myprior_x + myprior_y * myprior_y;
++                    if (accMLO->shiftsIs3D)
++                        mypriors_len2 += myprior_z * myprior_z;
+ 
+-                // If it is doing helical refinement AND Cartesian vector myprior has a length > 0, transform the vector to its helical coordinates
+-                if ( (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry) && (mypriors_len2 > 0.00001) )
+-                {
+-                    RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
+-                    RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
+-                    RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
+-                    transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg,
+-                                                       (accMLO->shiftsIs3D) ? (3) : (2), CART_TO_HELICAL_COORDS);
+-                }
++                    // If it is doing helical refinement AND Cartesian vector myprior has a length > 0, transform the vector to its helical coordinates
++                    if ( (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry) && (mypriors_len2 > 0.00001) )
++                    {
++                        RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
++                        RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
++                        RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
++                        transformCartesianAndHelicalCoords(myprior_x, myprior_y, myprior_z, myprior_x, myprior_y, myprior_z, rot_deg, tilt_deg, psi_deg,
++                                                           (accMLO->shiftsIs3D) ? (3) : (2), CART_TO_HELICAL_COORDS);
++                    }
+ 
+-                RFLOAT diffx = 0.;
+-                if ( (! baseMLO->do_helical_refine) || (baseMLO->ignore_helical_symmetry) )
+-                    diffx = myprior_x - xshift;
+-                RFLOAT diffy = myprior_y - yshift;
+-                RFLOAT diffz = 0;
+-                if (accMLO->shiftsIs3D)
+-                    diffz = myprior_z - zshift;
++                    RFLOAT diffx = 0.;
++                    if ( (! baseMLO->do_helical_refine) || (baseMLO->ignore_helical_symmetry) )
++                        diffx = myprior_x - xshift;
++                    RFLOAT diffy = myprior_y - yshift;
++                    RFLOAT diffz = 0;
++                    if (accMLO->shiftsIs3D)
++                        diffz = myprior_z - zshift;
+ 
+-                oo_otrans[otrans_x2y2z2+fake_class*nr_transes+iitrans] = diffx*diffx + diffy*diffy + diffz*diffz;
++                    oo_otrans[otrans_x2y2z2+fake_class*nr_transes+iitrans] = diffx*diffx + diffy*diffy + diffz*diffz;
+ 
++                }
+             }
+         }
+     }
+@@ -4562,52 +4640,92 @@
+ 			                     TRANSLATIONS
+ 			======================================================*/
+ 
+-			int j = 0;
+-			for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
++			const bool can_cache_t3 = !op.is_tomo && !((baseMLO->do_helical_refine) && (!baseMLO->ignore_helical_symmetry));
++			struct TTTrans3Cache {
++				int iter = -1, optics_group = -1, adaptive_os = -1, full_size = -1;
++				long int itrans_min = -1, itrans_max = -1;
++				unsigned long trans_num = 0;
++				RFLOAT pixel_size = -1.0;
++				bool shifts3d = false;
++				std::vector<XFLOAT> xyz;
++			};
++			thread_local TTTrans3Cache t3_cache;
++			if (can_cache_t3
++				&& t3_cache.iter == baseMLO->iter
++				&& t3_cache.optics_group == optics_group
++				&& t3_cache.adaptive_os == baseMLO->adaptive_oversampling
++				&& t3_cache.full_size == baseMLO->image_full_size[optics_group]
++				&& t3_cache.itrans_min == sp.itrans_min
++				&& t3_cache.itrans_max == sp.itrans_max
++				&& t3_cache.trans_num == translation_num
++				&& t3_cache.pixel_size == my_pixel_size
++				&& t3_cache.shifts3d == accMLO->shiftsIs3D
++				&& t3_cache.xyz.size() == (size_t)translation_num * 3)
+ 			{
+-				//TODO Called multiple time to generate same list, reuse the same list
+-				baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size,
+-						oversampled_translations_x, oversampled_translations_y, oversampled_translations_z,
+-						(baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry));
+-
+-				for (long int iover_trans = 0; iover_trans < oversampled_translations_x.size(); iover_trans++)
++				memcpy(&trans_xyz[0], t3_cache.xyz.data(), (size_t)translation_num * 3 * sizeof(XFLOAT));
++			}
++			else
++			{
++				int j = 0;
++				for (long int itrans = 0; itrans < (sp.itrans_max - sp.itrans_min + 1); itrans++)
+ 				{
+-					RFLOAT xshift(0.), yshift(0.), zshift(0.);
++					//TODO Called multiple time to generate same list, reuse the same list
++					baseMLO->sampling.getTranslationsInPixel(itrans, baseMLO->adaptive_oversampling, my_pixel_size,
++							oversampled_translations_x, oversampled_translations_y, oversampled_translations_z,
++							(baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry));
+ 
+-					xshift = oversampled_translations_x[iover_trans];
+-					yshift = oversampled_translations_y[iover_trans];
+-					if (accMLO->shiftsIs3D)
+-						zshift = oversampled_translations_z[iover_trans];
++					for (long int iover_trans = 0; iover_trans < oversampled_translations_x.size(); iover_trans++)
++					{
++						RFLOAT xshift(0.), yshift(0.), zshift(0.);
+ 
+-                    if (op.is_tomo)
+-                    {
+-                        // op.old_offset was not yet applied for subtomos!
+-                        // For helices: op.old_offset is in HELICAL COORDS, not CART_COORDS!
+-                        xshift += XX(op.old_offset);
+-                        yshift += YY(op.old_offset);
+-                        zshift += ZZ(op.old_offset);
+-                    }
++						xshift = oversampled_translations_x[iover_trans];
++						yshift = oversampled_translations_y[iover_trans];
++						if (accMLO->shiftsIs3D)
++							zshift = oversampled_translations_z[iover_trans];
+ 
+-					if ( (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry) )
+-					{
+-						RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
+-						RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
+-						RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
+-						transformCartesianAndHelicalCoords(xshift, yshift, zshift, xshift, yshift, zshift, rot_deg, tilt_deg, psi_deg,
+-                                                           (accMLO->shiftsIs3D) ? (3) : (2), HELICAL_TO_CART_COORDS);
++						if (op.is_tomo)
++						{
++							// op.old_offset was not yet applied for subtomos!
++							// For helices: op.old_offset is in HELICAL COORDS, not CART_COORDS!
++							xshift += XX(op.old_offset);
++							yshift += YY(op.old_offset);
++							zshift += ZZ(op.old_offset);
++						}
++
++						if ( (baseMLO->do_helical_refine) && (! baseMLO->ignore_helical_symmetry) )
++						{
++							RFLOAT rot_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_ROT);
++							RFLOAT tilt_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_TILT);
++							RFLOAT psi_deg = DIRECT_A2D_ELEM(baseMLO->exp_metadata, op.metadata_offset, METADATA_PSI);
++							transformCartesianAndHelicalCoords(xshift, yshift, zshift, xshift, yshift, zshift, rot_deg, tilt_deg, psi_deg,
++							                                   (accMLO->shiftsIs3D) ? (3) : (2), HELICAL_TO_CART_COORDS);
++						}
++
++						if (op.is_tomo)
++						{
++							baseMLO->mydata.getTranslationInTiltSeries(op.part_id, img_id,
++							                                           xshift, yshift, zshift,
++							                                           xshift, yshift, zshift);
++						}
++
++						trans_xyz[trans_x_offset+j] = -2 * PI * xshift / (double)baseMLO->image_full_size[optics_group];
++						trans_xyz[trans_y_offset+j] = -2 * PI * yshift / (double)baseMLO->image_full_size[optics_group];
++						trans_xyz[trans_z_offset+j] = -2 * PI * zshift / (double)baseMLO->image_full_size[optics_group];
++						j ++;
+ 					}
+-
+-                    if (op.is_tomo)
+-                    {
+-                        baseMLO->mydata.getTranslationInTiltSeries(op.part_id, img_id,
+-                                                                   xshift, yshift, zshift,
+-                                                                   xshift, yshift, zshift);
+-                    }
+-
+-                    trans_xyz[trans_x_offset+j] = -2 * PI * xshift / (double)baseMLO->image_full_size[optics_group];
+-					trans_xyz[trans_y_offset+j] = -2 * PI * yshift / (double)baseMLO->image_full_size[optics_group];
+-					trans_xyz[trans_z_offset+j] = -2 * PI * zshift / (double)baseMLO->image_full_size[optics_group];
+-					j ++;
++				}
++				if (can_cache_t3)
++				{
++					t3_cache.iter = baseMLO->iter;
++					t3_cache.optics_group = optics_group;
++					t3_cache.adaptive_os = baseMLO->adaptive_oversampling;
++					t3_cache.full_size = baseMLO->image_full_size[optics_group];
++					t3_cache.itrans_min = sp.itrans_min;
++					t3_cache.itrans_max = sp.itrans_max;
++					t3_cache.trans_num = translation_num;
++					t3_cache.pixel_size = my_pixel_size;
++					t3_cache.shifts3d = accMLO->shiftsIs3D;
++					t3_cache.xyz.assign(&trans_xyz[0], &trans_xyz[0] + (size_t)translation_num * 3);
+ 				}
+ 			}
+ 
