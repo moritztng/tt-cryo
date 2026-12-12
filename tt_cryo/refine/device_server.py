@@ -297,7 +297,12 @@ def _d2_views(req, shm, np):
             parts.extend((u16[0:img_sz], u16[img_sz:2 * img_sz], u16[2 * img_sz:3 * img_sz]))
         elif img_fp16 and idx == 4:
             f16 = buf[pos:pos + sz].view(np.float16)
-            parts.extend((f16[0:img_sz], f16[img_sz:2 * img_sz]))
+            sc = req.get("img_scale")
+            if sc:      # a batch past float16's range came scaled by a power of two: undo it in fp32 (exact)
+                parts.extend((f16[0:img_sz].astype(np.float32) * np.float32(sc),
+                              f16[img_sz:2 * img_sz].astype(np.float32) * np.float32(sc)))
+            else:
+                parts.extend((f16[0:img_sz], f16[img_sz:2 * img_sz]))
         else:
             parts.append(buf[pos:pos + sz])
         pos += sz

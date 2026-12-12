@@ -2771,7 +2771,11 @@ class Resident:
             nt_i, on_i = int(nt[i]), int(on[i])
             e = blk.astype(np.float64) + lo64[e0:e0 + on_i][None, :] + lt64[r0:r0 + nt_i][:, None]
             b = float(e.min())
-            assert np.isfinite(b), "a particle's window missed its own best sample"
+            assert np.isfinite(b), ("a particle's window missed its own best sample: i=%d nt=%d on=%d blk_finite=%d/%d "
+                                    "lo_finite=%d lo_minmax=%s lt_finite=%d lt_minmax=%s" % (
+                                        i, nt_i, on_i, np.isfinite(blk).sum(), blk.size,
+                                        np.isfinite(lo64[e0:e0 + on_i]).sum(), (lo64[e0:e0 + on_i].min(), lo64[e0:e0 + on_i].max()) if on_i else None,
+                                        np.isfinite(lt64[r0:r0 + nt_i]).sum(), (lt64[r0:r0 + nt_i].min(), lt64[r0:r0 + nt_i].max()) if nt_i else None))
             bests[i] = b
             dl = e - b
             r, o = np.nonzero(dl < window)

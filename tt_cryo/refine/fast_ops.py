@@ -2605,13 +2605,18 @@ static inline float fp16_to_f32_scalar(uint16_t h) {
 #endif
 }
 
-void gather_img3_fp16_c(const float * __restrict__ xr, const float * __restrict__ xi, const float * __restrict__ w,
-                        const int32_t * __restrict__ keep, uint16_t * __restrict__ out_xr, uint16_t * __restrict__ out_xi,
-                        float * __restrict__ out_w, int N, int src_P, int dst_P, float corr_scale) {
+/* Returns max |x * xscale| over the written xr, xi so the caller can tell an fp16 overflow (> 65504) apart. */
+float gather_img3_fp16_c(const float * __restrict__ xr, const float * __restrict__ xi, const float * __restrict__ w,
+                         const int32_t * __restrict__ keep, uint16_t * __restrict__ out_xr, uint16_t * __restrict__ out_xi,
+                         float * __restrict__ out_w, int N, int src_P, int dst_P, float corr_scale, float xscale) {
     const int scale_one = (corr_scale == 1.0f);
+    const int xs_one = (xscale == 1.0f);
+    float amax = 0.0f;
 #if defined(__AVX512F__) && defined(__F16C__)
     const __m512 vscale = _mm512_set1_ps(corr_scale);
+    const __m512 vxs = _mm512_set1_ps(xscale);
     const __m512i vstep16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    __m512 vmax = _mm512_setzero_ps();
 #endif
     for (int i = 0; i < N; i++) {
         const float * __restrict__ sr = xr + (size_t)i * src_P;
@@ -2628,14 +2633,18 @@ void gather_img3_fp16_c(const float * __restrict__ xr, const float * __restrict_
                 __m512 vi = _mm512_loadu_ps(si + j);
                 __m512 vw = _mm512_loadu_ps(sw + j);
                 if (!scale_one) vw = _mm512_mul_ps(vw, vscale);
+                if (!xs_one) { vr = _mm512_mul_ps(vr, vxs); vi = _mm512_mul_ps(vi, vxs); }
+                vmax = _mm512_max_ps(vmax, _mm512_max_ps(_mm512_abs_ps(vr), _mm512_abs_ps(vi)));
                 _mm256_storeu_si256((__m256i *)(dr + j), _mm512_cvtps_ph(vr, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                 _mm256_storeu_si256((__m256i *)(di + j), _mm512_cvtps_ph(vi, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                 _mm512_storeu_ps(dw + j, vw);
             }
 #endif
             for (; j < dst_P; j++) {
-                dr[j] = f32_to_fp16_scalar(sr[j]);
-                di[j] = f32_to_fp16_scalar(si[j]);
+                const float r = sr[j] * xscale, im = si[j] * xscale;
+                amax = fmaxf(amax, fmaxf(fabsf(r), fabsf(im)));
+                dr[j] = f32_to_fp16_scalar(r);
+                di[j] = f32_to_fp16_scalar(im);
                 dw[j] = scale_one ? sw[j] : sw[j] * corr_scale;
             }
         } else {
@@ -2654,6 +2663,8 @@ void gather_img3_fp16_c(const float * __restrict__ xr, const float * __restrict_
                     vw = _mm512_i32gather_ps(vk, sw, 4);
                 }
                 if (!scale_one) vw = _mm512_mul_ps(vw, vscale);
+                if (!xs_one) { vr = _mm512_mul_ps(vr, vxs); vi = _mm512_mul_ps(vi, vxs); }
+                vmax = _mm512_max_ps(vmax, _mm512_max_ps(_mm512_abs_ps(vr), _mm512_abs_ps(vi)));
                 _mm256_storeu_si256((__m256i *)(dr + j), _mm512_cvtps_ph(vr, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                 _mm256_storeu_si256((__m256i *)(di + j), _mm512_cvtps_ph(vi, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                 _mm512_storeu_ps(dw + j, vw);
@@ -2661,12 +2672,18 @@ void gather_img3_fp16_c(const float * __restrict__ xr, const float * __restrict_
 #endif
             for (; j < dst_P; j++) {
                 int k = keep[j];
-                dr[j] = f32_to_fp16_scalar(sr[k]);
-                di[j] = f32_to_fp16_scalar(si[k]);
+                const float r = sr[k] * xscale, im = si[k] * xscale;
+                amax = fmaxf(amax, fmaxf(fabsf(r), fabsf(im)));
+                dr[j] = f32_to_fp16_scalar(r);
+                di[j] = f32_to_fp16_scalar(im);
                 dw[j] = scale_one ? sw[k] : sw[k] * corr_scale;
             }
         }
     }
+#if defined(__AVX512F__) && defined(__F16C__)
+    amax = fmaxf(amax, _mm512_reduce_max_ps(vmax));
+#endif
+    return amax;
 }
 
 void direct_operands_rm_fp16_c(const uint16_t * __restrict__ xr, const uint16_t * __restrict__ xi, const float * __restrict__ w,
@@ -4296,9 +4313,9 @@ def _load_lib():
         lib.gather_img3_fp16_c.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
         ]
-        lib.gather_img3_fp16_c.restype = None
+        lib.gather_img3_fp16_c.restype = ctypes.c_float
         lib.direct_operands_rm_fp16_c.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 6
         lib.direct_operands_rm_fp16_c.restype = None
         lib.shift_operands_reim_fp16_c.argtypes = [
@@ -4944,25 +4961,27 @@ def gather_img3_bf16_fast(xr, xi, w, keep_i32, out_xr_u16, out_xi_u16, out_w_u16
     return True
 
 
-def gather_img3_fp16_fast(xr, xi, w, keep_i32, out_xr_f16, out_xi_f16, out_w_f32, corr_scale: float = 1.0) -> bool:
-    """Gather (or copy if keep_i32 is None) xr, xi [N, src_P] fp32 into float16 and w into fp32 with fused corr_scale."""
+def gather_img3_fp16_fast(xr, xi, w, keep_i32, out_xr_f16, out_xi_f16, out_w_f32, corr_scale: float = 1.0,
+                          xscale: float = 1.0):
+    """Gather (or copy if keep_i32 is None) xr * xscale, xi * xscale [N, src_P] fp32 into float16 and w into fp32
+    with fused corr_scale. Returns max |x * xscale| written (above 65504 the float16 copy overflowed), or None
+    when the C path is unavailable."""
     lib = _load_lib()
     if lib is None:
-        return False
+        return None
     if not (xr.flags["C_CONTIGUOUS"] and xi.flags["C_CONTIGUOUS"] and w.flags["C_CONTIGUOUS"]
             and xr.dtype == np.float32 and xi.dtype == np.float32 and w.dtype == np.float32
             and out_xr_f16.flags["C_CONTIGUOUS"] and out_xi_f16.flags["C_CONTIGUOUS"] and out_w_f32.flags["C_CONTIGUOUS"]
             and out_xr_f16.dtype == np.float16 and out_xi_f16.dtype == np.float16 and out_w_f32.dtype == np.float32):
-        return False
+        return None
     N, src_P = int(xr.shape[0]), int(xr.shape[1])
     dst_P = src_P if keep_i32 is None else int(keep_i32.shape[0])
-    lib.gather_img3_fp16_c(
+    return float(lib.gather_img3_fp16_c(
         xr.ctypes.data, xi.ctypes.data, w.ctypes.data,
         0 if keep_i32 is None else keep_i32.ctypes.data,
         out_xr_f16.ctypes.data, out_xi_f16.ctypes.data, out_w_f32.ctypes.data,
-        N, src_P, dst_P, float(corr_scale),
-    )
-    return True
+        N, src_P, dst_P, float(corr_scale), float(xscale),
+    ))
 
 
 def direct_pages_par_fast(ids, r0, tx, ty, s0: int, n: int, W: int, xm: float, ym: float, zero: bool, par_f_out):

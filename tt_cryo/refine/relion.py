@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import sys
 import queue
@@ -443,6 +444,7 @@ class _Server:
             img_sz = N * P
             img_bf16 = bool(_SHM_BF16)
             img_fp16 = bool(_SHM_FP16) and not img_bf16
+            img_scale = 1.0
             img_words = (3 * img_sz + 1) // 2 if img_bf16 else (2 * img_sz if img_fp16 else 3 * img_sz)
             in_floats = sum(a.size for a in head_parts) + img_words + sum(a.size for a in tail_parts)
             row_words = nrow if rows_f32 else (1 + 2 * nrow)
@@ -484,20 +486,27 @@ class _Server:
                 f16 = buf[o:o + img_sz].view(np.float16)
                 w_out = buf[o + img_sz:o + 2 * img_sz]
                 keep_i32 = None if keep is None else (keep if keep.dtype == np.int32 else np.ascontiguousarray(keep, dtype=np.int32))
-                if fast_ops.gather_img3_fp16_fast(xr, xi, w, keep_i32,
-                                                  f16[0:img_sz], f16[img_sz:2 * img_sz],
-                                                  w_out, corr_scale):
-                    o += img_words
-                else:
+                amax = fast_ops.gather_img3_fp16_fast(xr, xi, w, keep_i32, f16[0:img_sz], f16[img_sz:2 * img_sz],
+                                                      w_out, corr_scale)
+                if amax is not None and amax > _FP16_SAFE:
+                    # Past float16's range: send the batch scaled by an exact power of two and let the server undo it.
+                    img_scale = _fp16_scale(amax)
+                    fast_ops.gather_img3_fp16_fast(xr, xi, w, keep_i32, f16[0:img_sz], f16[img_sz:2 * img_sz],
+                                                   w_out, corr_scale, 1.0 / img_scale)
+                elif amax is None:
                     ir_s = xr if keep is None else np.take(xr, keep, axis=1)
                     ii_s = xi if keep is None else np.take(xi, keep, axis=1)
                     w_s = w if keep is None else np.take(w, keep, axis=1)
                     if corr_scale != 1.0:
                         w_s = w_s * corr_scale
+                    amax = max(float(np.abs(ir_s).max(initial=0.0)), float(np.abs(ii_s).max(initial=0.0)))
+                    if amax > _FP16_SAFE:
+                        img_scale = _fp16_scale(amax)
+                        ir_s, ii_s = ir_s / img_scale, ii_s / img_scale
                     f16[0:img_sz] = ir_s.astype(np.float16).reshape(-1)
                     f16[img_sz:2 * img_sz] = ii_s.astype(np.float16).reshape(-1)
                     w_out[:] = w_s.reshape(-1)
-                    o += img_words
+                o += img_words
             elif keep is not None:
                 from tt_cryo.refine import fast_ops
                 keep_i32 = keep if keep.dtype == np.int32 else np.ascontiguousarray(keep, dtype=np.int32)
@@ -536,6 +545,8 @@ class _Server:
                 req["img_bf16"] = 1
             elif img_fp16:
                 req["img_fp16"] = 1
+                if img_scale != 1.0:
+                    req["img_scale"] = img_scale
             if ref_key is not None:
                 req["ref_key"] = ref_key
             if prior is not None:
@@ -1871,6 +1882,12 @@ _WAVG_FUSED = int(os.environ.get("TT_RELION_WAVG_FUSED", "") or 0)
 _SHELL_F32 = os.environ.get("TT_RELION_SHELL_F32", "1") not in ("", "0")
 _SHM_BF16 = os.environ.get("TT_RELION_SHM_BF16", "0") not in ("", "0")
 _SHM_FP16 = os.environ.get("TT_RELION_SHM_FP16", "0") not in ("", "0")
+_FP16_SAFE = 65504.0    # float16's largest finite value
+
+
+def _fp16_scale(amax):
+    """The power of two that brings amax to at most 2**15, so a scaled float16 copy is finite and exact to undo."""
+    return 2.0 ** max(0, math.ceil(math.log2(amax / 32768.0)))
 _native_wavg_fused = False  # set True by tt_bridge.cpp when it consumes (res, rows) natively
 _native_wavg_fused_f32 = False  # set True by tt_bridge.cpp when it accepts float32 rows natively
 _fine_grid = {}      # (image_size, imgX, imgY) -> (ires [P], shells), pre-populated or from first wavg call
