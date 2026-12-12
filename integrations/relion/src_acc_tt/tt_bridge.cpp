@@ -228,7 +228,7 @@ namespace
 		std::condition_variable cv;             // the lead threads: a batch may be due, a chip may be free
 		std::vector<std::unique_ptr<Group>> groups;
 		long batch = 0, rows = 0, own_rows = 0, min_ori = 0;
-		double wait = 0., idle_wait = -1.;
+		double wait = 0., idle_wait = -1., quiet = -1., t_last_in = 0.;
 		int in_flight = 0, num_chips = 1;
 		bool chips = false;
 		PyObject *claim = nullptr, *run = nullptr, *run_multi2d = nullptr;
@@ -786,7 +786,8 @@ namespace
 					: Q.wait;
 				if (Q.idle_wait >= 0. && Q.in_flight < Q.num_chips && Q.idle_wait < gw)
 					gw = Q.idle_wait;
-				const double due = std::max(gp->q.front()->t_in, gp->t_open) + gw;
+				double due = std::max(gp->q.front()->t_in, gp->t_open) + gw;
+				if (Q.quiet >= 0.) due = std::min(due, Q.t_last_in + Q.quiet);
 				if (due <= t || take(*gp).second) { g = gp.get(); break; }
 				if (wake == 0. || due < wake) wake = due;
 			}
@@ -989,6 +990,11 @@ namespace
 			Q.num_chips = std::max<int>(1, (int)((threads - 2) / 2));
 			if (const char *iw = std::getenv("TT_RELION_IDLE_WAIT_MS"); iw && iw[0])
 				Q.idle_wait = std::max(0.0, std::atof(iw) * 1e-3);
+			// TT_RELION_BATCH_QUIET_MS=<q>: a partial batch is also due once no particle has entered any group for q ms.
+			// Mid-iteration arrivals come every few hundred microseconds so this never fires; when a job drains it stops
+			// the last particles paying the full partner wait at every stage. Off unless set.
+			if (const char *qw = std::getenv("TT_RELION_BATCH_QUIET_MS"); qw && qw[0])
+				Q.quiet = std::max(0.0, std::atof(qw) * 1e-3);
 			Q.claim = PyObject_GetAttrString(mod, "native_claim");
 			Q.run = PyObject_GetAttrString(mod, "native_batch");
 			Q.run_multi2d = PyObject_GetAttrString(mod, "native_batch_multi2d");
@@ -1053,6 +1059,7 @@ namespace
 		}
 		it.mdl = mdl;
 		g->q.push_back(&it);
+		Q.t_last_in = it.t_in;
 		if (g->q.size() == 1 || take(*g).second) Q.cv.notify_all();
 		it.cv.wait(lk, [&] { return it.done; });
 		Q.w_wake += now() - it.t_out;
@@ -1111,6 +1118,7 @@ namespace
 		it.mdls = mdls;
 		it.nr_classes = K;
 		g->q.push_back(&it);
+		Q.t_last_in = it.t_in;
 		if (g->q.size() == 1 || take(*g).second) Q.cv.notify_all();
 		it.cv.wait(lk, [&] { return it.done; });
 		Q.w_wake += now() - it.t_out;
