@@ -1160,6 +1160,70 @@ void cache_store_img_f64_full(long part_id, int dx, int dy, int n,
 	else g_cache_bytes.fetch_sub(old_b - need, std::memory_order_relaxed);
 }
 
+void cache_store_img_f64_both(long part_id, int dx, int dy, int n,
+                              const double *fnomask_full_f64,
+                              const double *fimg_full_f64,
+                              const double *power_full_f64)
+{
+	if (ShmCache *sc = get_shm_cache(n))
+	{
+		if (part_id < 0 || (size_t)part_id >= sc->max_slots || n != sc->n) return;
+		char *sp = sc->slot_ptr(part_id);
+		auto *hdr = reinterpret_cast<ShmSlotHdr *>(sp);
+		uint64_t s = hdr->img_seq.load(std::memory_order_relaxed);
+		if (s & 1UL) return;
+		if (!hdr->img_seq.compare_exchange_strong(s, s + 1UL, std::memory_order_acquire)) return;
+		hdr->dx = dx; hdr->dy = dy; hdr->n = n;
+		double *pw = reinterpret_cast<double *>(sp + sc->off_pw);
+		const size_t nf = sc->nf;
+		if (sc->use_fp16)
+		{
+			uint16_t *fn = reinterpret_cast<uint16_t *>(sp + sc->off_fn);
+			uint16_t *fi = reinterpret_cast<uint16_t *>(sp + sc->off_fi);
+			float fn_s = 1.0f, fi_s = 1.0f;
+			f64_to_f16_scaled(fnomask_full_f64, fn, nf, fn_s);
+			f64_to_f16_scaled(fimg_full_f64, fi, nf, fi_s);
+			hdr->fn_scale = fn_s;
+			hdr->fi_scale = fi_s;
+		}
+		else
+		{
+			float *fn = reinterpret_cast<float *>(sp + sc->off_fn);
+			float *fi = reinterpret_cast<float *>(sp + sc->off_fi);
+			hdr->fn_scale = 1.0f;
+			hdr->fi_scale = 1.0f;
+			#pragma omp simd
+			for (size_t i = 0; i < nf; i++) fn[i] = (float)fnomask_full_f64[i];
+			#pragma omp simd
+			for (size_t i = 0; i < nf; i++) fi[i] = (float)fimg_full_f64[i];
+		}
+		std::memcpy(pw, power_full_f64, sc->np * sizeof(double));
+		hdr->img_seq.store(s + 2UL, std::memory_order_release);
+		return;
+	}
+	const size_t nf = 2UL * (size_t)n * (size_t)(n / 2 + 1);
+	const size_t np = (size_t)(n / 2 + 1);
+	const size_t need = 2UL * nf * sizeof(float) + np * sizeof(double) + sizeof(ImgCacheEntry);
+	auto &sh = g_img_shards[(size_t)part_id & (CACHE_SHARDS - 1)];
+	std::lock_guard<std::mutex> lk(sh.m);
+	auto it = sh.map.find(part_id);
+	const size_t old_b = (it != sh.map.end()) ? it->second.bytes() : 0UL;
+	if (need > old_b && g_cache_bytes.load(std::memory_order_relaxed) + (need - old_b) > cache_limit_bytes())
+		return;
+	auto &e = sh.map[part_id];
+	e.dx = dx; e.dy = dy; e.n = n;
+	e.fnomask.resize(nf);
+	e.fimg.resize(nf);
+	float *fn = e.fnomask.data(), *fi = e.fimg.data();
+	#pragma omp simd
+	for (size_t i = 0; i < nf; i++) fn[i] = (float)fnomask_full_f64[i];
+	#pragma omp simd
+	for (size_t i = 0; i < nf; i++) fi[i] = (float)fimg_full_f64[i];
+	e.power.assign(power_full_f64, power_full_f64 + np);
+	if (need >= old_b) g_cache_bytes.fetch_add(need - old_b, std::memory_order_relaxed);
+	else g_cache_bytes.fetch_sub(old_b - need, std::memory_order_relaxed);
+}
+
 bool cache_lookup_ctf(long part_id, int ydim, int xdim, double *ctf_out)
 {
 	if (ShmCache *sc = g_shm_ptr.load(std::memory_order_acquire))
