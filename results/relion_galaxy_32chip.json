@@ -78,6 +78,30 @@
     "relion5-peer-add-multi",
     "relion5-mrc-chunked-write"
    ]
+  },
+  {
+   "id": "hostopt_n9_run128",
+   "branch_sha": "3785542",
+   "mpi_ranks": 9,
+   "chips": 32,
+   "rc": 0,
+   "iterations": 27,
+   "wall_s": 704.72,
+   "e_step_s": 564,
+   "m_step_s": 8,
+   "cpu_s_total": 32562.89,
+   "cpu_util_pct": 4620,
+   "masked_resolution_A": 3.25946,
+   "fsc_gates_pass": true,
+   "aiclk_min_mhz": 1287,
+   "aiclk_under_1200": 0,
+   "aiclk_samples": 20512,
+   "nan": 0,
+   "oom": 0,
+   "env_delta_vs_run127": {
+    "pool": 80
+   },
+   "verdict": "slower than run127; pool 40 kept"
   }
  ],
  "bottleneck_analysis": {
