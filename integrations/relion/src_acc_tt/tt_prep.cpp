@@ -959,6 +959,62 @@ static void f32_to_f64_avx2(const float *src, double *dst, size_t n, double mult
 }
 
 __attribute__((target("avx512f")))
+static void f32_to_f64_unscaled_avx512(const float * __restrict__ src, double * __restrict__ dst, size_t n)
+{
+	size_t i = 0;
+	for (; i + 8 <= n; i += 8)
+		_mm512_storeu_pd(dst + i, _mm512_cvtps_pd(_mm256_loadu_ps(src + i)));
+	for (; i < n; i++) dst[i] = (double)src[i];
+}
+
+__attribute__((target("avx2")))
+static void f32_to_f64_unscaled_avx2(const float * __restrict__ src, double * __restrict__ dst, size_t n)
+{
+	size_t i = 0;
+	for (; i + 4 <= n; i += 4)
+		_mm256_storeu_pd(dst + i, _mm256_cvtps_pd(_mm_loadu_ps(src + i)));
+	for (; i < n; i++) dst[i] = (double)src[i];
+}
+
+__attribute__((target("avx512f")))
+static void f64_to_f32_avx512(const double * __restrict__ src, float * __restrict__ dst, size_t n)
+{
+	size_t i = 0;
+	for (; i + 8 <= n; i += 8)
+		_mm256_storeu_ps(dst + i, _mm512_cvtpd_ps(_mm512_loadu_pd(src + i)));
+	for (; i < n; i++) dst[i] = (float)src[i];
+}
+
+__attribute__((target("avx2")))
+static void f64_to_f32_avx2(const double * __restrict__ src, float * __restrict__ dst, size_t n)
+{
+	size_t i = 0;
+	for (; i + 4 <= n; i += 4)
+		_mm_storeu_ps(dst + i, _mm256_cvtpd_ps(_mm256_loadu_pd(src + i)));
+	for (; i < n; i++) dst[i] = (float)src[i];
+}
+
+__attribute__((target("avx512f")))
+static void f32_scale_avx512(const float * __restrict__ src, float * __restrict__ dst, size_t n, float scale)
+{
+	const __m512 vs = _mm512_set1_ps(scale);
+	size_t i = 0;
+	for (; i + 16 <= n; i += 16)
+		_mm512_storeu_ps(dst + i, _mm512_mul_ps(_mm512_loadu_ps(src + i), vs));
+	for (; i < n; i++) dst[i] = src[i] * scale;
+}
+
+__attribute__((target("avx2")))
+static void f32_scale_avx2(const float * __restrict__ src, float * __restrict__ dst, size_t n, float scale)
+{
+	const __m256 vs = _mm256_set1_ps(scale);
+	size_t i = 0;
+	for (; i + 8 <= n; i += 8)
+		_mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(src + i), vs));
+	for (; i < n; i++) dst[i] = src[i] * scale;
+}
+
+__attribute__((target("avx512f")))
 static double max_abs_f64_avx512(const double *src, size_t n)
 {
 	__m512d v0 = _mm512_setzero_pd(), v1 = _mm512_setzero_pd();
@@ -1140,6 +1196,33 @@ static void f32_to_f64_scaled(const float *src, double *dst, size_t n, double mu
 	else for (size_t i = 0; i < n; i++) dst[i] = (double)src[i] * mult;
 }
 
+static void f32_to_f64_fast(const float *src, double *dst, size_t n)
+{
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	static const bool has_avx2 = __builtin_cpu_supports("avx2");
+	if (has_avx512) f32_to_f64_unscaled_avx512(src, dst, n);
+	else if (has_avx2) f32_to_f64_unscaled_avx2(src, dst, n);
+	else for (size_t i = 0; i < n; i++) dst[i] = (double)src[i];
+}
+
+static void f64_to_f32_fast(const double *src, float *dst, size_t n)
+{
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	static const bool has_avx2 = __builtin_cpu_supports("avx2");
+	if (has_avx512) f64_to_f32_avx512(src, dst, n);
+	else if (has_avx2) f64_to_f32_avx2(src, dst, n);
+	else for (size_t i = 0; i < n; i++) dst[i] = (float)src[i];
+}
+
+static void f32_scale_fast(const float *src, float *dst, size_t n, float scale)
+{
+	static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+	static const bool has_avx2 = __builtin_cpu_supports("avx2");
+	if (has_avx512) f32_scale_avx512(src, dst, n, scale);
+	else if (has_avx2) f32_scale_avx2(src, dst, n, scale);
+	else for (size_t i = 0; i < n; i++) dst[i] = src[i] * scale;
+}
+
 static bool shm_use_fp16()
 {
 	static const bool on = [] {
@@ -1251,26 +1334,44 @@ bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float no
 			const double fi_mult = (double)hdr->fi_scale * nc;
 			const uint16_t *fn = reinterpret_cast<const uint16_t *>(sp + sc->off_fn);
 			const uint16_t *fi = reinterpret_cast<const uint16_t *>(sp + sc->off_fi);
-			for (int i = 0; i < cur; i++)
+			if (cur == n)
 			{
-				const size_t srow = 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
-				const size_t drow = 2UL * (size_t)i * (size_t)ox;
-				const size_t cnt = 2UL * (size_t)ox;
-				f16_to_f64_scaled(fn + srow, fnomask_out + drow, cnt, fn_mult);
-				f16_to_f64_scaled(fi + srow, fimg_out + drow, cnt, fi_mult);
+				const size_t total = 2UL * (size_t)n * (size_t)ix;
+				f16_to_f64_scaled(fn, fnomask_out, total, fn_mult);
+				f16_to_f64_scaled(fi, fimg_out, total, fi_mult);
+			}
+			else
+			{
+				for (int i = 0; i < cur; i++)
+				{
+					const size_t srow = 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
+					const size_t drow = 2UL * (size_t)i * (size_t)ox;
+					const size_t cnt = 2UL * (size_t)ox;
+					f16_to_f64_scaled(fn + srow, fnomask_out + drow, cnt, fn_mult);
+					f16_to_f64_scaled(fi + srow, fimg_out + drow, cnt, fi_mult);
+				}
 			}
 		}
 		else
 		{
 			const float *fn = reinterpret_cast<const float *>(sp + sc->off_fn);
 			const float *fi = reinterpret_cast<const float *>(sp + sc->off_fi);
-			for (int i = 0; i < cur; i++)
+			if (cur == n)
 			{
-				const size_t srow = 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
-				const size_t drow = 2UL * (size_t)i * (size_t)ox;
-				const size_t cnt = 2UL * (size_t)ox;
-				f32_to_f64_scaled(fn + srow, fnomask_out + drow, cnt, nc);
-				f32_to_f64_scaled(fi + srow, fimg_out + drow, cnt, nc);
+				const size_t total = 2UL * (size_t)n * (size_t)ix;
+				f32_to_f64_scaled(fn, fnomask_out, total, nc);
+				f32_to_f64_scaled(fi, fimg_out, total, nc);
+			}
+			else
+			{
+				for (int i = 0; i < cur; i++)
+				{
+					const size_t srow = 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
+					const size_t drow = 2UL * (size_t)i * (size_t)ox;
+					const size_t cnt = 2UL * (size_t)ox;
+					f32_to_f64_scaled(fn + srow, fnomask_out + drow, cnt, nc);
+					f32_to_f64_scaled(fi + srow, fimg_out + drow, cnt, nc);
+				}
 			}
 		}
 		if (cur < n && power_out)
@@ -1302,13 +1403,22 @@ bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float no
 	const int ix = n / 2 + 1, ox = cur / 2 + 1;
 	const double nc = (double)normcorr;
 	const float *fn = e.fnomask.data(), *fi = e.fimg.data();
-	for (int i = 0; i < cur; i++)
+	if (cur == n)
 	{
-		const size_t srow = 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
-		const size_t drow = 2UL * (size_t)i * (size_t)ox;
-		const size_t cnt = 2UL * (size_t)ox;
-		f32_to_f64_scaled(fn + srow, fnomask_out + drow, cnt, nc);
-		f32_to_f64_scaled(fi + srow, fimg_out + drow, cnt, nc);
+		const size_t total = 2UL * (size_t)n * (size_t)ix;
+		f32_to_f64_scaled(fn, fnomask_out, total, nc);
+		f32_to_f64_scaled(fi, fimg_out, total, nc);
+	}
+	else
+	{
+		for (int i = 0; i < cur; i++)
+		{
+			const size_t srow = 2UL * (size_t)(i < ox ? i : i - cur + n) * (size_t)ix;
+			const size_t drow = 2UL * (size_t)i * (size_t)ox;
+			const size_t cnt = 2UL * (size_t)ox;
+			f32_to_f64_scaled(fn + srow, fnomask_out + drow, cnt, nc);
+			f32_to_f64_scaled(fi + srow, fimg_out + drow, cnt, nc);
+		}
 	}
 	if (cur < n && power_out)
 	{
@@ -1361,10 +1471,8 @@ void cache_store_img_f64_full(long part_id, int dx, int dy, int n,
 			float *fi = reinterpret_cast<float *>(sp + sc->off_fi);
 			hdr->fn_scale = 1.0f;
 			hdr->fi_scale = 1.0f;
-			#pragma omp simd
-			for (size_t i = 0; i < nf; i++) fn[i] = (float)fnomask_full_f64[i];
-			#pragma omp simd
-			for (size_t i = 0; i < nf; i++) fi[i] = fouriers_full_f32[i] * scale;
+			f64_to_f32_fast(fnomask_full_f64, fn, nf);
+			f32_scale_fast(fouriers_full_f32, fi, nf, scale);
 		}
 		std::memcpy(pw, power_full_f64, sc->np * sizeof(double));
 		hdr->img_seq.store(s + 2UL, std::memory_order_release);
@@ -1384,10 +1492,8 @@ void cache_store_img_f64_full(long part_id, int dx, int dy, int n,
 	e.fnomask.resize(nf);
 	e.fimg.resize(nf);
 	float *fn = e.fnomask.data(), *fi = e.fimg.data();
-	#pragma omp simd
-	for (size_t i = 0; i < nf; i++) fn[i] = (float)fnomask_full_f64[i];
-	#pragma omp simd
-	for (size_t i = 0; i < nf; i++) fi[i] = fouriers_full_f32[i] * scale;
+	f64_to_f32_fast(fnomask_full_f64, fn, nf);
+	f32_scale_fast(fouriers_full_f32, fi, nf, scale);
 	e.power.assign(power_full_f64, power_full_f64 + np);
 	if (need >= old_b) g_cache_bytes.fetch_add(need - old_b, std::memory_order_relaxed);
 	else g_cache_bytes.fetch_sub(old_b - need, std::memory_order_relaxed);
@@ -1405,8 +1511,7 @@ bool cache_lookup_ctf(long part_id, int ydim, int xdim, double *ctf_out)
 		if (s1 == 0 || (s1 & 1UL)) return false;
 		if (hdr->ctf_ydim != ydim || hdr->ctf_xdim != xdim) return false;
 		const float *src = reinterpret_cast<const float *>(sp + sc->off_ctf);
-		#pragma omp simd
-		for (size_t i = 0; i < n; i++) ctf_out[i] = (double)src[i];
+		f32_to_f64_fast(src, ctf_out, n);
 		std::atomic_thread_fence(std::memory_order_acquire);
 		return hdr->ctf_seq.load(std::memory_order_relaxed) == s1;
 	}
@@ -1418,8 +1523,7 @@ bool cache_lookup_ctf(long part_id, int ydim, int xdim, double *ctf_out)
 	if (e.ydim != ydim || e.xdim != xdim) return false;
 	const size_t n = e.ctf.size();
 	const float *src = e.ctf.data();
-	#pragma omp simd
-	for (size_t i = 0; i < n; i++) ctf_out[i] = (double)src[i];
+	f32_to_f64_fast(src, ctf_out, n);
 	return true;
 }
 
@@ -1436,8 +1540,7 @@ void cache_store_ctf(long part_id, int ydim, int xdim, const double *ctf_in)
 		if (!hdr->ctf_seq.compare_exchange_strong(s, s + 1UL, std::memory_order_acquire)) return;
 		hdr->ctf_ydim = ydim; hdr->ctf_xdim = xdim;
 		float *dst = reinterpret_cast<float *>(sp + sc->off_ctf);
-		#pragma omp simd
-		for (size_t i = 0; i < n; i++) dst[i] = (float)ctf_in[i];
+		f64_to_f32_fast(ctf_in, dst, n);
 		hdr->ctf_seq.store(s + 2UL, std::memory_order_release);
 		return;
 	}
@@ -1453,8 +1556,7 @@ void cache_store_ctf(long part_id, int ydim, int xdim, const double *ctf_in)
 	e.ydim = ydim; e.xdim = xdim;
 	e.ctf.resize(n);
 	float *dst = e.ctf.data();
-	#pragma omp simd
-	for (size_t i = 0; i < n; i++) dst[i] = (float)ctf_in[i];
+	f64_to_f32_fast(ctf_in, dst, n);
 	if (need >= old_b) g_cache_bytes.fetch_add(need - old_b, std::memory_order_relaxed);
 	else g_cache_bytes.fetch_sub(old_b - need, std::memory_order_relaxed);
 }
@@ -1623,6 +1725,11 @@ void window_f64(const float *f, int n, int cur, float scale, double *out)
 {
 	const int ix = n / 2 + 1, ox = cur / 2 + 1;
 	const double sc = (double)scale;
+	if (cur == n)
+	{
+		f32_to_f64_scaled(f, out, 2UL * (size_t)n * (size_t)ix, sc);
+		return;
+	}
 	const size_t cnt = 2UL * (size_t)ox;
 	for (int i = 0; i < cur; i++)
 	{
@@ -1712,24 +1819,6 @@ RawShmCache *get_raw_shm(int n)
 	rc->n = n;
 	g_raw_shm_ptr.store(rc, std::memory_order_release);
 	return rc;
-}
-
-__attribute__((target("avx512f")))
-void f64_to_f32_avx512(const double *src, float *dst, size_t n)
-{
-	size_t i = 0;
-	for (; i + 8 <= n; i += 8)
-		_mm256_storeu_ps(dst + i, _mm512_cvtpd_ps(_mm512_loadu_pd(src + i)));
-	for (; i < n; i++) dst[i] = (float)src[i];
-}
-
-__attribute__((target("avx2")))
-void f64_to_f32_avx2(const double *src, float *dst, size_t n)
-{
-	size_t i = 0;
-	for (; i + 4 <= n; i += 4)
-		_mm_storeu_ps(dst + i, _mm256_cvtpd_ps(_mm256_loadu_pd(src + i)));
-	for (; i < n; i++) dst[i] = (float)src[i];
 }
 }
 
