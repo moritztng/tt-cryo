@@ -2242,32 +2242,18 @@ static void fft360_16_avx512(__m512 *ar, __m512 *ai, __m512 *br, __m512 *bi)
 __attribute__((target("avx512f,avx512vl,avx512dq,fma")))
 static inline void store_16_complex_f64_signed(__m512 vr, __m512 vi, __m512d vsc_lo, __m512d vsc_hi, double *dst)
 {
+	const __m512i idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+	const __m512i idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
 	// Low 8 complex numbers
 	__m512d r0 = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(vr)), vsc_lo);
 	__m512d i0 = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(vi)), vsc_lo);
-	__m256d r0a = _mm512_castpd512_pd256(r0), r0b = _mm512_extractf64x4_pd(r0, 1);
-	__m256d i0a = _mm512_castpd512_pd256(i0), i0b = _mm512_extractf64x4_pd(i0, 1);
-	__m256d lo0 = _mm256_unpacklo_pd(r0a, i0a); // [r0,i0, r2,i2]
-	__m256d hi0 = _mm256_unpackhi_pd(r0a, i0a); // [r1,i1, r3,i3]
-	_mm256_storeu_pd(dst + 0,  _mm256_permute2f128_pd(lo0, hi0, 0x20)); // [r0,i0, r1,i1]
-	_mm256_storeu_pd(dst + 4,  _mm256_permute2f128_pd(lo0, hi0, 0x31)); // [r2,i2, r3,i3]
-	__m256d lo1 = _mm256_unpacklo_pd(r0b, i0b);
-	__m256d hi1 = _mm256_unpackhi_pd(r0b, i0b);
-	_mm256_storeu_pd(dst + 8,  _mm256_permute2f128_pd(lo1, hi1, 0x20));
-	_mm256_storeu_pd(dst + 12, _mm256_permute2f128_pd(lo1, hi1, 0x31));
+	_mm512_storeu_pd(dst + 0,  _mm512_permutex2var_pd(r0, idx_lo, i0));
+	_mm512_storeu_pd(dst + 8,  _mm512_permutex2var_pd(r0, idx_hi, i0));
 	// High 8 complex numbers
 	__m512d r1 = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(vr, 1)), vsc_hi);
 	__m512d i1 = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(vi, 1)), vsc_hi);
-	__m256d r1a = _mm512_castpd512_pd256(r1), r1b = _mm512_extractf64x4_pd(r1, 1);
-	__m256d i1a = _mm512_castpd512_pd256(i1), i1b = _mm512_extractf64x4_pd(i1, 1);
-	__m256d lo2 = _mm256_unpacklo_pd(r1a, i1a);
-	__m256d hi2 = _mm256_unpackhi_pd(r1a, i1a);
-	_mm256_storeu_pd(dst + 16, _mm256_permute2f128_pd(lo2, hi2, 0x20));
-	_mm256_storeu_pd(dst + 20, _mm256_permute2f128_pd(lo2, hi2, 0x31));
-	__m256d lo3 = _mm256_unpacklo_pd(r1b, i1b);
-	__m256d hi3 = _mm256_unpackhi_pd(r1b, i1b);
-	_mm256_storeu_pd(dst + 24, _mm256_permute2f128_pd(lo3, hi3, 0x20));
-	_mm256_storeu_pd(dst + 28, _mm256_permute2f128_pd(lo3, hi3, 0x31));
+	_mm512_storeu_pd(dst + 16, _mm512_permutex2var_pd(r1, idx_lo, i1));
+	_mm512_storeu_pd(dst + 24, _mm512_permutex2var_pd(r1, idx_hi, i1));
 }
 
 template <typename R>
@@ -2433,8 +2419,14 @@ static double forward_360_window_f64_centered_avx512(
 	}
 
 	// 2. Column C2C FFTs in blocks of 16 columns, fused with (-1)^(i+j)*scale window_f64 + optional power
-	double pacc[IX + 1];
-	if (need_power) std::memset(pacc, 0, sizeof(pacc));
+	double pacc0[IX + 1], pacc1[IX + 1], pacc2[IX + 1], pacc3[IX + 1];
+	if (need_power)
+	{
+		std::memset(pacc0, 0, sizeof(pacc0));
+		std::memset(pacc1, 0, sizeof(pacc1));
+		std::memset(pacc2, 0, sizeof(pacc2));
+		std::memset(pacc3, 0, sizeof(pacc3));
+	}
 	const uint16_t *shell = t.shell.data();
 	const __m512d vsc_even = _mm512_setr_pd( sc, -sc,  sc, -sc,  sc, -sc,  sc, -sc);
 	const __m512d vsc_odd  = _mm512_setr_pd(-sc,  sc, -sc,  sc, -sc,  sc, -sc,  sc);
@@ -2482,16 +2474,42 @@ static double forward_360_window_f64_centered_avx512(
 		if (need_power)
 		{
 			const int nx = (x0 + 16 <= IX) ? 16 : (IX - x0);
-			alignas(64) float rb[16], ib[16];
-			for (int y = 0; y < N; y++)
+			if (nx == 16)
 			{
-				_mm512_store_ps(rb, ar[y]);
-				_mm512_store_ps(ib, ai[y]);
-				const uint16_t *sh = shell + y * IX + x0;
-				for (int j = 0; j < nx; j++)
+				alignas(64) double pb[16];
+				for (int y = 0; y < N; y++)
 				{
-					const double re = (double)rb[j], im = (double)ib[j];
-					pacc[sh[j]] += re * re + im * im;
+					__m512d r0 = _mm512_cvtps_pd(_mm512_castps512_ps256(ar[y]));
+					__m512d i0 = _mm512_cvtps_pd(_mm512_castps512_ps256(ai[y]));
+					__m512d p0 = _mm512_add_pd(_mm512_mul_pd(r0, r0), _mm512_mul_pd(i0, i0));
+					__m512d r1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(ar[y], 1));
+					__m512d i1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(ai[y], 1));
+					__m512d p1 = _mm512_add_pd(_mm512_mul_pd(r1, r1), _mm512_mul_pd(i1, i1));
+					_mm512_store_pd(pb, p0);
+					_mm512_store_pd(pb + 8, p1);
+					const uint16_t *sh = shell + y * IX + x0;
+					for (int j = 0; j < 16; j += 4)
+					{
+						pacc0[sh[j + 0]] += pb[j + 0];
+						pacc1[sh[j + 1]] += pb[j + 1];
+						pacc2[sh[j + 2]] += pb[j + 2];
+						pacc3[sh[j + 3]] += pb[j + 3];
+					}
+				}
+			}
+			else
+			{
+				alignas(64) float rb[16], ib[16];
+				for (int y = 0; y < N; y++)
+				{
+					_mm512_store_ps(rb, ar[y]);
+					_mm512_store_ps(ib, ai[y]);
+					const uint16_t *sh = shell + y * IX + x0;
+					for (int j = 0; j < nx; j++)
+					{
+						const double re = (double)rb[j], im = (double)ib[j];
+						pacc0[sh[j]] += re * re + im * im;
+					}
 				}
 			}
 		}
@@ -2502,7 +2520,7 @@ static double forward_360_window_f64_centered_avx512(
 	double high = 0.0;
 	for (int s = 0; s < IX; s++)
 	{
-		const double ps = pacc[s] * s2;
+		const double ps = ((pacc0[s] + pacc1[s]) + (pacc2[s] + pacc3[s])) * s2;
 		spectrum_out[s] = ps;
 		if (s >= power_first) high += ps;
 	}
