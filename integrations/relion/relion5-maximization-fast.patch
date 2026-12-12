@@ -1,0 +1,211 @@
+Extend TTParticleScratch to Minvsigma2s, wdiff2s, and sorted_weights in storeWeightedSums
+and fuse the post-backproject wdiff2s reduction loops.
+
+Eliminates per-particle posix_memalign/free (and 192-thread glibc mmap/munmap + ~191 kernel page
+faults per particle for 782 KB wdiff2s at box 360) for Minvsigma2s, wdiff2s, and sorted_weights
+on CPU builds. Also hoists do_scale_correction and 1.0/sp.nr_images out of the pixel loop and
+fuses the AA/XA and sum_offset reductions into a single pass over Mresol_fine when
+sp.iclass_min == sp.iclass_max.
+
+diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
+--- a/src/acc/acc_ml_optimiser_impl.h
++++ b/src/acc/acc_ml_optimiser_impl.h
+@@ -1420,6 +1420,12 @@
+ 	size_t corr_cap = 0;
+ 	XFLOAT *txyz = nullptr;
+ 	size_t txyz_cap = 0;
++	XFLOAT *minv = nullptr;
++	size_t minv_cap = 0;
++	XFLOAT *wdiff2 = nullptr;
++	size_t wdiff2_cap = 0;
++	XFLOAT *sweights = nullptr;
++	size_t sweights_cap = 0;
+ 
+ 	static inline XFLOAT *ensure(XFLOAT *&ptr, size_t &cap, size_t need)
+ 	{
+@@ -1438,7 +1444,14 @@
+ 	XFLOAT *get_fimg(size_t n) { return ensure(fimg, fimg_cap, n); }
+ 	XFLOAT *get_corr(size_t n) { return ensure(corr, corr_cap, n); }
+ 	XFLOAT *get_txyz(size_t n) { return ensure(txyz, txyz_cap, n); }
+-	~TTParticleScratch() { std::free(fimg); std::free(corr); std::free(txyz); }
++	XFLOAT *get_minv(size_t n) { return ensure(minv, minv_cap, n); }
++	XFLOAT *get_wdiff2(size_t n) { return ensure(wdiff2, wdiff2_cap, n); }
++	XFLOAT *get_sweights(size_t n) { return ensure(sweights, sweights_cap, n); }
++	~TTParticleScratch()
++	{
++		std::free(fimg); std::free(corr); std::free(txyz);
++		std::free(minv); std::free(wdiff2); std::free(sweights);
++	}
+ };
+ static inline TTParticleScratch &ttParticleScratch()
+ {
+@@ -4810,11 +4823,18 @@
+ 			                       MINVSIGMA
+ 			======================================================*/
+ 
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++			AccPtr<XFLOAT> Minvsigma2s = ptrFactory.make<XFLOAT>();
++			Minvsigma2s.setHostPtr(ttParticleScratch().get_minv((size_t)image_size));
++			Minvsigma2s.setSize((size_t)image_size);
++			Minvsigma2s.doFreeHost = false;
++#else
+ 			AccPtr<XFLOAT> Minvsigma2s = ptrFactory.make<XFLOAT>((size_t)image_size);
+ #ifdef _SYCL_ENABLED
+ 			Minvsigma2s.setStreamAccType(devAcc);
+ #endif
+ 			Minvsigma2s.allAlloc();
++#endif
+ 
+ 			if (baseMLO->do_map)
+ 				for (unsigned long i = 0; i < image_size; i++)
+@@ -4836,23 +4856,38 @@
+ 			size_t XA_offset =  1*(size_t)(baseMLO->mymodel.nr_classes*image_size);
+ 			size_t sum_offset = 2*(size_t)(baseMLO->mymodel.nr_classes*image_size);
+ 
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++			AccPtr<XFLOAT> wdiff2s = ptrFactory.make<XFLOAT>();
++			wdiff2s.setHostPtr(ttParticleScratch().get_wdiff2(wdiff2s_buf));
++			wdiff2s.setSize(wdiff2s_buf);
++			wdiff2s.doFreeHost = false;
++			std::memset(~wdiff2s, 0, wdiff2s_buf * sizeof(XFLOAT));
++#else
+ 			AccPtr<XFLOAT> wdiff2s    = ptrFactory.make<XFLOAT>(wdiff2s_buf);
+ #ifdef _SYCL_ENABLED
+ 			wdiff2s.setStreamAccType(devAcc);
+ #endif
+ 			wdiff2s.allAlloc();
+ 			wdiff2s.accInit(0);
++#endif
+ 
+ 			unsigned long AAXA_pos=0;
+ 
+ 			CUSTOM_ALLOCATOR_REGION_NAME("BP_data");
+ 
+ 			// Loop from iclass_min to iclass_max to deal with seed generation in first iteration
++#if !defined(_CUDA_ENABLED) && !defined(_HIP_ENABLED) && !defined(_SYCL_ENABLED)
++			AccPtr<XFLOAT> sorted_weights = ptrFactory.make<XFLOAT>();
++			sorted_weights.setHostPtr(ttParticleScratch().get_sweights((size_t)(ProjectionData.orientationNumAllClasses * translation_num)));
++			sorted_weights.setSize((size_t)(ProjectionData.orientationNumAllClasses * translation_num));
++			sorted_weights.doFreeHost = false;
++#else
+ 			AccPtr<XFLOAT> sorted_weights = ptrFactory.make<XFLOAT>((size_t)(ProjectionData.orientationNumAllClasses * translation_num));
+ #ifdef _SYCL_ENABLED
+ 			sorted_weights.setStreamAccType(devAcc);
+ #endif
+ 			sorted_weights.allAlloc();
++#endif
+ 			std::vector<AccPtr<XFLOAT> > eulers(baseMLO->mymodel.nr_classes, ptrFactory.make<XFLOAT>());
+ 
+ 			unsigned long classPos = 0;
+@@ -5201,32 +5235,93 @@
+ 
+ 			AAXA_pos=0;
+ 
+-			for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
++			const RFLOAT inv_nr_images = (RFLOAT)1.0 / (RFLOAT)sp.nr_images;
++			const int *mresol_p = baseMLO->Mresol_fine[optics_group].data;
++			const XFLOAT *wsum_p = &(~wdiff2s)[sum_offset];
++			RFLOAT *sigma2_p = thr_wsum_sigma2_noise.data;
++			if (sp.iclass_min == sp.iclass_max)
+ 			{
+-				if((baseMLO->mymodel.pdf_class[exp_iclass] == 0.) || (ProjectionData.class_entries[exp_iclass] == 0))
+-					continue;
+-				for (long int j = 0; j < image_size; j++)
++				const unsigned long exp_iclass = sp.iclass_min;
++				const bool do_scale = baseMLO->do_scale_correction
++				                      && baseMLO->mymodel.pdf_class[exp_iclass] != 0.
++				                      && ProjectionData.class_entries[exp_iclass] != 0;
++				RFLOAT acc_aa = 0., acc_xa = 0., acc_norm = 0.;
++				if (do_scale)
+ 				{
+-					int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[optics_group], j);
+-					if (ires > -1 && baseMLO->do_scale_correction &&
+-							DIRECT_A1D_ELEM(baseMLO->mymodel.data_vs_prior_class[exp_iclass], ires) > 3.)
++					const auto &dvp = baseMLO->mymodel.data_vs_prior_class[exp_iclass];
++					const XFLOAT *waa_p = &(~wdiff2s)[AA_offset];
++					const XFLOAT *wxa_p = &(~wdiff2s)[XA_offset];
++					for (unsigned long j = 0; j < image_size; j++)
+ 					{
+-						exp_wsum_scale_correction_AA += wdiff2s[AA_offset+AAXA_pos+j];
+-						exp_wsum_scale_correction_XA += wdiff2s[XA_offset+AAXA_pos+j];
++						int ires = mresol_p[j];
++						if (ires > -1)
++						{
++							if (DIRECT_A1D_ELEM(dvp, ires) > 3.)
++							{
++								acc_aa += waa_p[j];
++								acc_xa += wxa_p[j];
++							}
++							RFLOAT v = (RFLOAT)wsum_p[j] * inv_nr_images;
++							sigma2_p[ires] += v;
++							acc_norm += v;
++						}
++					}
++					exp_wsum_scale_correction_AA += acc_aa;
++					exp_wsum_scale_correction_XA += acc_xa;
++				}
++				else
++				{
++					for (unsigned long j = 0; j < image_size; j++)
++					{
++						int ires = mresol_p[j];
++						if (ires > -1)
++						{
++							RFLOAT v = (RFLOAT)wsum_p[j] * inv_nr_images;
++							sigma2_p[ires] += v;
++							acc_norm += v;
++						}
+ 					}
+ 				}
+-				AAXA_pos += image_size;
+-			} // end loop iclass
+-
+-			for (unsigned long j = 0; j < image_size; j++)
++				exp_wsum_norm_correction += acc_norm;
++			}
++			else
+ 			{
+-				int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[optics_group], j);
+-				if (ires > -1)
++				if (baseMLO->do_scale_correction)
+ 				{
+-					// For multiple images, divide by sp.nr_images!
+-                    thr_wsum_sigma2_noise.data[ires] += (RFLOAT) wdiff2s[sum_offset+j]/(RFLOAT)sp.nr_images;
+-					exp_wsum_norm_correction += (RFLOAT) wdiff2s[sum_offset+j]/(RFLOAT)sp.nr_images; //TODO could be gpu-reduced
++					for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
++					{
++						if((baseMLO->mymodel.pdf_class[exp_iclass] == 0.) || (ProjectionData.class_entries[exp_iclass] == 0))
++							continue;
++						const auto &dvp = baseMLO->mymodel.data_vs_prior_class[exp_iclass];
++						const XFLOAT *waa_p = &(~wdiff2s)[AA_offset+AAXA_pos];
++						const XFLOAT *wxa_p = &(~wdiff2s)[XA_offset+AAXA_pos];
++						RFLOAT acc_aa = 0., acc_xa = 0.;
++						for (long int j = 0; j < image_size; j++)
++						{
++							int ires = mresol_p[j];
++							if (ires > -1 && DIRECT_A1D_ELEM(dvp, ires) > 3.)
++							{
++								acc_aa += waa_p[j];
++								acc_xa += wxa_p[j];
++							}
++						}
++						exp_wsum_scale_correction_AA += acc_aa;
++						exp_wsum_scale_correction_XA += acc_xa;
++						AAXA_pos += image_size;
++					}
+ 				}
++				RFLOAT acc_norm = 0.;
++				for (unsigned long j = 0; j < image_size; j++)
++				{
++					int ires = mresol_p[j];
++					if (ires > -1)
++					{
++						RFLOAT v = (RFLOAT)wsum_p[j] * inv_nr_images;
++						sigma2_p[ires] += v;
++						acc_norm += v;
++					}
++				}
++				exp_wsum_norm_correction += acc_norm;
+ 			}
+ 
+ 		} // end loop img_id
