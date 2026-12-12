@@ -1840,40 +1840,110 @@ void shift_operands_reim_c(const float *xr, const float *xi, const float *w,
 
 int64_t own_window_cut_count_c(
     int64_t N,
-    const void *const *blk_ptrs,
-    const int64_t *on,
-    const int64_t *nt,
-    const double *lo,
-    const double *lt,
+    const void *const * __restrict__ blk_ptrs,
+    const int64_t * __restrict__ on,
+    const int64_t * __restrict__ nt,
+    const double * __restrict__ lo,
+    const double * __restrict__ lt,
     double window,
-    double *best_out,
-    int64_t *part_cnt_out
+    double * __restrict__ best_out,
+    int64_t * __restrict__ part_cnt_out
 ) {
     int64_t total = 0;
     int64_t e0 = 0, r0 = 0;
+    double rmin_stack[512];
+    double *rmin_heap = NULL;
+    int64_t rmin_cap = 512;
     for (int64_t i = 0; i < N; i++) {
-        const float *blk = (const float *)blk_ptrs[i];
+        const float * __restrict__ blk = (const float *)blk_ptrs[i];
         int64_t on_i = on[i];
         int64_t nt_i = nt[i];
-        const double *lo_i = lo + e0;
-        const double *lt_i = lt + r0;
+        const double * __restrict__ lo_i = lo + e0;
+        const double * __restrict__ lt_i = lt + r0;
+        double *rmin = rmin_stack;
+        if (nt_i > rmin_cap) {
+            double *tmp = (double *)realloc(rmin_heap, (size_t)nt_i * sizeof(double));
+            if (tmp != NULL) { rmin_heap = tmp; rmin_cap = nt_i; }
+        }
+        if (nt_i > 512 && rmin_heap != NULL) rmin = rmin_heap;
+        const int use_rmin = (nt_i <= 512) || (rmin_heap != NULL);
         double best = INFINITY;
         for (int64_t r = 0; r < nt_i; r++) {
             double ltr = lt_i[r];
-            const float *row = blk + r * on_i;
-            for (int64_t o = 0; o < on_i; o++) {
-                double e = (double)row[o] + lo_i[o] + ltr;
-                if (e < best) best = e;
+            const float * __restrict__ row = blk + r * on_i;
+            double rb = INFINITY;
+            int64_t o = 0;
+#if defined(__AVX512F__)
+            __m512d v_ltr = _mm512_set1_pd(ltr);
+            __m512d v_rb = _mm512_set1_pd(INFINITY);
+            for (; o + 8 <= on_i; o += 8) {
+                __m512d v_r = _mm512_cvtps_pd(_mm256_loadu_ps(row + o));
+                __m512d v_l = _mm512_loadu_pd(lo_i + o);
+                __m512d v_e = _mm512_add_pd(_mm512_add_pd(v_r, v_l), v_ltr);
+                v_rb = _mm512_min_pd(v_e, v_rb);
             }
+            rb = _mm512_reduce_min_pd(v_rb);
+#elif defined(__AVX2__)
+            __m256d v_ltr = _mm256_set1_pd(ltr);
+            __m256d v_rb = _mm256_set1_pd(INFINITY);
+            for (; o + 4 <= on_i; o += 4) {
+                __m256d v_r = _mm256_cvtps_pd(_mm_loadu_ps(row + o));
+                __m256d v_l = _mm256_loadu_pd(lo_i + o);
+                __m256d v_e = _mm256_add_pd(_mm256_add_pd(v_r, v_l), v_ltr);
+                v_rb = _mm256_min_pd(v_e, v_rb);
+            }
+            double tmp_rb[4];
+            _mm256_storeu_pd(tmp_rb, v_rb);
+            for (int k = 0; k < 4; k++) {
+                if (tmp_rb[k] < rb) rb = tmp_rb[k];
+            }
+#endif
+            for (; o < on_i; o++) {
+                double e = ((double)row[o] + lo_i[o]) + ltr;
+                if (e < rb) rb = e;
+            }
+            if (use_rmin) rmin[r] = rb;
+            if (rb < best) best = rb;
         }
-        if (!isfinite(best)) return -1;
+        if (!isfinite(best)) {
+            if (rmin_heap != NULL) free(rmin_heap);
+            return -1;
+        }
         best_out[i] = best;
         int64_t cnt = 0;
+#if defined(__AVX512F__)
+        const __m512d v_best = _mm512_set1_pd(best);
+        const __m512d v_win = _mm512_set1_pd(window);
+#elif defined(__AVX2__)
+        const __m256d v_best = _mm256_set1_pd(best);
+        const __m256d v_win = _mm256_set1_pd(window);
+#endif
         for (int64_t r = 0; r < nt_i; r++) {
+            if (use_rmin && !(rmin[r] - best < window)) continue;
             double ltr = lt_i[r];
-            const float *row = blk + r * on_i;
-            for (int64_t o = 0; o < on_i; o++) {
-                double dl = ((double)row[o] + lo_i[o] + ltr) - best;
+            const float * __restrict__ row = blk + r * on_i;
+            int64_t o = 0;
+#if defined(__AVX512F__)
+            __m512d v_ltr = _mm512_set1_pd(ltr);
+            for (; o + 8 <= on_i; o += 8) {
+                __m512d v_r = _mm512_cvtps_pd(_mm256_loadu_ps(row + o));
+                __m512d v_l = _mm512_loadu_pd(lo_i + o);
+                __m512d v_dl = _mm512_sub_pd(_mm512_add_pd(_mm512_add_pd(v_r, v_l), v_ltr), v_best);
+                __mmask8 m = _mm512_cmp_pd_mask(v_dl, v_win, _CMP_LT_OQ);
+                cnt += __builtin_popcount((unsigned)m);
+            }
+#elif defined(__AVX2__)
+            __m256d v_ltr = _mm256_set1_pd(ltr);
+            for (; o + 4 <= on_i; o += 4) {
+                __m256d v_r = _mm256_cvtps_pd(_mm_loadu_ps(row + o));
+                __m256d v_l = _mm256_loadu_pd(lo_i + o);
+                __m256d v_dl = _mm256_sub_pd(_mm256_add_pd(_mm256_add_pd(v_r, v_l), v_ltr), v_best);
+                int m = _mm256_movemask_pd(_mm256_cmp_pd(v_dl, v_win, _CMP_LT_OQ));
+                cnt += __builtin_popcount((unsigned)m);
+            }
+#endif
+            for (; o < on_i; o++) {
+                double dl = (((double)row[o] + lo_i[o]) + ltr) - best;
                 if (dl < window) cnt++;
             }
         }
@@ -1882,38 +1952,91 @@ int64_t own_window_cut_count_c(
         e0 += on_i;
         r0 += nt_i;
     }
+    if (rmin_heap != NULL) free(rmin_heap);
     return total;
 }
 
 int own_window_cut_scatter_c(
     int64_t N,
-    const void *const *blk_ptrs,
-    const int64_t *on,
-    const int64_t *nt,
-    const double *lo,
-    const double *lt,
+    const void *const * __restrict__ blk_ptrs,
+    const int64_t * __restrict__ on,
+    const int64_t * __restrict__ nt,
+    const double * __restrict__ lo,
+    const double * __restrict__ lt,
     double window,
-    const double *best,
-    const int64_t *part_off,
-    int32_t *out_rr,
-    int32_t *out_oo,
-    float *out_dl
+    const double * __restrict__ best,
+    const int64_t * __restrict__ part_off,
+    int32_t * __restrict__ out_rr,
+    int32_t * __restrict__ out_oo,
+    float * __restrict__ out_dl
 ) {
     int64_t e0 = 0, r0 = 0;
+#if defined(__AVX512F__)
+    const __m512d v_win = _mm512_set1_pd(window);
+#elif defined(__AVX2__)
+    const __m256d v_win = _mm256_set1_pd(window);
+#endif
     for (int64_t i = 0; i < N; i++) {
-        const float *blk = (const float *)blk_ptrs[i];
+        const float * __restrict__ blk = (const float *)blk_ptrs[i];
         int64_t on_i = on[i];
         int64_t nt_i = nt[i];
-        const double *lo_i = lo + e0;
-        const double *lt_i = lt + r0;
+        const double * __restrict__ lo_i = lo + e0;
+        const double * __restrict__ lt_i = lt + r0;
         double b = best[i];
         int64_t k = part_off[i];
+#if defined(__AVX512F__)
+        const __m512d v_best = _mm512_set1_pd(b);
+#elif defined(__AVX2__)
+        const __m256d v_best = _mm256_set1_pd(b);
+#endif
         for (int64_t r = 0; r < nt_i; r++) {
             double ltr = lt_i[r];
             int32_t gr = (int32_t)(r0 + r);
-            const float *row = blk + r * on_i;
-            for (int64_t o = 0; o < on_i; o++) {
-                double dl = ((double)row[o] + lo_i[o] + ltr) - b;
+            const float * __restrict__ row = blk + r * on_i;
+            int64_t o = 0;
+#if defined(__AVX512F__)
+            __m512d v_ltr = _mm512_set1_pd(ltr);
+            for (; o + 8 <= on_i; o += 8) {
+                __m512d v_r = _mm512_cvtps_pd(_mm256_loadu_ps(row + o));
+                __m512d v_l = _mm512_loadu_pd(lo_i + o);
+                __m512d v_dl = _mm512_sub_pd(_mm512_add_pd(_mm512_add_pd(v_r, v_l), v_ltr), v_best);
+                unsigned m = (unsigned)_mm512_cmp_pd_mask(v_dl, v_win, _CMP_LT_OQ);
+                if (m) {
+                    float tmp[8];
+                    _mm256_storeu_ps(tmp, _mm512_cvtpd_ps(v_dl));
+                    while (m) {
+                        int bit = __builtin_ctz(m);
+                        m &= m - 1;
+                        out_rr[k] = gr;
+                        out_oo[k] = (int32_t)(o + bit);
+                        out_dl[k] = tmp[bit];
+                        k++;
+                    }
+                }
+            }
+#elif defined(__AVX2__)
+            __m256d v_ltr = _mm256_set1_pd(ltr);
+            for (; o + 4 <= on_i; o += 4) {
+                __m256d v_r = _mm256_cvtps_pd(_mm_loadu_ps(row + o));
+                __m256d v_l = _mm256_loadu_pd(lo_i + o);
+                __m256d v_dl = _mm256_sub_pd(_mm256_add_pd(_mm256_add_pd(v_r, v_l), v_ltr), v_best);
+                unsigned m = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(v_dl, v_win, _CMP_LT_OQ));
+                if (m) {
+                    float tmp[4];
+                    _mm_storeu_ps(tmp, _mm256_cvtpd_ps(v_dl));
+                    while (m) {
+                        int bit = __builtin_ctz(m);
+                        m &= m - 1;
+                        out_rr[k] = gr;
+                        out_oo[k] = (int32_t)(o + bit);
+                        out_dl[k] = tmp[bit];
+                        k++;
+                    }
+                }
+            }
+#endif
+            for (; o < on_i; o++) {
+                double dl = (((double)row[o] + lo_i[o]) + ltr) - b;
                 if (dl < window) {
                     out_rr[k] = gr;
                     out_oo[k] = (int32_t)o;
