@@ -516,35 +516,157 @@ __m512d _ZGVeN8v_sin(__m512d);
 __m512d _ZGVeN8v_exp(__m512d);
 }
 
-__attribute__((target("avx512f")))
-static void sin_exp8(const double *phase, const double *arg, int n, double *s, double *e)
+__attribute__((target("avx512f,avx512dq")))
+static void ctf_row_avx512(double c1_ax, double c1_2axy, double c1_ay, double K2, double K4,
+                           double inv_xs, double Y2, double scale,
+                           bool do_abs, bool only_flip_phases, bool intact_first_peak, bool decay,
+                           int xdim, double * __restrict__ o)
 {
-	for (int j = 0; j < n; j += 8)
-		_mm512_storeu_pd(s + j, _ZGVeN8v_sin(_mm512_loadu_pd(phase + j)));
-	if (e)
-		for (int j = 0; j < n; j += 8)
-			_mm512_storeu_pd(e + j, _ZGVeN8v_exp(_mm512_loadu_pd(arg + j)));
+	const __m512d v_inv_xs = _mm512_set1_pd(inv_xs);
+	const __m512d v_Y2 = _mm512_set1_pd(Y2);
+	const __m512d v_c1_ax = _mm512_set1_pd(c1_ax);
+	const __m512d v_c1_2axy = _mm512_set1_pd(c1_2axy);
+	const __m512d v_c1_ay = _mm512_set1_pd(c1_ay);
+	const __m512d v_K2 = _mm512_set1_pd(K2);
+	const __m512d v_K4 = _mm512_set1_pd(K4);
+	const __m512d v_scale = _mm512_set1_pd(scale);
+	const __m512d v_sign = _mm512_set1_pd(-0.0);
+	const __m512d v_zero = _mm512_setzero_pd();
+	const __m512d v_one = _mm512_set1_pd(1.0);
+	const __m512d v_neg_one = _mm512_set1_pd(-1.0);
+	const __m512d v_half_pi = _mm512_set1_pd(M_PI / 2.0);
+	const __m512d v_1e8 = _mm512_set1_pd(1e-8);
+	const __m512d v_neg_1e8 = _mm512_set1_pd(-1e-8);
+	const __m512d v_step = _mm512_set1_pd(8.0);
+	__m512d vj = _mm512_setr_pd(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+	int j = 0;
+	for (; j + 8 <= xdim; j += 8)
+	{
+		const __m512d vX = _mm512_mul_pd(vj, v_inv_xs);
+		const __m512d vX2 = _mm512_mul_pd(vX, vX);
+		const __m512d vu2 = _mm512_add_pd(vX2, v_Y2);
+		const __m512d vphase = _mm512_add_pd(
+			_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(v_c1_ax, vX2), _mm512_mul_pd(v_c1_2axy, vX)), v_c1_ay),
+			_mm512_mul_pd(v_K2, _mm512_mul_pd(vu2, vu2)));
+		__m512d vv = _mm512_xor_pd(_ZGVeN8v_sin(vphase), v_sign);
+		if (intact_first_peak)
+		{
+			const __mmask8 m_peak = _mm512_cmp_pd_mask(_mm512_andnot_pd(v_sign, vphase), v_half_pi, _CMP_LT_OQ);
+			vv = _mm512_mask_blend_pd(m_peak, vv, v_one);
+		}
+		if (decay)
+			vv = _mm512_mul_pd(vv, _ZGVeN8v_exp(_mm512_mul_pd(v_K4, vu2)));
+		if (do_abs)
+			vv = _mm512_andnot_pd(v_sign, vv);
+		else if (only_flip_phases)
+		{
+			const __mmask8 m_neg = _mm512_cmp_pd_mask(vv, v_zero, _CMP_LT_OQ);
+			vv = _mm512_mask_blend_pd(m_neg, v_one, v_neg_one);
+		}
+		vv = _mm512_mul_pd(vv, v_scale);
+		const __mmask8 m_small = _mm512_cmp_pd_mask(_mm512_andnot_pd(v_sign, vv), v_1e8, _CMP_LT_OQ);
+		if (m_small)
+		{
+			const __mmask8 m_neg = _mm512_cmp_pd_mask(vv, v_zero, _CMP_LT_OQ);
+			vv = _mm512_mask_blend_pd(m_small, vv, _mm512_mask_blend_pd(m_neg, v_1e8, v_neg_1e8));
+		}
+		_mm512_storeu_pd(o + j, vv);
+		vj = _mm512_add_pd(vj, v_step);
+	}
+	for (; j < xdim; j++)
+	{
+		const double X = (double)j * inv_xs;
+		const double X2 = X * X;
+		const double u2 = X2 + Y2;
+		const double phase = c1_ax * X2 + c1_2axy * X + c1_ay + K2 * (u2 * u2);
+		double v = (intact_first_peak && fabs(phase) < M_PI / 2.) ? 1. : -sin(phase);
+		if (decay) v *= exp(K4 * u2);
+		if (do_abs) v = fabs(v);
+		else if (only_flip_phases) v = (v < 0.) ? -1. : 1.;
+		v *= scale;
+		if (fabs(v) < 1e-8) v = (v >= 0 ? 1 : -1) * 1e-8;
+		o[j] = v;
+	}
 }
 
 __attribute__((target("avx2")))
-static void sin_exp4(const double *phase, const double *arg, int n, double *s, double *e)
+static void ctf_row_avx2(double c1_ax, double c1_2axy, double c1_ay, double K2, double K4,
+                         double inv_xs, double Y2, double scale,
+                         bool do_abs, bool only_flip_phases, bool intact_first_peak, bool decay,
+                         int xdim, double * __restrict__ o)
 {
-	for (int j = 0; j < n; j += 4)
-		_mm256_storeu_pd(s + j, _ZGVdN4v_sin(_mm256_loadu_pd(phase + j)));
-	if (e)
-		for (int j = 0; j < n; j += 4)
-			_mm256_storeu_pd(e + j, _ZGVdN4v_exp(_mm256_loadu_pd(arg + j)));
+	const __m256d v_inv_xs = _mm256_set1_pd(inv_xs);
+	const __m256d v_Y2 = _mm256_set1_pd(Y2);
+	const __m256d v_c1_ax = _mm256_set1_pd(c1_ax);
+	const __m256d v_c1_2axy = _mm256_set1_pd(c1_2axy);
+	const __m256d v_c1_ay = _mm256_set1_pd(c1_ay);
+	const __m256d v_K2 = _mm256_set1_pd(K2);
+	const __m256d v_K4 = _mm256_set1_pd(K4);
+	const __m256d v_scale = _mm256_set1_pd(scale);
+	const __m256d v_sign = _mm256_set1_pd(-0.0);
+	const __m256d v_zero = _mm256_setzero_pd();
+	const __m256d v_one = _mm256_set1_pd(1.0);
+	const __m256d v_neg_one = _mm256_set1_pd(-1.0);
+	const __m256d v_half_pi = _mm256_set1_pd(M_PI / 2.0);
+	const __m256d v_1e8 = _mm256_set1_pd(1e-8);
+	const __m256d v_neg_1e8 = _mm256_set1_pd(-1e-8);
+	const __m256d v_step = _mm256_set1_pd(4.0);
+	__m256d vj = _mm256_setr_pd(0.0, 1.0, 2.0, 3.0);
+	int j = 0;
+	for (; j + 4 <= xdim; j += 4)
+	{
+		const __m256d vX = _mm256_mul_pd(vj, v_inv_xs);
+		const __m256d vX2 = _mm256_mul_pd(vX, vX);
+		const __m256d vu2 = _mm256_add_pd(vX2, v_Y2);
+		const __m256d vphase = _mm256_add_pd(
+			_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(v_c1_ax, vX2), _mm256_mul_pd(v_c1_2axy, vX)), v_c1_ay),
+			_mm256_mul_pd(v_K2, _mm256_mul_pd(vu2, vu2)));
+		__m256d vv = _mm256_xor_pd(_ZGVdN4v_sin(vphase), v_sign);
+		if (intact_first_peak)
+		{
+			const __m256d m_peak = _mm256_cmp_pd(_mm256_andnot_pd(v_sign, vphase), v_half_pi, _CMP_LT_OQ);
+			vv = _mm256_blendv_pd(vv, v_one, m_peak);
+		}
+		if (decay)
+			vv = _mm256_mul_pd(vv, _ZGVdN4v_exp(_mm256_mul_pd(v_K4, vu2)));
+		if (do_abs)
+			vv = _mm256_andnot_pd(v_sign, vv);
+		else if (only_flip_phases)
+		{
+			const __m256d m_neg = _mm256_cmp_pd(vv, v_zero, _CMP_LT_OQ);
+			vv = _mm256_blendv_pd(v_one, v_neg_one, m_neg);
+		}
+		vv = _mm256_mul_pd(vv, v_scale);
+		const __m256d m_small = _mm256_cmp_pd(_mm256_andnot_pd(v_sign, vv), v_1e8, _CMP_LT_OQ);
+		if (_mm256_movemask_pd(m_small))
+		{
+			const __m256d m_neg = _mm256_cmp_pd(vv, v_zero, _CMP_LT_OQ);
+			vv = _mm256_blendv_pd(vv, _mm256_blendv_pd(v_1e8, v_neg_1e8, m_neg), m_small);
+		}
+		_mm256_storeu_pd(o + j, vv);
+		vj = _mm256_add_pd(vj, v_step);
+	}
+	for (; j < xdim; j++)
+	{
+		const double X = (double)j * inv_xs;
+		const double X2 = X * X;
+		const double u2 = X2 + Y2;
+		const double phase = c1_ax * X2 + c1_2axy * X + c1_ay + K2 * (u2 * u2);
+		double v = (intact_first_peak && fabs(phase) < M_PI / 2.) ? 1. : -sin(phase);
+		if (decay) v *= exp(K4 * u2);
+		if (do_abs) v = fabs(v);
+		else if (only_flip_phases) v = (v < 0.) ? -1. : 1.;
+		v *= scale;
+		if (fabs(v) < 1e-8) v = (v >= 0 ? 1 : -1) * 1e-8;
+		o[j] = v;
+	}
 }
 
 void ctf(const Ctf &c, double xs, double ys, bool do_abs, bool only_flip_phases, bool intact_first_peak,
          bool damping, int ydim, int xdim, double *out)
 {
-	static const bool avx512 = __builtin_cpu_supports("avx512f");
+	static const bool avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq");
 	static const bool avx2 = __builtin_cpu_supports("avx2");
-	static thread_local std::vector<double> buf;
-	const int m = (xdim + 7) & ~7;
-	buf.assign((size_t)4 * m, 0.);
-	double *phase = buf.data(), *arg = phase + m, *s = arg + m, *e = s + m;
 	const bool decay = damping && c.K4 != 0.;   // exp(K4 * u2) is exactly 1 when K4 is 0
 	const double inv_xs = 1.0 / xs;
 	const double c1_ax = c.K1 * c.Axx;
@@ -558,36 +680,29 @@ void ctf(const Ctf &c, double xs, double ys, bool do_abs, bool only_flip_phases,
 		const double Y2 = Y * Y;
 		const double c1_2axy = c1_2axy_base * Y;
 		const double c1_ay = c1_ay_base * Y2 + c_off;
-		#pragma omp simd
-		for (int j = 0; j < xdim; j++)
-		{
-			const double X = (double)j * inv_xs;
-			const double X2 = X * X;
-			const double u2 = X2 + Y2;
-			phase[j] = c1_ax * X2 + c1_2axy * X + c1_ay + c.K2 * (u2 * u2);
-			arg[j] = c.K4 * u2;
-		}
+		double *o = out + (size_t)i * xdim;
 		if (avx512)
-			sin_exp8(phase, arg, m, s, decay ? e : nullptr);
+			ctf_row_avx512(c1_ax, c1_2axy, c1_ay, c.K2, c.K4, inv_xs, Y2, c.scale,
+			               do_abs, only_flip_phases, intact_first_peak, decay, xdim, o);
 		else if (avx2)
-			sin_exp4(phase, arg, m, s, decay ? e : nullptr);
+			ctf_row_avx2(c1_ax, c1_2axy, c1_ay, c.K2, c.K4, inv_xs, Y2, c.scale,
+			             do_abs, only_flip_phases, intact_first_peak, decay, xdim, o);
 		else
+		{
 			for (int j = 0; j < xdim; j++)
 			{
-				s[j] = sin(phase[j]);
-				if (decay) e[j] = exp(arg[j]);
+				const double X = (double)j * inv_xs;
+				const double X2 = X * X;
+				const double u2 = X2 + Y2;
+				const double phase = c1_ax * X2 + c1_2axy * X + c1_ay + c.K2 * (u2 * u2);
+				double v = (intact_first_peak && fabs(phase) < M_PI / 2.) ? 1. : -sin(phase);
+				if (decay) v *= exp(c.K4 * u2);
+				if (do_abs) v = fabs(v);
+				else if (only_flip_phases) v = (v < 0.) ? -1. : 1.;
+				v *= c.scale;
+				if (fabs(v) < 1e-8) v = (v >= 0 ? 1 : -1) * 1e-8;
+				o[j] = v;
 			}
-		// the rest of CTF::getCTF
-		double *o = out + (size_t)i * xdim;
-		for (int j = 0; j < xdim; j++)
-		{
-			double v = (intact_first_peak && fabs(phase[j]) < M_PI / 2.) ? 1. : -s[j];
-			if (decay) v *= e[j];
-			if (do_abs) v = fabs(v);
-			else if (only_flip_phases) v = (v < 0.) ? -1. : 1.;
-			v *= c.scale;
-			if (fabs(v) < 1e-8) v = (v >= 0 ? 1 : -1) * 1e-8;
-			o[j] = v;
 		}
 	}
 }
