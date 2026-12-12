@@ -390,6 +390,68 @@ namespace
 	}
 	PyMethodDef kick_def = {"_bridge_kick", (PyCFunction)kick, METH_NOARGS, "a chip was given back"};
 
+	// The candidate form's answer, K rows ascending over the batch's (particle, translation) rows: each particle's
+	// samples as RELION's keys (orientation * translation_num + translation), sorted, into its idx/val.
+	void giveCands(const std::vector<Item*> &b, long n, const int32_t *row, const int32_t *ori, const float *dl,
+	               const double *best, long K)
+	{
+		long k = 0, r0 = 0;
+		struct Cand { unsigned long key; float val; };
+		std::vector<Cand> s, tmp;
+		uint32_t hist[256];
+		for (long i = 0; i < n; i++)
+		{
+			Item &it = *b[i];
+			const long r1 = r0 + it.tn;
+			const long k0 = k;
+			while (k < K && row[k] < r1) k++;
+			const long cnt = k - k0;
+			const long r0_cur = r0;
+			r0 = r1;
+			it.best = best[i];
+			it.ok = true;
+			if (cnt > it.cap || !std::isfinite(it.best))
+				continue;               // n stays -1: RELION runs the dense pass for this particle
+			if (cnt == 0) { it.n = 0; continue; }
+			s.resize((size_t)cnt);
+			const unsigned long utnum = (unsigned long)it.tnum;
+			unsigned long max_key = 0;
+			for (long j = 0; j < cnt; j++)
+			{
+				const long p = k0 + j;
+				const unsigned long key = (unsigned long)ori[p] * utnum + (unsigned long)(row[p] - r0_cur);
+				if (key > max_key) max_key = key;
+				s[(size_t)j] = {key, dl[p]};
+			}
+			const Cand *res_ptr = s.data();
+			if (cnt <= 64)
+			{
+				std::stable_sort(s.begin(), s.end(), [](const Cand &x, const Cand &y) { return x.key < y.key; });
+			}
+			else
+			{
+				tmp.resize((size_t)cnt);
+				Cand *src = s.data(), *dst = tmp.data();
+				for (unsigned shift = 0; shift < 64 && (max_key >> shift) != 0; shift += 8)
+				{
+					std::memset(hist, 0, sizeof(hist));
+					for (long j = 0; j < cnt; j++) hist[(src[j].key >> shift) & 0xFFu]++;
+					uint32_t sum = 0;
+					for (int bkt = 0; bkt < 256; bkt++) { uint32_t c = hist[bkt]; hist[bkt] = sum; sum += c; }
+					for (long j = 0; j < cnt; j++)
+					{
+						uint32_t pos = hist[(src[j].key >> shift) & 0xFFu]++;
+						dst[pos] = src[j];
+					}
+					std::swap(src, dst);
+				}
+				res_ptr = src;
+			}
+			for (long j = 0; j < cnt; j++) { it.idx[j] = res_ptr[j].key; it.val[j] = res_ptr[j].val; }
+			it.n = cnt;
+		}
+	}
+
 	// One particle's answer from its float32 [tn, on] block.
 	bool giveDense(Item &it, const Py_buffer &b)
 	{
@@ -663,64 +725,8 @@ namespace
 			    && o.len == r.len && d.len == r.len && be.len == n * 8)
 			{
 				Py_BEGIN_ALLOW_THREADS
-				const int32_t *row = (const int32_t*)r.buf, *ori = (const int32_t*)o.buf;
-				const float *dl = (const float*)d.buf;
-				const long K = (long)(r.len / 4);
-				long k = 0, r0 = 0;
-				struct Cand { unsigned long key; float val; };
-				std::vector<Cand> s, tmp;
-				uint32_t hist[256];
-				for (long i = 0; i < n; i++)
-				{
-					Item &it = *b[i];
-					const long r1 = r0 + it.tn;
-					const long k0 = k;
-					while (k < K && row[k] < r1) k++;
-					const long cnt = k - k0;
-					const long r0_cur = r0;
-					r0 = r1;
-					it.best = ((const double*)be.buf)[i];
-					it.ok = true;
-					if (cnt > it.cap || !std::isfinite(it.best))
-						continue;               // n stays -1: RELION runs the dense pass for this particle
-					if (cnt == 0) { it.n = 0; continue; }
-					s.resize((size_t)cnt);
-					const unsigned long utnum = (unsigned long)it.tnum;
-					unsigned long max_key = 0;
-					for (long j = 0; j < cnt; j++)
-					{
-						const long p = k0 + j;
-						const unsigned long key = (unsigned long)ori[p] * utnum + (unsigned long)(row[p] - r0_cur);
-						if (key > max_key) max_key = key;
-						s[(size_t)j] = {key, dl[p]};
-					}
-					const Cand *res_ptr = s.data();
-					if (cnt <= 64)
-					{
-						std::stable_sort(s.begin(), s.end(), [](const Cand &x, const Cand &y) { return x.key < y.key; });
-					}
-					else
-					{
-						tmp.resize((size_t)cnt);
-						Cand *src = s.data(), *dst = tmp.data();
-						for (unsigned shift = 0; shift < 64 && (max_key >> shift) != 0; shift += 8)
-						{
-							std::memset(hist, 0, sizeof(hist));
-							for (long j = 0; j < cnt; j++) hist[(src[j].key >> shift) & 0xFFu]++;
-							uint32_t sum = 0;
-							for (int bkt = 0; bkt < 256; bkt++) { uint32_t c = hist[bkt]; hist[bkt] = sum; sum += c; }
-							for (long j = 0; j < cnt; j++)
-							{
-								uint32_t pos = hist[(src[j].key >> shift) & 0xFFu]++;
-								dst[pos] = src[j];
-							}
-							std::swap(src, dst);
-						}
-						res_ptr = src;
-					}
-					for (long j = 0; j < cnt; j++) { it.idx[j] = res_ptr[j].key; it.val[j] = res_ptr[j].val; }
-					it.n = cnt;
-				}
+				giveCands(b, n, (const int32_t*)r.buf, (const int32_t*)o.buf, (const float*)d.buf,
+				          (const double*)be.buf, (long)(r.len / 4));
 				Py_END_ALLOW_THREADS
 			}
 			else
