@@ -782,13 +782,19 @@ class _Server:
             return
         r, pf = rp
         use_f32 = (out.dtype == np.float32)
-        elem_bytes = 4 if use_f32 else 8
+        use_bf16 = use_f32 and os.environ.get("TT_RELION_SPLAT_READ_BF16", "0") not in ("", "0")
+        elem_bytes = 2 if use_bf16 else (4 if use_f32 else 8)
         org_def = splat.cubes(r, pf, splat.CUBE)
-        need = 16 + elem_bytes * len(org_def) * ((splat.CUBE + 1)**3) * 3
+        def _cube_stride(c_val):
+            n_el = ((c_val + 1) ** 3) * 3
+            return (n_el + 1) & ~1 if use_bf16 else n_el
+        need = 16 + elem_bytes * len(org_def) * _cube_stride(splat.CUBE)
         if r <= 32:
-            need = max(need, 16 + elem_bytes * len(splat.cubes(r, pf, 8)) * (9**3) * 3)
+            need = max(need, 16 + elem_bytes * len(splat.cubes(r, pf, 8)) * _cube_stride(8))
         req = {"op": "splat_read", "dims": [*shape, *init], "compact": 1}
-        if use_f32:
+        if use_bf16:
+            req["bf16_read"] = 1
+        elif use_f32:
             req["f32"] = 1
         with self.lock:
             mem = self._alone(req, need, lambda mem: None)
@@ -797,7 +803,10 @@ class _Server:
                 return
             S = C + 1
             org = org_def if C == splat.CUBE else splat.cubes(r, pf, C)
-            sums = np.ndarray((n_cubes, S**3 * 3), np.float32 if use_f32 else np.float64, mem, 16)
+            if use_bf16:
+                sums = np.ndarray((n_cubes, (S**3 * 3 + 1) & ~1), np.uint16, mem, 16)
+            else:
+                sums = np.ndarray((n_cubes, S**3 * 3), np.float32 if use_f32 else np.float64, mem, 16)
             with out_lock:
                 fast_ops.splat_add_cubes_fast(out, sums, org, shape, init, S)
 

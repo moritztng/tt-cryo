@@ -2817,6 +2817,92 @@ void splat_add_cubes_f32_f32_c(float *out, const float *sums, const int32_t *org
     }
 }
 
+static inline void _splat_add_one_f32_bf16(float * __restrict__ out, const uint16_t * __restrict__ sums,
+                                           const int32_t * __restrict__ org, int i,
+                                           int Z, int Y, int X, int init_z, int init_y, int S,
+                                           size_t stride_y, size_t stride_z,
+                                           size_t cube_stride, size_t plane_elems, size_t row_elems) {
+    const int ox = org[3 * i + 0];
+    const int oy = org[3 * i + 1];
+    const int oz = org[3 * i + 2];
+    const int z0 = oz - init_z;
+    const int y0 = oy - init_y;
+    const int az = z0 < 0 ? -z0 : 0;
+    const int ay = y0 < 0 ? -y0 : 0;
+    const int bz = S < (Z - z0) ? S : (Z - z0);
+    const int by = S < (Y - y0) ? S : (Y - y0);
+    const int bx = S < (X - ox) ? S : (X - ox);
+    if (az >= bz || ay >= by || bx <= 0) return;
+    const uint16_t *c = sums + (size_t)i * cube_stride;
+    const int n = bx * 3;
+    for (int dz = az; dz < bz; dz++) {
+        float *oz_ptr = out + (size_t)(z0 + dz) * stride_z;
+        const uint16_t *cz_ptr = c + (size_t)dz * plane_elems;
+        for (int dy = ay; dy < by; dy++) {
+            float * __restrict__ oy_ptr = oz_ptr + (size_t)(y0 + dy) * stride_y + (size_t)ox * 3;
+            const uint16_t * __restrict__ cy_ptr = cz_ptr + (size_t)dy * row_elems;
+            int k = 0;
+#if defined(__AVX512F__)
+            for (; k + 16 <= n; k += 16) {
+                __m256i h16 = _mm256_loadu_si256((const __m256i *)(cy_ptr + k));
+                __m512i u32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(h16), 16);
+                _mm512_storeu_ps(oy_ptr + k, _mm512_add_ps(_mm512_loadu_ps(oy_ptr + k), _mm512_castsi512_ps(u32)));
+            }
+#endif
+#if defined(__AVX2__)
+            for (; k + 8 <= n; k += 8) {
+                __m128i h8 = _mm_loadu_si128((const __m128i *)(cy_ptr + k));
+                __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h8), 16);
+                _mm256_storeu_ps(oy_ptr + k, _mm256_add_ps(_mm256_loadu_ps(oy_ptr + k), _mm256_castsi256_ps(u32)));
+            }
+#endif
+            for (; k < n; k++) {
+                uint32_t u = (uint32_t)cy_ptr[k] << 16;
+                float fv;
+                memcpy(&fv, &u, sizeof(fv));
+                oy_ptr[k] += fv;
+            }
+        }
+    }
+}
+
+void splat_add_cubes_f32_bf16_c(float *out, const uint16_t *sums, const int32_t *org,
+                                int n_cubes, int Z, int Y, int X,
+                                int init_z, int init_y, int S) {
+    const size_t stride_y = (size_t)X * 3;
+    const size_t stride_z = (size_t)Y * stride_y;
+    const size_t cube_elems = (size_t)S * (size_t)S * (size_t)S * 3;
+    const size_t cube_stride = (cube_elems + 1u) & ~(size_t)1u;
+    const size_t plane_elems = (size_t)S * (size_t)S * 3;
+    const size_t row_elems = (size_t)S * 3;
+    const int n_thr = _splat_add_threads(n_cubes);
+    int *band_off = NULL, *band_idx = NULL;
+    const int n_bands = (n_thr > 1) ? _splat_build_zbands(org, n_cubes, S, &band_off, &band_idx) : 0;
+    if (n_bands >= 2) {
+        for (int parity = 0; parity < 2; parity++) {
+            const int n_p = (n_bands - parity + 1) / 2;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(n_thr)
+#endif
+            for (int bi = 0; bi < n_p; bi++) {
+                const int b = parity + 2 * bi;
+                const int a = band_off[b], e = band_off[b + 1];
+                for (int p = a; p < e; p++) {
+                    _splat_add_one_f32_bf16(out, sums, org, band_idx[p], Z, Y, X, init_z, init_y, S,
+                                            stride_y, stride_z, cube_stride, plane_elems, row_elems);
+                }
+            }
+        }
+        free(band_off);
+        free(band_idx);
+        return;
+    }
+    for (int i = 0; i < n_cubes; i++) {
+        _splat_add_one_f32_bf16(out, sums, org, i, Z, Y, X, init_z, init_y, S,
+                                stride_y, stride_z, cube_stride, plane_elems, row_elems);
+    }
+}
+
 int unpack_shells_f32_f32_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *ni,
                             const int64_t *nt, int n_img, int sp, int S, int s0,
                             double *v_out, float *d2_out, const int64_t *d2_off,
@@ -3574,6 +3660,8 @@ def _load_lib():
         lib.splat_add_cubes_f32_c.restype = None
         lib.splat_add_cubes_f32_f32_c.argtypes = _splat_add_args
         lib.splat_add_cubes_f32_f32_c.restype = None
+        lib.splat_add_cubes_f32_bf16_c.argtypes = _splat_add_args
+        lib.splat_add_cubes_f32_bf16_c.restype = None
         lib.splat_planes_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_double,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
@@ -4181,14 +4269,20 @@ def unpack_fused_d2_fast(arr, on_sel, nt_sel, d2_off_sel, s0: int, max_k: int, o
 
 
 def splat_add_cubes_fast(out, sums, org, shape, init, S: int):
-    """Accumulate compact splat cubes (float32 or float64) [n_cubes, S^3*3] into out [Z, Y, X, 3]."""
+    """Accumulate compact splat cubes (uint16 bf16, float32, or float64) [n_cubes, ...] into out [Z, Y, X, 3]."""
     Z, Y, X = int(shape[0]), int(shape[1]), int(shape[2])
     iz, iy = int(init[0]), int(init[1])
     org_c = np.ascontiguousarray(org, dtype=np.int32)
-    sums_dt = np.float32 if sums.dtype == np.float32 else np.float64
+    sums_dt = np.uint16 if sums.dtype == np.uint16 else (np.float32 if sums.dtype == np.float32 else np.float64)
     sums_c = sums if (sums.dtype == sums_dt and sums.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(sums, dtype=sums_dt)
     lib = _load_lib()
     if lib is not None and out.flags["C_CONTIGUOUS"]:
+        if out.dtype == np.float32 and sums_c.dtype == np.uint16:
+            lib.splat_add_cubes_f32_bf16_c(
+                out.ctypes.data, sums_c.ctypes.data, org_c.ctypes.data,
+                int(org_c.shape[0]), Z, Y, X, iz, iy, int(S),
+            )
+            return out
         if out.dtype == np.float64 and sums_c.dtype == np.float64:
             lib.splat_add_cubes_c(
                 out.ctypes.data, sums_c.ctypes.data, org_c.ctypes.data,

@@ -805,7 +805,9 @@ void kernel_main() {
     constexpr uint32_t ACC64 = get_compile_time_arg_val(base + 7);
     constexpr uint32_t BF16 = get_compile_time_arg_val(base + 8);
     constexpr uint32_t PBYTES = BF16 ? 4u : 8u;
-    constexpr uint32_t CB = ACC64 ? (S * S * S * 24) : (S * S * S * 36), FB = MODE == 4 ? S * S * S * 12 : S * S * S * 24, PB = (MODE == 3 || MODE == 4) ? FB : MODE == 2 ? (R + 1) * PBYTES : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
+    constexpr uint32_t N_OUT = S * S * S * 3;
+    constexpr uint32_t N_BF16_EVEN = (N_OUT + 1u) & ~1u;
+    constexpr uint32_t CB = ACC64 ? (S * S * S * 24) : (S * S * S * 36), FB = MODE == 5 ? N_BF16_EVEN * 2 : MODE == 4 ? N_OUT * 4 : N_OUT * 8, PB = (MODE == 3 || MODE == 4 || MODE == 5) ? FB : MODE == 2 ? (R + 1) * PBYTES : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
     cb_reserve_back(cb_c, 1); cb_reserve_back(cb_p, 1);
@@ -821,10 +823,10 @@ void kernel_main() {
         for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_write(lc + o, sc.get_noc_addr(c, o), CB - o < CHUNK ? CB - o : CHUNK);
         noc_async_write_barrier();
     };
-    if (MODE == 3 || MODE == 4) {
-        // The volume back to the host: this core's cubes of the deal, every sum as float64 bits (MODE 3) or
-        // float32 bits (MODE 4), cube page c of the second tensor. Halo voxels go as they are; the host adds
-        // them to their neighbours. The cube is left zero: the next iteration starts from an empty volume.
+    if (MODE == 3 || MODE == 4 || MODE == 5) {
+        // The volume back to the host: this core's cubes of the deal, every sum as float64 bits (MODE 3),
+        // float32 bits (MODE 4), or bfloat16 bits (MODE 5), cube page c of the second tensor. Halo voxels go
+        // as they are; the host adds them to their neighbours. The cube is left zero afterwards.
         const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(4), OB);
         const uint32_t first = get_arg_val<uint32_t>(0), n = get_arg_val<uint32_t>(1);
         cb_reserve_back(cb_o, 1);
@@ -837,23 +839,37 @@ void kernel_main() {
             load(c);
             if constexpr (ACC64) {
                 int64_t* v64 = reinterpret_cast<int64_t*>(lc);
-                if constexpr (MODE == 4) {
-                    for (uint32_t j = 0; j < S * S * S * 3; ++j) {
+                if constexpr (MODE == 5) {
+                    uint16_t* v16 = reinterpret_cast<uint16_t*>(lc);
+                    for (uint32_t j = 0; j < N_OUT; ++j) {
+                        const uint32_t f = splat_cube::flt64_f32(v64[j]);
+                        v16[j] = (uint16_t)((f + 0x7fffu + ((f >> 16) & 1u)) >> 16);
+                    }
+                    if constexpr (N_BF16_EVEN > N_OUT) v16[N_OUT] = 0;
+                } else if constexpr (MODE == 4) {
+                    for (uint32_t j = 0; j < N_OUT; ++j) {
                         v[j] = splat_cube::flt64_f32(v64[j]);
                     }
                 } else {
-                    for (uint32_t j = 0; j < S * S * S * 3; ++j) {
+                    for (uint32_t j = 0; j < N_OUT; ++j) {
                         const uint64_t f = splat_cube::flt64_f64(v64[j]);
                         v[2 * j] = (uint32_t)f; v[2 * j + 1] = (uint32_t)(f >> 32);
                     }
                 }
             } else {
-                if constexpr (MODE == 4) {
-                    for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to j
+                if constexpr (MODE == 5) {
+                    uint16_t* v16 = reinterpret_cast<uint16_t*>(lc);
+                    for (uint32_t j = 0; j < N_OUT; ++j) {
+                        const uint32_t f = splat_cube::flt32(v + 3 * j);
+                        v16[j] = (uint16_t)((f + 0x7fffu + ((f >> 16) & 1u)) >> 16);
+                    }
+                    if constexpr (N_BF16_EVEN > N_OUT) v16[N_OUT] = 0;
+                } else if constexpr (MODE == 4) {
+                    for (uint32_t j = 0; j < N_OUT; ++j) {   // in place: sum j shrinks from words 3 j.. to j
                         v[j] = splat_cube::flt32(v + 3 * j);
                     }
                 } else {
-                    for (uint32_t j = 0; j < S * S * S * 3; ++j) {   // in place: sum j shrinks from words 3 j.. to 2 j..
+                    for (uint32_t j = 0; j < N_OUT; ++j) {   // in place: sum j shrinks from words 3 j.. to 2 j..
                         const uint64_t f = splat_cube::flt(v + 3 * j);
                         v[2 * j] = (uint32_t)f; v[2 * j + 1] = (uint32_t)(f >> 32);
                     }
