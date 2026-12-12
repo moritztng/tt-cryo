@@ -1073,8 +1073,7 @@ def splat_volume(out_mv, Z, Y, X, init_z, init_y):
     if env_w and int(env_w) > 0:
         n_workers = min(len(active), int(env_w))
     elif use_compact:
-        vol_bytes = Z * Y * X * (12 if dt == np.float32 else 24)
-        n_workers = min(len(active), 2) if vol_bytes > (1 << 30) else len(active)
+        n_workers = len(active)
     else:
         n_workers = 1 if (Z * Y * X * 24 > (1 << 30)) else len(active)
     with ThreadPoolExecutor(max_workers=n_workers) as pool:

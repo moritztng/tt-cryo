@@ -427,7 +427,75 @@ namespace
 	}
 
 	// Hands a cut batch to Python and its answers to the callers. Sets ok on the items it served.
-	void runBatch(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2])
+	void packBatch(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2],
+	               bool &same_out, long &fine_out)
+	{
+		const long n = (long)b.size(), S = g.image_size;
+		bool same = true;
+		for (long i = 1; i < n && same; i++)
+			same = b[i]->on == b[0]->on && b[i]->eh == b[0]->eh
+			       && (b[i]->eul == b[0]->eul || std::memcmp(b[i]->eul, b[0]->eul, (size_t)b[0]->on * 9 * 4) == 0)
+			       && (!g.cand || b[i]->lo == b[0]->lo || std::memcmp(b[i]->lo, b[0]->lo, (size_t)b[0]->on * 4) == 0);
+		std::vector<float> &eul = buf[0], &lo = buf[1], &tx = buf[2], &ty = buf[3], &lt = buf[4], &ir = buf[5], &ii = buf[6], &w = buf[7];
+		std::vector<long> &on = cnt[0], &tn = cnt[1];
+		on.resize((size_t)n);
+		tn.resize((size_t)n);
+		long fine = 0;
+		size_t tot_on = 0, tot_tn = 0;
+		for (long i = 0; i < n; i++)
+		{
+			const Item &it = *b[i];
+			on[(size_t)i] = it.on;
+			tn[(size_t)i] = it.tn;
+			fine += it.kind == 2;
+			if (i == 0 || !same) tot_on += (size_t)it.on;
+			tot_tn += (size_t)it.tn;
+		}
+		eul.resize(tot_on * 9);
+		lo.resize(g.cand ? tot_on : 0);
+		tx.resize(tot_tn);
+		ty.resize(tot_tn);
+		lt.resize(g.cand ? tot_tn : 0);
+		ir.resize((size_t)n * (size_t)S);
+		ii.resize((size_t)n * (size_t)S);
+		w.resize((size_t)n * (size_t)S);
+		size_t o_off = 0, t_off = 0;
+		const size_t s_bytes = (size_t)S * sizeof(float);
+		for (long i = 0; i < n; i++)
+		{
+			const Item &it = *b[i];
+			if (i == 0 || !same)
+			{
+				const size_t oi = (size_t)it.on;
+				if (oi > 0)
+				{
+					std::memcpy(eul.data() + o_off * 9, it.eul, oi * 9 * sizeof(float));
+					if (g.cand) std::memcpy(lo.data() + o_off, it.lo, oi * sizeof(float));
+					o_off += oi;
+				}
+			}
+			const size_t ti = (size_t)it.tn;
+			if (ti > 0)
+			{
+				std::memcpy(tx.data() + t_off, it.tx, ti * sizeof(float));
+				std::memcpy(ty.data() + t_off, it.ty, ti * sizeof(float));
+				if (g.cand) std::memcpy(lt.data() + t_off, it.lt, ti * sizeof(float));
+				t_off += ti;
+			}
+			if (S > 0)
+			{
+				const size_t s_off = (size_t)i * (size_t)S;
+				std::memcpy(ir.data() + s_off, it.re, s_bytes);
+				std::memcpy(ii.data() + s_off, it.im, s_bytes);
+				std::memcpy(w.data() + s_off, it.corr, s_bytes);
+			}
+		}
+		same_out = same;
+		fine_out = fine;
+	}
+
+	void runBatch(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2],
+	              bool prepacked = false, bool pre_same = false, long pre_fine = 0)
 	{
 		const long n = (long)b.size(), S = g.image_size;
 		if (g.multi2d)
@@ -506,65 +574,12 @@ namespace
 			PyGILState_Release(gil);
 			return;
 		}
-		bool same = true;
-		for (long i = 1; i < n && same; i++)
-			same = b[i]->on == b[0]->on && b[i]->eh == b[0]->eh
-			       && (b[i]->eul == b[0]->eul || std::memcmp(b[i]->eul, b[0]->eul, (size_t)b[0]->on * 9 * 4) == 0)
-			       && (!g.cand || b[i]->lo == b[0]->lo || std::memcmp(b[i]->lo, b[0]->lo, (size_t)b[0]->on * 4) == 0);
+		bool same = pre_same;
+		long fine = pre_fine;
+		if (!prepacked)
+			packBatch(g, b, buf, cnt, same, fine);
 		std::vector<float> &eul = buf[0], &lo = buf[1], &tx = buf[2], &ty = buf[3], &lt = buf[4], &ir = buf[5], &ii = buf[6], &w = buf[7];
 		std::vector<long> &on = cnt[0], &tn = cnt[1];
-		on.resize((size_t)n);
-		tn.resize((size_t)n);
-		long fine = 0;
-		size_t tot_on = 0, tot_tn = 0;
-		for (long i = 0; i < n; i++)
-		{
-			const Item &it = *b[i];
-			on[(size_t)i] = it.on;
-			tn[(size_t)i] = it.tn;
-			fine += it.kind == 2;
-			if (i == 0 || !same) tot_on += (size_t)it.on;
-			tot_tn += (size_t)it.tn;
-		}
-		eul.resize(tot_on * 9);
-		lo.resize(g.cand ? tot_on : 0);
-		tx.resize(tot_tn);
-		ty.resize(tot_tn);
-		lt.resize(g.cand ? tot_tn : 0);
-		ir.resize((size_t)n * (size_t)S);
-		ii.resize((size_t)n * (size_t)S);
-		w.resize((size_t)n * (size_t)S);
-		size_t o_off = 0, t_off = 0;
-		const size_t s_bytes = (size_t)S * sizeof(float);
-		for (long i = 0; i < n; i++)
-		{
-			const Item &it = *b[i];
-			if (i == 0 || !same)
-			{
-				const size_t oi = (size_t)it.on;
-				if (oi > 0)
-				{
-					std::memcpy(eul.data() + o_off * 9, it.eul, oi * 9 * sizeof(float));
-					if (g.cand) std::memcpy(lo.data() + o_off, it.lo, oi * sizeof(float));
-					o_off += oi;
-				}
-			}
-			const size_t ti = (size_t)it.tn;
-			if (ti > 0)
-			{
-				std::memcpy(tx.data() + t_off, it.tx, ti * sizeof(float));
-				std::memcpy(ty.data() + t_off, it.ty, ti * sizeof(float));
-				if (g.cand) std::memcpy(lt.data() + t_off, it.lt, ti * sizeof(float));
-				t_off += ti;
-			}
-			if (S > 0)
-			{
-				const size_t s_off = (size_t)i * (size_t)S;
-				std::memcpy(ir.data() + s_off, it.re, s_bytes);
-				std::memcpy(ii.data() + s_off, it.im, s_bytes);
-				std::memcpy(w.data() + s_off, it.corr, s_bytes);
-			}
-		}
 
 		PyGILState_STATE gil = PyGILState_Ensure();
 		const Py_ssize_t f = 4, l = (Py_ssize_t)sizeof(long);
@@ -587,6 +602,13 @@ namespace
 					Q.w_queue, Q.w_chip, Q.w_wake);
 		for (int k = 0; k < 11; k++) Py_XDECREF(a[k]);
 		Py_XDECREF(window);
+		// Wake waiting leaders as soon as native_batch has released its chip, before unpacking results.
+		Py_BEGIN_ALLOW_THREADS
+		{
+			std::lock_guard<std::mutex> nlk(Q.mu);
+			Q.cv.notify_all();
+		}
+		Py_END_ALLOW_THREADS
 		if (res == nullptr)
 		{
 			PyErr_Print();
@@ -773,45 +795,85 @@ namespace
 			}
 			g->led = true;
 			const double t_col = now();
-			if (Q.chips)                        // until a chip is idle, or the batch is full and a chip can queue it
+			const auto tk0 = take(*g);
+			if (!g->multi2d && tk0.second)
 			{
-				bool waited = false;
-				int graces = 0;
-				for (;;)
+				// Batch is already full: pop it, release the group for the next leader, pack buf[0..7]
+				// BEFORE claiming a chip so no chip sits idle during the ~40-50 MB host copy.
+				const long n = tk0.first;
+				b.assign(g->q.begin(), g->q.begin() + n);
+				g->q.erase(g->q.begin(), g->q.begin() + n);
+				const double t_cut = now();
+				for (Item *it : b) Q.w_queue += t_cut - it->t_in;
+				g->led = false;
+				g->running++;
+				g->t_open = t_cut;
+				if (!g->q.empty()) Q.cv.notify_all();
+				lk.unlock();
+				bool pre_same = false;
+				long pre_fine = 0;
+				packBatch(*g, b, buf, cnt, pre_same, pre_fine);
+				if (Q.chips)
 				{
-					const bool full = take(*g).second;
-					const bool grace = waited && graces < 3 && !full && (long)g->q.size() < std::max<long>(2, Q.batch / 4);
-					lk.unlock();
-					const bool got = claim(full, grace);
-					lk.lock();
-					if (!got)
+					const double t_cl = now();
+					while (!claim(true, false))
 					{
-						waited = true;
-						Q.cv.wait_for(lk, std::chrono::milliseconds(50));
+						lk.lock();
+						Q.cv.wait_for(lk, std::chrono::milliseconds(2));
+						lk.unlock();
 					}
-					else if (grace)             // a chip came free for a thin batch: a moment for the particles on their way
+					const double w_cl = now() - t_cl;
+					if (w_cl > 0.)
 					{
-						graces++;
-						const double end = now() + std::min(Q.wait, 0.025);
-						while (!take(*g).second && now() < end)
-							Q.cv.wait_for(lk, std::chrono::duration<double>(end - now()));
+						lk.lock();
+						Q.w_chip += w_cl;
+						lk.unlock();
 					}
-					else
-						break;
 				}
+				runBatch(*g, b, buf, cnt, true, pre_same, pre_fine);
 			}
-			const long n = take(*g).first;
-			b.assign(g->q.begin(), g->q.begin() + n);
-			g->q.erase(g->q.begin(), g->q.begin() + n);
-			const double t_cut = now();
-			Q.w_chip += t_cut - t_col;
-			for (Item *it : b) Q.w_queue += t_cut - it->t_in;
-			g->led = false;
-			g->running++;
-			g->t_open = t_cut;
-			if (!g->q.empty()) Q.cv.notify_all();   // the next batch collects while this one runs
-			lk.unlock();
-			runBatch(*g, b, buf, cnt);
+			else
+			{
+				if (Q.chips)                        // until a chip is idle, or the batch is full and a chip can queue it
+				{
+					bool waited = false;
+					int graces = 0;
+					for (;;)
+					{
+						const bool full = take(*g).second;
+						const bool grace = waited && graces < 3 && !full && (long)g->q.size() < std::max<long>(2, Q.batch / 4);
+						lk.unlock();
+						const bool got = claim(full, grace);
+						lk.lock();
+						if (!got)
+						{
+							waited = true;
+							Q.cv.wait_for(lk, std::chrono::milliseconds(2));
+						}
+						else if (grace)             // a chip came free for a thin batch: a moment for the particles on their way
+						{
+							graces++;
+							const double end = now() + std::min(Q.wait, 0.025);
+							while (!take(*g).second && now() < end)
+								Q.cv.wait_for(lk, std::chrono::duration<double>(end - now()));
+						}
+						else
+							break;
+					}
+				}
+				const long n = take(*g).first;
+				b.assign(g->q.begin(), g->q.begin() + n);
+				g->q.erase(g->q.begin(), g->q.begin() + n);
+				const double t_cut = now();
+				Q.w_chip += t_cut - t_col;
+				for (Item *it : b) Q.w_queue += t_cut - it->t_in;
+				g->led = false;
+				g->running++;
+				g->t_open = t_cut;
+				if (!g->q.empty()) Q.cv.notify_all();   // the next batch collects while this one runs
+				lk.unlock();
+				runBatch(*g, b, buf, cnt);
+			}
 			lk.lock();
 			g->running--;
 			const double t_out = now();
