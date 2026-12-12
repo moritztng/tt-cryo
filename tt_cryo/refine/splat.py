@@ -250,6 +250,10 @@ class Chip:
         self._pred = {}                                     # (mode, r, pf) -> recent per-unit durations for SYNC_SLEEP
         self.slept_s = 0.0
         self.sync_spin_s = 0.0
+        self.prep_s = 0.0
+        self.put_s = 0.0
+        self.enq_s = 0.0
+        self.read_s = 0.0
         self._inflight = None
         self._async = os.environ.get("TT_RELION_SPLAT_ASYNC", "1") not in ("", "0")
         pbytes = 4 if self.bf16 else 8
@@ -370,6 +374,7 @@ class Chip:
         ttnn = self.ttnn
         t0 = time.perf_counter()
         self._enqueue(mode, nh, second)
+        self.enq_s += time.perf_counter() - t0
         sync_sleep = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0"))
         pred_key = (mode, self.r, self.pf)
         per = max(int(nh), 1) if mode == 2 else 1
@@ -433,7 +438,10 @@ class Chip:
                 img_u32 = pack_f32_to_bf16_u32(rows).reshape(n * R, W)
         else:
             img_u32 = np.ascontiguousarray(rows, np.float32).reshape(n * R, W * 2).view(np.uint32)
+        t_prep = time.perf_counter()
+        self.prep_s += t_prep - t0
         self.flush()
+        t_put0 = time.perf_counter()
         old_head, old_norm = self.head, self.norm
         self.head, self.norm, img_t = self._put(hdr), self._put(nrm), self._put(img_u32)
         if old_head is not None:
@@ -441,9 +449,11 @@ class Chip:
         if old_norm is not None:
             self.ttnn.deallocate(old_norm)
         t1 = time.perf_counter()
+        self.put_s += t1 - t_put0
         if self._async:
             self._enqueue(2, nh_new, img_t)
             ev = self.ttnn.record_event(self.dev, 0)
+            self.enq_s += time.perf_counter() - t1
             self._inflight = (ev, img_t, t1, nh_new)
         else:
             try:
@@ -481,10 +491,12 @@ class Chip:
             self.ttnn.int32, self.ttnn.ROW_MAJOR_LAYOUT, self.dev, self.ttnn.DRAM_MEMORY_CONFIG,
         )
         try:
+            t_r0 = time.perf_counter()
             self._run(4, 0, out)
             arr = self.ttnn.to_torch(out).numpy()
             if not arr.flags.c_contiguous:
                 arr = np.ascontiguousarray(arr)
+            self.read_s += time.perf_counter() - t_r0
             return arr.view(np.float32).reshape(len(self.org), -1)
         finally:
             self.ttnn.deallocate(out)
