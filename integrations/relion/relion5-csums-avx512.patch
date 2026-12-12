@@ -1,0 +1,168 @@
+diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
+--- a/src/ml_optimiser_mpi.cpp
++++ b/src/ml_optimiser_mpi.cpp
+@@ -37,8 +37,134 @@
+ #ifdef _TT_ENABLED
+ #include "src/acc/tt/tt_bridge.h"
+ #endif
+ #include <stdio.h>
++#include <cstdint>
++#if defined(__x86_64__) && defined(__GNUC__)
++#include <immintrin.h>
++#pragma GCC push_options
++#pragma GCC target("avx512f")
++#pragma GCC optimize("fp-contract=off")
++static inline __m256 tt_csums_hi256_ps(__m512 v)
++{
++	return _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
++}
++static inline void tt_csums_stream512_as_128(double *dst, __m512d v)
++{
++	__m256d lo = _mm512_castpd512_pd256(v);
++	__m256d hi = _mm512_extractf64x4_pd(v, 1);
++	_mm_stream_pd(dst,     _mm256_castpd256_pd128(lo));
++	_mm_stream_pd(dst + 2, _mm256_extractf128_pd(lo, 1));
++	_mm_stream_pd(dst + 4, _mm256_castpd256_pd128(hi));
++	_mm_stream_pd(dst + 6, _mm256_extractf128_pd(hi, 1));
++}
++static void tt_deinterleave_csums_avx512(
++		const float * __restrict__ src,
++		Complex * __restrict__ bd,
++		double * __restrict__ bw,
++		size_t s, int c_thr)
++{
++	const __m512i idx_c0  = _mm512_setr_epi32(0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19, 21, 22);
++	const __m512i idx_c1  = _mm512_setr_epi32(8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 23, 24, 26, 27, 29, 30);
++	const __m512i idx_w01 = _mm512_setr_epi32(2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0);
++	const __m512i idx_w2  = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 19, 22, 25, 28, 31);
++	const bool use_nt = (s >= ((size_t)1 << 20));
++	#pragma omp parallel num_threads(c_thr) if(s >= ((size_t)1 << 20))
++	{
++		const int tid = omp_get_thread_num();
++		const int nt = omp_get_num_threads();
++		size_t n0 = (s * (size_t)tid) / (size_t)nt;
++		size_t n1 = (s * (size_t)(tid + 1)) / (size_t)nt;
++		if (tid > 0) n0 = (n0 + 15) & ~(size_t)15;
++		if (tid + 1 < nt) n1 = (n1 + 15) & ~(size_t)15;
++		if (n0 > s) n0 = s;
++		if (n1 > s) n1 = s;
++
++		size_t n = n0;
++		if (use_nt && n < n1 && (((uintptr_t)(bw + n) & 15) != 0))
++		{
++			const size_t o = n * 3;
++			bd[n].real = (double)src[o];
++			bd[n].imag = (double)src[o + 1];
++			bw[n] = (double)src[o + 2];
++			n++;
++		}
++		double *bd_d = (double *)bd;
++		const bool nt64 = use_nt && (((uintptr_t)(bd + n) & 63) == 0) && (((uintptr_t)(bw + n) & 63) == 0);
++		const bool nt16 = use_nt && (((uintptr_t)(bd + n) & 15) == 0) && (((uintptr_t)(bw + n) & 15) == 0);
++		if (nt64)
++		{
++			for (; n + 16 <= n1; n += 16)
++			{
++				const float *p = src + n * 3;
++				__m512 v0 = _mm512_loadu_ps(p);
++				__m512 v1 = _mm512_loadu_ps(p + 16);
++				__m512 v2 = _mm512_loadu_ps(p + 32);
++				__m512 c0 = _mm512_permutex2var_ps(v0, idx_c0, v1);
++				__m512 c1 = _mm512_permutex2var_ps(v1, idx_c1, v2);
++				__m512 w01 = _mm512_permutex2var_ps(v0, idx_w01, v1);
++				__m512 w = _mm512_permutex2var_ps(w01, idx_w2, v2);
++				_mm512_stream_pd(bd_d + n * 2,      _mm512_cvtps_pd(_mm512_castps512_ps256(c0)));
++				_mm512_stream_pd(bd_d + n * 2 + 8,  _mm512_cvtps_pd(tt_csums_hi256_ps(c0)));
++				_mm512_stream_pd(bd_d + n * 2 + 16, _mm512_cvtps_pd(_mm512_castps512_ps256(c1)));
++				_mm512_stream_pd(bd_d + n * 2 + 24, _mm512_cvtps_pd(tt_csums_hi256_ps(c1)));
++				_mm512_stream_pd(bw + n,            _mm512_cvtps_pd(_mm512_castps512_ps256(w)));
++				_mm512_stream_pd(bw + n + 8,        _mm512_cvtps_pd(tt_csums_hi256_ps(w)));
++			}
++			_mm_sfence();
++		}
++		else if (nt16)
++		{
++			for (; n + 16 <= n1; n += 16)
++			{
++				const float *p = src + n * 3;
++				__m512 v0 = _mm512_loadu_ps(p);
++				__m512 v1 = _mm512_loadu_ps(p + 16);
++				__m512 v2 = _mm512_loadu_ps(p + 32);
++				__m512 c0 = _mm512_permutex2var_ps(v0, idx_c0, v1);
++				__m512 c1 = _mm512_permutex2var_ps(v1, idx_c1, v2);
++				__m512 w01 = _mm512_permutex2var_ps(v0, idx_w01, v1);
++				__m512 w = _mm512_permutex2var_ps(w01, idx_w2, v2);
++				tt_csums_stream512_as_128(bd_d + n * 2,      _mm512_cvtps_pd(_mm512_castps512_ps256(c0)));
++				tt_csums_stream512_as_128(bd_d + n * 2 + 8,  _mm512_cvtps_pd(tt_csums_hi256_ps(c0)));
++				tt_csums_stream512_as_128(bd_d + n * 2 + 16, _mm512_cvtps_pd(_mm512_castps512_ps256(c1)));
++				tt_csums_stream512_as_128(bd_d + n * 2 + 24, _mm512_cvtps_pd(tt_csums_hi256_ps(c1)));
++				tt_csums_stream512_as_128(bw + n,            _mm512_cvtps_pd(_mm512_castps512_ps256(w)));
++				tt_csums_stream512_as_128(bw + n + 8,        _mm512_cvtps_pd(tt_csums_hi256_ps(w)));
++			}
++			_mm_sfence();
++		}
++		else
++		{
++			for (; n + 16 <= n1; n += 16)
++			{
++				const float *p = src + n * 3;
++				__m512 v0 = _mm512_loadu_ps(p);
++				__m512 v1 = _mm512_loadu_ps(p + 16);
++				__m512 v2 = _mm512_loadu_ps(p + 32);
++				__m512 c0 = _mm512_permutex2var_ps(v0, idx_c0, v1);
++				__m512 c1 = _mm512_permutex2var_ps(v1, idx_c1, v2);
++				__m512 w01 = _mm512_permutex2var_ps(v0, idx_w01, v1);
++				__m512 w = _mm512_permutex2var_ps(w01, idx_w2, v2);
++				_mm512_storeu_pd(bd_d + n * 2,      _mm512_cvtps_pd(_mm512_castps512_ps256(c0)));
++				_mm512_storeu_pd(bd_d + n * 2 + 8,  _mm512_cvtps_pd(tt_csums_hi256_ps(c0)));
++				_mm512_storeu_pd(bd_d + n * 2 + 16, _mm512_cvtps_pd(_mm512_castps512_ps256(c1)));
++				_mm512_storeu_pd(bd_d + n * 2 + 24, _mm512_cvtps_pd(tt_csums_hi256_ps(c1)));
++				_mm512_storeu_pd(bw + n,            _mm512_cvtps_pd(_mm512_castps512_ps256(w)));
++				_mm512_storeu_pd(bw + n + 8,        _mm512_cvtps_pd(tt_csums_hi256_ps(w)));
++			}
++		}
++		for (; n < n1; n++)
++		{
++			const size_t o = n * 3;
++			bd[n].real = (double)src[o];
++			bd[n].imag = (double)src[o + 1];
++			bw[n] = (double)src[o + 2];
++		}
++	}
++}
++#pragma GCC pop_options
++#endif
+ #include <stdlib.h>
+ 
+ // relion5-iter-clock: TT_RELION_ITER_CLOCK=1 prints "TTIT <rank> <iteration> <phase> <epoch s>" on stderr when a phase of
+ 
+@@ -2047,13 +2145,23 @@
+ 					if (imags == reals + 1 && weights == reals + 2)
+ 					{
+ 						const XFLOAT * __restrict__ src = reals;
+-						#pragma omp parallel for schedule(static) num_threads(c_thr) if((size_t)(s) >= ((size_t)1 << 20))
+-						for (unsigned long n = 0; n < s; n++)
++#if defined(__x86_64__) && defined(__GNUC__)
++						static const bool has_avx512 = __builtin_cpu_supports("avx512f");
++						if (has_avx512 && sizeof(XFLOAT) == sizeof(float) && sizeof(RFLOAT) == sizeof(double) && sizeof(Complex) == 2 * sizeof(double))
++						{
++							tt_deinterleave_csums_avx512((const float *)src, bd, (double *)bw, (size_t)s, c_thr);
++						}
++						else
++#endif
+ 						{
+-							const size_t o = (size_t)n * 3;
+-							bd[n].real = (RFLOAT) src[o];
+-							bd[n].imag = (RFLOAT) src[o + 1];
+-							bw[n] = (RFLOAT) src[o + 2];
++							#pragma omp parallel for schedule(static) num_threads(c_thr) if((size_t)(s) >= ((size_t)1 << 20))
++							for (unsigned long n = 0; n < s; n++)
++							{
++								const size_t o = (size_t)n * 3;
++								bd[n].real = (RFLOAT) src[o];
++								bd[n].imag = (RFLOAT) src[o + 1];
++								bw[n] = (RFLOAT) src[o + 2];
++							}
+ 						}
+ 					}
+ 					else
