@@ -364,8 +364,23 @@ namespace
 		const Py_ssize_t st = b.strides[0], so = b.strides[1];
 		auto at = [&](long t, long o) { float v; std::memcpy(&v, base + t * st + o * so, 4); return v; };
 		if (it.kind == 2)
-			for (long j = 0; j < it.sig; j++)
-				it.out[j] += at(it.tinv[(size_t)j], (long)it.rot[j]) + it.sum_init;
+		{
+			if (so == 4 && (st & 3) == 0)
+			{
+				const float * __restrict__ src = (const float*)base;
+				const long lds = (long)(st >> 2);
+				const uint32_t * __restrict__ tinv = it.tinv.data();
+				const unsigned long * __restrict__ rot = it.rot;
+				float * __restrict__ out = it.out;
+				const float si = it.sum_init;
+				const long sig = it.sig;
+				for (long j = 0; j < sig; j++)
+					out[j] += src[(long)tinv[j] * lds + (long)rot[j]] + si;
+			}
+			else
+				for (long j = 0; j < it.sig; j++)
+					it.out[j] += at(it.tinv[(size_t)j], (long)it.rot[j]) + it.sum_init;
+		}
 		else if (it.kind == 3 && so == 4 && (st & 3) == 0)
 		{
 			const float *src = (const float*)base;
@@ -563,21 +578,59 @@ namespace
 				const float *dl = (const float*)d.buf;
 				const long K = (long)(r.len / 4);
 				long k = 0, r0 = 0;
-				std::vector<std::pair<unsigned long, float>> s;
+				struct Cand { unsigned long key; float val; };
+				std::vector<Cand> s, tmp;
+				uint32_t hist[256];
 				for (long i = 0; i < n; i++)
 				{
 					Item &it = *b[i];
-					s.clear();
-					for (; k < K && row[k] < r0 + it.tn; k++)
-						s.emplace_back((unsigned long)ori[k] * (unsigned long)it.tnum + (unsigned long)(row[k] - r0), dl[k]);
-					r0 += it.tn;
+					const long r1 = r0 + it.tn;
+					const long k0 = k;
+					while (k < K && row[k] < r1) k++;
+					const long cnt = k - k0;
+					const long r0_cur = r0;
+					r0 = r1;
 					it.best = ((const double*)be.buf)[i];
 					it.ok = true;
-					if ((long)s.size() > it.cap || !std::isfinite(it.best))
+					if (cnt > it.cap || !std::isfinite(it.best))
 						continue;               // n stays -1: RELION runs the dense pass for this particle
-					std::stable_sort(s.begin(), s.end(), [](const std::pair<unsigned long, float> &x, const std::pair<unsigned long, float> &y) { return x.first < y.first; });
-					for (size_t j = 0; j < s.size(); j++) { it.idx[j] = s[j].first; it.val[j] = s[j].second; }
-					it.n = (long)s.size();
+					if (cnt == 0) { it.n = 0; continue; }
+					s.resize((size_t)cnt);
+					const unsigned long utnum = (unsigned long)it.tnum;
+					unsigned long max_key = 0;
+					for (long j = 0; j < cnt; j++)
+					{
+						const long p = k0 + j;
+						const unsigned long key = (unsigned long)ori[p] * utnum + (unsigned long)(row[p] - r0_cur);
+						if (key > max_key) max_key = key;
+						s[(size_t)j] = {key, dl[p]};
+					}
+					const Cand *res_ptr = s.data();
+					if (cnt <= 64)
+					{
+						std::stable_sort(s.begin(), s.end(), [](const Cand &x, const Cand &y) { return x.key < y.key; });
+					}
+					else
+					{
+						tmp.resize((size_t)cnt);
+						Cand *src = s.data(), *dst = tmp.data();
+						for (unsigned shift = 0; shift < 64 && (max_key >> shift) != 0; shift += 8)
+						{
+							std::memset(hist, 0, sizeof(hist));
+							for (long j = 0; j < cnt; j++) hist[(src[j].key >> shift) & 0xFFu]++;
+							uint32_t sum = 0;
+							for (int bkt = 0; bkt < 256; bkt++) { uint32_t c = hist[bkt]; hist[bkt] = sum; sum += c; }
+							for (long j = 0; j < cnt; j++)
+							{
+								uint32_t pos = hist[(src[j].key >> shift) & 0xFFu]++;
+								dst[pos] = src[j];
+							}
+							std::swap(src, dst);
+						}
+						res_ptr = src;
+					}
+					for (long j = 0; j < cnt; j++) { it.idx[j] = res_ptr[j].key; it.val[j] = res_ptr[j].val; }
+					it.n = cnt;
 				}
 				Py_END_ALLOW_THREADS
 			}
@@ -1175,12 +1228,21 @@ bool diff2Fine(
 		it.rot = rot_idx; it.tidx = trans_idx; it.sig = significant_num; it.sum_init = sum_init; it.out = diff2s;
 		// The fine pass asks for the children of the significant coarse samples: a handful of the oversampled
 		// translations. Only those are scored, in ascending order, as in RELION's own kernel.
-		std::vector<long> place((size_t)translation_num, -1);
+		int32_t place_stk[256];
+		std::vector<int32_t> place_vec;
+		int32_t *place = place_stk;
+		if (translation_num > 256)
+		{
+			place_vec.assign((size_t)translation_num, -1);
+			place = place_vec.data();
+		}
+		else
+			std::memset(place_stk, 0xFF, (size_t)translation_num * sizeof(int32_t));
 		for (long j = 0; j < significant_num; j++) place[trans_idx[j]] = 0;
 		for (long t = 0; t < translation_num; t++)
-			if (place[(size_t)t] == 0)
+			if (place[t] == 0)
 			{
-				place[(size_t)t] = (long)it.utx.size();
+				place[t] = (int32_t)it.utx.size();
 				it.utx.push_back(trans_x[t]); it.uty.push_back(trans_y[t]);
 			}
 		it.tinv.resize((size_t)significant_num);
