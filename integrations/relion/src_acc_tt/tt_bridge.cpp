@@ -509,29 +509,61 @@ namespace
 		bool same = true;
 		for (long i = 1; i < n && same; i++)
 			same = b[i]->on == b[0]->on && b[i]->eh == b[0]->eh
-			       && std::memcmp(b[i]->eul, b[0]->eul, (size_t)b[0]->on * 9 * 4) == 0
-			       && (!g.cand || std::memcmp(b[i]->lo, b[0]->lo, (size_t)b[0]->on * 4) == 0);
+			       && (b[i]->eul == b[0]->eul || std::memcmp(b[i]->eul, b[0]->eul, (size_t)b[0]->on * 9 * 4) == 0)
+			       && (!g.cand || b[i]->lo == b[0]->lo || std::memcmp(b[i]->lo, b[0]->lo, (size_t)b[0]->on * 4) == 0);
 		std::vector<float> &eul = buf[0], &lo = buf[1], &tx = buf[2], &ty = buf[3], &lt = buf[4], &ir = buf[5], &ii = buf[6], &w = buf[7];
 		std::vector<long> &on = cnt[0], &tn = cnt[1];
-		for (int k = 0; k < 8; k++) buf[k].clear();
-		on.clear(); tn.clear();
+		on.resize((size_t)n);
+		tn.resize((size_t)n);
 		long fine = 0;
+		size_t tot_on = 0, tot_tn = 0;
 		for (long i = 0; i < n; i++)
 		{
 			const Item &it = *b[i];
-			on.push_back(it.on); tn.push_back(it.tn);
+			on[(size_t)i] = it.on;
+			tn[(size_t)i] = it.tn;
 			fine += it.kind == 2;
+			if (i == 0 || !same) tot_on += (size_t)it.on;
+			tot_tn += (size_t)it.tn;
+		}
+		eul.resize(tot_on * 9);
+		lo.resize(g.cand ? tot_on : 0);
+		tx.resize(tot_tn);
+		ty.resize(tot_tn);
+		lt.resize(g.cand ? tot_tn : 0);
+		ir.resize((size_t)n * (size_t)S);
+		ii.resize((size_t)n * (size_t)S);
+		w.resize((size_t)n * (size_t)S);
+		size_t o_off = 0, t_off = 0;
+		const size_t s_bytes = (size_t)S * sizeof(float);
+		for (long i = 0; i < n; i++)
+		{
+			const Item &it = *b[i];
 			if (i == 0 || !same)
 			{
-				eul.insert(eul.end(), it.eul, it.eul + it.on * 9);
-				if (g.cand) lo.insert(lo.end(), it.lo, it.lo + it.on);
+				const size_t oi = (size_t)it.on;
+				if (oi > 0)
+				{
+					std::memcpy(eul.data() + o_off * 9, it.eul, oi * 9 * sizeof(float));
+					if (g.cand) std::memcpy(lo.data() + o_off, it.lo, oi * sizeof(float));
+					o_off += oi;
+				}
 			}
-			tx.insert(tx.end(), it.tx, it.tx + it.tn);
-			ty.insert(ty.end(), it.ty, it.ty + it.tn);
-			if (g.cand) lt.insert(lt.end(), it.lt, it.lt + it.tn);
-			ir.insert(ir.end(), it.re, it.re + S);
-			ii.insert(ii.end(), it.im, it.im + S);
-			w.insert(w.end(), it.corr, it.corr + S);
+			const size_t ti = (size_t)it.tn;
+			if (ti > 0)
+			{
+				std::memcpy(tx.data() + t_off, it.tx, ti * sizeof(float));
+				std::memcpy(ty.data() + t_off, it.ty, ti * sizeof(float));
+				if (g.cand) std::memcpy(lt.data() + t_off, it.lt, ti * sizeof(float));
+				t_off += ti;
+			}
+			if (S > 0)
+			{
+				const size_t s_off = (size_t)i * (size_t)S;
+				std::memcpy(ir.data() + s_off, it.re, s_bytes);
+				std::memcpy(ii.data() + s_off, it.im, s_bytes);
+				std::memcpy(w.data() + s_off, it.corr, s_bytes);
+			}
 		}
 
 		PyGILState_STATE gil = PyGILState_Ensure();
