@@ -557,8 +557,10 @@ int unpack_shells_f32_c(const uint32_t *u32, int n_part, const int64_t *on, cons
     return 0;
 }
 
-int unpack_fold_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *nt,
-                  int NG, int T, int s0, float *d2_out, const int64_t *d2_off) {
+int unpack_fold_c(const uint32_t * __restrict__ u32, int n_part,
+                  const int64_t * __restrict__ on, const int64_t * __restrict__ nt,
+                  int NG, int T, int s0, float * __restrict__ d2_out,
+                  const int64_t * __restrict__ d2_off) {
     const double scale = 9.094947017729282e-13;  /* 2^-40 exact */
     const int64_t n_img = (int64_t)NG * (int64_t)T;
     size_t o_global = 0;
@@ -569,18 +571,34 @@ int unpack_fold_c(const uint32_t *u32, int n_part, const int64_t *on, const int6
         int64_t k_d2 = nti - s0;
         if (k_d2 > n_img) k_d2 = n_img;
         if (k_d2 < 0) k_d2 = 0;
-        float *dp = d2_off ? d2_out + d2_off[i] : dp_seq;
+        float * __restrict__ dp = d2_off ? d2_out + d2_off[i] : dp_seq;
         for (int64_t o = 0; o < oi; o++, o_global++) {
-            const uint32_t *base = u32 + o_global * (size_t)NG * 64;
+            const uint32_t * __restrict__ base = u32 + o_global * (size_t)NG * 64;
             for (int g = 0; g < NG; g++) {
                 if (base[(size_t)g * 64 + 63] != 0) return -1;
             }
-            for (int64_t t = 0; t < k_d2; t++) {
-                int g = (int)(t / T);
-                int lt = (int)(t - (int64_t)g * T);
-                const uint32_t *p = base + (size_t)g * 64;
-                uint64_t val = ((uint64_t)p[2 * lt + 1] << 32) | (uint64_t)p[2 * lt];
-                dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)((double)val * scale);
+            int64_t t = 0;
+            for (int g = 0; g < NG && t < k_d2; g++) {
+                int64_t rem = k_d2 - t;
+                int lt_lim = (rem < T) ? (int)rem : T;
+                const uint64_t * __restrict__ p64 = (const uint64_t *)(base + (size_t)g * 64);
+                int lt = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                const __m512d vscale = _mm512_set1_pd(scale);
+                for (; lt + 8 <= lt_lim; lt += 8) {
+                    __m512i vu = _mm512_loadu_si512((const __m512i *)(p64 + lt));
+                    __m256 vf = _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_cvtepu64_pd(vu), vscale));
+                    float tmp[8];
+                    _mm256_storeu_ps(tmp, vf);
+                    for (int k = 0; k < 8; k++) {
+                        dp[(size_t)(s0 + t + lt + k) * (size_t)oi + (size_t)o] = tmp[k];
+                    }
+                }
+#endif
+                for (; lt < lt_lim; lt++) {
+                    dp[(size_t)(s0 + t + lt) * (size_t)oi + (size_t)o] = (float)((double)p64[lt] * scale);
+                }
+                t += lt_lim;
             }
         }
         if (d2_off == NULL) dp_seq += (size_t)nti * (size_t)oi;
@@ -721,9 +739,31 @@ int64_t dense_window_cut_count_c(int n_chunks,
         int64_t dr_r = dr[r];
         float mn = INFINITY;
         for (int c = 0; c < n_chunks; c++) {
-            const float *row = d_ptrs[c] + dr_r * o_pads[c];
+            const float * __restrict__ row = d_ptrs[c] + dr_r * o_pads[c];
             int64_t O = o_lens[c];
-            for (int64_t j = 0; j < O; j++) {
+            int64_t j = 0;
+#if defined(__AVX512F__)
+            __m512 vmin = _mm512_set1_ps(mn);
+            for (; j + 16 <= O; j += 16) {
+                vmin = _mm512_min_ps(_mm512_loadu_ps(row + j), vmin);
+            }
+            float tmp[16];
+            _mm512_storeu_ps(tmp, vmin);
+            for (int k = 0; k < 16; k++) {
+                if (tmp[k] < mn) mn = tmp[k];
+            }
+#elif defined(__AVX2__)
+            __m256 vmin = _mm256_set1_ps(mn);
+            for (; j + 8 <= O; j += 8) {
+                vmin = _mm256_min_ps(_mm256_loadu_ps(row + j), vmin);
+            }
+            float tmp[8];
+            _mm256_storeu_ps(tmp, vmin);
+            for (int k = 0; k < 8; k++) {
+                if (tmp[k] < mn) mn = tmp[k];
+            }
+#endif
+            for (; j < O; j++) {
                 float v = row[j];
                 if (v < mn) mn = v;
             }
@@ -735,16 +775,19 @@ int64_t dense_window_cut_count_c(int n_chunks,
         int64_t p = pn[r];
         if (rmin[r] < best[p]) best[p] = rmin[r];
     }
-    free(rmin);
     for (int64_t p = 0; p < N; p++) {
-        if (!isfinite(best[p])) return -2;
+        if (!isfinite(best[p])) { free(rmin); return -2; }
     }
     int64_t total = 0;
     #pragma omp parallel for schedule(static) reduction(+:total) if(use_omp)
     for (int64_t r = 0; r < R; r++) {
+        double best_p = best[pn[r]];
+        if (rmin[r] - best_p >= window) {
+            row_cnt[r] = 0;
+            continue;
+        }
         int64_t dr_r = dr[r];
         double plt_r = plt[r];
-        double best_p = best[pn[r]];
         double thr = (best_p + window - plt_r) * 0.5;
         float thr_f = (float)thr;
         if (isfinite(thr_f)) {
@@ -759,10 +802,24 @@ int64_t dense_window_cut_count_c(int n_chunks,
         }
         int64_t cnt = 0;
         for (int c = 0; c < n_chunks; c++) {
-            const float *row = d_ptrs[c] + dr_r * o_pads[c];
+            const float * __restrict__ row = d_ptrs[c] + dr_r * o_pads[c];
             int64_t O = o_lens[c];
             int64_t c_cnt = 0;
-            for (int64_t j = 0; j < O; j++) {
+            int64_t j = 0;
+#if defined(__AVX512F__)
+            __m512 vthr = _mm512_set1_ps(thr_f);
+            for (; j + 16 <= O; j += 16) {
+                __mmask16 m = _mm512_cmp_ps_mask(_mm512_loadu_ps(row + j), vthr, _CMP_LE_OQ);
+                c_cnt += __builtin_popcount((unsigned)m);
+            }
+#elif defined(__AVX2__)
+            __m256 vthr = _mm256_set1_ps(thr_f);
+            for (; j + 8 <= O; j += 8) {
+                int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + j), vthr, _CMP_LE_OQ));
+                c_cnt += __builtin_popcount((unsigned)m);
+            }
+#endif
+            for (; j < O; j++) {
                 c_cnt += (row[j] <= thr_f);
             }
             cnt += c_cnt;
@@ -770,6 +827,7 @@ int64_t dense_window_cut_count_c(int n_chunks,
         row_cnt[r] = cnt;
         total += cnt;
     }
+    free(rmin);
     return total;
 }
 
@@ -811,10 +869,40 @@ int dense_window_cut_scatter_c(int n_chunks,
         int64_t pos = off[r];
         int32_t r32 = (int32_t)r;
         for (int c = 0; c < n_chunks; c++) {
-            const float *row = d_ptrs[c] + dr_r * o_pads[c];
+            const float * __restrict__ row = d_ptrs[c] + dr_r * o_pads[c];
             int64_t O = o_lens[c];
             int32_t o0 = (int32_t)o_offs[c];
-            for (int64_t j = 0; j < O; j++) {
+            int64_t j = 0;
+#if defined(__AVX512F__)
+            __m512 vthr = _mm512_set1_ps(thr_f);
+            for (; j + 16 <= O; j += 16) {
+                unsigned m = (unsigned)_mm512_cmp_ps_mask(_mm512_loadu_ps(row + j), vthr, _CMP_LE_OQ);
+                while (m) {
+                    int bit = __builtin_ctz(m);
+                    int64_t jj = j + bit;
+                    out_rr[pos] = r32;
+                    out_oo[pos] = o0 + (int32_t)jj;
+                    out_dl[pos] = (float)((2.0 * (double)row[jj] + plt_r) - best_p);
+                    pos++;
+                    m &= m - 1;
+                }
+            }
+#elif defined(__AVX2__)
+            __m256 vthr = _mm256_set1_ps(thr_f);
+            for (; j + 8 <= O; j += 8) {
+                unsigned m = (unsigned)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + j), vthr, _CMP_LE_OQ));
+                while (m) {
+                    int bit = __builtin_ctz(m);
+                    int64_t jj = j + bit;
+                    out_rr[pos] = r32;
+                    out_oo[pos] = o0 + (int32_t)jj;
+                    out_dl[pos] = (float)((2.0 * (double)row[jj] + plt_r) - best_p);
+                    pos++;
+                    m &= m - 1;
+                }
+            }
+#endif
+            for (; j < O; j++) {
                 float v = row[j];
                 if (v <= thr_f) {
                     out_rr[pos] = r32;
