@@ -1,0 +1,24 @@
+diff --git a/src/fftw.cpp b/src/fftw.cpp
+--- a/src/fftw.cpp
++++ b/src/fftw.cpp
+@@ -250,7 +250,7 @@ void FourierTransformer::setReal(MultidimArray<RFLOAT> &input, bool force_new_pl
+ 			FFTW_(complex) *fourier = (FFTW_(complex)*) MULTIDIM_ARRAY(fFourier);
+ 			RFLOAT *real = MULTIDIM_ARRAY(*fReal);
+ 			// Slabs need every z slice aligned like the first one, or FFTW's SIMD plans do not apply to it.
+-			slabs = ndim == 3 && bigArrayThreads() > 1 && MULTIDIM_SIZE(input) >= ((size_t)1 << 22) &&
++			slabs = ndim == 3 && bigArrayThreads() > 1 && MULTIDIM_SIZE(input) >= ((size_t)1 << 18) &&
+ 			        FFTW_(alignment_of)(real + YXSIZE(input)) == FFTW_(alignment_of)(real) &&
+ 			        FFTW_(alignment_of)((RFLOAT*)(fourier + YXSIZE(fFourier))) == FFTW_(alignment_of)((RFLOAT*)fourier) &&
+ 			        FFTW_(alignment_of)((RFLOAT*)(fourier + XSIZE(fFourier))) == FFTW_(alignment_of)((RFLOAT*)fourier);
+diff --git a/src/multidim_array.h b/src/multidim_array.h
+--- a/src/multidim_array.h
++++ b/src/multidim_array.h
+@@ -168,7 +168,7 @@ int bigArrayThreads();
+ 
+ // Placed before a loop over a 3D array of n elements whose iterations are independent.
+ #define PARALLEL_IF_BIG_PRAGMA(x) _Pragma(#x)
+-#define PARALLEL_IF_BIG(n) PARALLEL_IF_BIG_PRAGMA(omp parallel for num_threads(bigArrayThreads()) if((size_t)(n) >= ((size_t)1 << 22)))
++#define PARALLEL_IF_BIG(n) PARALLEL_IF_BIG_PRAGMA(omp parallel for num_threads(bigArrayThreads()) if((size_t)(n) >= ((size_t)1 << 18)))
+ 
+ // Zero a block of memory. A big block is split over the big-array threads, and so are its first-touch page faults.
+ inline void zeroFill(void *ptr, size_t bytes)
