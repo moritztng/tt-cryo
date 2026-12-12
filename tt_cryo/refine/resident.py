@@ -180,6 +180,9 @@ GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # pag
 COARSE_PIPE = os.environ.get("TT_RELION_COARSE_PIPE", "1") not in ("", "0")
 # 1: elide redundant host/imgdig/post-read synchronize_device barriers when SUB=0 so direct_pages+proj_rot and coarse shift+prod execute back-to-back
 PIPE_FINE = os.environ.get("TT_RELION_PIPE_FINE", "1") not in ("", "0")
+# 1: overlap d2_own CQ-1 D2H + host unpack + reply of batch K with direct_pages + proj_rot of batch K+1 across staged RPCs
+PIPE_RPC = os.environ.get("TT_RELION_PIPE_RPC", "1") not in ("", "0")
+DEFERRED_RPC = object()
 # 1: the chip builds the model's corner table itself (proj_lerp.corner_table) and the host uploads the model, an eighth
 # of the table. With 32 chips on a host the 12 GB tables of the last iteration held every chip for 111 to 250 s.
 CHIP_TABLE = int(os.environ.get("TT_RELION_CHIP_TABLE", "0"))
@@ -342,6 +345,7 @@ class Resident:
                       batches=0, rows=0, rows_padded=0, slept_s=0.0, model_s=0.0, ahead_s=0.0)  # model_s: the table, once per model
         self.hook = None        # called while the chip runs (OVERLAP): makes the next request's host operands
         self.pred = {}          # (phase, shapes) -> its walls after the first run that the sleep predicts from
+        self._pending_rpc = None  # cross-RPC 2-CQ pipelined d2_own state (PIPE_RPC)
 
     def _mark_host(self, name, t0):
         """Book host/enqueue seconds since t0 to phase `name` without forcing a device barrier."""
@@ -541,6 +545,45 @@ class Resident:
         ttnn.deallocate(dev_t)
         return arr
 
+    def flush_pending(self):
+        """Drain any cross-RPC pipelined d2_own pass (PIPE_RPC): finish CQ-1 D2H, unpack into SHM, reply."""
+        p = getattr(self, "_pending_rpc", None)
+        if p is None:
+            return None
+        self._pending_rpc = None
+        (d2h_p, ids_p, n_oi_p, s0_p, NG_p, T_p, uff_p, ufast_p,
+         t_rot_p, t_img_p, t_proj_p, pkey_p, per_core_p,
+         tG_cache_p, unpack_fn, t1_p, n_pn_p, on_done_cb) = p
+        c = self.c
+        try:
+            arr_p = self._d2h_finish_sleep(d2h_p, t_proj_p, ("proj_s",) + pkey_p, per_core_p)
+            t_after_p = time.time()
+            c["proj_s"] += t_after_p - t_proj_p
+            for t in (t_rot_p, *t_img_p):
+                ttnn.deallocate(t)
+            if tG_cache_p:
+                _free(*tG_cache_p.values())
+                tG_cache_p.clear()
+            unpack_fn(arr_p, ids_p, n_oi_p, s0_p, NG_p, T_p, uff_p, ufast_p)
+            t_read_end = time.time()
+            c["read_s"] += t_read_end - t_after_p
+            c["dev_s"] += t_read_end - t1_p
+            c["batches"] += 1
+            c["rows"] += n_pn_p
+        except BaseException:
+            for t in (t_rot_p, *t_img_p):
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+            if tG_cache_p:
+                _free(*tG_cache_p.values())
+                tG_cache_p.clear()
+            raise
+        if on_done_cb is not None:
+            on_done_cb()
+        return t_after_p
+
     def _free_model_refs(self, entry):
         for r in entry["refs"]:
             for v in r.values():
@@ -632,6 +675,7 @@ class Resident:
 
     def evict_all(self, keep_active=False):
         """Evict cached models/refs/aux caches to reclaim DRAM (e.g. when splat hits DRAM OOM)."""
+        self.flush_pending()
         self._evict_models(1 << 60, keep=self.model_key if keep_active else None)
         if not keep_active:
             for pix, _, _ in self.pixsets.values():
@@ -682,6 +726,7 @@ class Resident:
     def set_model(self, key, mdl, X, Y, Z, initY, initZ, maxR2, pf):
         """mdl float32 [nvox, 2], RELION's padded half volume (3D: Z > 0) or 2D reference (Z == 0).
         Held in an LRU multi-model cache so Class2D (K=10..200) and Class3D (K=2..8+) do not thrash."""
+        self.flush_pending()
         if key in self.models:
             self.activate_model(key, maxR2)
             return
@@ -1654,6 +1699,7 @@ class Resident:
             return self._d2_operands(xr, xi, w, tx, ty, pn, x, y, need_m=need_m, hifi4=hifi4, tight_rows=True, bal=bal_hint)
 
     def d2(self, eul, xr, xi, w, tx, ty, pn, x, y, ref_key=None, out=None, prior=None, pre=None, tight_rows=True):
+        self.flush_pending()
         """float32 [R, O]. eul [O, 9]; xr, xi, w [N, P]; tx, ty, pn [R]: row r scores particle pn[r] at translation
         (tx[r], ty[r]) (phase = x tx + y ty, RELION's units), so particles may bring different numbers of translations.
 
@@ -2055,6 +2101,7 @@ class Resident:
         (cached in self.multi2d_cache, isolated from single-model self.models so fine passes never
         evict it), then scores all R particle-translation rows in one Resident.d2 call.
         """
+        self.flush_pending()
         eul = np.asarray(eul, np.float32).reshape(-1, 9)
         O, R = len(eul), len(tx)
         if prior is None:
@@ -2252,7 +2299,7 @@ class Resident:
         return self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
 
     def _d2_own_direct(self, eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0,
-                       pre=None, shells=None, out_rows=None, out_d2=None):
+                       pre=None, shells=None, out_rows=None, out_d2=None, defer_rpc=None):
         """d2_own as one program for the whole batch: the core that projects an orientation also takes its squared
         differences.
 
@@ -2497,6 +2544,10 @@ class Resident:
                             ncores = 110
                         self._ncores = ncores
                     per_core = max(1, -(-n_oi // ncores))
+                    if getattr(self, "_pending_rpc", None) is not None:
+                        t_after_p = self.flush_pending()
+                        if t_after_p is not None:
+                            t_proj_cur = max(t_proj_cur, t_after_p)
                     if pending is not None:
                         (d2h_p, ids_p, n_oi_p, s0_p, NG_p, T_p, uff_p, ufast_p,
                          t_rot_p, t_img_p, t_proj_p, pkey_p, per_core_p) = pending
@@ -2516,6 +2567,20 @@ class Resident:
                         pending = (d2h_item, ids, n_oi, s0, NG, T, use_fused_fold, use_fast_fold,
                                    t_rot, t_img, t_proj_cur, proj_key, per_core)
                         t0 = time.time()
+                    elif (not has_more and defer_rpc is not None and PIPE_RPC and self.multi_cq
+                          and PIPE_FINE and not SUB and self.dev is not None
+                          and direct_d2 and (shells is None or caller_direct_rows)
+                          and defer_rpc[0]()):
+                        d2h_item = self._d2h_enqueue(D)
+                        tG_keep = tG_cache
+                        tG_cache = {}
+                        self._pending_rpc = (
+                            d2h_item, ids, n_oi, s0, NG, T, use_fused_fold, use_fast_fold,
+                            t_rot, t_img, t_proj_cur, proj_key, per_core,
+                            tG_keep, _unpack_pass, t1, len(pn), defer_rpc[1],
+                        )
+                        c["rows_padded"] += len(sel) * NG * T
+                        return DEFERRED_RPC
                     else:
                         t0 = self._mark("proj_s", t_proj_cur, proj_key, per_core)
                         arr = ttnn.to_torch(D).numpy()
@@ -2697,7 +2762,7 @@ class Resident:
         self.c["cand"] = self.c.get("cand", 0) + len(rr)
         return rr, oo, dl, bests
 
-    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y, ires=None, shells=0, pre=None, out_rows=None, out_d2=None, prior=None):
+    def d2_own(self, eul, on, xr, xi, w, tx, ty, pn, x, y, ires=None, shells=0, pre=None, out_rows=None, out_d2=None, prior=None, defer_rpc=None):
         """Every particle against its own orientations: a list of float32 [T_i, on_i]. eul [sum(on), 9] in particle
         order, on [N] the particles' set sizes; xr, xi, w, tx, ty, pn as in d2.
 
@@ -2748,13 +2813,16 @@ class Resident:
                     pre = self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
                 if pre is not None:
                     return self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, lx, ly, t0,
-                                               pre=pre, shells=(m, SP, shells), out_rows=out_rows, out_d2=out_d2)
+                                               pre=pre, shells=(m, SP, shells), out_rows=out_rows, out_d2=out_d2,
+                                               defer_rpc=defer_rpc)
                 return self._d2_own_direct(eul, on, nt, r0, e0, lay(xr), lay(xi), lay(w), tx, ty, pn, lx, ly, t0,
-                                           shells=(m, SP, shells), out_rows=out_rows, out_d2=out_d2)
+                                           shells=(m, SP, shells), out_rows=out_rows, out_d2=out_d2,
+                                           defer_rpc=defer_rpc)
             finally:
                 self.set_pixels(key, None, None)
         if OWN_DIRECT:
             d2_target = None if prior is not None else out_d2
+            defer_use = None if prior is not None else defer_rpc
             if self.dev is not None and self.P < self.NC * 1024 - 64 and int(os.environ.get("TT_RELION_BAL", "1")):
                 key = self.pkey
                 bx_far, by_far, bx, by, pix_i32, dst_flat, NC = self._get_bal_layout(key, x, y)
@@ -2762,12 +2830,13 @@ class Resident:
                 try:
                     if pre is None and SHIFT and self._turns_ok(bx, by):
                         pre = self._direct_operands_lanes(xr, xi, w, pix_i32, dst_flat, NC)
-                    got = self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, bx, by, t0, pre=pre, out_d2=d2_target)
+                    got = self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, bx, by, t0, pre=pre, out_d2=d2_target, defer_rpc=defer_use)
                 finally:
                     self.set_pixels(key, x, y)
             else:
-                got = self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=pre, out_d2=d2_target)
+                got = self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=pre, out_d2=d2_target, defer_rpc=defer_use)
             return self._own_window_cut(got, prior[0], prior[1], on, nt, prior[2]) if prior is not None else got
+        self.flush_pending()
         R1 = -(-int(nt.max()) // 32) * 32
         assert R1 <= RBLK, "more translations per particle than a row block holds"
         On = -(-int(on.max()) // 32) * 32

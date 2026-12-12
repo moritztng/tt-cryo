@@ -462,6 +462,14 @@ def main():
         if cpu0 is None:
             cpu0 = time.process_time()
         name = req["shm"].lstrip("/")
+        if res is not None and getattr(res, "_pending_rpc", None) is not None:
+            is_pipe_d2_own = (
+                req.get("op") == "d2" and bool(req.get("own")) and not req.get("prior")
+                and not req.get("model_sent") and not guest and bool(req.get("staged"))
+                and req["model"][0] == res.model_key and not req.get("drop")
+            )
+            if not is_pipe_d2_own:
+                res.flush_pending()
         if name not in segs:
             if not req.get("staged"):   # a client with one segment at a time: it is done with the one before
                 for s_ in segs.values():
@@ -678,6 +686,7 @@ def main():
                     ovf_name = ovf.name
                     ovf.close()
             elif own:
+                from tt_cryo.refine.resident import DEFERRED_RPC
                 own_out = int(req["own_out"])
                 rows_f32 = bool(req.get("rows_f32"))
                 if nsh:
@@ -690,10 +699,30 @@ def main():
                 else:
                     out_rows = None
                 out_d2 = out[:own_out]
+                defer_rpc = None
+                if (not guest_mode and not guest and req.get("staged") and not batchlog
+                        and res.multi_cq and not (nsh and rows_f32 and out_rows is None)):
+                    def _can_defer(_peek=listen_peek):
+                        if _peek is not None:
+                            return _peek()[0] is not None
+                        return STDIN.peek() is not None
+                    _req_client = req.get("client", client)
+                    _keep_views = (buf, out_d2, out_rows)
+                    def _on_done(_say=say, _t0=t0, _t1=t1, _rc=_req_client, _kv=_keep_views):
+                        nonlocal up, mm, calls, client
+                        up += _t1 - _t0
+                        mm += time.time() - _t1
+                        client = _rc
+                        calls += 1
+                        _say("ok\n")
+                    defer_rpc = (_can_defer, _on_done)
                 got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                  pn.astype(np.int64), x, y,
-                                 **(dict(ires=_ires_i64(P, pri[0], ires_cache, np), shells=nsh, pre=pre, out_rows=out_rows, out_d2=out_d2)
-                                    if nsh else dict(pre=pre, out_d2=out_d2)))
+                                 **(dict(ires=_ires_i64(P, pri[0], ires_cache, np), shells=nsh, pre=pre, out_rows=out_rows, out_d2=out_d2, defer_rpc=defer_rpc)
+                                    if nsh else dict(pre=pre, out_d2=out_d2, defer_rpc=defer_rpc)))
+                if got is DEFERRED_RPC:
+                    del mdl, eul, x, y, xr, xi, w, tx, ty, pn, pri, out, buf, out_rows, out_d2
+                    continue
                 if nsh:
                     got, rows = got
                     if rows is not None:
@@ -775,6 +804,8 @@ def main():
         client = req.get("client", client)
         calls += 1
         say("ok\n")
+    if res is not None:
+        res.flush_pending()
     # The WALLMAP reads this (perf/rlx/wallmap.py). busy_s = up + mm + down; mm_s is the matmul alone,
     # synchronised; the client fields are the bridge's (round trip incl. the server, shm copies, bytes).
     # Print before close_device so teardown time is excluded from cpu_s and totals flush even if teardown hangs.
