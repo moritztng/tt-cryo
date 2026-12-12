@@ -1,0 +1,174 @@
+--- a/src/peer_memory.h
++++ b/src/peer_memory.h
+@@ -15,6 +15,9 @@
+ #ifdef __linux__
+ #include <sys/uio.h>
+ #include <sys/prctl.h>
++#if defined(__x86_64__)
++#include <immintrin.h>
++#endif
+ 
+ // Let process pid read this process (Yama's ptrace_scope 1 admits only ancestors unless told).
+ static inline void peerAllow(long pid)
+@@ -41,26 +44,80 @@ static inline bool peerReadable(long pid, const void *remote)
+ 	return peerMove(pid, &byte, (void *)remote, 1);
+ }
+ 
++#if defined(__x86_64__)
++__attribute__((target("avx512f")))
++static inline void tt_peer_add_f64_avx512(double *__restrict__ dst, const double *__restrict__ src, size_t m)
++{
++	size_t i = 0;
++	for (; i + 32 <= m; i += 32)
++	{
++		__m512d d0 = _mm512_loadu_pd(dst + i);
++		__m512d d1 = _mm512_loadu_pd(dst + i + 8);
++		__m512d d2 = _mm512_loadu_pd(dst + i + 16);
++		__m512d d3 = _mm512_loadu_pd(dst + i + 24);
++		d0 = _mm512_add_pd(d0, _mm512_loadu_pd(src + i));
++		d1 = _mm512_add_pd(d1, _mm512_loadu_pd(src + i + 8));
++		d2 = _mm512_add_pd(d2, _mm512_loadu_pd(src + i + 16));
++		d3 = _mm512_add_pd(d3, _mm512_loadu_pd(src + i + 24));
++		_mm512_storeu_pd(dst + i, d0);
++		_mm512_storeu_pd(dst + i + 8, d1);
++		_mm512_storeu_pd(dst + i + 16, d2);
++		_mm512_storeu_pd(dst + i + 24, d3);
++	}
++	for (; i + 8 <= m; i += 8)
++	{
++		__m512d d0 = _mm512_loadu_pd(dst + i);
++		d0 = _mm512_add_pd(d0, _mm512_loadu_pd(src + i));
++		_mm512_storeu_pd(dst + i, d0);
++	}
++	for (; i < m; i++)
++		dst[i] += src[i];
++}
++#endif
++
++// local[i] += sum_p remote[p][i] for all direct peers in one pass over local (keeps local chunk hot in L2).
++template <typename T>
++static inline void peerAddMulti(const std::vector<long> &pids, T *local, const std::vector<const T *> &remotes, size_t n)
++{
++	const size_t npeers = pids.size();
++	if (npeers == 0 || n == 0) return;
++	const size_t chunk = (size_t)1 << 15; // values per read: stays in a core's L2 cache across all peers
++	const long nr_chunks = (n + chunk - 1) / chunk;
++	long failed = 0;
++#if defined(__x86_64__)
++	const bool use_avx512 = (sizeof(T) == sizeof(double)) && __builtin_cpu_supports("avx512f");
++#endif
++	#pragma omp parallel num_threads(bigArrayThreads()) reduction(+:failed)
++	{
++		std::vector<T> buf(chunk);
++		#pragma omp for schedule(static)
++		for (long c = 0; c < nr_chunks; c++)
++		{
++			const size_t first = c * chunk, m = (n - first < chunk) ? n - first : chunk;
++			T *dst = local + first;
++			for (size_t p = 0; p < npeers; p++)
++			{
++				if (!peerMove(pids[p], buf.data(), (void *)(remotes[p] + first), m * sizeof(T))) { failed++; continue; }
++#if defined(__x86_64__)
++				if (use_avx512)
++					tt_peer_add_f64_avx512(reinterpret_cast<double *>(dst), reinterpret_cast<const double *>(buf.data()), m);
++				else
++#endif
++				for (size_t i = 0; i < m; i++)
++					dst[i] += buf[i];
++			}
++		}
++	}
++	if (failed > 0) REPORT_ERROR("peerAddMulti: reading a rank's volume failed part way");
++}
++
+ // local[i] += the n values at address remote of process pid. Call only after peerReadable said yes.
+ template <typename T>
+ static inline void peerAdd(long pid, T *local, const T *remote, size_t n)
+ {
+-	const size_t chunk = (size_t)1 << 15; // values per read: stays in a core's cache between the read and the add
+-	const long nr_chunks = (n + chunk - 1) / chunk;
+-	long failed = 0;
+-	#pragma omp parallel num_threads(bigArrayThreads()) reduction(+:failed)
+-	{
+-		std::vector<T> buf(chunk);
+-		#pragma omp for schedule(static)
+-		for (long c = 0; c < nr_chunks; c++)
+-		{
+-			const size_t first = c * chunk, m = (n - first < chunk) ? n - first : chunk;
+-			if (!peerMove(pid, buf.data(), (void *)(remote + first), m * sizeof(T))) { failed++; continue; }
+-			for (size_t i = 0; i < m; i++)
+-				local[first + i] += buf[i];
+-		}
+-	}
+-	if (failed > 0) REPORT_ERROR("peerAdd: reading a rank's volume failed part way");
++	std::vector<long> pids(1, pid);
++	std::vector<const T *> remotes(1, remote);
++	peerAddMulti(pids, local, remotes, n);
+ }
+ 
+ // Let every process of this user read this process while a copy is out (Yama admits one named pid otherwise).
+@@ -92,6 +148,7 @@ static inline bool peerGet(long pid, void *local, void *remote, size_t bytes)
+ static inline void peerAllow(long) {}
+ static inline bool peerReadable(long, const void *) { return false; }
+ template <typename T> static inline void peerAdd(long, T *, const T *, size_t) {}
++template <typename T> static inline void peerAddMulti(const std::vector<long> &, T *, const std::vector<const T *> &, size_t) {}
+ static inline void peerAllowAll(bool) {}
+ static inline bool peerGet(long, void *, void *, size_t) { return false; }
+ 
+--- a/src/ml_optimiser_mpi.cpp
++++ b/src/ml_optimiser_mpi.cpp
+@@ -1215,23 +1215,45 @@ static void peerArray(MlOptimiserMpi &o, int root, MultidimArray<T> &array, bool
+ 	else if (o.node->rank == root)
+ 	{
+ 		MultidimArray<RFLOAT> other;
++		RFLOAT *mine = (RFLOAT *)MULTIDIM_ARRAY(array);
++		std::vector<long> direct_pids;
++		std::vector<const RFLOAT *> direct_remotes;
++		std::vector<int> direct_ranks;
++		std::vector<int> fallback_ranks;
+ 		for (int peer = root + step; peer <= last; peer += step)
+ 		{
+ 			long at[3]; // pid, address, values
+ 			o.node->relion_MPI_Recv(at, 3, MPI_LONG, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
+ 			if (at[2] != n) REPORT_ERROR("peerArray: the followers of a half hold arrays of different size");
+-			RFLOAT *mine = (RFLOAT *)MULTIDIM_ARRAY(array), *theirs = (RFLOAT *)at[1];
++			RFLOAT *theirs = (RFLOAT *)at[1];
+ 			int direct = peerReadable(at[0], theirs);
+-			if (direct) peerAdd(at[0], mine, theirs, n);
+-			o.node->relion_MPI_Send(&direct, 1, MPI_INT, peer, MPITAG_PACK, MPI_COMM_WORLD);
+-			if (!direct)
++			if (direct)
+ 			{
+-				other.resize(n);
+-				o.node->relion_MPI_Recv(MULTIDIM_ARRAY(other), n, MY_MPI_DOUBLE, peer, MPITAG_PACK, MPI_COMM_WORLD, status);
+-				PARALLEL_IF_BIG(n)
+-				for (std::ptrdiff_t i = 0; i < n; i++)
+-					mine[i] += DIRECT_MULTIDIM_ELEM(other, i);
++				direct_pids.push_back(at[0]);
++				direct_remotes.push_back(theirs);
++				direct_ranks.push_back(peer);
+ 			}
++			else
++			{
++				fallback_ranks.push_back(peer);
++			}
++		}
++		if (!direct_pids.empty())
++		{
++			peerAddMulti(direct_pids, mine, direct_remotes, n);
++			int direct = 1;
++			for (size_t i = 0; i < direct_ranks.size(); i++)
++				o.node->relion_MPI_Send(&direct, 1, MPI_INT, direct_ranks[i], MPITAG_PACK, MPI_COMM_WORLD);
++		}
++		for (size_t fi = 0; fi < fallback_ranks.size(); fi++)
++		{
++			int direct = 0;
++			o.node->relion_MPI_Send(&direct, 1, MPI_INT, fallback_ranks[fi], MPITAG_PACK, MPI_COMM_WORLD);
++			other.resize(n);
++			o.node->relion_MPI_Recv(MULTIDIM_ARRAY(other), n, MY_MPI_DOUBLE, fallback_ranks[fi], MPITAG_PACK, MPI_COMM_WORLD, status);
++			PARALLEL_IF_BIG(n)
++			for (std::ptrdiff_t i = 0; i < n; i++)
++				mine[i] += DIRECT_MULTIDIM_ELEM(other, i);
+ 		}
+ 	}
+ 	else if (o.node->rank <= last && (o.node->rank - root) % step == 0)
