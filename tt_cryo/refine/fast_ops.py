@@ -2913,6 +2913,168 @@ int unpack_shells_f32_f32_c(const uint32_t *u32, int n_part, const int64_t *on, 
     return 0;
 }
 
+static inline void bf16_to_f32_row(const uint16_t *src, float *dst, int S) {
+    int j = 0;
+#if defined(__AVX512F__)
+    for (; j + 16 <= S; j += 16) {
+        __m256i v16 = _mm256_loadu_si256((const __m256i *)(src + j));
+        __m512i v32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16);
+        _mm512_storeu_si512((__m512i *)(dst + j), v32);
+    }
+#endif
+    uint32_t *d32 = (uint32_t *)dst;
+    for (; j < S; j++) d32[j] = ((uint32_t)src[j]) << 16;
+}
+
+int unpack_shells_bf16_f32_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *ni,
+                             const int64_t *nt, int n_img, int sp, int S, int s0,
+                             double *v_out, float *d2_out, const int64_t *d2_off,
+                             float *rows_out, const int64_t *row_off) {
+    const double scale = 9.094947017729282e-13;
+    const size_t sp1 = (size_t)sp;
+    if (n_part >= 4 && (!d2_out || d2_off != NULL) && (!rows_out || row_off != NULL)) {
+        size_t o_base_stack[1024];
+        size_t *o_base = (n_part <= 1024) ? o_base_stack : (size_t *)malloc((size_t)n_part * sizeof(size_t));
+        size_t acc = 0;
+        for (int i = 0; i < n_part; i++) { o_base[i] = acc; acc += (size_t)on[i]; }
+        int err = 0;
+        #pragma omp parallel for schedule(static) reduction(|:err) if(n_part >= 4 && acc * (size_t)n_img * (size_t)S >= 262144)
+        for (int i = 0; i < n_part; i++) {
+            const int64_t oi = on[i];
+            const int64_t nii = ni[i];
+            const int64_t nti = nt ? nt[i] : 0;
+            int64_t k_row = nii - s0;
+            if (k_row > n_img) k_row = n_img;
+            if (k_row < 0) k_row = 0;
+            int64_t k_d2 = nti - s0;
+            if (k_d2 > n_img) k_d2 = n_img;
+            if (k_d2 < 0) k_d2 = 0;
+            float *dp = d2_out ? (d2_out + d2_off[i]) : NULL;
+            float *rp_part = rows_out ? (rows_out + row_off[i]) : NULL;
+            size_t og = o_base[i];
+            for (int64_t o = 0; o < oi; o++, og++) {
+                float *rp = rp_part ? rp_part + (o * nii + s0) * S : NULL;
+                int64_t k_lim = k_row > k_d2 ? k_row : k_d2;
+                if (v_out != NULL) k_lim = n_img;
+                for (int t = 0; t < k_lim; t++) {
+                    const uint32_t *p32 = u32 + (og * (size_t)n_img + (size_t)t) * sp1;
+                    if (p32[sp1 - 1] != 0) { err = 1; continue; }
+                    const int need_val = (v_out != NULL) || (dp != NULL && t < k_d2);
+                    const int need_row = (rp != NULL && t < k_row);
+                    if (!need_val && !need_row) continue;
+                    if (need_val) {
+                        uint64_t tot = ((uint64_t)p32[sp1 - 2] << 32) | (uint64_t)p32[sp1 - 3];
+                        double val = (double)tot * scale;
+                        if (v_out != NULL) v_out[og * (size_t)n_img + (size_t)t] = val;
+                        if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
+                    }
+                    if (need_row) {
+                        bf16_to_f32_row((const uint16_t *)p32, rp, S);
+                        rp += S;
+                    }
+                }
+            }
+        }
+        if (o_base != o_base_stack) free(o_base);
+        return err ? -1 : 0;
+    }
+    size_t o_global = 0;
+    float *dp_seq = d2_out;
+    float *rp_seq = rows_out;
+    for (int i = 0; i < n_part; i++) {
+        const int64_t oi = on[i];
+        const int64_t nii = ni[i];
+        const int64_t nti = nt ? nt[i] : 0;
+        int64_t k_row = nii - s0;
+        if (k_row > n_img) k_row = n_img;
+        if (k_row < 0) k_row = 0;
+        int64_t k_d2 = nti - s0;
+        if (k_d2 > n_img) k_d2 = n_img;
+        if (k_d2 < 0) k_d2 = 0;
+        float *dp = d2_out ? (d2_off ? d2_out + d2_off[i] : dp_seq) : NULL;
+        float *rp_part = rows_out ? (row_off ? rows_out + row_off[i] : rp_seq) : NULL;
+        for (int64_t o = 0; o < oi; o++, o_global++) {
+            float *rp = rp_part ? rp_part + (o * nii + s0) * S : NULL;
+            int64_t k_lim = k_row > k_d2 ? k_row : k_d2;
+            if (v_out != NULL) k_lim = n_img;
+            for (int t = 0; t < k_lim; t++) {
+                const uint32_t *p32 = u32 + (o_global * (size_t)n_img + (size_t)t) * sp1;
+                if (p32[sp1 - 1] != 0) return -1;
+                const int need_val = (v_out != NULL) || (dp != NULL && t < k_d2);
+                const int need_row = (rp != NULL && t < k_row);
+                if (!need_val && !need_row) continue;
+                if (need_val) {
+                    uint64_t tot = ((uint64_t)p32[sp1 - 2] << 32) | (uint64_t)p32[sp1 - 3];
+                    double val = (double)tot * scale;
+                    if (v_out != NULL) v_out[o_global * (size_t)n_img + (size_t)t] = val;
+                    if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
+                }
+                if (need_row) {
+                    bf16_to_f32_row((const uint16_t *)p32, rp, S);
+                    rp += S;
+                }
+            }
+        }
+        if (dp_seq && !d2_off) dp_seq += nti * oi;
+        if (rp_seq && !row_off) rp_seq += oi * nii * S;
+    }
+    return 0;
+}
+
+int unpack_shells_bf16_c(const uint32_t *u32, int n_part, const int64_t *on, const int64_t *ni,
+                         const int64_t *nt, int n_img, int sp, int S, int s0,
+                         double *v_out, float *d2_out, const int64_t *d2_off,
+                         double *rows_out, const int64_t *row_off) {
+    const double scale = 9.094947017729282e-13;
+    const size_t sp1 = (size_t)sp;
+    size_t o_global = 0;
+    float *dp_seq = d2_out;
+    double *rp_seq = rows_out;
+    for (int i = 0; i < n_part; i++) {
+        const int64_t oi = on[i];
+        const int64_t nii = ni[i];
+        const int64_t nti = nt ? nt[i] : 0;
+        int64_t k_row = nii - s0;
+        if (k_row > n_img) k_row = n_img;
+        if (k_row < 0) k_row = 0;
+        int64_t k_d2 = nti - s0;
+        if (k_d2 > n_img) k_d2 = n_img;
+        if (k_d2 < 0) k_d2 = 0;
+        float *dp = d2_out ? (d2_off ? d2_out + d2_off[i] : dp_seq) : NULL;
+        double *rp_part = rows_out ? (row_off ? rows_out + row_off[i] : rp_seq) : NULL;
+        for (int64_t o = 0; o < oi; o++, o_global++) {
+            double *rp = rp_part ? rp_part + (o * nii + s0) * S : NULL;
+            int64_t k_lim = k_row > k_d2 ? k_row : k_d2;
+            if (v_out != NULL) k_lim = n_img;
+            for (int t = 0; t < k_lim; t++) {
+                const uint32_t *p32 = u32 + (o_global * (size_t)n_img + (size_t)t) * sp1;
+                if (p32[sp1 - 1] != 0) return -1;
+                const int need_val = (v_out != NULL) || (dp != NULL && t < k_d2);
+                const int need_row = (rp != NULL && t < k_row);
+                if (!need_val && !need_row) continue;
+                if (need_val) {
+                    uint64_t tot = ((uint64_t)p32[sp1 - 2] << 32) | (uint64_t)p32[sp1 - 3];
+                    double val = (double)tot * scale;
+                    if (v_out != NULL) v_out[o_global * (size_t)n_img + (size_t)t] = val;
+                    if (dp != NULL && t < k_d2) dp[(size_t)(s0 + t) * (size_t)oi + (size_t)o] = (float)val;
+                }
+                if (need_row) {
+                    const uint16_t *p16 = (const uint16_t *)p32;
+                    for (int s = 0; s < S; s++) {
+                        union { uint32_t u; float f; } cvt;
+                        cvt.u = ((uint32_t)p16[s]) << 16;
+                        rp[s] = (double)cvt.f;
+                    }
+                    rp += S;
+                }
+            }
+        }
+        if (dp_seq && !d2_off) dp_seq += nti * oi;
+        if (rp_seq && !row_off) rp_seq += oi * nii * S;
+    }
+    return 0;
+}
+
 static inline double _rint_d(double x) {
 #if defined(__SSE4_1__)
     return _mm_cvtsd_f64(_mm_round_sd(_mm_setzero_pd(), _mm_set_sd(x),
@@ -3271,6 +3433,10 @@ def _load_lib():
         lib.unpack_shells_f32_c.restype = ctypes.c_int
         lib.unpack_shells_f32_f32_c.argtypes = lib.unpack_shells_c.argtypes
         lib.unpack_shells_f32_f32_c.restype = ctypes.c_int
+        lib.unpack_shells_bf16_f32_c.argtypes = lib.unpack_shells_c.argtypes
+        lib.unpack_shells_bf16_f32_c.restype = ctypes.c_int
+        lib.unpack_shells_bf16_c.argtypes = lib.unpack_shells_c.argtypes
+        lib.unpack_shells_bf16_c.restype = ctypes.c_int
         lib.unpack_fold_c.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
@@ -3520,8 +3686,8 @@ def pack_rot_fast(eul, on_sel, pf: float, is_2d: bool, rot_out) -> bool:
 
 
 def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None, nt=None, d2_out=None,
-                       s0=0, d2_off=None, row_off=None, f32=False):
-    """Unpack writer FOLD=2 (or FOLD=3 when f32=True) uint32 -> v [sum(on), n_img] (or True if d2_out filled).
+                       s0=0, d2_off=None, row_off=None, f32=False, bf16=False):
+    """Unpack writer FOLD=2 (or FOLD=3 when f32=True, FOLD=5 when bf16=True) uint32 -> v [sum(on), n_img] (or True if d2_out filled).
 
     Supports multi-shot (s0 >= 0, per-particle d2_off / row_off) so direct shm writes work even when
     ni.max() > NG * T or len(sel) < N. Returns None if C helper unavailable.
@@ -3543,7 +3709,9 @@ def unpack_shells_fast(u32, on, ni, n_img, sp, S, rows_out=None, nt=None, d2_out
     nt_ptr = 0 if nt_c is None else nt_c.ctypes.data
     r_ptr = 0 if rows_out is None else rows_out.ctypes.data
     ro_ptr = 0 if (ro_c is None or r_ptr == 0) else ro_c.ctypes.data
-    if f32 and rows_out is not None and rows_out.dtype == np.float32:
+    if bf16:
+        fn = lib.unpack_shells_bf16_f32_c if (rows_out is not None and rows_out.dtype == np.float32) else lib.unpack_shells_bf16_c
+    elif f32 and rows_out is not None and rows_out.dtype == np.float32:
         fn = lib.unpack_shells_f32_f32_c
     else:
         fn = lib.unpack_shells_f32_c if f32 else lib.unpack_shells_c
