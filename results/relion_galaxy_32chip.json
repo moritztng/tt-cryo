@@ -102,6 +102,28 @@
     "pool": 80
    },
    "verdict": "slower than run127; pool 40 kept"
+  },
+  {
+   "id": "hostopt_n9_run129",
+   "branch_sha": "67f12e4",
+   "mpi_ranks": 9,
+   "chips": 32,
+   "rc": 0,
+   "iterations": 27,
+   "wall_s": 699.26,
+   "e_step_s": 567,
+   "m_step_s": 11,
+   "cpu_s_total": 32445.84,
+   "cpu_util_pct": 4639,
+   "masked_resolution_A": 3.25946,
+   "fsc_gates_pass": true,
+   "aiclk_min_mhz": 1287,
+   "aiclk_under_1200": 0,
+   "nan": 0,
+   "oom": 0,
+   "env_delta_vs_run127": {},
+   "verdict": "repeat of run127 config with the fp16 shared-memory range fix (67f12e4); same wall within noise, all gates pass, fix validated on a full run",
+   "aiclk_samples": 20320
   }
  ],
  "bottleneck_analysis": {
