@@ -1,31 +1,87 @@
 --- a/src/acc/acc_projector_plan_impl.h
 +++ b/src/acc/acc_projector_plan_impl.h
-@@ -195,19 +195,32 @@
+@@ -42,5 +42,8 @@
+ #include <memory>
+ #include <mutex>
+ #include <tuple>
++#ifdef __AVX512F__
++#include <immintrin.h>
++#endif
+ struct TTCoarsePlan
+ {
+@@ -188,35 +191,89 @@
+ 	TTCoarsePlan::Scalars tt_scalars;
+-	std::vector<char> tt_live;
+-	std::vector<RFLOAT> tt_left;
++	static thread_local std::vector<char> tt_live;
++	static thread_local std::vector<RFLOAT> tt_left;
++	tt_live.clear();
++	tt_left.clear();
+ 	std::shared_ptr<const TTCoarsePlan> tt_plan;
+ 	if (tt_shared)
  	{
  		tt_scalars = TTCoarsePlan::Scalars(sampling.random_perturbation, sampling.getAngularSampling(), nr_dir, nr_psi,
  				idir_min, idir_max, ipsi_min, ipsi_max, iclass, sampling.is_3D, inverseMatrix);
-+		tt_live.reserve(idir_max - idir_min + 1);
- 		for (unsigned long idir = idir_min; idir <= idir_max; idir++)
- 			tt_live.push_back(DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], idir) > 0.);
- 		if (L_.mdimx == 3 && L_.mdimy == 3)
- 			tt_left.assign(L_.mdata, L_.mdata + 9);
+-		for (unsigned long idir = idir_min; idir <= idir_max; idir++)
+-			tt_live.push_back(DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], idir) > 0.);
+-		if (L_.mdimx == 3 && L_.mdimy == 3)
+-			tt_left.assign(L_.mdata, L_.mdata + 9);
 -		std::shared_ptr<const TTCoarsePlan> kept[TTPlanCache::SLOTS];
++		const size_t n_live = (size_t)(idir_max - idir_min + 1);
++		const bool has_left = (L_.mdimx == 3 && L_.mdimy == 3);
++		const RFLOAT *pdf_ptr = &DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], idir_min);
 +		static thread_local std::shared_ptr<const TTCoarsePlan> tl_plan;
-+		if (tl_plan && tl_plan->builtFrom(tt_scalars, tt_live, tt_left, sampling))
++		bool tl_hit = false;
++		if (tl_plan && tl_plan->scalars == tt_scalars && tl_plan->live.size() == n_live
++				&& (has_left ? (tl_plan->left.size() == 9 && memcmp(tl_plan->left.data(), L_.mdata, 9 * sizeof(RFLOAT)) == 0)
++				             : tl_plan->left.empty()))
++		{
++			bool live_ok = true;
++			const char *lv = tl_plan->live.data();
++			size_t i = 0;
++#if defined(__AVX512F__) && !defined(ACC_DOUBLE_PRECISION)
++			if (sizeof(RFLOAT) == sizeof(double))
++			{
++				const __m512d vzero = _mm512_setzero_pd();
++				const __m128i vz8 = _mm_setzero_si128();
++				for (; i + 8 <= n_live; i += 8)
++				{
++					__mmask8 m_pdf = _mm512_cmp_pd_mask(_mm512_loadu_pd(pdf_ptr + i), vzero, _CMP_GT_OQ);
++					__m128i vlv = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(lv + i));
++					uint8_t m_lv = (uint8_t)(_mm_movemask_epi8(_mm_cmpeq_epi8(vlv, vz8)) ^ 0xff);
++					if ((uint8_t)m_pdf != m_lv) { live_ok = false; break; }
++				}
++			}
++#endif
++			if (live_ok)
++				for (; i < n_live; i++)
++					if ((pdf_ptr[i] > (RFLOAT)0.) != (lv[i] != 0)) { live_ok = false; break; }
++			if (live_ok
++					&& TTCoarsePlan::sameBits(tl_plan->rot, sampling.rot_angles)
++					&& TTCoarsePlan::sameBits(tl_plan->tilt, sampling.tilt_angles)
++					&& TTCoarsePlan::sameBits(tl_plan->psi, sampling.psi_angles))
++			{
++				tt_plan = tl_plan;
++				tl_hit = true;
++			}
++		}
++		if (!tl_hit)
  		{
 -			std::lock_guard<std::mutex> lock(tt_plan_cache.mutex);
-+			tt_plan = tl_plan;
-+		}
-+		else
-+		{
+-			for (int i = 0; i < TTPlanCache::SLOTS; i++)
+-				kept[i] = tt_plan_cache.slot[i];
++			tt_live.resize(n_live);
++			for (size_t i = 0; i < n_live; i++)
++				tt_live[i] = (pdf_ptr[i] > (RFLOAT)0.);
++			if (has_left)
++				tt_left.assign(L_.mdata, L_.mdata + 9);
 +			std::shared_ptr<const TTCoarsePlan> kept[TTPlanCache::SLOTS];
 +			{
 +				std::lock_guard<std::mutex> lock(tt_plan_cache.mutex);
 +				for (int i = 0; i < TTPlanCache::SLOTS; i++)
 +					kept[i] = tt_plan_cache.slot[i];
 +			}
- 			for (int i = 0; i < TTPlanCache::SLOTS; i++)
--				kept[i] = tt_plan_cache.slot[i];
++			for (int i = 0; i < TTPlanCache::SLOTS; i++)
 +				if (kept[i] && kept[i]->builtFrom(tt_scalars, tt_live, tt_left, sampling))
 +				{
 +					tt_plan = kept[i];
@@ -39,3 +95,26 @@
  		if (tt_plan && tt_plan_cache.mode != 2)
  		{
  			orientation_num = tt_plan->iorientclasses.size();
+-			iorientclasses.freeIfSet();
+-			iorientclasses.setSize(orientation_num);
+-			iorientclasses.hostAlloc();
++			if (iorientclasses.getHostPtr() == NULL || iorientclasses.getSize() != orientation_num)
++			{
++				iorientclasses.freeIfSet();
++				iorientclasses.setSize(orientation_num);
++				iorientclasses.hostAlloc();
++			}
+ 			memcpy(~iorientclasses, tt_plan->iorientclasses.data(), orientation_num * sizeof(long unsigned));
+ 			iorientclasses.putOnDevice();
+-			eulers.freeIfSet();
+-			eulers.setSize(orientation_num * 9);
+-			eulers.hostAlloc();
++			if (eulers.getHostPtr() == NULL || eulers.getSize() != orientation_num * 9)
++			{
++				eulers.freeIfSet();
++				eulers.setSize(orientation_num * 9);
++				eulers.hostAlloc();
++			}
+ 			memcpy(~eulers, tt_plan->eulers.data(), orientation_num * 9 * sizeof(XFLOAT));
+ 			eulers.deviceAlloc();
+ 			return;
