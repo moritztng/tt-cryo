@@ -1,0 +1,94 @@
+--- a/src/acc/cpu/cpu_kernels/helper.h
++++ b/src/acc/cpu/cpu_kernels/helper.h
+@@ -207,6 +207,71 @@ void exponentiate(
+ 	}
+ }
+ 
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++#pragma GCC push_options
++#pragma GCC target("avx512f")
++static __attribute__((noinline)) void tt_collect2jobs_2d_f32_avx512(
++		int grid_size,
++		const float *__restrict__ g_oo_otrans_x,
++		const float *__restrict__ g_oo_otrans_y,
++		const float *__restrict__ g_myp_oo_otrans_x2y2z2,
++		const float *__restrict__ g_i_weights,
++		float op_significant_weight,
++		float op_sum_weight,
++		float *__restrict__ g_o_weights,
++		float *__restrict__ g_thr_wsum_prior_offsetx_class,
++		float *__restrict__ g_thr_wsum_prior_offsety_class,
++		float *__restrict__ g_thr_wsum_sigma2_offset,
++		const unsigned long *__restrict__ d_trans_idx,
++		const unsigned long *__restrict__ d_job_idx,
++		const unsigned long *__restrict__ d_job_num)
++{
++	const __m512 vsig = _mm512_set1_ps(op_significant_weight);
++	const float inv_sum = 1.0f / op_sum_weight;
++	for (int bid = 0; bid < grid_size; bid++) {
++		const unsigned long pos = d_job_idx[bid];
++		const unsigned long job_size = d_job_num[bid];
++		const float *__restrict__ w_ptr = g_i_weights + pos;
++		const unsigned long *__restrict__ t_ptr = d_trans_idx + pos;
++		float sum_w = 0.0f, sum_x = 0.0f, sum_y = 0.0f, sum_s2 = 0.0f;
++		unsigned long i = 0;
++		for (; i + 16 <= job_size; i += 16) {
++			__m512 vw = _mm512_loadu_ps(w_ptr + i);
++			__mmask16 m = _mm512_cmp_ps_mask(vw, vsig, _CMP_GE_OQ);
++			if (!m) continue;
++			unsigned mm = (unsigned)m;
++			do {
++				int lane = __builtin_ctz(mm);
++				mm &= (mm - 1);
++				const unsigned long idx = i + (unsigned long)lane;
++				const float w = w_ptr[idx] * inv_sum;
++				const unsigned long iy = t_ptr[idx];
++				sum_w  += w;
++				sum_x  += w * g_oo_otrans_x[iy];
++				sum_y  += w * g_oo_otrans_y[iy];
++				sum_s2 += w * g_myp_oo_otrans_x2y2z2[iy];
++			} while (mm);
++		}
++		for (; i < job_size; i++) {
++			float w = w_ptr[i];
++			if (w >= op_significant_weight) {
++				w *= inv_sum;
++				const unsigned long iy = t_ptr[i];
++				sum_w  += w;
++				sum_x  += w * g_oo_otrans_x[iy];
++				sum_y  += w * g_oo_otrans_y[iy];
++				sum_s2 += w * g_myp_oo_otrans_x2y2z2[iy];
++			}
++		}
++		g_o_weights[bid] = sum_w;
++		g_thr_wsum_sigma2_offset[bid] = sum_s2;
++		g_thr_wsum_prior_offsetx_class[bid] = sum_x;
++		g_thr_wsum_prior_offsety_class[bid] = sum_y;
++	}
++}
++#pragma GCC pop_options
++#endif
++
+ template<bool DATA3D>
+ void collect2jobs(  int     grid_size,
+ 					int		block_size,
+@@ -233,6 +294,19 @@ void collect2jobs(  int     grid_size,
+ 					unsigned long *d_job_num
+ 				)
+ {
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(ACC_DOUBLE_PRECISION)
++	if (!DATA3D && sizeof(XFLOAT) == sizeof(float) && __builtin_cpu_supports("avx512f"))
++	{
++		tt_collect2jobs_2d_f32_avx512(
++			grid_size, (const float *)g_oo_otrans_x, (const float *)g_oo_otrans_y,
++			(const float *)g_myp_oo_otrans_x2y2z2, (const float *)g_i_weights,
++			(float)op_significant_weight, (float)op_sum_weight,
++			(float *)g_o_weights, (float *)g_thr_wsum_prior_offsetx_class,
++			(float *)g_thr_wsum_prior_offsety_class, (float *)g_thr_wsum_sigma2_offset,
++			d_trans_idx, d_job_idx, d_job_num);
++		return;
++	}
++#endif
+ 	// block id
+ 	for (int bid=0; bid < grid_size; bid++) {
+ 
