@@ -9,7 +9,7 @@ TT_RELION_WAVG_SIMD=0 falls back to the scalar loop for same-binary A/B testing.
 
 --- a/src/acc/cpu/cpu_kernels/wavg.h
 +++ b/src/acc/cpu/cpu_kernels/wavg.h
-@@ -11,6 +11,212 @@
+@@ -11,6 +11,330 @@
  #include "src/acc/cpu/cpu_kernels/helper.h"
  #include "src/acc/tt/tt_profile.h"
  
@@ -51,11 +51,18 @@ TT_RELION_WAVG_SIMD=0 falls back to the scalar loop for same-binary A/B testing.
 +	const size_t img_xy = (size_t)xSize * (size_t)ySize;
 +	const size_t nlive = zrows.live.size();
 +	const int nx = zrows.n, ny = zrows.ny;
-+	const XFLOAT *gr0 = &zrows.gr[(size_t)zrows.live[0] * nx];
-+	const XFLOAT *gi0 = &zrows.gi[(size_t)zrows.live[0] * nx];
-+	const size_t t0 = zrows.rep[zrows.live[0]];
-+	const XFLOAT *cy0_tab = zrows.cos_y + t0 * ny;
-+	const XFLOAT *sy0_tab = zrows.sin_y + t0 * ny;
++	const XFLOAT *gr_s[8], *gi_s[8], *cy_s[8], *sy_s[8];
++	const size_t nstack = nlive < 8 ? nlive : 8;
++	for (size_t k = 0; k < nstack; k++) {
++		const size_t lk = (size_t)zrows.live[k];
++		const size_t tk = zrows.rep[lk];
++		gr_s[k] = &zrows.gr[lk * nx];
++		gi_s[k] = &zrows.gi[lk * nx];
++		cy_s[k] = zrows.cos_y + tk * ny;
++		sy_s[k] = zrows.sin_y + tk * ny;
++	}
++	const XFLOAT *gr0 = gr_s[0];
++	const XFLOAT *gi0 = gi_s[0];
 +
 +	const __m512 v_idx0 = _mm512_setr_ps(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
 +	const __m512 v_zero = _mm512_setzero_ps();
@@ -85,8 +92,16 @@ TT_RELION_WAVG_SIMD=0 falls back to the scalar loop for same-binary A/B testing.
 +			}
 +		}
 +		const int ay = y < 0 ? -y : y;
-+		const __m512 v_cy0 = _mm512_set1_ps(cy0_tab[ay]);
-+		const __m512 v_sy0 = _mm512_set1_ps(y < 0 ? -sy0_tab[ay] : sy0_tab[ay]);
++		const bool yneg = y < 0;
++		const __m512 v_cy0 = _mm512_set1_ps(cy_s[0][ay]);
++		const __m512 v_sy0 = _mm512_set1_ps(yneg ? -sy_s[0][ay] : sy_s[0][ay]);
++		__m512 v_cy_s[8], v_sy_s[8];
++		if (nstack > 1) {
++			for (size_t k = 1; k < nstack; k++) {
++				v_cy_s[k] = _mm512_set1_ps(cy_s[k][ay]);
++				v_sy_s[k] = _mm512_set1_ps(yneg ? -sy_s[k][ay] : sy_s[k][ay]);
++			}
++		}
 +		const __m512 v_e1y = _mm512_set1_ps(e1 * y);
 +		const __m512 v_e4y = _mm512_set1_ps(e4 * y);
 +		const __m512 v_e7y = _mm512_set1_ps(e7 * y);
@@ -94,15 +109,112 @@ TT_RELION_WAVG_SIMD=0 falls back to the scalar loop for same-binary A/B testing.
 +		const XFLOAT *ci = ref_v ? ref_v + img_xy + pixel : NULL;
 +		XFLOAT *crw = ref_v ? ref_v + pixel : NULL;
 +		XFLOAT *ciw = ref_v ? ref_v + img_xy + pixel : NULL;
++		const XFLOAT *img_r = g_img_real + pixel;
++		const XFLOAT *img_i = g_img_imag + pixel;
++		const XFLOAT *ctf_p = g_ctfs + pixel;
++		XFLOAT *wp_p = g_wdiff2s_parts + pixel;
++		XFLOAT *xa_p = g_wdiff2s_XA + pixel;
++		XFLOAT *aa_p = g_wdiff2s_AA + pixel;
 +
-+		for (int x = xstart; x < xend; x += 16) {
-+			const int rem = xend - x;
-+			const __mmask16 km = rem >= 16 ? (uint16_t)0xFFFF : (uint16_t)((1u << rem) - 1u);
-+			__m512 vrr, vri;
-+			if (ref_read) {
-+				vrr = _mm512_maskz_loadu_ps(km, cr + x);
-+				vri = _mm512_maskz_loadu_ps(km, ci + x);
-+			} else {
++		if (ref_read) {
++			int x = xstart;
++			for (; x + 16 <= xend; x += 16) {
++				__m512 vrr = _mm512_loadu_ps(cr + x);
++				__m512 vri = _mm512_loadu_ps(ci + x);
++				if (REFCTF) {
++					__m512 vctf = _mm512_loadu_ps(ctf_p + x);
++					vrr = _mm512_mul_ps(vrr, vctf);
++					vri = _mm512_mul_ps(vri, vctf);
++				} else {
++					vrr = _mm512_mul_ps(vrr, v_ps);
++					vri = _mm512_mul_ps(vri, v_ps);
++				}
++				__m512 vr0 = _mm512_loadu_ps(gr0 + x);
++				__m512 vi0 = _mm512_loadu_ps(gi0 + x);
++				__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr0, v_cy0), _mm512_mul_ps(vi0, v_sy0));
++				__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi0, v_cy0), _mm512_mul_ps(vr0, v_sy0));
++				for (size_t k = 1; k < nstack; k++) {
++					__m512 vrk = _mm512_loadu_ps(gr_s[k] + x);
++					__m512 vik = _mm512_loadu_ps(gi_s[k] + x);
++					vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cy_s[k]), _mm512_mul_ps(vik, v_sy_s[k])));
++					vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cy_s[k]), _mm512_mul_ps(vrk, v_sy_s[k])));
++				}
++				for (size_t k = nstack; k < nlive; k++) {
++					const size_t tk = zrows.rep[zrows.live[k]];
++					const __m512 v_cyk = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++					const __m512 v_syk = _mm512_set1_ps(yneg ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++					__m512 vrk = _mm512_loadu_ps(&zrows.gr[(size_t)zrows.live[k] * nx] + x);
++					__m512 vik = _mm512_loadu_ps(&zrows.gi[(size_t)zrows.live[k] * nx] + x);
++					vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk), _mm512_mul_ps(vik, v_syk)));
++					vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk), _mm512_mul_ps(vrk, v_syk)));
++				}
++				__m512 vir = _mm512_loadu_ps(img_r + x);
++				__m512 vii = _mm512_loadu_ps(img_i + x);
++				__m512 vtr = _mm512_sub_ps(_mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii));
++				__m512 vti = _mm512_add_ps(_mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir));
++				__m512 vxa = _mm512_add_ps(_mm512_mul_ps(vrr, vtr), _mm512_mul_ps(vri, vti));
++				__m512 vaa = _mm512_add_ps(_mm512_mul_ps(vrr, vrr), _mm512_mul_ps(vri, vri));
++				__m512 vxx = _mm512_add_ps(_mm512_mul_ps(vir, vir), _mm512_mul_ps(vii, vii));
++				__m512 vwp = _mm512_add_ps(_mm512_loadu_ps(wp_p + x),
++				                           _mm512_sub_ps(_mm512_mul_ps(v_sw, _mm512_add_ps(vaa, vxx)), _mm512_mul_ps(v_two, vxa)));
++				__m512 vwxa = _mm512_add_ps(_mm512_loadu_ps(xa_p + x), vxa);
++				__m512 vwaa = _mm512_add_ps(_mm512_loadu_ps(aa_p + x), _mm512_mul_ps(v_sw, vaa));
++				_mm512_storeu_ps(wp_p + x, vwp);
++				_mm512_storeu_ps(xa_p + x, vwxa);
++				_mm512_storeu_ps(aa_p + x, vwaa);
++			}
++			if (x < xend) {
++				const int rem = xend - x;
++				const __mmask16 km = (uint16_t)((1u << rem) - 1u);
++				__m512 vrr = _mm512_maskz_loadu_ps(km, cr + x);
++				__m512 vri = _mm512_maskz_loadu_ps(km, ci + x);
++				if (REFCTF) {
++					__m512 vctf = _mm512_maskz_loadu_ps(km, ctf_p + x);
++					vrr = _mm512_mul_ps(vrr, vctf);
++					vri = _mm512_mul_ps(vri, vctf);
++				} else {
++					vrr = _mm512_mul_ps(vrr, v_ps);
++					vri = _mm512_mul_ps(vri, v_ps);
++				}
++				__m512 vr0 = _mm512_maskz_loadu_ps(km, gr0 + x);
++				__m512 vi0 = _mm512_maskz_loadu_ps(km, gi0 + x);
++				__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr0, v_cy0), _mm512_mul_ps(vi0, v_sy0));
++				__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi0, v_cy0), _mm512_mul_ps(vr0, v_sy0));
++				for (size_t k = 1; k < nstack; k++) {
++					__m512 vrk = _mm512_maskz_loadu_ps(km, gr_s[k] + x);
++					__m512 vik = _mm512_maskz_loadu_ps(km, gi_s[k] + x);
++					vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cy_s[k]), _mm512_mul_ps(vik, v_sy_s[k])));
++					vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cy_s[k]), _mm512_mul_ps(vrk, v_sy_s[k])));
++				}
++				for (size_t k = nstack; k < nlive; k++) {
++					const size_t tk = zrows.rep[zrows.live[k]];
++					const __m512 v_cyk = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++					const __m512 v_syk = _mm512_set1_ps(yneg ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++					__m512 vrk = _mm512_maskz_loadu_ps(km, &zrows.gr[(size_t)zrows.live[k] * nx] + x);
++					__m512 vik = _mm512_maskz_loadu_ps(km, &zrows.gi[(size_t)zrows.live[k] * nx] + x);
++					vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk), _mm512_mul_ps(vik, v_syk)));
++					vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk), _mm512_mul_ps(vrk, v_syk)));
++				}
++				__m512 vir = _mm512_maskz_loadu_ps(km, img_r + x);
++				__m512 vii = _mm512_maskz_loadu_ps(km, img_i + x);
++				__m512 vtr = _mm512_sub_ps(_mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii));
++				__m512 vti = _mm512_add_ps(_mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir));
++				__m512 vxa = _mm512_add_ps(_mm512_mul_ps(vrr, vtr), _mm512_mul_ps(vri, vti));
++				__m512 vaa = _mm512_add_ps(_mm512_mul_ps(vrr, vrr), _mm512_mul_ps(vri, vri));
++				__m512 vxx = _mm512_add_ps(_mm512_mul_ps(vir, vir), _mm512_mul_ps(vii, vii));
++				__m512 vwp = _mm512_add_ps(_mm512_maskz_loadu_ps(km, wp_p + x),
++				                           _mm512_sub_ps(_mm512_mul_ps(v_sw, _mm512_add_ps(vaa, vxx)), _mm512_mul_ps(v_two, vxa)));
++				__m512 vwxa = _mm512_add_ps(_mm512_maskz_loadu_ps(km, xa_p + x), vxa);
++				__m512 vwaa = _mm512_add_ps(_mm512_maskz_loadu_ps(km, aa_p + x), _mm512_mul_ps(v_sw, vaa));
++				_mm512_mask_storeu_ps(wp_p + x, km, vwp);
++				_mm512_mask_storeu_ps(xa_p + x, km, vwxa);
++				_mm512_mask_storeu_ps(aa_p + x, km, vwaa);
++			}
++		} else {
++			for (int x = xstart; x < xend; x += 16) {
++				const int rem = xend - x;
++				const __mmask16 km = rem >= 16 ? (uint16_t)0xFFFF : (uint16_t)((1u << rem) - 1u);
++				__m512 vrr, vri;
 +				__m512 vx = _mm512_add_ps(_mm512_set1_ps((XFLOAT)x), v_idx0);
 +				__m512 vxp = _mm512_mul_ps(_mm512_add_ps(_mm512_mul_ps(v_e0, vx), v_e1y), v_pf);
 +				__m512 vyp = _mm512_mul_ps(_mm512_add_ps(_mm512_mul_ps(v_e3, vx), v_e4y), v_pf);
@@ -175,42 +287,48 @@ TT_RELION_WAVG_SIMD=0 falls back to the scalar loop for same-binary A/B testing.
 +					_mm512_mask_storeu_ps(crw + x, km, vrr);
 +					_mm512_mask_storeu_ps(ciw + x, km, vri);
 +				}
++				if (REFCTF) {
++					__m512 vctf = _mm512_maskz_loadu_ps(km, ctf_p + x);
++					vrr = _mm512_mul_ps(vrr, vctf);
++					vri = _mm512_mul_ps(vri, vctf);
++				} else {
++					vrr = _mm512_mul_ps(vrr, v_ps);
++					vri = _mm512_mul_ps(vri, v_ps);
++				}
++				__m512 vr0 = _mm512_maskz_loadu_ps(km, gr0 + x);
++				__m512 vi0 = _mm512_maskz_loadu_ps(km, gi0 + x);
++				__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr0, v_cy0), _mm512_mul_ps(vi0, v_sy0));
++				__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi0, v_cy0), _mm512_mul_ps(vr0, v_sy0));
++				for (size_t k = 1; k < nstack; k++) {
++					__m512 vrk = _mm512_maskz_loadu_ps(km, gr_s[k] + x);
++					__m512 vik = _mm512_maskz_loadu_ps(km, gi_s[k] + x);
++					vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cy_s[k]), _mm512_mul_ps(vik, v_sy_s[k])));
++					vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cy_s[k]), _mm512_mul_ps(vrk, v_sy_s[k])));
++				}
++				for (size_t k = nstack; k < nlive; k++) {
++					const size_t tk = zrows.rep[zrows.live[k]];
++					const __m512 v_cyk = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
++					const __m512 v_syk = _mm512_set1_ps(yneg ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
++					__m512 vrk = _mm512_maskz_loadu_ps(km, &zrows.gr[(size_t)zrows.live[k] * nx] + x);
++					__m512 vik = _mm512_maskz_loadu_ps(km, &zrows.gi[(size_t)zrows.live[k] * nx] + x);
++					vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk), _mm512_mul_ps(vik, v_syk)));
++					vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk), _mm512_mul_ps(vrk, v_syk)));
++				}
++				__m512 vir = _mm512_maskz_loadu_ps(km, img_r + x);
++				__m512 vii = _mm512_maskz_loadu_ps(km, img_i + x);
++				__m512 vtr = _mm512_sub_ps(_mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii));
++				__m512 vti = _mm512_add_ps(_mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir));
++				__m512 vxa = _mm512_add_ps(_mm512_mul_ps(vrr, vtr), _mm512_mul_ps(vri, vti));
++				__m512 vaa = _mm512_add_ps(_mm512_mul_ps(vrr, vrr), _mm512_mul_ps(vri, vri));
++				__m512 vxx = _mm512_add_ps(_mm512_mul_ps(vir, vir), _mm512_mul_ps(vii, vii));
++				__m512 vwp = _mm512_add_ps(_mm512_maskz_loadu_ps(km, wp_p + x),
++				                           _mm512_sub_ps(_mm512_mul_ps(v_sw, _mm512_add_ps(vaa, vxx)), _mm512_mul_ps(v_two, vxa)));
++				__m512 vwxa = _mm512_add_ps(_mm512_maskz_loadu_ps(km, xa_p + x), vxa);
++				__m512 vwaa = _mm512_add_ps(_mm512_maskz_loadu_ps(km, aa_p + x), _mm512_mul_ps(v_sw, vaa));
++				_mm512_mask_storeu_ps(wp_p + x, km, vwp);
++				_mm512_mask_storeu_ps(xa_p + x, km, vwxa);
++				_mm512_mask_storeu_ps(aa_p + x, km, vwaa);
 +			}
-+			if (REFCTF) {
-+				__m512 vctf = _mm512_maskz_loadu_ps(km, g_ctfs + pixel + x);
-+				vrr = _mm512_mul_ps(vrr, vctf);
-+				vri = _mm512_mul_ps(vri, vctf);
-+			} else {
-+				vrr = _mm512_mul_ps(vrr, v_ps);
-+				vri = _mm512_mul_ps(vri, v_ps);
-+			}
-+			__m512 vr0 = _mm512_maskz_loadu_ps(km, gr0 + x);
-+			__m512 vi0 = _mm512_maskz_loadu_ps(km, gi0 + x);
-+			__m512 vzr = _mm512_sub_ps(_mm512_mul_ps(vr0, v_cy0), _mm512_mul_ps(vi0, v_sy0));
-+			__m512 vzi = _mm512_add_ps(_mm512_mul_ps(vi0, v_cy0), _mm512_mul_ps(vr0, v_sy0));
-+			for (size_t k = 1; k < nlive; k++) {
-+				const size_t tk = zrows.rep[zrows.live[k]];
-+				const __m512 v_cyk = _mm512_set1_ps(zrows.cos_y[tk * ny + ay]);
-+				const __m512 v_syk = _mm512_set1_ps(y < 0 ? -zrows.sin_y[tk * ny + ay] : zrows.sin_y[tk * ny + ay]);
-+				__m512 vrk = _mm512_maskz_loadu_ps(km, &zrows.gr[(size_t)zrows.live[k] * nx] + x);
-+				__m512 vik = _mm512_maskz_loadu_ps(km, &zrows.gi[(size_t)zrows.live[k] * nx] + x);
-+				vzr = _mm512_add_ps(vzr, _mm512_sub_ps(_mm512_mul_ps(vrk, v_cyk), _mm512_mul_ps(vik, v_syk)));
-+				vzi = _mm512_add_ps(vzi, _mm512_add_ps(_mm512_mul_ps(vik, v_cyk), _mm512_mul_ps(vrk, v_syk)));
-+			}
-+			__m512 vir = _mm512_maskz_loadu_ps(km, g_img_real + pixel + x);
-+			__m512 vii = _mm512_maskz_loadu_ps(km, g_img_imag + pixel + x);
-+			__m512 vtr = _mm512_sub_ps(_mm512_mul_ps(vzr, vir), _mm512_mul_ps(vzi, vii));
-+			__m512 vti = _mm512_add_ps(_mm512_mul_ps(vzr, vii), _mm512_mul_ps(vzi, vir));
-+			__m512 vxa = _mm512_add_ps(_mm512_mul_ps(vrr, vtr), _mm512_mul_ps(vri, vti));
-+			__m512 vaa = _mm512_add_ps(_mm512_mul_ps(vrr, vrr), _mm512_mul_ps(vri, vri));
-+			__m512 vxx = _mm512_add_ps(_mm512_mul_ps(vir, vir), _mm512_mul_ps(vii, vii));
-+			__m512 vwp = _mm512_add_ps(_mm512_maskz_loadu_ps(km, g_wdiff2s_parts + pixel + x),
-+			                           _mm512_sub_ps(_mm512_mul_ps(v_sw, _mm512_add_ps(vaa, vxx)), _mm512_mul_ps(v_two, vxa)));
-+			__m512 vwxa = _mm512_add_ps(_mm512_maskz_loadu_ps(km, g_wdiff2s_XA + pixel + x), vxa);
-+			__m512 vwaa = _mm512_add_ps(_mm512_maskz_loadu_ps(km, g_wdiff2s_AA + pixel + x), _mm512_mul_ps(v_sw, vaa));
-+			_mm512_mask_storeu_ps(g_wdiff2s_parts + pixel + x, km, vwp);
-+			_mm512_mask_storeu_ps(g_wdiff2s_XA + pixel + x, km, vwxa);
-+			_mm512_mask_storeu_ps(g_wdiff2s_AA + pixel + x, km, vwaa);
 +		}
 +		pixel += (size_t)xSize;
 +	}
@@ -222,7 +340,7 @@ TT_RELION_WAVG_SIMD=0 falls back to the scalar loop for same-binary A/B testing.
  namespace CpuKernels
  {
  
-@@ -94,6 +300,20 @@
+@@ -94,6 +418,20 @@
  
  		XFLOAT weight_norm_inverse = (XFLOAT) 1.0 / weight_norm;
  		if (sumsThroughZ()) zrows.orientation(g_weights + bid * trans_num, significant_weight, weight_norm_inverse);
