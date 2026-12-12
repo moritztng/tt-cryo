@@ -1,0 +1,143 @@
+diff --git a/src/backprojector.cpp b/src/backprojector.cpp
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -1784,40 +1784,118 @@
+ 	if (do_map)
+ 	{
+ 		// Then, add the inverse of tau2-spectrum values to the weight
+-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM_PARALLEL(Fconv)
+- 		{
+-			int r2 = kp * kp + ip * ip + jp * jp;
+-			if (r2 < max_r2)
++		const long int fz = (long int)ZSIZE(Fconv);
++		const long int fy = (long int)YSIZE(Fconv);
++		const long int fx = (long int)XSIZE(Fconv);
++		const int r_thr = std::max(1, reconThreads());
++		if (max_r2 > 0)
++		{
++			const int max_ires = ROUND(sqrt((RFLOAT)(max_r2 - 1)) / padding_factor);
++			const long int tau2_sz = (long int)XSIZE(tau2);
++			std::vector<RFLOAT> invtau2_tab((size_t)(max_ires + 1), (RFLOAT)0.);
++			std::vector<unsigned char> tau2_zero((size_t)(max_ires + 1), 0);
++			bool any_zero = false;
++			const RFLOAT os_fudge = oversampling_correction * tau2_fudge;
++			for (int s = 0; s <= max_ires; s++)
+ 			{
+-				int ires = ROUND(sqrt((RFLOAT)r2) / padding_factor);
+-				RFLOAT invw = DIRECT_A3D_ELEM(Fweight, k, i, j);
+-
+-				RFLOAT invtau2;
+-				if (DIRECT_A1D_ELEM(tau2, ires) > 0.)
++				const RFLOAT t = (s < tau2_sz) ? DIRECT_A1D_ELEM(tau2, s) : (RFLOAT)0.;
++				if (t > 0.)
+ 				{
+-					// Calculate inverse of tau2
+-					invtau2 = 1. / (oversampling_correction * tau2_fudge * DIRECT_A1D_ELEM(tau2, ires));
++					invtau2_tab[(size_t)s] = (RFLOAT)1. / (os_fudge * t);
+ 				}
+-				else if (DIRECT_A1D_ELEM(tau2, ires) < 1e-20)
++				else if (t < 1e-20)
+ 				{
+-					// If tau2 is zero, use small value instead
+-					if (invw > 1e-20) invtau2 = 1./ ( 0.001 * invw);
+-					else invtau2 = 0.;
++					tau2_zero[(size_t)s] = 1;
++					if (s >= minres_map) any_zero = true;
+ 				}
+ 				else
+ 				{
+ 					std::cerr << " tau2= " << tau2 << std::endl;
+ 					REPORT_ERROR("ERROR BackProjector::reconstruct: Negative or zero values encountered for tau2 spectrum!");
+ 				}
++			}
++			std::vector<long int> r2_end((size_t)(max_ires + 1), (long int)max_r2);
++			for (int s = 0; s < max_ires; s++)
++			{
++				const RFLOAT thresh = ((RFLOAT)s + (RFLOAT)0.5) * padding_factor;
++				long int r2 = (long int)ceil(thresh * thresh);
++				if (r2 < 0) r2 = 0;
++				while (r2 > 0 && ROUND(sqrt((RFLOAT)(r2 - 1)) / padding_factor) > s) r2--;
++				while (r2 < (long int)max_r2 && ROUND(sqrt((RFLOAT)r2) / padding_factor) <= s) r2++;
++				r2_end[(size_t)s] = (r2 < (long int)max_r2) ? r2 : (long int)max_r2;
++			}
++			const RFLOAT *inv_p = invtau2_tab.data();
++			const unsigned char *z_p = tau2_zero.data();
++			const long int *r2e_p = r2_end.data();
++			RFLOAT *fw_base = MULTIDIM_ARRAY(Fweight);
+ 
+-				// Only for (ires >= minres_map) add Wiener-filter like term
+-				if (ires >= minres_map)
++			#pragma omp parallel for schedule(static) num_threads(r_thr) if(MULTIDIM_SIZE(Fweight) >= ((size_t)1 << 18))
++			for (long int k = 0; k < fz; k++)
++			{
++				const long int kp = (k < fx) ? k : (k - fz);
++				const long int kp2 = kp * kp;
++				if (kp2 >= (long int)max_r2) continue;
++				for (long int i = 0; i < fy; i++)
+ 				{
+-					// Now add the inverse-of-tau2_class term
+-					invw += invtau2;
+-					// Store the new weight again in Fweight
+-					DIRECT_A3D_ELEM(Fweight, k, i, j) = invw;
++					const long int ip = (i < fx) ? i : (i - fy);
++					const long int kip2 = kp2 + ip * ip;
++					if (kip2 >= (long int)max_r2) continue;
++					const long int rem = (long int)max_r2 - kip2;
++					long int jmax = (long int)sqrt((double)rem);
++					while (jmax * jmax < rem) jmax++;
++					while (jmax > 0 && (jmax - 1) * (jmax - 1) >= rem) jmax--;
++					if (jmax > fx) jmax = fx;
++					RFLOAT * __restrict__ row = fw_base + (k * fy + i) * fx;
++					int s = ROUND(sqrt((RFLOAT)kip2) / padding_factor);
++					long int j = 0;
++					if (s < minres_map)
++					{
++						if (minres_map - 1 <= max_ires)
++						{
++							const long int need = r2e_p[minres_map - 1] - kip2;
++							if (need > 0)
++							{
++								j = (long int)sqrt((double)need);
++								while (j * j < need) j++;
++								while (j > 0 && (j - 1) * (j - 1) >= need) j--;
++							}
++							s = minres_map;
++						}
++						else
++						{
++							continue;
++						}
++					}
++					if (j >= jmax) continue;
++					long int r2 = kip2 + j * j;
++					long int r2_lim = r2e_p[s];
++					if (!any_zero)
++					{
++						RFLOAT c = inv_p[s];
++						for (; j < jmax; j++)
++						{
++							while (r2 >= r2_lim) { s++; r2_lim = r2e_p[s]; c = inv_p[s]; }
++							row[j] += c;
++							r2 += 2 * j + 1;
++						}
++					}
++					else
++					{
++						RFLOAT c = inv_p[s];
++						unsigned char is_z = z_p[s];
++						for (; j < jmax; j++)
++						{
++							while (r2 >= r2_lim) { s++; r2_lim = r2e_p[s]; c = inv_p[s]; is_z = z_p[s]; }
++							if (!is_z) row[j] += c;
++							else
++							{
++								const RFLOAT invw = row[j];
++								if (invw > 1e-20) row[j] = invw + (RFLOAT)1. / ((RFLOAT)0.001 * invw);
++							}
++							r2 += 2 * j + 1;
++						}
++					}
+ 				}
+ 			}
+ 		}
+ 	} //end if do_map
