@@ -1,0 +1,60 @@
+diff --git a/src/projector.h b/src/projector.h
+--- a/src/projector.h
++++ b/src/projector.h
+@@ -249,13 +249,39 @@
+ 	void decenter(MultidimArray<T> &Min, MultidimArray<T> &Mout, int my_rmax2)
+ 	{
+ 
+-		// Mout should already have the right size
+-		// Initialize to zero
+-		Mout.initZeros();
+-		FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM_PARALLEL(Mout)
++		// Mout should already have the right size; fill each row in a single
++		// parallel pass (memcpy inside sphere, memset outside) without a
++		// separate single-threaded Mout.initZeros().
++		const long int fz = (long int)ZSIZE(Mout);
++		const long int fy = (long int)YSIZE(Mout);
++		const long int fx = (long int)XSIZE(Mout);
++		const long int max_r2 = (long int)my_rmax2;
++		#pragma omp parallel for schedule(static) if((size_t)fz * (size_t)fy * (size_t)fx >= ((size_t)1 << 18))
++		for (long int k = 0; k < fz; k++)
+ 		{
+-			if (kp*kp + ip*ip + jp*jp <= my_rmax2)
+-				DIRECT_A3D_ELEM(Mout, k, i, j) = A3D_ELEM(Min, kp, ip, jp);
++			const long int kp = (k < fx) ? k : (k - fz);
++			const long int kp2 = kp * kp;
++			for (long int i = 0; i < fy; i++)
++			{
++				const long int ip = (i < fx) ? i : (i - fy);
++				const long int kip2 = kp2 + ip * ip;
++				T * __restrict__ dst = &DIRECT_A3D_ELEM(Mout, k, i, 0);
++				if (kip2 > max_r2)
++				{
++					std::memset(dst, 0, (size_t)fx * sizeof(T));
++					continue;
++				}
++				const long int rem = max_r2 - kip2;
++				long int jmax = (long int)std::sqrt((double)rem);
++				while ((jmax + 1) * (jmax + 1) <= rem) jmax++;
++				while (jmax * jmax > rem) jmax--;
++				long int ncopy = jmax + 1;
++				if (ncopy > fx) ncopy = fx;
++				const T * __restrict__ src = &A3D_ELEM(Min, kp, ip, 0);
++				std::memcpy(dst, src, (size_t)ncopy * sizeof(T));
++				if (ncopy < fx)
++					std::memset(dst + ncopy, 0, (size_t)(fx - ncopy) * sizeof(T));
++			}
+ 		}
+ 	}
+ 
+diff --git a/src/backprojector.cpp b/src/backprojector.cpp
+--- a/src/backprojector.cpp
++++ b/src/backprojector.cpp
+@@ -2093,7 +2093,6 @@
+ 
+ 		// Now do the actual reconstruction with the data array
+ 		// Apply the iteratively determined weight
+-		Fconv.initZeros(); // to remove any stuff from the input volume
+ 		Projector::decenter(data, Fconv, max_r2);
+ 		{
+ 			const size_t fc_n = MULTIDIM_SIZE(Fconv);
