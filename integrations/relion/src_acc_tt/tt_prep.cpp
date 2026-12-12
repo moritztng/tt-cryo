@@ -727,6 +727,12 @@ bool cache_enabled()
 	return on;
 }
 
+int cache_min_cur()
+{
+	static const int v = [] { const char *e = getenv("TT_RELION_PREP_CACHE_MIN_CUR"); return (e && e[0]) ? atoi(e) : 0; }();
+	return v;
+}
+
 namespace
 {
 struct ImgCacheEntry

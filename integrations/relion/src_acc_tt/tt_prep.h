@@ -218,6 +218,7 @@ public:
 // of unscaled (normcorr=1) full n x (n/2+1) Fnomask, Fimg, and power_img keyed by
 // (part_id, dx, dy, n), independent of cur. Bounded by TT_RELION_PREP_CACHE_MB (default 20480 MB).
 bool cache_enabled();
+int cache_min_cur();
 bool cache_can_store(long part_id, int n);
 bool cache_lookup_img_f64(long part_id, int dx, int dy, int cur, int n, float normcorr,
                           double *fnomask_out, double *fimg_out,
