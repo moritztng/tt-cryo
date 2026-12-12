@@ -1186,14 +1186,60 @@ void shift_operands_kchip_c(const float *xr, const float *xi, const float *w,
     }
 }
 
-void nx_f64_c(const float *xr, const float *xi, const float *w, double *nx_out, int N, int P) {
+void nx_f64_c(const float * __restrict__ xr, const float * __restrict__ xi,
+              const float * __restrict__ w, double * __restrict__ nx_out, int N, int P) {
     #pragma omp parallel for schedule(static) if(N >= 2 && (size_t)N * (size_t)P >= 32768)
     for (int i = 0; i < N; i++) {
-        const float *rx = xr + (size_t)i * (size_t)P;
-        const float *ix = xi + (size_t)i * (size_t)P;
-        const float *wx = w  + (size_t)i * (size_t)P;
+        const float * __restrict__ rx = xr + (size_t)i * (size_t)P;
+        const float * __restrict__ ix = xi + (size_t)i * (size_t)P;
+        const float * __restrict__ wx = w  + (size_t)i * (size_t)P;
         double nx = 0.0;
-        for (int p = 0; p < P; p++) {
+        int p = 0;
+#if defined(__AVX512F__)
+        __m512d acc0 = _mm512_setzero_pd();
+        __m512d acc1 = _mm512_setzero_pd();
+        for (; p + 16 <= P; p += 16) {
+            __m512d wd0  = _mm512_cvtps_pd(_mm256_loadu_ps(wx + p));
+            __m512d xrd0 = _mm512_cvtps_pd(_mm256_loadu_ps(rx + p));
+            __m512d xid0 = _mm512_cvtps_pd(_mm256_loadu_ps(ix + p));
+            __m512d sq0  = _mm512_fmadd_pd(xrd0, xrd0, _mm512_mul_pd(xid0, xid0));
+            acc0 = _mm512_fmadd_pd(wd0, sq0, acc0);
+
+            __m512d wd1  = _mm512_cvtps_pd(_mm256_loadu_ps(wx + p + 8));
+            __m512d xrd1 = _mm512_cvtps_pd(_mm256_loadu_ps(rx + p + 8));
+            __m512d xid1 = _mm512_cvtps_pd(_mm256_loadu_ps(ix + p + 8));
+            __m512d sq1  = _mm512_fmadd_pd(xrd1, xrd1, _mm512_mul_pd(xid1, xid1));
+            acc1 = _mm512_fmadd_pd(wd1, sq1, acc1);
+        }
+        for (; p + 8 <= P; p += 8) {
+            __m512d wd0  = _mm512_cvtps_pd(_mm256_loadu_ps(wx + p));
+            __m512d xrd0 = _mm512_cvtps_pd(_mm256_loadu_ps(rx + p));
+            __m512d xid0 = _mm512_cvtps_pd(_mm256_loadu_ps(ix + p));
+            __m512d sq0  = _mm512_fmadd_pd(xrd0, xrd0, _mm512_mul_pd(xid0, xid0));
+            acc0 = _mm512_fmadd_pd(wd0, sq0, acc0);
+        }
+        nx = _mm512_reduce_add_pd(_mm512_add_pd(acc0, acc1));
+#elif defined(__AVX2__) && defined(__FMA__)
+        __m256d acc0 = _mm256_setzero_pd();
+        __m256d acc1 = _mm256_setzero_pd();
+        for (; p + 8 <= P; p += 8) {
+            __m256d wd0  = _mm256_cvtps_pd(_mm_loadu_ps(wx + p));
+            __m256d xrd0 = _mm256_cvtps_pd(_mm_loadu_ps(rx + p));
+            __m256d xid0 = _mm256_cvtps_pd(_mm_loadu_ps(ix + p));
+            __m256d sq0  = _mm256_fmadd_pd(xrd0, xrd0, _mm256_mul_pd(xid0, xid0));
+            acc0 = _mm256_fmadd_pd(wd0, sq0, acc0);
+
+            __m256d wd1  = _mm256_cvtps_pd(_mm_loadu_ps(wx + p + 4));
+            __m256d xrd1 = _mm256_cvtps_pd(_mm_loadu_ps(rx + p + 4));
+            __m256d xid1 = _mm256_cvtps_pd(_mm_loadu_ps(ix + p + 4));
+            __m256d sq1  = _mm256_fmadd_pd(xrd1, xrd1, _mm256_mul_pd(xid1, xid1));
+            acc1 = _mm256_fmadd_pd(wd1, sq1, acc1);
+        }
+        double tmp[4];
+        _mm256_storeu_pd(tmp, _mm256_add_pd(acc0, acc1));
+        nx = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+#endif
+        for (; p < P; p++) {
             const double wd = (double)wx[p];
             const double xrd = (double)rx[p];
             const double xid = (double)ix[p];
