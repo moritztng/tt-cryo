@@ -155,7 +155,11 @@ def serve(vol, req, mem, make):
                 n_u16 = (vol.S**3 * 3 + 1) & ~1
                 out = np.ndarray((len(vol.org), n_u16), np.uint16, mem, 16)
                 if hasattr(vol, "read_cubes_bf16"):
-                    out[:] = vol.read_cubes_bf16()
+                    cubes = vol.read_cubes_bf16()
+                    t_c0 = time.perf_counter()
+                    out[:] = cubes
+                    if _READ_LOG:
+                        print(f"TTSS {os.getpid()} shm_copy={time.perf_counter() - t_c0:.3f}", file=sys.stderr, flush=True)
                 else:
                     f32 = vol.read_cubes().astype(np.float32)
                     u32 = f32.view(np.uint32)
