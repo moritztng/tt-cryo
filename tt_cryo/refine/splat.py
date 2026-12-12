@@ -105,21 +105,22 @@ def volume(sums, org, shape, init, C=CUBE):
     return out
 
 
-def fields(O, K, n, r):
+def fields(O, K, n, r, bf16=False):
     """The 32-bit words of a "splat" request as (name, dtype, shape) in order: eul, the image of each orientation's
     W, its number of terms, each term's image and weight, then the n images."""
+    rf = ("rows", np.uint32, (n, 2 * r + 1, r + 1)) if bf16 else ("rows", np.float32, (n, 2 * r + 1, r + 1, 2))
     return (("eul", np.float32, (O, 9)), ("wimg", np.int32, (O,)), ("cnt", np.int32, (O,)), ("timg", np.int32, (K,)),
-            ("tw", np.float32, (K,)), ("rows", np.float32, (n, 2 * r + 1, r + 1, 2)))
+            ("tw", np.float32, (K,)), rf)
 
 
-def words(O, K, n, r):
-    return sum(int(np.prod(shape)) for _, _, shape in fields(O, K, n, r))
+def words(O, K, n, r, bf16=False):
+    return sum(int(np.prod(shape)) for _, _, shape in fields(O, K, n, r, bf16=bf16))
 
 
-def views(mem, O, K, n, r):
+def views(mem, O, K, n, r, bf16=False):
     """The request's arrays on its memory, in fields() order."""
     out, at = [], 0
-    for _, dtype, shape in fields(O, K, n, r):
+    for _, dtype, shape in fields(O, K, n, r, bf16=bf16):
         out.append(np.ndarray(shape, dtype, mem, 4 * at))
         at += int(np.prod(shape))
     return out
@@ -133,12 +134,13 @@ def serve(vol, req, mem, make):
     Returns vol."""
     if req["op"] == "splat":
         O, K, n, r, pf, cap, icap = req["dims"]
-        if vol is None or (vol.r, vol.pf) != (r, pf):
+        bf16 = bool(req.get("bf16"))
+        if vol is None or (vol.r, vol.pf, getattr(vol, "bf16", False)) != (r, pf, bf16):
             if vol is not None and hasattr(vol, "close"):
                 vol.close()
                 vol = None
             vol = make(r, pf, cap, icap)
-        vol.batch(*views(mem, O, K, n, r))
+        vol.batch(*views(mem, O, K, n, r, bf16=bf16))
     elif req.get("compact"):
         hdr = np.ndarray((2,), np.int64, mem)
         if vol is None:
@@ -208,7 +210,7 @@ class Chip:
     stays in the chip's DRAM from batch to batch; a batch holds up to `planes` planes (nplanes()) and `images` images
     (fewer cost no rebuild)."""
 
-    def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024, procs=2, acc64=None):
+    def __init__(self, dev, r, pf=2, C=CUBE, planes=2048, images=1024, procs=2, acc64=None, bf16=None):
         import ttnn
         from tt_cryo.primitives import core_split
 
@@ -217,6 +219,9 @@ class Chip:
         if acc64 is None:
             acc64 = os.environ.get("TT_RELION_SPLAT_ACC64", "0") == "1"
         self.acc64 = bool(acc64)
+        if bf16 is None:
+            bf16 = os.environ.get("TT_RELION_SPLAT_BF16", "0") not in ("", "0")
+        self.bf16 = bool(bf16)
         self._vw = 6 if self.acc64 else 9                   # uint32 words per voxel (24 B vs 36 B)
         g = dev.compute_with_storage_grid_size()
         ncores, self.grid, cg1, cg2, _, _ = core_split.split_work_to_cores(g, g.x * g.y, 0)
@@ -245,7 +250,8 @@ class Chip:
         self._pred = {}                                     # (mode, r, pf) -> recent per-unit durations for SYNC_SLEEP
         self.slept_s = 0.0
         self.sync_spin_s = 0.0
-        row = ((self.r + 1) * 8 + 127) & ~63                # a source's row in L1 (reader.cpp SB); a plane reads TM + 1 at once
+        pbytes = 4 if self.bf16 else 8
+        row = ((self.r + 1) * pbytes + 127) & ~63           # a source's row in L1 (reader.cpp SB); a plane reads TM + 1 at once
         ob = int(self.tab.shape[-1]) * 4
 
         def _cb(i, page):
@@ -301,7 +307,7 @@ class Chip:
                 rt[x][y] = [first, n, nh]
             return ttnn.KernelDescriptor(
                 kernel_source=self.src, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=self.grid,
-                compile_time_args=args + [self.S, 8, mode, self.r, self.O * 12, ob, 5 * p, int(self.acc64)], runtime_args=rt,
+                compile_time_args=args + [self.S, 8, mode, self.r, self.O * 12, ob, 5 * p, int(self.acc64), int(self.bf16)], runtime_args=rt,
                 common_runtime_args=common,
                 config=self._cfg_descs[p])
 
@@ -344,7 +350,7 @@ class Chip:
         """Host.batch's arguments; nplanes(cnt) <= planes and len(rows) <= images."""
         from .fast_ops import splat_planes_fast
         n, R, W = len(rows), 2 * self.r + 1, self.r + 1
-        assert n <= self.I and np.shape(rows)[1:] == (R, W, 2)
+        assert n <= self.I and (np.shape(rows)[1:] == (R, W) if (self.bf16 and rows.dtype == np.uint32) else np.shape(rows)[1:] == (R, W, 2))
         t0 = time.perf_counter()
         hdr, nrm = self._hdr, self._nrm
         n_pl = splat_planes_fast(eul, self.pf, wimg, cnt, R, timg, tw, hdr, nrm)
@@ -362,9 +368,16 @@ class Chip:
         if nm_new < self._prev_m:
             nrm[0, nm_new:self._prev_m] = 0
         self._prev_m = nm_new
-        img = np.ascontiguousarray(rows, np.float32).reshape(n * R, W * 2)
+        if self.bf16:
+            if rows.dtype == np.uint32 and rows.ndim == 3:
+                img_u32 = np.ascontiguousarray(rows, np.uint32).reshape(n * R, W)
+            else:
+                from .fast_ops import pack_f32_to_bf16_u32
+                img_u32 = pack_f32_to_bf16_u32(rows).reshape(n * R, W)
+        else:
+            img_u32 = np.ascontiguousarray(rows, np.float32).reshape(n * R, W * 2).view(np.uint32)
         old_head, old_norm = self.head, self.norm
-        self.head, self.norm, img_t = self._put(hdr), self._put(nrm), self._put(img.view(np.uint32))
+        self.head, self.norm, img_t = self._put(hdr), self._put(nrm), self._put(img_u32)
         if old_head is not None:
             self.ttnn.deallocate(old_head)
         if old_norm is not None:

@@ -749,16 +749,24 @@ class _Server:
         """A batch of the back-projection into this chip's resident volume (device_server "splat"): arrays as
         splat.Host.batch takes them (eul, wimg, cnt, timg, tw, rows), cap / icap the planes and images a chip holds
         at once."""
-        from tt_cryo.refine import splat
+        from tt_cryo.refine import fast_ops, splat
         dims = (len(arrays[0]), len(arrays[3]), len(arrays[5]), r)
+        bf16 = os.environ.get("TT_RELION_SPLAT_BF16", "0") not in ("", "0")
 
         def fill(mem):
-            for v, a in zip(splat.views(mem, *dims), arrays):
-                v[:] = a
+            vs = splat.views(mem, *dims, bf16=bf16)
+            for i, (v, a) in enumerate(zip(vs, arrays)):
+                if bf16 and i == 5:
+                    fast_ops.pack_f32_to_bf16_u32(a, v)
+                else:
+                    v[:] = a
 
         with self.lock:
             self.splat_rp = (int(r), int(pf))
-            self._alone({"op": "splat", "dims": [*dims, pf, cap, icap]}, 4 * splat.words(*dims), fill)
+            req = {"op": "splat", "dims": [*dims, pf, cap, icap]}
+            if bf16:
+                req["bf16"] = 1
+            self._alone(req, 4 * splat.words(*dims, bf16=bf16), fill)
 
     def splat_read(self, shape, init):
         """This chip's back-projection volume, float64 [Z, Y, X, 3] in RELION's layout; the chip starts again from zero."""

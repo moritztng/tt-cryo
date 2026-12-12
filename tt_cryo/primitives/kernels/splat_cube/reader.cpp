@@ -285,7 +285,7 @@ inline uint32_t plane(uint32_t* v, const uint32_t* h, const int32_t* lo, uint32_
 // Helper for double-buffered image row reads on a single half-plane (a0, a1, strict).
 // run(page, x0, n, k, slot) starts the read of n pixels of that row from x0 as source k in buffer slot (0 or 1);
 // sync() waits for all pending reads.
-template <class RunSlot, class Sync>
+template <bool BF16 = false, class RunSlot, class Sync>
 inline uint32_t plane_half_db(uint32_t* v, const uint32_t* h, const int64_t* a0, const int64_t* a1, bool strict,
                               uint32_t T, uint32_t sh, uint32_t wsum_lo, uint32_t wsum_hi,
                               const int32_t* lo, uint32_t S, int32_t r, const int32_t* xm,
@@ -339,12 +339,15 @@ inline uint32_t plane_half_db(uint32_t* v, const uint32_t* h, const int64_t* a0,
             const uint32_t hk = h[22];
             const uint32_t* s0 = s_c[0];
             for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
-                if ((int32_t)w_c[2 * i] <= 0) continue;
+                const uint32_t wb = BF16 ? (w_c[i] << 16) : w_c[2 * i];
+                if ((int32_t)wb <= 0) continue;
                 uint32_t acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, p[10];
-                const int64_t re = fix(s0[2 * i]), im = fix(s0[2 * i + 1]);
+                const uint32_t rb = BF16 ? (s0[i] << 16) : s0[2 * i];
+                const uint32_t ib = BF16 ? (s0[i] & 0xffff0000u) : s0[2 * i + 1];
+                const int64_t re = fix(rb), im = fix(ib);
                 add96(acc, hk, (uint32_t)re, (uint32_t)(re >> 32));
                 add96(acc + 3, hk, (uint32_t)im, (uint32_t)(im >> 32));
-                const int64_t fw = fix(w_c[2 * i]);
+                const int64_t fw = fix(wb);
                 add96(acc + 6, hk, (uint32_t)fw, (uint32_t)(fw >> 32));
                 const int64_t f0 = rnd(acc, sh);
                 const int64_t f1 = strict ? -rnd(acc + 3, sh) : rnd(acc + 3, sh);
@@ -364,15 +367,18 @@ inline uint32_t plane_half_db(uint32_t* v, const uint32_t* h, const int64_t* a0,
             }
         } else {
             for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
-                if ((int32_t)w_c[2 * i] <= 0) continue;
+                const uint32_t wb = BF16 ? (w_c[i] << 16) : w_c[2 * i];
+                if ((int32_t)wb <= 0) continue;
                 uint32_t acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, p[10];
                 for (uint32_t k = 0; k < T; ++k) {
                     const uint32_t hk = h[22 + 2 * k];
-                    const int64_t re = fix(s_c[k][2 * i]), im = fix(s_c[k][2 * i + 1]);
+                    const uint32_t rb = BF16 ? (s_c[k][i] << 16) : s_c[k][2 * i];
+                    const uint32_t ib = BF16 ? (s_c[k][i] & 0xffff0000u) : s_c[k][2 * i + 1];
+                    const int64_t re = fix(rb), im = fix(ib);
                     add96(acc, hk, (uint32_t)re, (uint32_t)(re >> 32));
                     add96(acc + 3, hk, (uint32_t)im, (uint32_t)(im >> 32));
                 }
-                const int64_t fw = fix(w_c[2 * i]);
+                const int64_t fw = fix(wb);
                 const uint32_t fw_lo = (uint32_t)fw, fw_hi = (uint32_t)(fw >> 32);
                 add96(acc + 6, wsum_lo, fw_lo, fw_hi);
                 if (wsum_hi) {
@@ -411,7 +417,7 @@ inline uint32_t plane_half_db(uint32_t* v, const uint32_t* h, const int64_t* a0,
 
 // Fused orientation pair (half-plane 2*p and its mirror 2*p+1) from a single header h (2*p):
 // halves DRAM header reads + barriers and culls the non-intersecting half-plane via xc projection.
-template <class RunSlot, class Sync>
+template <bool BF16 = false, class RunSlot, class Sync>
 inline uint32_t plane_pair_db(uint32_t* v, const uint32_t* h, bool do_mirror, const int32_t* lo, uint32_t S, int32_t r,
                               const int32_t* xm, RunSlot&& run, Sync&& sync) {
     int64_t a0[3], a1[3];
@@ -440,12 +446,12 @@ inline uint32_t plane_pair_db(uint32_t* v, const uint32_t* h, bool do_mirror, co
 
     uint32_t n = 0;
     if (hit_p) {
-        n += plane_half_db(v, h, a0, a1, (h[18] & 1) != 0, T, sh, wsum_lo, wsum_hi, lo, S, r, xm, ym_p, dy, run, sync);
+        n += plane_half_db<BF16>(v, h, a0, a1, (h[18] & 1) != 0, T, sh, wsum_lo, wsum_hi, lo, S, r, xm, ym_p, dy, run, sync);
     }
     if (hit_m) {
         int64_t na0[3] = {-a0[0], -a0[1], -a0[2]};
         int64_t na1[3] = {-a1[0], -a1[1], -a1[2]};
-        n += plane_half_db(v, h, na0, na1, true, T, sh, wsum_lo, wsum_hi, lo, S, r, xm, ym_m, dy, run, sync);
+        n += plane_half_db<BF16>(v, h, na0, na1, true, T, sh, wsum_lo, wsum_hi, lo, S, r, xm, ym_m, dy, run, sync);
     }
     return n;
 }
@@ -568,7 +574,7 @@ inline uint32_t flt64_f32(int64_t x) {
     return sign | ((uint32_t)e << 23) | (m & 0x7fffffu);
 }
 
-template <class RunSlot, class Sync>
+template <bool BF16 = false, class RunSlot, class Sync>
 inline uint32_t plane_half_db64(int64_t* v, const uint32_t* h, const int64_t* a0, const int64_t* a1, bool strict,
                                 uint32_t T, uint32_t sh16, int64_t wsum16, const int32_t* lo, uint32_t S, int32_t r,
                                 const int32_t* xm, int32_t ym, int32_t dy, RunSlot&& run, Sync&& sync) {
@@ -625,11 +631,14 @@ inline uint32_t plane_half_db64(int64_t* v, const uint32_t* h, const int64_t* a0
             const uint32_t hk = hk16[0];
             const uint32_t* s0 = s_c[0];
             for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
-                if ((int32_t)w_c[2 * i] <= 0) continue;
-                const int64_t f0 = (mul_u17_i64(hk, fix18(s0[2 * i])) + half) >> sh16;
-                int64_t f1 = (mul_u17_i64(hk, fix18(s0[2 * i + 1])) + half) >> sh16;
+                const uint32_t wb = BF16 ? (w_c[i] << 16) : w_c[2 * i];
+                if ((int32_t)wb <= 0) continue;
+                const uint32_t rb = BF16 ? (s0[i] << 16) : s0[2 * i];
+                const uint32_t ib = BF16 ? (s0[i] & 0xffff0000u) : s0[2 * i + 1];
+                const int64_t f0 = (mul_u17_i64(hk, fix18(rb)) + half) >> sh16;
+                int64_t f1 = (mul_u17_i64(hk, fix18(ib)) + half) >> sh16;
                 if (strict) f1 = -f1;
-                const int64_t f2 = (mul_u17_i64(hk, fix18(w_c[2 * i])) + half) >> sh16;
+                const int64_t f2 = (mul_u17_i64(hk, fix18(wb)) + half) >> sh16;
                 const uint32_t c0 = (uint32_t)((int32_t)(X0 >> 40) - lo[0]);
                 const uint32_t c1 = (uint32_t)((int32_t)(X1 >> 40) - lo[1]);
                 const uint32_t c2 = (uint32_t)((int32_t)(X2 >> 40) - lo[2]);
@@ -642,17 +651,20 @@ inline uint32_t plane_half_db64(int64_t* v, const uint32_t* h, const int64_t* a0
             }
         } else {
             for (uint32_t i = 0; i < len_c; ++i, X0 += a0[0], X1 += a0[1], X2 += a0[2]) {
-                if ((int32_t)w_c[2 * i] <= 0) continue;
+                const uint32_t wb = BF16 ? (w_c[i] << 16) : w_c[2 * i];
+                if ((int32_t)wb <= 0) continue;
                 int64_t ar = 0, ai = 0;
                 for (uint32_t k = 0; k < T; ++k) {
                     const uint32_t hk = hk16[k];
-                    ar += mul_u17_i64(hk, fix18(s_c[k][2 * i]));
-                    ai += mul_u17_i64(hk, fix18(s_c[k][2 * i + 1]));
+                    const uint32_t rb = BF16 ? (s_c[k][i] << 16) : s_c[k][2 * i];
+                    const uint32_t ib = BF16 ? (s_c[k][i] & 0xffff0000u) : s_c[k][2 * i + 1];
+                    ar += mul_u17_i64(hk, fix18(rb));
+                    ai += mul_u17_i64(hk, fix18(ib));
                 }
                 const int64_t f0 = (ar + half) >> sh16;
                 int64_t f1 = (ai + half) >> sh16;
                 if (strict) f1 = -f1;
-                const int64_t f2 = (fix18(w_c[2 * i]) * wsum16 + half) >> sh16;
+                const int64_t f2 = (fix18(wb) * wsum16 + half) >> sh16;
                 const uint32_t c0 = (uint32_t)((int32_t)(X0 >> 40) - lo[0]);
                 const uint32_t c1 = (uint32_t)((int32_t)(X1 >> 40) - lo[1]);
                 const uint32_t c2 = (uint32_t)((int32_t)(X2 >> 40) - lo[2]);
@@ -673,7 +685,7 @@ inline uint32_t plane_half_db64(int64_t* v, const uint32_t* h, const int64_t* a0
     return n;
 }
 
-template <class RunSlot, class Sync>
+template <bool BF16 = false, class RunSlot, class Sync>
 inline uint32_t plane_pair_db64(int64_t* v, const uint32_t* h, bool do_mirror, const int32_t* lo, uint32_t S, int32_t r,
                                 const int32_t* xm, RunSlot&& run, Sync&& sync) {
     int64_t a0[3], a1[3];
@@ -702,12 +714,12 @@ inline uint32_t plane_pair_db64(int64_t* v, const uint32_t* h, bool do_mirror, c
 
     uint32_t n = 0;
     if (hit_p) {
-        n += plane_half_db64(v, h, a0, a1, (h[18] & 1) != 0, T, sh16, wsum16, lo, S, r, xm, ym_p, dy, run, sync);
+        n += plane_half_db64<BF16>(v, h, a0, a1, (h[18] & 1) != 0, T, sh16, wsum16, lo, S, r, xm, ym_p, dy, run, sync);
     }
     if (hit_m) {
         int64_t na0[3] = {-a0[0], -a0[1], -a0[2]};
         int64_t na1[3] = {-a1[0], -a1[1], -a1[2]};
-        n += plane_half_db64(v, h, na0, na1, true, T, sh16, wsum16, lo, S, r, xm, ym_m, dy, run, sync);
+        n += plane_half_db64<BF16>(v, h, na0, na1, true, T, sh16, wsum16, lo, S, r, xm, ym_m, dy, run, sync);
     }
     return n;
 }
@@ -731,14 +743,16 @@ void kernel_main() {
     // (Q = 0 and 5) and its own share of the deal; the normals and the deal are one copy that both of them load.
     constexpr uint32_t Q = get_compile_time_arg_val(base + 6);
     constexpr uint32_t ACC64 = get_compile_time_arg_val(base + 7);
-    constexpr uint32_t CB = ACC64 ? (S * S * S * 24) : (S * S * S * 36), FB = MODE == 4 ? S * S * S * 12 : S * S * S * 24, PB = (MODE == 3 || MODE == 4) ? FB : MODE == 2 ? (R + 1) * 8 : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
+    constexpr uint32_t BF16 = get_compile_time_arg_val(base + 8);
+    constexpr uint32_t PBYTES = BF16 ? 4u : 8u;
+    constexpr uint32_t CB = ACC64 ? (S * S * S * 24) : (S * S * S * 36), FB = MODE == 4 ? S * S * S * 12 : S * S * S * 24, PB = (MODE == 3 || MODE == 4) ? FB : MODE == 2 ? (R + 1) * PBYTES : PP * 40, CHUNK = 8192, cb_c = Q, cb_p = Q + 1, cb_h = Q + 2, cb_n = 3, cb_o = 4;
     const auto sc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(0), CB);
     const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), PB);
     cb_reserve_back(cb_c, 1); cb_reserve_back(cb_p, 1);
     const uint32_t lc = get_write_ptr(cb_c), lp = get_write_ptr(cb_p);
     uint32_t* v = reinterpret_cast<uint32_t*>(lc);
     const uint32_t* px = reinterpret_cast<const uint32_t*>(lp);
-    constexpr uint32_t SB = ((R + 1) * 8 + 127) & ~63u;                                 // MODE 2: a source's row in L1
+    constexpr uint32_t SB = ((R + 1) * PBYTES + 127) & ~63u;                                 // MODE 2: a source's row in L1
     const auto load = [&](uint32_t c) {
         for (uint32_t o = 0; o < CB; o += CHUNK) noc_async_read(sc.get_noc_addr(c, o), lc + o, CB - o < CHUNK ? CB - o : CHUNK);
         noc_async_read_barrier();
@@ -831,20 +845,20 @@ void kernel_main() {
                     noc_async_read_page(next_o, sh, lh + next_hbuf * HBYTES);
                 }
                 if constexpr (ACC64) {
-                    splat_cube::plane_pair_db64(
+                    splat_cube::plane_pair_db64<BF16 != 0>(
                         reinterpret_cast<int64_t*>(lc), reinterpret_cast<const uint32_t*>(cur_lh), (cur_o + 1 < nh), lo, S, R, xm,
                         [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k, uint32_t slot) {
-                            const uint32_t off = x0 * 8, al = off & ~63u, at = lp + slot * PSLOT + k * SB;
-                            noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * 8);
+                            const uint32_t off = x0 * PBYTES, al = off & ~63u, at = lp + slot * PSLOT + k * SB;
+                            noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * PBYTES);
                             return reinterpret_cast<const uint32_t*>(at) + (off - al) / 4;
                         },
                         [] { noc_async_read_barrier(); });
                 } else {
-                    splat_cube::plane_pair_db(
+                    splat_cube::plane_pair_db<BF16 != 0>(
                         v, reinterpret_cast<const uint32_t*>(cur_lh), (cur_o + 1 < nh), lo, S, R, xm,
                         [&](uint32_t page, uint32_t x0, uint32_t len, uint32_t k, uint32_t slot) {
-                            const uint32_t off = x0 * 8, al = off & ~63u, at = lp + slot * PSLOT + k * SB;
-                            noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * 8);
+                            const uint32_t off = x0 * PBYTES, al = off & ~63u, at = lp + slot * PSLOT + k * SB;
+                            noc_async_read(sp.get_noc_addr(page, al), at, off - al + len * PBYTES);
                             return reinterpret_cast<const uint32_t*>(at) + (off - al) / 4;
                         },
                         [] { noc_async_read_barrier(); });
