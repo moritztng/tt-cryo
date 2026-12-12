@@ -412,7 +412,8 @@ class Chip:
         """Host.batch's arguments; nplanes(cnt) <= planes and len(rows) <= images."""
         from .fast_ops import splat_planes_fast
         n, R, W = len(rows), 2 * self.r + 1, self.r + 1
-        assert n <= self.I and (np.shape(rows)[1:] == (R, W) if (self.bf16 and rows.dtype == np.uint32) else np.shape(rows)[1:] == (R, W, 2))
+        bf16 = getattr(self, "bf16", False)
+        assert n <= self.I and (np.shape(rows)[1:] == (R, W) if (bf16 and rows.dtype == np.uint32) else np.shape(rows)[1:] == (R, W, 2))
         t0 = time.perf_counter()
         hdr, nrm = self._hdr, self._nrm
         n_pl = splat_planes_fast(eul, self.pf, wimg, cnt, R, timg, tw, hdr, nrm)
@@ -430,7 +431,7 @@ class Chip:
         if nm_new < self._prev_m:
             nrm[0, nm_new:self._prev_m] = 0
         self._prev_m = nm_new
-        if self.bf16:
+        if bf16:
             if rows.dtype == np.uint32 and rows.ndim == 3:
                 img_u32 = np.ascontiguousarray(rows, np.uint32).reshape(n * R, W)
             else:
@@ -439,7 +440,7 @@ class Chip:
         else:
             img_u32 = np.ascontiguousarray(rows, np.float32).reshape(n * R, W * 2).view(np.uint32)
         t_prep = time.perf_counter()
-        self.prep_s += t_prep - t0
+        self.prep_s = getattr(self, "prep_s", 0.0) + (t_prep - t0)
         self.flush()
         t_put0 = time.perf_counter()
         old_head, old_norm = self.head, self.norm
@@ -449,11 +450,11 @@ class Chip:
         if old_norm is not None:
             self.ttnn.deallocate(old_norm)
         t1 = time.perf_counter()
-        self.put_s += t1 - t_put0
-        if self._async:
+        self.put_s = getattr(self, "put_s", 0.0) + (t1 - t_put0)
+        if getattr(self, "_async", False):
             self._enqueue(2, nh_new, img_t)
             ev = self.ttnn.record_event(self.dev, 0)
-            self.enq_s += time.perf_counter() - t1
+            self.enq_s = getattr(self, "enq_s", 0.0) + (time.perf_counter() - t1)
             self._inflight = (ev, img_t, t1, nh_new)
         else:
             try:

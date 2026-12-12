@@ -155,6 +155,7 @@ OWN_NB = int(os.environ.get("TT_RELION_OWN_NB", "0"))
 OWN_DIRECT = int(os.environ.get("TT_RELION_OWN_DIRECT", "0"))
 # 1: FOLD=3 packed float32 shell sums + exact 64-bit d2 total (halves fine readback tensor D; bit-exact d2).
 SHELL_F32 = os.environ.get("TT_RELION_SHELL_F32", "1") not in ("0", "")
+SHELL_BF16 = os.environ.get("TT_RELION_SHELL_BF16", "0") not in ("0", "")
 # 1: the chip adds the direct form's 1,024 lane sums itself (exactly, in the writer) and 256 B per orientation come
 # back. 0: the lane sums come back, 4 KB per (orientation, translation), and are added here.
 OWN_FOLD = int(os.environ.get("TT_RELION_OWN_FOLD", "0"))
@@ -2363,6 +2364,7 @@ class Resident:
                     d2_off=d2_off[ids_p] if direct_d2 else None,
                     row_off=row_off[ids_p] if direct_rows else None,
                     f32=SHELL_F32,
+                    bf16=SHELL_BF16,
                 ) if (direct_rows or direct_d2) else None
                 if v_fast is True:
                     d2_filled = True
@@ -2372,6 +2374,12 @@ class Resident:
                     v = v_fast
                     if direct_rows:
                         rows_filled = True
+                elif SHELL_BF16:
+                    assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
+                    tot = (u32[:, :, -2].astype(np.uint64) << 32) | u32[:, :, -3].astype(np.uint64)
+                    v = tot * 2.0 ** -40
+                    u16 = u32.view(np.uint16)[:, :, :shells[2]]
+                    sh = (u16.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
                 elif SHELL_F32:
                     assert not u32[:, :, -1].any(), "a lane sum outside the range of the chip's fold"
                     tot = (u32[:, :, -2].astype(np.uint64) << 32) | u32[:, :, -3].astype(np.uint64)
@@ -2530,17 +2538,17 @@ class Resident:
                                            fold=False if use_fused_fold else bool(OWN_FOLD), groups=NG,
                                            half=chip and HALF, shells=None if use_fused_fold else (shells and shells[:2]),
                                            part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
-                                           fused_fold=use_fused_fold)
+                                           shell_bf16=SHELL_BF16, fused_fold=use_fused_fold)
                     elif use_fused_fold:
                         D = proj_rot(self._ensure_tab(), self.pix, t_rot, self.geom, img=t_img, T=T,
                                      fold=False, groups=NG, half=chip and HALF, shells=None,
                                      part_counts=on[ids], part_ni=p_ni, shell_f32=SHELL_F32,
-                                     fused_fold=True)
+                                     shell_bf16=SHELL_BF16, fused_fold=True)
                     else:
                         D = proj_rot(self._ensure_tab(), self.pix, t_rot, self.geom, img=t_img, T=T,
                                      fold=bool(OWN_FOLD), groups=NG,
                                      half=chip and HALF, shells=shells and shells[:2], part_counts=on[ids], part_ni=p_ni,
-                                     shell_f32=SHELL_F32)
+                                     shell_f32=SHELL_F32, shell_bf16=SHELL_BF16)
                     proj_key = ("own_direct", T, NG, self.NC, shells is not None, use_blk16, getattr(proj_rot_blk16 if use_blk16 else proj_rot, "last_variant", None))
                     ncores = getattr(self, "_ncores", 0)
                     if not ncores:
@@ -2812,7 +2820,8 @@ class Resident:
             if ("map", key) not in self.pixsets:
                 m = ttnn.from_torch(torch.from_numpy(fold.argmax(1).astype(np.int32)[None]), dtype=ttnn.uint32,
                                     layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                sp = -(-(shells + 3) // 4) * 4 if SHELL_F32 else -(-(shells + 1) // 8) * 8
+                sp = (-(-((shells + 1) // 2 + 3) // 4) * 4 if SHELL_BF16 else
+                      -(-(shells + 3) // 4) * 4 if SHELL_F32 else -(-(shells + 1) // 8) * 8)
                 self.pixsets[("map", key)] = (m, shells, sp)
             m, _, SP = self.pixsets[("map", key)]
             try:
