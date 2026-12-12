@@ -254,6 +254,15 @@ size_t fast_sort_collect_f32(const float *uptr, size_t n, uint32_t sb, float *ou
 void build_corr_img(float *corr, const double *minv, const double *ctf, size_t n,
                     bool do_cc, double sqrt_xi2, bool do_ctf, bool do_scale, float myscale);
 
+// Vectorized post-backproject wdiff2s AA/XA + sigma2_noise/norm_correction reduction
+// for storeWeightedSums (4-stripe L1 shell accumulation + AVX-512 prefix AA/XA).
+void reduce_wdiff2s(size_t image_size, const int *mresol_p,
+                    const double *dvp, size_t dvp_n,
+                    const float *waa_p, const float *wxa_p, const float *wsum_p,
+                    double inv_nr_images, bool do_scale,
+                    double *sigma2_p,
+                    double &out_aa, double &out_xa, double &out_norm);
+
 }
 
 #endif

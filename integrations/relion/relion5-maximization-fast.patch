@@ -97,7 +97,7 @@ diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
  			std::vector<AccPtr<XFLOAT> > eulers(baseMLO->mymodel.nr_classes, ptrFactory.make<XFLOAT>());
  
  			unsigned long classPos = 0;
-@@ -5201,32 +5235,93 @@
+@@ -5201,32 +5235,95 @@
  
  			AAXA_pos=0;
  
@@ -115,23 +115,30 @@ diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
 +				const bool do_scale = baseMLO->do_scale_correction
 +				                      && baseMLO->mymodel.pdf_class[exp_iclass] != 0.
 +				                      && ProjectionData.class_entries[exp_iclass] != 0;
-+				RFLOAT acc_aa = 0., acc_xa = 0., acc_norm = 0.;
-+				if (do_scale)
- 				{
--					int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[optics_group], j);
--					if (ires > -1 && baseMLO->do_scale_correction &&
--							DIRECT_A1D_ELEM(baseMLO->mymodel.data_vs_prior_class[exp_iclass], ires) > 3.)
-+					const auto &dvp = baseMLO->mymodel.data_vs_prior_class[exp_iclass];
-+					const XFLOAT *waa_p = &(~wdiff2s)[AA_offset];
-+					const XFLOAT *wxa_p = &(~wdiff2s)[XA_offset];
++				const auto &dvp = baseMLO->mymodel.data_vs_prior_class[exp_iclass];
++				const XFLOAT *waa_p = &(~wdiff2s)[AA_offset];
++				const XFLOAT *wxa_p = &(~wdiff2s)[XA_offset];
++				if (sizeof(XFLOAT) == sizeof(float) && sizeof(RFLOAT) == sizeof(double))
++				{
++					TTPrep::reduce_wdiff2s(
++						(size_t)image_size, mresol_p,
++						(const double *)dvp.data, (size_t)XSIZE(dvp),
++						(const float *)waa_p, (const float *)wxa_p, (const float *)wsum_p,
++						(double)inv_nr_images, do_scale,
++						(double *)sigma2_p,
++						(double &)exp_wsum_scale_correction_AA,
++						(double &)exp_wsum_scale_correction_XA,
++						(double &)exp_wsum_norm_correction);
++				}
++				else
++				{
++					RFLOAT acc_aa = 0., acc_xa = 0., acc_norm = 0.;
 +					for (unsigned long j = 0; j < image_size; j++)
- 					{
--						exp_wsum_scale_correction_AA += wdiff2s[AA_offset+AAXA_pos+j];
--						exp_wsum_scale_correction_XA += wdiff2s[XA_offset+AAXA_pos+j];
++					{
 +						int ires = mresol_p[j];
 +						if (ires > -1)
 +						{
-+							if (DIRECT_A1D_ELEM(dvp, ires) > 3.)
++							if (do_scale && DIRECT_A1D_ELEM(dvp, ires) > 3.)
 +							{
 +								acc_aa += waa_p[j];
 +								acc_xa += wxa_p[j];
@@ -141,27 +148,26 @@ diff --git a/src/acc/acc_ml_optimiser_impl.h b/src/acc/acc_ml_optimiser_impl.h
 +							acc_norm += v;
 +						}
 +					}
-+					exp_wsum_scale_correction_AA += acc_aa;
-+					exp_wsum_scale_correction_XA += acc_xa;
-+				}
-+				else
-+				{
-+					for (unsigned long j = 0; j < image_size; j++)
++					if (do_scale)
 +					{
-+						int ires = mresol_p[j];
-+						if (ires > -1)
-+						{
-+							RFLOAT v = (RFLOAT)wsum_p[j] * inv_nr_images;
-+							sigma2_p[ires] += v;
-+							acc_norm += v;
-+						}
- 					}
- 				}
++						exp_wsum_scale_correction_AA += acc_aa;
++						exp_wsum_scale_correction_XA += acc_xa;
++					}
++					exp_wsum_norm_correction += acc_norm;
++				}
+-				{
+-					int ires = DIRECT_MULTIDIM_ELEM(baseMLO->Mresol_fine[optics_group], j);
+-					if (ires > -1 && baseMLO->do_scale_correction &&
+-							DIRECT_A1D_ELEM(baseMLO->mymodel.data_vs_prior_class[exp_iclass], ires) > 3.)
+-					{
+-						exp_wsum_scale_correction_AA += wdiff2s[AA_offset+AAXA_pos+j];
+-						exp_wsum_scale_correction_XA += wdiff2s[XA_offset+AAXA_pos+j];
+-					}
+-				}
 -				AAXA_pos += image_size;
 -			} // end loop iclass
 -
 -			for (unsigned long j = 0; j < image_size; j++)
-+				exp_wsum_norm_correction += acc_norm;
 +			}
 +			else
  			{
