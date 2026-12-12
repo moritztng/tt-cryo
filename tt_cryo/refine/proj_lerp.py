@@ -452,7 +452,7 @@ def proj_rot(table, pix, rot, geom, img=None, T=0, fold=False, groups=0, half=Fa
                 cbs += [cb(CB_FOLD, ttnn.uint32, 256 * NG, 1)] if fold == 1 else []
                 cbs += [cb(CB_FOLD, ttnn.uint32, 8 * SP, T), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 2 else []
                 cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 2), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 3 else []
-            cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 4), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 5 else []
+                cbs += [cb(CB_FOLD, ttnn.uint32, 4 * SP, T + 4), cb(CB_MAP, ttnn.uint32, _PAGE, 1)] if fold == 5 else []
                 cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
         src = lambda n: str(ROT_DIR / n)  # noqa: E731
