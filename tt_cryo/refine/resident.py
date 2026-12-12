@@ -1667,10 +1667,13 @@ class Resident:
                 U, M, A20, nx = reim
                 nxh = (nx / 2).astype(np.float32)
                 return dr, sel, nb, rows, [U, None, M, A20, (None, s2_opt)], None, A20, nxh, (nx / 2 - nxh).astype(np.float32)
-        if reim_fallback := (xr.dtype == np.uint16):
+        if xr.dtype == np.uint16:
             xr = (xr.astype(np.uint32) << 16).view(np.float32)
             xi = (xi.astype(np.uint32) << 16).view(np.float32)
             w = (w.astype(np.uint32) << 16).view(np.float32)
+        elif xr.dtype == np.float16:
+            xr = xr.astype(np.float32)
+            xi = xi.astype(np.float32)
         ops = self._shift_operands(xr, xi, w, x, y, sel, need_m=need_m, nb=nb, bal=bal) if SHIFT and 4 * nb <= rows else None
         A0 = None
         if ops is None:
@@ -2839,6 +2842,9 @@ class Resident:
                     xr = (xr.astype(np.uint32) << 16).view(np.float32)
                     xi = (xi.astype(np.uint32) << 16).view(np.float32)
                     w = (w.astype(np.uint32) << 16).view(np.float32)
+                elif xr.dtype == np.float16:
+                    xr = xr.astype(np.float32)
+                    xi = xi.astype(np.float32)
                 return self._d2_own_direct(eul, on, nt, r0, e0, lay(xr), lay(xi), lay(w), tx, ty, pn, lx, ly, t0,
                                            shells=(m, SP, shells), out_rows=out_rows, out_d2=out_d2,
                                            defer_rpc=defer_rpc)
