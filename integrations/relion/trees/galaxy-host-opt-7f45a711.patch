@@ -12341,7 +12341,7 @@ index 3004cded..f578f60b 100644
  	/* Check whether everything fits into memory, possibly adjust nr_pool and setup thread task managers */
  	void expectationSetupCheckMemory(int myverb = 1);
 diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
-index c1805424..61df7def 100644
+index c1805424..34631132 100644
 --- a/src/ml_optimiser_mpi.cpp
 +++ b/src/ml_optimiser_mpi.cpp
 @@ -18,6 +18,7 @@
@@ -12352,12 +12352,13 @@ index c1805424..61df7def 100644
  #include "src/ml_optimiser.h"
  #ifdef _CUDA_ENABLED
  	#include "src/acc/cuda/cuda_ml_optimiser.h"
-@@ -33,9 +34,154 @@
+@@ -33,9 +34,155 @@
  	#include <tbb/tbb.h>
  	#include "src/acc/cpu/cpu_ml_optimiser.h"
  #endif
 +#ifdef _TT_ENABLED
 +#include "src/acc/tt/tt_bridge.h"
++#include "src/acc/tt/tt_prep.h"
 +#endif
  #include <stdio.h>
 +#include <cstdint>
@@ -12507,7 +12508,7 @@ index c1805424..61df7def 100644
  //#define PRINT_GPU_MEM_INFO
  //#define DEBUG
  //#define DEBUG_MPIEXP2
-@@ -112,6 +258,10 @@ void MlOptimiserMpi::initialise()
+@@ -112,6 +259,10 @@ void MlOptimiserMpi::initialise()
  	}
  
  	grad_pseudo_halfsets = gradient_refine && !do_split_random_halves;
@@ -12518,7 +12519,7 @@ index c1805424..61df7def 100644
  #if defined _CUDA_ENABLED || defined _HIP_ENABLED
      /************************************************************************/
  	//Setup GPU related resources
-@@ -738,7 +888,8 @@ will still yield good performance and possibly a more stable execution. \n" << s
+@@ -738,7 +889,8 @@ will still yield good performance and possibly a more stable execution. \n" << s
  
  	// And allow plans before expectation to run using allowed
  	// number of threads
@@ -12528,7 +12529,7 @@ index c1805424..61df7def 100644
  #endif
  
  	MlOptimiser::initialiseGeneral(node->rank);
-@@ -985,6 +1136,204 @@ void MlOptimiserMpi::initialiseWorkLoad()
+@@ -985,6 +1137,204 @@ void MlOptimiserMpi::initialiseWorkLoad()
  #endif
  }
  
@@ -12733,7 +12734,7 @@ index c1805424..61df7def 100644
  void MlOptimiserMpi::expectation()
  {
  #ifdef TIMING
-@@ -1003,7 +1352,7 @@ void MlOptimiserMpi::expectation()
+@@ -1003,7 +1353,7 @@ void MlOptimiserMpi::expectation()
  
  #ifdef MKLFFT
  	// Allow parallel FFTW execution
@@ -12742,7 +12743,7 @@ index c1805424..61df7def 100644
  #endif
  
  	// Initialise some stuff
-@@ -1017,16 +1366,48 @@ void MlOptimiserMpi::expectation()
+@@ -1017,16 +1367,48 @@ void MlOptimiserMpi::expectation()
  #endif
  	if (!node->isLeader())
  	{
@@ -12792,7 +12793,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	timer.toc(TIMING_EXP_1a);
  #endif
-@@ -1075,6 +1456,7 @@ void MlOptimiserMpi::expectation()
+@@ -1075,6 +1457,7 @@ void MlOptimiserMpi::expectation()
  	}
  #endif
  
@@ -12800,7 +12801,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	timer.toc(TIMING_EXP_1);
  	timer.tic(TIMING_EXP_2);
-@@ -1087,6 +1469,7 @@ void MlOptimiserMpi::expectation()
+@@ -1087,6 +1470,7 @@ void MlOptimiserMpi::expectation()
         (do_auto_refine || !do_grad || iter % 10 == 0 || iter == nr_iter || iter <= 1))
  		calculateExpectedAngularErrors(0, n_trials_acc - 1);
  
@@ -12808,7 +12809,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  		timer.toc(TIMING_EXP_2);
  		timer.tic(TIMING_EXP_3);
-@@ -1145,6 +1528,7 @@ void MlOptimiserMpi::expectation()
+@@ -1145,6 +1529,7 @@ void MlOptimiserMpi::expectation()
  	// Follower 1 sends has_converged to everyone else (in particular the leader needs it!)
  	node->relion_MPI_Bcast(&has_converged, 1, MPI_INT, first_follower, MPI_COMM_WORLD);
  	node->relion_MPI_Bcast(&do_join_random_halves, 1, MPI_INT, first_follower, MPI_COMM_WORLD);
@@ -12816,7 +12817,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	timer.toc(TIMING_EXP_3);
  	timer.tic(TIMING_EXP_4);
-@@ -1308,25 +1692,37 @@ void MlOptimiserMpi::expectation()
+@@ -1308,25 +1693,37 @@ void MlOptimiserMpi::expectation()
  			else
  				mdlXYZ = (size_t)mdlX*(size_t)mdlY*(size_t)mdlZ;
  
@@ -12868,7 +12869,7 @@ index c1805424..61df7def 100644
  			}
  		}
  
-@@ -1342,6 +1738,7 @@ void MlOptimiserMpi::expectation()
+@@ -1342,6 +1739,7 @@ void MlOptimiserMpi::expectation()
  	fftw_plan_with_nthreads(1);
  #endif
  
@@ -12876,7 +12877,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	timer.toc(TIMING_EXP_4);
  #endif
-@@ -1403,6 +1800,18 @@ void MlOptimiserMpi::expectation()
+@@ -1403,6 +1801,18 @@ void MlOptimiserMpi::expectation()
  
  			// SHWS10052021: reduce frequency of abort check 10-fold
  			long int icheck= 0;
@@ -12895,7 +12896,7 @@ index c1805424..61df7def 100644
  			while (nr_followers_done < node->size - 1)
  			{
  
-@@ -1452,15 +1861,33 @@ void MlOptimiserMpi::expectation()
+@@ -1452,15 +1862,33 @@ void MlOptimiserMpi::expectation()
  					{
  						my_nr_particles_done = nr_particles_done_halfset1;
  						nr_particles_todo = my_last_particle_halfset1 - my_first_particle_halfset1 + 1;
@@ -12933,7 +12934,7 @@ index c1805424..61df7def 100644
  					}
  				}
  				else
-@@ -1469,7 +1896,7 @@ void MlOptimiserMpi::expectation()
+@@ -1469,7 +1897,7 @@ void MlOptimiserMpi::expectation()
  					my_nr_particles_done = nr_particles_done;
  					nr_particles_todo =  my_last_particle - my_first_particle + 1;
  					JOB_FIRST = nr_particles_done;
@@ -12942,7 +12943,7 @@ index c1805424..61df7def 100644
  				}
  
  				// Now send out a new job
-@@ -1677,7 +2104,13 @@ void MlOptimiserMpi::expectation()
+@@ -1677,7 +2105,13 @@ void MlOptimiserMpi::expectation()
  					timer.toc(TIMING_MPISLAVEWAIT2);
  					timer.tic(TIMING_MPISLAVEWORK);
  #endif
@@ -12957,7 +12958,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  					timer.toc(TIMING_MPISLAVEWORK);
  					timer.tic(TIMING_MPISLAVEWAIT3);
-@@ -1695,6 +2128,7 @@ void MlOptimiserMpi::expectation()
+@@ -1695,6 +2129,7 @@ void MlOptimiserMpi::expectation()
  			}
  //		TODO: define MPI_COMM_SLAVES!!!!	MPI_Barrier(node->MPI_COMM_SLAVES);
  
@@ -12965,7 +12966,7 @@ index c1805424..61df7def 100644
  #if defined _CUDA_ENABLED || defined _HIP_ENABLED
  			if (do_gpu)
  			{
-@@ -1845,27 +2279,59 @@ void MlOptimiserMpi::expectation()
+@@ -1845,27 +2280,59 @@ void MlOptimiserMpi::expectation()
  
  					b->backprojectors[j].getMdlDataPtrs(reals, imags, weights);
  
@@ -13030,7 +13031,7 @@ index c1805424..61df7def 100644
  				}
  				free(mdlClassComplex);
  
-@@ -1886,7 +2352,7 @@ void MlOptimiserMpi::expectation()
+@@ -1886,7 +2353,7 @@ void MlOptimiserMpi::expectation()
  #ifdef  MKLFFT
  	// Allow parallel FFTW execution to continue now that we are outside the parallel
  	// portion of expectation
@@ -13039,7 +13040,7 @@ index c1805424..61df7def 100644
  #endif
  
  	// Just make sure the temporary arrays are empty...
-@@ -1898,6 +2364,7 @@ void MlOptimiserMpi::expectation()
+@@ -1898,6 +2365,7 @@ void MlOptimiserMpi::expectation()
  		progress_bar(my_nr_particles);
  	}
  
@@ -13047,7 +13048,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	// Measure how long I have to wait for the rest
  	timer.tic(TIMING_MPIWAIT);
-@@ -2048,8 +2515,9 @@ void MlOptimiserMpi::combineAllWeightedSums()
+@@ -2048,8 +2516,9 @@ void MlOptimiserMpi::combineAllWeightedSums()
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -13059,7 +13060,7 @@ index c1805424..61df7def 100644
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2061,7 +2529,13 @@ void MlOptimiserMpi::combineAllWeightedSums()
+@@ -2061,7 +2530,13 @@ void MlOptimiserMpi::combineAllWeightedSums()
   #endif
  
  			Mpack.clear();
@@ -13074,7 +13075,7 @@ index c1805424..61df7def 100644
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
-@@ -2255,28 +2729,38 @@ void MlOptimiserMpi::combineWeightedSumsTwoRandomHalves()
+@@ -2255,28 +2730,38 @@ void MlOptimiserMpi::combineWeightedSumsTwoRandomHalves()
  	// The leader does not have a wsum_model!
  	if (!node->isLeader())
  	{
@@ -13118,7 +13119,7 @@ index c1805424..61df7def 100644
  	}
  #else
  	int piece = 0;
-@@ -2481,7 +2965,7 @@ void MlOptimiserMpi::maximization()
+@@ -2481,7 +2966,7 @@ void MlOptimiserMpi::maximization()
  										mymodel.tau2_fudge_factor,
  										wsum_model.pdf_class[iclass],
  										minres_map,
@@ -13127,7 +13128,7 @@ index c1805424..61df7def 100644
  							}
  						}
  					}
-@@ -3430,18 +3914,24 @@ void MlOptimiserMpi::writeTemporaryDataAndWeightArrays()
+@@ -3430,18 +3915,24 @@ void MlOptimiserMpi::writeTemporaryDataAndWeightArrays()
  				if (mymodel.pdf_class[iclass] > 0.)
  				{
  					It().resize(wsum_model.BPref[ith_recons].data);
@@ -13161,7 +13162,7 @@ index c1805424..61df7def 100644
  				}
  			}
  		}
-@@ -3875,6 +4365,10 @@ void MlOptimiserMpi::iterate()
+@@ -3875,6 +4366,10 @@ void MlOptimiserMpi::iterate()
  #endif
  
  		// Nobody can start the next iteration until everyone has finished
@@ -13172,17 +13173,21 @@ index c1805424..61df7def 100644
  		MPI_Barrier(MPI_COMM_WORLD);
  
  		if (gradient_refine && iter < 10)
-@@ -3925,7 +4419,9 @@ void MlOptimiserMpi::iterate()
+@@ -3925,7 +4420,13 @@ void MlOptimiserMpi::iterate()
  			std::cerr << " WARNING: skipping randomisation of particle order because random_seed equals zero..." << std::endl;
  		}
  
 +		TTIT("pre");
  		expectation();
 +		TTIT("exp");
++#ifdef _TT_ENABLED
++		if (do_auto_refine && has_converged)   // the last E-step has run: drop the shared image caches early
++			TTPrep::release_shm_caches();
++#endif
  #ifdef DEBUG
  		std::cerr << " finished expectation..." << std::endl;
  #endif
-@@ -3960,6 +4456,7 @@ void MlOptimiserMpi::iterate()
+@@ -3960,6 +4461,7 @@ void MlOptimiserMpi::iterate()
  #endif
  
  		MPI_Barrier(MPI_COMM_WORLD);
@@ -13190,7 +13195,7 @@ index c1805424..61df7def 100644
  
  		// Sjors & Shaoda Apr 2015
  		// This function does enforceHermitianSymmetry, applyHelicalSymmetry and applyPointGroupSymmetry sequentially.
-@@ -3983,6 +4480,7 @@ void MlOptimiserMpi::iterate()
+@@ -3983,6 +4485,7 @@ void MlOptimiserMpi::iterate()
  			}
  		}
  		symmetriseReconstructions();
@@ -13198,7 +13203,7 @@ index c1805424..61df7def 100644
  
  		if ( (verb > 0) && (node->isLeader()) && (fn_local_symmetry_masks.size() != 0) && (fn_local_symmetry_operators.size() != 0) )
  			std::cout << " Applying local symmetry in real space..." << std::endl;
-@@ -4091,6 +4589,7 @@ void MlOptimiserMpi::iterate()
+@@ -4091,6 +4594,7 @@ void MlOptimiserMpi::iterate()
  		timer.tic(TIMING_MAX);
  #endif
  
@@ -13206,7 +13211,7 @@ index c1805424..61df7def 100644
  		maximization();
  
  		// Make sure all nodes have the same resolution, set the data_vs_prior array from half1 also for half2
-@@ -4120,6 +4619,7 @@ void MlOptimiserMpi::iterate()
+@@ -4120,6 +4624,7 @@ void MlOptimiserMpi::iterate()
  #endif
  
  		MPI_Barrier(MPI_COMM_WORLD);
@@ -13214,7 +13219,7 @@ index c1805424..61df7def 100644
  
  #ifdef TIMING
  		timer.tic(TIMING_ITER_HELICALREFINE);
-@@ -4162,12 +4662,14 @@ void MlOptimiserMpi::iterate()
+@@ -4162,12 +4667,14 @@ void MlOptimiserMpi::iterate()
  #endif
          if (do_solvent && !has_converged)
          	solventFlatten();
@@ -13229,7 +13234,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
          timer.toc(TIMING_UPDATERES);
          timer.tic(TIMING_ITER_WRITE);
-@@ -4198,6 +4700,7 @@ void MlOptimiserMpi::iterate()
+@@ -4198,6 +4705,7 @@ void MlOptimiserMpi::iterate()
  		timer.toc(TIMING_ITER_WRITE);
  #endif
  
