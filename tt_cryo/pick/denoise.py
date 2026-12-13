@@ -41,6 +41,7 @@ from tt_cryo.pick._common import (
 )
 from tt_cryo.pick.topaz import _collect_micrographs
 from tt_cryo.primitives.device import (
+    program_cache_for,
     from_device_row_major_wide,
     to_device_row_major_wide,
     wide_row_major_shape,
@@ -2629,6 +2630,9 @@ def denoise_micrograph(
         raise ValueError(f"patch_size must be a positive multiple of 32, got {patch_size}")
     if padding < 0 or padding % 32 != 0:
         raise ValueError(f"padding must be a non-negative multiple of 32, got {padding}")
+    if isinstance(engine, TTNNTopazDenoiser):
+        program_cache_for(engine.device, "denoise", (patch_size, padding, str(np.asarray(image).dtype)),
+                          engine.release_traces)
 
     is_f16_ttnn = (
         isinstance(engine, TTNNTopazDenoiser)
