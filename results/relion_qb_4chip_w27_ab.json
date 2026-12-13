@@ -1,0 +1,25 @@
+{
+  "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D, one late iteration (it025 from the it024 checkpoint), 4-chip Blackhole QuietBox",
+  "date_utc": "2026-12-13",
+  "host": "Tenstorrent QuietBox, 4x Blackhole P150a, AMD EPYC 8124P 16c/32t",
+  "purpose": "A/B of the Galaxy host-opt levers on the QuietBox config behind the 4,895 s full run (results/relion_qb_4chip.json)",
+  "protocol": "5 MPI ranks, 1 chip per follower, --j 32 --pool 100, same STAR and params as the full run; it025 E-step wall from refine.log; AICLK sampled during the run",
+  "baseline": {"name": "old", "code_sha": "26074bb", "env": "the 4,895 s run's env"},
+  "candidate_tree": "2b90892",
+  "legs": [
+    {"name": "old0", "tree": "26074bb", "env": "old", "it025_e_s": 215, "aiclk_min_mhz": 800, "aiclk_under_1300": 24, "aiclk_samples": 940, "note": "24 low-clock samples; old1 is the clean repeat"},
+    {"name": "old1", "tree": "26074bb", "env": "old", "it025_e_s": 236, "aiclk_min_mhz": 1343, "aiclk_under_1300": 0, "aiclk_samples": 1028},
+    {"name": "new0", "tree": "2b90892", "env": "old + Galaxy levers (no hugetlb, MODEL_PAD, SRV_HEAP, REF_FRAC 0.60, SHM_FP16, SHELL_BF16, SERVER_THREADS 2)", "it025_e_s": 231, "aiclk_min_mhz": 1343, "aiclk_under_1300": 0, "aiclk_samples": 872},
+    {"name": "new1", "tree": "2b90892", "env": "same as new0", "it025_e_s": 230, "aiclk_min_mhz": 1343, "aiclk_under_1300": 0, "aiclk_samples": 984},
+    {"name": "ref80", "tree": "2b90892", "env": "new + REF_FRAC 0.80", "it025_e_s": 269, "aiclk_min_mhz": 1343, "aiclk_under_1300": 0, "aiclk_samples": 1016},
+    {"name": "ref33", "tree": "2b90892", "env": "new + REF_FRAC 0.3333", "it025_e_s": 302, "aiclk_min_mhz": 1343, "aiclk_under_1300": 0, "aiclk_samples": 1328},
+    {"name": "ref20", "tree": "2b90892", "env": "new + REF_FRAC 0.20", "it025_e_s": 261, "aiclk_min_mhz": 1343, "aiclk_under_1300": 0, "aiclk_samples": 1096},
+    {"name": "st1", "tree": "2b90892", "env": "new + SERVER_THREADS 1", "it025_e_s": 294, "aiclk_min_mhz": 1343, "aiclk_under_1300": 0, "aiclk_samples": 1256},
+    {"name": "tree", "tree": "2b90892", "env": "old", "it025_e_s": 266, "aiclk_min_mhz": 1343, "aiclk_under_1300": 0, "aiclk_samples": 1112}
+  ],
+  "errors": 0,
+  "result": "No lever combination beat the old config (mean 225.5 s, repeat spread 215-236 s). The Galaxy host levers do not transfer to the QuietBox, so no full run was taken and the published 4,895 s stands.",
+  "bottleneck": "Device servers are busy 4,679-4,928 s of the 4,887 s run while host CPU sits at 15.3 of 32 threads. Per chip: projection 2,148 s (60 %), image digest 750 s, readback 616 s; 39 % of projected rows are padding.",
+  "device_ceiling_s": 4300,
+  "device_ceiling_note": "Removing all projection row padding saves about 600 s of chip time, so the full run cannot fall below about 4,300 s without faster projection/digest kernels; the 3,100 s target needs about 37 % less device time."
+}
