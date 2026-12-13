@@ -855,7 +855,9 @@ class _Server:
         elif use_f32:
             req["f32"] = 1
         with self.lock:
+            t_a0 = time.perf_counter()
             mem = self._alone(req, need, lambda mem: None)
+            t_a1 = time.perf_counter()
             C, n_cubes = (int(v) for v in np.ndarray((2,), np.int64, mem))
             if n_cubes <= 0:
                 return
@@ -865,8 +867,13 @@ class _Server:
                 sums = np.ndarray((n_cubes, (S**3 * 3 + 1) & ~1), np.uint16, mem, 16)
             else:
                 sums = np.ndarray((n_cubes, S**3 * 3), np.float32 if use_f32 else np.float64, mem, 16)
+            t_l0 = time.perf_counter()
             with out_lock:
+                t_l1 = time.perf_counter()
                 fast_ops.splat_add_cubes_fast(out, sums, org, shape, init, S)
+            if os.environ.get("TT_RELION_SPLAT_READ_LOG", "0") not in ("", "0"):
+                print(f"TTSC {os.getpid()} rpc={t_a1 - t_a0:.3f} lockwait={t_l1 - t_l0:.3f} "
+                      f"add={time.perf_counter() - t_l1:.3f} cubes={n_cubes}", file=sys.stderr, flush=True)
 
 
 class _ModelMiss(Exception):

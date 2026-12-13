@@ -13,10 +13,14 @@ cubes back into RELION's array.
 import ctypes
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
+
+# TT_RELION_SPLAT_READ_LOG=1: one stderr line per chip volume read (flush, pack kernel, device-to-host seconds).
+_READ_LOG = os.environ.get("TT_RELION_SPLAT_READ_LOG", "0") not in ("", "0")
 
 CUBE = 24
 HW = 48                                                     # words of a half plane's header (reader.cpp)
@@ -151,7 +155,11 @@ def serve(vol, req, mem, make):
                 n_u16 = (vol.S**3 * 3 + 1) & ~1
                 out = np.ndarray((len(vol.org), n_u16), np.uint16, mem, 16)
                 if hasattr(vol, "read_cubes_bf16"):
-                    out[:] = vol.read_cubes_bf16()
+                    cubes = vol.read_cubes_bf16()
+                    t_c0 = time.perf_counter()
+                    out[:] = cubes
+                    if _READ_LOG:
+                        print(f"TTSS {os.getpid()} shm_copy={time.perf_counter() - t_c0:.3f}", file=sys.stderr, flush=True)
                 else:
                     f32 = vol.read_cubes().astype(np.float32)
                     u32 = f32.view(np.uint32)
@@ -519,6 +527,7 @@ class Chip:
 
     def read_cubes_bf16(self):
         """Compact cube sums bfloat16 uint16 [n_cubes, (S^3 * 3 + 1) & ~1]; 2x smaller D2H than f32; resident sums zero afterwards."""
+        t_f0 = time.perf_counter()
         self.flush()
         n_u32 = (self.S**3 * 3 + 1) // 2
         out = self.ttnn.allocate_tensor_on_device(
@@ -528,10 +537,15 @@ class Chip:
         try:
             t_r0 = time.perf_counter()
             self._run(5, 0, out)
+            t_r1 = time.perf_counter()
             arr = self.ttnn.to_torch(out).numpy()
             if not arr.flags.c_contiguous:
                 arr = np.ascontiguousarray(arr)
-            self.read_s += time.perf_counter() - t_r0
+            t_r2 = time.perf_counter()
+            self.read_s += t_r2 - t_r0
+            if _READ_LOG:
+                print(f"TTSR {os.getpid()} flush={t_r0 - t_f0:.3f} run={t_r1 - t_r0:.3f} d2h={t_r2 - t_r1:.3f} "
+                      f"cubes={len(self.org)} mb={arr.nbytes / 1e6:.0f}", file=sys.stderr, flush=True)
             return arr.view(np.uint16).reshape(len(self.org), n_u32 * 2)
         finally:
             self.ttnn.deallocate(out)
