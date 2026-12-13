@@ -1,0 +1,118 @@
+{
+  "benchmark": "empiar_10028_refine3d_1gpu_workstation_hostpatch",
+  "date_utc": "2026-12-13",
+  "purpose": "1x RTX PRO 6000 Blackwell S Refine3D on the same host-optimized RELION tree as the Blackhole QuietBox (4,895 s) and Galaxy numbers, so the comparison uses one host protocol on both sides.",
+  "dataset": {
+    "name": "EMPIAR-10028 (Plasmodium falciparum 80S ribosome)",
+    "particles": 105247,
+    "box_size_px": 360,
+    "pixel_size_angstrom": 1.34,
+    "reference": "emd_2660.map"
+  },
+  "system": {
+    "vast_instance": 65600145,
+    "gpu_count": 1,
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "gpu_memory_mib": 97887,
+    "compute_cap": "12.0",
+    "cuda_arch_compiled": "sm_120",
+    "driver_version": "595.104.02",
+    "cuda_version": "12.8.93",
+    "power_limit_w": 600.0,
+    "max_sm_clock_mhz": 2430,
+    "pcie_link": "Gen5 x16",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8563C",
+    "cpu_sockets": 2,
+    "cpu_threads_total": 208,
+    "ram_gb": 1007,
+    "gpu_cpu_affinity": "0-51,104-155"
+  },
+  "software": {
+    "relion_version": "5.0.1-commit-7f45a711",
+    "host_tree": "integrations/relion/trees/galaxy-host-opt-7f45a711.patch (tt-cryo origin/main 9cca107)",
+    "build": "perf/rlx/build_relion_cuda_hostpatch.sh: CUDA backend, TT=OFF, ALTCPU=OFF, -march=native -DTT_BP_AVX512; host patches kept, TT device code excluded",
+    "build_glue": [
+      "tt_prep.h included and tt_prep.cpp compiled for non-TT builds",
+      "mkl_mutex defined beside tt_prep.cpp",
+      "host reduction reads the wdiff2s host copy (CUDA operator~ is the device pointer)"
+    ],
+    "env": {
+      "TT_RELION_POOL_REV": "0",
+      "GLIBC_TUNABLES": "glibc.malloc.hugetlb=1"
+    },
+    "mps_enabled": true,
+    "host_knobs": "defaults (ASYNC_MRC_WRITE, PEER_MEMORY, WINDOW_PRUNED, READ_THREADS, PLAN_CACHE, POOL_EVEN on)"
+  },
+  "config": {
+    "mpi_ranks": 5,
+    "worker_ranks_on_gpu0": 4,
+    "threads_per_rank": 8,
+    "pool": 100,
+    "random_seed": 0,
+    "selection": "5 ranks --j 8 won the stock-protocol sweep (3 ranks --j 16 did not finish 2 iterations in 603 s); reused unchanged"
+  },
+  "run_full_n5_j8_s0": {
+    "exit_status": 0,
+    "iterations": 27,
+    "wall_time_s": 3746.0,
+    "wall_time_human": "1h 02m 26s",
+    "sec_per_iter_mean": 138.74,
+    "user_cpu_s": 81802.13,
+    "sys_cpu_s": 3699.27,
+    "avg_active_cpu_cores": 22.82,
+    "max_rss_kbytes": 18292304,
+    "nan_count": 0,
+    "resolution_unmasked_angstrom": 3.9541,
+    "postprocess": {
+      "final_resolution_masked_angstrom": 3.23758,
+      "bfactor_sharpening": -139.61
+    },
+    "fsc_gates": {
+      "reference": "ref_gpu_full_s0, seed floor s1/s2, gate to 3.24 A",
+      "run_class001": {
+        "corr": 0.998624,
+        "verdict": "PASS"
+      },
+      "run_half1_class001_unfil": {
+        "corr": 0.991428,
+        "verdict": "PASS"
+      },
+      "run_half2_class001_unfil": {
+        "corr": 0.991382,
+        "verdict": "PASS"
+      }
+    },
+    "smi_telemetry": {
+      "samples": 3744,
+      "active_samples_util_ge_10pct": 3378,
+      "sm_clock_active_min_mhz": 2325.0,
+      "sm_clock_active_p10_mhz": 2362.0,
+      "sm_clock_active_median_mhz": 2422.0,
+      "sm_clock_active_mean_mhz": 2397,
+      "sm_clock_active_max_mhz": 2422.0,
+      "power_mean_w": 227.6,
+      "power_active_mean_w": 241.2,
+      "power_max_w": 501.6,
+      "gpu_energy_kwh": 0.2367,
+      "temp_max_c": 76.0,
+      "util_gpu_mean_pct": 80.4,
+      "throttle_reasons_active": [
+        "0x0000000000000000"
+      ]
+    }
+  },
+  "comparison": {
+    "stock_protocol_1x_rtxpro6000_s": 6614.0,
+    "hostpatch_speedup_vs_stock": 1.766,
+    "quietbox_4chip_blackhole_s": 4895.0,
+    "quietbox_price_usd": 15000,
+    "workstation_price_usd": 17500,
+    "quietbox_raw_ratio": 0.765,
+    "quietbox_perf_per_dollar_ratio": 0.893
+  },
+  "spend": {
+    "instance_dph": 1.6056,
+    "session_spend_usd": 3.74,
+    "vl_count_after": 0
+  }
+}
