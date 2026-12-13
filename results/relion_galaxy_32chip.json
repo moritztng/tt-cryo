@@ -224,12 +224,41 @@
     "OMPI_MCA_btl_vader_single_copy_mechanism": "none"
    },
    "verdict": "run132 plus converged half sums kept in memory, idle followers freeing their backprojector arrays, and no failing CMA reads; last iteration after the E-step 20.3 -> 16.6 s, exit tail unchanged at ~5 s; best wall so far, all gates pass"
+  },
+  {
+   "id": "hostopt_n9_run134",
+   "branch_sha": "7c6a570",
+   "mpi_ranks": 9,
+   "chips": 32,
+   "rc": 0,
+   "iterations": 27,
+   "wall_s": 687.7,
+   "e_step_s": 580,
+   "m_step_s": 6,
+   "cpu_s_total": 32053.19,
+   "cpu_util_pct": 4660,
+   "masked_resolution_A": 3.25946,
+   "fsc_gates_pass": true,
+   "fsc_corr": {
+    "class001": 0.997253,
+    "half1": 0.986552,
+    "half2": 0.986604
+   },
+   "aiclk_min_mhz": 1287,
+   "aiclk_under_1200": 0,
+   "aiclk_samples": 19968,
+   "nan": 0,
+   "oom": 0,
+   "env_delta_vs_run127": {
+    "OMPI_MCA_btl_vader_single_copy_mechanism": "none"
+   },
+   "verdict": "run133 plus the reused parallel staging buffer for the async iteration map; rank 1's per-iteration write 0.23 -> 0.03 s; best wall so far, all gates pass"
   }
  ],
  "bottleneck_analysis": {
   "status": "beats_8x_rtx_pro_6000_raw_target_680_not_yet_met",
-  "best_wall_s": 690.99,
-  "gap_to_target_s": 10.99,
+  "best_wall_s": 687.7,
+  "gap_to_target_s": 7.7,
   "host_cpu_s_total": 32316.71,
   "host_cpu_cut_vs_run5": 0.57,
   "per_chip_device_s": 229.1,
