@@ -11305,7 +11305,7 @@ index 0818bf4d..d2a39923 100644
  	}
  	else // isList
 diff --git a/src/ml_model.cpp b/src/ml_model.cpp
-index d847ab77..e5b0aae6 100644
+index d847ab77..a9628b97 100644
 --- a/src/ml_model.cpp
 +++ b/src/ml_model.cpp
 @@ -19,6 +19,17 @@
@@ -11335,7 +11335,7 @@ index d847ab77..e5b0aae6 100644
  			if (nr_bodies > 1)
  			{
  				fn_tmp.compose(fn_out+"_body", iclass+1, "mrc", 3);
-@@ -548,7 +557,25 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
+@@ -548,7 +557,38 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
  			else
  				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
  
@@ -11344,8 +11344,21 @@ index d847ab77..e5b0aae6 100644
 +			if (use_async_mrc && fn_tmp.find("_it") != std::string::npos)
 +			{
 +				g_tt_async_mrc_writer.join();
++				// One staging volume reused across iterations (the writer above has finished with it), filled
++				// in parallel: no fresh 4 KB page faults and no serial 370 MB copy between two E-steps.
++				static MultidimArray<RFLOAT> stage;
++				const MultidimArray<RFLOAT> &src = Iref[iclass];
++				if (MULTIDIM_SIZE(stage) != MULTIDIM_SIZE(src)) stage.resize(src);
++				stage.copyShape(src);
++				{
++					const size_t n = MULTIDIM_SIZE(src);
++					const RFLOAT *ps = MULTIDIM_ARRAY(src);
++					RFLOAT *pd = MULTIDIM_ARRAY(stage);
++					#pragma omp parallel for schedule(static) num_threads(16) if(n >= ((size_t)1 << 20))
++					for (size_t i = 0; i < n; i++) pd[i] = ps[i];
++				}
 +				auto img_copy = std::make_shared<Image<RFLOAT>>();
-+				(*img_copy)() = Iref[iclass];
++				(*img_copy)().alias(stage);
 +				img_copy->setSamplingRateInHeader(pixel_size);
 +				FileName fn_async = fn_tmp;
 +				g_tt_async_mrc_writer.th = std::thread([img_copy, fn_async]() {
@@ -11362,7 +11375,7 @@ index d847ab77..e5b0aae6 100644
  		}
  
  		if (do_grad)
-@@ -982,14 +1009,16 @@ void MlModel::initialiseFromImages(
+@@ -982,14 +1022,16 @@ void MlModel::initialiseFromImages(
  			}
  			else
  			{
@@ -11387,7 +11400,7 @@ index d847ab77..e5b0aae6 100644
  
  				for (int iclass = 0; iclass < nr_classes; iclass++)
  				{
-@@ -1505,10 +1534,10 @@ void MlModel::writeBildFileBodies(FileName fn_bild)
+@@ -1505,10 +1547,10 @@ void MlModel::writeBildFileBodies(FileName fn_bild)
  
  
  void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads, RFLOAT strict_lowres_exp,
@@ -11400,7 +11413,7 @@ index d847ab77..e5b0aae6 100644
  
  	int min_ires = -1;
  	if (strict_lowres_exp > 0)
-@@ -1523,32 +1552,44 @@ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads,
+@@ -1523,32 +1565,44 @@ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads,
  	for (int iclass = 0; iclass < PPref.size(); iclass++)
  	{
  
@@ -11454,7 +11467,7 @@ index d847ab77..e5b0aae6 100644
  		}
  	}
  
-@@ -1791,7 +1832,7 @@ void MlWsumModel::initialise(MlModel &_model, FileName fn_sym, bool asymmetric_p
+@@ -1791,7 +1845,7 @@ void MlWsumModel::initialise(MlModel &_model, FileName fn_sym, bool asymmetric_p
  
  }
  
@@ -11463,7 +11476,7 @@ index d847ab77..e5b0aae6 100644
  {
  
  	LL = 0.;
-@@ -1806,7 +1847,10 @@ void MlWsumModel::initZeros()
+@@ -1806,7 +1860,10 @@ void MlWsumModel::initZeros()
  
  	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
  	{
@@ -11475,7 +11488,7 @@ index d847ab77..e5b0aae6 100644
  		if (pseudo_halfsets)
  			BPref[iclass + nr_classes].initZeros(current_size);
  
-@@ -1839,7 +1883,7 @@ void MlWsumModel::initZeros()
+@@ -1839,7 +1896,7 @@ void MlWsumModel::initZeros()
  
  }
  
@@ -11484,7 +11497,7 @@ index d847ab77..e5b0aae6 100644
  {
  	unsigned long long packed_size = 0;
  	int spectral_size = (ori_size / 2) + 1;
-@@ -1856,8 +1900,11 @@ unsigned long long MlWsumModel::getPackSize()
+@@ -1856,8 +1913,11 @@ unsigned long long MlWsumModel::getPackSize()
  
  	// for all class-related stuff
  	// data is complex: multiply by two!
@@ -11496,7 +11509,7 @@ index d847ab77..e5b0aae6 100644
  	packed_size += nr_classes * nr_bodies * (unsigned long long) nr_directions; // pdf_directions
  
  	// for pdf_class
-@@ -1878,9 +1925,9 @@ unsigned long long MlWsumModel::getPackSize()
+@@ -1878,9 +1938,9 @@ unsigned long long MlWsumModel::getPackSize()
  #define MAX_PACK_SIZE 67101000
  #endif
  
@@ -11508,7 +11521,7 @@ index d847ab77..e5b0aae6 100644
  
  	// Get memory for the packed array
  	packed.clear();
-@@ -1926,6 +1973,8 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+@@ -1926,6 +1986,8 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
  	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
  	{
  
@@ -11517,7 +11530,7 @@ index d847ab77..e5b0aae6 100644
  		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
  		{
  			DIRECT_MULTIDIM_ELEM(packed, idx++) = (DIRECT_MULTIDIM_ELEM(BPref[iclass].data, n)).real;
-@@ -1938,6 +1987,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+@@ -1938,6 +2000,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
  			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n);
  		}
  		BPref[iclass].weight.clear();
@@ -11525,7 +11538,7 @@ index d847ab77..e5b0aae6 100644
  		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(pdf_direction[iclass])
  		{
  			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], n);
-@@ -1966,7 +2016,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+@@ -1966,7 +2029,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
  	}
  
  }
@@ -11534,7 +11547,7 @@ index d847ab77..e5b0aae6 100644
  {
  
  	unsigned long long idx = 0;
-@@ -2008,6 +2058,8 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
+@@ -2008,6 +2071,8 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
  
  	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
  	{
@@ -11543,7 +11556,7 @@ index d847ab77..e5b0aae6 100644
  		BPref[iclass].initialiseDataAndWeight(current_size);
  		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
  		{
-@@ -2018,6 +2070,7 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
+@@ -2018,6 +2083,7 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
  		{
  			DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n) = DIRECT_MULTIDIM_ELEM(packed, idx++);
  		}
