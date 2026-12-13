@@ -36,7 +36,7 @@ from tt_cryo.pick._common import (
     open_device,
     pad_batch_array,
 )
-from tt_cryo.primitives.device import to_device_row_major_wide, wide_row_major_shape
+from tt_cryo.primitives.device import program_cache_for, to_device_row_major_wide, wide_row_major_shape
 
 CLASSRANKER_URL = "https://zenodo.org/records/14618982/files/classranker_v1.0.ckpt.gz"
 CLASSRANKER_SHA256 = "68a9855c16d7bab64b7e73e1e1442c7bf898f227ffd9a19c48ddfd2cf0646d73"
@@ -1089,6 +1089,7 @@ class TTNNClassRanker:
 
         n = int(imgs.shape[0])
         step = self._MAX_L1_BATCH if chunk_size is None else min(int(chunk_size), self._MAX_L1_BATCH)
+        program_cache_for(self.device, "class_ranker", (n, step), self.release_traces)
         if n <= step:
             return self._score_chunk(imgs, feats)
         if step == 256 and n > 256:

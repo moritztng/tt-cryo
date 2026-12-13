@@ -475,6 +475,10 @@ def main():
     else:
         dev = open_device_2cq(device_id=0)
     guest_mode = os.environ.get("TT_RELION_GUEST", "0") not in ("", "0")
+    # TT_RELION_PROGCACHE_EACH=1 compiles every request on an empty program cache: the control arm that shows
+    # whether ttnn 0.68's hash collisions (tt-metal #45821) reach the bucketed request shapes of a run.
+    clear_each = os.environ.get("TT_RELION_PROGCACHE_EACH", "0") not in ("", "0")
+    from tt_cryo.primitives.device import program_cache_for
     ahead = [None, None, None]          # TT_RELION_OVERLAP: [line, pre, parsed_req] for the next request
     pix_cache = {}                      # P -> (pkey, x_copy, y_copy) to avoid per-batch tobytes() copies
     ires_cache = {}                     # P -> (ires_f32_copy, ires_i64) to avoid per-batch int64 conversions
@@ -512,6 +516,8 @@ def main():
             if resident.OVERLAP:
                 res.hook = lambda: _ahead(res, ahead, segs, np, pix_cache, ires_cache, peek_fn=listen_peek)
         req = ahead[2] if (ahead[0] == line and ahead[2] is not None) else json.loads(line)
+        if clear_each:
+            program_cache_for(dev, "relion", object())     # a key equal to nothing: clear every time
         t0 = time.time()
         if cpu0 is None:
             cpu0 = time.process_time()

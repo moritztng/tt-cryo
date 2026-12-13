@@ -219,6 +219,36 @@ def from_device_row_major_wide(
     return host
 
 
+_SIGNATURES: dict[int, dict[str, tuple[Any, Any]]] = {}     # id(device) -> owner -> (shape key, release)
+
+
+def program_cache_for(dev, owner: str, key, release=None) -> bool:
+    """Run `owner`'s next device work on a program cache filled only under the current shape signatures.
+
+    ttnn 0.68.0 keys its program cache on a 64-bit hash of op attributes and shapes with no
+    equality check behind it (tt-metal #45821, fixed in ttnn 0.74.0), so a program compiled for
+    one shape can be handed to a nearby one and return garbage. Within one input the set of
+    shapes is fixed and validated; a new input shape brings programs nobody checked against the
+    ones already cached. So the cache is cleared whenever any owner sharing this device (MotionCor3,
+    denoise, Topaz and the ranker share one in the live pipeline) brings a key it did not run under
+    last time. Warm repeats keep their programs. A clear frees the binaries a captured trace
+    replays, so every owner's `release` (its trace release) runs first. Returns True on a clear.
+    """
+    sig = _SIGNATURES.setdefault(id(dev), {})
+    last = sig.get(owner)
+    sig[owner] = (key, release)
+    if last is not None and last[0] == key:
+        return False
+    for _, rel in sig.values():
+        if rel is not None:
+            rel()
+    import ttnn
+    ttnn.synchronize_device(dev)
+    dev.disable_and_clear_program_cache()
+    dev.enable_program_cache()
+    return True
+
+
 def open_device(chip: int = 0, *, l1_small_size: int = 0, trace_region_size: int = 0):
     """Open chip number `chip` (its /dev/tenstorrent index) on its own."""
     pin(chip)
