@@ -11305,7 +11305,7 @@ index 0818bf4d..d2a39923 100644
  	}
  	else // isList
 diff --git a/src/ml_model.cpp b/src/ml_model.cpp
-index d847ab77..209c21fc 100644
+index d847ab77..a9628b97 100644
 --- a/src/ml_model.cpp
 +++ b/src/ml_model.cpp
 @@ -19,6 +19,17 @@
@@ -11335,7 +11335,7 @@ index d847ab77..209c21fc 100644
  			if (nr_bodies > 1)
  			{
  				fn_tmp.compose(fn_out+"_body", iclass+1, "mrc", 3);
-@@ -548,7 +557,25 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
+@@ -548,7 +557,38 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
  			else
  				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
  
@@ -11344,8 +11344,21 @@ index d847ab77..209c21fc 100644
 +			if (use_async_mrc && fn_tmp.find("_it") != std::string::npos)
 +			{
 +				g_tt_async_mrc_writer.join();
++				// One staging volume reused across iterations (the writer above has finished with it), filled
++				// in parallel: no fresh 4 KB page faults and no serial 370 MB copy between two E-steps.
++				static MultidimArray<RFLOAT> stage;
++				const MultidimArray<RFLOAT> &src = Iref[iclass];
++				if (MULTIDIM_SIZE(stage) != MULTIDIM_SIZE(src)) stage.resize(src);
++				stage.copyShape(src);
++				{
++					const size_t n = MULTIDIM_SIZE(src);
++					const RFLOAT *ps = MULTIDIM_ARRAY(src);
++					RFLOAT *pd = MULTIDIM_ARRAY(stage);
++					#pragma omp parallel for schedule(static) num_threads(16) if(n >= ((size_t)1 << 20))
++					for (size_t i = 0; i < n; i++) pd[i] = ps[i];
++				}
 +				auto img_copy = std::make_shared<Image<RFLOAT>>();
-+				(*img_copy)() = Iref[iclass];
++				(*img_copy)().alias(stage);
 +				img_copy->setSamplingRateInHeader(pixel_size);
 +				FileName fn_async = fn_tmp;
 +				g_tt_async_mrc_writer.th = std::thread([img_copy, fn_async]() {
@@ -11362,7 +11375,32 @@ index d847ab77..209c21fc 100644
  		}
  
  		if (do_grad)
-@@ -1505,10 +1532,10 @@ void MlModel::writeBildFileBodies(FileName fn_bild)
+@@ -982,14 +1022,16 @@ void MlModel::initialiseFromImages(
+ 			}
+ 			else
+ 			{
+-				MultidimArray<Complex> zeros(
+-						img().zdim * padding_factor,
+-						img().ydim * padding_factor,
+-						img().xdim  * padding_factor / 2 + 1
+-				);
+-				zeros.initZeros();
+-				MultidimArray<Complex> constv(zeros);
+-				constv.initConstant(Complex(MOM2_INIT_CONSTANT, MOM2_INIT_CONSTANT));
++				// The moment arrays only exist for gradient refinement. Each one is a padded complex volume
++				// (3 GB at box 360, padding 2), so building them for every rank of a normal refinement is pure page faulting.
++				MultidimArray<Complex> zeros, constv;
++				if (_do_grad)
++				{
++					zeros.resize(img().zdim * padding_factor, img().ydim * padding_factor, img().xdim * padding_factor / 2 + 1);
++					zeros.initZeros();
++					constv = zeros;
++					constv.initConstant(Complex(MOM2_INIT_CONSTANT, MOM2_INIT_CONSTANT));
++				}
+ 
+ 				for (int iclass = 0; iclass < nr_classes; iclass++)
+ 				{
+@@ -1505,10 +1547,10 @@ void MlModel::writeBildFileBodies(FileName fn_bild)
  
  
  void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads, RFLOAT strict_lowres_exp,
@@ -11375,7 +11413,7 @@ index d847ab77..209c21fc 100644
  
  	int min_ires = -1;
  	if (strict_lowres_exp > 0)
-@@ -1523,32 +1550,44 @@ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads,
+@@ -1523,32 +1565,44 @@ void MlModel::setFourierTransformMaps(bool update_tau2_spectra, int nr_threads,
  	for (int iclass = 0; iclass < PPref.size(); iclass++)
  	{
  
@@ -11429,7 +11467,7 @@ index d847ab77..209c21fc 100644
  		}
  	}
  
-@@ -1791,7 +1830,7 @@ void MlWsumModel::initialise(MlModel &_model, FileName fn_sym, bool asymmetric_p
+@@ -1791,7 +1845,7 @@ void MlWsumModel::initialise(MlModel &_model, FileName fn_sym, bool asymmetric_p
  
  }
  
@@ -11438,7 +11476,7 @@ index d847ab77..209c21fc 100644
  {
  
  	LL = 0.;
-@@ -1806,7 +1845,10 @@ void MlWsumModel::initZeros()
+@@ -1806,7 +1860,10 @@ void MlWsumModel::initZeros()
  
  	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
  	{
@@ -11450,7 +11488,7 @@ index d847ab77..209c21fc 100644
  		if (pseudo_halfsets)
  			BPref[iclass + nr_classes].initZeros(current_size);
  
-@@ -1839,7 +1881,7 @@ void MlWsumModel::initZeros()
+@@ -1839,7 +1896,7 @@ void MlWsumModel::initZeros()
  
  }
  
@@ -11459,7 +11497,7 @@ index d847ab77..209c21fc 100644
  {
  	unsigned long long packed_size = 0;
  	int spectral_size = (ori_size / 2) + 1;
-@@ -1856,8 +1898,11 @@ unsigned long long MlWsumModel::getPackSize()
+@@ -1856,8 +1913,11 @@ unsigned long long MlWsumModel::getPackSize()
  
  	// for all class-related stuff
  	// data is complex: multiply by two!
@@ -11471,7 +11509,7 @@ index d847ab77..209c21fc 100644
  	packed_size += nr_classes * nr_bodies * (unsigned long long) nr_directions; // pdf_directions
  
  	// for pdf_class
-@@ -1878,9 +1923,9 @@ unsigned long long MlWsumModel::getPackSize()
+@@ -1878,9 +1938,9 @@ unsigned long long MlWsumModel::getPackSize()
  #define MAX_PACK_SIZE 67101000
  #endif
  
@@ -11483,7 +11521,7 @@ index d847ab77..209c21fc 100644
  
  	// Get memory for the packed array
  	packed.clear();
-@@ -1926,6 +1971,8 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+@@ -1926,6 +1986,8 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
  	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
  	{
  
@@ -11492,7 +11530,7 @@ index d847ab77..209c21fc 100644
  		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
  		{
  			DIRECT_MULTIDIM_ELEM(packed, idx++) = (DIRECT_MULTIDIM_ELEM(BPref[iclass].data, n)).real;
-@@ -1938,6 +1985,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+@@ -1938,6 +2000,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
  			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n);
  		}
  		BPref[iclass].weight.clear();
@@ -11500,7 +11538,7 @@ index d847ab77..209c21fc 100644
  		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(pdf_direction[iclass])
  		{
  			DIRECT_MULTIDIM_ELEM(packed, idx++) = DIRECT_MULTIDIM_ELEM(pdf_direction[iclass], n);
-@@ -1966,7 +2014,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
+@@ -1966,7 +2029,7 @@ void MlWsumModel::pack(MultidimArray<RFLOAT> &packed)
  	}
  
  }
@@ -11509,7 +11547,7 @@ index d847ab77..209c21fc 100644
  {
  
  	unsigned long long idx = 0;
-@@ -2008,6 +2056,8 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
+@@ -2008,6 +2071,8 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
  
  	for (int iclass = 0; iclass < nr_classes * nr_bodies; iclass++)
  	{
@@ -11518,7 +11556,7 @@ index d847ab77..209c21fc 100644
  		BPref[iclass].initialiseDataAndWeight(current_size);
  		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(BPref[iclass].data)
  		{
-@@ -2018,6 +2068,7 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
+@@ -2018,6 +2083,7 @@ void MlWsumModel::unpack(MultidimArray<RFLOAT> &packed)
  		{
  			DIRECT_MULTIDIM_ELEM(BPref[iclass].weight, n) = DIRECT_MULTIDIM_ELEM(packed, idx++);
  		}
@@ -12341,7 +12379,7 @@ index 3004cded..f578f60b 100644
  	/* Check whether everything fits into memory, possibly adjust nr_pool and setup thread task managers */
  	void expectationSetupCheckMemory(int myverb = 1);
 diff --git a/src/ml_optimiser_mpi.cpp b/src/ml_optimiser_mpi.cpp
-index c1805424..61df7def 100644
+index c1805424..2588024a 100644
 --- a/src/ml_optimiser_mpi.cpp
 +++ b/src/ml_optimiser_mpi.cpp
 @@ -18,6 +18,7 @@
@@ -12352,12 +12390,13 @@ index c1805424..61df7def 100644
  #include "src/ml_optimiser.h"
  #ifdef _CUDA_ENABLED
  	#include "src/acc/cuda/cuda_ml_optimiser.h"
-@@ -33,9 +34,154 @@
+@@ -33,9 +34,155 @@
  	#include <tbb/tbb.h>
  	#include "src/acc/cpu/cpu_ml_optimiser.h"
  #endif
 +#ifdef _TT_ENABLED
 +#include "src/acc/tt/tt_bridge.h"
++#include "src/acc/tt/tt_prep.h"
 +#endif
  #include <stdio.h>
 +#include <cstdint>
@@ -12507,7 +12546,7 @@ index c1805424..61df7def 100644
  //#define PRINT_GPU_MEM_INFO
  //#define DEBUG
  //#define DEBUG_MPIEXP2
-@@ -112,6 +258,10 @@ void MlOptimiserMpi::initialise()
+@@ -112,6 +259,10 @@ void MlOptimiserMpi::initialise()
  	}
  
  	grad_pseudo_halfsets = gradient_refine && !do_split_random_halves;
@@ -12518,7 +12557,7 @@ index c1805424..61df7def 100644
  #if defined _CUDA_ENABLED || defined _HIP_ENABLED
      /************************************************************************/
  	//Setup GPU related resources
-@@ -738,7 +888,8 @@ will still yield good performance and possibly a more stable execution. \n" << s
+@@ -738,7 +889,8 @@ will still yield good performance and possibly a more stable execution. \n" << s
  
  	// And allow plans before expectation to run using allowed
  	// number of threads
@@ -12528,7 +12567,7 @@ index c1805424..61df7def 100644
  #endif
  
  	MlOptimiser::initialiseGeneral(node->rank);
-@@ -985,6 +1136,204 @@ void MlOptimiserMpi::initialiseWorkLoad()
+@@ -985,6 +1137,204 @@ void MlOptimiserMpi::initialiseWorkLoad()
  #endif
  }
  
@@ -12733,7 +12772,7 @@ index c1805424..61df7def 100644
  void MlOptimiserMpi::expectation()
  {
  #ifdef TIMING
-@@ -1003,7 +1352,7 @@ void MlOptimiserMpi::expectation()
+@@ -1003,7 +1353,7 @@ void MlOptimiserMpi::expectation()
  
  #ifdef MKLFFT
  	// Allow parallel FFTW execution
@@ -12742,7 +12781,7 @@ index c1805424..61df7def 100644
  #endif
  
  	// Initialise some stuff
-@@ -1017,16 +1366,48 @@ void MlOptimiserMpi::expectation()
+@@ -1017,16 +1367,48 @@ void MlOptimiserMpi::expectation()
  #endif
  	if (!node->isLeader())
  	{
@@ -12792,7 +12831,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	timer.toc(TIMING_EXP_1a);
  #endif
-@@ -1075,6 +1456,7 @@ void MlOptimiserMpi::expectation()
+@@ -1075,6 +1457,7 @@ void MlOptimiserMpi::expectation()
  	}
  #endif
  
@@ -12800,7 +12839,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	timer.toc(TIMING_EXP_1);
  	timer.tic(TIMING_EXP_2);
-@@ -1087,6 +1469,7 @@ void MlOptimiserMpi::expectation()
+@@ -1087,6 +1470,7 @@ void MlOptimiserMpi::expectation()
         (do_auto_refine || !do_grad || iter % 10 == 0 || iter == nr_iter || iter <= 1))
  		calculateExpectedAngularErrors(0, n_trials_acc - 1);
  
@@ -12808,7 +12847,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  		timer.toc(TIMING_EXP_2);
  		timer.tic(TIMING_EXP_3);
-@@ -1145,6 +1528,7 @@ void MlOptimiserMpi::expectation()
+@@ -1145,6 +1529,7 @@ void MlOptimiserMpi::expectation()
  	// Follower 1 sends has_converged to everyone else (in particular the leader needs it!)
  	node->relion_MPI_Bcast(&has_converged, 1, MPI_INT, first_follower, MPI_COMM_WORLD);
  	node->relion_MPI_Bcast(&do_join_random_halves, 1, MPI_INT, first_follower, MPI_COMM_WORLD);
@@ -12816,7 +12855,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	timer.toc(TIMING_EXP_3);
  	timer.tic(TIMING_EXP_4);
-@@ -1308,25 +1692,37 @@ void MlOptimiserMpi::expectation()
+@@ -1308,25 +1693,37 @@ void MlOptimiserMpi::expectation()
  			else
  				mdlXYZ = (size_t)mdlX*(size_t)mdlY*(size_t)mdlZ;
  
@@ -12868,7 +12907,7 @@ index c1805424..61df7def 100644
  			}
  		}
  
-@@ -1342,6 +1738,7 @@ void MlOptimiserMpi::expectation()
+@@ -1342,6 +1739,7 @@ void MlOptimiserMpi::expectation()
  	fftw_plan_with_nthreads(1);
  #endif
  
@@ -12876,7 +12915,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	timer.toc(TIMING_EXP_4);
  #endif
-@@ -1403,6 +1800,18 @@ void MlOptimiserMpi::expectation()
+@@ -1403,6 +1801,18 @@ void MlOptimiserMpi::expectation()
  
  			// SHWS10052021: reduce frequency of abort check 10-fold
  			long int icheck= 0;
@@ -12895,7 +12934,7 @@ index c1805424..61df7def 100644
  			while (nr_followers_done < node->size - 1)
  			{
  
-@@ -1452,15 +1861,33 @@ void MlOptimiserMpi::expectation()
+@@ -1452,15 +1862,33 @@ void MlOptimiserMpi::expectation()
  					{
  						my_nr_particles_done = nr_particles_done_halfset1;
  						nr_particles_todo = my_last_particle_halfset1 - my_first_particle_halfset1 + 1;
@@ -12933,7 +12972,7 @@ index c1805424..61df7def 100644
  					}
  				}
  				else
-@@ -1469,7 +1896,7 @@ void MlOptimiserMpi::expectation()
+@@ -1469,7 +1897,7 @@ void MlOptimiserMpi::expectation()
  					my_nr_particles_done = nr_particles_done;
  					nr_particles_todo =  my_last_particle - my_first_particle + 1;
  					JOB_FIRST = nr_particles_done;
@@ -12942,7 +12981,7 @@ index c1805424..61df7def 100644
  				}
  
  				// Now send out a new job
-@@ -1677,7 +2104,13 @@ void MlOptimiserMpi::expectation()
+@@ -1677,7 +2105,13 @@ void MlOptimiserMpi::expectation()
  					timer.toc(TIMING_MPISLAVEWAIT2);
  					timer.tic(TIMING_MPISLAVEWORK);
  #endif
@@ -12957,7 +12996,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  					timer.toc(TIMING_MPISLAVEWORK);
  					timer.tic(TIMING_MPISLAVEWAIT3);
-@@ -1695,6 +2128,7 @@ void MlOptimiserMpi::expectation()
+@@ -1695,6 +2129,7 @@ void MlOptimiserMpi::expectation()
  			}
  //		TODO: define MPI_COMM_SLAVES!!!!	MPI_Barrier(node->MPI_COMM_SLAVES);
  
@@ -12965,7 +13004,7 @@ index c1805424..61df7def 100644
  #if defined _CUDA_ENABLED || defined _HIP_ENABLED
  			if (do_gpu)
  			{
-@@ -1845,27 +2279,59 @@ void MlOptimiserMpi::expectation()
+@@ -1845,27 +2280,59 @@ void MlOptimiserMpi::expectation()
  
  					b->backprojectors[j].getMdlDataPtrs(reals, imags, weights);
  
@@ -12975,7 +13014,10 @@ index c1805424..61df7def 100644
 +					Complex * __restrict__ bd = wsum_model.BPref[j].data.data;
 +					RFLOAT * __restrict__ bw = wsum_model.BPref[j].weight.data;
 +					if (imags == reals + 1 && weights == reals + 2)
-+					{
+ 					{
+-						wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[n];
+-						wsum_model.BPref[j].data.data[n].imag += (RFLOAT) imags[n];
+-						wsum_model.BPref[j].weight.data[n] += (RFLOAT) weights[n];
 +						const XFLOAT * __restrict__ src = reals;
 +#if defined(__x86_64__) && defined(__GNUC__)
 +						static const bool has_avx512 = __builtin_cpu_supports("avx512f");
@@ -12997,10 +13039,7 @@ index c1805424..61df7def 100644
 +						}
 +					}
 +					else
- 					{
--						wsum_model.BPref[j].data.data[n].real += (RFLOAT) reals[n];
--						wsum_model.BPref[j].data.data[n].imag += (RFLOAT) imags[n];
--						wsum_model.BPref[j].weight.data[n] += (RFLOAT) weights[n];
++					{
 +						#pragma omp parallel for schedule(static) num_threads(c_thr) if((size_t)(s) >= ((size_t)1 << 20))
 +						for (unsigned long n = 0; n < s; n++)
 +						{
@@ -13030,7 +13069,7 @@ index c1805424..61df7def 100644
  				}
  				free(mdlClassComplex);
  
-@@ -1886,7 +2352,7 @@ void MlOptimiserMpi::expectation()
+@@ -1886,7 +2353,7 @@ void MlOptimiserMpi::expectation()
  #ifdef  MKLFFT
  	// Allow parallel FFTW execution to continue now that we are outside the parallel
  	// portion of expectation
@@ -13039,7 +13078,7 @@ index c1805424..61df7def 100644
  #endif
  
  	// Just make sure the temporary arrays are empty...
-@@ -1898,6 +2364,7 @@ void MlOptimiserMpi::expectation()
+@@ -1898,6 +2365,7 @@ void MlOptimiserMpi::expectation()
  		progress_bar(my_nr_particles);
  	}
  
@@ -13047,7 +13086,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
  	// Measure how long I have to wait for the rest
  	timer.tic(TIMING_MPIWAIT);
-@@ -2048,8 +2515,9 @@ void MlOptimiserMpi::combineAllWeightedSums()
+@@ -2048,8 +2516,9 @@ void MlOptimiserMpi::combineAllWeightedSums()
  #ifdef USE_MPI_COLLECTIVE
  		if (!node->isLeader())
  		{
@@ -13059,7 +13098,7 @@ index c1805424..61df7def 100644
  			Msum.initZeros(Mpack);
  
  			if (do_split_random_halves)
-@@ -2061,7 +2529,13 @@ void MlOptimiserMpi::combineAllWeightedSums()
+@@ -2061,7 +2530,13 @@ void MlOptimiserMpi::combineAllWeightedSums()
   #endif
  
  			Mpack.clear();
@@ -13074,7 +13113,7 @@ index c1805424..61df7def 100644
  		}
  #else
  		// Loop over possibly multiple instances of Mpack of maximum size
-@@ -2255,28 +2729,38 @@ void MlOptimiserMpi::combineWeightedSumsTwoRandomHalves()
+@@ -2255,28 +2730,38 @@ void MlOptimiserMpi::combineWeightedSumsTwoRandomHalves()
  	// The leader does not have a wsum_model!
  	if (!node->isLeader())
  	{
@@ -13118,7 +13157,7 @@ index c1805424..61df7def 100644
  	}
  #else
  	int piece = 0;
-@@ -2481,7 +2965,7 @@ void MlOptimiserMpi::maximization()
+@@ -2481,7 +2966,7 @@ void MlOptimiserMpi::maximization()
  										mymodel.tau2_fudge_factor,
  										wsum_model.pdf_class[iclass],
  										minres_map,
@@ -13127,14 +13166,37 @@ index c1805424..61df7def 100644
  							}
  						}
  					}
-@@ -3430,18 +3914,24 @@ void MlOptimiserMpi::writeTemporaryDataAndWeightArrays()
+@@ -3429,19 +3914,48 @@ void MlOptimiserMpi::writeTemporaryDataAndWeightArrays()
+ 					fn_tmp.compose(fn_root+"_class", iclass+1, "", 3);
  				if (mymodel.pdf_class[iclass] > 0.)
  				{
- 					It().resize(wsum_model.BPref[ith_recons].data);
+-					It().resize(wsum_model.BPref[ith_recons].data);
 -					FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(It())
--					{
++					if (!do_keep_debug_reconstruct_files)
+ 					{
 -						DIRECT_MULTIDIM_ELEM(It(), n) = (DIRECT_MULTIDIM_ELEM(wsum_model.BPref[ith_recons].data, n)).real;
--					}
++						if (tmp_bp_data.size() < wsum_model.BPref.size())
++						{
++							tmp_bp_data.resize(wsum_model.BPref.size());
++							tmp_bp_weight.resize(wsum_model.BPref.size());
++						}
++						const MultidimArray<Complex> &sd = wsum_model.BPref[ith_recons].data;
++						const MultidimArray<RFLOAT> &sw = wsum_model.BPref[ith_recons].weight;
++						MultidimArray<Complex> &dd = tmp_bp_data[ith_recons];
++						MultidimArray<RFLOAT> &dw = tmp_bp_weight[ith_recons];
++						dd.resize(sd); dd.copyShape(sd);
++						dw.resize(sw); dw.copyShape(sw);
++						const size_t nd = MULTIDIM_SIZE(sd), nw = MULTIDIM_SIZE(sw);
++						const Complex *ps = MULTIDIM_ARRAY(sd); Complex *pd = MULTIDIM_ARRAY(dd);
++						const RFLOAT *qs = MULTIDIM_ARRAY(sw); RFLOAT *qd = MULTIDIM_ARRAY(dw);
++						const int c_thr = std::max(1, reconThreads());
++						#pragma omp parallel for schedule(static) num_threads(c_thr)
++						for (size_t n = 0; n < nd; n++) pd[n] = ps[n];
++						#pragma omp parallel for schedule(static) num_threads(c_thr)
++						for (size_t n = 0; n < nw; n++) qd[n] = qs[n];
++						continue;
+ 					}
++					It().resize(wsum_model.BPref[ith_recons].data);
 +					const size_t sz = MULTIDIM_SIZE(It());
 +					RFLOAT * const dst = MULTIDIM_ARRAY(It());
 +					const Complex * const src = MULTIDIM_ARRAY(wsum_model.BPref[ith_recons].data);
@@ -13161,7 +13223,63 @@ index c1805424..61df7def 100644
  				}
  			}
  		}
-@@ -3875,6 +4365,10 @@ void MlOptimiserMpi::iterate()
+@@ -3450,6 +3964,16 @@ void MlOptimiserMpi::writeTemporaryDataAndWeightArrays()
+ 	MPI_Barrier(MPI_COMM_WORLD);
+ }
+ 
++void MlOptimiserMpi::releaseBackprojectorArrays()
++{
++	for (size_t i = 0; i < wsum_model.BPref.size(); i++)
++	{
++		wsum_model.BPref[i].data.clear();
++		wsum_model.BPref[i].weight.clear();
++	}
++	malloc_trim(0);
++}
++
+ void MlOptimiserMpi::readTemporaryDataAndWeightArraysAndReconstruct(int iclass, int ihalf)
+ {
+ 	MultidimArray<RFLOAT> dummy;
+@@ -3465,6 +3989,16 @@ void MlOptimiserMpi::readTemporaryDataAndWeightArraysAndReconstruct(int iclass,
+ 	else
+ 		fn_root.compose(fn_root+"_class", iclass+1, "", 3);
+ 
++	const bool in_memory = iclass < (int)tmp_bp_data.size() && MULTIDIM_SIZE(tmp_bp_data[iclass]) > 0;
++	if (in_memory)
++	{
++		wsum_model.BPref[iclass].data.moveFrom(tmp_bp_data[iclass]);
++		wsum_model.BPref[iclass].weight.moveFrom(tmp_bp_weight[iclass]);
++		tmp_bp_data[iclass].clear();   // now an alias of BPref: clear() only drops the alias
++		tmp_bp_weight[iclass].clear();
++	}
++	else
++	{
+ 	// Read temporary arrays back in
+ 	Itmp.read(fn_root+"_data_real.mrc");
+ 	Itmp().setXmippOrigin();
+@@ -3508,8 +4042,12 @@ void MlOptimiserMpi::readTemporaryDataAndWeightArraysAndReconstruct(int iclass,
+ 		A3D_ELEM(wsum_model.BPref[iclass].weight, k, i, j) = A3D_ELEM(Itmp(), k, i, j);
+ 	}
+ 
++	}
++
+ 	// Now perform the unregularized reconstruction
+ 	wsum_model.BPref[iclass].reconstruct(Iunreg(), gridding_nr_iter, false, dummy);
++	if (ihalf == 2 && node->rank == 2 && mymodel.nr_classes * mymodel.nr_bodies == 1)
++		releaseBackprojectorArrays();
+ 
+ 	if (mymodel.nr_bodies > 1)
+ 	{
+@@ -3526,7 +4064,7 @@ void MlOptimiserMpi::readTemporaryDataAndWeightArraysAndReconstruct(int iclass,
+ 
+ 	// remove temporary arrays from the disc
+ #ifndef DEBUG_RECONSTRUCTION
+-	if (!do_keep_debug_reconstruct_files)
++	if (!do_keep_debug_reconstruct_files && !in_memory)
+ 	{
+ 		remove((fn_root+"_data_real.mrc").c_str());
+ 		remove((fn_root+"_data_imag.mrc").c_str());
+@@ -3875,6 +4413,10 @@ void MlOptimiserMpi::iterate()
  #endif
  
  		// Nobody can start the next iteration until everyone has finished
@@ -13172,17 +13290,21 @@ index c1805424..61df7def 100644
  		MPI_Barrier(MPI_COMM_WORLD);
  
  		if (gradient_refine && iter < 10)
-@@ -3925,7 +4419,9 @@ void MlOptimiserMpi::iterate()
+@@ -3925,7 +4467,13 @@ void MlOptimiserMpi::iterate()
  			std::cerr << " WARNING: skipping randomisation of particle order because random_seed equals zero..." << std::endl;
  		}
  
 +		TTIT("pre");
  		expectation();
 +		TTIT("exp");
++#ifdef _TT_ENABLED
++		if (do_auto_refine && has_converged)   // the last E-step has run: drop the shared image caches early
++			TTPrep::release_shm_caches();
++#endif
  #ifdef DEBUG
  		std::cerr << " finished expectation..." << std::endl;
  #endif
-@@ -3960,6 +4456,7 @@ void MlOptimiserMpi::iterate()
+@@ -3960,6 +4508,7 @@ void MlOptimiserMpi::iterate()
  #endif
  
  		MPI_Barrier(MPI_COMM_WORLD);
@@ -13190,7 +13312,7 @@ index c1805424..61df7def 100644
  
  		// Sjors & Shaoda Apr 2015
  		// This function does enforceHermitianSymmetry, applyHelicalSymmetry and applyPointGroupSymmetry sequentially.
-@@ -3983,6 +4480,7 @@ void MlOptimiserMpi::iterate()
+@@ -3983,6 +4532,7 @@ void MlOptimiserMpi::iterate()
  			}
  		}
  		symmetriseReconstructions();
@@ -13198,7 +13320,17 @@ index c1805424..61df7def 100644
  
  		if ( (verb > 0) && (node->isLeader()) && (fn_local_symmetry_masks.size() != 0) && (fn_local_symmetry_operators.size() != 0) )
  			std::cout << " Applying local symmetry in real space..." << std::endl;
-@@ -4091,6 +4589,7 @@ void MlOptimiserMpi::iterate()
+@@ -4082,6 +4632,9 @@ void MlOptimiserMpi::iterate()
+ 					combineWeightedSumsTwoRandomHalvesViaFile();
+ 				else
+ 					combineWeightedSumsTwoRandomHalves();
++				if (do_join_random_halves && !do_always_join_random_halves && node->rank > 2 &&
++				    mymodel.nr_classes * mymodel.nr_bodies == 1)
++					releaseBackprojectorArrays();
+ 
+ 			}
+ 		}
+@@ -4091,6 +4644,7 @@ void MlOptimiserMpi::iterate()
  		timer.tic(TIMING_MAX);
  #endif
  
@@ -13206,7 +13338,7 @@ index c1805424..61df7def 100644
  		maximization();
  
  		// Make sure all nodes have the same resolution, set the data_vs_prior array from half1 also for half2
-@@ -4120,6 +4619,7 @@ void MlOptimiserMpi::iterate()
+@@ -4120,6 +4674,7 @@ void MlOptimiserMpi::iterate()
  #endif
  
  		MPI_Barrier(MPI_COMM_WORLD);
@@ -13214,7 +13346,7 @@ index c1805424..61df7def 100644
  
  #ifdef TIMING
  		timer.tic(TIMING_ITER_HELICALREFINE);
-@@ -4162,12 +4662,14 @@ void MlOptimiserMpi::iterate()
+@@ -4162,12 +4717,14 @@ void MlOptimiserMpi::iterate()
  #endif
          if (do_solvent && !has_converged)
          	solventFlatten();
@@ -13229,7 +13361,7 @@ index c1805424..61df7def 100644
  #ifdef TIMING
          timer.toc(TIMING_UPDATERES);
          timer.tic(TIMING_ITER_WRITE);
-@@ -4198,6 +4700,7 @@ void MlOptimiserMpi::iterate()
+@@ -4198,6 +4755,7 @@ void MlOptimiserMpi::iterate()
  		timer.toc(TIMING_ITER_WRITE);
  #endif
  
@@ -13237,6 +13369,26 @@ index c1805424..61df7def 100644
  		if (do_auto_refine && has_converged)
  		{
  			if (verb > 0)
+diff --git a/src/ml_optimiser_mpi.h b/src/ml_optimiser_mpi.h
+index 401c16f9..7af2b13c 100644
+--- a/src/ml_optimiser_mpi.h
++++ b/src/ml_optimiser_mpi.h
+@@ -115,6 +115,15 @@ public:
+      */
+     void readTemporaryDataAndWeightArraysAndReconstruct(int iclass, int ihalf);
+ 
++    // relion5-temp-in-memory: at convergence ranks 1 and 2 keep their half's backprojector data and weight here
++    // (full double precision) instead of a float32 round trip through three MRC files on disc.
++    std::vector<MultidimArray<Complex> > tmp_bp_data;
++    std::vector<MultidimArray<RFLOAT> > tmp_bp_weight;
++
++    // relion5-early-release: a follower that reconstructs nothing in the last iteration drops its backprojector arrays
++    // while ranks 1 and 2 reconstruct, so it does not tear down gigabytes at exit on the critical path.
++    void releaseBackprojectorArrays();
++
+     /**
+      * Join two independent reconstructions ate the lowest frequencies to avoid convergence in distinct orientations
+      */
 diff --git a/src/mpi.cpp b/src/mpi.cpp
 index 2f822e5c..8685858c 100644
 --- a/src/mpi.cpp
