@@ -4,7 +4,7 @@
 #
 # Same tree (trees/galaxy-host-opt-7f45a711.patch) and host flags (Release, -march=native -DTT_BP_AVX512) as the
 # Galaxy build; CUDA accelerator instead of TT (TT=OFF, ALTCPU=OFF). Host-side code shared by every backend (reconstruct,
-# FFT windowing, masks, MRC writes, MPI sums, job scheduling) builds as is. Build glue, not a code change: the tree calls
+# FFT windowing, masks, MRC writes, MPI sums, job scheduling) builds as is. Build glue, not a code change (two parts): the tree calls
 # the host reduction TTPrep::reduce_wdiff2s from backend-neutral code but includes its header only when TT is on, so
 # here tt_prep.h is included for non-TT builds and tt_prep.cpp (plain host C++, no device code) is compiled in,
 # with the FFTW planner lock it shares with RELION's CPU backend (mkl_mutex) defined beside it.
@@ -35,6 +35,15 @@ s = open(p).read()
 old = 'file(GLOB REL_SRC "${CMAKE_SOURCE_DIR}/src/*.cpp" "${CMAKE_BINARY_DIR}/macros.cpp" "${CMAKE_SOURCE_DIR}/src/*.c" "${CMAKE_SOURCE_DIR}/src/acc/*.cpp" )'
 assert s.count(old) == 1, "non-ALTCPU REL_SRC glob moved in " + p
 s = s.replace(old, old[:-2] + ' "${CMAKE_SOURCE_DIR}/src/acc/tt/tt_prep.cpp" )')
+open(p, "w").write(s)
+# The tree's host reduction after wdiff2s.cpToHost() takes its inputs through operator~, which is the host buffer on
+# TT/ALTCPU but the DEVICE pointer on CUDA (stock RELION reads wdiff2s[j], the host copy). Point those host reads at
+# the host copy; the kernel arguments that want the device pointer are left alone.
+import re
+p = "src/acc/acc_ml_optimiser_impl.h"
+s = open(p).read()
+s, n = re.subn(r"(const XFLOAT \*w(?:sum|aa|xa)_p = )&\(~wdiff2s\)\[([^\]]*)\]", r"\1&wdiff2s[\2]", s)
+assert n == 5, f"expected 5 host reads of ~wdiff2s in {p}, found {n}"
 open(p, "w").write(s)
 # tt_prep.cpp serializes its FFTW planning on RELION's CPU-backend lock, which only ALTCPU builds define.
 with open("src/acc/tt/tt_prep.cpp", "a") as f:
