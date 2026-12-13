@@ -6,6 +6,7 @@
 
 #include <Python.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -719,6 +720,32 @@ namespace
 		PyGILState_Release(gil);
 	}
 
+#ifdef __F16C__
+	// src * xs into float16 (round to nearest even, as numpy and fast_ops.gather_img3_fp16_c); returns max |src * xs|.
+	float d2Half(const float *src, uint16_t *dst, long n, float xs)
+	{
+		const __m256 vx = _mm256_set1_ps(xs), ab = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+		__m256 vm = _mm256_setzero_ps();
+		long j = 0;
+		for (; j + 8 <= n; j += 8)
+		{
+			const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(src + j), vx);
+			vm = _mm256_max_ps(vm, _mm256_and_ps(v, ab));
+			_mm_storeu_si128((__m128i*)(dst + j), _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+		}
+		float m[8], a = 0.f;
+		_mm256_storeu_ps(m, vm);
+		for (float x : m) a = std::max(a, x);
+		for (; j < n; j++)
+		{
+			const float v = src[j] * xs;
+			a = std::max(a, std::fabs(v));
+			dst[j] = _cvtss_sh(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+		}
+		return a;
+	}
+#endif
+
 	bool d2Hits(const std::vector<float> &w, long n, long S, const std::vector<int32_t> &px)
 	{
 		for (long i = 0; i < n; i++)
@@ -737,7 +764,11 @@ namespace
 		for (long i = 0; i < n; i++)
 			if (cnt[1][(size_t)i] > 512) return false;
 		if (g.st != 1) d2Static(g, b[0]->mdl);
+#ifdef __F16C__
+		if (g.st != 1 || (g.img != 0 && g.img != 2)) return false;
+#else
 		if (g.st != 1 || g.img != 0) return false;
+#endif
 		if (!g.inv.empty() && d2Hits(buf[7], n, g.image_size, g.inv))
 		{
 			g.st = -1;                          // relion.py widens the set: ask again after this batch
@@ -825,8 +856,9 @@ namespace
 		for (long i = 0; i < n; i++) { O += on[(size_t)i]; R += tn[(size_t)i]; nout += tn[(size_t)i] * on[(size_t)i]; nrow += (tn[(size_t)i] + 1) * on[(size_t)i]; }
 		nrow = sh ? nrow * g.nsh : 0;
 		const long img = n * Pk;
+		const bool f16 = g.img == 2;            // xr, xi as float16 (TT_RELION_SHM_FP16), w float32
 		const long out_words = cand ? 3 * g.cap + 2 * n : nout + (nrow ? (g.rows_f32 ? nrow : 1 + 2 * nrow) : 0);
-		const long in_words = 9 * O + 2 * Pk + 3 * img + 3 * R + (cand ? O + R : sh ? Pk : 0);
+		const long in_words = 9 * O + 2 * Pk + (f16 ? 2 : 3) * img + 3 * R + (cand ? O + R : sh ? Pk : 0);
 		const size_t need = 4 * (size_t)(in_words + out_words);
 		if ((long)buf[0].size() != 9 * O || (long)buf[2].size() != R || (cand && ((long)buf[1].size() != O || (long)buf[4].size() != R)))
 			return false;                       // (never: packBatch's layout)
@@ -879,6 +911,41 @@ namespace
 		std::memcpy(p + o, buf[0].data(), 4 * (size_t)(9 * O)); o += 9 * O;
 		std::memcpy(p + o, g.x.data(), 4 * (size_t)Pk); o += Pk;
 		std::memcpy(p + o, g.y.data(), 4 * (size_t)Pk); o += Pk;
+		double img_scale = 1.;
+#ifdef __F16C__
+		if (f16)
+		{
+			// relion.py's float16 form: xr, xi rounded to nearest even, and past float16's range the whole batch is
+			// scaled by a power of two the server undoes (the same rule as relion._fp16_scale).
+			uint16_t *hr = (uint16_t*)(p + o), *hi = hr + img;
+			float *dw = p + o + img;
+			const int32_t *kp = g.keep.empty() ? nullptr : g.keep.data();
+			std::vector<float> tr(kp ? Pk : 0), ti(kp ? Pk : 0);
+			float xs = 1.f;
+			for (int pass = 0; pass < 2; pass++)
+			{
+				float amax = 0.f;
+				for (long i = 0; i < n; i++)
+				{
+					const float *sr = buf[5].data() + i * S, *si = buf[6].data() + i * S, *sw = buf[7].data() + i * S;
+					if (kp != nullptr)
+					{
+						for (long j = 0; j < Pk; j++) { tr[(size_t)j] = sr[kp[j]]; ti[(size_t)j] = si[kp[j]]; }
+						if (pass == 0) for (long j = 0; j < Pk; j++) dw[i * Pk + j] = sw[kp[j]] * 0.5f;
+						sr = tr.data(); si = ti.data();
+					}
+					else if (pass == 0)
+						for (long j = 0; j < Pk; j++) dw[i * Pk + j] = sw[j] * 0.5f;
+					amax = std::max({amax, d2Half(sr, hr + i * Pk, Pk, xs), d2Half(si, hi + i * Pk, Pk, xs)});
+				}
+				if (pass == 1 || !(amax > 65504.f) || !std::isfinite(amax)) break;
+				img_scale = std::ldexp(1., std::max(0, (int)std::ceil(std::log2((double)amax / 32768.))));
+				xs = (float)(1. / img_scale);
+			}
+			o += 2 * img;
+		}
+		else
+#endif
 		{
 			float *dr = p + o, *di = dr + img, *dw = di + img;
 			const int32_t *kp = g.keep.empty() ? nullptr : g.keep.data();
@@ -919,6 +986,11 @@ namespace
 		}
 		else if (sh)
 			req += ",\"shells\":" + std::to_string(g.nsh) + ",\"rows_out\":" + std::to_string(nrow) + (g.rows_f32 ? ",\"rows_f32\":1" : "");
+		if (f16)
+		{
+			req += ",\"img_fp16\":1";
+			if (img_scale != 1.) { char w[64]; std::snprintf(w, sizeof(w), ",\"img_scale\":%.17g", img_scale); req += w; }
+		}
 		req += ",\"staged\":1";
 		const double t1 = now();
 		unsigned long my;
