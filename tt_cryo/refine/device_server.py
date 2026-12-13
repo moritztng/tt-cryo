@@ -396,7 +396,7 @@ def _tune_glibc_malloc():
 
 
 def _load_model(res, spl, dev, ttnn, key, mdl, X, Y, Z, initY, initZ, maxR2, pf, why, pages=None):
-    """res.set_model for a model sent with a d2 or ahead of it (op "model"). The chip's back-projection volume is
+    """res.set_model for a model sent with a d2. The chip's back-projection volume is
     flushed first, and given up when the model is large or the chip runs out of memory. Returns the splat state."""
     nvox = len(mdl)
     if spl is not None and hasattr(spl, "flush"):
@@ -660,17 +660,6 @@ def main():
                 print("TTC %s %.4f %.4f %d" % (cid, t0, time.time() - t0, N), file=sys.stderr, flush=True)
             client = req.get("client", client)
             calls += 1
-            say("ok\n")
-            continue
-        if req.get("op") == "model":
-            # The iteration's model ahead of its first d2 (relion.prime): the model_sent part of a d2, no scoring. "no"
-            # before this chip has its resident state (made by its first d2) or on a guest chip; the d2 then sends it.
-            if res is None or guest:
-                say("no\n")
-                continue
-            key, X, Y, Z, initY, initZ, maxR2, pf, nvox = req["model"]
-            spl = _load_model(res, spl, dev, ttnn, key, np.ndarray((nvox, 2), np.float32, shm.buf), X, Y, Z, initY, initZ,
-                              maxR2, pf, "prime")
             say("ok\n")
             continue
         if req.get("op") == "d2":
