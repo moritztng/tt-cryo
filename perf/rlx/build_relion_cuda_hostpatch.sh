@@ -6,7 +6,8 @@
 # Galaxy build; CUDA accelerator instead of TT (TT=OFF, ALTCPU=OFF). Host-side code shared by every backend (reconstruct,
 # FFT windowing, masks, MRC writes, MPI sums, job scheduling) builds as is. Build glue, not a code change: the tree calls
 # the host reduction TTPrep::reduce_wdiff2s from backend-neutral code but includes its header only when TT is on, so
-# here tt_prep.h is included for non-TT builds and tt_prep.cpp (plain host C++, no device code) is compiled in.
+# here tt_prep.h is included for non-TT builds and tt_prep.cpp (plain host C++, no device code) is compiled in,
+# with the FFTW planner lock it shares with RELION's CPU backend (mkl_mutex) defined beside it.
 # The host-opt tree needs a CPU with AVX-512 (its MPI sum code is built for avx512f).
 #
 # usage: build_relion_cuda_hostpatch.sh <relion git repo with 7f45a711> <out dir> <sm arch, e.g. 120> [cmake]
@@ -35,6 +36,9 @@ old = 'file(GLOB REL_SRC "${CMAKE_SOURCE_DIR}/src/*.cpp" "${CMAKE_BINARY_DIR}/ma
 assert s.count(old) == 1, "non-ALTCPU REL_SRC glob moved in " + p
 s = s.replace(old, old[:-2] + ' "${CMAKE_SOURCE_DIR}/src/acc/tt/tt_prep.cpp" )')
 open(p, "w").write(s)
+# tt_prep.cpp serializes its FFTW planning on RELION's CPU-backend lock, which only ALTCPU builds define.
+with open("src/acc/tt/tt_prep.cpp", "a") as f:
+    f.write("\ntbb::spin_mutex mkl_mutex;\n")
 PY
 "$CMAKE" -S . -B build -GNinja -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
   -DCUDA=ON -DCUDA_ARCH="$ARCH" -DALTCPU=OFF -DTT=OFF -DDoublePrec_ACC=OFF -DGUI=OFF -DFETCH_WEIGHTS=OFF \
