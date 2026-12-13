@@ -395,6 +395,37 @@ def _tune_glibc_malloc():
         pass
 
 
+def _load_model(res, spl, dev, ttnn, key, mdl, X, Y, Z, initY, initZ, maxR2, pf, why):
+    """res.set_model for a model sent with a d2 or ahead of it (op "model"). The chip's back-projection volume is
+    flushed first, and given up when the model is large or the chip runs out of memory. Returns the splat state."""
+    nvox = len(mdl)
+    if spl is not None and hasattr(spl, "flush"):
+        spl.flush()
+    if spl is not None and nvox * 64 > 6 * (1 << 30):
+        if hasattr(spl, "close"):
+            spl.close()
+        spl = None
+        if hasattr(res, "evict_all"):
+            res.evict_all()
+        ttnn.synchronize_device(dev)
+    t_m0 = time.time()
+    try:
+        res.set_model(key, mdl, X, Y, Z, initY, initZ, maxR2, pf)
+    except RuntimeError as exc:
+        if "Out of Memory" not in str(exc) or spl is None:
+            raise
+        if hasattr(spl, "close"):
+            spl.close()
+        spl = None
+        if hasattr(res, "evict_all"):
+            res.evict_all()
+        ttnn.synchronize_device(dev)
+        res.set_model(key, mdl, X, Y, Z, initY, initZ, maxR2, pf)
+    if _MODEL_LOG:
+        print("TTMODEL %d %.3f %.3f nvox=%d %s" % (os.getpid(), t_m0, time.time() - t_m0, nvox, why), file=sys.stderr, flush=True)
+    return spl
+
+
 def main():
     _tune_glibc_malloc()
     import signal
@@ -631,6 +662,17 @@ def main():
             calls += 1
             say("ok\n")
             continue
+        if req.get("op") == "model":
+            # The iteration's model ahead of its first d2 (relion.prime): the model_sent part of a d2, no scoring. "no"
+            # before this chip has its resident state (made by its first d2) or on a guest chip; the d2 then sends it.
+            if res is None or guest:
+                say("no\n")
+                continue
+            key, X, Y, Z, initY, initZ, maxR2, pf, nvox = req["model"]
+            spl = _load_model(res, spl, dev, ttnn, key, np.ndarray((nvox, 2), np.float32, shm.buf), X, Y, Z, initY, initZ,
+                              maxR2, pf, "prime")
+            say("ok\n")
+            continue
         if req.get("op") == "d2":
             if guest and (res is None or req.get("model_sent") or req["model"][0] not in res.models):
                 say("no\n")
@@ -653,30 +695,7 @@ def main():
             pr, own, nsh, nrow = req.get("prior"), req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
             buf, sizes, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out) = _d2_views(req, shm, np)
             if req.get("model_sent"):
-                if spl is not None and hasattr(spl, "flush"):
-                    spl.flush()
-                if spl is not None and nvox * 64 > 6 * (1 << 30):
-                    if hasattr(spl, "close"):
-                        spl.close()
-                    spl = None
-                    if hasattr(res, "evict_all"):
-                        res.evict_all()
-                    ttnn.synchronize_device(dev)
-                t_m0 = time.time()
-                try:
-                    res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
-                except RuntimeError as exc:
-                    if "Out of Memory" not in str(exc) or spl is None:
-                        raise
-                    if hasattr(spl, "close"):
-                        spl.close()
-                    spl = None
-                    if hasattr(res, "evict_all"):
-                        res.evict_all()
-                    ttnn.synchronize_device(dev)
-                    res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
-                if _MODEL_LOG:
-                    print("TTMODEL %d %.3f %.3f nvox=%d" % (os.getpid(), t_m0, time.time() - t_m0, nvox), file=sys.stderr, flush=True)
+                spl = _load_model(res, spl, dev, ttnn, key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf, "d2")
             elif key not in res.models:
                 del mdl, eul, x, y, xr, xi, w, tx, ty, pn, pri, out, buf
                 say("miss\n")
