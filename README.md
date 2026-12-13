@@ -154,6 +154,7 @@ structured `qc_verdict` and `next_actions`, and idempotent receipt-based `run --
 ```bash
 tt-cryo schema --json        # discover all commands, flags, I/O contracts, and exit codes
 tt-cryo doctor --json        # host + Blackhole AICLK preflight without opening a card
+tt-cryo info --json          # version, presets, pipeline stages and headline benchmarks
 ```
 
 Read [`AGENTS.md`](AGENTS.md) for the full CLI and live HTTP API contract (`/api/qc-verdict`,
