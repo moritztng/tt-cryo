@@ -627,9 +627,17 @@ namespace
 		PyObject *chips = nullptr, *stat = nullptr, *claim = nullptr, *done = nullptr, *back = nullptr;
 		std::vector<std::unique_ptr<D2Chip>> c;
 		std::atomic<unsigned long> gen{0};
+		std::atomic<long> n[3]{};               // batches sent here / missed (relion.py uploads the model) / not eligible
 		double window = 0.;
 	};
 	D2 &D = *new D2;
+
+	void d2Count(int k)
+	{
+		const long t = D.n[k].fetch_add(1) + 1 + D.n[(k + 1) % 3].load() + D.n[(k + 2) % 3].load();
+		if ((t & 4095) == 1)
+			std::fprintf(stderr, "TTBridge: native d2 sent=%ld miss=%ld relion.py=%ld\n", D.n[0].load(), D.n[1].load(), D.n[2].load());
+	}
 
 	bool d2Up()
 	{
@@ -721,10 +729,10 @@ namespace
 
 	// Whether this packed batch goes the bridge's own way: particles on their own sets (as relion._use_own_counts
 	// with TT_RELION_OWN_DIRECT), float32 images, and no weighted pixel outside the group's set.
-	bool d2Eligible(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2],
-	                bool same, long fine)
+	bool d2Fits(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2],
+	            bool same, long fine)
 	{
-		if (D.on == 0 || same || g.multi2d || !d2Up()) return false;
+		if (same || g.multi2d) return false;
 		const long n = (long)b.size();
 		for (long i = 0; i < n; i++)
 			if (cnt[1][(size_t)i] > 512) return false;
@@ -738,6 +746,15 @@ namespace
 		if (!g.cand && fine == n && g.nsh > 0 && !g.neg.empty() && d2Hits(buf[7], n, g.image_size, g.neg))
 			return false;                       // no shell rows for this batch: relion.py keeps its fine items
 		return true;
+	}
+
+	bool d2Eligible(Group &g, const std::vector<Item*> &b, std::vector<float> buf[8], std::vector<long> cnt[2],
+	                bool same, long fine)
+	{
+		if (D.on == 0 || !d2Up()) return false;
+		const bool ok = d2Fits(g, b, buf, cnt, same, fine);
+		if (!ok) d2Count(2);
+		return ok;
 	}
 
 	int d2Claim(bool full)
@@ -938,6 +955,7 @@ namespace
 		if (!got) std::fprintf(stderr, "TTBridge: native d2 lost chip %d's link\n", ci);
 		if (!got || line.compare(0, 2, "ok") != 0)
 		{
+			d2Count(1);
 			if (got && line != "miss") std::fprintf(stderr, "TTBridge: native d2 chip %d answered '%s'\n", ci, line.c_str());
 			PyGILState_STATE gil = PyGILState_Ensure();
 			PyObject *r = PyObject_CallFunction(D.back, "i", ci);
@@ -1001,6 +1019,7 @@ namespace
 			}
 		}
 		give(true);
+		d2Count(0);
 		const double t3 = now();
 		PyGILState_STATE gil = PyGILState_Ensure();
 		PyObject *r = PyObject_CallFunction(D.done, "illdddd", ci, n, fine, t3 - t0, t2 - t1, (t1 - t0) + (t3 - t2), t1 - t_cl);
