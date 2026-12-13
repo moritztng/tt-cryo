@@ -25,7 +25,7 @@ def test_info_json(capsys):
     assert "galaxy" in data["build_presets"]
     assert "galaxy" in data["refine_presets"]
     assert "refine" in data["pipeline_stages"]
-    assert data["headline"]["galaxy_32_bh_s"] == 1338
+    assert data["headline"]["galaxy_32_bh_s"] == 675.8
 
 
 def test_doctor_json_does_not_crash(capsys):

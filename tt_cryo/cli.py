@@ -314,10 +314,14 @@ def _cmd_info(args: argparse.Namespace) -> int:
         "pipeline_stages": list(STAGES),
         "headline": {
             "dataset": "EMPIAR-10028 (105,247 particles, box 360)",
-            "galaxy_32_bh_s": 1338,
+            "galaxy_32_bh_s": 675.8,
+            "rtx_pro_6000_8x_s": 747.09,
             "a100_8x_sxm4_s": 2782.7,
-            "speedup_vs_8x_a100": 2.08,
-            "perf_per_dollar_vs_dgx_a100": 3.31,
+            "speedup_vs_8x_rtx_pro_6000": 1.11,
+            "speedup_vs_8x_a100": 4.12,
+            "perf_per_dollar_vs_8x_rtx_pro_6000": 1.51,
+            "perf_per_dollar_vs_dgx_a100": 6.55,
+            "gpu_baseline": "stock RELION 5",
             "masked_resolution_angstrom": 3.2376,
         },
     }
@@ -328,7 +332,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
         f"  build presets:   {', '.join(payload['build_presets'])}",
         f"  refine presets:  {', '.join(payload['refine_presets'])}",
         f"  pipeline stages: {', '.join(STAGES)}",
-        "  EMPIAR-10028:    1,338 s on 32 BH chips (2.08x vs 8x A100, 3.31x/$, 3.24 A)",
+        "  EMPIAR-10028:    675.8 s on 32 BH chips, 3.24 A (1.11x vs 8x RTX PRO 6000, 4.12x vs 8x A100 on stock RELION 5)",
     ]
     _emit("info", payload, args.json, lines, exit_code=EXIT_OK, args=args)
     return EXIT_OK
