@@ -105,10 +105,10 @@
     "stock_protocol_1x_rtxpro6000_s": 6614.0,
     "hostpatch_speedup_vs_stock": 1.766,
     "quietbox_4chip_blackhole_s": 4895.0,
-    "quietbox_price_usd": 15000,
+    "quietbox_price_usd": 10000,
     "workstation_price_usd": 17500,
     "quietbox_raw_ratio": 0.765,
-    "quietbox_perf_per_dollar_ratio": 0.893
+    "quietbox_perf_per_dollar_ratio": 1.339
   },
   "spend": {
     "instance_dph": 1.6056,
