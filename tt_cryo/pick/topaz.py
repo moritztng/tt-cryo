@@ -48,6 +48,7 @@ from tt_cryo.pick._common import (
     space_to_depth_2x2_nhwc,
 )
 from tt_cryo.primitives.device import (
+    program_cache_for,
     from_device_row_major_wide,
     to_device_row_major_wide,
     wide_row_major_shape,
@@ -3471,6 +3472,7 @@ class TTNNTopazPicker:
 
         outputs: list[np.ndarray] = [None] * len(arrs)  # type: ignore[list-item]
         for (h, w), indices in by_shape.items():
+            program_cache_for(self.device, "topaz", (mode, phase_batch, h, w), self.release_traces)
             if mode == "strided":
                 exp_h = (h + 2 * RESNET8_PAD - RESNET8_RECEPTIVE_FIELD) // 4 + 1
                 exp_w = (w + 2 * RESNET8_PAD - RESNET8_RECEPTIVE_FIELD) // 4 + 1

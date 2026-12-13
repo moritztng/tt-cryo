@@ -102,3 +102,32 @@ def test_wide_row_major_h2d_d2h_roundtrip(monkeypatch):
     assert calls[1] == ("to_torch", (144, 4096))
     assert torch.equal(got.reshape(-1), flat.t.reshape(-1))
 
+
+
+def test_program_cache_for_clears_on_a_new_shape_and_keeps_warm_repeats(monkeypatch):
+    import types
+
+    log = []
+    fake = types.SimpleNamespace(synchronize_device=lambda d: log.append("sync"))
+    monkeypatch.setitem(sys.modules, "ttnn", fake)
+
+    class Dev:
+        def disable_and_clear_program_cache(self):
+            log.append("clear")
+
+        def enable_program_cache(self):
+            log.append("enable")
+
+    dev = Dev()
+    released = []
+    assert device.program_cache_for(dev, "mc", (40, 4096, 4096))
+    assert log == ["sync", "clear", "enable"]
+    rel = lambda: released.append("topaz")                                # noqa: E731
+    assert device.program_cache_for(dev, "topaz", ("strided", 2, 1024, 1024), rel)
+    assert not device.program_cache_for(dev, "mc", (40, 4096, 4096))      # warm repeat, both owners
+    assert not device.program_cache_for(dev, "topaz", ("strided", 2, 1024, 1024), rel)
+    assert released == ["topaz"]                                          # its own first clear
+    log.clear()
+    assert device.program_cache_for(dev, "mc", (40, 4096, 4092))          # another owner's traces go too
+    assert log == ["sync", "clear", "enable"] and released == ["topaz", "topaz"]
+    assert device.program_cache_for(Dev(), "mc", (40, 4096, 4092))        # devices are tracked apart

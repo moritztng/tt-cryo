@@ -36,6 +36,7 @@ from tt_cryo.io.eer import (
 )
 from tt_cryo.io.mrc import read_mrc, write_mrc
 from tt_cryo.io.star import StarBlock, read_star, write_star
+from tt_cryo.primitives.device import program_cache_for
 from tt_cryo.primitives.fft2d_fp32 import FFT2DFP32, factor_length, find_subpixel_peak
 
 _MOVIE_EXTENSIONS = {".mrc", ".mrcs", ".eer", ".tif", ".tiff"}
@@ -4009,6 +4010,9 @@ class MotionCor3Engine:
             if frames_f32.ndim != 3:
                 raise ValueError(f"Expected 3D movie stack (T, H, W), got shape {frames_f32.shape}")
             n_frames, h, w = frames_f32.shape
+        if self.device is not None:
+            program_cache_for(self.device, "motioncor3", (n_frames, h, w, is_bf16_u16, gain_ref is None,
+                                                          None if pre_ds2 is None else pre_ds2.shape))
 
         use_patches = cfg.patch_x > 1 or cfg.patch_y > 1
         out_h = (h // max(1, int(cfg.bin_factor))) & ~1
