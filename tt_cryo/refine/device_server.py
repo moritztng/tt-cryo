@@ -275,11 +275,11 @@ def _d2_views(req, shm, np):
     img_sz = N * P
     if img_bf16:
         img_words = (3 * img_sz + 1) // 2
-        sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, img_words, R, R, R]
+        sizes = [2 * nvox + int(req.get("model_pad", 0)) if req.get("model_sent") else 0, 9 * O, P, P, img_words, R, R, R]
     elif img_fp16:
-        sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, img_sz, img_sz, R, R, R]
+        sizes = [2 * nvox + int(req.get("model_pad", 0)) if req.get("model_sent") else 0, 9 * O, P, P, img_sz, img_sz, R, R, R]
     else:
-        sizes = [2 * nvox if req.get("model_sent") else 0, 9 * O, P, P, img_sz, img_sz, img_sz, R, R, R]
+        sizes = [2 * nvox + int(req.get("model_pad", 0)) if req.get("model_sent") else 0, 9 * O, P, P, img_sz, img_sz, img_sz, R, R, R]
     # "own": [on_1 .. on_N]: every particle against its own orientations (Resident.d2_own). eul then holds the
     # sets one after the other, O their sum, and the reply the particles' [T_i, on_i] blocks one after the other;
     # "own_out" is the length of that.
@@ -395,7 +395,7 @@ def _tune_glibc_malloc():
         pass
 
 
-def _load_model(res, spl, dev, ttnn, key, mdl, X, Y, Z, initY, initZ, maxR2, pf, why):
+def _load_model(res, spl, dev, ttnn, key, mdl, X, Y, Z, initY, initZ, maxR2, pf, why, pages=None):
     """res.set_model for a model sent with a d2 or ahead of it (op "model"). The chip's back-projection volume is
     flushed first, and given up when the model is large or the chip runs out of memory. Returns the splat state."""
     nvox = len(mdl)
@@ -410,7 +410,7 @@ def _load_model(res, spl, dev, ttnn, key, mdl, X, Y, Z, initY, initZ, maxR2, pf,
         ttnn.synchronize_device(dev)
     t_m0 = time.time()
     try:
-        res.set_model(key, mdl, X, Y, Z, initY, initZ, maxR2, pf)
+        res.set_model(key, mdl, X, Y, Z, initY, initZ, maxR2, pf, pages=pages)
     except RuntimeError as exc:
         if "Out of Memory" not in str(exc) or spl is None:
             raise
@@ -420,7 +420,7 @@ def _load_model(res, spl, dev, ttnn, key, mdl, X, Y, Z, initY, initZ, maxR2, pf,
         if hasattr(res, "evict_all"):
             res.evict_all()
         ttnn.synchronize_device(dev)
-        res.set_model(key, mdl, X, Y, Z, initY, initZ, maxR2, pf)
+        res.set_model(key, mdl, X, Y, Z, initY, initZ, maxR2, pf, pages=pages)
     if _MODEL_LOG:
         print("TTMODEL %d %.3f %.3f nvox=%d %s" % (os.getpid(), t_m0, time.time() - t_m0, nvox, why), file=sys.stderr, flush=True)
     return spl
@@ -695,7 +695,9 @@ def main():
             pr, own, nsh, nrow = req.get("prior"), req.get("own"), int(req.get("shells", 0)), int(req.get("rows_out", 0))
             buf, sizes, (mdl, eul, x, y, xr, xi, w, tx, ty, pn, *pri, out) = _d2_views(req, shm, np)
             if req.get("model_sent"):
-                spl = _load_model(res, spl, dev, ttnn, key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf, "d2")
+                mpad = int(req.get("model_pad", 0))
+                spl = _load_model(res, spl, dev, ttnn, key, mdl[:2 * nvox].reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2,
+                                  pf, "d2", pages=mdl if mpad else None)
             elif key not in res.models:
                 del mdl, eul, x, y, xr, xi, w, tx, ty, pn, pri, out, buf
                 say("miss\n")

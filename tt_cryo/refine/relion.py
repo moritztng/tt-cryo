@@ -180,6 +180,26 @@ _tl = threading.local()   # the server this thread used last (its bridge seconds
 _PYTHON = os.environ.get("TT_RELION_PYTHON", "python3")
 _MPI_ENV = ("OMPI_", "PMIX_", "OPAL_", "ORTE_", "PRTE_")
 _SRV_HEAP = os.environ.get("TT_RELION_SRV_HEAP", "0") not in ("", "0")
+# TT_RELION_MODEL_PAD: ship the model already in resident._model_pages' layout (zeros after the last voxel as far as
+# its corners reach, plus a page), so the server hands the segment to the chip without copying 0.5-1.5 GB first
+_MODEL_PAD = os.environ.get("TT_RELION_MODEL_PAD", "0") not in ("", "0")
+_PAD_VP = 512                       # proj_lerp.VP: voxels a model page
+_PAD_ZEROS = None
+
+
+def _model_pad_words(model):
+    """Zero floats after the model's 2 nvox so the segment holds resident._model_pages(mdl, X, Y) as is (3D only)."""
+    X, Y, Z, nvox = model[1], model[2], model[3], model[8]
+    if Z <= 0:
+        return 0
+    return ((nvox + X * Y + X) // _PAD_VP + 2) * 2 * _PAD_VP - 2 * nvox
+
+
+def _pad_zeros(n):
+    global _PAD_ZEROS
+    if _PAD_ZEROS is None or _PAD_ZEROS.size < n:
+        _PAD_ZEROS = np.zeros(max(n, 1 << 20), np.float32)
+    return _PAD_ZEROS[:n]
 
 
 class _Server:
@@ -429,7 +449,9 @@ class _Server:
                     with self.turn:
                         k = self.busy.index(False)
                         self.busy[k] = True
-            head_parts = ([np.frombuffer(mdl_mv, dtype=np.float32)] if send else []) + [eul, x, y]
+            pad = _model_pad_words(model) if (send and _MODEL_PAD) else 0
+            head_parts = (([np.frombuffer(mdl_mv, dtype=np.float32)] + ([_pad_zeros(pad)] if pad else [])) if send
+                          else []) + [eul, x, y]
             tail_parts = [tx, ty, pn]
             if prior is not None:
                 cap = int(prior[3])
@@ -546,6 +568,8 @@ class _Server:
             req = {"op": "d2", "shm": shm_name, "dims": [N, R, O, P],
                    "model": model, "model_sent": send,
                    "client": self.c}
+            if pad:
+                req["model_pad"] = pad
             if img_bf16:
                 req["img_bf16"] = 1
             elif img_fp16:
