@@ -1329,7 +1329,8 @@ _support_of = {}        # pixel grid -> bool [P], the pixels some particle has w
 
 
 _pix_coords_cache = {}
-_pix_id_set = set()
+_pix_id_set = set()     # (id(x), id(y)) of the cached grids: they live as long as the process, so an id is never reused
+_pix_lock = threading.Lock()
 _shells_cache = {}
 _mkey_cache = [None, None]
 
@@ -1341,14 +1342,21 @@ def _pixel_coords(image_size, imgX, imgY, maxR):
     if ent is not None:
         return ent
     import hashlib
-    pix = np.arange(image_size, dtype=np.int64)
-    x = (pix % imgX).astype(np.float32)
-    yi = pix // imgX
-    y = np.where(yi > maxR, yi - imgY, yi).astype(np.float32)
-    xy_hex = hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16]
-    ent = (x, y, xy_hex)
-    _pix_id_set.add((id(x), id(y)))
-    _pix_coords_cache[key] = ent
+    # Built once, under the lock: two batch threads meeting a new grid would otherwise each build a pair, one pair
+    # would be dropped, and its ids (left in _pix_id_set and as _support_of keys) handed to the next grid's arrays,
+    # whose batches then all failed on that stale support (IndexError) and went back to RELION's kernel.
+    with _pix_lock:
+        ent = _pix_coords_cache.get(key)
+        if ent is not None:
+            return ent
+        pix = np.arange(image_size, dtype=np.int64)
+        x = (pix % imgX).astype(np.float32)
+        yi = pix // imgX
+        y = np.where(yi > maxR, yi - imgY, yi).astype(np.float32)
+        xy_hex = hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()[:16]
+        ent = (x, y, xy_hex)
+        _pix_id_set.add((id(x), id(y)))
+        _pix_coords_cache[key] = ent
     return ent
 
 
