@@ -69,5 +69,7 @@ Measured on a single Blackhole p300c card with live AICLK sampled during inferen
 Reproduce with:
 
 ```bash
-python benchmarks/pick/benchmark_pick_denoise_rank.py --chip 0
+python benchmarks/pick/benchmark_pick_denoise_rank.py \
+  --micrograph path/to/micrograph.mrc \
+  --select-dir path/to/Select/job007 --chip 0
 ```

@@ -218,15 +218,14 @@ request's wait behind the batch before it; the chip's idle time is read from the
 Measured through RELION on warm runs of the same iteration (two chips, `--j 192`, batch 96, AICLK 1,350, `0/13,156`
 Rot/Tilt/Psi diffs): staging cut chip idle from 30 ms to 7 ms a batch, raised chip busy from 94.8 % to 97.4-97.6 %,
 and brought E-step wall from 144.1 s (146.1 s on a fresh second tree sharing the kernel cache) down to 131.6 s and
-135.4 s across two runs. It stays off by default until checked on smaller batches (32 particles, `--j 160`) where fewer
-threads are held in flight.
+135.4 s across two runs. It is on by default (`TT_RELION_STAGE=1`); set `0` to turn it off.
 
 ### Sharing kernel builds across trees
 
 tt-metal keys compiled kernel binaries by source path, so the first run from every fresh checkout or copy of the tree
-rebuilds all kernels (31 to 83 chip seconds of slow batches on two chips). By default (`TT_RELION_KERNEL_CACHE=1`, set
-`0` to disable), `tt_relion/kdir.py` copies kernel sources once to a content-hashed path under
-`~/.cache/tt-relion/kernels`. On a fresh second tree on two chips, the first run dropped from 31.4 s of slow batches
+rebuilds all kernels (31 to 83 chip seconds of slow batches on two chips). By default (`TT_CRYO_KERNEL_CACHE=1`, or the older name
+`TT_RELION_KERNEL_CACHE`; set `0` to disable), `tt_cryo/primitives/kdir.py` copies kernel sources once to a
+content-hashed path under `~/.cache/tt-cryo/kernels`. On a fresh second tree on two chips, the first run dropped from 31.4 s of slow batches
 (151.2 s E-step) to 7.2 s (146.1 s E-step, matching the 5.9 s warm second run of the first tree), with identical poses.
 
 ### Leaving small orientation sets to RELION
@@ -249,7 +248,7 @@ where float32 resolves 0.008. A batch takes 3.7 s, 0.31 s per particle.
 The table passes through host memory on its way to the chip: measured at box 360 (`perf/rlx/resident/table_probe.py`,
 `results/e2e_tp`, AICLK 1350 MHz), one server peaks at 24.5 GB during the 10.1 s build and 26.6 s first upload and
 drops back to 2.14 GB steady RSS afterwards, leaving 20.7 GB free on the chip beside the 11.2 GB table. Every chip
-wants its table at the start of that iteration, so `TT_RELION_TABLE_TURNS=<n>` (default 4) limits how many chips of a
+wants its table at the start of that iteration, so `TT_RELION_TABLE_TURNS=<n>` (default 16 with `TT_RELION_CHIP_TABLE=1`, else 4) limits how many chips of a
 host upload at once while the others wait their turn. With 32 chips that wait is the largest single cost of the last
 iteration: in the 105,247-particle job a chip's first batch ended 111 to 250 s after the iteration began (172 s on
 average, a sixth of the iteration), and 34 s on average in a 0.234 degree iteration, where the table is 4.5 GB.
@@ -298,7 +297,11 @@ more), and the same eight chips as four ranks with two chips and `--j 80` each t
 `TT_RELION_NORM_DIGITS=<n>` gives the norm product alone more digits than the cross product. Off by default: with
 the balance fix the norm term needs none.
 
-## The full job, measured
+## The first full job, measured (superseded)
+
+This section records the first full measured run and why it was slow. The current result for the same job is
+675.8 s on the Galaxy, 4.12x faster than 8x A100 (run140 in `results/relion_galaxy_32chip.json`, see
+[benchmarks.md](benchmarks.md)).
 
 EMPIAR-10028, 105,247 particles, box 360, auto-refine with split halves on one Galaxy: 32 Blackhole chips as 9 MPI
 ranks (8 followers with 4 chips and `--j 160` each), `--pool 12`, settings as in `results/e2e_full/full4.status`.
@@ -312,7 +315,7 @@ The reference is the same job on one A100 with RELION's CUDA build, seeds 0, 1 a
 | resolution, unmasked | 3.9541 A | 3.9541 A |
 | resolution, masked postprocess | 3.2376 A | 3.2376 A (seeds 1, 2: 3.2595 A) |
 
-The Galaxy is slower than one A100 today: 0.76x. This is unfinished work, not a ceiling of the chips. 42 % of the
+That first run was slower than one A100: 0.76x. It was unfinished work, not a ceiling of the chips. 42 % of the
 E-step time is the nine local-search iterations at 0.23 degrees (435 to 492 s each, where the A100 takes about 400 s
 and needs two of them), the last iteration at full image size takes 1,180 s against 711 s, and the second iteration
 takes 815 s against 312 s because RELION's host threads cannot feed 32 chips fast enough there (chips busy 58 % of

@@ -119,12 +119,12 @@ Environment read by the Python side:
 
 Both apply to a clean `ver5.0` checkout on their own and leave every output bit-identical. Together
 they make the RELION-5 tutorial auto-refinement 2.2x faster on CPU (878.18 s to 399.22 s wall), and
-the final map is the same to the last digit (4.033896 Å post-processed).
+the final map is the same to the last digit (4.033896 Å post-processed). Measurements: [`perf/relion-full-device-deep-perf/README.md`](../../perf/relion-full-device-deep-perf/README.md).
 
 - `relion5-coarse-blocking.patch`: a one-line fix in `src/acc/acc_helper_functions_impl.h`. The
   remainder of the coarse orientation loop is taken modulo a pixel block size instead of the
-  orientation block size, so for most jobs the blocked kernel never runs. RELION's coarse pass gets
-  2.985x faster. The CUDA path has the same line.
+  orientation block size, so for most jobs the blocked kernel never runs. RELION's coarse kernel gets
+  2.985x faster (1.986x on the wall). The CUDA path has the same line.
 - `relion5-nonzeroprob.patch`: caches the per-sampling constants in
   `HealpixSampling::selectOrientationsWithNonZeroPriorProbability`, 54x faster for that function.
 
