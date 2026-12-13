@@ -256,7 +256,7 @@ index 5946cb85..733927a6 100644
  	{}
  
 diff --git a/src/acc/acc_backprojector_impl.h b/src/acc/acc_backprojector_impl.h
-index 18a49560..070efd8c 100644
+index 18a49560..9bdf5a5b 100644
 --- a/src/acc/acc_backprojector_impl.h
 +++ b/src/acc/acc_backprojector_impl.h
 @@ -10,6 +10,32 @@
@@ -325,7 +325,7 @@ index 18a49560..070efd8c 100644
  #endif
  
  		allocaton_size = mdlXYZ * sizeof(XFLOAT) * 3;
-@@ -67,6 +111,424 @@ size_t AccBackprojector::setMdlDim(
+@@ -67,6 +111,435 @@ size_t AccBackprojector::setMdlDim(
  	return allocaton_size;
  }
  
@@ -542,8 +542,19 @@ index 18a49560..070efd8c 100644
 +	if (!shared || !shared->rows) return;
 +	static const char *region = "shared_splat";
 +	TTProf::tic(region);
++	static const bool ttd_on = getenv("TT_RELION_ITER_CLOCK") != NULL;
++	struct timespec t0, t1, t2;
++	if (ttd_on) clock_gettime(CLOCK_MONOTONIC, &t0);
++	const size_t nrows = shared->rows, nuses = shared->uses; const int nimg = shared->img_y;
 +	shared->splat(*this, *shared);
++	if (ttd_on) clock_gettime(CLOCK_MONOTONIC, &t1);
 +	shared->clear();
++	if (ttd_on)
++	{
++		clock_gettime(CLOCK_MONOTONIC, &t2);
++		fprintf(stderr, "TTS %d rows %zu uses %zu img %d splat %.3f clear %.3f\n", (int)getpid(), nrows, nuses, nimg,
++				(t1.tv_sec - t0.tv_sec) + 1e-9 * (t1.tv_nsec - t0.tv_nsec), (t2.tv_sec - t1.tv_sec) + 1e-9 * (t2.tv_nsec - t1.tv_nsec));
++	}
 +	TTProf::toc(region);
 +}
 +
@@ -750,7 +761,7 @@ index 18a49560..070efd8c 100644
  void AccBackprojector::initMdl()
  {
  #if defined DEBUG_CUDA || defined DEBUG_HIP
-@@ -97,9 +559,7 @@ void AccBackprojector::initMdl()
+@@ -97,9 +570,7 @@ void AccBackprojector::initMdl()
  	stream->syclMemset(d_mdlWeight, 0, mdlXYZ * sizeof(XFLOAT));
  	stream->waitAll();
  #else
@@ -761,7 +772,7 @@ index 18a49560..070efd8c 100644
  #endif
  
      voxelCount = mdlXYZ;
-@@ -108,6 +568,11 @@ void AccBackprojector::initMdl()
+@@ -108,6 +579,11 @@ void AccBackprojector::initMdl()
  
  void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
  {
@@ -773,7 +784,7 @@ index 18a49560..070efd8c 100644
  #ifdef _CUDA_ENABLED
  	DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream)); //Make sure to wait for remaining kernel executions
  
-@@ -131,15 +596,35 @@ void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
+@@ -131,15 +607,47 @@ void AccBackprojector::getMdlData(XFLOAT *r, XFLOAT *i, XFLOAT * w)
  	stream->syclMemcpy(w, d_mdlWeight, mdlXYZ * sizeof(XFLOAT));
  	stream->waitAll();
  #else
@@ -792,7 +803,12 @@ index 18a49560..070efd8c 100644
  void AccBackprojector::getMdlDataPtrs(XFLOAT *& r, XFLOAT *& i, XFLOAT *& w)
  {
  #ifdef ALTCPU
++	// TT_RELION_ITER_CLOCK=1: "TTD <pid> shared <s> splat <s> chip <s>" splits the end-of-E-step drain.
++	static const bool ttd_on = getenv("TT_RELION_ITER_CLOCK") != NULL;
++	struct timespec ttd0, ttd1, ttd2, ttd3;
++	if (ttd_on) clock_gettime(CLOCK_MONOTONIC, &ttd0);
 +	sharedFlush();
++	if (ttd_on) clock_gettime(CLOCK_MONOTONIC, &ttd1);
 +	if (splat)
 +	{
 +#ifdef _OPENMP
@@ -808,11 +824,18 @@ index 18a49560..070efd8c 100644
 +#endif
 +			splatFlush(true, true);
 +	}
++	if (ttd_on) clock_gettime(CLOCK_MONOTONIC, &ttd2);
 +	chipRead();
++	if (ttd_on)
++	{
++		clock_gettime(CLOCK_MONOTONIC, &ttd3);
++		auto dt = [](const timespec &a, const timespec &b) { return (b.tv_sec - a.tv_sec) + 1e-9 * (b.tv_nsec - a.tv_nsec); };
++		fprintf(stderr, "TTD %d shared %.3f splat %.3f chip %.3f\n", (int)getpid(), dt(ttd0, ttd1), dt(ttd1, ttd2), dt(ttd2, ttd3));
++	}
  	r = d_mdlReal;
  	i = d_mdlImag;
  	w = d_mdlWeight;
-@@ -157,6 +642,7 @@ void AccBackprojector::clear()
+@@ -157,6 +665,7 @@ void AccBackprojector::clear()
  	maxR = 0;
  	maxR2 = 0;
  	padding_factor = 0;
@@ -820,7 +843,7 @@ index 18a49560..070efd8c 100644
  	allocaton_size = 0;
  
  	if (d_mdlReal != NULL)
-@@ -175,10 +661,16 @@ void AccBackprojector::clear()
+@@ -175,10 +684,16 @@ void AccBackprojector::clear()
  		stream->syclFree(d_mdlImag);
  		stream->syclFree(d_mdlWeight);
  #else
