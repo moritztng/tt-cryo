@@ -40,6 +40,8 @@ import time
 os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 os.environ.setdefault("GOMP_SPINCOUNT", "0")
 _SRV_THREADS = os.environ.get("TT_RELION_SERVER_THREADS", "1")
+# TT_RELION_MODEL_LOG=1: one stderr line per model load (start, seconds, voxels).
+_MODEL_LOG = os.environ.get("TT_RELION_MODEL_LOG", "0") not in ("", "0")
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ[_k] = _SRV_THREADS
 
@@ -660,6 +662,7 @@ def main():
                     if hasattr(res, "evict_all"):
                         res.evict_all()
                     ttnn.synchronize_device(dev)
+                t_m0 = time.time()
                 try:
                     res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
                 except RuntimeError as exc:
@@ -672,6 +675,8 @@ def main():
                         res.evict_all()
                     ttnn.synchronize_device(dev)
                     res.set_model(key, mdl.reshape(nvox, 2), X, Y, Z, initY, initZ, maxR2, pf)
+                if _MODEL_LOG:
+                    print("TTMODEL %d %.3f %.3f nvox=%d" % (os.getpid(), t_m0, time.time() - t_m0, nvox), file=sys.stderr, flush=True)
             elif key not in res.models:
                 del mdl, eul, x, y, xr, xi, w, tx, ty, pn, pri, out, buf
                 say("miss\n")
