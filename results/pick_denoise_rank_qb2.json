@@ -152,8 +152,8 @@
   },
   "a100_comparison": {
     "pricing_anchors": {
-      "dgx_a100_over_qb2_chip": 5.83,
-      "a100_pcie_over_qb2_chip": 2.67
+      "dgx_a100_over_qb2_chip": 8.75,
+      "a100_pcie_over_qb2_chip": 4.0
     },
     "topaz_strided_s4": {
       "bh_wave1_mic_s": 43.32,
@@ -162,8 +162,8 @@
       "a100_best_fp16_b8_mic_s": 312.43,
       "raw_vs_a100_stock": 8.127,
       "raw_vs_a100_best": 1.822,
-      "perf_per_dollar_dgx_vs_a100_best": 10.63,
-      "perf_per_dollar_pcie_vs_a100_stock": 21.67
+      "perf_per_dollar_dgx_vs_a100_best": 15.95,
+      "perf_per_dollar_pcie_vs_a100_stock": 32.51
     },
     "topaz_dense_s8": {
       "bh_wave1_mic_s": 8.83,
@@ -172,8 +172,8 @@
       "a100_best_bf16_b8_mic_s": 132.43,
       "raw_vs_a100_stock": 10.182,
       "raw_vs_a100_best": 1.763,
-      "perf_per_dollar_dgx_vs_a100_stock": 59.4,
-      "perf_per_dollar_dgx_vs_a100_best": 10.28
+      "perf_per_dollar_dgx_vs_a100_stock": 89.1,
+      "perf_per_dollar_dgx_vs_a100_best": 15.42
     },
     "topaz_denoise_unet": {
       "bh_wave1_s": 1.541,
@@ -182,8 +182,8 @@
       "a100_best_fullframe_fp16_s": 0.373,
       "raw_vs_a100_stock": 13.41,
       "raw_vs_a100_best": 2.683,
-      "perf_per_dollar_dgx_vs_a100_best": 15.65,
-      "perf_per_dollar_pcie_vs_a100_best": 7.16
+      "perf_per_dollar_dgx_vs_a100_best": 23.48,
+      "perf_per_dollar_pcie_vs_a100_best": 10.74
     },
     "topaz_denoise_unet_small": {
       "bh_wave1_s": 1.539,
@@ -192,8 +192,8 @@
       "a100_best_fullframe_fp16_s": 0.359,
       "raw_vs_a100_stock": 13.74,
       "raw_vs_a100_best": 2.72,
-      "perf_per_dollar_dgx_vs_a100_best": 15.86,
-      "perf_per_dollar_pcie_vs_a100_best": 7.25
+      "perf_per_dollar_dgx_vs_a100_best": 23.79,
+      "perf_per_dollar_pcie_vs_a100_best": 10.88
     },
     "class_ranker_v1": {
       "bh_wave1_b64_cls_s": 22324.0,
@@ -204,9 +204,9 @@
       "a100_best_b64_cls_s": 67955.0,
       "a100_best_b256_cls_s": 139125.0,
       "raw_vs_a100_best_b64": 3.593,
-      "perf_per_dollar_dgx_vs_a100_best_b64": 20.96,
-      "perf_per_dollar_pcie_vs_a100_best_b64": 9.58,
-      "perf_per_dollar_dgx_vs_a100_best_b256": 14.03
+      "perf_per_dollar_dgx_vs_a100_best_b64": 31.44,
+      "perf_per_dollar_pcie_vs_a100_best_b64": 14.37,
+      "perf_per_dollar_dgx_vs_a100_best_b256": 21.05
     }
   }
 }

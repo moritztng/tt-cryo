@@ -311,9 +311,9 @@ def main() -> int:
     finally:
         ttnn.close_device(dev)
 
-    # Direct A100 SXM4 (1410 MHz) comparison & per-dollar ratios (DGX A100/QB2 = 5.83x, A100 PCIe/QB2 = 2.67x)
-    dgx_ratio = 5.8333
-    pcie_ratio = 2.6667
+    # Direct A100 SXM4 (1410 MHz) comparison & per-dollar ratios (DGX A100/QB2 = 8.75x, A100 PCIe/QB2 = 4.00x; $2,500/chip in a $10,000 QuietBox)
+    dgx_ratio = 8.75
+    pcie_ratio = 4.0
     s4_bh = results["topaz_resnet8_u64"]["strided_scale4"]["ttnn_batch8_mic_per_sec"]
     d8_bh = results["topaz_resnet8_u64"]["dense_scale8"]["ttnn_batch8_mic_per_sec"]
     den_u_bh = results["topaz_denoise"]["unet"]["ttnn_full_s"]
@@ -322,7 +322,7 @@ def main() -> int:
     cr_b128_bh = results["class_ranker_v1"]["ttnn_classes_per_sec_b128"]
     cr_b256_bh = results["class_ranker_v1"]["ttnn_classes_per_sec_b256"]
     results["a100_comparison"] = {
-        "pricing_anchors": {"dgx_a100_over_qb2_chip": 5.83, "a100_pcie_over_qb2_chip": 2.67},
+        "pricing_anchors": {"dgx_a100_over_qb2_chip": 8.75, "a100_pcie_over_qb2_chip": 4.0},
         "topaz_strided_s4": {
             "bh_wave1_mic_s": 43.32, "bh_wave2_b8_mic_s": s4_bh,
             "a100_stock_mic_s": 70.04, "a100_best_fp16_b8_mic_s": 312.43,

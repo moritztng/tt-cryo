@@ -2,7 +2,7 @@
   "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D (4-chip Blackhole QuietBox)",
   "date_utc": "2026-12-12",
   "host": "Tenstorrent QuietBox, 4x Blackhole P150a, AMD EPYC 8124P 16c/32t, 503 GiB RAM",
-  "price_usd": 15000,
+  "price_usd": 10000,
   "code_sha": "26074bb",
   "relion": "5.0 7f45a711 + src/acc/tt + CPU speed patches",
   "run": {
@@ -39,6 +39,6 @@
   },
   "comparison": {
     "raw_speedup": 1.351,
-    "perf_per_dollar": 1.576
+    "perf_per_dollar": 2.365
   }
 }
