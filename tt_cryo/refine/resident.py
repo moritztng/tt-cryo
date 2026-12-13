@@ -263,13 +263,16 @@ def _corner_table(mdl, X, Y):
 _MODEL_PAGES_BUF = None
 
 
-def _model_pages(mdl, X, Y):
+def _model_pages(mdl, X, Y, pages=None):
     """mdl float32 [nvox, 2] -> [M, 1024] for proj_lerp.corner_table: VP voxels a page, then zeros as far as the last
-    voxel's corners reach and one page more (a core reads two pages per corner pair)."""
+    voxel's corners reach and one page more (a core reads two pages per corner pair). pages: the same layout already
+    built by the sender (relion TT_RELION_MODEL_PAD), used as is when its length matches."""
     global _MODEL_PAGES_BUF
     nvox = len(mdl)
     nrows = (nvox + X * Y + X) // VP + 2
     need = nrows * 2 * VP
+    if pages is not None and pages.size == need:
+        return pages.reshape(nrows, 2 * VP)
     if _MODEL_PAGES_BUF is None or _MODEL_PAGES_BUF.size < need:
         _MODEL_PAGES_BUF = np.empty(need, np.float32)
     flat = _MODEL_PAGES_BUF[:need]
@@ -735,7 +738,7 @@ class Resident:
         self.c["model_s"] += time.time() - t0
         return tab
 
-    def set_model(self, key, mdl, X, Y, Z, initY, initZ, maxR2, pf):
+    def set_model(self, key, mdl, X, Y, Z, initY, initZ, maxR2, pf, pages=None):
         """mdl float32 [nvox, 2], RELION's padded half volume (3D: Z > 0) or 2D reference (Z == 0).
         Held in an LRU multi-model cache so Class2D (K=10..200) and Class3D (K=2..8+) do not thrash."""
         self.flush_pending()
@@ -763,7 +766,7 @@ class Resident:
                 if lazy_tab:
                     t = None
                     t_p0 = time.time()
-                    pg = _model_pages(mdl, X, Y)
+                    pg = _model_pages(mdl, X, Y, pages)
                     t_p1 = time.time()
                     p = self._put(pg, ttnn.ROW_MAJOR_LAYOUT)
                     del pg
@@ -773,7 +776,7 @@ class Resident:
                 elif CHIP_TABLE:    # the turn covers what passes through the host; the chips then build side by side
                     t = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
                                                        self.dev, ttnn.DRAM_MEMORY_CONFIG)
-                    p = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+                    p = self._put(_model_pages(mdl, X, Y, pages), ttnn.ROW_MAJOR_LAYOUT)
                 else:
                     t = self._put(_corner_table(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
                     p = None

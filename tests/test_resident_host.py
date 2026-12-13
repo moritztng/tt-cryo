@@ -1211,6 +1211,27 @@ def test_d2_own_direct_2cq_pipeline_bit_exact(monkeypatch):
     assert proj_idx[1] < sync_idx[0], ev_2cq
 
 
+def test_client_padded_model_is_the_server_page_layout():
+    """relion TT_RELION_MODEL_PAD ships the model plus _model_pad_words zeros; the server then passes that segment
+    to the chip as is, so it must equal _model_pages' own layout, and a wrong length falls back to the copy."""
+    from tt_cryo.refine import relion, resident
+    from tt_cryo.refine.proj_lerp import VP
+    assert relion._PAD_VP == VP
+    rng = np.random.default_rng(3)
+    for X, Y, Z in ((131, 261, 261), (100, 199, 199), (40, 79, 79)):
+        nvox = X * Y * Z
+        mdl = rng.standard_normal((nvox, 2)).astype(np.float32)
+        pad = relion._model_pad_words(["k", X, Y, Z, 0, 0, 0, 1.0, nvox])
+        seg = np.concatenate([mdl.reshape(-1), relion._pad_zeros(pad)])
+        ref = resident._model_pages(mdl, X, Y).copy()
+        got = resident._model_pages(mdl, X, Y, seg)
+        assert got.shape == ref.shape and np.array_equal(got, ref)
+        assert np.shares_memory(got, seg)
+        bad = resident._model_pages(mdl, X, Y, seg[:-2])
+        assert np.array_equal(bad, ref) and not np.shares_memory(bad, seg)
+    assert relion._model_pad_words(["k", 64, 64, 0, 0, 0, 0, 1.0, 64 * 64]) == 0
+
+
 def test_set_model_lazy_tab_with_proj_blk16(monkeypatch):
     """When CHIP_TABLE and PROJ_BLK16 are enabled for 3D X>=100, set_model skips eager corner_table
     and keeps pages so _ensure_tab materializes tab only on first non-blk16 use."""
