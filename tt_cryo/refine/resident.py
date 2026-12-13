@@ -16,6 +16,7 @@ import contextlib
 import fcntl
 import os
 import tempfile
+import sys
 import time
 
 import numpy as np
@@ -129,6 +130,7 @@ OPT = int(os.environ.get("TT_RELION_OP_THREADS", "4"))     # host threads that b
 # keeps one host thread busy for as long as it lasts; a sleep does not, and the cores go to RELION's threads. Default
 # 0.85 (0 turns it off). Below 1 the sleep ends before the chip does unless a phase got faster than it has ever been.
 SYNC_SLEEP = float(os.environ.get("TT_RELION_SYNC_SLEEP", "0.85"))
+_MODEL_LOG = os.environ.get("TT_RELION_MODEL_LOG", "0") not in ("", "0")   # set_model splits (device_server.py)
 # TT_RELION_SYNC_RECENT=<n>: predict from the shortest of a phase's last n runs instead of its shortest ever (0). On
 # a loaded host a phase runs well over its shortest ever, and the wait after the sleep is a spinning thread. A sleep
 # that overshoots is booked as the phase's time, so the prediction comes back down by SYNC_SLEEP a run.
@@ -760,7 +762,14 @@ class Resident:
             with _turn() if len(mdl) * (8 if CHIP_TABLE else 64) > 1 << 30 else contextlib.nullcontext():
                 if lazy_tab:
                     t = None
-                    p = self._put(_model_pages(mdl, X, Y), ttnn.ROW_MAJOR_LAYOUT)
+                    t_p0 = time.time()
+                    pg = _model_pages(mdl, X, Y)
+                    t_p1 = time.time()
+                    p = self._put(pg, ttnn.ROW_MAJOR_LAYOUT)
+                    del pg
+                    if _MODEL_LOG:
+                        ttnn.synchronize_device(self.dev)
+                        self._msplit = (t_p0 - t0, t_p1 - t_p0, time.time() - t_p1)
                 elif CHIP_TABLE:    # the turn covers what passes through the host; the chips then build side by side
                     t = ttnn.allocate_tensor_on_device(ttnn.Shape([len(mdl), 16]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
                                                        self.dev, ttnn.DRAM_MEMORY_CONFIG)
@@ -795,6 +804,10 @@ class Resident:
                 tb, bx, by, _bz = corner_table_blk16(pages, X, Y, Z)
                 tab_blk = (tb, bx, by)
                 self._sleep_sync(t_ct, ("corner_table_blk16", len(mdl)))
+                if _MODEL_LOG:
+                    w, cp, up = getattr(self, "_msplit", (0.0, 0.0, 0.0))
+                    print("TTMSPLIT %d wait=%.3f pages=%.3f put=%.3f build=%.3f" % (os.getpid(), w, cp, up, time.time() - t_ct),
+                          file=sys.stderr, flush=True)
             except RuntimeError as exc:
                 if "Out of Memory" not in str(exc):
                     raise
