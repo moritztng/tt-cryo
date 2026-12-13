@@ -772,48 +772,6 @@ class _Server:
                     self.turn.notify_all()
         return out
 
-    def prime(self, mdl_mv, model):
-        """The iteration's model to this chip before its first d2 (device_server "model"): the d2 that follows finds
-        it held and does not send it. Holds the lock, so a d2 for this chip waits until the model is on it. False when
-        the server cannot take it yet (no resident state before its first d2, or a guest chip)."""
-        with self.lock:
-            held_models = getattr(self, "held_models", None)
-            if held_models is None:
-                held_models = self.held_models = ({self.model_key} if self.model_key is not None else set())
-            if model[0] in held_models:
-                return True
-            with self.turn:
-                while self.got != self.sent or (_STAGE and self.busy[0]):
-                    self.turn.wait()
-                if _STAGE:
-                    self.busy[0] = True
-            try:
-                src = np.frombuffer(mdl_mv, dtype=np.float32)
-                k = 0 if _STAGE else None
-                buf = self._segment(4 * src.size, k)
-                from tt_cryo.refine.splat import _copy
-                _copy(buf[:src.size], src)
-                req = {"op": "model", "shm": (self.segs[0] if _STAGE else self.shm).name, "model": model}
-                if _STAGE:
-                    req["staged"] = 1
-                    if self.drop:
-                        req["drop"], self.drop = self.drop, []
-                self.p.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
-                self.p.stdin.flush()
-                ans = self.p.stdout.readline().split()
-                if ans[:1] == ["no"]:
-                    return False
-                if ans[:1] != ["ok"]:
-                    raise RuntimeError("device server died, rc=%s" % self.p.poll())
-                self.model_key = model[0]
-                held_models.add(model[0])
-                return True
-            finally:
-                if _STAGE:
-                    with self.turn:
-                        self.busy[0] = False
-                        self.turn.notify_all()
-
     def wavg(self, model_key, maxR2, x, y, ires, shells, items):
         """The wavg sums of N particles of one pixel grid as shell sums from this chip (device_server "wavg"):
         float64 [N, 3, shells] (parts, XA, AA), or None when the chip does not hold the model. items: per particle
@@ -1588,49 +1546,6 @@ def _dense_diff2(t, mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv,
             fh.write("%s %d %d %d %s %s\n"
                      % (tag, orientation_num, translation_num, image_size, eh, mh))
     return acc
-
-
-# TT_RELION_PRIME=1: RELION hands the bridge the iteration's model as soon as it is made (prime), and every chip of
-# the rank loads it then, while RELION finishes its setup, instead of inside its first d2. The load is ~1.2 s a chip
-# at late sizes, all chips at once (TT_RELION_MODEL_LOG). Off by default.
-_PRIME = os.environ.get("TT_RELION_PRIME", "0") not in ("", "0")
-
-
-def prime(mdl_mv, mdlX, mdlY, mdlZ, mdlInitY, mdlInitZ, maxR2_padded, padding_factor):
-    """Load the model (float32 [nvox, 2], the bytes the d2 calls will pass) on this rank's chips, one thread a chip.
-    The key is the one _resident_d2 makes for the same bytes and geometry, so the d2 calls find it held. Returns
-    how many chips took it; 0 when off or before the servers have their resident state (the d2 then sends it)."""
-    if not (_PRIME and _RESIDENT and _BACKEND == "ttnn") or _free is None or not _srv:
-        return 0
-    import hashlib
-    t0 = time.time()
-    geom = (int(mdlX), int(mdlY), int(mdlZ), int(mdlInitY), int(mdlInitZ), int(maxR2_padded), float(padding_factor))
-    nvox = geom[0] * geom[1] * (geom[2] if geom[2] > 0 else 1)
-    mkey = _model_key(mdl_mv, geom)
-    if _mkey_cache[0] == mkey:
-        mhex = _mkey_cache[1]
-    else:
-        mhex = hashlib.sha256(repr(mkey).encode()).hexdigest()
-        _mkey_cache[:] = [mkey, mhex]
-    model = [mhex, *geom, nvox]
-    srvs = [s for s in _srv if isinstance(s, _Server) and not getattr(s, "guest", False)]
-    out = [False] * len(srvs)
-
-    def one(i):
-        try:
-            out[i] = srvs[i].prime(mdl_mv, model)
-        except Exception as exc:     # the d2 sends the model as before
-            print("tt_relion: prime failed on a chip: %r" % (exc,), file=sys.stderr, flush=True)
-
-    ts = [threading.Thread(target=one, args=(i,)) for i in range(len(srvs))]
-    for t in ts:
-        t.start()
-    for t in ts:
-        t.join()
-    if os.environ.get("TT_RELION_MODEL_LOG", "0") not in ("", "0"):
-        print("TTPRIME %d %.3f %.3f chips=%d/%d nvox=%d" % (os.getpid(), t0, time.time() - t0, sum(out), len(srvs), nvox),
-              file=sys.stderr, flush=True)
-    return sum(out)
 
 
 def _model_key(mdl_mv, geom=None):
