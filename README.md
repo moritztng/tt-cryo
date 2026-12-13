@@ -29,6 +29,7 @@ git clone https://github.com/moritztng/tt-cryo.git && cd tt-cryo
 pip install -e . && tt-cryo doctor
 
 # 2. Build patched RELION 5 (use --preset galaxy on a 32-chip Galaxy, or cpu-fixes without TT hardware)
+#    The exact build and run behind the Galaxy Refine3D headline: integrations/relion/README.md
 tt-cryo build-relion --preset standard --out ./relion-build
 
 # 3. Preview a full STAR-native pipeline, or start microscope-side live streaming + web QC

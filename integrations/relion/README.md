@@ -69,7 +69,9 @@ place over many passes, and several patches were cut against intermediate states
 reproduces it. `trees/galaxy-host-opt-7f45a711.patch` is that whole tree as one diff against RELION `7f45a711`
 (5.0.1-17), checked to reproduce it file for file. `perf/rlx/build_relion_galaxy.sh <relion repo> <out>` applies
 it, copies `src_acc_tt/`, and builds `refine_mpi` with the measured flags (Release, `-O3`, `ALTCPU=ON`, `TT=ON`,
-`-march=native -DTT_BP_AVX512`). Build it on the machine that runs it: `-march=native` targets that CPU. The
+`-march=native -DTT_BP_AVX512`). Build it on the machine that runs it: `-march=native` targets that CPU.
+`perf/rlx/galaxy_refine3d_empiar10028.sh <relion_refine_mpi> <python> <data dir> <out dir>` then runs the measured
+job with the measured environment. The
 individual patch files stay as the documentation of each change; `perf/rlx/build_relion.sh` is the older
 ordered series.
 
