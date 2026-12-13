@@ -282,6 +282,35 @@
     "OMPI_MCA_btl_vader_single_copy_mechanism": "none"
    },
    "verdict": "exact repeat of run134; auto-refine converged after 29 iterations instead of 27 (per-iteration cost unchanged), so wall depends on the convergence count as much as on speed. The 8x RTX PRO 6000 reference converged in 27."
+  },
+  {
+   "id": "hostopt_n9_run136",
+   "branch_sha": "7c6a570",
+   "mpi_ranks": 9,
+   "chips": 32,
+   "rc": 0,
+   "iterations": 27,
+   "wall_s": 691.91,
+   "e_step_s": 565,
+   "m_step_s": 7,
+   "cpu_s_total": 32120.94,
+   "cpu_util_pct": 4642,
+   "masked_resolution_A": 3.23758,
+   "fsc_gates_pass": true,
+   "fsc_corr": {
+    "class001": 0.997329,
+    "half1": 0.986621,
+    "half2": 0.986799
+   },
+   "aiclk_min_mhz": 1287,
+   "aiclk_under_1200": 0,
+   "aiclk_samples": 20160,
+   "nan": 0,
+   "oom": 0,
+   "env_delta_vs_run127": {
+    "OMPI_MCA_btl_vader_single_copy_mechanism": "none"
+   },
+   "verdict": "run134 repeat with timers on the end-of-E-step drain: the per-iteration c_sums is the shared-orientation row splat in it002-it017 (0.6-2.0 s on the slowest follower, 15.6 s in all) and the chips' volume read-back from it018 (0.75-1.5 s)"
   }
  ],
  "bottleneck_analysis": {
