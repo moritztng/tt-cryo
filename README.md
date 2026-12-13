@@ -148,7 +148,7 @@ baselines, raw JSON (`benchmarks/rtxpro6000/`, `benchmarks/h100/`, `benchmarks/a
 ## Using with AI agents
 
 `tt-cryo` is built for both scientists and AI agents. Every command supports `--json` (uniform
-envelope on success and error paths), `--dry-run`, deterministic exit codes (`0`, `2`, `3`, `4`, `5`, `6`),
+envelope on success and error paths), `--dry-run` on every command that writes or runs something, deterministic exit codes (`0`, `2`, `3`, `4`, `5`, `6`),
 structured `qc_verdict` and `next_actions`, and idempotent receipt-based `run --resume`.
 
 ```bash

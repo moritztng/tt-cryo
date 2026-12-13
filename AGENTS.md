@@ -74,7 +74,7 @@ tt-cryo live start --watch ./movies --out ./live_out --devices 0,1,2,3 --dry-run
 - `schema`: live CLI schema, options, I/O contracts, exit codes, and JSON envelope definition.
 - `info`: version, repository paths, presets, pipeline stages, headline verified benchmarks.
 - `doctor`: host-only preflight reading `/dev/tenstorrent/*` and sysfs `tt_aiclk` without opening any card.
-- `build-relion`: clone `3dem/relion` `ver5.0`, apply verified patch stack (`galaxy`, `standard`, `cpu-fixes`), build `relion_refine` and `relion_refine_mpi`.
+- `build-relion`: clone `3dem/relion` `ver5.0`, apply verified patch stack (`galaxy`, `standard`, `cpu-fixes`), build `relion_refine` and `relion_refine_mpi`. The exact build and run behind the 675.8 s Galaxy Refine3D headline are `perf/rlx/build_relion_galaxy.sh` and `perf/rlx/galaxy_refine3d_empiar10028.sh`.
 - `motioncorr`: Blackhole/CPU MotionCor3 patch-based movie alignment and dose weighting.
 - `preprocess`: host-CPU `motioncorr`, `ctf` (CTFFIND5/4), and `extract` (`--coords` required) wrappers.
 - `denoise`: Topaz-Denoise 2D U-Net (`unet` / `unet-small`) on Blackhole (`ttnn`) or CPU (`torch`).

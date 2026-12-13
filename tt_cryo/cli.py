@@ -70,7 +70,8 @@ CPU_FIX_PATCHES = [
     "relion5-nonzeroprob.patch",
 ]
 
-# Validated runtime presets (galaxy matches the 1,338 s EMPIAR-10028 run)
+# Validated runtime presets (galaxy matches the earlier 1,338 s EMPIAR-10028 run; the
+# 675.8 s headline run is perf/rlx/galaxy_refine3d_empiar10028.sh)
 REFINE_PRESETS: dict[str, dict[str, str]] = {
     "galaxy": {
         "TT_RELION_BACKEND": "ttnn",
