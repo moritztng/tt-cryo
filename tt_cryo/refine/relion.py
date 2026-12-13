@@ -179,6 +179,7 @@ _tl = threading.local()   # the server this thread used last (its bridge seconds
 # The python the device server runs on. RELION embeds CPython, so sys.executable is RELION itself.
 _PYTHON = os.environ.get("TT_RELION_PYTHON", "python3")
 _MPI_ENV = ("OMPI_", "PMIX_", "OPAL_", "ORTE_", "PRTE_")
+_SRV_HEAP = os.environ.get("TT_RELION_SRV_HEAP", "0") not in ("", "0")
 
 
 class _Server:
@@ -196,6 +197,10 @@ class _Server:
         # THP compaction (defrag=madvise), stalling 16 concurrent servers for ~24 s at final model upload
         self._env.pop("GLIBC_TUNABLES", None)
         self._env.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
+        if _SRV_HEAP:
+            # keep freed big buffers in the heap instead of munmapping them: the next iteration's model pages and host
+            # tensor (0.5-1.5 GB each) then reuse pages already faulted in, 0.30 -> 0.035 s per 547 MB, and no THP
+            self._env["GLIBC_TUNABLES"] = "glibc.malloc.mmap_max=0:glibc.malloc.trim_threshold=68719476736"
         if chip is not None:
             self._env["TT_VISIBLE_DEVICES"] = chip
         self.p = None
