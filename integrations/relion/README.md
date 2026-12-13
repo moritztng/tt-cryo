@@ -63,8 +63,8 @@ Needs Python development headers (`python3-dev`).
 
 Many `relion5-*.patch` files after `relion5-tt.patch` make RELION's own host work faster (back-projection,
 reconstruction, FFT windowing, image reads, MRC writes, MPI sums) so that the host keeps up with 32 chips.
-The binary behind the 32-chip Galaxy Refine3D numbers in `results/relion_galaxy_32chip.json` (697.85 s and
-699.26 s, both passing the FSC gates) was not built from an ordered list of these files. Its tree was patched in
+The binary behind the latest 32-chip Galaxy Refine3D number in `results/relion_galaxy_32chip.json` (run134,
+687.70 s, all FSC gates passing, AICLK never below 1287 MHz) was not built from an ordered list of these files. Its tree was patched in
 place over many passes, and several patches were cut against intermediate states, so no order of the files
 reproduces it. `trees/galaxy-host-opt-7f45a711.patch` is that whole tree as one diff against RELION `7f45a711`
 (5.0.1-17), checked to reproduce it file for file. `perf/rlx/build_relion_galaxy.sh <relion repo> <out>` applies
