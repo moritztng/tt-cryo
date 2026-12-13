@@ -119,13 +119,7 @@ Running sessions expose JSON endpoints on `http://127.0.0.1:<port>`:
 | `--backend` | `auto` | Neural backend (`auto`, `ttnn`, `torch`, `cpu`) |
 | `--dry-run` / `--json` | off | Print lane plan or emit structured JSON |
 
-## Verified throughput on QuietBox 2
+## Throughput
 
-Measured end-to-end on real RELION-5.0 tutorial micrographs (`3838x3710`, 1x Blackhole p300c neural chip at `1312-1350 MHz`, median `1350 MHz`):
-
-| Mode | Warm time / micrograph | Sustainable neural-lane throughput |
-|---|---|---|
-| Topaz `resnet8_u64` pick (`scale=4`) | `0.28 s` | `~12,900 micrographs/hr` |
-| `<100 kDa` preset (`unet-small` denoise + Topaz pick) | `4.16-5.28 s` | `680-865 micrographs/hr` |
-| Streaming Class2D + `ClassRanker v1.0` (`2,219` particles, `K=12`) | `0.36-0.40 s / round` | non-blocking background lane |
+The live lanes run the same Blackhole stages as the batch commands, as micrographs arrive. Measured per-stage throughput (Topaz picking, Topaz-Denoise, ClassRanker, MotionCor3) is in [picking-denoising.md](picking-denoising.md) and [benchmarks.md](benchmarks.md).
 

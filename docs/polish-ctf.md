@@ -86,11 +86,10 @@ All parity runs produced 0 NaNs.
 
 Measured on QuietBox 2 (single Blackhole chip at `AICLK 1350 MHz`, min sampled `>= 1312 MHz`, vs 16-core host CPU):
 
-| Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles (1x Blackhole / 4x QuietBox 2 / 32x Galaxy) |
+| Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles, projected from the 1-chip rate (1x Blackhole / 4x QuietBox 2 / 32x Galaxy) |
 |---|---:|---:|---:|---:|
 | Polish box 128, 40 frames (256 ptcl, 10,240 frames) | **0.35 s** (28,854 fr/s) | 11.77 s (870 fr/s) | **33.17x** | 2.3 / 0.6 / 0.07 min |
 | Polish box 256, 40 frames (128 ptcl, 5,120 frames) | **0.37 s** (13,729 fr/s) | 18.67 s (274 fr/s) | **50.05x** | 4.9 / 1.2 / 0.15 min |
 | CTF Refine box 256, defocus only (1,024 ptcl) | **0.26 s** (3,933 ptcl/s) | 5.87 s (174 ptcl/s) | **22.55x** | 0.4 / 0.1 / 0.01 min |
 | CTF Refine box 256, all 4 modes (1,024 ptcl) | **0.38 s** (2,704 ptcl/s) | 10.16 s (101 ptcl/s) | **26.82x** | 0.6 / 0.15 / 0.02 min |
 
-For reference, on CB1-Gi (EMPIAR-10288, ~100k particles), upstream CPU-only RELION 5 takes 237.9 min for polishing (298.5 min including training) and 43.0 min for two rounds of CTF refinement on a 48-vCPU node.
