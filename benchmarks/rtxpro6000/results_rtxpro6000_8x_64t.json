@@ -295,6 +295,28 @@
     "combined_slowdown_pct": 12.27
   },
   "server_comparisons": {
+    "blackhole_galaxy_32chip_run140": {
+      "wall_time_s": 675.8,
+      "iterations": 27,
+      "masked_resolution_angstrom": 3.23758,
+      "run": "run140",
+      "source": "results/relion_galaxy_32chip.json",
+      "server_price_usd": 110000,
+      "rtxpro6000_8x_server_price_anchor_usd": 150000,
+      "rtxpro6000_8x_server_price_band_usd": [
+        140000,
+        170000
+      ],
+      "note": "Current headline. The GPUs run stock RELION 5 (plus the two small GPU-side fixes); the Galaxy runs the TT-Cryo build. See docs/benchmarks.md#refine3d-what-each-side-runs.",
+      "galaxy_vs_rtxpro6000_8x_64t_raw": 1.241,
+      "galaxy_vs_rtxpro6000_8x_64t_per_dollar_anchor": 1.693,
+      "galaxy_vs_rtxpro6000_8x_64t_per_dollar_band": [
+        1.58,
+        1.918
+      ],
+      "galaxy_vs_rtxpro6000_8x_uncapped_raw": 1.166,
+      "galaxy_vs_rtxpro6000_8x_uncapped_per_dollar_anchor": 1.59
+    },
     "blackhole_galaxy_32chip_full18": {
       "wall_time_s": 1338.0,
       "iterations": 28,
@@ -313,7 +335,9 @@
         0.969
       ],
       "galaxy_vs_rtxpro6000_8x_uncapped_9535_raw": 0.589,
-      "galaxy_vs_rtxpro6000_8x_uncapped_9535_per_dollar_anchor": 0.803
+      "galaxy_vs_rtxpro6000_8x_uncapped_9535_per_dollar_anchor": 0.803,
+      "superseded_by": "blackhole_galaxy_32chip_run140",
+      "note": "Earlier 1,338 s Galaxy run, kept for history. Not the current headline."
     }
   }
 }

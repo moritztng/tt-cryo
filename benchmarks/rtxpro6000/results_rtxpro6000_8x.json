@@ -163,6 +163,32 @@
     }
   },
   "server_comparisons": {
+    "blackhole_galaxy_32chip_run140": {
+      "wall_time_s": 675.8,
+      "iterations": 27,
+      "masked_resolution_angstrom": 3.23758,
+      "run": "run140",
+      "source": "results/relion_galaxy_32chip.json",
+      "server_price_usd": 110000,
+      "rtxpro6000_8x_server_price_anchor_usd": 150000,
+      "rtxpro6000_8x_server_price_band_usd": [
+        140000,
+        170000
+      ],
+      "note": "Current headline. The GPUs run stock RELION 5 (plus the two small GPU-side fixes); the Galaxy runs the TT-Cryo build. See docs/benchmarks.md#refine3d-what-each-side-runs.",
+      "galaxy_vs_rtxpro6000_8x_raw": 1.105,
+      "galaxy_vs_rtxpro6000_8x_per_dollar_anchor": 1.507,
+      "galaxy_vs_rtxpro6000_8x_per_dollar_band": [
+        1.407,
+        1.708
+      ],
+      "galaxy_vs_h200_8x_raw_seed0": 2.629,
+      "galaxy_vs_h200_8x_raw_seed1": 2.438,
+      "galaxy_vs_h200_8x_per_dollar_seed0": 8.364,
+      "galaxy_vs_h200_8x_per_dollar_seed1": 7.759,
+      "galaxy_vs_a100_8x_raw": 4.118,
+      "galaxy_vs_a100_8x_per_dollar": 6.551
+    },
     "blackhole_galaxy_32chip_full18": {
       "wall_time_s": 1338.0,
       "iterations": 28,
@@ -179,7 +205,9 @@
       "galaxy_vs_rtxpro6000_8x_per_dollar_band": [
         0.711,
         0.863
-      ]
+      ],
+      "superseded_by": "blackhole_galaxy_32chip_run140",
+      "note": "Earlier 1,338 s Galaxy run, kept for history. Not the current headline."
     },
     "nvidia_h200_8x_sxm": {
       "wall_time_s_seed0": 1776.37,
@@ -189,14 +217,16 @@
       "server_price_anchor_usd": 350000,
       "rtxpro6000_8x_vs_h200_8x_raw_seed0": 2.378,
       "galaxy_vs_h200_8x_raw_seed0": 1.328,
-      "galaxy_vs_h200_8x_per_dollar_seed0": 4.224
+      "galaxy_vs_h200_8x_per_dollar_seed0": 4.224,
+      "note": "galaxy_vs_* fields here use the earlier 1,338 s run; current ratios are in blackhole_galaxy_32chip_run140."
     },
     "nvidia_a100_8x_sxm4": {
       "wall_time_s_seed0": 2782.7,
       "server_price_anchor_usd": 175000,
       "rtxpro6000_8x_vs_a100_8x_raw": 3.725,
       "galaxy_vs_a100_8x_raw": 2.08,
-      "galaxy_vs_a100_8x_per_dollar": 3.309
+      "galaxy_vs_a100_8x_per_dollar": 3.309,
+      "note": "galaxy_vs_* fields here use the earlier 1,338 s run; current ratios are in blackhole_galaxy_32chip_run140."
     }
   }
 }

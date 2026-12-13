@@ -1,0 +1,21 @@
+{
+  "dataset": "EMPIAR-10424 (Mouse Apoferritin, Thermo Fisher Falcon 4 .eer, 4096x4096, 434 raw frames, eer_grouping=11 -> 39 fractions)",
+  "provenance": "Values transcribed from the run records of the measuring runs. The per-movie raw logs were not kept. single_chip: perf wave 26, QuietBox 2 card 2, code at 688a046 (2026-12-09), 5 real movies, warm median. four_chip_quietbox2: code at e562049 (before wave 26, so a conservative figure), chips 0-3, uncontended. Re-measure with benchmarks/motioncor3/bench_eer_e2e_qb2.py.",
+  "single_chip": {
+    "host": "Tenstorrent Blackhole QuietBox 2, 1 chip (card 2), 2 command queues",
+    "aiclk_mhz_min": 1343,
+    "aiclk_mhz_median": 1350,
+    "movies": 5,
+    "1x1": {"warm_median_s": 1.240, "warm_range_s": [1.214, 1.246], "pooled_adj_median_shift_px_vs_cuda_motioncor3": 0.01022, "pcc_unweighted": 0.9969, "pcc_dose_weighted": 0.9970},
+    "5x5": {"warm_median_s": 1.633, "best_s": 1.571, "range_under_cotenant_load_s": [1.571, 1.805], "pooled_adj_median_shift_px_vs_cuda_motioncor3": 0.04402},
+    "note": "Final runs had co-tenant host CPU load (load ~6.5) from other cards' jobs."
+  },
+  "four_chip_quietbox2": {
+    "host": "Tenstorrent Blackhole QuietBox 2, 4 chips, 16-core host",
+    "aiclk_mhz": 1350,
+    "boundary": "disk read + EER decode + gain + MotionCor3 + dose weighting + async MRC write",
+    "1x1": {"movies": 32, "cold_wall_s": 42.94, "cold_movies_per_hour": 2683, "sustained_movies_per_hour": 3095, "sustained_basis": "32-movie minus 16-movie wall delta, 18.61 s per 16 movies", "blackhole_compute_capacity_movies_per_hour": 5158, "blackhole_compute_s_per_movie_per_chip": 2.79},
+    "5x5": {"movies": 16, "cold_wall_s": 39.02, "cold_movies_per_hour": 1476, "blackhole_compute_capacity_movies_per_hour": 2628},
+    "parity_vs_cuda_motioncor3_1x1": {"movies": 5, "frames": 195, "pooled_median_shift_px": 0.01027, "dose_weighted_pcc_mean": 0.999427}
+  }
+}
