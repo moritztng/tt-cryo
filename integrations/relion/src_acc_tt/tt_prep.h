@@ -160,6 +160,11 @@ void window_scale_f64_pair(const double *src_a, const double *src_b,
 
 // TT_RELION_RAW_SHM=<path>: lock-free shared-memory cache of raw n x n float32 particle images keyed by
 // part_id only (100% hit rate after iteration 1, bit-exact to .mrcs, ~54.6 GB for 105k x 360^2).
+// Unmap the shared prep and raw image caches once no expectation step will run again (after the final
+// iteration's E-step). The unmap runs on a detached thread, so the page-table teardown of the ~14 GB shared
+// mapping overlaps the final reconstruction instead of delaying process exit. Later lookups miss.
+void release_shm_caches();
+
 bool raw_shm_enabled();
 const float *raw_shm_get(long part_id, int n);
 void raw_shm_put(long part_id, int n, const double *src);

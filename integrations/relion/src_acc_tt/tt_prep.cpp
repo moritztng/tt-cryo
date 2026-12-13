@@ -11,6 +11,7 @@
 #include <string>
 #include <unordered_map>
 #include <sys/mman.h>
+#include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1876,6 +1877,28 @@ RawShmCache *get_raw_shm(int n)
 	g_raw_shm_ptr.store(rc, std::memory_order_release);
 	return rc;
 }
+}
+
+void release_shm_caches()
+{
+	ShmCache *sc;
+	RawShmCache *rc;
+	{
+		std::lock_guard<std::mutex> lk(g_shm_mu);
+		sc = g_shm_ptr.exchange(nullptr, std::memory_order_acq_rel);
+		g_shm_attempted = true;
+	}
+	{
+		std::lock_guard<std::mutex> lk(g_raw_shm_mu);
+		rc = g_raw_shm_ptr.exchange(nullptr, std::memory_order_acq_rel);
+		g_raw_shm_attempted = true;
+	}
+	if (sc == nullptr && rc == nullptr)
+		return;
+	std::thread([sc, rc] {
+		if (sc != nullptr) munmap(sc->base, sc->total_bytes);
+		if (rc != nullptr) munmap(rc->base, rc->total_bytes);
+	}).detach();
 }
 
 bool raw_shm_enabled()
