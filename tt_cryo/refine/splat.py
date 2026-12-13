@@ -130,6 +130,19 @@ def views(mem, O, K, n, r, bf16=False):
     return out
 
 
+def _copy(dst, src, parts=4):
+    """dst[:] = src in row slices on a few threads (numpy releases the GIL): the volume read-back into the shared
+    segment is a few hundred MB."""
+    n = len(dst)
+    if n < parts or dst.nbytes < (64 << 20):
+        dst[:] = src
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    cut = [n * i // parts for i in range(parts + 1)]
+    with ThreadPoolExecutor(parts) as pool:
+        list(pool.map(lambda i: dst.__setitem__(slice(cut[i], cut[i + 1]), src[cut[i]:cut[i + 1]]), range(parts)))
+
+
 def serve(vol, req, mem, make):
     """device_server's two ops on the request's shared memory `mem`. "splat", dims [O, K, n, r, pf, planes, images]
     (fields(); the last two are the chip's capacity): a batch into the resident volume. "splat_read", dims [Z, Y, X,
@@ -157,7 +170,7 @@ def serve(vol, req, mem, make):
                 if hasattr(vol, "read_cubes_bf16"):
                     cubes = vol.read_cubes_bf16()
                     t_c0 = time.perf_counter()
-                    out[:] = cubes
+                    _copy(out, cubes)
                     if _READ_LOG:
                         print(f"TTSS {os.getpid()} shm_copy={time.perf_counter() - t_c0:.3f}", file=sys.stderr, flush=True)
                 else:
