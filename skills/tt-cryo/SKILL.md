@@ -7,7 +7,7 @@ description: Install, discover, verify, build, and run commercial-safe cryo-EM w
 
 Run end-to-end single-particle cryo-EM workflows on Tenstorrent hardware (such as a 32-chip Blackhole Galaxy or 1 to 4 card QuietBox 2) and apply standalone RELION 5 CPU speed patches through the `tt-cryo` CLI.
 
-Every `tt-cryo` subcommand supports `--json` for a uniform structured envelope (`ok`, `schema_version`, `command`, `subcommand`, `exit_code`, `data`, `qc_verdict`, `next_actions`, `warnings`, `error`, `remediation`) and `--dry-run` for previewing commands before touching disk or launching jobs. Even argument validation failures, uncaught exceptions, and Blackhole UMD/tt-metal C++ logs are isolated so stdout always stays valid JSON when `--json` is passed.
+Every `tt-cryo` subcommand supports `--json` for a uniform structured envelope (`ok`, `schema_version`, `command`, `subcommand`, `exit_code`, `data`, `qc_verdict`, `next_actions`, `warnings`, `error`, `remediation`), and every command that writes or runs something supports `--dry-run` for previewing commands before touching disk or launching jobs. Even argument validation failures, uncaught exceptions, and Blackhole UMD/tt-metal C++ logs are isolated so stdout always stays valid JSON when `--json` is passed.
 
 ## 1. Discover schema and exit codes
 
@@ -46,7 +46,7 @@ Check:
 - `next_actions`: copy-pasteable commands to resolve missing binaries or proceed to the next step.
 - `devices`: Tenstorrent nodes and live `aiclk_mhz` (timed runs require AICLK >= 1200 MHz).
 - `stages_ready`: per-stage readiness map (`preprocess`, `denoise`, `pick`, `rank`, `blush`, `classify2d`, `init_model`, `classify3d`, `refine`, `ttnn_device`).
-- `cached_weights`: neural weights cached under `~/.cache/tt-cryo/weights` (missing weights auto-download with SHA-256 verification; set `TT_CRYO_CACHE_DIR` or pass `--model-name PATH` on offline hosts).
+- `cached_weights`: neural weights cached under `~/.cache/tt-cryo/weights` (missing weights auto-download with SHA-256 verification; on offline hosts, set `TT_CRYO_CACHE_DIR` to a directory holding the weights; `tt-cryo blush` also takes `--model-name PATH`).
 - `cpu_scaling_driver`: should be `amd-pstate-epp` on AMD hosts (not `acpi-cpufreq`).
 
 ## 3. Build patched RELION 5
@@ -58,7 +58,7 @@ tt-cryo build-relion --preset standard --out ./relion-build --dry-run --json
 ```
 
 Presets:
-- `galaxy`: full EMPIAR-10028 32-chip Blackhole Galaxy stack (add `--avx512` on AVX-512 hosts).
+- `galaxy`: 32-chip Blackhole Galaxy stack (add `--avx512` on AVX-512 hosts). The exact build and run behind the 675.8 s EMPIAR-10028 headline are `perf/rlx/build_relion_galaxy.sh` and `perf/rlx/galaxy_refine3d_empiar10028.sh` (see `integrations/relion/README.md`).
 - `standard`: portable 1 to 4 Blackhole card workstation build.
 - `cpu-fixes`: bit-exact RELION 5 CPU speed fixes only (no Tenstorrent hardware required).
 
