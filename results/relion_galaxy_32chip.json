@@ -340,17 +340,78 @@
     "OMPI_MCA_btl_vader_single_copy_mechanism": "none"
    },
    "verdict": "run136 config plus the threaded copy of the chip volume read-back into shared memory (309f6fe): 687.77 s, level with the best run134 (687.70 s); the copy saves ~0.07 s a late iteration, inside run-to-run noise"
+  },
+  {
+   "id": "hostopt_n9_run139",
+   "branch_sha": "6071a28",
+   "mpi_ranks": 9,
+   "chips": 32,
+   "rc": 0,
+   "iterations": 27,
+   "fsc_gates_pass": true,
+   "nan": 0,
+   "oom": 0,
+   "wall_s": 675.52,
+   "e_step_s": 565,
+   "m_step_s": 11,
+   "cpu_s_total": 32115.47,
+   "cpu_util_pct": 4754,
+   "masked_resolution_A": 3.25946,
+   "fsc_corr": {
+    "class001": 0.997286,
+    "half1": 0.98653,
+    "half2": 0.986686
+   },
+   "aiclk_min_mhz": 1287,
+   "aiclk_under_1200": 0,
+   "aiclk_samples": 19584,
+   "env_delta_vs_run138": {
+    "TT_RELION_SRV_HEAP": 1
+   },
+   "cpu_fallback_batches": 549,
+   "verdict": "not claimed: 549 batches from it017 on raised IndexError in _support (race in _pixel_coords, pre-existing) and ran on RELION's CPU kernel; fixed in ab8fded"
+  },
+  {
+   "id": "hostopt_n9_run140",
+   "branch_sha": "ab8fded",
+   "mpi_ranks": 9,
+   "chips": 32,
+   "rc": 0,
+   "iterations": 27,
+   "fsc_gates_pass": true,
+   "nan": 0,
+   "oom": 0,
+   "wall_s": 675.8,
+   "e_step_s": 555,
+   "m_step_s": 9,
+   "cpu_s_total": 31920.91,
+   "cpu_util_pct": 4723,
+   "masked_resolution_A": 3.23758,
+   "fsc_corr": {
+    "class001": 0.997249,
+    "half1": 0.986409,
+    "half2": 0.986653
+   },
+   "aiclk_min_mhz": 1281,
+   "aiclk_under_1200": 0,
+   "aiclk_samples": 19680,
+   "env_delta_vs_run138": {
+    "TT_RELION_SRV_HEAP": 1,
+    "TT_RELION_MODEL_PAD": 1
+   },
+   "cpu_fallback_batches": 0,
+   "verdict": "target met: 675.80 s <= 680 s, 27 iterations, all FSC gates pass, 0 CPU fallbacks. Device servers keep freed big buffers in the heap (model host tensor 0.30 -> 0.035 s per 547 MB, no THP) and take the model already page-padded (0.2 s copy gone); pixel-grid race fixed"
   }
  ],
  "bottleneck_analysis": {
-  "status": "beats_8x_rtx_pro_6000_raw_target_680_not_yet_met",
-  "best_wall_s": 687.7,
-  "gap_to_target_s": 7.7,
+  "status": "target_680_met",
+  "best_wall_s": 675.8,
+  "gap_to_target_s": -4.2,
   "host_cpu_s_total": 32316.71,
   "host_cpu_cut_vs_run5": 0.57,
   "per_chip_device_s": 229.1,
   "per_chip_projection_s": 151.1,
   "per_chip_sync_spin_s": 64.1,
-  "note": "Host CPU is no longer saturated (4630% of 6400%). Remaining wall is the E-step critical path; per-chip device time is dominated by reference projection."
+  "note": "run140 675.80 s meets 680 s. Remaining known loss: a 4-8 s straggler rank at it003/it004 in every run (the last small jobs of each half set run latency-bound on one rank). Host CPU is no longer saturated (4630% of 6400%). Remaining wall is the E-step critical path; per-chip device time is dominated by reference projection."
  }
 }
