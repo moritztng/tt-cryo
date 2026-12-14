@@ -63,7 +63,7 @@ Measured on a single Blackhole p300c card with live AICLK sampled during inferen
 ## Commercial license notes
 
 - `tt_cryo/pick/` inference code is MIT licensed.
-- Upstream pretrained weights for Topaz, Topaz-Denoise, and RELION ClassRanker are GPL-3.0, downloaded on demand with SHA-256 verification into `~/.cache/tt-cryo/weights/` and loaded into static PyTorch/ttnn modules (no `exec()` on checkpoints).
+- Upstream pretrained weights for Topaz and Topaz-Denoise are GPL-3.0 and RELION ClassRanker's are CC BY 4.0, all downloaded on demand with SHA-256 verification into `~/.cache/tt-cryo/weights/` and loaded into static PyTorch/ttnn modules (no `exec()` on checkpoints).
 - All three tools are free for commercial drug discovery with no per-seat fees. Academic-only pickers such as crYOLO are not used.
 
 Reproduce with:

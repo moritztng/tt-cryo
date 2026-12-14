@@ -1,4 +1,8 @@
-"""Host-CPU CTFFIND5 / RELION CTF estimation wrapper."""
+"""Host-CPU CTFFIND5 / RELION CTF estimation wrapper.
+
+Runs the user's own CTFFIND binary (Grigorieff lab; Elferich et al., eLife 2024 for CTFFIND5,
+Rohou & Grigorieff, J Struct Biol 2015 for CTFFIND4) through RELION's relion_run_ctffind.
+"""
 
 from __future__ import annotations
 

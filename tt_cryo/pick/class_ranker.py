@@ -1,7 +1,8 @@
 """RELION ClassRanker 2D class scoring & automated selection on Tenstorrent Blackhole.
 
-Commercial-safe standalone inference port of RELION ClassRanker v1.0 (GPL-3.0 upstream
-weights from Zenodo 14618982, SHA256-verified, loaded via static PyTorch architecture
+Commercial-safe standalone inference port of RELION ClassRanker v1.0 (Dari Kimanius and
+Sjors Scheres, MRC LMB; Kimanius et al., Biochem J 2021, doi:10.1042/BCJ20210708). Upstream
+weights are CC BY 4.0 from Zenodo 14618982, SHA256-verified, loaded via static PyTorch architecture
 with zero dynamic code execution).
 """
 

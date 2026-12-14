@@ -3,7 +3,7 @@
 Includes standalone Blackhole `ttnn` and PyTorch reference implementations for:
 - Topaz ResNet8 particle picking (`topaz.py`, GPL-3.0 upstream weights)
 - Topaz-Denoise 2D U-Net micrograph denoising (`denoise.py`, GPL-3.0 upstream weights)
-- RELION ClassRanker 2D class scoring & selection (`class_ranker.py`, GPL-3.0 upstream weights)
+- RELION ClassRanker 2D class scoring & selection (`class_ranker.py`, CC BY 4.0 upstream weights)
 """
 
 from tt_cryo.pick.class_ranker import (

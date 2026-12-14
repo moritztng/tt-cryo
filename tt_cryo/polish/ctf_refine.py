@@ -1,5 +1,8 @@
 """Blackhole-accelerated CTF Refinement (RELION-5 relion_ctf_refine compatible).
 
+Methods: Zivanov et al., eLife 2018, doi:10.7554/eLife.42166, and Zivanov, Nakane & Scheres,
+IUCrJ 2020, doi:10.1107/S2052252520000081, in RELION.
+
 Implements:
 1. Per-particle defocus refinement (--fit-defocus) using a direct 2D batched Blackhole
    GEMM coarse grid search followed by exact 2D Newton-Raphson refinement.
