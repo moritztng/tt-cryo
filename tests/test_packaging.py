@@ -75,19 +75,20 @@ def test_readme_doc_links_resolve() -> None:
 
 
 def test_readme_pipeline_stages_commands_exist_in_schema() -> None:
-    """Every tt-cryo <subcmd> in README.md's Pipeline stages table exists in schema --json."""
+    """Every subcommand named in README.md's Pipeline section exists in schema --json."""
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    m = re.search(r"(?ms)^## Pipeline stages\b(.*?)(?=^## |\Z)", readme)
-    assert m is not None, "README.md is missing '## Pipeline stages' section"
+    m = re.search(r"(?ms)^## Pipeline\b(.*?)(?=^## |\Z)", readme)
+    assert m is not None, "README.md is missing '## Pipeline' section"
     section = m.group(1)
 
-    documented = sorted(set(re.findall(r"`tt-cryo\s+([a-z0-9-]+)`", section)))
-    assert len(documented) >= 10, f"Expected >=10 subcommands in Pipeline stages table, found {documented}"
+    # Bullets name commands as `tt-cryo motioncorr` or bare `denoise`; flags and file suffixes are skipped.
+    documented = sorted(set(re.findall(r"`(?:tt-cryo\s+)?([a-z][a-z0-9-]*)`", section)))
+    assert len(documented) >= 10, f"Expected >=10 subcommands in Pipeline section, found {documented}"
 
     payload = _run_module_schema()
     schema_commands = set(payload["data"]["commands"].keys())
     missing = [cmd for cmd in documented if cmd not in schema_commands]
     assert not missing, (
-        f"README.md Pipeline stages subcommands missing from schema --json: {missing} "
+        f"README.md Pipeline subcommands missing from schema --json: {missing} "
         f"(available: {sorted(schema_commands)})"
     )
