@@ -94,8 +94,8 @@ package and `tt-relion` console alias remain available so existing scripts keep 
 
 ## Acknowledgements
 
-Developed in collaboration with researchers at the National Cancer Institute (NCI). Thanks to Eugene Valkov for early
-testing and feedback.
+Thanks to Eugene Valkov at the National Cancer Institute (NCI) for early testing, feedback, and helping catch
+real-world issues.
 
 TT-Cryo builds on RELION, Blush and ClassRanker (Scheres lab, MRC LMB), Topaz and Topaz-Denoise (Tristan Bepler,
 Berger lab, MIT, and Alex Noble, NYSBC), MotionCor (Agard and Cheng labs, UCSF, and CZ Imaging Institute), CTFFIND
