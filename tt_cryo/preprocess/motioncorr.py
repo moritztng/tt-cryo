@@ -4,6 +4,8 @@ Provides two layers:
 1. ``MotionCor3Engine`` / ``correct_movie``: a clean, MIT-licensed patch-based
    movie motion correction implementation (global iterative alignment, 5x5 local
    patch 2D polynomial motion model, Grant & Grigorieff 2015 dose weighting,
+   following MotionCor2 by Zheng et al., Nat Methods 2017, and MotionCor3 by the
+   CZ Imaging Institute,
    Fourier cropping/binning) accelerated by ``FFT2DFP32`` on Tenstorrent
    Blackhole (or host CPU fallback).
 2. ``build_motioncorr_command`` / ``run_motioncorr``: preserves the existing

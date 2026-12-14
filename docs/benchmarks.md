@@ -5,6 +5,14 @@ Every performance number in `tt-cryo` follows two rules:
 1. **Clock discipline**: Blackhole throughput scales linearly with AICLK. Every timed run samples `/sys/class/tenstorrent/tenstorrent!<idx>/tt_aiclk` during active compute and reports min/median/max MHz. Measurements below 1200 MHz are rejected as clock-throttling artifacts.
 2. **Fair baselines**: GPU and CPU baselines run the same datasets and protocols, tuned to their best configuration. RELION on NVIDIA is stock RELION 5 (`7f45a711`) plus two small fixes from this repo that only make the GPU run faster (`relion5-coarse-blocking.patch`, `relion5-nonzeroprob.patch`); TT-Cryo's own RELION host-speed patches run only on the Tenstorrent side. Every NVIDIA H100 and A100 comparison reports both stock upstream defaults and the fastest verified GPU configuration (TF32, fp16/bf16 autocast, optimal batching, full-frame vs tiled, and tuned RELION thread/pool flags). Where Tenstorrent currently trails an NVIDIA GPU on raw latency, the number is published as-is alongside the measured bottleneck.
 
+## Datasets
+
+All benchmark data comes from EMPIAR ([Iudin et al., *Nucleic Acids Res* 2023](https://doi.org/10.1093/nar/gkac1062)). Thanks to the authors who deposited it.
+
+- [EMPIAR-10028](https://www.ebi.ac.uk/empiar/EMPIAR-10028/), *Plasmodium falciparum* 80S ribosome: Wong W, Bai XC, et al. *eLife* 3, e03080 (2014). [doi:10.7554/eLife.03080](https://doi.org/10.7554/eLife.03080)
+- [EMPIAR-10424](https://www.ebi.ac.uk/empiar/EMPIAR-10424/), apoferritin Falcon 4 `.eer` movies: Nakane T, Kotecha A, et al. *Nature* 587, 152-156 (2020). [doi:10.1038/s41586-020-2829-0](https://doi.org/10.1038/s41586-020-2829-0)
+- [EMPIAR-11807](https://www.ebi.ac.uk/empiar/EMPIAR-11807/) and [EMD-17754](https://www.ebi.ac.uk/emdb/EMD-17754), human CAK with CT7030: Cushing VI, Koh AF, et al. *Nat Commun* 15, 2265 (2024). [doi:10.1038/s41467-024-46375-9](https://doi.org/10.1038/s41467-024-46375-9)
+
 ## Hardware and Pricing Assumptions
 
 - **NVIDIA RTX PRO 6000 Blackwell Server Edition reference (1x and 8x):**

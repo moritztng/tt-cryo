@@ -1,5 +1,7 @@
 """Blackhole-accelerated Bayesian Polishing (RELION-5 relion_motion_refine compatible).
 
+Method: Zivanov, Nakane & Scheres, IUCrJ 2019, doi:10.1107/S205225251801463X, in RELION.
+
 Implements:
 1. Batched per-particle, per-frame 2D Fourier cross-correlation on Tenstorrent Blackhole
    at standard cryo-EM box sizes (128, 192, 256, 360).

@@ -101,9 +101,14 @@ TT-Cryo builds on RELION, Blush and ClassRanker (Scheres lab, MRC LMB), Topaz an
 Berger lab, MIT, and Alex Noble, NYSBC), MotionCor (Agard and Cheng labs, UCSF, and CZ Imaging Institute), CTFFIND
 (Grigorieff lab, UMass Chan) and EMPIAR (EMBL-EBI) datasets. Thank you.
 
+## Citing
+
+If TT-Cryo helps your work, please cite the methods behind the stages you ran. The papers and DOIs are in
+[docs/citing.md](docs/citing.md).
+
 ## License
 
 - `tt_cryo/` and `tt_relion/` (core package, CLI, `io/`, `preprocess/`, `pipeline/`, `pick/`, `polish/`, `refine/`, `primitives/*.py`, and original device kernels under `pick/kernels/`, `preprocess/kernels/`, `polish/kernels/`, `refine/kernels/`): **MIT** (`LICENSE`)
-- `tt_cryo/primitives/kernels/fft2d/`: **Apache-2.0** (Tenstorrent Metalium-derived 2D FFT kernels)
+- `tt_cryo/primitives/kernels/fft2d/`: **Apache-2.0** (Tenstorrent Metalium-derived 2D FFT kernels; `LICENSE` and `NOTICE` in that directory)
 - `integrations/relion/`: **GPL-2.0** (RELION 5 patches and `src_acc_tt/` bridge, isolated under `integrations/relion/LICENSE`)
-- Upstream Topaz, Topaz-Denoise, and ClassRanker weights: **GPL-3.0** (downloaded on demand with SHA-256 verification)
+- Upstream weights, downloaded on demand with SHA-256 verification: Topaz and Topaz-Denoise **GPL-3.0**, ClassRanker **CC BY 4.0**

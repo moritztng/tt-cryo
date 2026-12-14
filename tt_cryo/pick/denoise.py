@@ -1,7 +1,8 @@
 """Topaz-Denoise 2D U-Net micrograph denoising on Tenstorrent Blackhole.
 
 Commercial-safe standalone inference port of Topaz-Denoise (`unet` / `unet-small`,
-GPL-3.0 upstream weights from tbepler/topaz). Uses tiled overlap-add with reflect-padded
+GPL-3.0 upstream weights from tbepler/topaz; Bepler et al., Nat Commun 2020,
+doi:10.1038/s41467-020-18952-1). Uses tiled overlap-add with reflect-padded
 halos and 32-aligned patch dimensions so arbitrary micrograph sizes (e.g. 3838x3710,
 4096x4096, 5760x4092) denoise with zero seam artifacts and zero tile-alignment bugs.
 """

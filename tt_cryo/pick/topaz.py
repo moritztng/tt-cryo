@@ -1,7 +1,8 @@
 """Topaz ResNet8 particle picking on Tenstorrent Blackhole.
 
 Commercial-safe standalone inference port of Topaz ResNet8 (`resnet8_u64` / `resnet8_u32`,
-GPL-3.0 upstream weights from tbepler/topaz). Avoids the 4096x4096 Cin=1 tile-padding
+GPL-3.0 upstream weights from tbepler/topaz; Bepler et al., Nat Methods 2019,
+doi:10.1038/s41592-019-0575-8). Avoids the 4096x4096 Cin=1 tile-padding
 cliff via Fourier downsampling (to 4-8 A/px) and exact 2x2 space-to-depth channel packing
 on the stride-2 input convolution, plus exact 4x4 polyphase decomposition for dense
 `model.fill()` scoring without high-dilation conv2d kernels.
