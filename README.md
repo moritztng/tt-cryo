@@ -11,7 +11,7 @@ Open-source cryo-EM single-particle analysis on Tenstorrent hardware, for struct
 teams. Built on RELION, TT-Cryo covers the full pipeline from raw movies to refined 3D maps, runs on QuietBox 2
 workstations and Galaxy servers, and is free for commercial use.
 
-A QuietBox 2 ($10k) delivers 2.4x to 12.8x more throughput per dollar than an RTX PRO 6000 Blackwell workstation
+A QuietBox 2 ($10k) delivers 2.8x to 12.8x more throughput per dollar than an RTX PRO 6000 Blackwell workstation
 (~$17.5k) across motion correction, denoising, picking, class ranking, Blush and 3D refinement. Full tables,
 pricing and raw results: [docs/benchmarks.md](docs/benchmarks.md).
 

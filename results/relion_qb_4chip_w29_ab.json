@@ -2,8 +2,8 @@
   "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D, one late iteration (it025 from the it024 checkpoint), 4-chip Blackhole QuietBox",
   "date_utc": "2026-12-15",
   "host": "Tenstorrent QuietBox, 4x Blackhole P150a, AMD EPYC 8124P 16c/32t",
-  "purpose": "Round 1 of the wave29 config A/B on the 4,895 s config (results/relion_qb_4chip.json): per-batch fixed cost and host feed",
-  "protocol": "5 MPI ranks, 1 chip per follower, --pool 100, same STAR and params as the full run, tree 26074bb and its env; legs in the listed (interleaved) order, cards reset once before rb0; it025 E-step wall from refine.log; AICLK sampled at 1 Hz during each leg (the low samples on rb0 are the 800 MHz boot window after the reset)",
+  "purpose": "wave29 config A/B on the 4,895 s config (results/relion_qb_4chip.json): per-batch fixed cost and host feed, two rounds",
+  "protocol": "5 MPI ranks, 1 chip per follower, --pool 100, same STAR and params as the full run, tree 26074bb and its env; legs in the listed (interleaved) order, cards reset once before rb0; it025 E-step wall from refine.log; AICLK sampled at 1 Hz during each leg (the low samples on rb0 are the 800 MHz boot window after the reset); round 2 legs carry round=2, cards reset before rb1 and rb2, AICLK sampled the same way (min 1343 MHz, 0 samples under 1300 outside the reset boot window)",
   "legs": [
     {
       "name": "rb0",
@@ -130,13 +130,114 @@
       "aiclk_under_1300": 0,
       "aiclk_min_mhz": 1343,
       "host_load1_mean": 11.1
+    },
+    {
+      "name": "rb1",
+      "round": 2,
+      "arm": "base, first leg after a card reset",
+      "it025_e_s": 268,
+      "host_load1_mean": 10.6
+    },
+    {
+      "name": "js1",
+      "round": 2,
+      "arm": "--j 48 + TT_RELION_SYNC_SLEEP=0",
+      "it025_e_s": 192,
+      "host_load1_mean": 16.9
+    },
+    {
+      "name": "j64a",
+      "round": 2,
+      "arm": "--j 64 per rank",
+      "it025_e_s": 298,
+      "host_load1_mean": 22.7
+    },
+    {
+      "name": "b4",
+      "round": 2,
+      "arm": "base",
+      "it025_e_s": 267,
+      "host_load1_mean": 18.1
+    },
+    {
+      "name": "j48d",
+      "round": 2,
+      "arm": "--j 48 per rank",
+      "it025_e_s": 266,
+      "host_load1_mean": 21.7
+    },
+    {
+      "name": "js2",
+      "round": 2,
+      "arm": "--j 48 + TT_RELION_SYNC_SLEEP=0",
+      "it025_e_s": 263,
+      "host_load1_mean": 22.4
+    },
+    {
+      "name": "j64b",
+      "round": 2,
+      "arm": "--j 64 per rank",
+      "it025_e_s": 278,
+      "host_load1_mean": 21.8
+    },
+    {
+      "name": "rb2",
+      "round": 2,
+      "arm": "base, first leg after a card reset",
+      "it025_e_s": 259,
+      "host_load1_mean": 13.0
+    },
+    {
+      "name": "b5",
+      "round": 2,
+      "arm": "base",
+      "it025_e_s": 259,
+      "host_load1_mean": 17.9
+    },
+    {
+      "name": "j48e",
+      "round": 2,
+      "arm": "--j 48 per rank",
+      "it025_e_s": 279,
+      "host_load1_mean": 21.0
+    },
+    {
+      "name": "j64c",
+      "round": 2,
+      "arm": "--j 64 per rank",
+      "it025_e_s": 273,
+      "host_load1_mean": 24.7
+    },
+    {
+      "name": "js3",
+      "round": 2,
+      "arm": "--j 48 + TT_RELION_SYNC_SLEEP=0",
+      "it025_e_s": 264,
+      "host_load1_mean": 23.9
+    },
+    {
+      "name": "b6",
+      "round": 2,
+      "arm": "base",
+      "it025_e_s": 285,
+      "host_load1_mean": 15.9
+    },
+    {
+      "name": "j48f",
+      "round": 2,
+      "arm": "--j 48 per rank",
+      "it025_e_s": 242,
+      "host_load1_mean": 24.4
     }
   ],
   "arm_means_s": {
-    "base (b1-b3)": 276.7,
-    "--j 48": 232.0,
-    "SYNC_SLEEP=0": 258.7,
+    "base (b1-b6)": 273.5,
+    "--j 48 (j48a-f)": 247.2,
+    "--j 48 + SYNC_SLEEP=0 (js1-3)": 239.7,
+    "--j 64 (j64a-c)": 283.0,
+    "first leg after reset (rb0-2)": 248.3,
+    "SYNC_SLEEP=0 (s0a-c)": 258.7,
     "BATCH_WAIT_MS=12 (w12a-c)": 294.7
   },
-  "reading": "--j 48 is 16 % faster than base and each of its legs beats the neighbouring base leg; SYNC_SLEEP=0 is 6.5 % faster but one leg ties its neighbour; BATCH_WAIT_MS=12 is 6.5 % slower (waiting for bigger batches starves the chips). Faster arms run at higher host load, so the chips are fed by the host. Round 2 and a full timed run decide the default."
+  "reading": "--j 48 is 10 % faster than base over 6 legs each, --j 48 with SYNC_SLEEP=0 12 % faster over 3 legs (one of them 192 s right after a reset), --j 64 3 % slower. BATCH_WAIT_MS=12 is slower (bigger batches starve the chips). The full run used --j 48 with SYNC_SLEEP=0: 3,783 s against 4,895 s (results/relion_qb_4chip.json)."
 }

@@ -65,11 +65,11 @@ Full 105,247-particle, box-360 `Refine3D` with RELION 5.0 `7f45a711`, timed end 
 
 | System | RELION build | Setup | Wall time (27 it) | QuietBox raw | QuietBox perf/$ | Masked resolution | Clock |
 |---|---|---|---|---|---|---|---|
-| 4-chip Blackhole QuietBox ($10,000), EPYC 8124P 16c/32t | TT-Cryo | 5 ranks (1 chip per worker), `--j 32 --pool 100` | **4,895 s** (1h 21m 35s) | `1.00x` | `1.00x` | **3.259 A** | AICLK min 1,343 MHz across all 4 chips, 0 samples under 1,200 |
-| 1x RTX PRO 6000 Blackwell S workstation (~$17,500) | stock RELION 5 | 5 ranks, `--j 8 --pool 100`, MPS on, `sm_120` | **6,614 s** (1h 50m 14s) | **1.35x** | **2.36x** | **3.259 A** | SM 2,302 to 2,422 MHz (median 2,377) |
-| 1x RTX PRO 6000 Blackwell S workstation (~$17,500), 2x Xeon Platinum 8563C | stock + TT-Cryo host patches | 5 ranks, `--j 8 --pool 100`, MPS on, `sm_120` | **3,746 s** (1h 02m 26s) | `0.77x` | `1.34x` | **3.238 A** | SM 2,325 to 2,422 MHz (median 2,422) |
+| 4-chip Blackhole QuietBox ($10,000), EPYC 8124P 16c/32t | TT-Cryo | 5 ranks (1 chip per worker), `--j 48 --pool 100`, `TT_RELION_SYNC_SLEEP=0` | **3,783 s** (1h 03m 03s) | `1.00x` | `1.00x` | **3.259 A** | AICLK min 1,343 MHz across all 4 chips, 0 samples under 1,200 |
+| 1x RTX PRO 6000 Blackwell S workstation (~$17,500) | stock RELION 5 | 5 ranks, `--j 8 --pool 100`, MPS on, `sm_120` | **6,614 s** (1h 50m 14s) | **1.75x** | **3.06x** | **3.259 A** | SM 2,302 to 2,422 MHz (median 2,377) |
+| 1x RTX PRO 6000 Blackwell S workstation (~$17,500), 2x Xeon Platinum 8563C | stock + TT-Cryo host patches | 5 ranks, `--j 8 --pool 100`, MPS on, `sm_120` | **3,746 s** (1h 02m 26s) | `0.99x` | **1.73x** | **3.238 A** | SM 2,325 to 2,422 MHz (median 2,422) |
 
-All three FSC parity gates pass on every run, with 0 NaNs. The QuietBox averaged 15.3 active host cores, the patched RTX PRO 6000 run 22.8 and the stock run 18.2. Raw JSON: [`results/relion_qb_4chip.json`](../results/relion_qb_4chip.json), [`benchmarks/rtxpro6000/results_rtxpro6000_1x_refine3d.json`](../benchmarks/rtxpro6000/results_rtxpro6000_1x_refine3d.json) and [`benchmarks/rtxpro6000/results_rtxpro6000_1x_hostpatch.json`](../benchmarks/rtxpro6000/results_rtxpro6000_1x_hostpatch.json).
+All three FSC parity gates pass on every run, with 0 NaNs. The QuietBox averaged 18.3 active host cores, the patched RTX PRO 6000 run 22.8 and the stock run 18.2. Raw JSON: [`results/relion_qb_4chip.json`](../results/relion_qb_4chip.json), [`benchmarks/rtxpro6000/results_rtxpro6000_1x_refine3d.json`](../benchmarks/rtxpro6000/results_rtxpro6000_1x_refine3d.json) and [`benchmarks/rtxpro6000/results_rtxpro6000_1x_hostpatch.json`](../benchmarks/rtxpro6000/results_rtxpro6000_1x_hostpatch.json).
 
 ## Summary: Single-Card / Workstation (1x Blackhole vs 1x NVIDIA RTX PRO 6000 Blackwell S)
 
