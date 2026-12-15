@@ -2861,8 +2861,17 @@ class Resident:
             finally:
                 self.set_pixels(key, None, None)
         if OWN_DIRECT:
-            d2_target = None if prior is not None else out_d2
-            defer_use = None if prior is not None else defer_rpc
+            d2_target, defer_use, cut = out_d2, defer_rpc, None
+            if prior is not None:
+                # The candidate window needs the whole batch. The blocks land in a buffer of this call, so the pass can
+                # be left pending (PIPE_RPC, OWN_FOLD writes it there) and the window cut when its readback is done.
+                d2_target = defer_use = None
+                if defer_rpc is not None and OWN_FOLD:
+                    d2_target = np.empty(int((nt * on).sum()), np.float32)
+                    ends = np.cumsum(nt * on)
+                    blocks = [b.reshape(int(t), int(o)) for b, t, o in zip(np.split(d2_target, ends[:-1]), nt, on)]
+                    cut = lambda: self._own_window_cut(blocks, prior[0], prior[1], on, nt, prior[2])  # noqa: E731
+                    defer_use = (defer_rpc[0], lambda: defer_rpc[1](cut()))
             if self.dev is not None and self.P < self.NC * 1024 - 64 and int(os.environ.get("TT_RELION_BAL", "1")):
                 key = self.pkey
                 bx_far, by_far, bx, by, pix_i32, dst_flat, NC = self._get_bal_layout(key, x, y)
@@ -2875,7 +2884,9 @@ class Resident:
                     self.set_pixels(key, x, y)
             else:
                 got = self._d2_own_direct(eul, on, nt, r0, e0, xr, xi, w, tx, ty, pn, x, y, t0, pre=pre, out_d2=d2_target, defer_rpc=defer_use)
-            return self._own_window_cut(got, prior[0], prior[1], on, nt, prior[2]) if prior is not None else got
+            if prior is None or got is DEFERRED_RPC:
+                return got
+            return cut() if got is None else self._own_window_cut(got, prior[0], prior[1], on, nt, prior[2])
         self.flush_pending()
         R1 = -(-int(nt.max()) // 32) * 32
         assert R1 <= RBLK, "more translations per particle than a row block holds"

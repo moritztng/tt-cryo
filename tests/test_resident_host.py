@@ -688,6 +688,43 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
     assert np.allclose(slept, [0.1]) and np.isclose(r.pred[("proj_s", "k")][0], 0.196)
 
 
+def test_prior_call_left_pending_cuts_its_window_on_readback(monkeypatch):
+    """d2_own(prior=, defer_rpc=): the pass may stay pending (PIPE_RPC); its blocks land in a buffer of the call and the
+    candidates handed to the server's callback equal the window cut of the same blocks done inline."""
+    from tt_relion import resident as R
+    monkeypatch.setattr(R, "OWN_DIRECT", 1)
+    monkeypatch.setattr(R, "OWN_FOLD", 1)
+    rng = np.random.default_rng(3)
+    on, nt = np.array([5, 3, 7]), np.array([2, 4, 1])
+    pn = np.repeat(np.arange(3), nt)
+    blocks = [rng.uniform(0, 50, (t, o)).astype(np.float32) for t, o in zip(nt, on)]
+    prior = (rng.uniform(0, 5, on.sum()), rng.uniform(0, 5, nt.sum()), 30.0)
+    r = Resident.__new__(Resident)
+    r.dev, r.c = None, {}
+    want = r._own_window_cut(blocks, *prior[:2], on, nt, prior[2])
+    left = []
+
+    def direct(eul, on_, nt_, r0, e0, xr, xi, w, tx, ty, pn_, x, y, t0, pre=None, out_d2=None, defer_rpc=None):
+        if out_d2 is None:
+            return [b.copy() for b in blocks]
+        if defer_rpc is not None and defer_rpc[0]():
+            left.append((out_d2, defer_rpc[1]))
+            return R.DEFERRED_RPC
+        out_d2[:] = np.concatenate([b.ravel() for b in blocks])
+        return None
+    r._d2_own_direct = direct
+    args = (np.zeros((on.sum(), 9)), on, np.zeros((3, 4)), None, None, None, None, pn, None, None)
+    eq = lambda a, b: all(np.array_equal(u, v) for u, v in zip(a, b))  # noqa: E731
+    assert eq(r.d2_own(*args, prior=prior), want)
+    assert eq(r.d2_own(*args, prior=prior, defer_rpc=(lambda: False, None)), want)
+    got = []
+    assert r.d2_own(*args, prior=prior, defer_rpc=(lambda: True, got.append)) is R.DEFERRED_RPC and not got
+    buf, done = left.pop()
+    buf[:] = np.concatenate([b.ravel() for b in blocks])     # the readback, at flush_pending
+    done()
+    assert len(got) == 1 and eq(got[0], want)
+
+
 def test_overlap_hook_runs_before_a_spin_wait(monkeypatch):
     """With SYNC_SLEEP 0 there is nothing to sleep, but the next request's operands (the hook) are still made while
     the chip runs a keyed phase, never at an unkeyed wait; nothing is slept."""
