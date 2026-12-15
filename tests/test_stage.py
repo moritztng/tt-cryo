@@ -233,3 +233,26 @@ def test_server_wait_ready_retries_transient_open_failure(monkeypatch, tmp_path)
     s.p.stdin.close()
     assert s.p.wait(10) == 0
 
+
+
+def test_a_due_batch_waits_until_the_running_batch_is_nearly_home(monkeypatch):
+    """TT_RELION_STAGE_LEAD_MS: a due batch that is not full stages behind a running batch only within the lead time
+    of its expected end; a full batch stages at once; an idle chip is always taken."""
+    from tt_relion import relion
+    monkeypatch.setattr(relion, "_GUEST_IDLE", False, raising=False)
+    s = object.__new__(relion._Server)
+    s.inflight, s.svc, s.t_sent = 1, 0.030, 0.0
+    monkeypatch.setattr(relion, "_srv", [s])
+    monkeypatch.setattr(relion, "_STAGE_LEAD", 0.005)
+    s.t_home = time.time()                            # running batch just started, ~30 ms to go
+    assert relion._idle(False, due=True) is None
+    assert relion._idle(True, due=True) is s
+    s.t_home = time.time() - 0.027                    # ~3 ms to go
+    assert relion._idle(False, due=True) is s
+    monkeypatch.setattr(relion, "_STAGE_LEAD", 0.0)   # off: due stages at once, as before
+    s.t_home = time.time()
+    assert relion._idle(False, due=True) is s
+    assert relion._idle(False, due=False) is None
+    s.inflight = 0
+    monkeypatch.setattr(relion, "_STAGE_LEAD", 0.005)
+    assert relion._idle(False, due=True) is s
