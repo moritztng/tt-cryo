@@ -1,0 +1,142 @@
+{
+  "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D, one late iteration (it025 from the it024 checkpoint), 4-chip Blackhole QuietBox",
+  "date_utc": "2026-12-15",
+  "host": "Tenstorrent QuietBox, 4x Blackhole P150a, AMD EPYC 8124P 16c/32t",
+  "purpose": "Round 1 of the wave29 config A/B on the 4,895 s config (results/relion_qb_4chip.json): per-batch fixed cost and host feed",
+  "protocol": "5 MPI ranks, 1 chip per follower, --pool 100, same STAR and params as the full run, tree 26074bb and its env; legs in the listed (interleaved) order, cards reset once before rb0; it025 E-step wall from refine.log; AICLK sampled at 1 Hz during each leg (the low samples on rb0 are the 800 MHz boot window after the reset)",
+  "legs": [
+    {
+      "name": "rb0",
+      "arm": "base, first leg after a card reset",
+      "it025_e_s": 218,
+      "aiclk_samples": 980,
+      "aiclk_under_1300": 24,
+      "aiclk_min_mhz": 800,
+      "host_load1_mean": 12.3
+    },
+    {
+      "name": "w12a",
+      "arm": "TT_RELION_BATCH_WAIT_MS=12",
+      "it025_e_s": 278,
+      "aiclk_samples": 1148,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 9.9
+    },
+    {
+      "name": "j48a",
+      "arm": "--j 48 per rank",
+      "it025_e_s": 206,
+      "aiclk_samples": 940,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 22.5
+    },
+    {
+      "name": "s0a",
+      "arm": "TT_RELION_SYNC_SLEEP=0",
+      "it025_e_s": 258,
+      "aiclk_samples": 1108,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 16.3
+    },
+    {
+      "name": "b1",
+      "arm": "base",
+      "it025_e_s": 300,
+      "aiclk_samples": 1304,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 15.7
+    },
+    {
+      "name": "s0b",
+      "arm": "TT_RELION_SYNC_SLEEP=0",
+      "it025_e_s": 260,
+      "aiclk_samples": 1116,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 17.2
+    },
+    {
+      "name": "w12b",
+      "arm": "TT_RELION_BATCH_WAIT_MS=12",
+      "it025_e_s": 313,
+      "aiclk_samples": 1284,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 11.8
+    },
+    {
+      "name": "b2",
+      "arm": "base",
+      "it025_e_s": 272,
+      "aiclk_samples": 1140,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 14.5
+    },
+    {
+      "name": "j48b",
+      "arm": "--j 48 per rank",
+      "it025_e_s": 246,
+      "aiclk_samples": 1084,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 21.3
+    },
+    {
+      "name": "j48c",
+      "arm": "--j 48 per rank",
+      "it025_e_s": 244,
+      "aiclk_samples": 1140,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 23.0
+    },
+    {
+      "name": "b3",
+      "arm": "base",
+      "it025_e_s": 258,
+      "aiclk_samples": 1104,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 18.8
+    },
+    {
+      "name": "s0c",
+      "arm": "TT_RELION_SYNC_SLEEP=0",
+      "it025_e_s": 258,
+      "aiclk_samples": 1112,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 19.6
+    },
+    {
+      "name": "w12c",
+      "arm": "TT_RELION_BATCH_WAIT_MS=12",
+      "it025_e_s": 293,
+      "aiclk_samples": 1300,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 11.9
+    },
+    {
+      "name": "blogw12",
+      "arm": "TT_RELION_BATCH_WAIT_MS=12 with TT_RELION_BATCHLOG=1",
+      "it025_e_s": 301,
+      "aiclk_samples": 1264,
+      "aiclk_under_1300": 0,
+      "aiclk_min_mhz": 1343,
+      "host_load1_mean": 11.1
+    }
+  ],
+  "arm_means_s": {
+    "base (b1-b3)": 276.7,
+    "--j 48": 232.0,
+    "SYNC_SLEEP=0": 258.7,
+    "BATCH_WAIT_MS=12 (w12a-c)": 294.7
+  },
+  "reading": "--j 48 is 16 % faster than base and each of its legs beats the neighbouring base leg; SYNC_SLEEP=0 is 6.5 % faster but one leg ties its neighbour; BATCH_WAIT_MS=12 is 6.5 % slower (waiting for bigger batches starves the chips). Faster arms run at higher host load, so the chips are fed by the host. Round 2 and a full timed run decide the default."
+}
