@@ -205,8 +205,6 @@ def _pad_zeros(n):
 class _Server:
     """One chip's device server (tt_relion/device_server.py) and the shared memory it reads."""
     guest = False
-    t_home = 0.0                            # when the last reply came back
-    svc = 0.0                               # EWMA of a batch's time on the server, written-or-chip-free to reply (s)
 
     def __init__(self, chip=None, wait_ready=True):
         self.chip = chip
@@ -241,14 +239,6 @@ class _Server:
         self.turn = threading.Condition(threading.Lock())
         self.inflight = 0                   # batches reserved on, sent to or running on this chip (under _glock)
         self.t_sent = 0.0                   # timestamp when the last request was written (oldest-running tie-break)
-
-    def _home(self, t_sent):
-        """A reply is in: book its batch's service time, from when the server could start it (written, or the batch
-        before it home) to now. _idle reads it to tell when the running batch will be done."""
-        now = time.time()
-        d = now - max(t_sent, self.t_home)
-        self.svc = d if self.svc == 0.0 else 0.8 * self.svc + 0.2 * d
-        self.t_home = now
 
     def _shared_sock_path(self):
         explicit = os.environ.get("TT_RELION_SERVER_SOCK", "").strip()
@@ -614,7 +604,6 @@ class _Server:
                     while self.got != my:
                         self.turn.wait()
             ans = self.p.stdout.readline().split()
-            self._home(t1)
             if k is not None:
                 with self.turn:
                     self.got += 1
@@ -753,7 +742,6 @@ class _Server:
                     while self.got != my:
                         self.turn.wait()
             ans = self.p.stdout.readline().split()
-            self._home(t1)
             if k is not None:
                 with self.turn:
                     self.got += 1
@@ -1101,18 +1089,9 @@ def _server(own=False):
     return s
 
 
-def _due_ok(s):
-    """TT_RELION_STAGE_LEAD_MS: a due batch that is not full may wait behind s's running batch only once that batch is
-    expected home within the lead time (its start plus the chip's mean service time). Until then the batch keeps
-    collecting, so it is not cut 2 ms after the one before it with a fixed cost of ~13.5 ms for a few particles."""
-    return (_STAGE_LEAD <= 0 or max(getattr(s, "t_sent", 0.0), getattr(s, "t_home", 0.0)) + getattr(s, "svc", 0.0)
-            - time.time() <= _STAGE_LEAD)
-
-
-def _idle(full=False, guests=True, due=False):
+def _idle(full=False, guests=True):
     """Staged hand-over, under _glock: a chip with nothing on it, or, for a full batch, one that runs a batch and has
-    none waiting behind it (that batch is then with the server before the chip is free). A due batch (due=True) takes
-    that place too, once _due_ok. Ties go to the chip whose
+    none waiting behind it (that batch is then with the server before the chip is free). Ties go to the chip whose
     running batch started earliest (finishes soonest). With every chip of the rank running, an idle chip of another
     rank comes before the place behind a running batch (_guest). Chips running an exclusive op (_alone_busy, e.g.
     splat) are skipped so d2 batches do not block behind self.lock."""
@@ -1122,7 +1101,7 @@ def _idle(full=False, guests=True, due=False):
     s = min(avail, key=lambda v: (v.inflight, getattr(v, "t_sent", 0.0)))
     if s.inflight and _GUEST_IDLE and guests:
         s = _guest() or s
-    return s if s.inflight == 0 or s.inflight == 1 and (full or due and _due_ok(s)) else None
+    return s if s.inflight == 0 or (full and s.inflight == 1) else None
 
 
 def _reserve(s):
@@ -2268,9 +2247,6 @@ _STAGE = os.environ.get("TT_RELION_STAGE", "1") not in ("", "0")
 # stacks and writes it while the chip still runs the batch before it. Off: it waits for an idle chip, which then
 # idles through the leader's work (33 ms a batch in the 8-chip arm y03_y250 against 69 ms of chip time).
 _STAGE_DUE = os.environ.get("TT_RELION_STAGE_DUE", "") not in ("", "0")
-# TT_RELION_STAGE_LEAD_MS=<ms>: with STAGE_DUE, a due batch is staged only once the chip's running batch is expected home
-# within <ms> (_due_ok); before that it goes on collecting. 0 (the default): staged as soon as it is due.
-_STAGE_LEAD = float(os.environ.get("TT_RELION_STAGE_LEAD_MS", "0") or "0") / 1e3
 _staging = [0]                      # leaders between a chip reserved and their batch sent to it
 # Thread-seconds this rank's threads waited in the bridge, by where: stand (stood back for a leader), queue (queued
 # until its batch was cut), chip (a leader with its batch collected, until a chip took it), wake (result in, thread
@@ -2483,19 +2459,19 @@ def _collect(mdl_mv, eul_mv, tx_mv, ty_mv, re_mv, im_mv, corr_mv, geom, orientat
                             _done(_server())        # starts the rank's servers
                         finally:
                             _gcv.acquire()
-                    s = _idle(_take(g["q"])[1], due=_STAGE_DUE)
+                    s = _idle(_STAGE_DUE or _take(g["q"])[1])
                     waited, graces = False, 0
                     while s is None:
                         waited = True
                         _gcv.wait(0.05)
-                        s = _idle(_take(g["q"])[1], due=_STAGE_DUE)
+                        s = _idle(_STAGE_DUE or _take(g["q"])[1])
                         if (s is not None and waited and graces < 3 and not _take(g["q"])[1]
                                 and len(g["q"]) < max(2, _BATCH // 4)):
                             graces += 1
                             grace = time.time() + min(_BATCH_WAIT, 0.025)
                             while not _take(g["q"])[1] and time.time() < grace:
                                 _gcv.wait(grace - time.time())
-                            s = _idle(_take(g["q"])[1], due=_STAGE_DUE)
+                            s = _idle(_STAGE_DUE or _take(g["q"])[1])
                     _reserve(s)
                     _tl.reserved = s
                     if _YIELD > 0:
@@ -2616,7 +2592,7 @@ def native_claim(full, peek):
     if _free is None:
         _done(_server())                # starts the rank's servers
     with _gcv:
-        s = _idle(bool(full), due=_STAGE_DUE)
+        s = _idle(_STAGE_DUE or bool(full))
         if s is None or peek:
             return s is not None
         _reserve(s)

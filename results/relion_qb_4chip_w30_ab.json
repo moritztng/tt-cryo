@@ -1,0 +1,132 @@
+{
+ "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D, one late iteration (it025 from the it024 checkpoint), 4-chip Blackhole QuietBox",
+ "date_utc": "2026-12-15",
+ "host": "Tenstorrent QuietBox, 4x Blackhole P150a, AMD EPYC 8124P 16c/32t",
+ "purpose": "wave30: can larger device batches beat the published 3,783 s config? Lever: a due, non-full batch waits to be staged behind the running batch until that batch is expected to finish within LEAD ms, so it collects more particles",
+ "protocol": "5 MPI ranks, 1 chip per follower, --pool 100, --j 48, TT_RELION_SYNC_SLEEP=0, same STAR and params as results/relion_qb_4chip.json, tree 26074bb and its env; lead arm = same tree plus the staging patch; legs in the listed (interleaved) order, cards reset once before b1; it025 E-step wall from refine.log; AICLK sampled at 1 Hz during each leg (the low samples on b1 are the 800 MHz boot window after the reset)",
+ "legs": [
+  {
+   "name": "b1",
+   "arm": "base: --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config), first leg after a card reset",
+   "it025_e_s": 187,
+   "aiclk_samples": 816,
+   "aiclk_under_1300": 24,
+   "aiclk_min_mhz": 800,
+   "host_load1_mean": 19.7
+  },
+  {
+   "name": "l8a",
+   "arm": "TT_RELION_STAGE_LEAD_MS=8",
+   "it025_e_s": 233,
+   "aiclk_samples": 1052,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 12.3
+  },
+  {
+   "name": "l4a",
+   "arm": "TT_RELION_STAGE_LEAD_MS=4",
+   "it025_e_s": 226,
+   "aiclk_samples": 1024,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 9.8
+  },
+  {
+   "name": "b2",
+   "arm": "base: --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 206,
+   "aiclk_samples": 864,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 18.4
+  },
+  {
+   "name": "l4b",
+   "arm": "TT_RELION_STAGE_LEAD_MS=4",
+   "it025_e_s": 257,
+   "aiclk_samples": 1160,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 13.8
+  },
+  {
+   "name": "l8b",
+   "arm": "TT_RELION_STAGE_LEAD_MS=8",
+   "it025_e_s": 224,
+   "aiclk_samples": 1020,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 9.7
+  },
+  {
+   "name": "b3",
+   "arm": "base: --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 199,
+   "aiclk_samples": 868,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 20.4
+  },
+  {
+   "name": "l8c",
+   "arm": "TT_RELION_STAGE_LEAD_MS=8",
+   "it025_e_s": 255,
+   "aiclk_samples": 1156,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 14.5
+  },
+  {
+   "name": "l4c",
+   "arm": "TT_RELION_STAGE_LEAD_MS=4",
+   "it025_e_s": 224,
+   "aiclk_samples": 1020,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 12.2
+  },
+  {
+   "name": "blogb",
+   "arm": "base: --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config), TT_RELION_BATCHLOG=1",
+   "it025_e_s": 194,
+   "aiclk_samples": 892,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 23.6
+  },
+  {
+   "name": "blogl8",
+   "arm": "TT_RELION_STAGE_LEAD_MS=8, TT_RELION_BATCHLOG=1",
+   "it025_e_s": 257,
+   "aiclk_samples": 1156,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "host_load1_mean": 14.6
+  }
+ ],
+ "summary": {
+  "base_mean_s": 199.7,
+  "lead4_mean_s": 235.7,
+  "lead8_mean_s": 242.2,
+  "batch_split_from_batchlog_legs": {
+   "base": {
+    "particles_per_batch": 12.2,
+    "chip_ms_per_particle": 4.05,
+    "busy_ms_per_particle": 3.71,
+    "proj_ms_per_particle": 2.22,
+    "host_ms_per_particle": 0.73,
+    "busy_share": 0.915
+   },
+   "lead8": {
+    "particles_per_batch": 20.1,
+    "chip_ms_per_particle": 5.31,
+    "busy_ms_per_particle": 4.56,
+    "proj_ms_per_particle": 3.73,
+    "host_ms_per_particle": 0.44,
+    "busy_share": 0.858
+   }
+  },
+  "verdict": "Holding batches back raises the mean batch from 12 to 20 particles but slows the iteration 18 to 21 percent: projection time per particle rises 68 percent once the next batch is no longer staged behind the running one. The lever is not kept; the chips are already 91.5 percent busy on the published config."
+ }
+}
