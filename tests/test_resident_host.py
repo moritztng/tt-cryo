@@ -688,6 +688,21 @@ def test_sync_sleep_predicts_from_recent_runs(monkeypatch):
     assert np.allclose(slept, [0.1]) and np.isclose(r.pred[("proj_s", "k")][0], 0.196)
 
 
+def test_overlap_hook_runs_before_a_spin_wait(monkeypatch):
+    """With SYNC_SLEEP 0 there is nothing to sleep, but the next request's operands (the hook) are still made while
+    the chip runs a keyed phase, never at an unkeyed wait; nothing is slept."""
+    from tt_relion import resident as R
+    monkeypatch.setattr(R, "SYNC_SLEEP", 0.0)
+    calls = []
+    monkeypatch.setattr(R.ttnn, "synchronize_device", lambda d: calls.append("sync"), raising=False)
+    r = Resident.__new__(Resident)
+    r.dev, r.pred, r.c = None, {}, dict(proj_s=0.0, read_s=0.0, slept_s=0.0)
+    r.hook = lambda: calls.append("hook")
+    r._mark("proj_s", R.time.time(), ("k",))
+    r._mark("read_s", R.time.time())
+    assert calls == ["hook", "sync", "sync"] and r.c["slept_s"] == 0.0 and "ahead_s" in r.c
+
+
 @pytest.mark.parametrize("shift", [False, True])
 def test_d2_operands_made_ahead_on_another_pixel_set_are_the_call_own(monkeypatch, shift):
     """TT_RELION_OVERLAP: prep_d2 makes a coarse call's host operands while another pixel set is current; they equal

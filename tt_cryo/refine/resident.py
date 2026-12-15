@@ -177,8 +177,9 @@ HALF = WIDE and os.environ.get("TT_RELION_PAGE_HALF", "1") not in ("", "0")
 PAGE_FMA = os.environ.get("TT_RELION_PAGE_FMA", "0") not in ("", "0")
 # 1: fused generic_op direct_pages kernel replaces ~29 ttnn ops in _direct_pages (bit-exact vs HALF, 2.7x faster imgdig)
 PAGE_KERN = HALF and os.environ.get("TT_RELION_PAGE_KERN", "1") not in ("", "0")
-# While the chip runs a phase the server would sleep (SYNC_SLEEP); with OVERLAP it first makes the host operands of the
-# request waiting behind this one (Resident.hook, set by the server), so that batch's host part is off the chip's time.
+# While the chip runs a phase the server would sleep (SYNC_SLEEP) or spin (SYNC_SLEEP 0); with OVERLAP it first makes the
+# host operands of the request waiting behind this one (Resident.hook, set by the server), so that batch's host part is
+# off the chip's time.
 OVERLAP = os.environ.get("TT_RELION_OVERLAP", "1") not in ("", "0")
 GROUPS = min(G_MAX, int(os.environ.get("TT_RELION_PAGE_GROUPS", G_MAX)))   # page groups a direct program takes; 1 = one program per 16 translations
 # 1: pipeline all coarse orientation chunks (prod + row_min) without per-chunk device syncs and sleep-wait cand_compact_many
@@ -362,6 +363,34 @@ class Resident:
         self.pred = {}          # (phase, shapes) -> its walls after the first run that the sleep predicts from
         self._pending_rpc = None  # cross-RPC 2-CQ pipelined d2_own state (PIPE_RPC)
 
+    def _pre_wait(self, t0, key, per=1):
+        """Before a wait on the chip for phase `key` (started at t0): make the next request's host operands (the
+        OVERLAP hook) while the chip runs, then sleep SYNC_SLEEP of the phase's predicted time. Returns the seconds
+        slept. With SYNC_SLEEP 0 there is no prediction, so the hook runs at every keyed wait: the server would
+        otherwise spin there and build the next request's operands after the chip is done."""
+        if key is None:
+            return 0.0
+        hook = getattr(self, "hook", None)     # (a test may make a Resident without __init__)
+        if SYNC_SLEEP <= 0:
+            if hook is not None:
+                h0 = time.time()
+                hook()
+                self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
+            return 0.0
+        due = t0 + SYNC_SLEEP * _pred_val(self.pred.get(key)) * per
+        d = due - time.time()
+        if d > 0.003 and hook is not None:
+            h0 = time.time()
+            hook()
+            self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
+            d = due - time.time()
+        if d <= 0.0003:
+            return 0.0
+        d = min(d, 4.0)
+        time.sleep(d)
+        self.c["slept_s"] += d
+        return d
+
     def _mark_host(self, name, t0):
         """Book host/enqueue seconds since t0 to phase `name` without forcing a device barrier."""
         t1 = time.time()
@@ -372,22 +401,9 @@ class Resident:
         """Wait for the chip and book the seconds since t0 to phase `name`. key: the shapes that set this phase's
         device time, for TT_RELION_SYNC_SLEEP. per: a size the phase's time grows with and the key leaves out (the
         orientations of a batch, a new number every time); the prediction is then the shortest time per unit."""
-        slept = 0.0
-        if SYNC_SLEEP > 0 and key is not None:
+        if key is not None:
             key = (name,) + tuple(key)
-            due = t0 + SYNC_SLEEP * _pred_val(self.pred.get(key)) * per
-            d = due - time.time()
-            hook = getattr(self, "hook", None)     # (a test may make a Resident without __init__)
-            if d > 0.003 and hook is not None:
-                h0 = time.time()
-                hook()
-                self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
-                d = due - time.time()
-            if d > 0.0003:
-                d = min(d, 4.0)
-                time.sleep(d)
-                slept = d
-                self.c["slept_s"] += d
+        slept = self._pre_wait(t0, key, per)
         t_sync = time.time()
         ttnn.synchronize_device(self.dev)
         t1 = time.time()
@@ -412,21 +428,7 @@ class Resident:
 
     def _sleep_sync(self, t0, key, per=1):
         """SYNC_SLEEP + OVERLAP hook + synchronize_device without modifying phase totals (for sub-steps inside a phase)."""
-        slept = 0.0
-        if SYNC_SLEEP > 0 and key is not None:
-            due = t0 + SYNC_SLEEP * _pred_val(self.pred.get(key)) * per
-            d = due - time.time()
-            hook = getattr(self, "hook", None)
-            if d > 0.003 and hook is not None:
-                h0 = time.time()
-                hook()
-                self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
-                d = due - time.time()
-            if d > 0.0003:
-                d = min(d, 4.0)
-                time.sleep(d)
-                slept = d
-                self.c["slept_s"] += d
+        slept = self._pre_wait(t0, key, per)
         t_sync = time.time()
         ttnn.synchronize_device(self.dev)
         t1 = time.time()
@@ -523,21 +525,7 @@ class Resident:
         """Finish an async CQ-1 D2H transfer with SYNC_SLEEP so event_synchronize does not busy-spin."""
         h, ev1, dev_t = item
         if ev1 is not None:
-            slept = 0.0
-            if SYNC_SLEEP > 0 and key is not None and t0 is not None:
-                due = t0 + SYNC_SLEEP * _pred_val(self.pred.get(key)) * per
-                d = due - time.time()
-                hook = getattr(self, "hook", None)
-                if d > 0.003 and hook is not None:
-                    h0 = time.time()
-                    hook()
-                    self.c["ahead_s"] = self.c.get("ahead_s", 0.0) + time.time() - h0
-                    d = due - time.time()
-                if d > 0.0003:
-                    d = min(d, 4.0)
-                    time.sleep(d)
-                    slept = d
-                    self.c["slept_s"] += d
+            slept = self._pre_wait(t0, key if t0 is not None else None, per)
             t_sync = time.time()
             ttnn.event_synchronize(ev1)
             t1 = time.time()
