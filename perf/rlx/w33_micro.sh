@@ -27,8 +27,10 @@ mkdir -p /tmp/tt-bio-device-leases
 for leg in s1 h1 s2 h2 s3 h3 s4 h4; do
   case $leg in s*) K="";; h*) K="--kdir $W/hack4";; esac
   L0=$(cut -d" " -f1 /proc/loadavg)
-  R=$(timeout 900 /usr/bin/python3 $W/tt-cryo/perf/rlx/w33_projbench.py $K --reps 10 2> $W/err_$leg.log | tail -1)
-  log "leg $leg rc=$? load=$L0"
+  timeout 900 /usr/bin/python3 $W/tt-cryo/perf/rlx/w33_projbench.py $K --reps 10 > $W/out_$leg.log 2>&1
+  rc=$?; R=$(grep '^{"kdir"' $W/out_$leg.log | tail -1)
+  log "leg $leg rc=$rc load=$L0"
+  [ -z "$R" ] && { log "leg $leg gave no result, stop (see out_$leg.log)"; break; }
   echo "{\"leg\": \"$leg\", \"load0\": $L0, \"load1\": $(cut -d" " -f1 /proc/loadavg), \"r\": ${R:-null}}" >> $W/micro.jsonl
 done
 log "ALL DONE"
