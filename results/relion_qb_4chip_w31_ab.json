@@ -1,0 +1,277 @@
+{
+ "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D, one late iteration (it025 from the it024 checkpoint), 4-chip Blackhole QuietBox",
+ "date_utc": "2026-12-15/16",
+ "host": "Tenstorrent QuietBox, 4x Blackhole P150a, AMD EPYC 8124P 16c/32t",
+ "purpose": "wave31: can the host work around the projections move off the chip's critical path? Levers: the overlap hook (build the next request's operands while the chip runs) also with SYNC_SLEEP=0, and deferred readback for coarse candidate calls. Then: why do identical legs drift from ~180 s to ~280 s?",
+ "protocol": "5 MPI ranks, 1 chip per follower, --pool 100, --j 48, TT_RELION_SYNC_SLEEP=0, same STAR and params as results/relion_qb_4chip.json; legs listed in run order within each block (A/B 2026-12-15 22:55Z, reset block 03:49Z, host block 09:20Z); it025 E-step wall from refine.log; AICLK sampled at 1 Hz during each leg (samples under 1300 MHz are the 800 MHz boot window after a reset); every leg wrote a bitwise-identical data.star",
+ "legs": [
+  {
+   "name": "w0",
+   "arm": "hook: base plus 0a79485 (the overlap hook also runs when SYNC_SLEEP is 0)",
+   "it025_e_s": 182,
+   "aiclk_samples": 764,
+   "aiclk_under_1300": 24,
+   "aiclk_min_mhz": 800,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "h1",
+   "arm": "hook: base plus 0a79485 (the overlap hook also runs when SYNC_SLEEP is 0)",
+   "it025_e_s": 211,
+   "aiclk_samples": 880,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "c1",
+   "arm": "cand: hook plus ad647c9 (coarse candidate calls also defer their readback)",
+   "it025_e_s": 211,
+   "aiclk_samples": 960,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "b1",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 238,
+   "aiclk_samples": 1040,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "b2",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 238,
+   "aiclk_samples": 1060,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "c2",
+   "arm": "cand: hook plus ad647c9 (coarse candidate calls also defer their readback)",
+   "it025_e_s": 229,
+   "aiclk_samples": 1028,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "h2",
+   "arm": "hook: base plus 0a79485 (the overlap hook also runs when SYNC_SLEEP is 0)",
+   "it025_e_s": 247,
+   "aiclk_samples": 1032,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "c3",
+   "arm": "cand: hook plus ad647c9 (coarse candidate calls also defer their readback)",
+   "it025_e_s": 253,
+   "aiclk_samples": 1048,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "h3",
+   "arm": "hook: base plus 0a79485 (the overlap hook also runs when SYNC_SLEEP is 0)",
+   "it025_e_s": 253,
+   "aiclk_samples": 1044,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "b3",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 236,
+   "aiclk_samples": 1048,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "b4",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 258,
+   "aiclk_samples": 1060,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "h4",
+   "arm": "hook: base plus 0a79485 (the overlap hook also runs when SYNC_SLEEP is 0)",
+   "it025_e_s": 239,
+   "aiclk_samples": 1032,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "c4",
+   "arm": "cand: hook plus ad647c9 (coarse candidate calls also defer their readback)",
+   "it025_e_s": 249,
+   "aiclk_samples": 1032,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "r1",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 182,
+   "aiclk_samples": 760,
+   "aiclk_under_1300": 24,
+   "aiclk_min_mhz": 800,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "r2",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 204,
+   "aiclk_samples": 928,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "r3",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 239,
+   "aiclk_samples": 1060,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "r4",
+   "arm": "base, first leg after a 4-card reset",
+   "it025_e_s": 242,
+   "aiclk_samples": 1068,
+   "aiclk_under_1300": 28,
+   "aiclk_min_mhz": 800,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "r5",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 246,
+   "aiclk_samples": 1076,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "r6",
+   "arm": "base, first leg after a 4-card reset",
+   "it025_e_s": 239,
+   "aiclk_samples": 1060,
+   "aiclk_under_1300": 24,
+   "aiclk_min_mhz": 800,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "r7",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 246,
+   "aiclk_samples": 1076,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "a1",
+   "arm": "base, first leg after drop_caches + compact_memory on the host",
+   "it025_e_s": 197,
+   "aiclk_samples": 888,
+   "aiclk_under_1300": 23,
+   "aiclk_min_mhz": 800,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "a2",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 219,
+   "aiclk_samples": 1028,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "a3",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 243,
+   "aiclk_samples": 1104,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "a4",
+   "arm": "base, first leg after drop_caches + compact_memory on the host",
+   "it025_e_s": 248,
+   "aiclk_samples": 1104,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "a5",
+   "arm": "base: tree 26074bb, --j 48, TT_RELION_SYNC_SLEEP=0 (the published 3,783 s config)",
+   "it025_e_s": 265,
+   "aiclk_samples": 1164,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "d1",
+   "arm": "base with transparent hugepage defrag=defer instead of madvise",
+   "it025_e_s": 265,
+   "aiclk_samples": 1168,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "d2",
+   "arm": "base with transparent hugepage defrag=defer instead of madvise",
+   "it025_e_s": 262,
+   "aiclk_samples": 1164,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "d3",
+   "arm": "base with transparent hugepage defrag=defer instead of madvise",
+   "it025_e_s": 279,
+   "aiclk_samples": 1144,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  },
+  {
+   "name": "d4",
+   "arm": "base with transparent hugepage defrag=defer instead of madvise",
+   "it025_e_s": 283,
+   "aiclk_samples": 1172,
+   "aiclk_under_1300": 0,
+   "aiclk_min_mhz": 1343,
+   "data_star_md5_prefix": "ce513810"
+  }
+ ],
+ "summary": {
+  "base_mean_s": 242.5,
+  "hook_mean_s": 237.5,
+  "cand_mean_s": 235.5,
+  "verdict": "Neither lever is a measured win: hook and cand read 0.98x and 0.97x of base, inside a 211 to 258 s spread within each arm. All three arms write the same data.star. The hook commit is kept because it replaces three copies of the sleep logic with one helper and makes the overlap hook do what its name says; the candidate-deferral commit is reverted. Published 3,783 s unchanged.",
+  "leg_drift": "The first leg after hours of host idle runs 182 to 197 s and later legs settle at 240 to 280 s, in every block. Card resets do not restore it (r4 242 s, r6 239 s), neither does dropping caches and compacting host memory (a4 248 s), and THP defrag=defer is no better (262 to 283 s). compact_stall and compact_fail stayed at 0 in every host-block leg, so hugepage compaction is ruled out. Cause still open; qb1 is a shared 16-core host and its load average was 14 to 16 with this chain idle."
+ }
+}
