@@ -1,0 +1,17 @@
+{
+ "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D, it025 local search (HEALPix order 7, psi step 0.46875 deg, sigma 0.46875 deg, C1), 4-chip Blackhole QuietBox",
+ "date_utc": "2026-12-16",
+ "purpose": "wave32: if particles were ordered by their prior orientation, how many of the it025 projections could a multi-particle-per-orientation kernel compute once for several particles? The row's stop rule: conclude below ~25 % shared.",
+ "method": "perf/rlx/share_prior.py on the it024 checkpoint (run_it024_data.star priors, run_it024_sampling.star directions). Reproduces RELION's selectOrientationsWithNonZeroPriorProbability (direction within 3 sigma of the prior, |dpsi| within 3 sigma). A projection is keyed by (direction, psi, half-set): each half-set has its own map and the projection does not depend on translation or CTF. Shared = 1 - unique/total projections within a group. No device run.",
+ "coarse_orientations_per_particle": {"mean": 177.8, "min": 140, "max": 198},
+ "shared_fraction_pct": {
+  "random_batches_B12_today": 0.014,
+  "prior_sorted_batches_dir_then_psi": {"B12": 3.34, "B20": 3.91, "B48": 5.01, "B256": 7.77},
+  "prior_sorted_batches_psi_then_dir": {"B12": 7.98, "B20": 8.59, "B48": 9.15, "B256": 9.81},
+  "infinite_cache_one_chip": 11.84,
+  "infinite_cache_whole_half_set_one_device": 17.11
+ },
+ "ceiling": "Projection is 2.22 of 3.71 ms chip-busy per particle (wave30). Reaching 3,400 s from 3,783 s needs ~19 % less projection work. The best batch grouping shares 9.8 % (about 3,600 s at best, before any grouping overhead); even an infinite per-chip cache shares only 11.8 %.",
+ "fine_pass": "Not modelled separately. Fine-pass projections are the 8 children of each significant coarse orientation, which sit near each particle's best match (inside the 3-sigma window), so two particles share them less often than they share coarse windows.",
+ "verdict": "Below the 25 % stop rule. A prior-sorted multi-particle-per-orientation kernel cannot reach 3,400 s on this dataset; 3,783 s stands."
+}
