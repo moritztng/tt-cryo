@@ -382,32 +382,6 @@ def _ahead(res, ahead, segs, np, pix_cache, ires_cache=None, peek_fn=None):
                             has_prior=bool(r.get("prior"))))
 
 
-def _put_cand(cand, out, cap, N, np):
-    """A prior call's candidates (row, orientation, delta, best) into its segment, or past cap into a one-shot segment
-    of their own instead of a second run on the chip. Returns the reply line."""
-    rr, oo, dl, best = cand
-    ncand = len(rr)
-    if ncand <= cap:
-        out[:ncand].view(np.int32)[:] = rr
-        out[cap:cap + ncand].view(np.int32)[:] = oo
-        out[2 * cap:2 * cap + ncand] = dl
-        out[3 * cap:].view(np.float64)[:] = best
-        return "ok %d\n" % ncand
-    from multiprocessing import resource_tracker, shared_memory
-    best_off = (3 * ncand + 1) & ~1
-    ovf = shared_memory.SharedMemory(create=True, size=4 * (best_off + 2 * N))
-    resource_tracker.unregister(ovf._name, "shared_memory")
-    obuf = np.ndarray((best_off + 2 * N,), np.float32, ovf.buf)
-    obuf[:ncand].view(np.int32)[:] = rr
-    obuf[ncand:2 * ncand].view(np.int32)[:] = oo
-    obuf[2 * ncand:3 * ncand] = dl
-    obuf[best_off:].view(np.float64)[:] = best
-    del obuf
-    name = ovf.name
-    ovf.close()
-    return "ok %d %s\n" % (ncand, name)
-
-
 def _tune_glibc_malloc():
     """Keep large host staging / D2H / numpy buffers on the heap instead of mmap/munmap per call."""
     try:
@@ -550,7 +524,7 @@ def main():
         name = req["shm"].lstrip("/")
         if res is not None and getattr(res, "_pending_rpc", None) is not None:
             is_pipe_d2_own = (
-                req.get("op") == "d2" and bool(req.get("own"))
+                req.get("op") == "d2" and bool(req.get("own")) and not req.get("prior")
                 and not req.get("model_sent") and not guest and bool(req.get("staged"))
                 and req["model"][0] == res.model_key and not req.get("drop")
             )
@@ -728,45 +702,41 @@ def main():
             res.set_radius(maxR2)       # the pass's, not the model's: coarse and fine cut one model at two radii
             res.set_pixels(_pix_key(P, x, y, pix_cache, np), x, y)
             t1 = time.time()
-            reply = "ok\n"
+            ncand, ovf_name = None, None
             pre = ahead[1] if ahead[0] == line else None
             ahead[:] = None, None, None
-            from tt_cryo.refine.resident import DEFERRED_RPC
-            # PIPE_RPC: a d2_own pass whose next request is already waiting leaves its readback pending, so the chip
-            # starts that request first; the reply goes out when the readback is done (_deferred)
-            can_pipe = (not guest_mode and not guest and req.get("staged") and not batchlog and res.multi_cq)
-
-            def _can_defer(_peek=listen_peek):
-                if _peek is not None:
-                    return _peek()[0] is not None
-                return STDIN.peek() is not None
-
-            def _deferred(line_of=lambda: "ok\n", _say=say, _t0=t0, _t1=t1, _rc=req.get("client", client), _kv=(buf, out)):
-                def done(*got):
-                    nonlocal up, mm, calls, client
-                    up += _t1 - _t0
-                    mm += time.time() - _t1
-                    client = _rc
-                    calls += 1
-                    _say(line_of(*got))
-                return done
             if pr:
                 cap = int(pr[1])
-                prior = (pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0]))
                 if own:
-                    defer_rpc = ((_can_defer, _deferred(lambda cand, _o=out, _c=cap, _n=N: _put_cand(cand, _o, _c, _n, np)))
-                                 if can_pipe else None)
-                    cand = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P),
-                                      tx, ty, pn.astype(np.int64), x, y, pre=pre, prior=prior, defer_rpc=defer_rpc)
-                    if cand is DEFERRED_RPC:
-                        del mdl, eul, x, y, xr, xi, w, tx, ty, pn, pri, out, buf
-                        continue
+                    rr, oo, dl, best = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P),
+                                                  tx, ty, pn.astype(np.int64), x, y, pre=pre,
+                                                  prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])))
                 else:
-                    cand = res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
-                                  pn.astype(np.int64), x, y, req.get("ref_key"), prior=prior, pre=pre)
-                reply = _put_cand(cand, out, cap, N, np)
-                del cand
+                    rr, oo, dl, best = res.d2(eul.reshape(O, 9), xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
+                                              pn.astype(np.int64), x, y, req.get("ref_key"),
+                                              prior=(pri[0].astype(np.float64), pri[1].astype(np.float64), float(pr[0])), pre=pre)
+                ncand = len(rr)
+                if ncand <= cap:
+                    out[:ncand].view(np.int32)[:] = rr
+                    out[cap:cap + ncand].view(np.int32)[:] = oo
+                    out[2 * cap:2 * cap + ncand] = dl
+                    out[3 * cap:].view(np.float64)[:] = best
+                else:
+                    # Overflow: return candidates in a one-shot shared segment instead of re-running d2 on chip.
+                    from multiprocessing import resource_tracker
+                    best_off = (3 * ncand + 1) & ~1
+                    ovf = shared_memory.SharedMemory(create=True, size=4 * (best_off + 2 * N))
+                    resource_tracker.unregister(ovf._name, "shared_memory")
+                    obuf = np.ndarray((best_off + 2 * N,), np.float32, ovf.buf)
+                    obuf[:ncand].view(np.int32)[:] = rr
+                    obuf[ncand:2 * ncand].view(np.int32)[:] = oo
+                    obuf[2 * ncand:3 * ncand] = dl
+                    obuf[best_off:].view(np.float64)[:] = best
+                    del obuf
+                    ovf_name = ovf.name
+                    ovf.close()
             elif own:
+                from tt_cryo.refine.resident import DEFERRED_RPC
                 own_out = int(req["own_out"])
                 rows_f32 = bool(req.get("rows_f32"))
                 if nsh:
@@ -779,7 +749,23 @@ def main():
                 else:
                     out_rows = None
                 out_d2 = out[:own_out]
-                defer_rpc = (_can_defer, _deferred()) if can_pipe and not (nsh and rows_f32 and out_rows is None) else None
+                defer_rpc = None
+                if (not guest_mode and not guest and req.get("staged") and not batchlog
+                        and res.multi_cq and not (nsh and rows_f32 and out_rows is None)):
+                    def _can_defer(_peek=listen_peek):
+                        if _peek is not None:
+                            return _peek()[0] is not None
+                        return STDIN.peek() is not None
+                    _req_client = req.get("client", client)
+                    _keep_views = (buf, out_d2, out_rows)
+                    def _on_done(_say=say, _t0=t0, _t1=t1, _rc=_req_client, _kv=_keep_views):
+                        nonlocal up, mm, calls, client
+                        up += _t1 - _t0
+                        mm += time.time() - _t1
+                        client = _rc
+                        calls += 1
+                        _say("ok\n")
+                    defer_rpc = (_can_defer, _on_done)
                 got = res.d2_own(eul.reshape(O, 9), own, xr.reshape(N, P), xi.reshape(N, P), w.reshape(N, P), tx, ty,
                                  pn.astype(np.int64), x, y,
                                  **(dict(ires=_ires_i64(P, pri[0], ires_cache, np), shells=nsh, pre=pre, out_rows=out_rows, out_d2=out_d2, defer_rpc=defer_rpc)
@@ -817,7 +803,12 @@ def main():
             if not guest:
                 client = req.get("client", client)
             calls += 1
-            say(reply)
+            if ncand is None:
+                say("ok\n")
+            elif ovf_name is not None:
+                say("ok %d %s\n" % (ncand, ovf_name))
+            else:
+                say("ok %d\n" % ncand)
             continue
         nc, m, kc, n = req["shape"]
         buf = np.ndarray((nc * m * kc + nc * kc * n + nc * m * n,), np.float32, shm.buf)
