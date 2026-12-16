@@ -21,6 +21,8 @@ void kernel_main() {
     constexpr uint32_t DIRECT = get_compile_time_arg_val(base);
     constexpr uint32_t OB = get_compile_time_arg_val(base + 1);
     constexpr uint32_t CA_PRE = get_compile_time_arg_val(base + 2);
+    constexpr uint32_t P8 = get_compile_time_arg_val(base + 3);  // int8 x-pair table
+    constexpr uint32_t NV = P8 ? 4 : 8;  // corner tiles per pixel tile
     constexpr uint32_t cb_v = 0, cb_sc = 2, cb_stage = 3, cb_c = 6, cb_xy = 7, cb_i = 8, cb_rot = 9, cb_a = 13;
     constexpr uint32_t PAGE = 4096, BLK_BYTES = 512;
 
@@ -143,7 +145,7 @@ void kernel_main() {
 
                 for (uint32_t b = 0; b < nb; ++b) {
                     cb_wait_front(cb_i, 1);
-                    cb_reserve_back(cb_v, 8);
+                    cb_reserve_back(cb_v, NV);
                     cb_reserve_back(cb_sc, 1);
                     const uint32_t rd_i = get_read_ptr(cb_i);
                     const uint32_t wr_v = get_write_ptr(cb_v);
@@ -186,13 +188,20 @@ void kernel_main() {
                                 prev_sc = stg_p[bo + 125u];
                             }
                             const uint32_t* c = stg_p + loc;
-                            const uint32_t c0 = c[0], c1 = c[1], c2 = c[5], c3 = c[6];
-                            const uint32_t c4 = c[25], c5 = c[26], c6 = c[30], c7 = c[31];
                             uint32_t* p = v0 + i;
-                            *p = c0; p += 1024; *p = c1; p += 1024;
-                            *p = c2; p += 1024; *p = c3; p += 1024;
-                            *p = c4; p += 1024; *p = c5; p += 1024;
-                            *p = c6; p += 1024; *p = c7;
+                            if constexpr (P8) {
+                                // x-pair words (4x5x5 block): 4 corner words carry all 8 voxels
+                                const uint32_t c0 = c[0], c1 = c[4], c2 = c[20], c3 = c[24];
+                                *p = c0; p += 1024; *p = c1; p += 1024;
+                                *p = c2; p += 1024; *p = c3;
+                            } else {
+                                const uint32_t c0 = c[0], c1 = c[1], c2 = c[5], c3 = c[6];
+                                const uint32_t c4 = c[25], c5 = c[26], c6 = c[30], c7 = c[31];
+                                *p = c0; p += 1024; *p = c1; p += 1024;
+                                *p = c2; p += 1024; *p = c3; p += 1024;
+                                *p = c4; p += 1024; *p = c5; p += 1024;
+                                *p = c6; p += 1024; *p = c7;
+                            }
                             sc0[i] = prev_sc | ((e & 0x8000u) << 16);
                         }
                         k_start = k_end;
@@ -268,7 +277,7 @@ void kernel_main() {
                     while (*sem_done != seq) {}
                     asm volatile("" ::: "memory");
                     cb_pop_front(cb_i, 1);
-                    cb_push_back(cb_v, 8);
+                    cb_push_back(cb_v, NV);
                     cb_push_back(cb_sc, 1);
 
                     if (OB == 1 && DIRECT) {
