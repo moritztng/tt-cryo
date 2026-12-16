@@ -1,0 +1,23 @@
+{
+ "n_orient": 48,
+ "pixels": 25845,
+ "box": 360,
+ "i16": {
+  "rel_err_mean": 2.4521278321990774e-05,
+  "rel_err_median": 1.5965778843882698e-05,
+  "rel_err_p99": 0.00015192306317138912,
+  "rel_err_max": 0.026894566471292,
+  "err_power_over_signal_max_shell": 6.941689697547208e-10,
+  "err_power_over_noise_max_shell": 6.934748007849662e-07,
+  "err_power_over_noise_shell_argmax": 3
+ },
+ "i8": {
+  "rel_err_mean": 0.006265099374607039,
+  "rel_err_median": 0.00409097148811941,
+  "rel_err_p99": 0.03900108355159458,
+  "rel_err_max": 4.466802016207418,
+  "err_power_over_signal_max_shell": 4.137026622707138e-05,
+  "err_power_over_noise_max_shell": 0.041328895960844304,
+  "err_power_over_noise_shell_argmax": 3
+ }
+}
