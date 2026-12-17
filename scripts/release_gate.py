@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Release gate: the device test suite on one Blackhole chip.
+
+    python scripts/release_gate.py --chip N
+
+Runs every test in tests/ with the device opt-ins switched on, pinned to /dev/tenstorrent/N.
+A release ships only if this exits 0. It fails on any failed test, and also when a device
+test is skipped, since a skipped parity test proves nothing about the chip.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LEG = "device-suite"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--chip", type=int, required=True, help="/dev/tenstorrent index to run on")
+    ap.add_argument("pytest_args", nargs="*", help="extra pytest arguments, e.g. -k fft")
+    a = ap.parse_args()
+    env = dict(os.environ, TT_VISIBLE_DEVICES=str(a.chip), TT_CRYO_DEVICE_TESTS="1", TT_RUN_DEVICE_TESTS="1")
+    cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "tests/", "--chip", str(a.chip), *a.pytest_args]
+    p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    out = p.stdout + p.stderr
+    sys.stdout.write(out)
+    # a device test that skips with the opt-ins set means the chip never ran it
+    skipped = [l for l in out.splitlines() if l.startswith("SKIPPED") and re.search(r"device|chip|Blackhole|TT_", l)]
+    ok = p.returncode == 0 and not skipped
+    print(f"{LEG}: {'PASS' if ok else 'FAIL'} chip={a.chip} pytest_rc={p.returncode} device_skips={len(skipped)}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
