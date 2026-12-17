@@ -15,6 +15,7 @@ import torch.nn.functional as F
 
 from tt_cryo import cli
 from tt_cryo.io.mrc import read_mrc, write_mrc
+from tt_cryo.refine.blush_kernels import ensure_stage23_kernels
 from tt_cryo.refine.blush import (
     BLUSH_BLOCK_SIZE,
     BlushDenoiser,
@@ -219,3 +220,80 @@ def test_blush_ttnn_device_2cq_default_and_1cq_fallback():
     assert np.isfinite(out_1cq).all()
     pcc_1cq = float(np.corrcoef(ref.ravel(), out_1cq.ravel())[0, 1])
     assert pcc_1cq >= 0.999, f"Blush 1-CQ fallback volume PCC {pcc_1cq:.6f} < 0.999"
+
+
+_STAGE234_KERNEL_KEYS = {
+    "im2col",
+    "inorm_small_rm",
+    "inorm_small_tile",
+    "dsa_stats_bat",
+    "dsa_stats_p16_bat",
+    "stats_fin_bat",
+    "aff_silu_bat",
+    "dsa_s64_p16",
+    "sfin_s64_p16",
+    "aff_s64_p16_sh",
+    "inc1_aff_skip_p16",
+    "mp3d_s64_p16",
+    "up_add_s64_p16",
+    "up4_epilogue_outc",
+}
+
+
+def test_blush_kernels_materialize():
+    """Verify ensure_stage23_kernels() writes all 14 content-addressed TT-Metal kernel triplets."""
+    import hashlib
+
+    paths = ensure_stage23_kernels()
+    assert set(paths.keys()) == _STAGE234_KERNEL_KEYS
+    for key, triplet in paths.items():
+        assert len(triplet) == 3, f"{key}: expected (reader, compute, writer) paths"
+        for p_str in triplet:
+            p = Path(p_str)
+            assert p.is_file(), f"{key}: missing kernel file {p}"
+            src = p.read_text()
+            assert "kernel_main" in src, f"{key}: {p.name} missing kernel_main"
+            digest = hashlib.sha256(src.encode()).hexdigest()[:16]
+            assert p.stem.endswith(f"_{digest}"), f"{key}: filename {p.name} hash mismatch ({digest})"
+
+
+@pytest.mark.skipif(
+    os.environ.get("TT_RUN_DEVICE_TESTS") != "1",
+    reason="Set TT_RUN_DEVICE_TESTS=1 with --chip N or TT_VISIBLE_DEVICES=N to run Blackhole Blush kernels parity test.",
+)
+def test_blush_kernels_stage234_device_parity(request: pytest.FixtureRequest):
+    """Exercise all Stage 2/3/4 blush_kernels.py custom TT-Metal kernels on Blackhole (b=2, s=64) vs fp32."""
+    from tt_cryo.refine.blush import BlushUNetTTNN
+    from tt_cryo.primitives.device import aiclk, open_device
+
+    opt_chip = request.config.getoption("--chip", default=None)
+    chip = int(opt_chip) if opt_chip is not None else int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
+    expected_paths = ensure_stage23_kernels()
+    assert set(expected_paths.keys()) == _STAGE234_KERNEL_KEYS
+
+    torch.manual_seed(2)
+    pt_model = BlushUNetTorch().eval()
+    grid = torch.randn(2, 64, 64, 64, dtype=torch.float32)
+    local_std = torch.rand(2, 64, 64, 64, dtype=torch.float32) + 0.5
+
+    with torch.no_grad():
+        pt_out, pt_mask = pt_model(grid, local_std)
+
+    dev = open_device(chip, l1_small_size=65536)
+    import ttnn
+    try:
+        tt_model = BlushUNetTTNN(pt_model.state_dict(), device=dev)
+        assert tt_model._s23_paths == expected_paths, "BlushUNetTTNN did not load ensure_stage23_kernels() paths"
+        assert tt_model._s64_sh_info is not None, "Stage 4 s=64 sharded packed-16 kernels not active on device"
+        tt_out, tt_mask = tt_model.forward_block(grid, local_std)
+        clk = aiclk(chip)
+        tt_model.close()
+    finally:
+        ttnn.close_device(dev)
+
+    assert torch.isfinite(tt_out).all() and torch.isfinite(tt_mask).all()
+    for bi in range(2):
+        pcc_out = torch.corrcoef(torch.stack([pt_out[bi].flatten(), tt_out[bi].flatten()]))[0, 1].item()
+        pcc_mask = torch.corrcoef(torch.stack([pt_mask[bi].flatten(), tt_mask[bi].flatten()]))[0, 1].item()
+        assert pcc_out >= 0.9995, f"Blush kernels block {bi} output PCC {pcc_out:.6f} < 0.9995 (aiclk={clk} MHz)"
+        assert pcc_mask >= 0.995, f"Blush kernels block {bi} mask PCC {pcc_mask:.6f} < 0.995 (aiclk={clk} MHz)"
