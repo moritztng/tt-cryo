@@ -13,6 +13,9 @@
 #include "api/compute/eltwise_unary/rounding.h"
 #include "api/compute/tile_move_copy.h"
 
+// 1: int8 x-pair corner table (4 corner tiles per pixel tile, bias 128); 0: int16 table (8 tiles, bias 32768).
+constexpr uint32_t P8 = get_compile_time_arg_val(4);
+
 #ifdef TRISC_MATH
 #include "sfpi.h"
 #include "llk_math_eltwise_unary_sfpu_params.h"
@@ -117,7 +120,7 @@ __attribute__((noinline)) void sfpu_coords_fused_face() {
             sfpi::dst_reg[1 * S] = v - fy_i;
             sfpi::vUInt uy = sfpi::vUInt(iy);
             sfpi::vUInt dy = uy & 3u;
-            of += (dy << 2) + dy;
+            if constexpr (P8) { of += dy << 2; } else { of += (dy << 2) + dy; }
             pk |= (uy >> 2) << 14;
         }
         {
@@ -133,7 +136,7 @@ __attribute__((noinline)) void sfpu_coords_fused_face() {
             sfpi::dst_reg[2 * S] = v - fz_i;
             sfpi::vUInt uz = sfpi::vUInt(iz);
             sfpi::vUInt dz = uz & 3u;
-            of += (dz << 4) + (dz << 3) + dz;
+            if constexpr (P8) { of += (dz << 4) + (dz << 2); } else { of += (dz << 4) + (dz << 3) + dz; }
             pk |= (uz >> 2) << 21;
         }
         sfpi::dst_reg[3 * S] = pk | of;
@@ -190,10 +193,37 @@ __attribute__((noinline)) void sfpu_unpack_lerp_y_both_face() {
     }
 }
 
+template <uint32_t OR, uint32_t OI, bool Y>
+__attribute__((noinline)) void sfpu_unpack_lerp_pair_face() {
+    // P8: dst[0] = x-pair word (re_x0 | im_x0 << 8 | re_x1 << 16 | im_x1 << 24), dst[2]=fx, dst[3]=fy.
+    // !Y: dst[OR], dst[OI] = x-lerp. Y: dst[OR], dst[OI] = y-lerp of the stored x-lerp and this one.
+    constexpr uint32_t S = 32;
+    for (int d = 0; d < 8; ++d) {
+        sfpi::vUInt u = sfpi::dst_reg[0];
+        sfpi::vFloat fx = sfpi::dst_reg[2 * S];
+        sfpi::vFloat re0 = sfpi::int32_to_float(sfpi::vInt(u & 0xffu), 0);
+        sfpi::vFloat re1 = sfpi::int32_to_float(sfpi::vInt((u >> 16) & 0xffu), 0);
+        sfpi::vFloat im0 = sfpi::int32_to_float(sfpi::vInt((u >> 8) & 0xffu), 0);
+        sfpi::vFloat im1 = sfpi::int32_to_float(sfpi::vInt(u >> 24), 0);
+        sfpi::vFloat re = (re1 - re0) * fx + re0;
+        sfpi::vFloat im = (im1 - im0) * fx + im0;
+        if constexpr (Y) {
+            sfpi::vFloat fy = sfpi::dst_reg[3 * S];
+            sfpi::vFloat r0 = sfpi::dst_reg[OR * S];
+            sfpi::vFloat i0 = sfpi::dst_reg[OI * S];
+            re = (re - r0) * fy + r0;
+            im = (im - i0) * fy + i0;
+        }
+        sfpi::dst_reg[OR * S] = re;
+        sfpi::dst_reg[OI * S] = im;
+        sfpi::dst_reg++;
+    }
+}
+
 __attribute__((noinline)) void sfpu_lerp_z_scale_both_face() {
     // dst[4]=re_y0, dst[5]=im_y0, dst[6]=re_y1, dst[7]=im_y1, dst[2]=fz, dst[3]=sc -> dst[0]=re_out, dst[1]=im_out
     constexpr uint32_t S = 32;
-    const sfpi::vFloat bias = 32768.0f;
+    const sfpi::vFloat bias = P8 ? 128.0f : 32768.0f;
     for (int d = 0; d < 8; ++d) {
         sfpi::vFloat fz = sfpi::dst_reg[2 * S];
         sfpi::vFloat sc = sfpi::dst_reg[3 * S];
@@ -257,6 +287,10 @@ template <uint32_t OR, uint32_t OI>
 ALWI void unpack_lerp_y_both_tile() {
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_unpack_lerp_y_both_face<OR, OI>, 0, VectorMode::RC)));
 }
+template <uint32_t OR, uint32_t OI, bool Y>
+ALWI void unpack_lerp_pair_tile() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_unpack_lerp_pair_face<OR, OI, Y>, 0, VectorMode::RC)));
+}
 ALWI void lerp_z_scale_both_tile() {
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(sfpu_lerp_z_scale_both_face, 0, VectorMode::RC)));
 }
@@ -303,7 +337,7 @@ inline void coords(uint32_t b, bool own_xy, bool sync_rot = false) {
 }
 
 inline void lerps(uint32_t cb_o) {
-    cb_wait_front(cb_v, 8);
+    cb_wait_front(cb_v, P8 ? 4 : 8);
     cb_wait_front(cb_sc, 1);
     cb_wait_front(cb_f, 3);
     cb_reserve_back(cb_o, 2);
@@ -311,18 +345,29 @@ inline void lerps(uint32_t cb_o) {
     copy_tile_to_dst_init_short(cb_v);
     copy_tile(cb_f, 0, 2);
     copy_tile(cb_f, 1, 3);
-    copy_tile(cb_v, 0, 0);
-    copy_tile(cb_v, 1, 1);
-    unpack_lerp_both_tile<4, 5>();
-    copy_tile(cb_v, 2, 0);
-    copy_tile(cb_v, 3, 1);
-    unpack_lerp_y_both_tile<4, 5>();
-    copy_tile(cb_v, 4, 0);
-    copy_tile(cb_v, 5, 1);
-    unpack_lerp_both_tile<6, 7>();
-    copy_tile(cb_v, 6, 0);
-    copy_tile(cb_v, 7, 1);
-    unpack_lerp_y_both_tile<6, 7>();
+    if constexpr (P8) {
+        copy_tile(cb_v, 0, 0);
+        unpack_lerp_pair_tile<4, 5, false>();
+        copy_tile(cb_v, 1, 0);
+        unpack_lerp_pair_tile<4, 5, true>();
+        copy_tile(cb_v, 2, 0);
+        unpack_lerp_pair_tile<6, 7, false>();
+        copy_tile(cb_v, 3, 0);
+        unpack_lerp_pair_tile<6, 7, true>();
+    } else {
+        copy_tile(cb_v, 0, 0);
+        copy_tile(cb_v, 1, 1);
+        unpack_lerp_both_tile<4, 5>();
+        copy_tile(cb_v, 2, 0);
+        copy_tile(cb_v, 3, 1);
+        unpack_lerp_y_both_tile<4, 5>();
+        copy_tile(cb_v, 4, 0);
+        copy_tile(cb_v, 5, 1);
+        unpack_lerp_both_tile<6, 7>();
+        copy_tile(cb_v, 6, 0);
+        copy_tile(cb_v, 7, 1);
+        unpack_lerp_y_both_tile<6, 7>();
+    }
     copy_tile(cb_f, 2, 2);
     copy_tile(cb_sc, 0, 3);
     lerp_z_scale_both_tile();
@@ -332,7 +377,7 @@ inline void lerps(uint32_t cb_o) {
     pack_tile(1, cb_o);
     tile_regs_release();
     cb_push_back(cb_o, 2);
-    cb_pop_front(cb_v, 8);
+    cb_pop_front(cb_v, P8 ? 4 : 8);
     cb_pop_front(cb_sc, 1);
     cb_pop_front(cb_f, 3);
 }
