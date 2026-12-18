@@ -1001,7 +1001,7 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
     grid_sig = 0 if full_grid else O
     tsig = lambda t: (t.layout, int(t.shape[-1]), t.dtype) if hasattr(t, "layout") else (None, 0, None)  # noqa: E731
     plan_key = (
-        int(g.x), int(g.y), grid_sig, T, NG, fold, OB, ca_pre, NA, SP, id(dev), PROJ_OB_PIPE, AHEAD,
+        int(g.x), int(g.y), grid_sig, T, NG, fold, OB, ca_pre, NA, SP, id(dev), PROJ_OB_PIPE, AHEAD, PROJ_PAIR8,
         tsig(table_blk16), tsig(pix), tsig(rot), tsig(img), tsig(out), tsig(lane_map),
     )
     plan = _PROJ_ROT_BLK16_PLAN_CACHE.get(plan_key)
