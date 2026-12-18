@@ -18,6 +18,18 @@ static inline uint32_t quant_u16(uint32_t bits, uint32_t exp_max, uint32_t scale
     return (bits >> 31) ? (32768u - mag) : (32768u + mag);
 }
 
+// int8 with offset 128, step 2^(exp_max - 6): magnitude = mant >> (exp_max + 17 - exp), at most 127.
+static inline uint32_t quant_u8(uint32_t bits, uint32_t exp_max) {
+    const uint32_t abs_b = bits & 0x7fffffffu;
+    const uint32_t exp = abs_b >> 23;
+    if (abs_b == 0u || exp + 8u < exp_max) return 128u;
+    const uint32_t shift = (exp_max + 17u) - exp;
+    const uint32_t mant = 0x00800000u | (abs_b & 0x007fffffu);
+    uint32_t mag = (mant + (1u << (shift - 1u))) >> shift;
+    if (mag > 127u) mag = 127u;
+    return (bits >> 31) ? (128u - mag) : (128u + mag);
+}
+
 void kernel_main() {
     const uint32_t mdl_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
@@ -26,6 +38,7 @@ void kernel_main() {
     const uint32_t Z        = get_common_arg_val<uint32_t>(4);
     const uint32_t BX       = get_common_arg_val<uint32_t>(5);
     const uint32_t BY       = get_common_arg_val<uint32_t>(6);
+    const uint32_t P8       = get_common_arg_val<uint32_t>(8);  // 1: int8 x-pair words, 4x5x5 per block
     const uint32_t b0       = get_arg_val<uint32_t>(0);
     const uint32_t nb       = get_arg_val<uint32_t>(1);
 
@@ -118,8 +131,20 @@ void kernel_main() {
         const uint32_t slot = bi & 3u;
         uint32_t* ob = out + slot * 128;
         if (max_bits < 0x08000000u) {
-            for (uint32_t i = 0; i < 125; ++i) ob[i] = 0x80008000u;
+            for (uint32_t i = 0; i < 125; ++i) ob[i] = P8 ? 0x80808080u : 0x80008000u;
             ob[125] = 0u;
+        } else if (P8) {
+            // word dz*20 + dy*4 + dx = re(dx) | im(dx) << 8 | re(dx+1) << 16 | im(dx+1) << 24
+            const uint32_t exp_max = max_bits >> 23;
+            for (uint32_t r = 0; r < 25; ++r) {
+                const uint32_t* v = raw + r * 10;
+                uint32_t q[10];
+                for (uint32_t j = 0; j < 10; ++j) q[j] = quant_u8(v[j], exp_max);
+                for (uint32_t dx = 0; dx < 4; ++dx)
+                    ob[r * 4 + dx] = q[2 * dx] | (q[2 * dx + 1] << 8) | (q[2 * dx + 2] << 16) | (q[2 * dx + 3] << 24);
+            }
+            for (uint32_t i = 100; i < 125; ++i) ob[i] = 0x80808080u;
+            ob[125] = (exp_max - 6u) << 23;
         } else {
             const uint32_t exp_max = max_bits >> 23;
             const uint32_t scale_exp = exp_max - 14u;

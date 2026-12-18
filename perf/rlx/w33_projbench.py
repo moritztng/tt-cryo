@@ -38,6 +38,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--kdir", default="")
     ap.add_argument("--reps", type=int, default=10)
+    ap.add_argument("--save", default="", help="np.save the last call's d2 output here (compare arms)")
     a = ap.parse_args()
 
     from tt_cryo.primitives.device import pin
@@ -107,7 +108,9 @@ def main():
         ts.append((time.perf_counter() - t0) * 1e3)
     stop.set()
     th.join()
-    print(json.dumps({"kdir": a.kdir or "stock", "P": P, "O": O, "T": T, "ms": [round(t, 2) for t in ts],
+    if a.save:
+        np.save(a.save, out_d2)
+    print(json.dumps({"kdir": a.kdir or "stock", "pair8": int(os.environ.get("TT_RELION_PROJ_PAIR8", "0")), "P": P, "O": O, "T": T, "ms": [round(t, 2) for t in ts],
                       "ms_min": round(min(ts), 2), "ms_med": round(float(np.median(ts)), 2),
                       "nan": int(np.isnan(out_d2).sum()),
                       "aiclk_min": {k: min(v) for k, v in clk.items() if v},

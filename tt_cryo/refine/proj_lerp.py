@@ -109,6 +109,9 @@ PROJ_OB_SHELLS = int(os.environ.get("TT_RELION_PROJ_OB_SHELLS", "1"))
 PROJ_OB_G2 = int(os.environ.get("TT_RELION_PROJ_OB_G2", "4"))
 PROJ_OB_G3 = int(os.environ.get("TT_RELION_PROJ_OB_G3", "2"))
 PROJ_OB_G3_BLK16 = int(os.environ.get("TT_RELION_PROJ_OB_G3_BLK16", os.environ.get("TT_RELION_PROJ_OB_G3", "6")))
+# 1: the block table holds int8 x-pair words (two voxels per 32-bit word), so the projection scatter moves 4 corner
+# words per pixel instead of 8. Read at table build and at projection; both must see the same value.
+PROJ_PAIR8 = int(os.environ.get("TT_RELION_PROJ_PAIR8", "0"))
 PROJ_OB_T11 = int(os.environ.get("TT_RELION_PROJ_OB_T11", "4"))
 PROJ_OB_MIN_W1 = int(os.environ.get("TT_RELION_PROJ_OB_MIN_W1", "2"))
 T_MAX = 16      # translations per particle in one group of image pages
@@ -912,7 +915,8 @@ def corner_table_blk16(pages, X, Y, Z):
         core_ranges=grid,
         compile_time_args=acc(pages) + acc(out),
         runtime_args=rt,
-        common_runtime_args=[pages.buffer_address(), out.buffer_address(), int(X), int(Y), Z_eff, BX, BY, nvox],
+        common_runtime_args=[pages.buffer_address(), out.buffer_address(), int(X), int(Y), Z_eff, BX, BY, nvox,
+                             PROJ_PAIR8],
         config=(ttnn.ReaderConfigDescriptor() if hasattr(ttnn, "ReaderConfigDescriptor") else None),
     )
     ttnn.generic_op([pages, out], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
@@ -1034,9 +1038,9 @@ def proj_rot_blk16(table_blk16, BX, BY, pix, rot, geom, img=None, T=0, fold=Fals
                 cbs += [cb(CB_FOLD, f32, 64 * NG, 1), cb(20, f32, _PAGE, 8), cb(21, f32, _PAGE, 1)] if fold == 4 else []
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
         src = lambda n: str(ROT_BLK16_DIR / n)  # noqa: E731
-        rct = acc(table_blk16) + acc(pix) + acc(rot) + acc(img) + [int(T > 0), OB, ca_pre]
-        wct = acc(out) + acc(lane_map) + acc(table_blk16) + acc(img) + [int(T > 0), fold, OB, ca_pre]
-        cct = [(1 if PROJ_OB_PIPE else 0) if OB > 1 else AHEAD, int(T > 0), OB, int(fold == 4)]
+        rct = acc(table_blk16) + acc(pix) + acc(rot) + acc(img) + [int(T > 0), OB, ca_pre, PROJ_PAIR8]
+        wct = acc(out) + acc(lane_map) + acc(table_blk16) + acc(img) + [int(T > 0), fold, OB, ca_pre, PROJ_PAIR8]
+        cct = [(1 if PROJ_OB_PIPE else 0) if OB > 1 else AHEAD, int(T > 0), OB, int(fold == 4), PROJ_PAIR8]
         r_src, w_src, c_src = src("reader.cpp"), src("writer.cpp"), src("compute.cpp")
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64

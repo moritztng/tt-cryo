@@ -24,13 +24,14 @@ log "card $C held"
 export PATH="$HOME/.local/bin:/usr/bin:$PATH:$HOME/.tenstorrent-venv/bin" PYTHONPATH=$W/tt-cryo
 export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$OWN
 mkdir -p /tmp/tt-bio-device-leases
-for leg in s1 h1 s2 h2 s3 h3 s4 h4; do
-  case $leg in s*) K="";; h*) K="--kdir $W/hack4";; esac
+# s = stock, h = 4-corner scatter probe (timing only), p = the real int8 x-pair path (TT_RELION_PROJ_PAIR8=1).
+for leg in s1 p1 h1 s2 h2 p2 s3 p3 h3 s4 h4 p4; do
+  P8=0; case $leg in s*) K="";; h*) K="--kdir $W/hack4";; p*) K=""; P8=1;; esac
   L0=$(cut -d" " -f1 /proc/loadavg)
-  timeout 900 /usr/bin/python3 $W/tt-cryo/perf/rlx/w33_projbench.py $K --reps 10 > $W/out_$leg.log 2>&1
+  TT_RELION_PROJ_PAIR8=$P8 timeout 900 /usr/bin/python3 $W/tt-cryo/perf/rlx/w33_projbench.py $K --reps 10 --save $W/d2_$leg.npy > $W/out_$leg.log 2>&1
   rc=$?; R=$(grep '^{"kdir"' $W/out_$leg.log | tail -1)
   log "leg $leg rc=$rc load=$L0"
-  [ -z "$R" ] && { log "leg $leg gave no result, stop (see out_$leg.log)"; break; }
+  [ -z "$R" ] && case $leg in s1) log "leg $leg gave no result, stop (see out_$leg.log)"; break;; *) log "leg $leg gave no result (see out_$leg.log)"; continue;; esac
   echo "{\"leg\": \"$leg\", \"load0\": $L0, \"load1\": $(cut -d" " -f1 /proc/loadavg), \"r\": ${R:-null}}" >> $W/micro.jsonl
 done
 log "ALL DONE"
