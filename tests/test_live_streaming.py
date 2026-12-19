@@ -467,3 +467,30 @@ def test_live_qc_rejection_sse_and_live_cli_controls(
         server.stop()
         session.stop()
 
+
+
+def test_dashboard_script_parses_and_calls_only_served_routes(tmp_path: Path) -> None:
+    """The dashboard is one embedded page; a JS syntax error or a call to a route the server dropped blanks it."""
+    import inspect
+    import re
+    import shutil
+    import subprocess
+
+    from tt_cryo.live import server as live_server
+    from tt_cryo.live.dashboard import DASHBOARD_HTML
+
+    scripts = re.findall(r"<script>(.*?)</script>", DASHBOARD_HTML, re.S)
+    assert scripts, "dashboard has no inline script"
+    node = shutil.which("node")
+    if node:
+        js = tmp_path / "dashboard.js"
+        js.write_text("\n".join(scripts))
+        r = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+
+    src = inspect.getsource(live_server)
+    served = set(re.findall(r'path == "(/api/[^"]+)"', src))
+    prefixes = set(re.findall(r'path\.startswith\("(/api/[^"]+)"\)', src))
+    called = set(re.findall(r'["`](/api/[A-Za-z0-9_/-]+)', DASHBOARD_HTML))
+    unserved = {p for p in called if p not in served and not any(p.startswith(x) for x in prefixes)}
+    assert not unserved, f"dashboard calls routes the server does not serve: {sorted(unserved)}"
