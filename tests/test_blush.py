@@ -380,3 +380,111 @@ def test_blush_host_chain_matches_float64_reference():
     ref_mg = np.where(sphere > 0, r_mg * inv_c, 0.0)
     np.testing.assert_allclose(ig, ref_ig, atol=1e-3 * std)
     np.testing.assert_allclose(mg, ref_mg, atol=1e-4)
+
+
+def test_blush_fast_helpers_match_float64_reference():
+    """The OpenMP C helpers in tt_cryo/refine/_blush_fast.py against float64 numpy.
+
+    Covers local_std_3d_fast (with deferred scale and volume stats), prep_volume_fast,
+    filter_active_coords_fast (sphere fast path and general mask), prepare_batch_bf16_fast,
+    overlap_add_bf16_fast (grouped 64^3 layout), finalize_volume_fast, and zero helpers.
+    """
+    from tt_cryo.refine import _blush_fast as F
+    from tt_cryo.refine.blush import _gaussian_blur_matrix
+
+    if F._load_lib() is None:
+        pytest.skip("_blush_fast C library unavailable (no gcc)")
+    n, bs = 160, BLUSH_BLOCK_SIZE
+    rng = np.random.default_rng(1)
+    vol = rng.standard_normal((n, n, n)).astype(np.float32)
+    vol[48:112, 48:112, 48:112] += 2.5
+    v64 = vol.astype(np.float64)
+    sphere = get_radial_mask(n, n / 2.0 + 1.0).numpy().astype(np.float64)
+
+    # Local std with deferred scale + volume stats.
+    in_std, inv_mean, vmean, vstd = F.local_std_3d_fast(
+        vol, size=10, return_scale=True, return_vol_stats=True
+    )
+    m = _gaussian_blur_matrix(n, 10).double().numpy()
+    blur = lambda v: np.einsum("ia,jb,kc,abc->ijk", m, m, m, v, optimize=True)
+    g = blur(v64)
+    ref_std = np.sqrt(np.clip(blur(v64 * v64) - g * g, 0.0, None))
+    ref_std /= ref_std.mean()
+    assert abs(vmean - v64.mean()) < 1e-5
+    assert abs(vstd - v64.std(ddof=1)) < 1e-5
+    np.testing.assert_allclose(in_std * inv_mean, ref_std, atol=1e-4)
+
+    # Volume prep: radial sphere mask, normalization, and deferred std scaling.
+    vol_norm, mask_arr, mean, std = F.prep_volume_fast(
+        vol,
+        in_std,
+        None,
+        build_radial_mask=True,
+        in_std_scale=inv_mean,
+        precomputed_stats=(vmean, vstd),
+    )
+    assert mean == vmean and std == vstd
+    np.testing.assert_array_equal(mask_arr, sphere.astype(np.float32))
+    np.testing.assert_allclose(vol_norm, (v64 - mean) / (std + 1e-8) * sphere, atol=1e-5)
+    np.testing.assert_allclose(in_std, ref_std * sphere, atol=1e-4)
+
+    # Active coord filtering for both radial sphere fast path and general mask.
+    coords = scanning_block_coords((n, n, n), bs, 48)
+    for thresh in (0.3, 0.6):
+        ref = [c for c in coords if sphere[c[0]:c[0] + bs, c[1]:c[1] + bs, c[2]:c[2] + bs].mean() >= thresh]
+        assert F.filter_active_coords_fast(mask_arr, coords, bs, thresh=thresh, is_radial_sphere=True) == ref
+        assert F.filter_active_coords_fast(mask_arr, coords, bs, thresh=thresh, is_radial_sphere=False) == ref
+    assert 0 < len(ref) < len(coords)
+    kept = F.filter_active_coords_fast(mask_arr, coords, bs, thresh=0.3, is_radial_sphere=True)
+
+    # Interleaved bf16 batch packing.
+    nb = len(kept)
+    inp = np.empty((nb, bs**3 * 2), np.uint16)
+    gs, bm, bsd = np.empty((nb, bs**3), np.float32), np.empty(nb, np.float32), np.empty(nb, np.float32)
+    assert F.prepare_batch_bf16_fast(vol_norm, in_std, kept, bs, nb, inp, gs, bm, bsd)
+    bf16 = lambda u: (u.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    for i, (z, y, x) in enumerate(kept):
+        blk = vol_norm[z:z + bs, y:y + bs, x:x + bs].astype(np.float64).ravel()
+        ref_gs = (blk - blk.mean()) / blk.std(ddof=1)
+        np.testing.assert_allclose(gs[i], ref_gs, atol=1e-4)
+        np.testing.assert_allclose(bf16(inp[i, 0::2]), ref_gs, rtol=2**-8, atol=1e-6)
+        ref_s = in_std[z:z + bs, y:y + bs, x:x + bs].astype(np.float64).ravel()
+        np.testing.assert_allclose(bf16(inp[i, 1::2]), ref_s, rtol=2**-8, atol=1e-6)
+
+    # Zero-buffer helpers.
+    ig, mg, cg = F.alloc_zero_three_fast((n, n, n))
+    assert not ig.any() and not mg.any() and not cg.any()
+    ig.fill(1.0)
+    mg.fill(2.0)
+    cg.fill(3.0)
+    assert F.zero_three_inplace_fast(ig, mg, cg)
+    assert not ig.any() and not mg.any() and not cg.any()
+
+    # Overlap-add of synthetic grouped 64^3 device output, then finalize.
+    delta = (0.5 * gs).astype(np.float32)
+    logit = rng.standard_normal((nb, bs**3)).astype(np.float32)
+    to_bf = lambda a: ((a.view(np.uint32) + 0x7FFF + ((a.view(np.uint32) >> 16) & 1)) >> 16).astype(np.uint16)
+    lin = np.arange(bs * bs)
+    row_off = (lin >> 2) * 512 + (lin & 3) * 64
+    y_raw = np.empty((nb, bs**3 * 2), np.uint16)
+    for i in range(nb):
+        for ch, src in ((0, delta[i]), (256, logit[i])):
+            y_raw[i][(row_off[:, None] + ch + np.arange(bs)).ravel()] = to_bf(src.reshape(bs * bs, bs)).ravel()
+    weight = make_weight_box(bs, bs // 8 + 1)
+    assert F.overlap_add_bf16_fast(y_raw, gs, bm, bsd, weight, kept, bs, ig, mg, cg)
+    assert F.finalize_volume_fast(ig, mg, cg, mask_arr, mean, std)
+
+    w64 = weight.astype(np.float64).ravel()
+    r_ig, r_mg, r_cg = (np.zeros((n, n, n)) for _ in range(3))
+    for i, (z, y, x) in enumerate(kept):
+        sl = (slice(z, z + bs), slice(y, y + bs), slice(x, x + bs))
+        d_bf = bf16(to_bf(delta[i]))
+        out = (gs[i] - d_bf) * bsd[i] + bm[i]
+        r_ig[sl] += (out * w64).reshape(bs, bs, bs)
+        r_mg[sl] += (1.0 / (1.0 + np.exp(-bf16(to_bf(logit[i])))) * w64).reshape(bs, bs, bs)
+        r_cg[sl] += w64.reshape(bs, bs, bs)
+    inv_c = np.where(r_cg >= 0.1, 1.0 / np.maximum(r_cg, 1e-30), 0.0)
+    ref_ig = np.where(sphere > 0, r_ig * inv_c * std + mean, mean)
+    ref_mg = np.where(sphere > 0, r_mg * inv_c, 0.0)
+    np.testing.assert_allclose(ig, ref_ig, atol=1e-3 * std)
+    np.testing.assert_allclose(mg, ref_mg, atol=1e-4)
