@@ -25,13 +25,14 @@ LEG = "device-suite"
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--chip", type=int, required=True, help="/dev/tenstorrent index to run on")
-    ap.add_argument("pytest_args", nargs="*", help="extra pytest arguments, e.g. -k fft")
-    a = ap.parse_args()
+    a, pytest_args = ap.parse_known_args()
+    if pytest_args and pytest_args[0] == "--":
+        pytest_args = pytest_args[1:]
     env = dict(os.environ, TT_VISIBLE_DEVICES=str(a.chip), TT_CRYO_DEVICE_TESTS="1", TT_RUN_DEVICE_TESTS="1")
     fails, skipped = [], []
     for f in sorted((ROOT / "tests").glob("test_*.py")):
         cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", str(f.relative_to(ROOT)),
-               "--chip", str(a.chip), *a.pytest_args]
+               "--chip", str(a.chip), *pytest_args]
         p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
         out = p.stdout + p.stderr
         sys.stdout.write(out)
