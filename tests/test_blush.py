@@ -297,3 +297,86 @@ def test_blush_kernels_stage234_device_parity(request: pytest.FixtureRequest):
         pcc_mask = torch.corrcoef(torch.stack([pt_mask[bi].flatten(), tt_mask[bi].flatten()]))[0, 1].item()
         assert pcc_out >= 0.9995, f"Blush kernels block {bi} output PCC {pcc_out:.6f} < 0.9995 (aiclk={clk} MHz)"
         assert pcc_mask >= 0.995, f"Blush kernels block {bi} mask PCC {pcc_mask:.6f} < 0.995 (aiclk={clk} MHz)"
+
+
+def test_blush_host_chain_matches_float64_reference():
+    """The C host chain that feeds every Blackhole Blush run (blush_host.py) against float64 numpy.
+
+    Covers the cubic default-mask path users hit: fused local std + normalization, sphere block
+    filter, bf16 pack, the 64^3 grouped device-output layout in overlap-add, and finalize.
+    """
+    from tt_cryo.refine import blush_host as H
+    from tt_cryo.refine.blush import _gaussian_blur_matrix
+
+    if H._load_lib() is None:
+        pytest.skip("blush_host C library unavailable (no gcc)")
+    n, bs = 160, BLUSH_BLOCK_SIZE
+    rng = np.random.default_rng(0)
+    vol = rng.standard_normal((n, n, n)).astype(np.float32)
+    vol[50:110, 50:110, 50:110] += 3.0
+    v64 = vol.astype(np.float64)
+    sphere = get_radial_mask(n, n / 2.0 + 1.0).numpy().astype(np.float64)
+
+    # Fused local std + volume normalization.
+    in_std, vol_norm = np.empty_like(vol), np.empty_like(vol)
+    scale, mean, std = H.local_std_and_prep_opt(vol, in_std, vol_norm, size=10, use_cubic_sphere=True)
+    m = _gaussian_blur_matrix(n, 10).double().numpy()
+    blur = lambda v: np.einsum("ia,jb,kc,abc->ijk", m, m, m, v, optimize=True)
+    g = blur(v64)
+    ref_std = np.sqrt(np.clip(blur(v64 * v64) - g * g, 0.0, None))
+    ref_std /= ref_std.mean()
+    assert abs(mean - v64.mean()) < 1e-5 and abs(std - v64.std()) < 1e-5
+    np.testing.assert_allclose(in_std * scale * sphere, ref_std * sphere, atol=1e-4)
+    np.testing.assert_allclose(vol_norm * sphere, (v64 - mean) / std * sphere, atol=1e-5)
+
+    # Sphere block filter: keep blocks with at least `thresh` of their voxels inside the mask.
+    coords = scanning_block_coords((n, n, n), bs, 48)
+    for thresh in (0.3, 0.6):
+        ref = [c for c in coords if sphere[c[0]:c[0] + bs, c[1]:c[1] + bs, c[2]:c[2] + bs].mean() >= thresh]
+        assert H.filter_active_coords_sphere_opt(n, coords, bs, thresh=thresh) == ref
+    assert 0 < len(ref) < len(coords)
+    kept = H.filter_active_coords_sphere_opt(n, coords, bs, thresh=0.3)
+
+    # bf16 pack: per-block standardized density + scaled local std, channel-interleaved.
+    nb = len(kept)
+    inp = np.empty((nb, bs**3 * 2), np.uint16)
+    gs, bm, bsd = np.empty((nb, bs**3), np.float32), np.empty(nb, np.float32), np.empty(nb, np.float32)
+    assert H.prepare_batch_bf16_st(vol_norm, in_std, kept, bs, nb, inp, gs, bm, bsd, in_std_scale=scale)
+    bf16 = lambda u: (u.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    for i, (z, y, x) in enumerate(kept):
+        blk = vol_norm[z:z + bs, y:y + bs, x:x + bs].astype(np.float64).ravel()
+        ref_gs = (blk - blk.mean()) / blk.std(ddof=1)
+        np.testing.assert_allclose(gs[i], ref_gs, atol=1e-4)
+        np.testing.assert_allclose(bf16(inp[i, 0::2]), ref_gs, rtol=2**-8, atol=1e-6)
+        ref_s = in_std[z:z + bs, y:y + bs, x:x + bs].astype(np.float64).ravel() * scale
+        np.testing.assert_allclose(bf16(inp[i, 1::2]), ref_s, rtol=2**-8, atol=1e-6)
+
+    # Overlap-add of a synthetic device output in the grouped 64^3 layout, then finalize.
+    delta = (0.5 * gs).astype(np.float32)
+    logit = rng.standard_normal((nb, bs**3)).astype(np.float32)
+    to_bf = lambda a: ((a.view(np.uint32) + 0x7FFF + ((a.view(np.uint32) >> 16) & 1)) >> 16).astype(np.uint16)
+    lin = np.arange(bs * bs)  # (dz, dy) rows; 4 rows of delta then 4 rows of logit per 512-word group
+    row_off = (lin >> 2) * 512 + (lin & 3) * 64
+    y_raw = np.empty((nb, bs**3 * 2), np.uint16)
+    for i in range(nb):
+        for ch, src in ((0, delta[i]), (256, logit[i])):
+            y_raw[i][(row_off[:, None] + ch + np.arange(bs)).ravel()] = to_bf(src.reshape(bs * bs, bs)).ravel()
+    weight = make_weight_box(bs, bs // 8 + 1)
+    ig, mg, cg = (np.zeros((n, n, n), np.float32) for _ in range(3))
+    assert H.overlap_add_bf16_st(y_raw, gs, bm, bsd, weight, kept, bs, ig, mg, cg)
+    assert H.finalize_volume_opt(ig, mg, cg, None, mean, std, use_cubic_sphere=True)
+
+    w64 = weight.astype(np.float64).ravel()
+    r_ig, r_mg, r_cg = (np.zeros((n, n, n)) for _ in range(3))
+    for i, (z, y, x) in enumerate(kept):
+        sl = (slice(z, z + bs), slice(y, y + bs), slice(x, x + bs))
+        d_bf = bf16(to_bf(delta[i]))
+        out = (gs[i] - d_bf) * bsd[i] + bm[i]
+        r_ig[sl] += (out * w64).reshape(bs, bs, bs)
+        r_mg[sl] += (1.0 / (1.0 + np.exp(-bf16(to_bf(logit[i])))) * w64).reshape(bs, bs, bs)
+        r_cg[sl] += w64.reshape(bs, bs, bs)
+    inv_c = np.where(r_cg >= 0.1, 1.0 / np.maximum(r_cg, 1e-30), 0.0)
+    ref_ig = np.where(sphere > 0, r_ig * inv_c * std + mean, mean)
+    ref_mg = np.where(sphere > 0, r_mg * inv_c, 0.0)
+    np.testing.assert_allclose(ig, ref_ig, atol=1e-3 * std)
+    np.testing.assert_allclose(mg, ref_mg, atol=1e-4)
