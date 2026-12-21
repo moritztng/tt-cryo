@@ -1,0 +1,208 @@
+{
+  "benchmark": "EMPIAR-10028 105k-particle RELION 5 Refine3D wave34 int8 x-pair projection verification (4-chip Blackhole QuietBox)",
+  "date_utc": "2026-12-21",
+  "host": "Tenstorrent QuietBox, 4x Blackhole P150a, AMD EPYC 8124P 16c/32t, 503 GiB RAM",
+  "base_sha": "26074bb",
+  "wave33_sha": "b5ac58f",
+  "default_changed": false,
+  "tt_relion_proj_pair8_default": 0,
+  "decision": "Keep TT_RELION_PROJ_PAIR8=0 by default. Interleaved it025 A/B was 0.995x (neutral), and the full Refine3D wall was 4,691 s (+908 s vs published 3,783 s) with elevated host-side overhead on this boot. Accuracy passed every gate (3.25946 A masked, 3/3 FSC gates PASS, 0 NaNs).",
+  "interleaved_ab_it025": {
+    "config": {
+      "threads_per_rank": 48,
+      "pool": 100,
+      "env": {
+        "TT_RELION_SYNC_SLEEP": "0"
+      }
+    },
+    "warmup_excluded": {
+      "leg": "w0",
+      "variant": "base",
+      "e_s": 200,
+      "m_s": 1,
+      "aiclk_min_mhz": 800,
+      "aiclk_under_1300": 24,
+      "aiclk_samples": 868,
+      "load1_mean": 17.2,
+      "load1_max": 24.1,
+      "errors": 0,
+      "note": "post-reset boot ramp"
+    },
+    "legs": [
+      {
+        "leg": "b1",
+        "variant": "base",
+        "pair8": 0,
+        "e_s": 218,
+        "m_s": 2,
+        "aiclk_min_mhz": 1343,
+        "aiclk_under_1300": 0,
+        "aiclk_samples": 992,
+        "load1_mean": 21.5,
+        "load1_max": 27.6,
+        "errors": 0
+      },
+      {
+        "leg": "p1",
+        "variant": "pair8",
+        "pair8": 1,
+        "e_s": 245,
+        "m_s": 3,
+        "aiclk_min_mhz": 1343,
+        "aiclk_under_1300": 0,
+        "aiclk_samples": 1084,
+        "load1_mean": 24.0,
+        "load1_max": 29.4,
+        "errors": 0
+      },
+      {
+        "leg": "p2",
+        "variant": "pair8",
+        "pair8": 1,
+        "e_s": 243,
+        "m_s": 3,
+        "aiclk_min_mhz": 1343,
+        "aiclk_under_1300": 0,
+        "aiclk_samples": 1096,
+        "load1_mean": 25.3,
+        "load1_max": 30.8,
+        "errors": 0
+      },
+      {
+        "leg": "b2",
+        "variant": "base",
+        "pair8": 0,
+        "e_s": 271,
+        "m_s": 2,
+        "aiclk_min_mhz": 1343,
+        "aiclk_under_1300": 0,
+        "aiclk_samples": 1124,
+        "load1_mean": 20.9,
+        "load1_max": 27.1,
+        "errors": 0
+      },
+      {
+        "leg": "p3",
+        "variant": "pair8",
+        "pair8": 1,
+        "e_s": 245,
+        "m_s": 3,
+        "aiclk_min_mhz": 1343,
+        "aiclk_under_1300": 0,
+        "aiclk_samples": 1104,
+        "load1_mean": 20.5,
+        "load1_max": 26.4,
+        "errors": 0
+      },
+      {
+        "leg": "b3",
+        "variant": "base",
+        "pair8": 0,
+        "e_s": 248,
+        "m_s": 2,
+        "aiclk_min_mhz": 800,
+        "aiclk_under_1300": 22,
+        "aiclk_samples": 1104,
+        "load1_mean": 24.3,
+        "load1_max": 32.1,
+        "errors": 0,
+        "note": "retried after chip open failure and card reset"
+      }
+    ],
+    "summary": {
+      "base_n": 3,
+      "base_e_s": [218, 271, 248],
+      "base_mean_e_s": 245.7,
+      "base_data_star_md5": ["ce513810"],
+      "pair8_n": 3,
+      "pair8_e_s": [245, 243, 245],
+      "pair8_mean_e_s": 244.3,
+      "pair8_data_star_md5": ["1a0de2ac"],
+      "ratio_pair8_over_base": 0.995
+    }
+  },
+  "full_run": {
+    "variant": "pair8",
+    "mpi_ranks": 5,
+    "chips_per_worker_rank": 1,
+    "threads_per_rank": 48,
+    "pool": 100,
+    "env": {
+      "TT_RELION_SYNC_SLEEP": "0",
+      "TT_RELION_PROJ_PAIR8": "1"
+    },
+    "start_utc": "2026-12-21T03:39:15Z",
+    "end_utc": "2026-12-21T04:57:27Z",
+    "rc": 0,
+    "iterations": 27,
+    "wall_s": 4691,
+    "e_step_s": 4180,
+    "m_step_s": 29,
+    "cpu_user_s": 83725.58,
+    "cpu_sys_s": 3050.35,
+    "avg_cpu_pct": 1849,
+    "max_rss_kb": 72886592,
+    "swaps": 0,
+    "load1_mean": 24.7,
+    "load1_max": 153.0,
+    "nan_words_data_star": 0,
+    "data_star_md5": "d97acef1",
+    "masked_resolution_A": 3.25946,
+    "unmasked_resolution_A": 3.9541,
+    "fsc_gates": {
+      "all_pass": true,
+      "run_class001": {
+        "corr": 0.997331,
+        "fsc_0_5_A": 2.68,
+        "fsc_0_143_A": 2.68,
+        "min_fsc_nyquist": 0.533,
+        "worst_shell": 20,
+        "worst_res_A": 24.12,
+        "fsc": 0.9972,
+        "seed_floor": 0.9978,
+        "margin": -0.0006,
+        "pass": true
+      },
+      "run_half1_class001_unfil": {
+        "corr": 0.986655,
+        "fsc_0_5_A": 2.68,
+        "fsc_0_143_A": 2.68,
+        "min_fsc_nyquist": 0.5116,
+        "worst_shell": 1,
+        "worst_res_A": 482.4,
+        "fsc": 1.0,
+        "seed_floor": 1.0,
+        "margin": 0.0,
+        "pass": true
+      },
+      "run_half2_class001_unfil": {
+        "corr": 0.986773,
+        "fsc_0_5_A": 2.68,
+        "fsc_0_143_A": 2.68,
+        "min_fsc_nyquist": 0.5173,
+        "worst_shell": 1,
+        "worst_res_A": 482.4,
+        "fsc": 1.0,
+        "seed_floor": 1.0,
+        "margin": 0.0,
+        "pass": true
+      }
+    },
+    "aiclk_min_mhz": 1343,
+    "aiclk_under_1300": 0,
+    "aiclk_samples": 18356,
+    "cards_reset_before_run": true,
+    "published_baseline_wall_s": 3783,
+    "delta_vs_published_s": 908,
+    "ratio_vs_published": 1.24,
+    "iterations_e_m_s": [
+      [1, 95, 0], [2, 266, 0], [3, 60, 1], [4, 96, 1], [5, 104, 1],
+      [6, 90, 0], [7, 78, 1], [8, 97, 0], [9, 92, 1], [10, 85, 0],
+      [11, 77, 1], [12, 72, 1], [13, 108, 0], [14, 291, 1], [15, 135, 1],
+      [16, 137, 1], [17, 138, 0], [18, 113, 1], [19, 131, 0], [20, 158, 0],
+      [21, 180, 0], [22, 187, 0], [23, 190, 0], [24, 275, 1], [25, 262, 1],
+      [26, 257, 1], [27, 407, 15]
+    ],
+    "host_overhead_note": "At batches=1000, this boot showed elevated host-side CPU and copy times (rank_cpu_s 1018-1158, copy_s 5.4-6.4, lead_cpu_s 5.1-5.8) compared with the published wave29 run (rank_cpu_s 885-968, copy_s 3.0-4.2, lead_cpu_s 3.5-4.2)."
+  }
+}
