@@ -494,3 +494,113 @@ def test_dashboard_script_parses_and_calls_only_served_routes(tmp_path: Path) ->
     called = set(re.findall(r'["`](/api/[A-Za-z0-9_/-]+)', DASHBOARD_HTML))
     unserved = {p for p in called if p not in served and not any(p.startswith(x) for x in prefixes)}
     assert not unserved, f"dashboard calls routes the server does not serve: {sorted(unserved)}"
+
+
+def _decode_grayscale_png(png: bytes) -> np.ndarray:
+    """Decode an 8-bit grayscale PNG (filter type 0 rows) into a 2D uint8 array."""
+    import struct
+    import zlib
+
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    pos = 8
+    width = height = bit_depth = color_type = -1
+    idat = bytearray()
+    while pos < len(png):
+        length = struct.unpack(">I", png[pos : pos + 4])[0]
+        ctype = png[pos + 4 : pos + 8]
+        data = png[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _, _, _ = struct.unpack(">IIBBBBB", data)
+        elif ctype == b"IDAT":
+            idat.extend(data)
+        elif ctype == b"IEND":
+            break
+    assert bit_depth == 8 and color_type == 0
+    raw = zlib.decompress(bytes(idat))
+    stride = width + 1
+    assert len(raw) == height * stride
+    rows = np.frombuffer(raw, dtype=np.uint8).reshape(height, stride)
+    assert np.all(rows[:, 0] == 0)
+    return rows[:, 1:].copy()
+
+
+def test_render_micrograph_fft_and_pick_coords(tmp_path: Path) -> None:
+    """Exercise tt_cryo.live.render directly: micrograph PNG, FFT spectrum, edge cases, and STAR picks."""
+    from tt_cryo.io.star import StarBlock, write_star
+    from tt_cryo.live.render import (
+        encode_grayscale_png,
+        read_pick_coords,
+        render_fft_power_spectrum_png,
+        render_micrograph_png,
+    )
+
+    # encode_grayscale_png: aspect-preserving area downsample, edge cases, invalid ndim
+    rect = np.linspace(0.0, 100.0, 120 * 240, dtype=np.float32).reshape(120, 240)
+    rect_png = encode_grayscale_png(rect, target_size=64, preserve_aspect=True)
+    rect_arr = _decode_grayscale_png(rect_png)
+    assert rect_arr.shape == (32, 64)
+    assert rect_arr.min() == 0 and rect_arr.max() == 255
+
+    nan_arr = _decode_grayscale_png(encode_grayscale_png(np.full((8, 8), np.nan, dtype=np.float32)))
+    assert nan_arr.shape == (8, 8) and np.all(nan_arr == 0)
+
+    const_arr = _decode_grayscale_png(encode_grayscale_png(np.full((8, 8), 3.0, dtype=np.float32)))
+    assert const_arr.shape == (8, 8) and np.all(const_arr == 128)
+
+    with pytest.raises(ValueError, match="2D"):
+        encode_grayscale_png(np.zeros((2, 4, 4), dtype=np.float32))
+
+    # render_micrograph_png: aspect ratio, contrast stretch, LRU cache hit, missing file
+    mic_path = tmp_path / "mic_rect.mrc"
+    rng = np.random.default_rng(7)
+    mic = rng.normal(0.0, 1.0, size=(256, 128)).astype(np.float32)
+    write_mrc(mic_path, mic, voxel_size=1.0)
+    mic_png_1 = render_micrograph_png(mic_path, target_size=64)
+    mic_png_2 = render_micrograph_png(mic_path, target_size=64)
+    assert mic_png_1 is mic_png_2
+    mic_arr = _decode_grayscale_png(mic_png_1)
+    assert mic_arr.shape == (64, 32)
+    assert mic_arr.min() == 0 and mic_arr.max() == 255
+
+    with pytest.raises(FileNotFoundError):
+        render_micrograph_png(tmp_path / "missing.mrc")
+
+    # render_fft_power_spectrum_png: DC spike suppressed, sinusoidal fringe peak visible
+    fft_path = tmp_path / "mic_fringe.mrc"
+    yy, xx = np.mgrid[:128, :128]
+    fringe = (100.0 + 5.0 * np.cos(2.0 * np.pi * xx / 8.0)).astype(np.float32)
+    write_mrc(fft_path, fringe, voxel_size=1.0)
+    fft_png = render_fft_power_spectrum_png(fft_path, target_size=64)
+    fft_arr = _decode_grayscale_png(fft_png)
+    assert fft_arr.shape == (64, 64)
+    # Peak at spatial frequency fx = 128/8 = 16 -> shifted index 64 +/- 16 -> downsampled 32 +/- 8
+    assert fft_arr[32, 32] < 200
+    assert max(int(fft_arr[32, 24]), int(fft_arr[32, 40])) >= 220
+
+    with pytest.raises(FileNotFoundError):
+        render_fft_power_spectrum_png(tmp_path / "missing.mrc")
+
+    # read_pick_coords: MRC header dim inference, clamping, invalid row skip, fallback, missing file
+    coords_path = tmp_path / "picks.star"
+    block = StarBlock(
+        name="particles",
+        columns=["_rlnCoordinateX", "_rlnCoordinateY", "_rlnAutopickFigureOfMerit"],
+        rows=[
+            {"_rlnCoordinateX": 64.0, "_rlnCoordinateY": 128.0, "_rlnAutopickFigureOfMerit": 0.91234},
+            {"_rlnCoordinateX": 200.0, "_rlnCoordinateY": -10.0, "_rlnAutopickFigureOfMerit": 0.5},
+            {"_rlnCoordinateX": "bad", "_rlnCoordinateY": 10.0, "_rlnAutopickFigureOfMerit": 0.1},
+        ],
+    )
+    write_star(coords_path, [block])
+    res = read_pick_coords(coords_path, micrograph_path=mic_path)
+    assert res["width"] == 128 and res["height"] == 256
+    assert res["picks"] == [[0.5, 0.5, 0.9123], [1.0, 0.0, 0.5]]
+
+    res_fb = read_pick_coords(coords_path)
+    assert res_fb["width"] == 201 and res_fb["height"] == 129
+    assert len(res_fb["picks"]) == 2
+
+    res_missing = read_pick_coords(tmp_path / "no_picks.star", img_width=100, img_height=50)
+    assert res_missing == {"width": 100, "height": 50, "picks": []}
+
