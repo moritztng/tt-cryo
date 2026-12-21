@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from tt_relion.fft2d import TILE, dft_blocks, from_tiles, to_tiles
+from tt_cryo.primitives.fft2d import TILE, dft_blocks, from_tiles, to_tiles
 
 N = 256
 
@@ -44,8 +44,8 @@ def test_blocked_transform_is_fft2():
 
 def test_device_matches_numpy(chip):
     ttnn = pytest.importorskip("ttnn")
-    from tt_relion.device import open_device
-    from tt_relion.fft2d import FFT2D
+    from tt_cryo.primitives.device import open_device
+    from tt_cryo.primitives.fft2d import FFT2D
     try:
         dev = open_device(chip)
     except Exception as e:  # no card visible
