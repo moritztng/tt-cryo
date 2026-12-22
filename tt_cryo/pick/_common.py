@@ -114,6 +114,13 @@ def ensure_weight(
     """Return a cached local weight file, downloading it on first use."""
     dest = cache_root() / rel_path
     if dest.is_file() and dest.stat().st_size > 0:
+        if sha256 is not None and not gunzip:
+            got = sha256_file(dest)
+            if not got.startswith(sha256):
+                raise RuntimeError(
+                    f"Cached weight checksum mismatch for {dest}: expected {sha256}, got {got}. "
+                    f"Delete {dest} to re-download."
+                )
         return dest
 
     dest.parent.mkdir(parents=True, exist_ok=True)

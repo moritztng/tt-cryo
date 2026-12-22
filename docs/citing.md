@@ -14,6 +14,9 @@ you used. Every DOI below was checked against the publisher record.
 
 - Kimanius D, et al. Data-driven regularization lowers the size barrier of cryo-EM structure determination.
   *Nat Methods* 21, 1216-1221 (2024). [doi:10.1038/s41592-024-02304-8](https://doi.org/10.1038/s41592-024-02304-8)
+- Code reference: [`3dem/relion-blush`](https://github.com/3dem/relion-blush) (MIT License).
+- Weights: Zenodo records [10072731](https://zenodo.org/records/10072731) (`blush_v1.0`) and
+  [17938327](https://zenodo.org/records/17938327) (`blush_amy-v1.0`, `blush_amy-v1.0-lsd`) (CC BY 4.0).
 
 ## Class ranking (`rank`)
 

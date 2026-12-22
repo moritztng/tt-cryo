@@ -48,14 +48,18 @@ from tt_cryo.primitives.device import (
     wide_row_major_shape,
 )
 
-DENOISE_MODELS: dict[str, tuple[str, str]] = {
+TOPAZ_COMMIT_SHA = "021faba2b70834decf3e1c77bd2092b46e751cc5"
+
+DENOISE_MODELS: dict[str, tuple[str, str, str]] = {
     "unet": (
-        "https://raw.githubusercontent.com/tbepler/topaz/master/topaz/pretrained/denoise/unet_L2_v0.2.2.sav",
+        f"https://raw.githubusercontent.com/tbepler/topaz/{TOPAZ_COMMIT_SHA}/topaz/pretrained/denoise/unet_L2_v0.2.2.sav",
         "unet",
+        "02709ad0bfe382f221b7ed9d4f9c14981689c2e0222e004036f925a002819c3e",
     ),
     "unet-small": (
-        "https://raw.githubusercontent.com/tbepler/topaz/master/topaz/pretrained/denoise/unet_small_L1_v0.2.2.sav",
+        f"https://raw.githubusercontent.com/tbepler/topaz/{TOPAZ_COMMIT_SHA}/topaz/pretrained/denoise/unet_small_L1_v0.2.2.sav",
         "unet-small",
+        "bae9b9f81de2d115cc3d6b41854de2e23178962487a8d2c9e6744cc2348ce352",
     ),
 }
 
@@ -184,14 +188,14 @@ def load_denoise_state_dict(
 ) -> dict[str, torch.Tensor]:
     if model_name not in DENOISE_MODELS:
         raise ValueError(f"Unknown Topaz-Denoise model {model_name!r}; expected {sorted(DENOISE_MODELS)}")
-    url, _ = DENOISE_MODELS[model_name]
+    url, _, sha256 = DENOISE_MODELS[model_name]
     fname = Path(url).name
     path = (
         Path(weights_path)
         if weights_path is not None
-        else ensure_weight(url, f"topaz/{fname}")
+        else ensure_weight(url, f"topaz/{fname}", sha256=sha256)
     )
-    sd = torch.load(path, map_location="cpu", weights_only=False)
+    sd = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(sd, dict):
         raise ValueError(f"Expected state_dict dict in {path}, got {type(sd)}")
     return sd

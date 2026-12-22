@@ -55,14 +55,18 @@ from tt_cryo.primitives.device import (
     wide_row_major_shape,
 )
 
-TOPAZ_MODELS: dict[str, tuple[str, int]] = {
+TOPAZ_COMMIT_SHA = "021faba2b70834decf3e1c77bd2092b46e751cc5"
+
+TOPAZ_MODELS: dict[str, tuple[str, int, str]] = {
     "resnet8_u64": (
-        "https://raw.githubusercontent.com/tbepler/topaz/master/topaz/pretrained/detector/resnet8_u64.sav",
+        f"https://raw.githubusercontent.com/tbepler/topaz/{TOPAZ_COMMIT_SHA}/topaz/pretrained/detector/resnet8_u64.sav",
         64,
+        "d8de1df60ce9f18c62b24a936ef8c45e06a06e3e67fc14709d329245985c16f5",
     ),
     "resnet8_u32": (
-        "https://raw.githubusercontent.com/tbepler/topaz/master/topaz/pretrained/detector/resnet8_u32.sav",
+        f"https://raw.githubusercontent.com/tbepler/topaz/{TOPAZ_COMMIT_SHA}/topaz/pretrained/detector/resnet8_u32.sav",
         32,
+        "c1e4e6fdf4cd5368f95198baf27b49f777c3cf6f92330322e7d4e5ef3fcc6423",
     ),
 }
 
@@ -77,13 +81,13 @@ def load_topaz_state_dict(
     """Load official Topaz ResNet8 pretrained state_dict and unit width."""
     if model_name not in TOPAZ_MODELS:
         raise ValueError(f"Unknown Topaz model {model_name!r}; expected one of {sorted(TOPAZ_MODELS)}")
-    url, units = TOPAZ_MODELS[model_name]
+    url, units, sha256 = TOPAZ_MODELS[model_name]
     path = (
         Path(weights_path)
         if weights_path is not None
-        else ensure_weight(url, f"topaz/{model_name}.sav")
+        else ensure_weight(url, f"topaz/{model_name}.sav", sha256=sha256)
     )
-    sd = torch.load(path, map_location="cpu", weights_only=False)
+    sd = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(sd, dict):
         raise ValueError(f"Expected state_dict dict in {path}, got {type(sd)}")
     return sd, units

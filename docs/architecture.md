@@ -41,9 +41,11 @@ Every default component is commercial-safe with no per-seat fees:
 | `tt_cryo/` and `tt_relion/` (core, CLI, `ax.py`, `io/`, `preprocess/`, `pick/`, `polish/`, `live/`, `pipeline/`, `primitives/*.py`, `refine/`, and original kernels under `{pick,preprocess,polish,refine}/kernels/`) | MIT | Standalone Python package (`LICENSE`) |
 | `tt_cryo/primitives/kernels/fft2d/` | Apache-2.0 | Tenstorrent Metalium-derived 2D FFT device kernels (`LICENSE`, `NOTICE` in that directory) |
 | `integrations/relion/` | GPL-2.0 | RELION-5 fork overlay patches and `src_acc_tt/` bridge (`integrations/relion/LICENSE`) |
-| Topaz, Topaz-Denoise weights | GPL-3.0 | Downloaded on demand with SHA-256 verification |
-| ClassRanker weights | CC BY 4.0 | Downloaded on demand with SHA-256 verification |
-| CTFFIND5 / CTFFIND4 | Open source (Janelia) | Host-CPU subprocess |
+| Blush regularization (`tt_cryo/refine/blush.py`) | MIT (port of `3dem/relion-blush`) | Standalone Python package; weights (CC BY 4.0, Zenodo `10072731` and `17938327`) downloaded on demand with SHA-256 verification |
+| Topaz, Topaz-Denoise weights | GPL-3.0 | Pinned to commit `021faba2b70834decf3e1c77bd2092b46e751cc5`; downloaded on demand with SHA-256 verification and loaded with `weights_only=True` |
+| ClassRanker weights | CC BY 4.0 | Downloaded on demand with SHA-256 verification (Zenodo `14618982`) |
+| MotionCor3 (clean-room port) | BSD-3-Clause (upstream reference) | Standalone MIT implementation in `tt_cryo/preprocess/motioncorr.py` |
+| CTFFIND5 / CTFFIND4 | Janelia Research Campus Software License 1.2 (HHMI) | Host-CPU subprocess |
 
 Academic-only tools (such as crYOLO or MotionCor2) are never defaults.
 

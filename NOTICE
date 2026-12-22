@@ -1,0 +1,52 @@
+TT-Cryo
+Copyright (c) 2026 Moritz Thüning
+
+The root license of this repository is MIT (see LICENSE).
+Subdirectories with distinct licenses carry their own LICENSE files:
+- tt_cryo/primitives/kernels/fft2d/ : Apache-2.0
+- integrations/relion/                : GPL-2.0
+
+-------------------------------------------------------------------------------
+THIRD-PARTY SOFTWARE, WEIGHTS, AND DATA NOTICES
+-------------------------------------------------------------------------------
+
+1. RELION 5 (3dem/relion) - GPL-2.0 License
+   Source: https://github.com/3dem/relion
+   Overlay patches and C++ bridge under integrations/relion/ (see
+   integrations/relion/LICENSE).
+
+2. Blush regularization (3dem/relion-blush) - MIT License
+   Source: https://github.com/3dem/relion-blush
+   Ported in tt_cryo/refine/blush.py (3D U-Net and helper geometry).
+   Copyright (c) 3dem / MRC Laboratory of Molecular Biology contributors.
+
+   Blush pretrained weights (CC BY 4.0, downloaded on demand with SHA-256
+   verification, not bundled):
+   - blush_v1.0: https://zenodo.org/records/10072731
+   - blush_amy-v1.0, blush_amy-v1.0-lsd: https://zenodo.org/records/17938327
+
+3. ClassRanker v1.0 (3dem/relion) - MIT wrapper / CC BY 4.0 weights
+   Source: https://zenodo.org/records/14618982
+   Downloaded on demand with SHA-256 verification; not bundled.
+
+4. Topaz and Topaz-Denoise (tbepler/topaz) - GPL-3.0 License
+   Source: https://github.com/tbepler/topaz
+   Pinned commit: 021faba2b70834decf3e1c77bd2092b46e751cc5
+   Downloaded on demand with SHA-256 verification and loaded with
+   torch.load(..., weights_only=True); not bundled.
+
+5. MotionCor3 (czimaginginstitute/MotionCor3) - BSD-3-Clause License
+   Reference for clean-room MIT implementation in
+   tt_cryo/preprocess/motioncorr.py.
+
+6. CTFFIND5 / CTFFIND4 (grigoriefflab/cisTEM) - Janelia Research Campus
+   Software License 1.2 (HHMI). Invoked as an external host binary; not
+   bundled.
+
+7. 2D FFT device kernels (tt-metal derived) - Apache-2.0 License
+   Files under tt_cryo/primitives/kernels/fft2d/ carry Tenstorrent SPDX
+   headers and local LICENSE/NOTICE files.
+
+8. Optional runtime dependency: ncempy (dual-licensed GPLv3+ / MIT)
+   Used only as a lazy optional fallback for .dm4 gain files in
+   tt_cryo/io/eer.py; elected under MIT terms when installed.
