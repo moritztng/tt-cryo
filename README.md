@@ -95,7 +95,7 @@ package and `tt-relion` console alias remain available so existing scripts keep 
 ## Acknowledgements
 
 Thanks to Eugene Valkov at the National Cancer Institute (NCI) for early testing, feedback, and helping catch
-real-world issues.
+real-world issues (affiliation listed for identification only; no NIH or NCI endorsement is implied).
 
 TT-Cryo builds on RELION, Blush and ClassRanker (Scheres lab, MRC LMB), Topaz and Topaz-Denoise (Tristan Bepler,
 Berger lab, MIT, and Alex Noble, NYSBC), MotionCor (Agard and Cheng labs, UCSF, and CZ Imaging Institute), CTFFIND
@@ -111,4 +111,4 @@ If TT-Cryo helps your work, please cite the methods behind the stages you ran. T
 - `tt_cryo/` and `tt_relion/` (core package, CLI, `io/`, `preprocess/`, `pipeline/`, `pick/`, `polish/`, `refine/`, `primitives/*.py`, and original device kernels under `pick/kernels/`, `preprocess/kernels/`, `polish/kernels/`, `refine/kernels/`): **MIT** (`LICENSE`)
 - `tt_cryo/primitives/kernels/fft2d/`: **Apache-2.0** (Tenstorrent Metalium-derived 2D FFT kernels; `LICENSE` and `NOTICE` in that directory)
 - `integrations/relion/`: **GPL-2.0** (RELION 5 patches and `src_acc_tt/` bridge, isolated under `integrations/relion/LICENSE`)
-- Upstream weights, downloaded on demand with SHA-256 verification: Topaz and Topaz-Denoise **GPL-3.0**, ClassRanker **CC BY 4.0**
+- Upstream weights, downloaded on demand with SHA-256 verification: Topaz and Topaz-Denoise **GPL-3.0**, ClassRanker and Blush **CC BY 4.0**

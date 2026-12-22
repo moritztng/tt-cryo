@@ -253,6 +253,8 @@ to run.
 
 ## License
 
-Everything in this directory modifies or links into RELION and is GPL-2.0, like RELION itself. See
-`LICENSE` here. The rest of the repository is MIT.
+Everything in this directory modifies or links into RELION and is GPL-2.0, like RELION itself (see `LICENSE` here).
+When compiled into RELION 5, the in-process bridge (`src_acc_tt/tt_bridge.cpp`, which embeds CPython) operates under
+GPL-2.0 at runtime, while `tt-cryo` core remains MIT. Tenstorrent device compute is isolated in a separate process
+over IPC (`tt_cryo/refine/device_server.py`).
 

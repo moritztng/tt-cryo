@@ -13,7 +13,11 @@ THIRD-PARTY SOFTWARE, WEIGHTS, AND DATA NOTICES
 1. RELION 5 (3dem/relion) - GPL-2.0 License
    Source: https://github.com/3dem/relion
    Overlay patches and C++ bridge under integrations/relion/ (see
-   integrations/relion/LICENSE).
+   integrations/relion/LICENSE). When compiled into RELION 5, the in-process
+   C++ bridge (integrations/relion/src_acc_tt/tt_bridge.cpp, which embeds
+   CPython) runs under GPL-2.0 at runtime, while tt-cryo core remains MIT.
+   Tenstorrent device compute is isolated in a separate process over IPC via
+   tt_cryo/refine/device_server.py.
 
 2. Blush regularization (3dem/relion-blush) - MIT License
    Source: https://github.com/3dem/relion-blush
