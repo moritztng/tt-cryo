@@ -95,6 +95,83 @@ def test_stable_file_watcher_waits_for_size_stability(tmp_path: Path) -> None:
     assert watcher.poll() == []
 
 
+def test_stable_file_watcher_recursive_known_mtime_and_cleanup(tmp_path: Path) -> None:
+    """Exercise tt_cryo.live.watcher directly across recursion, known_ids, mtime reset, and cleanup."""
+    import os
+
+    from tt_cryo.live.watcher import StableFileWatcher
+
+    # Missing watch directory returns empty without raising
+    missing = StableFileWatcher(tmp_path / "does_not_exist", stable_seconds=0.0)
+    assert missing.poll() == []
+
+    watch = tmp_path / "watch"
+    sub = watch / "grid_a" / "foil_1"
+    hidden_dir = watch / ".staging"
+    sub.mkdir(parents=True)
+    hidden_dir.mkdir(parents=True)
+
+    # Hidden dir and temp/partial suffixes ignored; uppercase extension accepted
+    (hidden_dir / "ignored.mrc").write_bytes(b"data")
+    (watch / "copy.mrc.part").write_bytes(b"data")
+    (watch / "copy.tif.partial").write_bytes(b"data")
+    (watch / "copy.mrc.swp").write_bytes(b"data")
+    top = watch / "TOP_01.MRC"
+    nested = sub / "nested_01.eer"
+    known = watch / "already_done.mrc"
+    vanish = watch / "vanish.mrc"
+    top.write_bytes(b"12345")
+    nested.write_bytes(b"67890")
+    known.write_bytes(b"known")
+    vanish.write_bytes(b"temp")
+
+    # Non-recursive mode sees only top-level unknown movies; known_ids skips already_done.mrc
+    now = [10.0]
+    nonrec = StableFileWatcher(
+        watch,
+        stable_seconds=0.0,
+        recursive=False,
+        known_ids=lambda: {"already_done.mrc"},
+        clock=lambda: now[0],
+    )
+    ready_nonrec = nonrec.poll()
+    assert [r[0] for r in ready_nonrec] == ["TOP_01.MRC", "vanish.mrc"]
+
+    # Recursive mode tracks relative POSIX IDs, resets on mtime_ns change, and drops vanished files
+    rec = StableFileWatcher(
+        watch,
+        stable_seconds=2.0,
+        recursive=True,
+        known_ids=lambda: {"already_done.mrc"},
+        clock=lambda: now[0],
+    )
+    assert rec.poll() == []
+    assert rec.pending_stability_count == 3
+
+    # Same-size rewrite with bumped mtime_ns resets stability timer for nested movie
+    now[0] += 1.5
+    st = nested.stat()
+    os.utime(nested, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    vanish.unlink()
+    assert rec.poll() == []
+    assert rec.pending_stability_count == 2
+
+    # At t=12.0, TOP_01.MRC stabilized (2.0s elapsed); nested_01.eer still has 1.5s left
+    now[0] += 0.5
+    ready_1 = rec.poll()
+    assert [r[0] for r in ready_1] == ["TOP_01.MRC"]
+    assert rec.pending_stability_count == 1
+
+    # At t=13.5, nested_01.eer stabilizes and emits with POSIX relative movie_id
+    now[0] += 1.5
+    ready_2 = rec.poll()
+    assert [r[0] for r in ready_2] == ["grid_a/foil_1/nested_01.eer"]
+    assert rec.pending_stability_count == 0
+
+    # movie_id_for falls back to basename for paths outside watch_dir
+    assert rec.movie_id_for(tmp_path / "outside.mrc") == "outside.mrc"
+
+
 # ---- 2. QuietBox 2 4-Chip Lane Scheduler ----
 
 
@@ -603,4 +680,173 @@ def test_render_micrograph_fft_and_pick_coords(tmp_path: Path) -> None:
 
     res_missing = read_pick_coords(tmp_path / "no_picks.star", img_width=100, img_height=50)
     assert res_missing == {"width": 100, "height": 50, "picks": []}
+
+
+def test_export_star_files_qc_optics_particles_and_classes(tmp_path: Path) -> None:
+    """Exercise tt_cryo.live.export directly: QC filtering, optics, particles, corrupt STAR skip, and classes."""
+    from tt_cryo.io.star import StarBlock, write_star
+    from tt_cryo.live.export import export_star_files
+
+    watch = tmp_path / "watch"
+    out = tmp_path / "out"
+    watch.mkdir()
+    cfg = LiveConfig(
+        watch_dir=watch,
+        out_dir=out,
+        pixel_size=0.83,
+        voltage_kv=300.0,
+        cs_mm=2.7,
+        box_size=192,
+        devices=[],
+        backend="cpu",
+    )
+    store = LiveStateStore(out)
+    try:
+        # Movie 1: QC pass with full metadata and 2 picked particles
+        coords_1 = tmp_path / "m1_picks.star"
+        write_star(
+            coords_1,
+            [
+                StarBlock(
+                    name="particles",
+                    columns=["_rlnCoordinateX", "_rlnCoordinateY", "_rlnAutopickFigureOfMerit"],
+                    rows=[
+                        {"_rlnCoordinateX": 12.5, "_rlnCoordinateY": 34.5, "_rlnAutopickFigureOfMerit": 0.85},
+                        {"_rlnCoordinateX": 56.0, "_rlnCoordinateY": 78.0, "_rlnAutopickFigureOfMerit": 0.92},
+                    ],
+                )
+            ],
+        )
+        store.register_movie("m1", watch / "m1.mrc", 100, 1.0)
+        store.update_movie(
+            "m1",
+            status="done",
+            micrograph_path=str(out / "m1_aligned.mrc"),
+            coords_path=str(coords_1),
+            defocus_u_a=12000.0,
+            defocus_v_a=12500.0,
+            defocus_angle_deg=15.0,
+            ctf_max_res_a=3.4,
+            ctf_fit_cc=0.91,
+            total_motion_a=12.5,
+            early_motion_a=8.0,
+            late_motion_a=4.5,
+            qc_pass=1,
+            num_particles=2,
+        )
+
+        # Movie 2: QC rejected with 1 picked particle
+        coords_2 = tmp_path / "m2_picks.star"
+        write_star(
+            coords_2,
+            [
+                StarBlock(
+                    name="particles",
+                    columns=["_rlnCoordinateX", "_rlnCoordinateY", "_rlnAutopickFigureOfMerit"],
+                    rows=[
+                        {"_rlnCoordinateX": 10.0, "_rlnCoordinateY": 20.0, "_rlnAutopickFigureOfMerit": 0.70},
+                    ],
+                )
+            ],
+        )
+        store.register_movie("m2", watch / "m2.mrc", 100, 2.0)
+        store.update_movie(
+            "m2",
+            status="done",
+            micrograph_path=str(out / "m2_aligned.mrc"),
+            coords_path=str(coords_2),
+            defocus_u_a=18000.0,
+            defocus_v_a=18200.0,
+            defocus_angle_deg=45.0,
+            ctf_max_res_a=9.5,
+            qc_pass=0,
+            num_particles=1,
+        )
+
+        # Movie 3: QC pass with missing optional metrics and unreadable coords file
+        bad_coords = tmp_path / "m3_bad.star"
+        bad_coords.write_text("not a valid star file\n")
+        store.register_movie("m3", watch / "m3.mrc", 100, 3.0)
+        store.update_movie(
+            "m3",
+            status="done",
+            micrograph_path=str(out / "m3_aligned.mrc"),
+            coords_path=str(bad_coords),
+            qc_pass=1,
+        )
+
+        # Movie 4: queued (must never be exported)
+        store.register_movie("m4", watch / "m4.mrc", 100, 4.0)
+
+        store.record_class2d_round(
+            round_num=2,
+            status="done",
+            mrcs_path="run_it025_classes.mrcs",
+            num_classes=2,
+            num_selected_classes=1,
+            classes=[
+                {"class_id": 1, "selected": True, "distribution": 0.65, "resolution_a": 5.2, "score": 0.88},
+                {"class_id": 2, "selected": False, "distribution": 0.35, "resolution_a": 14.0, "score": 0.12},
+            ],
+            finished=True,
+        )
+
+        # Default: qc_only=True and custom export_dir
+        custom_dir = tmp_path / "custom_export"
+        res = export_star_files(store, cfg, export_dir=custom_dir)
+        assert res["export_dir"] == str(custom_dir)
+        assert res["num_micrographs"] == 2
+        assert res["num_particles"] == 2
+        assert res["num_selected_classes"] == 1
+        assert res["class2d_round"] == 2
+
+        mic_blocks = read_star(res["micrographs_ctf_star"])
+        optics = mic_blocks["optics"].rows[0]
+        assert float(optics["_rlnMicrographOriginalPixelSize"]) == pytest.approx(0.83)
+        assert float(optics["_rlnMicrographPixelSize"]) == pytest.approx(0.83)
+        assert float(optics["_rlnVoltage"]) == pytest.approx(300.0)
+        assert float(optics["_rlnSphericalAberration"]) == pytest.approx(2.7)
+        assert float(optics["_rlnAmplitudeContrast"]) == pytest.approx(0.1)
+        assert int(optics["_rlnImageSize"]) == 192
+
+        mic_rows = mic_blocks["micrographs"].rows
+        assert [r["_rlnMicrographName"] for r in mic_rows] == [
+            str(out / "m1_aligned.mrc"),
+            str(out / "m3_aligned.mrc"),
+        ]
+        assert float(mic_rows[0]["_rlnDefocusU"]) == pytest.approx(12000.0)
+        assert float(mic_rows[0]["_rlnDefocusV"]) == pytest.approx(12500.0)
+        assert float(mic_rows[0]["_rlnCtfMaxResolution"]) == pytest.approx(3.4)
+        assert float(mic_rows[0]["_rlnCtfFigureOfMerit"]) == pytest.approx(0.91)
+        assert float(mic_rows[0]["_rlnAccumMotionTotal"]) == pytest.approx(12.5)
+        assert float(mic_rows[0]["_rlnAccumMotionEarly"]) == pytest.approx(8.0)
+        assert float(mic_rows[0]["_rlnAccumMotionLate"]) == pytest.approx(4.5)
+        # Missing optional fields fall back to defaults
+        assert float(mic_rows[1]["_rlnDefocusU"]) == pytest.approx(0.0)
+        assert float(mic_rows[1]["_rlnCtfMaxResolution"]) == pytest.approx(99.0)
+
+        part_rows = read_star(res["particles_star"])["particles"].rows
+        assert len(part_rows) == 2
+        assert float(part_rows[0]["_rlnCoordinateX"]) == pytest.approx(12.5)
+        assert float(part_rows[0]["_rlnCoordinateY"]) == pytest.approx(34.5)
+        assert float(part_rows[0]["_rlnAutopickFigureOfMerit"]) == pytest.approx(0.85)
+        assert float(part_rows[0]["_rlnDefocusU"]) == pytest.approx(12000.0)
+        assert float(part_rows[0]["_rlnDefocusV"]) == pytest.approx(12500.0)
+        assert float(part_rows[0]["_rlnDefocusAngle"]) == pytest.approx(15.0)
+
+        sel_rows = read_star(res["selected_classes_star"])["model_classes"].rows
+        assert len(sel_rows) == 1
+        assert sel_rows[0]["_rlnReferenceImage"] == "000001@run_it025_classes.mrcs"
+        assert int(sel_rows[0]["_rlnClassNumber"]) == 1
+        assert float(sel_rows[0]["_rlnClassDistribution"]) == pytest.approx(0.65)
+        assert float(sel_rows[0]["_rlnEstimatedResolution"]) == pytest.approx(5.2)
+        assert float(sel_rows[0]["_rlnClassScore"]) == pytest.approx(0.88)
+
+        # include_rejected=True writes to config.out_dir / "exports" and includes m2
+        res_all = export_star_files(store, cfg, include_rejected=True)
+        assert res_all["export_dir"] == str(out / "exports")
+        assert res_all["num_micrographs"] == 3
+        assert res_all["num_particles"] == 3
+    finally:
+        store.close()
 
