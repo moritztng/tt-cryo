@@ -47,8 +47,14 @@ def build_extract_command(
     )
     if scale is not None:
         cmd.extend(["--scale", str(scale)])
-    if bg_diameter is not None:
-        cmd.extend(["--bg_radius", str(bg_diameter // 2)])
+    if norm:
+        # RELION refuses --norm without --bg_radius, which is in output-box pixels.
+        out_box = scale or extract_size
+        if bg_diameter is not None:
+            bg_px = bg_diameter * out_box // extract_size
+        else:
+            bg_px = round(0.75 * out_box)  # RELION GUI default: 75% of the box
+        cmd.extend(["--bg_radius", str(max(1, min(bg_px // 2, out_box // 2)))])
     if invert_contrast:
         cmd.append("--invert_contrast")
     if norm:
