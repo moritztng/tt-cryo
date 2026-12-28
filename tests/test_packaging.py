@@ -60,6 +60,23 @@ def test_python_m_tt_cryo_schema_rfc8259_json() -> None:
     assert len(payload["data"]["commands"]) >= 14
 
 
+def test_python_m_tt_cryo_propagates_exit_code() -> None:
+    """tt_cryo.__main__ must propagate cli.main's return code as the process exit code."""
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing}" if existing else str(REPO_ROOT)
+    proc = subprocess.run(
+        [sys.executable, "-m", "tt_cryo", "refine", "--dry-run", "--json"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2, f"expected exit 2 from cli.main, got {proc.returncode}: {proc.stderr}"
+    assert json.loads(proc.stdout)["status"] == "error"
+
+
 def test_version_matches_pyproject() -> None:
     """tt_cryo.__version__ matches [project].version in pyproject.toml."""
     assert tt_cryo.__version__ == _read_pyproject_version()
