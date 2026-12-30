@@ -75,7 +75,7 @@ Use `--backend cpu` on either command to run the float64 NumPy/SciPy reference i
 
 ## Accuracy Parity (Blackhole vs Float64 Reference)
 
-Measured on QuietBox 2 (single Blackhole chip, active `AICLK 1350 MHz`, full JSON in `results/polish_ctf_qb2.json`):
+Measured on QuietBox 2 (single Blackhole chip, active `AICLK 1350 MHz`, full JSON in `results/polish_ctf_parity_qb2.json`):
 
 | Stage | Workload | Metric | Measured | Gate |
 |---|---|---|---:|---:|
@@ -84,10 +84,10 @@ Measured on QuietBox 2 (single Blackhole chip, active `AICLK 1350 MHz`, full JSO
 | Bayesian Polishing | Box 360, 30 frames | Shift RMS vs fp64 | 0.00030 px | < 0.05 px |
 | Bayesian Polishing | Box 128/256/360 | Trajectory error vs the synthetic truth | 0.064-0.123 px | < 0.15 px |
 | Bayesian Polishing | Box 128/256/360 | Polished stack PCC vs fp64 | 0.999999-1.000000 | >= 0.999 |
-| CTF Refinement | Box 256 | Defocus RMS vs fp64 | 0.0150 A | < 5.0 A |
+| CTF Refinement | Box 256 | Defocus RMS vs fp64 | 0.0108 A | < 5.0 A |
 | CTF Refinement | Box 256 | Beam tilt error | 0.000002 mrad | < 0.01 mrad |
-| CTF Refinement | Box 256 | Odd / Even Zernike rel error | 0.0002% / 0.0107% | < 1.0% |
-| CTF Refinement | Box 256 | Anisotropic mag max error | 0.000005% | < 0.05% |
+| CTF Refinement | Box 256 | Odd / Even Zernike rel error | 0.0002% / 0.0074% | < 1.0% |
+| CTF Refinement | Box 256 | Anisotropic mag max error | 0.000006% | < 0.05% |
 
 All parity runs produced 0 NaNs.
 

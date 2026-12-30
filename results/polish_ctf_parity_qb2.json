@@ -1,0 +1,49 @@
+{
+  "chip": 0,
+  "timestamp_utc": "2026-12-30T23:12:15Z",
+  "parity": {
+    "polish": {
+      "box_128": {
+        "shift_rms_vs_fp64_px": 0.000366,
+        "traj_err_vs_gt_px": 0.12319,
+        "stack_pcc_vs_fp64": 0.999999,
+        "nans": 0,
+        "aiclk_mhz": 1350,
+        "aiclk_min_mhz": 1350,
+        "pass": true
+      },
+      "box_256": {
+        "shift_rms_vs_fp64_px": 0.000351,
+        "traj_err_vs_gt_px": 0.06429,
+        "stack_pcc_vs_fp64": 0.999999,
+        "nans": 0,
+        "aiclk_mhz": 1350,
+        "aiclk_min_mhz": 1350,
+        "pass": true
+      },
+      "box_360": {
+        "shift_rms_vs_fp64_px": 0.000304,
+        "traj_err_vs_gt_px": 0.0666,
+        "stack_pcc_vs_fp64": 1.0,
+        "nans": 0,
+        "aiclk_mhz": 1350,
+        "aiclk_min_mhz": 1350,
+        "pass": true
+      }
+    },
+    "ctf_refine": {
+      "box_256": {
+        "defocus_rms_vs_fp64_a": 0.01078,
+        "defocus_rms_vs_gt_a": 7.078,
+        "beamtilt_err_mrad": 2e-06,
+        "odd_zernike_rel_err": 2e-06,
+        "even_zernike_rel_err": 7.4e-05,
+        "aniso_mag_err_pct": 6e-06,
+        "nans": 0,
+        "aiclk_mhz": 1350,
+        "aiclk_min_mhz": 1350,
+        "pass": true
+      }
+    }
+  }
+}
