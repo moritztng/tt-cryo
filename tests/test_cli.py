@@ -382,3 +382,16 @@ def test_vdam_uses_serial_binary_next_to_mpi_binary(capsys, tmp_path: Path):
     )
     assert rc == 0
     assert data["command"][0] == str(tmp_path / "relion_refine")
+
+
+def test_single_rank_classify3d_uses_serial_binary(capsys, tmp_path: Path):
+    """relion_refine_mpi aborts with one rank: "at least 2 MPI processes are required"."""
+    for name in ("relion_refine", "relion_refine_mpi"):
+        (tmp_path / name).write_text("#!/bin/sh\n")
+        (tmp_path / name).chmod(0o755)
+    base = ["classify3d", "--preset", "cpu", "--relion-bin", str(tmp_path / "relion_refine_mpi"), "--dry-run", "--json"]
+    tail = ["--", "--i", "p.star", "--o", "out/run"]
+    rc, data = _run_cli([*base, "--ranks", "1", *tail], capsys)
+    assert rc == 0 and data["command"][0] == str(tmp_path / "relion_refine")
+    rc, data = _run_cli([*base, "--ranks", "3", *tail], capsys)
+    assert rc == 0 and str(tmp_path / "relion_refine_mpi") in data["command"]

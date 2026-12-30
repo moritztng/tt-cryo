@@ -884,17 +884,19 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
     if getattr(args, "vdam", False) and "--grad" not in relion_args:
         relion_args = ["--grad", *relion_args]
 
-    # RELION's gradient (VDAM) algorithm refuses the MPI build, even with a single rank.
+    # RELION's gradient (VDAM) algorithm refuses more than one rank.
     if "--grad" in relion_args:
         if args.ranks > 1 and not args.dry_run:
             msg = f"RELION VDAM (--grad) does not support MPI; {stage} needs --ranks 1."
             _emit(stage, {"status": "error", "stage": stage, "error": msg}, args.json, [f"error: {msg}"],
                   exit_code=EXIT_USAGE, error=msg, args=args)
             return EXIT_USAGE
-        if str(relion_bin).endswith("_mpi"):
-            serial = str(relion_bin)[: -len("_mpi")]
-            if Path(serial).is_file() or shutil.which(serial):
-                relion_bin = serial
+
+    # relion_refine_mpi aborts with fewer than 2 ranks, so a single rank runs the serial program next to it.
+    if args.ranks <= 1 and str(relion_bin).endswith("_mpi"):
+        serial = str(relion_bin)[: -len("_mpi")]
+        if Path(serial).is_file() or shutil.which(serial):
+            relion_bin = serial
 
     # Input STAR preflight validation before launching RELION
     if not args.dry_run:
