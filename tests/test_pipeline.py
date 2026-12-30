@@ -192,3 +192,13 @@ def test_particles_flow_past_classify2d_without_rank(tmp_path: Path):
         "particles.star", tmp_path, stages=["classify2d", "init-model"], particle_diameter=200
     )
     assert _arg(plan.steps[1].command, "--i") == "particles.star"
+
+
+def test_stages_run_with_this_interpreter_not_path(monkeypatch):
+    import shutil
+    import sys
+
+    from tt_cryo.pipeline.runner import resolve_cli_prefix
+
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/other/env/bin/" + name)
+    assert resolve_cli_prefix() == [sys.executable, "-m", "tt_cryo"]

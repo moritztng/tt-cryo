@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import subprocess
 import sys
 import time
@@ -133,11 +132,8 @@ class StepResult:
 
 
 def resolve_cli_prefix() -> list[str]:
-    """Return an executable prefix for invoking the tt-cryo CLI."""
-    exe = shutil.which("tt-cryo")
-    if exe:
-        return [exe]
-    return [sys.executable, "-m", "tt_cryo.cli"]
+    """Return the prefix that runs stages with this same install, not whatever ``tt-cryo`` is on PATH."""
+    return [sys.executable, "-m", "tt_cryo"]
 
 
 def compute_input_fingerprint(path: str | Path) -> str:
