@@ -4,6 +4,7 @@ import json
 import numpy as np
 from scipy.ndimage import map_coordinates
 
+from tt_cryo.polish._common import project_volume_central_slice
 from tt_cryo.io.mrc import write_mrc
 from tt_cryo.io.star import StarBlock, read_star, write_star
 from tt_cryo.pipeline.runner import plan_pipeline
@@ -164,7 +165,7 @@ def test_defocus_only_keeps_earlier_aberrations_and_every_optics_group(tmp_path)
     out = read_star(res.output_star)["optics"]
     assert [int(float(r["_rlnOpticsGroup"])) for r in out.rows] == [1, 2]
     assert [float(r["_rlnBeamTiltX"]) for r in out.rows] == [0.25, 0.25]
-    assert "_rlnOddZernike" not in out.columns and "_rlnMagMatrix00" not in out.columns
+    assert "_rlnOddZernike" not in out.columns and "_rlnMagMat00" not in out.columns
 
 
 def test_polish_reads_the_params_file_train_writes(tmp_path, capsys):
@@ -178,3 +179,14 @@ def test_polish_reads_the_params_file_train_writes(tmp_path, capsys):
     assert (params["s_vel"], params["s_div"], params["s_acc"]) == (0.7, 1200.0, 3.5)
     pf.write_text("0.7\n")
     assert main(argv) != 0
+
+
+def test_mag_matrix_slices_at_mag_times_k():
+    """RELION's projector samples ``R^T @ M @ k``; a shear keeps that on the grid."""
+    n = 16
+    rng = np.random.default_rng(0)
+    vol = rng.normal(size=(n, n, n)) + 1j * rng.normal(size=(n, n, n))
+    plain = project_volume_central_slice(vol, 0.0, 0.0, 0.0)
+    sheared = project_volume_central_slice(vol, 0.0, 0.0, 0.0, mag=np.array([[1.0, 1.0], [0.0, 1.0]]))
+    for ky in range(4):
+        np.testing.assert_allclose(sheared[ky, :4], plain[ky, ky : ky + 4], atol=1e-12)

@@ -53,14 +53,16 @@ tt-cryo ctf-refine \
   --chip 0 --json
 ```
 
-Outputs `particles_ctf_refine.star` with updated `_rlnDefocusU`, `_rlnDefocusV`, `_rlnBeamTiltX`, `_rlnBeamTiltY`, `_rlnOddZernike`, `_rlnEvenZernike`, and `_rlnMagMatrix00..11`.
+Outputs `particles_ctf_refine.star` with updated `_rlnDefocusU`, `_rlnDefocusV`, `_rlnBeamTiltX`, `_rlnBeamTiltY`, `_rlnOddZernike`, `_rlnEvenZernike`, and `_rlnMagMat00..11`.
 
 ### Inputs and limits
 
 - Run from the RELION project directory, or keep the inputs inside it: paths in a STAR file are project-relative.
 - At low signal per frame the velocity prior shrinks tracks toward no motion, so train `s_vel` rather than relying on the default. The values are specific to TT-Cryo, whose data term is normalised differently from RELION's: do not reuse parameters trained in RELION.
 - `polish` reads each particle's frames from the MRC stack named in `_rlnMicrographName` (or a file of that name in `--movies-dir`). It does not read a motion-corrected micrograph STAR, TIFF or EER.
-- Per-particle defocus is tested against RELION's Euler, CTF and origin conventions. Beam tilt, Zernike and anisotropic magnification are written in RELION's units, signs and matrix order, checked against its source but not yet by running a RELION job on the output: compare them before relying on them. Only the fitted terms are written.
+- Per-particle defocus is tested against RELION's Euler, CTF and origin conventions. Beam tilt, Zernike terms and the magnification matrix were checked against stock RELION's forward model on synthetic noise-free particles (box 128, 1 A/px, CPU backend). With the fitted tilt and Zernike terms, RELION predicts the data to 0.13% or better. Only the fitted terms are written.
+- Magnification is a linear fit, so run it more than once, feeding each output back in. An injected `[[1.010, 0.004], [0.002, 0.992]]` came out as `[[1.0078, 0.0029], [0.0016, 0.9948]]` after one run and `[[1.0115, 0.0040], [0.0021, 0.9933]]` after three.
+- An input magnification matrix is applied to the reference projections but not to the CTF, unlike RELION.
 
 ### End-to-End Pipeline
 

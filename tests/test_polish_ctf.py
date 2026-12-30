@@ -181,10 +181,15 @@ def test_ctf_refine_cpu_defocus_aberrations_aniso_mag():
     ref_s_fft = np.fft.rfft2(ref_s)
     true_D = np.array([[0.015, 0.003], [-0.004, -0.012]], dtype=np.float64)
     dk = 1.0 / (box * pix)
+    # The object sits at box // 2, so differentiate the spectrum with its origin moved there.
+    centre = (-1.0) ** np.add.outer(np.arange(box), np.arange(box // 2 + 1))
+    centred = ref_s_fft * centre
     dv_dkx = np.zeros_like(ref_s_fft)
     dv_dky = np.zeros_like(ref_s_fft)
-    dv_dkx[:, :, 1:-1] = (ref_s_fft[:, :, 2:] - ref_s_fft[:, :, :-2]) / (2.0 * dk)
-    dv_dky[:, 1:-1, :] = (ref_s_fft[:, 2:, :] - ref_s_fft[:, :-2, :]) / (2.0 * dk)
+    dv_dkx[:, :, 1:-1] = (centred[:, :, 2:] - centred[:, :, :-2]) / (2.0 * dk)
+    dv_dky[:, 1:-1, :] = (centred[:, 2:, :] - centred[:, :-2, :]) / (2.0 * dk)
+    dv_dkx *= centre
+    dv_dky *= centre
     dkx = true_D[0, 0] * kx + true_D[0, 1] * ky
     dky = true_D[1, 0] * kx + true_D[1, 1] * ky
     ctf0 = eval_ctf_2d(kx, ky, defocus_u=du0, defocus_v=dv0, defocus_angle_deg=ang0, voltage_kv=300.0, cs_mm=2.7, amp_contrast=0.1)
@@ -231,7 +236,7 @@ def test_ctf_refine_star_end_to_end_cpu(tmp_path: Path):
     assert "_rlnBeamTiltX" in blocks["optics"].columns
     assert "_rlnOddZernike" in blocks["optics"].columns
     assert "_rlnEvenZernike" in blocks["optics"].columns
-    assert "_rlnMagMatrix00" in blocks["optics"].columns
+    assert "_rlnMagMat00" in blocks["optics"].columns
     assert len(blocks["particles"].rows) == n_p
 
 

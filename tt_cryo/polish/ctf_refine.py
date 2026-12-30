@@ -9,7 +9,7 @@ Implements:
 2. Higher-order optical aberration estimation (--fit-beamtilt, --fit-aberrations):
    - Odd aberrations (beam tilt, axial coma, trefoil -> rlnBeamTiltX/Y, rlnOddZernike).
    - Even aberrations (defocus offset, astigmatism, Cs, tetrafoil -> rlnEvenZernike).
-3. Anisotropic magnification estimation (--fit-aniso-mag -> rlnMagMatrix00..11).
+3. Anisotropic magnification estimation (--fit-aniso-mag -> rlnMagMat00..11).
 """
 
 from __future__ import annotations
@@ -1061,107 +1061,7 @@ def estimate_aniso_mag(
             bx += np.sum(np.real(resid * np.conj(gx)), axis=0)
             by += np.sum(np.real(resid * np.conj(gy)), axis=0)
 
-    u_x = np.stack([kx_m, np.zeros_like(kx_m), ky_m, np.zeros_like(kx_m)], axis=0)
-    u_y = np.stack([np.zeros_like(kx_m), kx_m, np.zeros_like(kx_m), ky_m], axis=0)
-    h4 = (
-        (u_x * axx[None, :]) @ u_x.T
-        + (u_x * axy[None, :]) @ u_y.T
-        + (u_y * axy[None, :]) @ u_x.T
-        + (u_y * ayy[None, :]) @ u_y.T
-    )
-    rhs4 = u_x @ bx + u_y @ by
-    d_vec = np.linalg.solve(h4 + 1e-18 * np.eye(4), rhs4)
-    d_mat = np.array([[d_vec[0], d_vec[2]], [d_vec[1], d_vec[3]]], dtype=np.float64)
-    mag_mat = np.eye(2, dtype=np.float64) + d_mat
-    svals = np.linalg.svd(mag_mat, compute_uv=False)
-    iso_scale = float(np.mean(svals))
-    aniso_pct = float(100.0 * (svals[0] - svals[1]) / max(iso_scale, 1e-12))
-    return AnisoMagResult(mag_matrix=mag_mat, aniso_mag_pct=aniso_pct, iso_scale=iso_scale)
-
-
-def _solve_odd_from_acc(
-    acc_re: np.ndarray,
-    acc_im: np.ndarray,
-    kx_m: np.ndarray,
-    ky_m: np.ndarray,
-    *,
-    k_scale: float,
-    voltage_kv: float,
-    cs_mm: float,
-) -> tuple[np.ndarray, tuple[float, float]]:
-    a_odd = acc_re + 1j * acc_im
-    mag = np.abs(a_odd)
-    phase_obs = np.angle(a_odd)
-    basis = odd_zernike_basis(kx_m, ky_m, k_scale)
-
-    w_lin = mag * (np.abs(phase_obs) < 1.2)
-    if np.sum(w_lin) > 0:
-        bw = basis * np.sqrt(w_lin)[None, :]
-        c0, _, _, _ = np.linalg.lstsq(bw.T, phase_obs * np.sqrt(w_lin), rcond=None)
-    else:
-        c0 = np.zeros(6, dtype=np.float64)
-
-    mag_norm = mag / max(float(np.sum(mag)), 1e-24)
-
-    def _obj_and_grad(c: np.ndarray) -> tuple[float, np.ndarray]:
-        diff = phase_obs - c @ basis
-        loss = -float(np.sum(mag_norm * np.cos(diff)))
-        grad = -(basis @ (mag_norm * np.sin(diff)))
-        return loss, grad
-
-    res = minimize(_obj_and_grad, c0, method="BFGS", jac=True, options={"gtol": 1e-10, "maxiter": 80})
-    odd_coeffs = res.x.astype(np.float64)
-    bt = odd_zernike_to_beam_tilt(odd_coeffs, voltage_kv=voltage_kv, cs_mm=cs_mm, k_scale=k_scale)
-    return odd_coeffs, bt
-
-
-def _solve_even_from_acc(
-    h00: np.ndarray,
-    h01: np.ndarray,
-    h11: np.ndarray,
-    g0: np.ndarray,
-    g1: np.ndarray,
-    kx_m: np.ndarray,
-    ky_m: np.ndarray,
-    *,
-    k_scale: float,
-) -> np.ndarray:
-    scale_norm = max(float(np.sum(h00 + h11)), 1e-24)
-    h00_m = h00 / scale_norm
-    h01_m = h01 / scale_norm
-    h11_m = h11 / scale_norm
-    g0_m = g0 / scale_norm
-    g1_m = g1 / scale_norm
-
-    basis = even_zernike_basis(kx_m, ky_m, k_scale)
-    det = h00_m * h11_m - h01_m * h01_m
-    good = det > 1e-18 * np.max(det)
-    c0 = np.zeros(9, dtype=np.float64)
-    if np.count_nonzero(good) >= 16:
-        cos_est = (h11_m[good] * g0_m[good] - h01_m[good] * g1_m[good]) / det[good]
-        sin_est = (-h01_m[good] * g0_m[good] + h00_m[good] * g1_m[good]) / det[good]
-        phi_est = np.arctan2(sin_est, cos_est)
-        w = np.sqrt(np.maximum(h00_m[good] + h11_m[good], 0.0))
-        bw = basis[:, good] * w[None, :]
-        c0, _, _, _ = np.linalg.lstsq(bw.T, phi_est * w, rcond=None)
-
-    def _obj_and_grad(c: np.ndarray) -> tuple[float, np.ndarray]:
-        phi = c @ basis
-        cp = np.cos(phi)
-        sp = np.sin(phi)
-        loss = float(np.sum(h00_m * cp * cp + 2.0 * h01_m * cp * sp + h11_m * sp * sp - 2.0 * g0_m * cp - 2.0 * g1_m * sp))
-        d_dphi = 2.0 * (
-            -h00_m * cp * sp
-            + h01_m * (cp * cp - sp * sp)
-            + h11_m * sp * cp
-            + g0_m * sp
-            - g1_m * cp
-        )
-        grad = basis @ d_dphi
-        return loss, grad
-
-    res = minimize(_obj_and_grad, c0, method="BFGS", jac=True, options={"gtol": 1e-10, "maxiter": 100})
-    return res.x.astype(np.float64)
+    return _solve_aniso_from_acc(axx, axy, ayy, bx, by, kx_m, ky_m)
 
 
 def _solve_aniso_from_acc(
@@ -1182,7 +1082,10 @@ def _solve_aniso_from_acc(
         + (u_y * ayy[None, :]) @ u_y.T
     )
     rhs4 = u_x @ bx + u_y @ by
-    d_vec = np.linalg.solve(h4 + 1e-18 * np.eye(4), rhs4)
+    # The reference slices keep the image origin at the array corner, so their spectrum
+    # alternates in sign between neighbouring pixels and every accumulator's
+    # neighbour difference is minus the gradient of the centred spectrum.
+    d_vec = -np.linalg.solve(h4 + 1e-18 * np.eye(4), rhs4)
     d_mat = np.array([[d_vec[0], d_vec[2]], [d_vec[1], d_vec[3]]], dtype=np.float64)
     mag_mat = np.eye(2, dtype=np.float64) + d_mat
     svals = np.linalg.svd(mag_mat, compute_uv=False)
@@ -2449,6 +2352,13 @@ def refine_ctf(
     dv = np.empty(n_part, dtype=np.float64)
     ang = np.empty(n_part, dtype=np.float64)
 
+    # An earlier job's matrix goes into the references, so the fit is a correction to it
+    # and repeated runs converge, as repeated RELION jobs do.
+    mag_in = np.array(
+        [[float(opt_row.get(f"_rlnMagMat{r}{c}", float(r == c))) for c in range(2)] for r in range(2)]
+    )
+    mag = None if np.array_equal(mag_in, np.eye(2)) else mag_in
+
     for idx, row in enumerate(p_block.rows):
         subset = int(row.get("_rlnRandomSubset", 1))
         rot = float(row.get("_rlnAngleRot", 0.0))
@@ -2457,7 +2367,7 @@ def refine_ctf(
         du[idx] = float(row.get("_rlnDefocusU", 15000.0))
         dv[idx] = float(row.get("_rlnDefocusV", du[idx]))
         ang[idx] = float(row.get("_rlnDefocusAngle", 0.0))
-        ref_ffts[idx] = particle_reference_slice(fft1 if subset == 1 else fft2, rot, tilt, psi)
+        ref_ffts[idx] = particle_reference_slice(fft1 if subset == 1 else fft2, rot, tilt, psi, mag)
 
     run_cfg = CtfRefineConfig(
         fit_defocus=cfg.fit_defocus,
@@ -2534,6 +2444,10 @@ def refine_ctf(
         k_scale=0.5 / float(pixel_size_a),
     )
     result.odd_zernike, result.even_zernike, result.beam_tilt_mrad = odd_z, even_z, tilt
+    if cfg.fit_aniso_mag:
+        result.mag_matrix = mag_in + (result.mag_matrix - np.eye(2))
+        svals = np.linalg.svd(result.mag_matrix, compute_uv=False)
+        result.aniso_mag_pct = float(100.0 * (svals[0] - svals[1]) / max(float(svals.mean()), 1e-12))
     extra_opt: dict[str, Any] = {}
     if cfg.fit_beamtilt or cfg.fit_aberrations:
         extra_opt["_rlnBeamTiltX"], extra_opt["_rlnBeamTiltY"] = tilt
@@ -2543,7 +2457,7 @@ def refine_ctf(
     if cfg.fit_aniso_mag:
         for r in range(2):
             for c in range(2):
-                extra_opt[f"_rlnMagMatrix{r}{c}"] = float(result.mag_matrix[r, c])
+                extra_opt[f"_rlnMagMat{r}{c}"] = float(result.mag_matrix[r, c])
     opt_cols += [col for col in extra_opt if col not in opt_cols]
     opt_rows = [{**row, **extra_opt} for row in (o_block.rows if o_block else [opt_row])]
 

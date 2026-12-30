@@ -1579,7 +1579,7 @@ def build_parser() -> AXArgumentParser:
     p_ctf.add_argument("--fit-defocus", action="store_true", help="Refine per-particle defocus (rlnDefocusU/V).")
     p_ctf.add_argument("--fit-beamtilt", action="store_true", help="Estimate beam tilt (rlnBeamTiltX/Y and odd Zernike).")
     p_ctf.add_argument("--fit-aberrations", action="store_true", help="Estimate odd and even Zernike aberrations (trefoil, Cs, tetrafoil).")
-    p_ctf.add_argument("--fit-aniso-mag", action="store_true", help="Estimate 2x2 anisotropic magnification matrix (rlnMagMatrix00..11).")
+    p_ctf.add_argument("--fit-aniso-mag", action="store_true", help="Estimate 2x2 anisotropic magnification matrix (rlnMagMat00..11).")
     p_ctf.add_argument("--defocus-range", type=float, default=1000.0, help="Per-particle defocus search range in A (default: 1000).")
     p_ctf.add_argument("--min-res", type=float, default=30.0, help="Low-resolution cutoff in A (default: 30).")
     p_ctf.add_argument("--max-res", type=float, default=None, help="Optional high-resolution cutoff in A.")

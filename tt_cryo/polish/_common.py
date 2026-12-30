@@ -526,16 +526,20 @@ def project_volume_central_slice(
     psi_deg: float,
     *,
     pad: int = 1,
+    mag: np.ndarray | None = None,
 ) -> np.ndarray:
     """Extract a 2D central Fourier slice ``(box, box//2+1)`` from a 3D shifted FFT volume.
 
-    ``pad`` is the oversampling of the volume: its side is ``pad * box``.
+    ``pad`` is the oversampling of the volume: its side is ``pad * box``. ``mag`` is RELION's 2x2 anisotropic magnification matrix.
     """
     n = vol_fft_shifted.shape[0] // pad
     half = vol_fft_shifted.shape[0] // 2
     ky_1d = np.fft.fftfreq(n) * n * pad
     kx_1d = np.fft.rfftfreq(n) * n * pad
     ky, kx = np.meshgrid(ky_1d, kx_1d, indexing="ij")
+    if mag is not None:
+        # RELION projects with mag^-1 @ R and its projector inverts that: R^T @ mag @ k.
+        kx, ky = mag[0, 0] * kx + mag[0, 1] * ky, mag[1, 0] * kx + mag[1, 1] * ky
     kz = np.zeros_like(kx)
     rot_m = relion_euler_matrix(rot_deg, tilt_deg, psi_deg)
     # Central slice in 3D Fourier space: k_3d = R^T @ [kx, ky, 0]^T
@@ -571,6 +575,7 @@ def particle_reference_slice(
     rot_deg: float,
     tilt_deg: float,
     psi_deg: float,
+    mag: np.ndarray | None = None,
 ) -> np.ndarray:
     """Central slice ready to compare with a particle image under :func:`eval_ctf_2d`.
 
@@ -578,7 +583,7 @@ def particle_reference_slice(
     sits at ``box // 2`` while the slice is centred on pixel 0, and RELION's CTF is
     ``+sin(chi + phi0)`` (see ``refine/prep.py``) while :func:`eval_ctf_2d` returns the negative.
     """
-    proj = project_volume_central_slice(vol_fft_shifted, rot_deg, tilt_deg, psi_deg, pad=2)
+    proj = project_volume_central_slice(vol_fft_shifted, rot_deg, tilt_deg, psi_deg, pad=2, mag=mag)
     n = vol_fft_shifted.shape[0] // 2
     ky = np.fft.fftfreq(n)[:, None]
     kx = np.fft.rfftfreq(n)[None, :]
