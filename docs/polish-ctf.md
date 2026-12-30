@@ -82,7 +82,7 @@ Measured on QuietBox 2 (single Blackhole chip, active `AICLK 1350 MHz`, full JSO
 | Bayesian Polishing | Box 128, 30 frames | Shift RMS vs fp64 | 0.00037 px | < 0.05 px |
 | Bayesian Polishing | Box 256, 30 frames | Shift RMS vs fp64 | 0.00035 px | < 0.05 px |
 | Bayesian Polishing | Box 360, 30 frames | Shift RMS vs fp64 | 0.00030 px | < 0.05 px |
-| Bayesian Polishing | Box 128/256/360 | Trajectory error vs ground truth | 0.064-0.123 px | < 0.15 px |
+| Bayesian Polishing | Box 128/256/360 | Trajectory error vs the synthetic truth | 0.064-0.123 px | < 0.15 px |
 | Bayesian Polishing | Box 128/256/360 | Polished stack PCC vs fp64 | 0.999999-1.000000 | >= 0.999 |
 | CTF Refinement | Box 256 | Defocus RMS vs fp64 | 0.0150 A | < 5.0 A |
 | CTF Refinement | Box 256 | Beam tilt error | 0.000002 mrad | < 0.01 mrad |
@@ -91,14 +91,6 @@ Measured on QuietBox 2 (single Blackhole chip, active `AICLK 1350 MHz`, full JSO
 
 All parity runs produced 0 NaNs.
 
-## Throughput Benchmarks (Blackhole vs 16-Core Host CPU)
+## Speed
 
-Measured on QuietBox 2 (single Blackhole chip at `AICLK 1350 MHz`, min sampled `>= 1312 MHz`, vs 16-core host CPU):
-
-| Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles, projected from the 1-chip rate (1x Blackhole / 4x QuietBox 2 / 32x Galaxy) |
-|---|---:|---:|---:|---:|
-| Polish box 128, 40 frames (256 ptcl, 10,240 frames) | **0.35 s** (28,854 fr/s) | 11.77 s (870 fr/s) | **33.17x** | 2.3 / 0.6 / 0.07 min |
-| Polish box 256, 40 frames (128 ptcl, 5,120 frames) | **0.37 s** (13,729 fr/s) | 18.67 s (274 fr/s) | **50.05x** | 4.9 / 1.2 / 0.15 min |
-| CTF Refine box 256, defocus only (1,024 ptcl) | **0.26 s** (3,933 ptcl/s) | 5.87 s (174 ptcl/s) | **22.55x** | 0.4 / 0.1 / 0.01 min |
-| CTF Refine box 256, all 4 modes (1,024 ptcl) | **0.38 s** (2,704 ptcl/s) | 10.16 s (101 ptcl/s) | **26.82x** | 0.6 / 0.15 / 0.02 min |
-
+No speed comparison is published for these two stages. The figures quoted up to v0.2.3 were measured on code with the wrong RELION conventions and have been removed.

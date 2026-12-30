@@ -153,6 +153,7 @@ def main() -> None:
     ap.add_argument("--iters", type=int, default=5)
     ap.add_argument("--results", type=Path, default=Path("results/polish_ctf_qb2.json"))
     ap.add_argument("--write", action="store_true")
+    ap.add_argument("--parity-only", action="store_true", help="run the device vs fp64 parity checks and skip the timings")
     args = ap.parse_args()
 
     existing = json.loads(args.results.read_text()) if args.results.exists() else {}
@@ -263,6 +264,15 @@ def main() -> None:
             f"nans={nans}, aiclk={clk_min}-{clk_max} MHz, pass={ctf_ok}",
             flush=True,
         )
+
+        if args.parity_only:
+            if args.write:
+                stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                doc = {"chip": args.chip, "timestamp_utc": stamp,
+                       "parity": {"polish": parity_polish, "ctf_refine": parity_ctf}}
+                args.results.write_text(json.dumps(doc, indent=2) + "\n")
+                print(f"Wrote {args.results}", flush=True)
+            return
 
         # 2. Polish benchmarks
         bench_polish: dict[str, Any] = {}

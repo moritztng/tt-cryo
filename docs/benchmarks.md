@@ -86,14 +86,12 @@ Paired under strict identical end-to-end timing boundaries (CPU array in to CPU 
 | **Topaz `resnet8_u64`** (`s=4` / `s=8`) | 569.2 / 233.5 mic/s | 173.1 / 61.1 mic/s | **681.3 / 277.9 mic/s** | 0.84x / 0.84x (**3.29x / 3.82x** stock) | **7.46x / 7.50x/$** | **5.85x / 5.88x/$** |
 | **Blush RELION hook `182^3`** (stock hook) | **0.664 s** | 1.217 s | 1.217 s (stock hook) | **1.83x** | **16.38x/$** | **12.83x/$** |
 | **Blush 3D U-Net `128^3` / `192^3` / `256^3` / `360^3`** | 0.060 / 0.249 / 0.620 / 1.904 s (E2E; model only 0.049 / 0.197 / 0.475 / 1.536 s) | 0.581 / 2.115 / 4.301 / 14.024 s | **0.027 / 0.101 / 0.255 / 0.841 s** (on-GPU; `0.113 / 0.341 / 0.719 / 2.201 s` `cpu_prep`) | 0.40x-0.46x (**1.16x-1.90x** `cpu_prep`, **6.93x-9.77x** stock) | **3.61x-4.08x/$** (`10.32x-16.99x` `cpu_prep`) | **2.82x-3.20x/$** |
-| **Bayesian Polish `128x40`** (CPU-only in RELION) | **28,854 fr/s** | 1,861 fr/s (32c host) | 1,861 fr/s (CPU-only) | **15.50x** vs host CPU | n/a | **108.5x/$** (4-chip QB2, `62.0x` raw) |
-| **CTF Refine `256`** defocus / all 4 (CPU-only) | **3,933 / 2,704 ptcl/s** | 226 / 125 ptcl/s (32c host) | 226 / 125 ptcl/s (CPU-only) | **17.39x / 21.56x** vs host CPU | n/a | **121.8x / 150.9x/$** (4-chip QB2, `69.6x / 86.2x` raw) |
 
 On single-card raw speed, 1x RTX PRO 6000 Blackwell S (600 W, 1,792 GB/s GDDR7) leads 1x Blackhole (~512 GB/s GDDR6) on custom on-GPU Blush (`0.70-0.76 ms/blk` vs `1.65-1.82 ms/blk`, while Blackhole beats RTX PRO 6000 `cpu_prep` by `1.16x-1.90x` and the stock RELION hook by `1.83x`), bandwidth-bound `fp16` 2D FFT (`1.285M` vs `794k img/s`), Topaz (`1.19x-1.20x`), and `-Serial 1` EER MotionCor3 (`1.31x-1.59x`), while 1x Blackhole beats 1x RTX PRO 6000 Blackwell S raw on Topaz-Denoise (`1.15x-1.20x`), `ClassRanker v1.0` (`1.29x` `B=64` / `1.03x` `B=256`), `Box-256 fp32` 2D FFT (`1.14x`), and Blush RELION hook (`1.83x`), and retains a **3.6x to 16.4x per-dollar advantage** across every stage.
 
 ## Summary: Single-Chip / Workstation (1x Blackhole vs 1x NVIDIA H100)
 
-On a workstation per-chip basis (`$2,500/chip` in a `$10k` QuietBox 2 vs `$25,000` H100 PCIe, using the faster H100 SXM5 raw timings), every stage in `tt-cryo` delivers **3.75x to 38.28x per dollar vs 1x H100 PCIe**, and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC and real `.eer`), all 6 RELION workloads (`Class2D` EM and VDAM, `Class3D` 40 A and 15 A, `InitialModel` VDAM, and `Refine3D` MPI 64 px), all 4 Blush 3D U-Net sizes (`128^3` through `360^3`) plus the RELION hook, Topaz-Denoise (`unet` and `unet-small`), `ClassRanker v1.0` (`B=64` and `B=256`), and CPU-only Bayesian Polishing / CTF Refinement.
+On a workstation per-chip basis (`$2,500/chip` in a `$10k` QuietBox 2 vs `$25,000` H100 PCIe, using the faster H100 SXM5 raw timings), every stage in `tt-cryo` delivers **3.75x to 38.28x per dollar vs 1x H100 PCIe**, and 1x Blackhole beats 1x H100 SXM5 raw on MotionCor3 (`1x1` and `5x5` MRC and real `.eer`), all 6 RELION workloads (`Class2D` EM and VDAM, `Class3D` 40 A and 15 A, `InitialModel` VDAM, and `Refine3D` MPI 64 px), all 4 Blush 3D U-Net sizes (`128^3` through `360^3`) plus the RELION hook, Topaz-Denoise (`unet` and `unet-small`), and `ClassRanker v1.0` (`B=64` and `B=256`).
 
 | Workload | 1x Blackhole | 1x H100 Stock | 1x H100 Best Fair | Raw vs Fair | Workstation Perf/$ (QuietBox 2 vs H100 PCIe) | Server Perf/$ (Galaxy vs DGX H100*) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -116,8 +114,6 @@ On a workstation per-chip basis (`$2,500/chip` in a `$10k` QuietBox 2 vs `$25,00
 | **Topaz `resnet8_u64` dense `s=8`** | 233.48 mic/s | 44.57 mic/s | **325.17 mic/s** (`bf16 B=8`) | 0.72x (**5.24x** vs stock) | **7.19x** | **9.79x*** |
 | **RELION `ClassRanker v1.0`** (`B=64` / `B=256`) | **244,154 / 334,570 cls/s** | 58,601 cls/s (`B=64`) | 133,686 (`B=64`) / 215,359 (`B=256`) | **1.83x / 1.55x** | **18.27x / 15.54x** | **24.90x / 21.18x*** |
 | **2D FFT box=256 C2C** (on-device) | 794.0k img/s | 1,401.7k (fp32) | **2,113.4k img/s** (fp16) | 0.38x | **3.75x** | **5.12x*** |
-| **Bayesian Polish `128x40`** (CPU-only in RELION) | **28,854 fr/s** | 761 fr/s (224-core Xeon) | 761 fr/s (CPU-only) | **37.9x** vs host CPU | n/a | n/a |
-| **CTF Refine `256`** defocus / all 4 (CPU-only) | **3,933 / 2,704 ptcl/s** | 113 / 64 ptcl/s (Xeon) | 113 / 64 ptcl/s (CPU-only) | **34.9x / 42.4x** vs host CPU | n/a | n/a |
 
 Where 1x H100 SXM5 wins on raw single-chip latency: large-batch Topaz picking (`s=4`, `s=8`) and HBM3-bandwidth-bound Box-256 2D FFT (where Blackhole hits 99.9% of physical GDDR6 roofline at `794.0k img/s`), while Blackhole still leads by **3.75x to 7.92x/$** (QuietBox 2 vs H100 PCIe) and **5.12x to 10.80x/$** (Galaxy vs DGX H100).
 
@@ -232,14 +228,3 @@ End-to-end Blackhole MotionCor3 (`tt-cryo motioncorr --backend blackhole`, `40x4
 | Patch (`5x5`) | **1.44 s/movie** | 3.155 s/movie (1,141 mov/hr) | **9,993.3 movies/hr** | 0.0014 px | 0.999975 | 1343 to 1350 MHz |
 
 This easily outpaces microscope-side 500 to 1,000 movies/hr acquisition on a 4-chip QuietBox 2 (10.19x / 12.50x faster than 16-core CPU, and **2.56x / 2.19x faster raw** than native UCSF MotionCor3 on 1x H100 SXM5) with sub-0.002 px shift parity against CPU reference. On real 5-movie EMPIAR-10424 Falcon 4 `.eer` movies on 1x Blackhole (active AICLK 1343 to 1350 MHz), Blackhole runs `1x1` in **1.24 s** (`2.77x` raw vs H100 `3.44 s`, `0.01022 px` median shift error vs native CUDA MotionCor3, DW PCC `0.9970`) and `5x5` in **1.63 s** (`2.09x` raw vs H100 `3.41 s`, `0.04402 px` median shift error); across 4 chips end-to-end (including disk EER decode, gain, dose weighting, and async MRC write), QuietBox 2 sustains **3,095 movies/hr** (`2,683 mov/hr` cold 32-movie batch, `5,158 mov/hr` compute capacity) with **0.01027 px** pooled median shift agreement (dose-weighted PCC `0.99943` mean). Blackhole `.eer` figures: [`benchmarks/motioncor3/results_eer_blackhole.json`](../benchmarks/motioncor3/results_eer_blackhole.json); the 4-chip run predates the wave-26 kernels, so it is a conservative figure. Native H100 SXM5 reference timings for K2 (`3838x3710`, 24 fr: 2.06 / 2.14 s), K3 (`5760x4092`, 40 fr: 3.90 / 4.01 s), and real EMPIAR-10424 Falcon 4 `.eer` movies (3.44 / 3.41 s, 1,046 / 1,055 mov/hr) are recorded in [`benchmarks/h100/results_h100.json`](../benchmarks/h100/results_h100.json).
-
-## 6. Bayesian Polishing & CTF Refinement (1x Blackhole vs 16-Core Host CPU)
-
-Measured on 1x Blackhole p300c (QuietBox 2, active AICLK 1350 MHz, min sampled >= 1312 MHz) versus the float64 16-core host CPU reference (`results/polish_ctf_qb2.json`). Full usage and parity breakdown live in [`docs/polish-ctf.md`](polish-ctf.md).
-
-| Workload | 1x Blackhole | 16-Core CPU | 1-Chip Speedup | 100k Particles (1x Blackhole / 4x QuietBox 2 / 32x Galaxy) | Parity vs fp64 |
-|---|---:|---:|---:|---:|---|
-| Polish `box 128`, 40 fr (256 ptcl) | **0.35 s** (28,854 fr/s) | 11.77 s (870 fr/s) | **33.17x** (17.27x xcorr) | 2.3 / 0.6 / 0.07 min | Shift RMS 0.00037 px, PCC 0.999999 |
-| Polish `box 256`, 40 fr (128 ptcl) | **0.37 s** (13,729 fr/s) | 18.67 s (274 fr/s) | **50.05x** (46.09x xcorr) | 4.9 / 1.2 / 0.15 min | Shift RMS 0.00035 px, PCC 0.999999 |
-| CTF Refine `box 256`, defocus (1,024 ptcl) | **0.26 s** (3,933 ptcl/s) | 5.87 s (174 ptcl/s) | **22.55x** | 0.4 / 0.1 / 0.01 min | Defocus RMS 0.0150 A, 0 NaNs |
-| CTF Refine `box 256`, all 4 modes (1,024 ptcl) | **0.38 s** (2,704 ptcl/s) | 10.16 s (101 ptcl/s) | **26.82x** | 0.6 / 0.15 / 0.02 min | Beam tilt 0.000002 mrad, mag 0.000005% |
