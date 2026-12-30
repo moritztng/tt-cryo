@@ -206,5 +206,5 @@ def test_stages_run_with_this_interpreter_not_path(monkeypatch):
 
 @pytest.mark.parametrize("preset,device", [("cpu", "cpu"), ("workstation", "blackhole")])
 def test_plan_pipeline_relion_stage_device_follows_preset(tmp_path: Path, preset, device):
-    plan = plan_pipeline("particles.star", tmp_path / "out", stages=["classify2d"], preset=preset)
+    plan = plan_pipeline("particles.star", tmp_path / "out", stages=["classify2d"], preset=preset, particle_diameter=120)
     assert plan.steps[0].device == device

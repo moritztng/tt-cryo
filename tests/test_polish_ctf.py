@@ -256,7 +256,8 @@ def test_cli_and_pipeline_integration(capsys, tmp_path: Path):
     assert d2["modes"]["fit_aberrations"] is True
     assert d2["modes"]["fit_aniso_mag"] is True
 
-    plan = plan_pipeline("particles.star", tmp_path / "pipe", stages=["refine", "ctf-refine", "polish"], chip=2)
+    plan = plan_pipeline("particles.star", tmp_path / "pipe", stages=["refine", "ctf-refine", "polish"], chip=2,
+                         particle_diameter=120, ref="ref.mrc", movies_dir="movies")
     assert [s.stage for s in plan.steps] == ["refine", "ctf-refine", "polish"]
     assert plan.steps[1].expected_output.endswith("particles_ctf_refine.star")
     assert plan.steps[2].expected_output.endswith("shiny.star")
