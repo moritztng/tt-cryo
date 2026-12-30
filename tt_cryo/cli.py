@@ -884,6 +884,18 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
     if getattr(args, "vdam", False) and "--grad" not in relion_args:
         relion_args = ["--grad", *relion_args]
 
+    # RELION's gradient (VDAM) algorithm refuses the MPI build, even with a single rank.
+    if "--grad" in relion_args:
+        if args.ranks > 1 and not args.dry_run:
+            msg = f"RELION VDAM (--grad) does not support MPI; {stage} needs --ranks 1."
+            _emit(stage, {"status": "error", "stage": stage, "error": msg}, args.json, [f"error: {msg}"],
+                  exit_code=EXIT_USAGE, error=msg, args=args)
+            return EXIT_USAGE
+        if str(relion_bin).endswith("_mpi"):
+            serial = str(relion_bin)[: -len("_mpi")]
+            if Path(serial).is_file() or shutil.which(serial):
+                relion_bin = serial
+
     # Input STAR preflight validation before launching RELION
     if not args.dry_run:
         in_star = _extract_relion_input_star(relion_args)
@@ -1271,6 +1283,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
             relion_bin=args.relion_bin,
             threads=args.threads,
             ranks=args.ranks,
+            particle_diameter=args.particle_diameter,
+            ref=args.ref,
+            movies_dir=args.movies_dir,
+            n_classes2d=args.classes_2d,
+            n_classes3d=args.classes_3d,
+            sym=args.sym,
+            ini_high=args.ini_high,
         )
     except ValueError as exc:
         msg = str(exc)
@@ -1561,6 +1580,13 @@ def build_parser() -> AXArgumentParser:
         default=None,
         help="Runtime preset for RELION stages (auto-selected from detected chips if omitted).",
     )
+    p_run.add_argument("--particle-diameter", type=float, help="Particle mask diameter in Angstrom (required for RELION stages).")
+    p_run.add_argument("--ref", help="3D reference map for classify3d/refine when init-model is not in --stages.")
+    p_run.add_argument("--movies-dir", help="Directory with raw movie stacks (required for polish).")
+    p_run.add_argument("--classes-2d", type=int, default=50, help="2D classes (default: 50).")
+    p_run.add_argument("--classes-3d", type=int, default=3, help="3D classes (default: 3).")
+    p_run.add_argument("--sym", default="C1", help="Point group for classify3d and refine (default: C1).")
+    p_run.add_argument("--ini-high", type=float, default=40.0, help="Low-pass for the 3D reference in Angstrom (default: 40).")
     p_run.add_argument("--blush", action="store_true", help="Enable Blush regularization during refine.")
     p_run.add_argument("--chip", type=int, default=0, help="Tenstorrent device index for neural stages (default: 0).")
     p_run.add_argument("--relion-bin", help="Path to relion_refine_mpi / relion_refine for RELION stages.")

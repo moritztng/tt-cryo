@@ -20,6 +20,7 @@ from tt_cryo.ax import (
     dumps_strict_json,
     evaluate_qc,
 )
+from tt_cryo.io.star import read_star
 
 RECEIPT_FILENAME = ".tt_cryo_receipt.json"
 
@@ -44,6 +45,40 @@ _PREPROCESS_STAGES = frozenset({"motioncorr", "ctf", "extract"})
 _NEURAL_STAGES = frozenset({"denoise", "pick", "rank", "blush"})
 _POLISH_STAGES = frozenset({"ctf-refine", "polish"})
 _RELION_STAGES = frozenset({"classify2d", "init-model", "classify3d", "refine"})
+
+# Iteration counts fix the names RELION gives its outputs (run_it200_*, run_it025_*).
+_VDAM_ITERS = 200
+_CLASS3D_ITERS = 25
+
+_CTF_ARGS = ["--ctf", "--zero_mask", "--norm", "--scale", "--oversampling", "1"]
+
+
+def _relion_stage_args(
+    stage: str, *, ref: str | None, n_classes2d: int, n_classes3d: int, sym: str, ini_high: float
+) -> list[str]:
+    """RELION arguments for one stage, beyond --i, --o and --particle_diameter."""
+    if stage == "classify2d":
+        return [
+            "--iter", str(_VDAM_ITERS), "--K", str(n_classes2d), "--tau2_fudge", "2", *_CTF_ARGS,
+            "--center_classes", "--psi_step", "12", "--offset_range", "5", "--offset_step", "2",
+        ]
+    if stage == "init-model":
+        # Ab-initio runs in C1; symmetry is imposed by the later 3D stages.
+        return [
+            "--denovo_3dref", "--iter", str(_VDAM_ITERS), "--K", "1", "--sym", "C1",
+            "--tau2_fudge", "4", *_CTF_ARGS, "--flatten_solvent", "--pad", "1",
+            "--healpix_order", "1", "--offset_range", "6", "--offset_step", "2", "--auto_sampling",
+        ]
+    shared = [
+        "--ref", str(ref), "--ini_high", f"{ini_high:g}", "--sym", sym, *_CTF_ARGS,
+        "--flatten_solvent", "--healpix_order", "2", "--offset_range", "5", "--offset_step", "2",
+    ]
+    if stage == "classify3d":
+        return [*shared, "--iter", str(_CLASS3D_ITERS), "--K", str(n_classes3d), "--tau2_fudge", "4"]
+    return [
+        *shared, "--auto_refine", "--split_random_halves",
+        "--auto_local_healpix_order", "4", "--low_resol_join_halves", "40",
+    ]
 
 
 @dataclass(frozen=True)
@@ -215,6 +250,13 @@ def plan_pipeline(
     relion_bin: str | None = None,
     threads: int | None = None,
     ranks: int | None = None,
+    particle_diameter: float | None = None,
+    ref: str | None = None,
+    movies_dir: str | None = None,
+    n_classes2d: int = 50,
+    n_classes3d: int = 3,
+    sym: str = "C1",
+    ini_high: float = 40.0,
 ) -> PipelinePlan:
     """Build a STAR-native stage plan without executing external tools."""
     selected = list(stages) if stages else list(STAGES)
@@ -224,14 +266,40 @@ def plan_pipeline(
             f"Unknown pipeline stage(s): {', '.join(unknown)}. Valid: {', '.join(ALL_STAGES)}"
         )
 
+    missing: list[str] = []
+    relion_selected = [s for s in selected if s in _RELION_STAGES]
+    if relion_selected and particle_diameter is None:
+        missing.append(f"--particle-diameter (mask diameter in Angstrom, for {', '.join(relion_selected)})")
+    have_map = ref is not None
+    for s in selected:
+        if s in ("classify3d", "refine") and not have_map:
+            missing.append(f"--ref (3D reference map for {s}; or include init-model in --stages)")
+            break
+        have_map = have_map or s == "init-model"
+    if "polish" in selected and movies_dir is None:
+        missing.append("--movies-dir (raw movie stacks for polish)")
+    if missing:
+        raise ValueError("Missing for the selected stages: " + "; ".join(missing))
+
     base = Path(out_dir)
     current_input = str(input_star)
     micrographs_input = current_input
     coords_input: str | None = None
+    ref_map = ref
+    class2d_dir: str | None = None
+    # Gold-standard half maps come from refine; without it in the plan, from the
+    # directory of the input STAR (a finished Refine3D job).
+    refine_dir = Path(current_input).parent
     steps: list[PipelineStep] = []
 
     for idx, stage in enumerate(selected, start=1):
         stage_dir = base / f"{idx:02d}_{stage}"
+        # rank reads the 2D classification job; every other stage reads the particles.
+        stage_input = (class2d_dir or current_input) if stage == "rank" else current_input
+        half_maps = [
+            "--half1", str(refine_dir / "run_half1_class001_unfil.mrc"),
+            "--half2", str(refine_dir / "run_half2_class001_unfil.mrc"),
+        ]
         if stage in _PREPROCESS_STAGES:
             dev = "cpu"
             if stage == "extract":
@@ -310,7 +378,7 @@ def plan_pipeline(
                 "tt-cryo",
                 stage,
                 "--i",
-                current_input,
+                stage_input,
                 "--o",
                 str(stage_dir),
                 "--chip",
@@ -339,6 +407,7 @@ def plan_pipeline(
                     "--fit-beamtilt",
                     "--fit-aberrations",
                     "--fit-aniso-mag",
+                    *half_maps,
                     "--chip",
                     str(chip),
                 ]
@@ -352,6 +421,9 @@ def plan_pipeline(
                     "--o",
                     str(stage_dir),
                     "--polish",
+                    "--movies-dir",
+                    str(movies_dir),
+                    *half_maps,
                     "--chip",
                     str(chip),
                 ]
@@ -362,28 +434,51 @@ def plan_pipeline(
                 cmd.extend(["--relion-bin", relion_bin])
             if threads is not None:
                 cmd.extend(["--threads", str(threads)])
-            if ranks is not None:
+            if ranks is not None and stage not in ("classify2d", "init-model"):
                 cmd.extend(["--ranks", str(ranks)])
             if stage == "refine" and blush:
                 cmd.append("--blush")
+            if stage in ("classify2d", "init-model"):
+                cmd.append("--vdam")
             cmd.extend(["--", "--i", current_input, "--o", str(stage_dir / "run")])
+            cmd.extend(["--particle_diameter", f"{particle_diameter:g}"])
+            cmd.extend(
+                _relion_stage_args(
+                    stage,
+                    ref=ref_map,
+                    n_classes2d=n_classes2d,
+                    n_classes3d=n_classes3d,
+                    sym=sym,
+                    ini_high=ini_high,
+                )
+            )
             if stage == "classify2d":
                 # rank accepts the classify2d directory directly (*model.star / *data.star)
                 next_output = str(stage_dir)
+                class2d_dir = next_output
+            elif stage == "init-model":
+                next_output = str(stage_dir / f"run_it{_VDAM_ITERS:03d}_class001.mrc")
+                ref_map = next_output
+            elif stage == "classify3d":
+                next_output = str(stage_dir / f"run_it{_CLASS3D_ITERS:03d}_data.star")
+                ref_map = str(stage_dir / f"run_it{_CLASS3D_ITERS:03d}_class001.mrc")
             else:
                 next_output = str(stage_dir / "run_data.star")
+                refine_dir = stage_dir
 
         steps.append(
             PipelineStep(
                 stage=stage,
                 device=dev,
-                input_path=current_input,
+                input_path=stage_input,
                 output_dir=str(stage_dir),
                 expected_output=next_output,
                 command=cmd,
             )
         )
-        current_input = next_output
+        # classify2d yields classes and init-model a map: neither replaces the particles.
+        if stage not in ("classify2d", "init-model"):
+            current_input = next_output
 
     return PipelinePlan(
         input_star=str(input_star),
@@ -401,8 +496,36 @@ def _stage_output_ready(step: PipelineStep) -> bool:
     if step.stage == "pick":
         return expected.is_dir() and any(expected.glob("*_topaz.star"))
     if step.stage == "classify2d":
-        return expected.is_dir() and any(expected.glob("*_data.star"))
+        return (expected / f"run_it{_VDAM_ITERS:03d}_data.star").is_file()
     return expected.is_file()
+
+
+def _step_fingerprint(step: PipelineStep) -> str:
+    """Fingerprint the stage input plus any map inputs named on its command line."""
+    parts = [compute_input_fingerprint(step.input_path)]
+    for flag, value in zip(step.command, step.command[1:]):
+        if flag in ("--ref", "--half1", "--half2"):
+            parts.append(compute_input_fingerprint(value))
+    return ":".join(parts)
+
+
+def _most_populated_class_ref(cmd: list[str]) -> list[str]:
+    """Point refine's --ref at the largest 3D class instead of blindly at class001."""
+    if "--ref" not in cmd:
+        return cmd
+    i = cmd.index("--ref") + 1
+    ref = Path(cmd[i])
+    suffix = f"run_it{_CLASS3D_ITERS:03d}_"
+    model = ref.parent / f"{suffix}model.star"
+    if not ref.name.startswith(suffix) or not model.is_file():
+        return cmd
+    block = read_star(model).get("model_classes")
+    if block is None or not block.rows:
+        return cmd
+    best = max(block.rows, key=lambda r: float(r["_rlnClassDistribution"]))
+    out = list(cmd)
+    out[i] = str(best["_rlnReferenceImage"])
+    return out
 
 
 def _stage_resume_ready(step: PipelineStep, input_fingerprint: str) -> tuple[bool, str]:
@@ -465,7 +588,7 @@ def run_pipeline(
         out_dir = Path(step.output_dir)
         expected = Path(step.expected_output)
         rpath = receipt_path_for(step)
-        in_fp = compute_input_fingerprint(step.input_path)
+        in_fp = _step_fingerprint(step)
 
         if resume:
             can_skip, reason = _stage_resume_ready(step, in_fp)
@@ -493,6 +616,8 @@ def run_pipeline(
         out_dir.mkdir(parents=True, exist_ok=True)
 
         cmd = list(step.command)
+        if step.stage == "refine":
+            cmd = _most_populated_class_ref(cmd)
         if cmd and cmd[0] == "tt-cryo":
             cmd = [*cli_prefix, *cmd[1:]]
 

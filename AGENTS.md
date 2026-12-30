@@ -67,7 +67,7 @@ tt-cryo classify3d --preset workstation --dry-run --json -- --i particles.star -
 tt-cryo refine --preset galaxy --ranks 9 --threads 288 --pool 12 --blush --dry-run --json -- --i particles.star --o Refine3D/job010/run
 tt-cryo ctf-refine --i Refine3D/job010/run_data.star --half1 half1.mrc --half2 half2.mrc --o CtfRefine/job011 --fit-defocus --fit-beamtilt --fit-aberrations --fit-aniso-mag --chip 0 --dry-run --json
 tt-cryo polish --i Refine3D/job010/run_data.star --movies-dir Movies/ --half1 half1.mrc --half2 half2.mrc --o Polish/job012 --polish --chip 0 --dry-run --json
-tt-cryo run --i movies.star --o pipeline_out --preset workstation --blush --resume --dry-run --json
+tt-cryo run --i movies.star --o pipeline_out --preset workstation --particle-diameter 200 --movies-dir Movies/ --blush --resume --dry-run --json
 tt-cryo live start --watch ./movies --out ./live_out --devices 0,1,2,3 --dry-run --json
 ```
 

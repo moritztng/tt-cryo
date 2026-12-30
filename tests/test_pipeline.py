@@ -20,6 +20,8 @@ def test_plan_pipeline_default_and_flags(tmp_path: Path):
         relion_bin="/opt/relion/relion_refine_mpi",
         threads=16,
         ranks=3,
+        particle_diameter=200,
+        movies_dir="Movies",
     )
     assert [s.stage for s in plan.steps] == list(STAGES)
     pick_step = next(s for s in plan.steps if s.stage == "pick")
@@ -113,3 +115,80 @@ def test_run_pipeline_stops_on_stage_failure(tmp_path: Path):
     assert results[0].stage == "denoise"
     assert results[0].status == "error"
     assert err is not None and "denoise" in err
+
+
+def _arg(cmd: list[str], flag: str) -> str:
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_plan_relion_stages_have_runnable_args(tmp_path: Path):
+    plan = plan_pipeline("movies.star", tmp_path / "p", particle_diameter=180, movies_dir="Movies")
+    steps = {s.stage: s for s in plan.steps}
+    for stage in ("classify2d", "init-model", "classify3d", "refine"):
+        assert _arg(steps[stage].command, "--particle_diameter") == "180"
+        assert "--ctf" in steps[stage].command
+    assert "--vdam" in steps["classify2d"].command and _arg(steps["classify2d"].command, "--K") == "50"
+    assert "--vdam" in steps["init-model"].command and "--denovo_3dref" in steps["init-model"].command
+
+    init_map = steps["init-model"].expected_output
+    assert init_map.endswith("run_it200_class001.mrc")
+    # init-model writes a map, so classify3d still reads the ranked particles.
+    assert _arg(steps["classify3d"].command, "--i") == steps["rank"].expected_output
+    assert _arg(steps["classify3d"].command, "--ref") == init_map
+    assert steps["classify3d"].expected_output.endswith("run_it025_data.star")
+    assert _arg(steps["refine"].command, "--i") == steps["classify3d"].expected_output
+    assert "--auto_refine" in steps["refine"].command and "--split_random_halves" in steps["refine"].command
+
+    refine_dir = Path(steps["refine"].output_dir)
+    for stage in ("ctf-refine", "polish"):
+        assert _arg(steps[stage].command, "--half1") == str(refine_dir / "run_half1_class001_unfil.mrc")
+        assert _arg(steps[stage].command, "--half2") == str(refine_dir / "run_half2_class001_unfil.mrc")
+    assert _arg(steps["polish"].command, "--movies-dir") == "Movies"
+
+
+@pytest.mark.parametrize(
+    ("stages", "flag"),
+    [(["classify2d"], "--particle-diameter"), (["refine"], "--ref"), (["polish"], "--movies-dir")],
+)
+def test_plan_names_the_missing_flag(tmp_path: Path, stages: list[str], flag: str):
+    with pytest.raises(ValueError, match=flag):
+        plan_pipeline("in.star", tmp_path, stages=stages)
+
+
+def test_run_pipeline_refines_from_most_populated_class(tmp_path: Path):
+    inp = tmp_path / "particles.star"
+    inp.write_text("data_\n")
+    plan = plan_pipeline(
+        inp, tmp_path / "p", stages=["classify3d", "refine"], particle_diameter=200, ref="init.mrc"
+    )
+    seen: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> int:
+        seen.append(cmd)
+        prefix = Path(_arg(cmd, "--o"))
+        if "classify3d" in cmd:
+            d = prefix.parent
+            (d / "run_it025_data.star").write_text("data_\n")
+            (d / "run_it025_model.star").write_text(
+                "data_model_classes\n\nloop_\n_rlnReferenceImage #1\n_rlnClassDistribution #2\n"
+                f"{d}/run_it025_class001.mrc 0.2\n{d}/run_it025_class002.mrc 0.8\n"
+            )
+        return 0
+
+    rc, _, _ = run_pipeline(plan, runner=fake_runner)
+    assert rc == 0
+    assert _arg(seen[1], "--ref").endswith("run_it025_class002.mrc")
+
+
+def test_vdam_stages_get_no_mpi_ranks(tmp_path: Path):
+    plan = plan_pipeline(
+        "particles.star", tmp_path, stages=["classify2d", "init-model", "refine"], particle_diameter=200, ranks=5
+    )
+    assert ["--ranks" in s.command for s in plan.steps] == [False, False, True]
+
+
+def test_particles_flow_past_classify2d_without_rank(tmp_path: Path):
+    plan = plan_pipeline(
+        "particles.star", tmp_path, stages=["classify2d", "init-model"], particle_diameter=200
+    )
+    assert _arg(plan.steps[1].command, "--i") == "particles.star"

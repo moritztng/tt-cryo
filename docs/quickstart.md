@@ -136,11 +136,13 @@ Preview, execute, or resume a multi-stage workflow with `tt-cryo run`, or inspec
 tt-cryo schema --json
 
 # Dry-run the full Tenstorrent SPA pipeline
-tt-cryo run --i movies.star --o spa_run/ --preset workstation --blush --dry-run
+tt-cryo run --i movies.star --o spa_run/ --preset workstation \
+  --particle-diameter 200 --movies-dir Movies/ --blush --dry-run
 
 # Run or safely resume a subset of stages (skips stages with verified atomic receipts)
 tt-cryo run --i particles.star --o spa_run/ \
   --stages classify2d,rank,init-model,classify3d,refine,ctf-refine,polish \
+  --particle-diameter 200 --movies-dir Movies/ \
   --preset workstation --blush --resume --json
 ```
 

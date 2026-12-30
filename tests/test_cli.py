@@ -214,6 +214,10 @@ def test_pipeline_run_dry_run(capsys, tmp_path: Path):
             str(tmp_path / "pipe"),
             "--stages",
             "motioncorr,ctf,pick,refine",
+            "--particle-diameter",
+            "200",
+            "--ref",
+            "init.mrc",
             "--blush",
             "--dry-run",
             "--json",
@@ -365,3 +369,16 @@ def test_weight_download_offline_error_is_actionable(monkeypatch, tmp_path: Path
         msg = str(exc)
         assert "TT_CRYO_CACHE_DIR" in msg
         assert "--model-name" in msg
+
+
+def test_vdam_uses_serial_binary_next_to_mpi_binary(capsys, tmp_path: Path):
+    for name in ("relion_refine", "relion_refine_mpi"):
+        (tmp_path / name).write_text("#!/bin/sh\n")
+        (tmp_path / name).chmod(0o755)
+    rc, data = _run_cli(
+        ["classify2d", "--preset", "cpu", "--vdam", "--relion-bin", str(tmp_path / "relion_refine_mpi"),
+         "--dry-run", "--json", "--", "--i", "p.star", "--o", "out/run"],
+        capsys,
+    )
+    assert rc == 0
+    assert data["command"][0] == str(tmp_path / "relion_refine")

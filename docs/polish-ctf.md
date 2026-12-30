@@ -59,7 +59,8 @@ Outputs `particles_ctf_refine.star` with updated `_rlnDefocusU`, `_rlnDefocusV`,
 Both `ctf-refine` and `polish` are registered stages in `tt-cryo run`:
 
 ```bash
-tt-cryo run --i movies.star --o run01 --stages refine,ctf-refine,polish --chip 0 --dry-run
+tt-cryo run --i movies.star --o run01 --stages refine,ctf-refine,polish \
+  --ref init.mrc --particle-diameter 200 --movies-dir Movies/ --chip 0 --dry-run
 ```
 
 Use `--backend cpu` on either command to run the float64 NumPy/SciPy reference implementation on host CPU.

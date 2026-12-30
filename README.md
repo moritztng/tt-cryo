@@ -26,7 +26,7 @@ pip install -e . && tt-cryo doctor
 tt-cryo build-relion --preset standard --out ./relion-build
 
 # Preview the full pipeline, then drop --dry-run to run it
-tt-cryo run --i movies.star --o spa_run/ --preset workstation --blush --dry-run
+tt-cryo run --i movies.star --o spa_run/ --preset workstation --particle-diameter 200 --movies-dir Movies/ --blush --dry-run
 ```
 
 Setup details for workstations and Galaxy are in [docs/quickstart.md](docs/quickstart.md).
