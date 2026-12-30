@@ -424,7 +424,7 @@ def plan_pipeline(
                     str(chip),
                 ]
         else:
-            dev = "blackhole"
+            dev = "cpu" if preset == "cpu" else "blackhole"
             cmd = ["tt-cryo", stage, "--preset", preset]
             if relion_bin:
                 cmd.extend(["--relion-bin", relion_bin])

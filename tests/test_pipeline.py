@@ -202,3 +202,9 @@ def test_stages_run_with_this_interpreter_not_path(monkeypatch):
 
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/other/env/bin/" + name)
     assert resolve_cli_prefix() == [sys.executable, "-m", "tt_cryo"]
+
+
+@pytest.mark.parametrize("preset,device", [("cpu", "cpu"), ("workstation", "blackhole")])
+def test_plan_pipeline_relion_stage_device_follows_preset(tmp_path: Path, preset, device):
+    plan = plan_pipeline("particles.star", tmp_path / "out", stages=["classify2d"], preset=preset)
+    assert plan.steps[0].device == device
