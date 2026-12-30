@@ -114,6 +114,9 @@ REFINE_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
+# A healthy Blackhole card rests at this clock and rises under load, so only a lower reading is a fault.
+_IDLE_AICLK_MHZ = 800
+
 _NEURAL_STAGE_BACKENDS: dict[str, tuple[str, str]] = {
     "blush": ("tt_cryo.refine.blush", "Blush 3D U-Net map regularization"),
     "denoise": ("tt_cryo.pick.denoise", "Topaz-Denoise 2D U-Net micrograph denoising"),
@@ -162,6 +165,14 @@ def _has_package(pkg: str) -> bool:
         return importlib.util.find_spec(pkg) is not None
     except (ValueError, ModuleNotFoundError):
         return False
+
+
+def _missing_neural_deps(backend: str) -> list[tuple[str, str]]:
+    """Return (package, install hint) for each dependency a neural stage needs but cannot find."""
+    needed = [("torch", "pip install torch")]
+    if backend == "ttnn":
+        needed.append(("ttnn", "install Tenstorrent tt-metal / ttnn, or pass --backend torch to run on the CPU"))
+    return [(pkg, hint) for pkg, hint in needed if not _has_package(pkg)]
 
 
 def _cpu_scaling_driver() -> str | None:
@@ -427,11 +438,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         clocks = [d["aiclk_mhz"] for d in tt_devs if d["aiclk_mhz"] is not None]
         clk_str = f", aiclk={min(clocks)}..{max(clocks)} MHz" if clocks else ""
         add("tt_devices", "ok", f"{len(tt_devs)} device(s) under /dev/tenstorrent{clk_str}")
-        if clocks and min(clocks) < 1200:
+        if clocks and min(clocks) < _IDLE_AICLK_MHZ:
             add(
                 "aiclk_guard",
                 "warn",
-                f"minimum AICLK is {min(clocks)} MHz (< 1200 MHz; idle or throttled)",
+                f"minimum AICLK is {min(clocks)} MHz, below the {_IDLE_AICLK_MHZ} MHz idle clock",
                 "Run `tt-smi -s` to check chip clocks and reset wedged cards before timed runs.",
             )
     else:
@@ -973,9 +984,9 @@ def _run_relion_stage(args: argparse.Namespace, stage: str, require_three_ranks:
     warnings: list[str] = []
     if not args.dry_run and preset != "cpu":
         clocks = [d["aiclk_mhz"] for d in scan_devices() if d.get("aiclk_mhz") is not None]
-        if clocks and min(clocks) < 1200:
+        if clocks and min(clocks) < _IDLE_AICLK_MHZ:
             warn_msg = (
-                f"Detected Blackhole AICLK {min(clocks)} MHz (< 1200 MHz). "
+                f"Detected Blackhole AICLK {min(clocks)} MHz (below the {_IDLE_AICLK_MHZ} MHz idle clock). "
                 "Run `tt-smi -s` or `tt-cryo doctor --json` before relying on timings."
             )
             warnings.append(warn_msg)
@@ -1042,7 +1053,10 @@ def _cmd_init_model(args: argparse.Namespace) -> int:
 def _cmd_neural_stage(args: argparse.Namespace) -> int:
     stage = args.command
     mod_name, desc = _NEURAL_STAGE_BACKENDS[stage]
-    backend_available = _has_package(mod_name)
+    # Check dependencies first: probing a submodule imports its parent package, which needs torch.
+    missing = _missing_neural_deps(getattr(args, "backend", "ttnn"))
+    backend_available = not missing and _has_package(mod_name)
+    missing_msg = "; ".join(f"{pkg} not found ({hint})" for pkg, hint in missing)
 
     in_path = getattr(args, "input", None) or getattr(args, "star_file", None)
     payload: dict[str, Any] = {
@@ -1051,6 +1065,7 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
         "description": desc,
         "backend_module": mod_name,
         "backend_available": backend_available,
+        "missing_dependencies": [pkg for pkg, _ in missing],
         "input": in_path,
         "out": getattr(args, "out", None),
         "chip": args.chip,
@@ -1061,7 +1076,7 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
     if args.dry_run:
         lines = [
             f"tt-cryo {stage} (dry-run)",
-            f"  backend: {mod_name} ({'ready' if backend_available else 'not yet installed'})",
+            f"  backend: {mod_name} ({'ready' if backend_available else missing_msg or 'module not found'})",
             f"  input:   {in_path}",
             f"  out:     {getattr(args, 'out', None)}",
         ]
@@ -1069,7 +1084,7 @@ def _cmd_neural_stage(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if not backend_available:
-        msg = f"{desc} backend ({mod_name}) is not installed in this build."
+        msg = f"{desc} cannot run: {missing_msg or f'module {mod_name} not found'}."
         payload["error"] = msg
         _emit(stage, payload, args.json, [f"error: {msg}"], exit_code=EXIT_PREFLIGHT, error=msg, args=args)
         return EXIT_PREFLIGHT

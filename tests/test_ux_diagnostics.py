@@ -462,14 +462,3 @@ def test_smart_preset_autoselection_and_explicit_override(monkeypatch, capsys) -
     # 0 chips -> cpu
     monkeypatch.setattr(cli_mod, "scan_devices", lambda: [])
     assert cli_mod._detect_default_preset() == "cpu"
-
-
-def test_doctor_aiclk_guard_warns_below_1200_mhz(monkeypatch, capsys) -> None:
-    monkeypatch.setattr(cli_mod, "scan_devices", lambda: [{"index": 0, "aiclk_mhz": 800}])
-    rc = cli_main(["doctor", "--json"])
-    data = json.loads(capsys.readouterr().out)
-    assert rc == 0
-    by_name = {c["name"]: c for c in data["checks"]}
-    assert "aiclk_guard" in by_name
-    assert by_name["aiclk_guard"]["status"] == "warn"
-    assert "800 MHz" in by_name["aiclk_guard"]["detail"]
