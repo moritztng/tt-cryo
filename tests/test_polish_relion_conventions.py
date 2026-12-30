@@ -4,11 +4,11 @@ import json
 import numpy as np
 from scipy.ndimage import map_coordinates
 
-from tt_cryo.polish._common import project_volume_central_slice
+from tt_cryo.polish._common import project_volume_central_slice, rfft2_freq_grid
 from tt_cryo.io.mrc import write_mrc
 from tt_cryo.io.star import StarBlock, read_star, write_star
 from tt_cryo.pipeline.runner import plan_pipeline
-from tt_cryo.polish.bayesian import PolishConfig, polish_particles
+from tt_cryo.polish.bayesian import PolishConfig, polish_particles, polish_particles_from_arrays
 from tt_cryo.polish.ctf_refine import CtfRefineConfig, refine_ctf
 
 N, APIX = 48, 3.0
@@ -190,3 +190,29 @@ def test_mag_matrix_slices_at_mag_times_k():
     sheared = project_volume_central_slice(vol, 0.0, 0.0, 0.0, mag=np.array([[1.0, 1.0], [0.0, 1.0]]))
     for ky in range(4):
         np.testing.assert_allclose(sheared[ky, :4], plain[ky, ky : ky + 4], atol=1e-12)
+
+
+def test_ctf_grid_is_evaluated_at_mag_times_k():
+    mag = np.array([[1.01, 0.004], [0.002, 0.992]])
+    kx, ky, _ = rfft2_freq_grid(32, 1.5)
+    mx, my, m2 = rfft2_freq_grid(32, 1.5, mag)
+    np.testing.assert_allclose(mx, mag[0, 0] * kx + mag[0, 1] * ky)
+    np.testing.assert_allclose(my, mag[1, 0] * kx + mag[1, 1] * ky)
+    np.testing.assert_allclose(m2, mx * mx + my * my)
+
+
+def test_polish_fits_each_micrograph_on_its_own():
+    rng = np.random.default_rng(0)
+    refs = rng.standard_normal((8, 64, 64)).astype(np.float32)
+    drift = np.where(np.arange(8) < 4, 0.6, -0.6)  # px per frame, opposite on the two micrographs
+    f = np.arange(6) - 2.5
+    kx = np.fft.rfftfreq(64)
+    frames = np.stack(
+        [[np.fft.irfft2(np.fft.rfft2(r) * np.exp(-2j * np.pi * kx * d * t), s=r.shape) for t in f] for r, d in zip(refs, drift)]
+    ).astype(np.float32)
+    coords = np.tile([[100.0, 100.0], [300.0, 100.0], [100.0, 300.0], [300.0, 300.0]], (2, 1))
+    res = polish_particles_from_arrays(
+        frames, refs, coords, config=PolishConfig(backend="cpu"), micrographs=["a"] * 4 + ["b"] * 4
+    )
+    slope = np.polyfit(f, res.trajectories_px[:, :, 0].T, 1)[0]
+    assert np.all(np.sign(slope[:4]) == -np.sign(slope[4:])) and np.all(np.abs(slope) > 0.3)

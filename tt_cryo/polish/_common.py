@@ -266,11 +266,17 @@ def padded_fft_box(box: int) -> int:
     return max(n, 64)
 
 
-def rfft2_freq_grid(box: int, pixel_size_a: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return ``(kx, ky, k2)`` in 1/Angstrom for an ``rfft2`` grid of shape ``(box, box//2+1)``."""
+def rfft2_freq_grid(box: int, pixel_size_a: float, mag: Any = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(kx, ky, k2)`` in 1/Angstrom for an ``rfft2`` grid of shape ``(box, box//2+1)``.
+
+    ``mag`` is RELION's 2x2 ``rlnMagMat``: the CTF and even/odd aberrations of an image are evaluated at ``mag @ k``.
+    """
     ky_1d = np.fft.fftfreq(box, d=pixel_size_a).astype(np.float64)
     kx_1d = np.fft.rfftfreq(box, d=pixel_size_a).astype(np.float64)
     ky, kx = np.meshgrid(ky_1d, kx_1d, indexing="ij")
+    if mag is not None:
+        m = np.asarray(mag, dtype=np.float64)
+        kx, ky = m[0, 0] * kx + m[0, 1] * ky, m[1, 0] * kx + m[1, 1] * ky
     k2 = kx * kx + ky * ky
     return kx, ky, k2
 

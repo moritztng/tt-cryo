@@ -59,6 +59,7 @@ class CtfRefineConfig:
     fit_beamtilt: bool = False
     fit_aberrations: bool = False
     fit_aniso_mag: bool = False
+    mag_matrix: tuple[tuple[float, float], tuple[float, float]] | None = None  # input rlnMagMat
     defocus_range_a: float = 1000.0
     defocus_grid_steps: int = 64
     min_res_a: float = 30.0
@@ -249,6 +250,7 @@ def refine_defocus_per_particle(
     grid_steps: int = 64,
     min_res_a: float = 30.0,
     max_res_a: float | None = None,
+    mag: Any = None,
     device: Any = None,
     chip: int = 0,
     aiclk_samples: list[int] | None = None,
@@ -267,7 +269,7 @@ def refine_defocus_per_particle(
     ang = np.asarray(defocus_angle_deg, dtype=np.float64)
     n_part, h, _ = obs.shape
 
-    kx, ky, k2 = rfft2_freq_grid(h, pixel_size_a)
+    kx, ky, k2 = rfft2_freq_grid(h, pixel_size_a, mag)
     mask = _freq_mask(k2, pixel_size_a, min_res_a=min_res_a, max_res_a=max_res_a)
     lam = electron_wavelength_angstrom(voltage_kv)
     cs_a = float(cs_mm) * 1.0e7
@@ -550,6 +552,7 @@ def estimate_odd_aberrations(
     amp_contrast: float = 0.1,
     min_res_a: float = 30.0,
     max_res_a: float | None = None,
+    mag: Any = None,
     device: Any = None,
     chip: int = 0,
     aiclk_samples: list[int] | None = None,
@@ -559,7 +562,7 @@ def estimate_odd_aberrations(
     obs = np.asarray(obs_fft)
     ref = np.asarray(ref_fft)
     n_part, h, w_h = obs.shape
-    kx, ky, k2 = rfft2_freq_grid(h, pixel_size_a)
+    kx, ky, k2 = rfft2_freq_grid(h, pixel_size_a, mag)
     mask = _freq_mask(k2, pixel_size_a, min_res_a=min_res_a, max_res_a=max_res_a)
     k_scale = 0.5 / float(pixel_size_a)
     lam = electron_wavelength_angstrom(voltage_kv)
@@ -710,6 +713,7 @@ def estimate_even_aberrations(
     amp_contrast: float = 0.1,
     min_res_a: float = 30.0,
     max_res_a: float | None = None,
+    mag: Any = None,
     device: Any = None,
     chip: int = 0,
     aiclk_samples: list[int] | None = None,
@@ -719,7 +723,7 @@ def estimate_even_aberrations(
     obs = np.asarray(obs_fft)
     ref = np.asarray(ref_fft)
     n_part, h, _ = obs.shape
-    kx, ky, k2 = rfft2_freq_grid(h, pixel_size_a)
+    kx, ky, k2 = rfft2_freq_grid(h, pixel_size_a, mag)
     mask = _freq_mask(k2, pixel_size_a, min_res_a=min_res_a, max_res_a=max_res_a)
     k_scale = 0.5 / float(pixel_size_a)
     lam = electron_wavelength_angstrom(voltage_kv)
@@ -907,6 +911,7 @@ def estimate_aniso_mag(
     amp_contrast: float = 0.1,
     min_res_a: float = 30.0,
     max_res_a: float | None = None,
+    mag: Any = None,
     device: Any = None,
     chip: int = 0,
     aiclk_samples: list[int] | None = None,
@@ -916,7 +921,7 @@ def estimate_aniso_mag(
     obs = np.asarray(obs_fft)
     ref = np.asarray(ref_fft)
     n_part, h, _ = obs.shape
-    kx, ky, k2 = rfft2_freq_grid(h, pixel_size_a)
+    kx, ky, k2 = rfft2_freq_grid(h, pixel_size_a, mag)
     mask = _freq_mask(k2, pixel_size_a, min_res_a=min_res_a, max_res_a=max_res_a)
     mask[0, :] = False
     mask[-1, :] = False
@@ -1498,6 +1503,7 @@ def _get_ctf_static_tensors(
         box,
         w_pad,
         float(cfg.pixel_size_a),
+        cfg.mag_matrix,
         float(cfg.voltage_kv),
         float(cfg.cs_mm),
         float(cfg.amp_contrast),
@@ -1524,7 +1530,7 @@ def _get_ctf_static_tensors(
                 except Exception:
                     pass
 
-    kx, ky, k2 = rfft2_freq_grid(box, cfg.pixel_size_a)
+    kx, ky, k2 = rfft2_freq_grid(box, cfg.pixel_size_a, cfg.mag_matrix)
     mask = _freq_mask(k2, cfg.pixel_size_a, min_res_a=cfg.min_res_a, max_res_a=cfg.max_res_a)
     aniso_mask = mask.copy()
     aniso_mask[0, :] = False
@@ -2082,6 +2088,7 @@ def refine_ctf_from_arrays(
                 dv_cur,
                 ang,
                 pixel_size_a=cfg.pixel_size_a,
+                mag=cfg.mag_matrix,
                 voltage_kv=cfg.voltage_kv,
                 cs_mm=cfg.cs_mm,
                 amp_contrast=cfg.amp_contrast,
@@ -2104,7 +2111,7 @@ def refine_ctf_from_arrays(
         shared_cg: Any = None
         shared_mask: np.ndarray | None = None
         if active_dev is not None and n_post_modes >= 2:
-            kx_s, ky_s, k2_s = rfft2_freq_grid(box, cfg.pixel_size_a)
+            kx_s, ky_s, k2_s = rfft2_freq_grid(box, cfg.pixel_size_a, cfg.mag_matrix)
             shared_mask = _freq_mask(k2_s, cfg.pixel_size_a, min_res_a=cfg.min_res_a, max_res_a=cfg.max_res_a)
             lam_s = electron_wavelength_angstrom(cfg.voltage_kv)
             cs_s = float(cfg.cs_mm) * 1.0e7
@@ -2156,7 +2163,7 @@ def refine_ctf_from_arrays(
             )
             if acc is not None:
                 used_fast_post = True
-                kx, ky, _ = rfft2_freq_grid(box, cfg.pixel_size_a)
+                kx, ky, _ = rfft2_freq_grid(box, cfg.pixel_size_a, cfg.mag_matrix)
                 k_scale = 0.5 / float(cfg.pixel_size_a)
                 kx_m, ky_m = kx[shared_mask], ky[shared_mask]
                 c_odd = np.ones(kx_m.size, dtype=np.float64)
@@ -2199,6 +2206,7 @@ def refine_ctf_from_arrays(
                     dv_cur,
                     ang,
                     pixel_size_a=cfg.pixel_size_a,
+                    mag=cfg.mag_matrix,
                     voltage_kv=cfg.voltage_kv,
                     cs_mm=cfg.cs_mm,
                     amp_contrast=cfg.amp_contrast,
@@ -2210,7 +2218,7 @@ def refine_ctf_from_arrays(
                     precomputed_sin=shared_sg,
                 )
                 if cfg.fit_aberrations or cfg.fit_aniso_mag:
-                    kx, ky, _ = rfft2_freq_grid(box, cfg.pixel_size_a)
+                    kx, ky, _ = rfft2_freq_grid(box, cfg.pixel_size_a, cfg.mag_matrix)
                     k_scale = 0.5 / float(cfg.pixel_size_a)
                     odd_phase = np.tensordot(odd_z, odd_zernike_basis(kx, ky, k_scale), axes=([0], [0]))
                     dephase = np.exp(-1j * odd_phase)
@@ -2227,6 +2235,7 @@ def refine_ctf_from_arrays(
                     dv_cur,
                     ang,
                     pixel_size_a=cfg.pixel_size_a,
+                    mag=cfg.mag_matrix,
                     voltage_kv=cfg.voltage_kv,
                     cs_mm=cfg.cs_mm,
                     amp_contrast=cfg.amp_contrast,
@@ -2246,6 +2255,7 @@ def refine_ctf_from_arrays(
                     dv_cur,
                     ang,
                     pixel_size_a=cfg.pixel_size_a,
+                    mag=cfg.mag_matrix,
                     voltage_kv=cfg.voltage_kv,
                     cs_mm=cfg.cs_mm,
                     amp_contrast=cfg.amp_contrast,
@@ -2370,6 +2380,7 @@ def refine_ctf(
         ref_ffts[idx] = particle_reference_slice(fft1 if subset == 1 else fft2, rot, tilt, psi, mag)
 
     run_cfg = CtfRefineConfig(
+        mag_matrix=None if mag is None else tuple(map(tuple, mag.tolist())),
         fit_defocus=cfg.fit_defocus,
         fit_beamtilt=cfg.fit_beamtilt,
         fit_aberrations=cfg.fit_aberrations,

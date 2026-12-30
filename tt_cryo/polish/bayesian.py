@@ -499,6 +499,25 @@ def reextract_polished_particles(
     return polished
 
 
+def _trajectories_per_micrograph(
+    cc_patches: np.ndarray,
+    coords_angst: np.ndarray,
+    micrographs: list[str] | None,
+    *,
+    precomputed_spatial: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    **kwargs: Any,
+) -> np.ndarray:
+    """Run :func:`estimate_trajectories_gp` once per micrograph: particles only share motion within one."""
+    names = np.asarray(micrographs if micrographs is not None else [""] * len(coords_angst))
+    if len(np.unique(names)) == 1:
+        return estimate_trajectories_gp(cc_patches, coords_angst, precomputed_spatial=precomputed_spatial, **kwargs)
+    out = np.empty((*cc_patches.shape[:2], 2), dtype=np.float64)
+    for name in np.unique(names):
+        idx = np.flatnonzero(names == name)
+        out[idx] = estimate_trajectories_gp(cc_patches[idx], coords_angst[idx], **kwargs)
+    return out
+
+
 def polish_particles_from_arrays(
     frames: np.ndarray,
     refs: np.ndarray,
@@ -506,8 +525,12 @@ def polish_particles_from_arrays(
     *,
     config: PolishConfig | None = None,
     device: Any = None,
+    micrographs: list[str] | None = None,
 ) -> PolishResult:
-    """Run Blackhole or CPU Bayesian Polishing directly on in-memory arrays."""
+    """Run Blackhole or CPU Bayesian Polishing directly on in-memory arrays.
+
+    ``micrographs`` names each particle's micrograph; without it all particles are taken to share one.
+    """
     cfg = config or PolishConfig()
     t_total0 = time.perf_counter()
     n_part, n_frames, h, w = frames.shape
@@ -572,9 +595,10 @@ def polish_particles_from_arrays(
             t_gp0 = time.perf_counter()
             if precomp_thread is not None:
                 precomp_thread.join()
-            trajectories = estimate_trajectories_gp(
+            trajectories = _trajectories_per_micrograph(
                 cc_patches,
                 coords_angst,
+                micrographs,
                 s_vel=cfg.s_vel,
                 s_div=cfg.s_div,
                 s_acc=cfg.s_acc,
@@ -680,6 +704,7 @@ def train_polish_params(
     out_dir: str | Path | None = None,
     device: Any = None,
     max_evals: int = 18,
+    micrographs: list[str] | None = None,
 ) -> TrainResult:
     """Empirically optimize ``(s_vel, s_div, s_acc)`` on a subset of particles (--train)."""
     cfg = config or PolishConfig()
@@ -719,9 +744,10 @@ def train_polish_params(
             sv = float(np.clip(math.exp(log_params[0]), 0.02, 5.0))
             sd = float(np.clip(math.exp(log_params[1]), 200.0, 50000.0))
             sa = float(np.clip(math.exp(log_params[2]), 0.1, 20.0))
-            traj = estimate_trajectories_gp(
+            traj = _trajectories_per_micrograph(
                 cc_patches,
                 coords_angst,
+                micrographs,
                 s_vel=sv,
                 s_div=sd,
                 s_acc=sa,
@@ -831,6 +857,7 @@ def _build_reference_projections(
     voltage_kv: float,
     cs_mm: float,
     amp_contrast: float,
+    mag: np.ndarray | None = None,
 ) -> np.ndarray:
     """Project gold-standard half-maps along particle Euler angles and apply per-particle CTF."""
     v1, _ = read_mrc(half1_path)
@@ -842,7 +869,7 @@ def _build_reference_projections(
     box = v1.shape[0]
     fft1 = reference_volume_fft(v1)
     fft2 = fft1 if v2 is v1 else reference_volume_fft(v2)
-    kx, ky, _ = rfft2_freq_grid(box, pixel_size_a)
+    kx, ky, _ = rfft2_freq_grid(box, pixel_size_a, mag)
 
     refs = np.empty((len(particles_rows), box, box), dtype=np.float32)
     for idx, row in enumerate(particles_rows):
@@ -854,7 +881,7 @@ def _build_reference_projections(
         dv = float(row.get("_rlnDefocusV", du))
         ang = float(row.get("_rlnDefocusAngle", 0.0))
         vfft = fft1 if subset == 1 else fft2
-        proj_f = particle_reference_slice(vfft, rot, tilt, psi)
+        proj_f = particle_reference_slice(vfft, rot, tilt, psi, mag)
         ctf = eval_ctf_2d(
             kx,
             ky,
@@ -903,7 +930,9 @@ def polish_particles(
     mov_root = Path(movies_dir) if movies_dir is not None else star_path.parent
     frames, coords_px = _extract_particle_movie_frames(rows, mov_root, box, pixel_size_a)
     coords_angst = coords_px * pixel_size_a
+    micrographs = [str(r.get("_rlnMicrographName", "")) for r in rows]
 
+    mag = np.array([[float(opt_row.get(f"_rlnMagMat{r}{c}", float(r == c))) for c in range(2)] for r in range(2)])
     if half1_map is not None:
         refs = _build_reference_projections(
             rows,
@@ -914,6 +943,7 @@ def polish_particles(
             voltage_kv=voltage_kv,
             cs_mm=cs_mm,
             amp_contrast=amp_contrast,
+            mag=None if np.array_equal(mag, np.eye(2)) else mag,
         )
     else:
         refs = np.mean(frames, axis=1).astype(np.float32)
@@ -935,9 +965,13 @@ def polish_particles(
     )
 
     if train_only:
-        return train_polish_params(frames, refs, coords_angst, config=run_cfg, out_dir=out_path, device=device)
+        return train_polish_params(
+            frames, refs, coords_angst, config=run_cfg, out_dir=out_path, device=device, micrographs=micrographs
+        )
 
-    result = polish_particles_from_arrays(frames, refs, coords_angst, config=run_cfg, device=device)
+    result = polish_particles_from_arrays(
+        frames, refs, coords_angst, config=run_cfg, device=device, micrographs=micrographs
+    )
 
     mrcs_file = out_path / "shiny.mrcs"
     write_mrc(mrcs_file, result.polished_particles.astype(np.float32), voxel_size=pixel_size_a)
