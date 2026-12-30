@@ -1,5 +1,6 @@
 """ctf-refine and polish read RELION's conventions, checked against data built independently of them."""
 
+import json
 import numpy as np
 from scipy.ndimage import map_coordinates
 
@@ -164,3 +165,16 @@ def test_defocus_only_keeps_earlier_aberrations_and_every_optics_group(tmp_path)
     assert [int(float(r["_rlnOpticsGroup"])) for r in out.rows] == [1, 2]
     assert [float(r["_rlnBeamTiltX"]) for r in out.rows] == [0.25, 0.25]
     assert "_rlnOddZernike" not in out.columns and "_rlnMagMatrix00" not in out.columns
+
+
+def test_polish_reads_the_params_file_train_writes(tmp_path, capsys):
+    from tt_cryo.cli import main
+
+    pf = tmp_path / "opt_params_all_groups.txt"
+    pf.write_text("0.7000 1200.00 3.5000\n")
+    argv = ["polish", "--i", "p.star", "--o", str(tmp_path), "--params-file", str(pf), "--dry-run", "--json"]
+    assert main(argv) == 0
+    params = json.loads(capsys.readouterr().out)["params"]
+    assert (params["s_vel"], params["s_div"], params["s_acc"]) == (0.7, 1200.0, 3.5)
+    pf.write_text("0.7\n")
+    assert main(argv) != 0

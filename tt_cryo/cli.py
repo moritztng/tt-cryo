@@ -1121,6 +1121,15 @@ def _cmd_polish(args: argparse.Namespace) -> int:
 
     train_only = bool(args.train) and not bool(args.polish)
     mode = "train" if train_only else "polish"
+    if args.params_file:
+        try:
+            values = [float(v) for v in Path(args.params_file).read_text(encoding="utf-8").split()]
+            args.s_vel, args.s_div, args.s_acc = values
+        except (OSError, ValueError) as exc:
+            msg = f"--params-file {args.params_file}: expected three numbers 's_vel s_div s_acc' ({exc})"
+            _emit("polish", {"status": "error", "stage": "polish", "error": msg}, args.json,
+                  [f"error: {msg}"], exit_code=EXIT_INPUT, error=msg, args=args)
+            return EXIT_INPUT
     payload: dict[str, Any] = {
         "status": "dry-run" if args.dry_run else "ok",
         "stage": "polish",
@@ -1550,6 +1559,7 @@ def build_parser() -> AXArgumentParser:
     p_pol.add_argument("--s-vel", type=float, default=0.2, help="Velocity prior sigma in A/(e-/A^2) (default: 0.2).")
     p_pol.add_argument("--s-div", type=float, default=5000.0, help="Spatial divergence length scale in A (default: 5000).")
     p_pol.add_argument("--s-acc", type=float, default=2.0, help="Acceleration prior sigma in A/(e-/A^2) (default: 2.0).")
+    p_pol.add_argument("--params-file", help="opt_params_all_groups.txt written by --train; overrides --s-vel, --s-div, --s-acc.")
     p_pol.add_argument("--dose-per-frame", type=float, default=1.0, help="Electron dose per movie frame in e-/A^2 (default: 1.0).")
     p_pol.add_argument("--pixel-size", type=float, default=1.0, help="Fallback pixel size in A/px if absent in optics table (default: 1.0).")
     p_pol.add_argument("--min-particles", type=int, default=1000, help="Particle count for --train subset (default: 1000).")

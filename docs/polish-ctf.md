@@ -27,6 +27,7 @@ tt-cryo polish \
   --movies-dir Movies/ \
   --half1 Refine3D/job001/run_half1_class001_unfil.mrc \
   --half2 Refine3D/job001/run_half2_class001_unfil.mrc \
+  --params-file Polish/train/opt_params_all_groups.txt \
   --o Polish/job003 \
   --polish --chip 0 --json
 ```
@@ -57,6 +58,7 @@ Outputs `particles_ctf_refine.star` with updated `_rlnDefocusU`, `_rlnDefocusV`,
 ### Inputs and limits
 
 - Run from the RELION project directory, or keep the inputs inside it: paths in a STAR file are project-relative.
+- At low signal per frame the velocity prior shrinks tracks toward no motion, so train `s_vel` rather than relying on the default. The values are specific to TT-Cryo, whose data term is normalised differently from RELION's: do not reuse parameters trained in RELION.
 - `polish` reads each particle's frames from the MRC stack named in `_rlnMicrographName` (or a file of that name in `--movies-dir`). It does not read a motion-corrected micrograph STAR, TIFF or EER.
 - Per-particle defocus is tested against RELION's Euler, CTF and origin conventions. Beam tilt, Zernike and anisotropic magnification are written in RELION's units, signs and matrix order, checked against its source but not yet by running a RELION job on the output: compare them before relying on them. Only the fitted terms are written.
 
