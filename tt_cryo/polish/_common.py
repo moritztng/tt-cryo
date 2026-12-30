@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import numpy as np
+import scipy.fft
 from scipy.ndimage import map_coordinates
 
 from ..primitives.device import aiclk as _read_aiclk, guard_concat as _guard_concat, pin as _pin
@@ -462,10 +463,10 @@ def eval_ctf_2d(
 
 
 def relion_euler_matrix(rot_deg: float, tilt_deg: float, psi_deg: float) -> np.ndarray:
-    """RELION ZYZ Euler rotation matrix ``R = Rz(psi) @ Ry(tilt) @ Rz(rot)``."""
-    r = math.radians(rot_deg)
-    t = math.radians(tilt_deg)
-    p = math.radians(psi_deg)
+    """RELION ``Euler_angles2matrix``: passive ZYZ, the inverse of the active rotations built below."""
+    r = -math.radians(rot_deg)
+    t = -math.radians(tilt_deg)
+    p = -math.radians(psi_deg)
     cr, sr = math.cos(r), math.sin(r)
     ct, st = math.cos(t), math.sin(t)
     cp, sp = math.cos(p), math.sin(p)
@@ -480,12 +481,17 @@ def project_volume_central_slice(
     rot_deg: float,
     tilt_deg: float,
     psi_deg: float,
+    *,
+    pad: int = 1,
 ) -> np.ndarray:
-    """Extract a 2D central Fourier slice ``(box, box//2+1)`` from a 3D shifted FFT volume."""
-    n = vol_fft_shifted.shape[0]
-    half = n // 2
-    ky_1d = np.fft.fftfreq(n) * n
-    kx_1d = np.fft.rfftfreq(n) * n
+    """Extract a 2D central Fourier slice ``(box, box//2+1)`` from a 3D shifted FFT volume.
+
+    ``pad`` is the oversampling of the volume: its side is ``pad * box``.
+    """
+    n = vol_fft_shifted.shape[0] // pad
+    half = vol_fft_shifted.shape[0] // 2
+    ky_1d = np.fft.fftfreq(n) * n * pad
+    kx_1d = np.fft.rfftfreq(n) * n * pad
     ky, kx = np.meshgrid(ky_1d, kx_1d, indexing="ij")
     kz = np.zeros_like(kx)
     rot_m = relion_euler_matrix(rot_deg, tilt_deg, psi_deg)
@@ -498,6 +504,66 @@ def project_volume_central_slice(
     re = map_coordinates(vol_fft_shifted.real, coords, order=1, mode="constant", cval=0.0)
     im = map_coordinates(vol_fft_shifted.imag, coords, order=1, mode="constant", cval=0.0)
     return (re + 1j * im).reshape(kx.shape)
+
+
+def reference_volume_fft(vol: np.ndarray) -> np.ndarray:
+    """2x padded, gridding-corrected shifted FFT of a map, for :func:`particle_reference_slice`.
+
+    Trilinear slicing of an unpadded transform is off by about 5 percent in amplitude, which
+    biases a defocus fit by hundreds of Angstrom.
+    """
+    n = vol.shape[0]
+    big = np.zeros((2 * n,) * 3, dtype=np.float32)
+    lo = n - n // 2
+    big[lo : lo + n, lo : lo + n, lo : lo + n] = vol
+    s = (np.sinc((np.arange(2 * n) - n) / (2 * n)) ** 2).astype(np.float32)
+    big /= s[:, None, None]
+    big /= s[None, :, None]
+    big /= s[None, None, :]
+    return scipy.fft.fftshift(scipy.fft.fftn(scipy.fft.ifftshift(big), workers=-1))
+
+
+def particle_reference_slice(
+    vol_fft_shifted: np.ndarray,
+    rot_deg: float,
+    tilt_deg: float,
+    psi_deg: float,
+) -> np.ndarray:
+    """Central slice ready to compare with a particle image under :func:`eval_ctf_2d`.
+
+    Two conventions are folded in here so the host and device paths share them. The particle
+    sits at ``box // 2`` while the slice is centred on pixel 0, and RELION's CTF is
+    ``+sin(chi + phi0)`` (see ``refine/prep.py``) while :func:`eval_ctf_2d` returns the negative.
+    """
+    proj = project_volume_central_slice(vol_fft_shifted, rot_deg, tilt_deg, psi_deg, pad=2)
+    n = vol_fft_shifted.shape[0] // 2
+    ky = np.fft.fftfreq(n)[:, None]
+    kx = np.fft.rfftfreq(n)[None, :]
+    return -proj * np.exp(-2j * np.pi * (n // 2) * (kx + ky))
+
+
+def particle_origin_px(row: dict, pixel_size_a: float) -> tuple[float, float]:
+    """``(x, y)`` shift in pixels that RELION applies to centre this particle."""
+    return (
+        float(row.get("_rlnOriginXAngst", 0.0)) / pixel_size_a,
+        float(row.get("_rlnOriginYAngst", 0.0)) / pixel_size_a,
+    )
+
+
+def resolve_star_path(name: str, star_dir: Path) -> Path:
+    """Resolve a path written in a STAR file.
+
+    RELION writes paths relative to the project directory, which is the working directory or
+    an ancestor of the STAR file's directory.
+    """
+    path = Path(name)
+    if path.is_file():
+        return path
+    base = Path(star_dir).resolve()
+    for root in (base, *base.parents):
+        if (root / path).is_file():
+            return root / path
+    return Path(star_dir) / path
 
 
 def grant_grigorieff_dose_weights(

@@ -54,6 +54,12 @@ tt-cryo ctf-refine \
 
 Outputs `particles_ctf_refine.star` with updated `_rlnDefocusU`, `_rlnDefocusV`, `_rlnBeamTiltX`, `_rlnBeamTiltY`, `_rlnOddZernike`, `_rlnEvenZernike`, and `_rlnMagMatrix00..11`.
 
+### Inputs and limits
+
+- Run from the RELION project directory, or keep the inputs inside it: paths in a STAR file are project-relative.
+- `polish` reads each particle's frames from the MRC stack named in `_rlnMicrographName` (or a file of that name in `--movies-dir`). It does not read a motion-corrected micrograph STAR, TIFF or EER.
+- Per-particle defocus is tested against RELION's Euler, CTF and origin conventions. Beam tilt, Zernike and anisotropic magnification outputs have not been validated against RELION: check them before feeding them into a RELION job.
+
 ### End-to-End Pipeline
 
 Both `ctf-refine` and `polish` are registered stages in `tt-cryo run`:

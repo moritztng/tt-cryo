@@ -33,7 +33,10 @@ from ._common import (
     eval_ctf_2d,
     grant_grigorieff_dose_weights,
     padded_fft_box,
-    project_volume_central_slice,
+    particle_origin_px,
+    particle_reference_slice,
+    reference_volume_fft,
+    resolve_star_path,
     quadratic_subpixel_peak_batch,
     rfft2_freq_grid,
 )
@@ -776,6 +779,7 @@ def _extract_particle_movie_frames(
     particles_rows: list[dict[str, Any]],
     movies_dir: Path,
     box: int,
+    pixel_size_a: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Load extracted movie frames ``(P, F, box, box)`` and coordinates ``(P, 2)`` from disk."""
     movie_cache: dict[str, np.ndarray] = {}
@@ -789,19 +793,23 @@ def _extract_particle_movie_frames(
         cy = float(row.get("_rlnCoordinateY", half))
         coords[idx] = (cx, cy)
 
-        cand = Path(mic_name)
+        cand = resolve_star_path(mic_name, movies_dir)
         if not cand.is_file():
             cand = movies_dir / Path(mic_name).name
         key = str(cand)
         if key not in movie_cache:
             arr, _ = read_mrc(cand)
             if arr.ndim == 2:
-                arr = arr[None, :, :]
+                raise ValueError(
+                    f"{cand} is a single image, not a movie stack: polish needs the frames. "
+                    "Set _rlnMicrographName to the movie file names found in --movies-dir."
+                )
             movie_cache[key] = arr.astype(np.float32, copy=False)
         mov = movie_cache[key]
         n_f, mh, mw = mov.shape
-        x0 = int(round(cx)) - half
-        y0 = int(round(cy)) - half
+        ox, oy = particle_origin_px(row, pixel_size_a)
+        x0 = int(round(cx - ox)) - half
+        y0 = int(round(cy - oy)) - half
         patch = np.zeros((n_f, box, box), dtype=np.float32)
         sx0, sy0 = max(0, x0), max(0, y0)
         sx1, sy1 = min(mw, x0 + box), min(mh, y0 + box)
@@ -832,8 +840,8 @@ def _build_reference_projections(
         v1 = v1 * mask
         v2 = v2 * mask
     box = v1.shape[0]
-    fft1 = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(v1.astype(np.float64))))
-    fft2 = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(v2.astype(np.float64))))
+    fft1 = reference_volume_fft(v1)
+    fft2 = fft1 if v2 is v1 else reference_volume_fft(v2)
     kx, ky, _ = rfft2_freq_grid(box, pixel_size_a)
 
     refs = np.empty((len(particles_rows), box, box), dtype=np.float32)
@@ -846,7 +854,7 @@ def _build_reference_projections(
         dv = float(row.get("_rlnDefocusV", du))
         ang = float(row.get("_rlnDefocusAngle", 0.0))
         vfft = fft1 if subset == 1 else fft2
-        proj_f = project_volume_central_slice(vfft, rot, tilt, psi)
+        proj_f = particle_reference_slice(vfft, rot, tilt, psi)
         ctf = eval_ctf_2d(
             kx,
             ky,
@@ -893,7 +901,7 @@ def polish_particles(
 
     rows = p_block.rows[:min_particles] if train_only else p_block.rows
     mov_root = Path(movies_dir) if movies_dir is not None else star_path.parent
-    frames, coords_px = _extract_particle_movie_frames(rows, mov_root, box)
+    frames, coords_px = _extract_particle_movie_frames(rows, mov_root, box, pixel_size_a)
     coords_angst = coords_px * pixel_size_a
 
     if half1_map is not None:
@@ -937,7 +945,13 @@ def polish_particles(
     new_p_rows = []
     for idx, row in enumerate(rows, start=1):
         nr = dict(row)
-        nr["_rlnImageName"] = f"{idx:06d}@{mrcs_file.name}"
+        # RELION resolves this against the project directory, not against shiny.star.
+        nr["_rlnImageName"] = f"{idx:06d}@{mrcs_file}"
+        # The old origin was applied when cutting the patch; only the pixel rounding is left.
+        for axis, origin in zip("XY", particle_origin_px(row, pixel_size_a)):
+            centre = float(row.get(f"_rlnCoordinate{axis}", box // 2)) - origin
+            if f"_rlnOrigin{axis}Angst" in row:
+                nr[f"_rlnOrigin{axis}Angst"] = (round(centre) - centre) * pixel_size_a
         new_p_rows.append(nr)
     p_cols = list(p_block.columns)
     if "_rlnImageName" not in p_cols:

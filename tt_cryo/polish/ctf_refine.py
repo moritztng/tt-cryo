@@ -39,7 +39,11 @@ from ._common import (
     odd_zernike_to_beam_tilt,
     open_device_2cq as open_device,
     padded_fft_box,
+    particle_origin_px,
+    particle_reference_slice,
+    reference_volume_fft,
     project_volume_central_slice,
+    resolve_star_path,
     rfft2_freq_grid,
     sample_aiclk,
 )
@@ -2390,9 +2394,7 @@ def _load_particle_images(rows: list[dict[str, Any]], base_dir: Path) -> np.ndar
             idx = int(idx_str) - 1
         else:
             idx, fname = 0, spec
-        path = Path(fname)
-        if not path.is_file():
-            path = base_dir / fname
+        path = resolve_star_path(fname, base_dir)
         key = str(path)
         if key not in stack_cache:
             arr, _ = read_mrc(path)
@@ -2436,8 +2438,8 @@ def refine_ctf(
         mask, _ = read_mrc(mask_map)
         v1 = v1 * mask
         v2 = v2 * mask
-    fft1 = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(v1.astype(np.float64))))
-    fft2 = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(v2.astype(np.float64))))
+    fft1 = reference_volume_fft(v1)
+    fft2 = fft1 if v2 is v1 else reference_volume_fft(v2)
 
     n_part = len(p_block.rows)
     box = obs_imgs.shape[1]
@@ -2454,7 +2456,7 @@ def refine_ctf(
         du[idx] = float(row.get("_rlnDefocusU", 15000.0))
         dv[idx] = float(row.get("_rlnDefocusV", du[idx]))
         ang[idx] = float(row.get("_rlnDefocusAngle", 0.0))
-        ref_ffts[idx] = project_volume_central_slice(fft1 if subset == 1 else fft2, rot, tilt, psi)
+        ref_ffts[idx] = particle_reference_slice(fft1 if subset == 1 else fft2, rot, tilt, psi)
 
     run_cfg = CtfRefineConfig(
         fit_defocus=cfg.fit_defocus,
@@ -2482,6 +2484,12 @@ def refine_ctf(
     try:
         engine = BlackholeFourierEngine(device=dev if run_cfg.backend == "tt" else None, precision=run_cfg.precision, chip=run_cfg.chip)
         obs_ffts = engine.batched_rfft2(obs_imgs)
+        shifts = np.array([particle_origin_px(r, pixel_size_a) for r in p_block.rows])
+        if np.any(shifts):
+            ky = np.fft.fftfreq(box)[None, :, None]
+            kx = np.fft.rfftfreq(box)[None, None, :]
+            ramp = kx * shifts[:, 0, None, None] + ky * shifts[:, 1, None, None]
+            obs_ffts = (obs_ffts * np.exp(-2j * np.pi * ramp)).astype(obs_ffts.dtype)
         result = refine_ctf_from_arrays(
             obs_ffts,
             ref_ffts,

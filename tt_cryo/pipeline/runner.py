@@ -389,7 +389,8 @@ def plan_pipeline(
                 # denoise writes *_denoised.mrc into stage_dir, which pick accepts directly
                 next_output = str(stage_dir)
         elif stage in _POLISH_STAGES:
-            dev = "blackhole"
+            dev = "cpu" if preset == "cpu" else "blackhole"
+            backend = ["--backend", "cpu"] if preset == "cpu" else []
             if stage == "ctf-refine":
                 next_output = str(stage_dir / "particles_ctf_refine.star")
                 cmd = [
@@ -423,6 +424,7 @@ def plan_pipeline(
                     "--chip",
                     str(chip),
                 ]
+            cmd.extend(backend)
         else:
             dev = "cpu" if preset == "cpu" else "blackhole"
             cmd = ["tt-cryo", stage, "--preset", preset]
