@@ -58,7 +58,7 @@ Outputs `particles_ctf_refine.star` with updated `_rlnDefocusU`, `_rlnDefocusV`,
 
 - Run from the RELION project directory, or keep the inputs inside it: paths in a STAR file are project-relative.
 - `polish` reads each particle's frames from the MRC stack named in `_rlnMicrographName` (or a file of that name in `--movies-dir`). It does not read a motion-corrected micrograph STAR, TIFF or EER.
-- Per-particle defocus is tested against RELION's Euler, CTF and origin conventions. Beam tilt, Zernike and anisotropic magnification outputs have not been validated against RELION: check them before feeding them into a RELION job.
+- Per-particle defocus is tested against RELION's Euler, CTF and origin conventions. Beam tilt, Zernike and anisotropic magnification are written in RELION's units, signs and matrix order, checked against its source but not yet by running a RELION job on the output: compare them before relying on them. Only the fitted terms are written.
 
 ### End-to-End Pipeline
 

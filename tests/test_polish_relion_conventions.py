@@ -106,3 +106,61 @@ def test_polish_does_not_carry_old_origins_into_shiny_star(tmp_path, monkeypatch
     # patch centres are round(45.5) = 46 and round(51.25) = 51
     assert float(out["_rlnOriginXAngst"]) == 0.5 * APIX
     assert float(out["_rlnOriginYAngst"]) == -0.25 * APIX
+
+
+def test_zernikes_written_for_relion_reproduce_the_fitted_phase():
+    """Evaluate the written values the way RELION does (Zernike.cpp, TiltHelper::insertTilt)."""
+    from tt_cryo.polish._common import (
+        electron_wavelength_angstrom,
+        even_zernike_basis,
+        odd_zernike_basis,
+        zernike_to_relion,
+    )
+
+    radial = {(0, 0): lambda r: r**0, (1, 1): lambda r: r, (0, 2): lambda r: 2 * r**2 - 1,
+              (2, 2): lambda r: r**2, (1, 3): lambda r: 3 * r**3 - 2 * r, (3, 3): lambda r: r**3,
+              (0, 4): lambda r: 6 * r**4 - 6 * r**2 + 1, (2, 4): lambda r: 4 * r**4 - 3 * r**2,
+              (4, 4): lambda r: r**4}
+
+    def phase(coeffs, orders, x, y):
+        r, phi = np.hypot(x, y), np.arctan2(y, x)
+        return sum(c * radial[abs(m), n](r) * (np.cos(m * phi) if m >= 0 else np.sin(-m * phi))
+                   for c, (m, n) in zip(coeffs, orders))
+
+    odd_mn = [(-1, 1), (1, 1), (-3, 3), (-1, 3), (1, 3), (3, 3)]
+    even_mn = [(0, 0), (-2, 2), (0, 2), (2, 2), (-4, 4), (-2, 4), (0, 4), (2, 4), (4, 4)]
+    rng = np.random.default_rng(0)
+    odd, even = rng.normal(size=6), rng.normal(size=9)
+    kx, ky = rng.uniform(-0.4, 0.4, (2, 200))
+    k_scale = 0.5 / 1.1
+    ro, re, (tx, ty) = zernike_to_relion(odd, even, voltage_kv=300.0, cs_mm=2.7, k_scale=k_scale)
+
+    scale = 2.7 * 20000 * electron_wavelength_angstrom(300.0) ** 2 * np.pi
+    z3x, z3y = -scale * tx / 3, -scale * ty / 3
+    loaded = ro + np.array([2 * z3y, 2 * z3x, 0, z3y, z3x, 0])
+
+    np.testing.assert_allclose(phase(loaded, odd_mn, kx, ky),
+                               np.tensordot(odd, odd_zernike_basis(kx, ky, k_scale), 1), atol=1e-9)
+    # RELION's gamma is -(chi + phi0), so its even phase is the negative of ours.
+    np.testing.assert_allclose(phase(re, even_mn, kx, ky),
+                               -np.tensordot(even, even_zernike_basis(kx, ky, k_scale), 1), atol=1e-9)
+
+
+def test_defocus_only_keeps_earlier_aberrations_and_every_optics_group(tmp_path):
+    box = 32
+    rng = np.random.default_rng(1)
+    write_mrc(tmp_path / "h.mrc", rng.normal(size=(box, box, box)).astype(np.float32), 1.5)
+    write_mrc(tmp_path / "p.mrcs", rng.normal(size=(2, box, box)).astype(np.float32), 1.5)
+    optics_cols = ["_rlnOpticsGroup", "_rlnImagePixelSize", "_rlnImageSize", "_rlnBeamTiltX"]
+    optics = [dict(zip(optics_cols, (g, 1.5, box, 0.25))) for g in (1, 2)]
+    cols = ["_rlnImageName", "_rlnDefocusU", "_rlnDefocusV", "_rlnOpticsGroup"]
+    rows = [dict(zip(cols, (f"{i + 1}@p.mrcs", 15000.0, 15000.0, i + 1))) for i in range(2)]
+    write_star(tmp_path / "in.star", [StarBlock(name="optics", columns=optics_cols, rows=optics),
+                                      StarBlock(name="particles", columns=cols, rows=rows)])
+
+    res = refine_ctf(tmp_path / "in.star", tmp_path / "out", half1_map=tmp_path / "h.mrc",
+                     config=CtfRefineConfig(backend="cpu"))
+    out = read_star(res.output_star)["optics"]
+    assert [int(float(r["_rlnOpticsGroup"])) for r in out.rows] == [1, 2]
+    assert [float(r["_rlnBeamTiltX"]) for r in out.rows] == [0.25, 0.25]
+    assert "_rlnOddZernike" not in out.columns and "_rlnMagMatrix00" not in out.columns

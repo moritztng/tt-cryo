@@ -37,6 +37,7 @@ from ._common import (
     even_zernike_basis,
     odd_zernike_basis,
     odd_zernike_to_beam_tilt,
+    zernike_to_relion,
     open_device_2cq as open_device,
     padded_fft_box,
     particle_origin_px,
@@ -1070,7 +1071,7 @@ def estimate_aniso_mag(
     )
     rhs4 = u_x @ bx + u_y @ by
     d_vec = np.linalg.solve(h4 + 1e-18 * np.eye(4), rhs4)
-    d_mat = np.array([[d_vec[0], d_vec[1]], [d_vec[2], d_vec[3]]], dtype=np.float64)
+    d_mat = np.array([[d_vec[0], d_vec[2]], [d_vec[1], d_vec[3]]], dtype=np.float64)
     mag_mat = np.eye(2, dtype=np.float64) + d_mat
     svals = np.linalg.svd(mag_mat, compute_uv=False)
     iso_scale = float(np.mean(svals))
@@ -1182,7 +1183,7 @@ def _solve_aniso_from_acc(
     )
     rhs4 = u_x @ bx + u_y @ by
     d_vec = np.linalg.solve(h4 + 1e-18 * np.eye(4), rhs4)
-    d_mat = np.array([[d_vec[0], d_vec[1]], [d_vec[2], d_vec[3]]], dtype=np.float64)
+    d_mat = np.array([[d_vec[0], d_vec[2]], [d_vec[1], d_vec[3]]], dtype=np.float64)
     mag_mat = np.eye(2, dtype=np.float64) + d_mat
     svals = np.linalg.svd(mag_mat, compute_uv=False)
     iso_scale = float(np.mean(svals))
@@ -2524,22 +2525,29 @@ def refine_ctf(
         opt_row.setdefault("_rlnSphericalAberration", cs_mm)
         opt_row.setdefault("_rlnAmplitudeContrast", amp_contrast)
 
-    extra_opt = {
-        "_rlnBeamTiltX": float(result.beam_tilt_mrad[0]),
-        "_rlnBeamTiltY": float(result.beam_tilt_mrad[1]),
-        "_rlnOddZernike": "[" + ",".join(f"{v:.6f}" for v in result.odd_zernike) + "]",
-        "_rlnEvenZernike": "[" + ",".join(f"{v:.6f}" for v in result.even_zernike) + "]",
-        "_rlnMagMatrix00": float(result.mag_matrix[0, 0]),
-        "_rlnMagMatrix01": float(result.mag_matrix[0, 1]),
-        "_rlnMagMatrix10": float(result.mag_matrix[1, 0]),
-        "_rlnMagMatrix11": float(result.mag_matrix[1, 1]),
-    }
-    for col, val in extra_opt.items():
-        if col not in opt_cols:
-            opt_cols.append(col)
-        opt_row[col] = val
+    # Only fitted terms are written, so a previous job's estimates survive the other modes.
+    odd_z, even_z, tilt = zernike_to_relion(
+        result.odd_zernike,
+        result.even_zernike,
+        voltage_kv=voltage_kv,
+        cs_mm=cs_mm,
+        k_scale=0.5 / float(pixel_size_a),
+    )
+    result.odd_zernike, result.even_zernike, result.beam_tilt_mrad = odd_z, even_z, tilt
+    extra_opt: dict[str, Any] = {}
+    if cfg.fit_beamtilt or cfg.fit_aberrations:
+        extra_opt["_rlnBeamTiltX"], extra_opt["_rlnBeamTiltY"] = tilt
+        extra_opt["_rlnOddZernike"] = "[" + ",".join(f"{v:.10g}" for v in odd_z) + "]"
+    if cfg.fit_aberrations:
+        extra_opt["_rlnEvenZernike"] = "[" + ",".join(f"{v:.10g}" for v in even_z) + "]"
+    if cfg.fit_aniso_mag:
+        for r in range(2):
+            for c in range(2):
+                extra_opt[f"_rlnMagMatrix{r}{c}"] = float(result.mag_matrix[r, c])
+    opt_cols += [col for col in extra_opt if col not in opt_cols]
+    opt_rows = [{**row, **extra_opt} for row in (o_block.rows if o_block else [opt_row])]
 
-    out_optics = StarBlock(name="optics", columns=opt_cols, rows=[opt_row])
+    out_optics = StarBlock(name="optics", columns=opt_cols, rows=opt_rows)
 
     p_cols = list(p_block.columns)
     for col in ("_rlnDefocusU", "_rlnDefocusV"):

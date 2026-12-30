@@ -347,10 +347,11 @@ def beam_tilt_to_odd_zernike(
 
     Beam tilt induces cubic phase ``2 * pi * Cs * lambda^2 * (bx*kx + by*ky) * k^2``.
     Since ``x * r^2 = (1/3) * (Z_3^1 + 2 * Z_1^1)``, the mapping is exact.
+    The sign is RELION's (``TiltHelper::insertTilt``): positive tilt gives a negative phase.
     """
     lam = electron_wavelength_angstrom(voltage_kv)
     cs_a = float(cs_mm) * 1.0e7
-    pref = 2.0 * math.pi * cs_a * (lam * lam) * (float(k_scale) ** 3) * 1.0e-3
+    pref = -2.0 * math.pi * cs_a * (lam * lam) * (float(k_scale) ** 3) * 1.0e-3
     cx = pref * float(bx_mrad)
     cy = pref * float(by_mrad)
     return np.array(
@@ -376,13 +377,55 @@ def odd_zernike_to_beam_tilt(
     """Extract beam tilt ``(bx_mrad, by_mrad)`` from the ``Z_3^1`` and ``Z_3^-1`` odd Zernike terms."""
     lam = electron_wavelength_angstrom(voltage_kv)
     cs_a = float(cs_mm) * 1.0e7
-    pref = 2.0 * math.pi * cs_a * (lam * lam) * (float(k_scale) ** 3) * 1.0e-3
+    pref = -2.0 * math.pi * cs_a * (lam * lam) * (float(k_scale) ** 3) * 1.0e-3
     if abs(pref) < 1e-30:
         return 0.0, 0.0
     c = np.asarray(odd_coeffs, dtype=np.float64)
     bx_mrad = float(3.0 * c[4] / pref)
     by_mrad = float(3.0 * c[3] / pref)
     return bx_mrad, by_mrad
+
+
+def zernike_to_relion(
+    odd: np.ndarray,
+    even: np.ndarray,
+    *,
+    voltage_kv: float,
+    cs_mm: float,
+    k_scale: float,
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float]]:
+    """Convert fitted coefficients to what RELION reads from the optics table.
+
+    The fit uses ``k / k_scale`` and adds the even phase to ``chi``. RELION evaluates its
+    polynomials on ``k`` in 1/A and adds the even phase to ``gamma = -chi - phi0``, so the
+    even terms change sign. Returns ``(odd, even, (tilt_x, tilt_y))``. The tilt terms are
+    taken out of ``odd`` because RELION adds ``rlnBeamTiltX/Y`` back on top of it.
+    """
+    o = np.asarray(odd, dtype=np.float64)
+    e = np.asarray(even, dtype=np.float64)
+    a, b = 1.0 / float(k_scale), 1.0 / float(k_scale) ** 2
+
+    ro = o * a**3
+    ro[0] = o[0] * a + 2.0 * o[3] * (a**3 - a)
+    ro[1] = o[1] * a + 2.0 * o[4] * (a**3 - a)
+
+    re = e * b**2
+    re[0] = e[0] + e[2] * (b - 1.0) + e[6] * (1.0 - 3.0 * b + 2.0 * b**2)
+    re[1] = e[1] * b + 3.0 * e[5] * (b**2 - b)
+    re[2] = e[2] * b + 3.0 * e[6] * (b**2 - b)
+    re[3] = e[3] * b + 3.0 * e[7] * (b**2 - b)
+    re = -re
+
+    # TiltHelper::extractTilt
+    scale = float(cs_mm) * 20000.0 * electron_wavelength_angstrom(voltage_kv) ** 2 * math.pi
+    tilt = (0.0, 0.0)
+    if abs(scale) > 1e-30:
+        z3x, z3y = ro[4], ro[3]
+        ro[1] -= 2.0 * z3x
+        ro[0] -= 2.0 * z3y
+        ro[3] = ro[4] = 0.0
+        tilt = (float(-3.0 * z3x / scale), float(-3.0 * z3y / scale))
+    return ro, re, tilt
 
 
 def eval_ctf_phase_2d(

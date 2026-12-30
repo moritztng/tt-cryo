@@ -185,8 +185,8 @@ def test_ctf_refine_cpu_defocus_aberrations_aniso_mag():
     dv_dky = np.zeros_like(ref_s_fft)
     dv_dkx[:, :, 1:-1] = (ref_s_fft[:, :, 2:] - ref_s_fft[:, :, :-2]) / (2.0 * dk)
     dv_dky[:, 1:-1, :] = (ref_s_fft[:, 2:, :] - ref_s_fft[:, :-2, :]) / (2.0 * dk)
-    dkx = true_D[0, 0] * kx + true_D[1, 0] * ky
-    dky = true_D[0, 1] * kx + true_D[1, 1] * ky
+    dkx = true_D[0, 0] * kx + true_D[0, 1] * ky
+    dky = true_D[1, 0] * kx + true_D[1, 1] * ky
     ctf0 = eval_ctf_2d(kx, ky, defocus_u=du0, defocus_v=dv0, defocus_angle_deg=ang0, voltage_kv=300.0, cs_mm=2.7, amp_contrast=0.1)
     obs_mag = np.fft.irfft2(ctf0 * (ref_s_fft + dv_dkx * dkx[None, :, :] + dv_dky * dky[None, :, :]), s=(box, box))
     r_mag = refine_ctf_from_arrays(obs_mag, ref_s, du0, dv0, ang0, config=CtfRefineConfig(fit_defocus=False, fit_aniso_mag=True, backend="cpu"))
