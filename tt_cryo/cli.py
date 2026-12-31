@@ -1128,8 +1128,8 @@ def _cmd_polish(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             msg = f"--params-file {args.params_file}: expected three numbers 's_vel s_div s_acc' ({exc})"
             _emit("polish", {"status": "error", "stage": "polish", "error": msg}, args.json,
-                  [f"error: {msg}"], exit_code=EXIT_INPUT, error=msg, args=args)
-            return EXIT_INPUT
+                  [f"error: {msg}"], exit_code=EXIT_PREFLIGHT, error=msg, args=args)
+            return EXIT_PREFLIGHT
     payload: dict[str, Any] = {
         "status": "dry-run" if args.dry_run else "ok",
         "stage": "polish",

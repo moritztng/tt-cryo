@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import multiprocessing as mp_mod
 import os
+import queue
 import shutil
 import subprocess
 import time
@@ -540,7 +541,6 @@ def _iter_warped_frames_poly(
 
 def _prefetch_iter(iterable: Iterable[np.ndarray], maxsize: int = 2) -> Iterable[np.ndarray]:
     """Overlap CPU frame generation (e.g., polynomial warping) with device execution."""
-    import queue
     import threading
 
     q: queue.Queue[Any] = queue.Queue(maxsize=maxsize)

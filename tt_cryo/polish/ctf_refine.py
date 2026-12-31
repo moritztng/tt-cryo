@@ -674,30 +674,7 @@ def estimate_odd_aberrations(
             acc_re += np.sum(prod.real, axis=0)
             acc_im += np.sum(prod.imag, axis=0)
 
-    a_odd = acc_re + 1j * acc_im
-    mag = np.abs(a_odd)
-    phase_obs = np.angle(a_odd)
-    basis = odd_zernike_basis(kx_m, ky_m, k_scale)
-
-    w_lin = mag * (np.abs(phase_obs) < 1.2)
-    if np.sum(w_lin) > 0:
-        bw = basis * np.sqrt(w_lin)[None, :]
-        c0, _, _, _ = np.linalg.lstsq(bw.T, phase_obs * np.sqrt(w_lin), rcond=None)
-    else:
-        c0 = np.zeros(6, dtype=np.float64)
-
-    mag_norm = mag / max(float(np.sum(mag)), 1e-24)
-
-    def _obj_and_grad(c: np.ndarray) -> tuple[float, np.ndarray]:
-        diff = phase_obs - c @ basis
-        loss = -float(np.sum(mag_norm * np.cos(diff)))
-        grad = -(basis @ (mag_norm * np.sin(diff)))
-        return loss, grad
-
-    res = minimize(_obj_and_grad, c0, method="BFGS", jac=True, options={"gtol": 1e-10, "maxiter": 80})
-    odd_coeffs = res.x.astype(np.float64)
-    bt = odd_zernike_to_beam_tilt(odd_coeffs, voltage_kv=voltage_kv, cs_mm=cs_mm, k_scale=k_scale)
-    return odd_coeffs, bt
+    return _solve_odd_from_acc(acc_re, acc_im, kx_m, ky_m, k_scale=k_scale, voltage_kv=voltage_kv, cs_mm=cs_mm)
 
 
 def estimate_even_aberrations(
@@ -860,42 +837,7 @@ def estimate_even_aberrations(
             g0 += np.sum(-xv * sg, axis=0)
             g1 += np.sum(-xv * cg, axis=0)
 
-    scale_norm = max(float(np.sum(h00 + h11)), 1e-24)
-    h00_m = h00 / scale_norm
-    h01_m = h01 / scale_norm
-    h11_m = h11 / scale_norm
-    g0_m = g0 / scale_norm
-    g1_m = g1 / scale_norm
-
-    basis = even_zernike_basis(kx_m, ky_m, k_scale)
-    det = h00_m * h11_m - h01_m * h01_m
-    good = det > 1e-18 * np.max(det)
-    c0 = np.zeros(9, dtype=np.float64)
-    if np.count_nonzero(good) >= 16:
-        cos_est = (h11_m[good] * g0_m[good] - h01_m[good] * g1_m[good]) / det[good]
-        sin_est = (-h01_m[good] * g0_m[good] + h00_m[good] * g1_m[good]) / det[good]
-        phi_est = np.arctan2(sin_est, cos_est)
-        w = np.sqrt(np.maximum(h00_m[good] + h11_m[good], 0.0))
-        bw = basis[:, good] * w[None, :]
-        c0, _, _, _ = np.linalg.lstsq(bw.T, phi_est * w, rcond=None)
-
-    def _obj_and_grad(c: np.ndarray) -> tuple[float, np.ndarray]:
-        phi = c @ basis
-        cp = np.cos(phi)
-        sp = np.sin(phi)
-        loss = float(np.sum(h00_m * cp * cp + 2.0 * h01_m * cp * sp + h11_m * sp * sp - 2.0 * g0_m * cp - 2.0 * g1_m * sp))
-        d_dphi = 2.0 * (
-            -h00_m * cp * sp
-            + h01_m * (cp * cp - sp * sp)
-            + h11_m * sp * cp
-            + g0_m * sp
-            - g1_m * cp
-        )
-        grad = basis @ d_dphi
-        return loss, grad
-
-    res = minimize(_obj_and_grad, c0, method="BFGS", jac=True, options={"gtol": 1e-10, "maxiter": 100})
-    return res.x.astype(np.float64)
+    return _solve_even_from_acc(h00, h01, h11, g0, g1, kx_m, ky_m, k_scale=k_scale)
 
 
 def estimate_aniso_mag(
@@ -1067,6 +1009,91 @@ def estimate_aniso_mag(
             by += np.sum(np.real(resid * np.conj(gy)), axis=0)
 
     return _solve_aniso_from_acc(axx, axy, ayy, bx, by, kx_m, ky_m)
+
+
+def _solve_odd_from_acc(
+    acc_re: np.ndarray,
+    acc_im: np.ndarray,
+    kx_m: np.ndarray,
+    ky_m: np.ndarray,
+    *,
+    k_scale: float,
+    voltage_kv: float,
+    cs_mm: float,
+) -> tuple[np.ndarray, tuple[float, float]]:
+    a_odd = acc_re + 1j * acc_im
+    mag = np.abs(a_odd)
+    phase_obs = np.angle(a_odd)
+    basis = odd_zernike_basis(kx_m, ky_m, k_scale)
+
+    w_lin = mag * (np.abs(phase_obs) < 1.2)
+    if np.sum(w_lin) > 0:
+        bw = basis * np.sqrt(w_lin)[None, :]
+        c0, _, _, _ = np.linalg.lstsq(bw.T, phase_obs * np.sqrt(w_lin), rcond=None)
+    else:
+        c0 = np.zeros(6, dtype=np.float64)
+
+    mag_norm = mag / max(float(np.sum(mag)), 1e-24)
+
+    def _obj_and_grad(c: np.ndarray) -> tuple[float, np.ndarray]:
+        diff = phase_obs - c @ basis
+        loss = -float(np.sum(mag_norm * np.cos(diff)))
+        grad = -(basis @ (mag_norm * np.sin(diff)))
+        return loss, grad
+
+    res = minimize(_obj_and_grad, c0, method="BFGS", jac=True, options={"gtol": 1e-10, "maxiter": 80})
+    odd_coeffs = res.x.astype(np.float64)
+    bt = odd_zernike_to_beam_tilt(odd_coeffs, voltage_kv=voltage_kv, cs_mm=cs_mm, k_scale=k_scale)
+    return odd_coeffs, bt
+
+
+def _solve_even_from_acc(
+    h00: np.ndarray,
+    h01: np.ndarray,
+    h11: np.ndarray,
+    g0: np.ndarray,
+    g1: np.ndarray,
+    kx_m: np.ndarray,
+    ky_m: np.ndarray,
+    *,
+    k_scale: float,
+) -> np.ndarray:
+    scale_norm = max(float(np.sum(h00 + h11)), 1e-24)
+    h00_m = h00 / scale_norm
+    h01_m = h01 / scale_norm
+    h11_m = h11 / scale_norm
+    g0_m = g0 / scale_norm
+    g1_m = g1 / scale_norm
+
+    basis = even_zernike_basis(kx_m, ky_m, k_scale)
+    det = h00_m * h11_m - h01_m * h01_m
+    good = det > 1e-18 * np.max(det)
+    c0 = np.zeros(9, dtype=np.float64)
+    if np.count_nonzero(good) >= 16:
+        cos_est = (h11_m[good] * g0_m[good] - h01_m[good] * g1_m[good]) / det[good]
+        sin_est = (-h01_m[good] * g0_m[good] + h00_m[good] * g1_m[good]) / det[good]
+        phi_est = np.arctan2(sin_est, cos_est)
+        w = np.sqrt(np.maximum(h00_m[good] + h11_m[good], 0.0))
+        bw = basis[:, good] * w[None, :]
+        c0, _, _, _ = np.linalg.lstsq(bw.T, phi_est * w, rcond=None)
+
+    def _obj_and_grad(c: np.ndarray) -> tuple[float, np.ndarray]:
+        phi = c @ basis
+        cp = np.cos(phi)
+        sp = np.sin(phi)
+        loss = float(np.sum(h00_m * cp * cp + 2.0 * h01_m * cp * sp + h11_m * sp * sp - 2.0 * g0_m * cp - 2.0 * g1_m * sp))
+        d_dphi = 2.0 * (
+            -h00_m * cp * sp
+            + h01_m * (cp * cp - sp * sp)
+            + h11_m * sp * cp
+            + g0_m * sp
+            - g1_m * cp
+        )
+        grad = basis @ d_dphi
+        return loss, grad
+
+    res = minimize(_obj_and_grad, c0, method="BFGS", jac=True, options={"gtol": 1e-10, "maxiter": 100})
+    return res.x.astype(np.float64)
 
 
 def _solve_aniso_from_acc(
