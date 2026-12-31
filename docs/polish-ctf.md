@@ -62,7 +62,7 @@ Outputs `particles_ctf_refine.star` with updated `_rlnDefocusU`, `_rlnDefocusV`,
 - `polish` reads each particle's frames from the MRC stack named in `_rlnMicrographName` (or a file of that name in `--movies-dir`). It does not read a motion-corrected micrograph STAR, TIFF or EER.
 - Per-particle defocus is tested against RELION's Euler, CTF and origin conventions. Beam tilt, Zernike terms and the magnification matrix were checked against stock RELION's forward model on synthetic noise-free particles (box 128, 1 A/px, CPU backend). With the fitted tilt and Zernike terms, RELION predicts the data to 0.13% or better. Only the fitted terms are written.
 - Magnification is a linear fit, so run it more than once, feeding each output back in. An injected `[[1.010, 0.004], [0.002, 0.992]]` came out as `[[1.0078, 0.0029], [0.0016, 0.9948]]` after one run and `[[1.0115, 0.0040], [0.0021, 0.9933]]` after three.
-- An input magnification matrix is applied to the reference projections but not to the CTF, unlike RELION.
+- If the data has real magnification anisotropy that the input STAR does not describe (no `rlnMagMat`), the beam tilt and aberration fits can have several solutions, and the CPU and device backends may pick different ones. Fit magnification first, then run the tilt and aberration fits on that output.
 
 ### End-to-End Pipeline
 
@@ -77,7 +77,7 @@ Use `--backend cpu` on either command to run the float64 NumPy/SciPy reference i
 
 ## Accuracy Parity (Blackhole vs Float64 Reference)
 
-Measured on QuietBox 2 (single Blackhole chip, active `AICLK 1350 MHz`, full JSON in `results/polish_ctf_parity_qb2.json`):
+Measured on QuietBox 2 (single Blackhole chip, active `AICLK 1350 MHz`, full JSON in `results/polish_ctf_parity_qb2.json`; the noisy-data rows come from `tests/test_polish_ctf.py`):
 
 | Stage | Workload | Metric | Measured | Gate |
 |---|---|---|---:|---:|
@@ -90,6 +90,9 @@ Measured on QuietBox 2 (single Blackhole chip, active `AICLK 1350 MHz`, full JSO
 | CTF Refinement | Box 256 | Beam tilt error | 0.000002 mrad | < 0.01 mrad |
 | CTF Refinement | Box 256 | Odd / Even Zernike rel error | 0.0002% / 0.0074% | < 1.0% |
 | CTF Refinement | Box 256 | Anisotropic mag max error | 0.000006% | < 0.05% |
+| CTF Refinement | Box 256, noise 20x stronger | Beam tilt error | 0.000003 mrad | < 0.01 mrad |
+| CTF Refinement | Box 256, noise 20x stronger | Odd / Even Zernike rel error | 0.0003% / 0.0053% | < 1.0% |
+| CTF Refinement | Box 256, noise 20x stronger | Anisotropic mag max error | 0.000012% | < 0.05% |
 
 All parity runs produced 0 NaNs.
 
