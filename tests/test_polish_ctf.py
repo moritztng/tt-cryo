@@ -392,5 +392,16 @@ def test_blackhole_device_polish_and_ctf_parity():
         assert float(np.linalg.norm(a_tt.odd_zernike - a_cpu.odd_zernike) / np.linalg.norm(a_cpu.odd_zernike)) < 0.01
         assert float(np.linalg.norm(a_tt.even_zernike - a_cpu.even_zernike) / np.linalg.norm(a_cpu.even_zernike)) < 0.01
         assert float(np.max(np.abs(a_tt.mag_matrix - a_cpu.mag_matrix))) * 100.0 < 0.05
+
+        # The same aberrations under noise 20x stronger: the two backends still have to agree.
+        noisy = np.fft.irfft2(ref_fft * ctf_ab * np.exp(1j * odd_phase)[None, :, :], s=(box, box)) + 1.0 * rng.standard_normal((n_p, box, box))
+        n_cpu = refine_ctf_from_arrays(noisy, ref_imgs, du0, dv0, ang0, config=all4_cfg_cpu)
+        n_tt = refine_ctf_from_arrays(noisy.astype(np.float32), ref_imgs.astype(np.float32), du0, dv0, ang0, config=all4_cfg_tt, device=dev)
+        tilt = math.hypot(n_tt.beam_tilt_mrad[0] - n_cpu.beam_tilt_mrad[0], n_tt.beam_tilt_mrad[1] - n_cpu.beam_tilt_mrad[1])
+        odd = float(np.linalg.norm(n_tt.odd_zernike - n_cpu.odd_zernike) / np.linalg.norm(n_cpu.odd_zernike))
+        even = float(np.linalg.norm(n_tt.even_zernike - n_cpu.even_zernike) / np.linalg.norm(n_cpu.even_zernike))
+        mag = float(np.max(np.abs(n_tt.mag_matrix - n_cpu.mag_matrix))) * 100.0
+        print(f"noisy ctf parity: tilt {tilt:.2e} mrad, odd {odd * 100:.4f}%, even {even * 100:.4f}%, mag {mag:.2e}%, aiclk {n_tt.aiclk_mhz}")
+        assert tilt < 0.01 and odd < 0.01 and even < 0.01 and mag < 0.05
     finally:
         ttnn.close_device(dev)
